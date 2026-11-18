@@ -48,6 +48,7 @@ option(GALAY_BUILD_MCP "Build the mcp module" ON)
 # 是否构建 tracing C++ 模块。
 option(GALAY_BUILD_TRACING "Build the tracing module" ON)
 option(GALAY_BUILD_DPDK "Build the DPDK userspace networking module" OFF)
+option(GALAY_DPDK_ENABLE_IO "Build the DPDK poll-mode driver integration" ON)
 if(GALAY_BUILD_DPDK AND NOT CMAKE_SYSTEM_NAME STREQUAL "Linux")
     message(FATAL_ERROR "GALAY_BUILD_DPDK requires Linux")
 endif()

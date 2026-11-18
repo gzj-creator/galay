@@ -158,6 +158,19 @@ function(galay_ensure_openssl)
     endif()
 endfunction()
 
+function(galay_ensure_dpdk)
+    if(TARGET PkgConfig::GALAY_LIBDPDK)
+        return()
+    endif()
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(GALAY_LIBDPDK QUIET IMPORTED_TARGET GLOBAL "libdpdk>=23.11")
+    if(NOT TARGET PkgConfig::GALAY_LIBDPDK)
+        message(FATAL_ERROR
+            "galay-dpdk IO requires DPDK >= 23.11 (pkg-config libdpdk). "
+            "Install libdpdk-dev, set PKG_CONFIG_PATH, or use -DGALAY_DPDK_ENABLE_IO=OFF for protocol-only builds.")
+    endif()
+endfunction()
+
 function(galay_ensure_serde)
     if(TARGET serde::serde)
         return()

@@ -16,3 +16,12 @@ add_dpdk_test(t5_tcp_options)
 add_dpdk_test(t6_checksum)
 add_dpdk_test(t7_write_roundtrip)
 add_dpdk_test(t8_truncation_fuzz)
+
+if(GALAY_DPDK_ENABLE_IO)
+    find_package(Threads REQUIRED)
+    foreach(scenario IN ITEMS t9_eal_lifecycle t10_mbuf_ownership t11_poll_loop_ring
+                              t12_handler_dispatch t13_port_rss_config)
+        add_dpdk_test(${scenario})
+        target_link_libraries(test_dpdk_${scenario} PRIVATE galay_dpdk_ring_fixture Threads::Threads)
+    endforeach()
+endif()

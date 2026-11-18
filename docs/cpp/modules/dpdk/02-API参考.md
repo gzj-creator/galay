@@ -16,3 +16,18 @@
 `write_ethernet` 只写 14 字节的链路层头，空间不足返回 `0`。`write_ipv4`、`write_udp`、`write_tcp` 的输出 span 必须恰好覆盖该层报文，载荷由调用者预先写在头部之后。IPv4 写入长度固定为 20 字节的头；TCP 的 `TcpSpec::options` 最多 40 字节，且需填充至 4 字节对齐。构造从传输层向链路层进行，成功返回长度。
 
 软件模式 `skip_checksum=false` 直接写完整校验和。卸载模式写 IPv4 零校验和以及 TCP/UDP 的非取反伪首部和；调用方还须设置设备支持的 TX 卸载标志及头长。
+
+## EAL、端口和队列
+
+| API | 约束与返回值 |
+|---|---|
+| `Eal::init(EalConfig)` | EAL 参数不含程序名。返回进程级所有者；关闭后不能重新初始化。 |
+| `Mempool::create(MempoolConfig)` | 构建报文池；`close()` 在有 mbuf 未归还时失败。 |
+| `Port::start(PortConfig, pool)` | 校验端口、描述符、队列、显式请求的卸载；多队列必须成功读回对称 RSS key 和 RETA。 |
+| `QueueContext::create(port, queue_id, tx_burst)` | 调用者保证每对队列仅一个线程操作；`tx_burst` 取 `1..256`。 |
+| `Mempool::allocate(headroom, length)` / `QueueContext::allocate` | 返回拥有指定数据长度和至少所需 headroom 的 `Mbuf`，失败保留 errno 语义。 |
+| `Mbuf::prepend_span` / `adjust_head` / `trim` | 分别增加首部、移除首部、裁减尾部，越界返回错误。`release` / `adopt` 用于原始指针的所有权移交。 |
+| `QueueContext::send` / `flush` | `send` 成功接管 mbuf；队列满时拒绝但不移动对象，增加 `tx_rejected`。`flush` 归还 PMD 未接收的 mbuf，返回并累计 `tx_dropped`。 |
+| `PollLoop::poll_once` / `run` | 单轮返回 RX 个数及 TX 结果；`run` 忙轮询直到 `request_stop`。Handler 持久存活，`on_packets` 必需，`on_idle` 和 `on_tick` 可选。 |
+
+资源错误使用 `DpdkError::code()` 与 `rte_errno_value()` 区分模块阶段和系统原因。需要检查收尾状态时显式调用 `close()`。

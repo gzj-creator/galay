@@ -211,6 +211,8 @@ if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
         GALAY_BUILD_MCP galay-mcp galay_mcp.cppm OFF)
     galay_install_cpp23_module_interface(
         GALAY_BUILD_TRACING galay-tracing galay_tracing.cppm OFF)
+    galay_install_cpp23_module_interface(
+        GALAY_BUILD_DPDK galay-dpdk galay_dpdk.cppm OFF)
     if(GALAY_BUILD_RPC AND GALAY_RPC_ENABLE_ETCD AND NOT GALAY_RPC_CPP23_MODULES_EFFECTIVE)
         install(FILES
             ${PROJECT_SOURCE_DIR}/src/cpp/galay-rpc/module/galay_rpc_etcd.cppm
@@ -272,6 +274,10 @@ endif()
 set(GALAY_CONFIG_NEEDS_SPDLOG OFF)
 if(TARGET galay-tracing-spdlog)
     set(GALAY_CONFIG_NEEDS_SPDLOG ON)
+endif()
+set(GALAY_CONFIG_NEEDS_DPDK OFF)
+if(TARGET galay-dpdk AND GALAY_DPDK_ENABLE_IO)
+    set(GALAY_CONFIG_NEEDS_DPDK ON)
 endif()
 
 configure_package_config_file(

@@ -16,4 +16,40 @@ set_target_properties(galay-dpdk PROPERTIES EXPORT_NAME dpdk)
 install(DIRECTORY common protocol
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk
     FILES_MATCHING PATTERN "*.h"
+    PATTERN "common/error.h" EXCLUDE
 )
+
+if(GALAY_DPDK_ENABLE_IO)
+    galay_ensure_dpdk()
+    target_sources(galay-dpdk PRIVATE
+        common/error.cc
+        core/eal.cc
+        core/mbuf.cc
+        core/mempool.cc
+        core/port.cc
+        core/queue_context.cc
+        core/poll_thread.cc
+    )
+    target_compile_definitions(galay-dpdk PUBLIC GALAY_DPDK_HAS_IO=1)
+    target_link_libraries(galay-dpdk PUBLIC PkgConfig::GALAY_LIBDPDK)
+    install(FILES common/error.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk/common)
+    install(DIRECTORY core DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk
+        FILES_MATCHING PATTERN "*.h")
+
+    if(BUILD_TESTING OR GALAY_BUILD_EXAMPLES OR GALAY_BUILD_BENCHMARKS)
+        get_target_property(dpdk_link_libraries PkgConfig::GALAY_LIBDPDK INTERFACE_LINK_LIBRARIES)
+        foreach(library IN LISTS dpdk_link_libraries)
+            if(IS_ABSOLUTE "${library}")
+                get_filename_component(directory "${library}" DIRECTORY)
+                list(APPEND dpdk_library_dirs "${directory}")
+            endif()
+        endforeach()
+        find_library(GALAY_DPDK_NET_RING_LIBRARY NAMES rte_net_ring HINTS ${dpdk_library_dirs} REQUIRED)
+        find_library(GALAY_DPDK_MEMPOOL_RING_LIBRARY NAMES rte_mempool_ring HINTS ${dpdk_library_dirs} REQUIRED)
+        add_library(galay_dpdk_ring_fixture INTERFACE)
+        target_include_directories(galay_dpdk_ring_fixture INTERFACE ${PROJECT_SOURCE_DIR}/examples/cpp/dpdk)
+        target_link_libraries(galay_dpdk_ring_fixture INTERFACE galay::dpdk
+            ${GALAY_DPDK_NET_RING_LIBRARY}
+            "-Wl,--no-as-needed" ${GALAY_DPDK_MEMPOOL_RING_LIBRARY} "-Wl,--as-needed")
+    endif()
+endif()

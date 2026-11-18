@@ -1,0 +1,63 @@
+#include "check.h"
+#include <galay/cpp/galay-dpdk/core/eal.h>
+#include <galay/cpp/galay-dpdk/core/poll_loop.h>
+#include "ring_fixture.h"
+
+namespace dpdk = galay::dpdk;
+
+struct Echo {
+    size_t errors = 0;
+
+    void on_packets(dpdk::QueueContext& context, std::span<dpdk::Mbuf> packets) {
+        for (auto& packet : packets) {
+            if (packet.port() != context.port_id() || packet.queue() != context.queue_id() ||
+                !context.send(std::move(packet))) {
+                ++errors;
+            }
+        }
+    }
+};
+
+int main() {
+    auto eal = dpdk::Eal::init(dpdk::example::ring_eal_config());
+    CHECK(eal);
+    auto pool = dpdk::Mempool::create({.capacity = 127});
+    CHECK(pool);
+    auto rings = dpdk::example::RingPair::create(8);
+    CHECK(rings);
+    auto port = dpdk::Port::start({.port_id = rings->local()}, *pool);
+    auto peer_port = dpdk::Port::start({.port_id = rings->peer()}, *pool);
+    CHECK(port && peer_port);
+    auto context = dpdk::QueueContext::create(*port, 0, 8);
+    auto peer = dpdk::QueueContext::create(*peer_port, 0, 8);
+    CHECK(context && peer && !dpdk::QueueContext::create(*port, 1));
+    Echo handler;
+    dpdk::PollLoop loop{handler, *context};
+    for (size_t index = 0; index < 8; ++index) {
+        auto packet = peer->allocate(0, 64);
+        CHECK(packet);
+        packet->data().front() = static_cast<std::byte>(index);
+        CHECK(peer->send(std::move(*packet)) && !*packet);
+    }
+    {
+        auto packet = peer->allocate(0, 64);
+        CHECK(packet);
+        const auto full = peer->send(std::move(*packet));
+        CHECK(!full && full.error().code() == dpdk::DpdkErrorCode::kTxQueueFull && *packet);
+    }
+    const auto injected = peer->flush();
+    CHECK(injected.sent == 7 && injected.dropped == 1 && peer->stats().tx_rejected == 1);
+    CHECK(peer->stats().tx_dropped == 1);
+    const auto iter = loop.poll_once();
+    CHECK(iter.received == 7 && iter.tx.sent == 7 && iter.tx.dropped == 0 && handler.errors == 0);
+    CHECK(context->stats().rx_packets == 7 && context->stats().tx_packets == 7);
+    {
+        std::array<dpdk::Mbuf, 8> received{};
+        CHECK(peer->receive(received) == 7);
+        for (size_t index = 0; index < 7; ++index) {
+            CHECK(received[index].data().front() == static_cast<std::byte>(index));
+        }
+    }
+    CHECK(pool->available() == 127);
+    return 0;
+}
