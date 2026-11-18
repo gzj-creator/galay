@@ -1,0 +1,132 @@
+#include "check.h"
+#include <galay/cpp/galay-dpdk/common/binary.h>
+#include <galay/cpp/galay-dpdk/core/eal.h>
+#include <galay/cpp/galay-dpdk/core/poll_loop.h>
+#include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
+#include "udp_server.h"
+
+namespace dpdk = galay::dpdk;
+namespace stack = dpdk::stack;
+namespace fixture = dpdk::example;
+
+int main() {
+    auto eal = dpdk::Eal::init(fixture::ring_eal_config());
+    CHECK(eal);
+    auto pool = dpdk::Mempool::create({.capacity = 255});
+    CHECK(pool);
+    auto rings = fixture::RingPair::create();
+    CHECK(rings);
+    auto port = dpdk::Port::start({.port_id = rings->local()}, *pool);
+    auto peer_port = dpdk::Port::start({.port_id = rings->peer()}, *pool);
+    CHECK(port && peer_port);
+    auto local = dpdk::QueueContext::create(*port, 0);
+    auto peer = dpdk::QueueContext::create(*peer_port, 0);
+    CHECK(local && peer);
+
+    fixture::UdpEchoEndpoint handler;
+    stack::UdpEndpoint<fixture::UdpEchoEndpoint> udp;
+    CHECK(udp.bind(fixture::kEchoPort, handler) && !udp.bind(fixture::kEchoPort, handler));
+    stack::Ipv4Router router{fixture::kLocalIp, fixture::kLocalMac, udp, rte_get_tsc_hz()};
+    dpdk::PollLoop loop{router, *local};
+    std::array<std::byte, 13> payload{};
+    for (size_t round = 0; round < 8; ++round) {
+        for (uint8_t index = 0; index < 32; ++index) {
+            payload[0] = static_cast<std::byte>(index);
+            payload[12] = static_cast<std::byte>(round);
+            CHECK(fixture::inject_udp(*peer, payload));
+        }
+        CHECK(peer->flush().sent == 32);
+        const auto result = loop.poll_once();
+        CHECK(result.received == 32 && result.tx.sent == 32);
+        std::array<dpdk::Mbuf, 32> responses;
+        CHECK(peer->receive(responses) == 32);
+        for (uint8_t index = 0; index < 32; ++index) {
+            payload[0] = static_cast<std::byte>(index);
+            CHECK(fixture::verify_echo(responses[index], payload));
+        }
+    }
+    CHECK(router.stats().udp_delivered == 256 && handler.errors == 0);
+
+    const dpdk::MacAddress broadcast{255, 255, 255, 255, 255, 255};
+    auto arp = peer->allocate(0, 60);
+    CHECK(arp);
+    CHECK(dpdk::write_ethernet(arp->data(), broadcast, fixture::kPeerMac, dpdk::kEtherTypeArp) == 14);
+    CHECK(stack::write_arp(arp->data().subspan(14), {stack::ArpOperation::kRequest, fixture::kPeerMac,
+                                                  fixture::kPeerIp, {}, fixture::kLocalIp}));
+    CHECK(peer->send(std::move(*arp)) && peer->flush().sent == 1 && loop.poll_once().tx.sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> response;
+        CHECK(peer->receive(response) == 1);
+        const auto frame = dpdk::parse_ethernet(response[0].data());
+        CHECK(frame && frame->destination() == fixture::kPeerMac && frame->ether_type() == dpdk::kEtherTypeArp);
+        const auto reply = stack::parse_arp(frame->payload());
+        CHECK(reply && reply->operation == stack::ArpOperation::kReply && reply->sender_ip == fixture::kLocalIp &&
+              reply->target_mac == fixture::kPeerMac && reply->target_ip == fixture::kPeerIp);
+    }
+    CHECK(router.arp().lookup(fixture::kPeerIp, local->now_tsc()) == fixture::kPeerMac);
+    CHECK(router.stats().arp_replied == 1 && router.stats().arp_learned == 1);
+
+    auto echo = peer->allocate(0, 60);
+    CHECK(echo);
+    auto bytes = echo->data();
+    bytes[42] = std::byte{0x19};
+    CHECK(stack::write_icmp_echo(bytes.subspan(34, 9), stack::IcmpEchoType::kRequest, 99, 7));
+    CHECK(dpdk::write_ipv4(bytes.subspan(14, 29), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                .protocol = dpdk::kIpProtocolIcmp}, false));
+    CHECK(dpdk::write_ethernet(bytes, fixture::kLocalMac, fixture::kPeerMac, dpdk::kEtherTypeIpv4) == 14);
+    CHECK(peer->send(std::move(*echo)) && peer->flush().sent == 1 && loop.poll_once().tx.sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> response;
+        CHECK(peer->receive(response) == 1);
+        const auto answer = dpdk::parse_ipv4(response[0].data().subspan(14), false);
+        CHECK(answer && answer->source() == fixture::kLocalIp && answer->destination() == fixture::kPeerIp);
+        const auto icmp = stack::parse_icmp_echo(answer->payload());
+        CHECK(icmp && icmp->identifier == 99 && icmp->sequence == 7 && icmp->type == stack::IcmpEchoType::kReply);
+        CHECK(icmp->payload.size() == 1 && icmp->payload.front() == std::byte{0x19});
+    }
+
+    for (size_t variant = 0; variant < 5; ++variant) {
+        auto malformed = peer->allocate(0, 43);
+        CHECK(malformed);
+        auto frame = malformed->data();
+        frame[42] = std::byte{0};
+        CHECK(dpdk::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+                              fixture::kPeerIp, fixture::kLocalIp, false));
+        CHECK(dpdk::write_ipv4(frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                 .protocol = dpdk::kIpProtocolUdp, .more_fragments = variant == 1}, false));
+        CHECK(dpdk::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, dpdk::kEtherTypeIpv4) == 14);
+        if (variant == 0) { dpdk::write_be16(frame, 16, 60); }
+        if (variant == 2) { frame[42] = std::byte{1}; }
+        if (variant == 3) { dpdk::write_be16(frame, 38, 8); }
+        if (variant == 4) { frame[0] = std::byte{0xff}; }
+        CHECK(peer->send(std::move(*malformed)));
+    }
+    CHECK(peer->flush().sent == 5);
+    const auto rejects = loop.poll_once();
+    CHECK(rejects.received == 5 && rejects.tx.sent == 0);
+    auto stats = router.stats();
+    CHECK(stats.invalid_ipv4 == 1 && stats.fragments == 1 && stats.bad_checksum == 1 &&
+          stats.invalid_udp == 1 && stats.filtered == 1 && stats.icmp_replied == 1);
+
+    auto fanout = stack::ArpFanout::create("dpdk_test_arp", 2);
+    CHECK(fanout);
+    stack::ArpResolver resolver{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz(), &*fanout};
+    auto queued = local->allocate(0, 60);
+    CHECK(queued && resolver.transmit(*local, fixture::kPeerIp, std::move(*queued)) && !*queued);
+    CHECK(local->flush().sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> request;
+        CHECK(peer->receive(request) == 1);
+        const auto parsed = stack::parse_arp(request[0].data().subspan(14));
+        CHECK(parsed && parsed->operation == stack::ArpOperation::kRequest && parsed->target_ip == fixture::kPeerIp);
+    }
+    CHECK(fanout->publish(1, {fixture::kPeerIp, fixture::kPeerMac}) == 0);
+    resolver.on_tick(*local);
+    CHECK(local->flush().sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> released;
+        CHECK(peer->receive(released) == 1 && dpdk::read_octets<6>(released[0].data(), 0) == fixture::kPeerMac);
+    }
+    CHECK(resolver.pending_drops() == 0 && pool->available() == 255);
+    return 0;
+}

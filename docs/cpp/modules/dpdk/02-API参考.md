@@ -31,3 +31,10 @@
 | `PollLoop::poll_once` / `run` | 单轮返回 RX 个数及 TX 结果；`run` 忙轮询直到 `request_stop`。Handler 持久存活，`on_packets` 必需，`on_idle` 和 `on_tick` 可选。 |
 
 资源错误使用 `DpdkError::code()` 与 `rte_errno_value()` 区分模块阶段和系统原因。需要检查收尾状态时显式调用 `close()`。
+
+## ARP、ICMP、UDP 分发
+
+- `stack::parse_arp`、`parse_icmp_echo` 及相应写入器不依赖 DPDK。
+- `stack::ArpResolver::transmit` 接收已构造、待填目标 MAC 的连续 Ethernet 帧。邻居失效后发送 ARP 请求，成功入待解析队列也会接管 mbuf；错误保留所有权。
+- `stack::UdpEndpoint<Handler>::bind` 在该队列上绑定单播 UDP 端口；回调 `on_udp(QueueContext&, Mbuf&, const UdpDatagram&)` 可读视图或移走缓冲区。`reply_udp` 对原帧构造应答，使用端口协商的 checksum 卸载（如有）。
+- `stack::Ipv4Router<Handler>` 直接传给 `PollLoop`，通过 `stats()` 查询非法报文、校验和错误、分片与分发计数。示例目标为 `example_dpdk_udp_server`。

@@ -8,10 +8,12 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #if defined(GALAY_DPDK_HAS_IO)
 #include <atomic>
+#include <cerrno>
 #include <concepts>
 #include <string>
 #include <vector>

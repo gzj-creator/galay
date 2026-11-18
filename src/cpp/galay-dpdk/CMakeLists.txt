@@ -3,6 +3,8 @@ add_library(galay-dpdk
     protocol/ipv4.cc
     protocol/udp.cc
     protocol/tcp.cc
+    stack/arp.cc
+    stack/icmp.cc
 )
 add_library(galay::dpdk ALIAS galay-dpdk)
 target_compile_features(galay-dpdk PUBLIC cxx_std_23)
@@ -18,6 +20,7 @@ install(DIRECTORY common protocol
     FILES_MATCHING PATTERN "*.h"
     PATTERN "common/error.h" EXCLUDE
 )
+install(FILES stack/arp.h stack/icmp.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk/stack)
 
 if(GALAY_DPDK_ENABLE_IO)
     galay_ensure_dpdk()
@@ -29,12 +32,16 @@ if(GALAY_DPDK_ENABLE_IO)
         core/port.cc
         core/queue_context.cc
         core/poll_thread.cc
+        stack/arp_resolver.cc
+        stack/ipv4_router.cc
     )
     target_compile_definitions(galay-dpdk PUBLIC GALAY_DPDK_HAS_IO=1)
     target_link_libraries(galay-dpdk PUBLIC PkgConfig::GALAY_LIBDPDK)
     install(FILES common/error.h DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk/common)
     install(DIRECTORY core DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk
         FILES_MATCHING PATTERN "*.h")
+    install(FILES stack/arp_resolver.h stack/ipv4_router.h stack/udp_endpoint.h
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk/stack)
 
     if(BUILD_TESTING OR GALAY_BUILD_EXAMPLES OR GALAY_BUILD_BENCHMARKS)
         get_target_property(dpdk_link_libraries PkgConfig::GALAY_LIBDPDK INTERFACE_LINK_LIBRARIES)
