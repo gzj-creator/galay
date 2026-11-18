@@ -55,5 +55,8 @@ endif()
 if(GALAY_BUILD_TRACING)
     add_subdirectory(cpp/tracing)
 endif()
+if(GALAY_BUILD_DPDK)
+    add_subdirectory(cpp/dpdk)
+endif()
 
 add_subdirectory(scripts)

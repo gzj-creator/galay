@@ -1,0 +1,2 @@
+add_executable(benchmark_dpdk_parse_throughput b1_parse_throughput.cc)
+target_link_libraries(benchmark_dpdk_parse_throughput PRIVATE galay::dpdk)

@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- 新增默认关闭的 Linux `galay-dpdk` 模块，提供不依赖网卡和 DPDK 库的零拷贝 Ethernet II、IPv4、UDP、TCP 报文解析、构造及校验和处理。
+
 ## [v9.0.0] - 2026-11-18
 
 ### Removed

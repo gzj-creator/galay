@@ -84,12 +84,15 @@ endif()
 if(GALAY_BUILD_TRACING)
     add_subdirectory(src/cpp/galay-tracing)
 endif()
+if(GALAY_BUILD_DPDK)
+    add_subdirectory(src/cpp/galay-dpdk)
+endif()
 
 set(GALAY_INSTALL_TARGETS)
 foreach(_galay_target IN ITEMS
     galay-utils galay-serde galay-kernel galay-ssl galay-http galay-doc galay-ws galay-http2
     galay-redis galay-rpc galay-mysql galay-postgres galay-mongo galay-etcd galay-mcp
-    galay-tracing
+    galay-tracing galay-dpdk
     galay-tracing-spdlog galay-tracing-kernel
 )
     if(TARGET ${_galay_target})
@@ -225,6 +228,7 @@ install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/cpp/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp
     FILES_MATCHING
         PATTERN "module" EXCLUDE
+        PATTERN "galay-dpdk" EXCLUDE
         PATTERN "*.h"
         PATTERN "*.hpp"
         PATTERN "*.inl"

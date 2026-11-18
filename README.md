@@ -20,6 +20,7 @@ galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提�
 | `galay-utils` | 通用工具：算法、缓存、配置、加密、编码、进程、熔断/限流/负载均衡 |
 | `galay-serde` | 结构体与 JSON/TOML 转换，支持嵌套结构、容器和可选字段 |
 | `galay-ssl` | 基于 OpenSSL 的异步 TLS：socket、上下文、握手 |
+| `galay-dpdk` | Linux 用户态网络模块：零拷贝报文解析，默认关闭 |
 | `galay-http` | HTTP/1.1：server/client、路由、静态文件、chunk、range/etag、黑名单插件 |
 | `galay-doc` | 可选 API 文档生成模块：从类型化路由和 serde 契约生成 OpenAPI 3.1，并提供离线 Swagger UI |
 | `galay-ws` | WebSocket：server/client、ws/wss、帧编解码 |
@@ -38,6 +39,7 @@ galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提�
 - 支持 C++23 的编译器（GCC 14+ / Clang 18+ / MSVC 2022 17.10+）
 - CMake ≥ 3.28
 - OpenSSL（`galay-ssl`、`galay-http2`、`galay-redis` 等 TLS 相关模块需要）
+- `galay-dpdk` 按需通过 `-DGALAY_BUILD_DPDK=ON` 开启，见 [DPDK 快速开始](docs/cpp/modules/dpdk/00-快速开始.md)。
 
 Galay 自带所需的 `concurrentqueue` 头文件。该副本位于
 [`thirdparty/concurrentqueue`](thirdparty/concurrentqueue)，并在安装时放到
