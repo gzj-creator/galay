@@ -11,6 +11,11 @@ QueueContext::QueueContext(const Port& port, uint16_t queue_id, uint16_t tx_burs
     : m_pool(port.m_pool), m_port_id(port.id()), m_queue_id(queue_id), m_tx_burst(tx_burst),
       m_tx_offloads(port.tx_offloads()) {}
 
+QueueContext::QueueContext(QueueContext&& other) noexcept
+    : m_pool(std::exchange(other.m_pool, nullptr)), m_port_id(other.m_port_id), m_queue_id(other.m_queue_id),
+      m_tx_burst(other.m_tx_burst), m_pending(std::exchange(other.m_pending, 0)), m_now_tsc(other.m_now_tsc),
+      m_tx_offloads(other.m_tx_offloads), m_stats(other.m_stats), m_packets(std::move(other.m_packets)) {}
+
 std::expected<QueueContext, DpdkError> QueueContext::create(const Port& port, uint16_t queue_id,
                                                           uint16_t tx_burst) noexcept {
     if (!port.m_started || queue_id >= port.queue_count() || tx_burst == 0 || tx_burst > kMaxBurst) {
@@ -20,6 +25,9 @@ std::expected<QueueContext, DpdkError> QueueContext::create(const Port& port, ui
 }
 
 std::expected<Mbuf, DpdkError> QueueContext::allocate(size_t headroom, size_t length) noexcept {
+    if (!m_pool) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
     auto packet = m_pool->allocate(headroom, length, m_port_id, m_queue_id);
     if (!packet) {
         ++m_stats.allocation_failures;
@@ -28,7 +36,7 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate(size_t headroom, size_t le
 }
 
 std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {
-    if (!packet) {
+    if (!m_pool || !packet) {
         ++m_stats.tx_rejected;
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
@@ -60,7 +68,7 @@ TxBurst QueueContext::flush() noexcept {
 }
 
 uint16_t QueueContext::receive(std::span<Mbuf> out, uint16_t prefetch) noexcept {
-    if (out.empty()) {
+    if (!m_pool || out.empty()) {
         return 0;
     }
     std::array<rte_mbuf*, kMaxBurst> raw;

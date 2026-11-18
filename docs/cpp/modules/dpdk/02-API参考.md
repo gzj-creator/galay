@@ -38,3 +38,22 @@
 - `stack::ArpResolver::transmit` 接收已构造、待填目标 MAC 的连续 Ethernet 帧。邻居失效后发送 ARP 请求，成功入待解析队列也会接管 mbuf；错误保留所有权。
 - `stack::UdpEndpoint<Handler>::bind` 在该队列上绑定单播 UDP 端口；回调 `on_udp(QueueContext&, Mbuf&, const UdpDatagram&)` 可读视图或移走缓冲区。`reply_udp` 对原帧构造应答，使用端口协商的 checksum 卸载（如有）。
 - `stack::Ipv4Router<Handler>` 直接传给 `PollLoop`，通过 `stats()` 查询非法报文、校验和错误、分片与分发计数。示例目标为 `example_dpdk_udp_server`。
+
+## TCP 核心与端点
+
+不依赖 DPDK 的入口是 `tcp/stack.h`，轮询端点在 `tcp/endpoint.h`。对外接口位于 `galay::dpdk::tcp`，也可通过 `import galay.dpdk;` 使用。
+
+| API | 约束与返回值 |
+|---|---|
+| `TcpStack::create(config, now_ms)` | 设置本地 IPv4、MTU、收发窗口、容量和定时器；`isn_secret` 必须从系统随机源取得。时间轮默认 1000 槽、1 ms 精度。 |
+| `listen({.port = port, .backlog = backlog})` / `unlisten(port)` | 在本队列注册监听端口；backlog 限制尚未完成握手的连接。端口不存在或仍有半开连接时 `unlisten` 返回 `false`。 |
+| `TcpStack::connect(remote, remote_port, local_port)` | 启动主动连接，返回带代次的 `ConnectionId`；待 `kConnected` 才可发送。直接调用核心时须自行选定源端口。 |
+| `TcpEndpoint::connect(port, queue_id, remote, remote_port, entropy, range)` | 在临时端口范围内选择当前队列可用且符合 RSS 分流的端口；`entropy` 用于选择扫描起点。失败以 `TcpConnectError` 区分 TCP 和 DPDK 原因。 |
+| `send(id, bytes)` | 返回实际接受的字节数；有所有权的 `TcpPayload` 保留引用，借用的 span 会复制。缓冲区已满返回 `kWouldBlock`；`kWritable` 表示 ACK 已释放部分发送空间。 |
+| `consume(id, length)` | 归还已经交付的接收窗口额度，超出未消费字节数返回 `kInvalidCount`；不会替应用释放 `TcpPayload`。 |
+| `shutdown_write(id)` / `reset(id)` | 前者发送缓冲数据后发 FIN，仍允许收数据；后者立即丢弃该连接并交付错误事件。 |
+| `connection_info(id)` / `connection_count()` | 查询连接状态、窗口、缓存量和重传超时；表中包含握手及 TIME_WAIT 状态，过期句柄查询返回空。 |
+
+直接使用核心时，按单调时钟调用 `advance(now_ms)`，并通过实现 `EventSink` 的 `on_segment` / `on_event` 消费 `drain` 输出。使用 DPDK 端点时，由 `Ipv4Router` 调用 `TcpEndpoint`，应用实现 `on_tcp_event(TcpStack&, TcpEvent)`，不需手工推进时间轮。事件覆盖 `kConnected`、`kData`、`kWritable`、`kPeerClosed`、`kClosed` 和 `kError`；端点的临时发送失败另见 `TcpEndpointStats`，PMD 提交丢包以 `QueueContext::stats()` 为准。
+
+连接和应用回调只能在所属队列线程操作。若要在回调后保留数据，须移动或复制 `event.data`，不能只保存 `bytes()` 的 span。消费字节后同时归还窗口额度和释放载荷引用；不要让 RX 引用比 mempool 活得更久。端点、应用、栈、队列必须比关联的 `PollLoop` 活得更久。

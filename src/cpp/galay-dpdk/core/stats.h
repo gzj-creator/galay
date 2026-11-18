@@ -21,8 +21,8 @@ struct Stats {
 };
 
 struct TxBurst {
-    uint16_t sent = 0;
-    uint16_t dropped = 0;
+    uint64_t sent = 0;
+    uint64_t dropped = 0;
 };
 
 struct PollIteration {

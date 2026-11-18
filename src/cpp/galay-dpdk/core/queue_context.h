@@ -19,7 +19,7 @@ public:
     static std::expected<QueueContext, DpdkError> create(const Port& port, uint16_t queue_id,
                                                         uint16_t tx_burst = 32) noexcept;
 
-    QueueContext(QueueContext&&) noexcept = default;
+    QueueContext(QueueContext&& other) noexcept;
     QueueContext& operator=(QueueContext&&) = delete;
 
     std::expected<Mbuf, DpdkError> allocate(size_t headroom, size_t length) noexcept;
@@ -32,6 +32,7 @@ public:
     uint16_t port_id() const noexcept { return m_port_id; }
     uint16_t queue_id() const noexcept { return m_queue_id; }
     uint64_t tx_offloads() const noexcept { return m_tx_offloads; }
+    bool tx_is_full() const noexcept { return m_pending == m_tx_burst; }
     const Stats& stats() const noexcept { return m_stats; }
 
 private:

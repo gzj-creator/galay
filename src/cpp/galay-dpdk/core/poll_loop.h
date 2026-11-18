@@ -75,6 +75,8 @@ public:
     }
 
     PollIteration poll_once() {
+        const auto tx_before = m_context.stats().tx_packets;
+        const auto drops_before = m_context.stats().tx_dropped;
         const auto limit = m_config.rx_burst > kMaxBurst ? kMaxBurst : m_config.rx_burst;
         const auto received = m_context.receive(std::span{m_packets}.first(limit), m_config.rx_prefetch);
         m_context.set_now_tsc(rte_get_tsc_cycles());
@@ -90,7 +92,10 @@ public:
         if constexpr (requires { { m_handler.on_tick(m_context, m_context.now_tsc()) } -> std::same_as<void>; }) {
             m_handler.on_tick(m_context, m_context.now_tsc());
         }
-        return {received, m_context.flush()};
+        const auto submitted = m_context.stats().tx_packets - tx_before;
+        const auto dropped = m_context.stats().tx_dropped - drops_before;
+        const auto remaining = m_context.flush();
+        return {received, {submitted + remaining.sent, dropped + remaining.dropped}};
     }
 
     void request_stop() noexcept { m_stopping.store(true, std::memory_order_relaxed); }

@@ -59,5 +59,15 @@ int main() {
         }
     }
     CHECK(pool->available() == 127);
+    {
+        auto packet = peer->allocate(0, 64);
+        CHECK(packet && peer->send(std::move(*packet)));
+        auto moved = std::move(*peer);
+        CHECK(peer->flush().sent == 0 && !peer->allocate(0, 64));
+        CHECK(moved.flush().sent == 1 && loop.poll_once().tx.sent == 1);
+        std::array<dpdk::Mbuf, 1> result{};
+        CHECK(moved.receive(result) == 1);
+    }
+    CHECK(pool->available() == 127);
     return 0;
 }

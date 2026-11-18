@@ -12,6 +12,7 @@ export extern "C++" {
 #include "../protocol/udp.h"
 #include "../stack/arp.h"
 #include "../stack/icmp.h"
+#include "../tcp/stack.h"
 
 #if defined(GALAY_DPDK_HAS_IO)
 #include "../common/config.h"
@@ -23,5 +24,6 @@ export extern "C++" {
 #include "../core/queue_context.h"
 #include "../core/poll_loop.h"
 #include "../stack/ipv4_router.h"
+#include "../tcp/endpoint.h"
 #endif
 }

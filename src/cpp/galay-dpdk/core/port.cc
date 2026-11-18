@@ -1,6 +1,7 @@
 #include "port.h"
 
 #include <algorithm>
+#include <bit>
 #include <cerrno>
 #include <utility>
 #include <rte_ethdev.h>
@@ -48,7 +49,7 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     auto key = rss ? config.rss_key : std::vector<uint8_t>{};
     if (rss) {
         if (!(info.rss_algo_capa & RTE_ETH_HASH_ALGO_CAPA_MASK(SYMMETRIC_TOEPLITZ)) ||
-            (info.flow_type_rss_offloads & kRssTypes) != kRssTypes || info.reta_size == 0) {
+            (info.flow_type_rss_offloads & kRssTypes) != kRssTypes || !std::has_single_bit(info.reta_size)) {
             return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, ENOTSUP});
         }
         if (key.size() < 16 || key.size() != info.hash_key_size) {

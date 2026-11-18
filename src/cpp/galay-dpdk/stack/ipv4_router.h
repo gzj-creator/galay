@@ -28,6 +28,7 @@ struct Ipv4RouterStats {
     uint64_t icmp_replied = 0;
     uint64_t udp_delivered = 0;
     uint64_t udp_unbound = 0;
+    uint64_t tcp_delivered = 0;
     uint64_t response_errors = 0;
 };
 
@@ -38,12 +39,20 @@ std::expected<void, DpdkError> reply_icmp(QueueContext& context, Mbuf& packet, c
                                          const IcmpEcho& echo);
 }
 
-template <UdpHandler Handler>
+template <typename Handler>
+concept TcpPacketHandler = requires(Handler& handler, QueueContext& context, Mbuf& packet, ArpResolver& arp,
+                                    const Ipv4Ingress& ingress) {
+    { handler.on_tcp(context, packet, ingress, arp) } -> std::same_as<void>;
+    { handler.on_tick(context, arp) } -> std::same_as<void>;
+};
+
+template <UdpHandler Handler, typename TcpHandler = void>
+    requires (std::same_as<TcpHandler, void> || TcpPacketHandler<TcpHandler>)
 class Ipv4Router {
 public:
     Ipv4Router(Ipv4Address address, MacAddress mac, UdpEndpoint<Handler>& udp, uint64_t tsc_hz,
-               ArpFanout* fanout = nullptr)
-        : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout) {}
+               ArpFanout* fanout = nullptr, TcpHandler* tcp = nullptr)
+        : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout), m_tcp(tcp) {}
 
     void on_packets(QueueContext& context, std::span<Mbuf> packets) {
         for (auto& packet : packets) {
@@ -51,7 +60,14 @@ public:
         }
     }
 
-    void on_tick(QueueContext& context, uint64_t) { m_arp.on_tick(context); }
+    void on_tick(QueueContext& context, uint64_t) {
+        m_arp.on_tick(context);
+        if constexpr (!std::same_as<TcpHandler, void>) {
+            if (m_tcp) {
+                m_tcp->on_tick(context, m_arp);
+            }
+        }
+    }
 
     const Ipv4RouterStats& stats() const noexcept { return m_stats; }
     ArpResolver& arp() noexcept { return m_arp; }
@@ -141,6 +157,13 @@ private:
             return;
         }
         if (ip->protocol() != kIpProtocolUdp) {
+            if constexpr (!std::same_as<TcpHandler, void>) {
+                if (ip->protocol() == kIpProtocolTcp && m_tcp) {
+                    m_tcp->on_tcp(context, packet, ingress, m_arp);
+                    ++m_stats.tcp_delivered;
+                    return;
+                }
+            }
             ++m_stats.unsupported_protocol;
             return;
         }
@@ -167,6 +190,7 @@ private:
     MacAddress m_mac;
     UdpEndpoint<Handler>& m_udp;
     ArpResolver m_arp;
+    TcpHandler* m_tcp;
     Ipv4RouterStats m_stats{};
 };
 
