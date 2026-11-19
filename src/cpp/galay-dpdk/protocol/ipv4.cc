@@ -1,3 +1,6 @@
+/** @file ipv4.cc
+ *  @brief IPv4 头部解析、长度边界验证与最小头部构造。
+ */
 #include "ipv4.h"
 #include "../common/checksum.h"
 
@@ -5,27 +8,41 @@
 
 namespace galay::dpdk {
 
+/// @brief 从首字节的高四位提取 IP 版本。
 uint8_t Ipv4View::version() const noexcept { return read_u8(m_packet, 0) >> 4; }
+/// @brief 返回解析时由 IHL 换算并验证的头部字节数。
 uint8_t Ipv4View::header_length() const noexcept { return m_header_length; }
+/// @brief 返回裁剪后的报文长度，不包含链路层填充。
 uint16_t Ipv4View::total_length() const noexcept { return static_cast<uint16_t>(m_packet.size()); }
+/// @brief 将分片重组使用的标识字段读为主机序。
 uint16_t Ipv4View::identification() const noexcept { return read_be16(m_packet, 4); }
+/// @brief 检查分片字段中的 DF 标志。
 bool Ipv4View::dont_fragment() const noexcept { return (read_be16(m_packet, 6) & 0x4000) != 0; }
+/// @brief 检查表示后续还有分片的 MF 标志。
 bool Ipv4View::more_fragments() const noexcept { return (read_be16(m_packet, 6) & 0x2000) != 0; }
+/// @brief 提取以 8 字节为单位的 13 位分片偏移，不包含标志位。
 uint16_t Ipv4View::fragment_offset() const noexcept { return read_be16(m_packet, 6) & 0x1fff; }
+/// @brief 读取线路中的 TTL，不修改报文或递减 TTL。
 uint8_t Ipv4View::ttl() const noexcept { return read_u8(m_packet, 8); }
+/// @brief 从 IPv4 固定头读取上层协议号。
 uint8_t Ipv4View::protocol() const noexcept { return read_u8(m_packet, 9); }
 
+/// @brief 按原字节顺序读取源 IPv4 地址。
 Ipv4Address Ipv4View::source() const noexcept {
     return read_octets<4>(m_packet, 12);
 }
 
+/// @brief 按原字节顺序读取目的 IPv4 地址。
 Ipv4Address Ipv4View::destination() const noexcept {
     return read_octets<4>(m_packet, 16);
 }
 
+/// @brief 使用已验证的头长跳过固定头和选项，借用剩余载荷。
 std::span<const std::byte> Ipv4View::payload() const noexcept { return m_packet.subspan(m_header_length); }
+/// @brief 对包含选项和原校验和字段的完整头部计算 Internet 校验和，不计入载荷。
 uint16_t Ipv4View::compute_checksum() const noexcept { return internet_checksum(m_packet.first(m_header_length)); }
 
+/// @brief 先验证总长和 IHL，再裁剪视图并按需检查 IPv4 头校验和。
 std::expected<Ipv4View, ParseError> parse_ipv4(std::span<const std::byte> packet, bool skip_checksum) noexcept {
     if (packet.size() < Ipv4View::kMinHeaderLength) {
         return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(packet.size())});
@@ -49,6 +66,7 @@ std::expected<Ipv4View, ParseError> parse_ipv4(std::span<const std::byte> packet
     return view;
 }
 
+/// @brief 以输出范围的大小填写总长度，构造无选项 IPv4 头并按需计算校验和。
 std::expected<size_t, ParseError>
 write_ipv4(std::span<std::byte> out, const Ipv4Spec& spec, bool skip_checksum) noexcept {
     if (out.size() < Ipv4View::kMinHeaderLength || out.size() > std::numeric_limits<uint16_t>::max()) {

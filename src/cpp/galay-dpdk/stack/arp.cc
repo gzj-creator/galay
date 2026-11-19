@@ -1,8 +1,12 @@
+/** @file arp.cc
+ *  @brief Ethernet/IPv4 ARP 编解码与邻居表的学习和过期处理。
+ */
 #include "arp.h"
 #include "../common/binary.h"
 
 namespace galay::dpdk::stack {
 
+/// @brief 验证 Ethernet/IPv4 地址类型、长度和操作码，复制固定字段而不读取链路填充。
 std::expected<ArpMessage, ParseError> parse_arp(std::span<const std::byte> payload) noexcept {
     if (payload.size() < ArpMessage::kWireSize) {
         return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(payload.size())});
@@ -16,6 +20,7 @@ std::expected<ArpMessage, ParseError> parse_arp(std::span<const std::byte> paylo
                       read_octets<6>(payload, 18), read_octets<4>(payload, 24)};
 }
 
+/// @brief 校验目标容量和操作码后编码固定 ARP 字段，原样写入地址字节。
 std::expected<size_t, ParseError> write_arp(std::span<std::byte> out, const ArpMessage& message) noexcept {
     if (out.size() < ArpMessage::kWireSize) {
         return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(out.size())});
@@ -34,6 +39,7 @@ std::expected<size_t, ParseError> write_arp(std::span<std::byte> out, const ArpM
     return ArpMessage::kWireSize;
 }
 
+/// @brief 过滤不接受的 IP 或 MAC，刷新现有记录；满表插入时淘汰任意一项。
 bool ArpTable::learn(Ipv4Address address, MacAddress mac, uint64_t now) {
     if (m_capacity == 0 || address[0] == 0 || address[0] >= 224 || (mac[0] & 1) || mac == MacAddress{}) {
         return false;
@@ -50,6 +56,7 @@ bool ArpTable::learn(Ipv4Address address, MacAddress mac, uint64_t now) {
     return m_entries.try_emplace(key, Entry{mac, now}).second;
 }
 
+/// @brief 按上次观察时间检查有效期，查到过期记录时删除，不因读取续期。
 std::optional<MacAddress> ArpTable::lookup(Ipv4Address address, uint64_t now) {
     const auto found = m_entries.find(read_be32(std::as_bytes(std::span{address}), 0));
     if (found == m_entries.end()) {

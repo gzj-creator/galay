@@ -1,3 +1,6 @@
+/** @file ipv4_router.cc
+ *  @brief 复用 RX 缓冲区生成 ARP、ICMP 和 UDP 应答。
+ */
 #include "ipv4_router.h"
 
 #include <cstring>
@@ -6,6 +9,10 @@
 namespace galay::dpdk::stack {
 namespace {
 
+/** @brief 复用连续入站帧，交换源和目的地址并改写为无选项 IPv4 应答头。
+ *  @return 成功返回裁剪后的可写传输层范围，供调用方改写协议头。
+ *  @note ingress 必须借用该 packet；原报文视图在改写后不能再用。
+ */
 std::expected<std::span<std::byte>, DpdkError>
 prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
     constexpr size_t ethernet_size = EthernetView::kHeaderLength;
@@ -21,6 +28,7 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
         payload.data() != frame.data() + input_prefix) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
+    // 应答使用无选项 IPv4 头；原头较长时前移载荷，随后裁掉多余尾部字节。
     if (payload.data() != frame.data() + prefix && !payload.empty()) {
         // memmove 返回目标地址，不报告错误。
         static_cast<void>(std::memmove(frame.data() + prefix, payload.data(), payload.size()));
@@ -39,6 +47,7 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
 
 } // namespace
 
+/// @brief 保留 UDP 载荷，交换端口，并按队列能力设置校验和及卸载后排入 TX 批次。
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     const auto source = datagram.ingress.ip.destination();
@@ -60,6 +69,7 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     return context.send(std::move(packet));
 }
 
+/// @brief 将原 mbuf 改为发给 ARP 请求者的单播应答，清除 TX 卸载设置。
 std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
                                                 Ipv4Address address, MacAddress mac) {
     auto frame = packet.data();
@@ -72,6 +82,7 @@ std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& pa
     return context.send(std::move(packet));
 }
 
+/// @brief 原地构造回显应答，使用软件计算 IPv4 和 ICMP 校验和后排入 TX 批次。
 std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                                  const IcmpEcho& echo) {
     auto transport = prepare_reply(packet, ingress, false);

@@ -13,21 +13,30 @@
 
 namespace galay::dpdk::tcp::detail {
 
+/// @brief 比较同一窗口范围内的 32 位序号，支持回绕；序号间距须小于半个序号空间。
 inline bool seq_before(uint32_t sequence, uint32_t other) noexcept {
     return std::bit_cast<int32_t>(sequence - other) < 0;
 }
 
+/// @brief 维护单连接的拥塞窗口、慢启动阈值和 NewReno 恢复状态。
 class NewReno {
 public:
+    /// @brief 以协商的 MSS 为新连接设定初始拥塞窗口。
     void reset(uint16_t mss) noexcept {
         m_mss = mss;
         m_window = std::min<uint32_t>(10 * mss, std::max<uint32_t>(2 * mss, 14600));
     }
 
+    /// @brief 返回拥塞窗口字节数，不包含对端通告窗口的限制。
     uint32_t window() const noexcept { return m_window; }
+    /// @brief 判断是否处于快速恢复阶段。
     bool in_recovery() const noexcept { return m_recovering; }
+    /// @brief 清空连续重复 ACK 计数，不改变窗口或恢复状态。
     void reset_duplicates() noexcept { m_duplicates = 0; }
 
+    /** @brief 处理推进累计确认序号的 ACK；bytes 为新增确认字节，flight 为剩余在途序号数。
+     *  @return 快速恢复中的部分 ACK 返回 true，要求继续重传；其他情况返回 false。
+     */
     bool acknowledge(uint32_t bytes, uint32_t acknowledgement, uint32_t flight) noexcept {
         reset_duplicates();
         if (m_recovering) {
@@ -52,6 +61,7 @@ public:
         return false;
     }
 
+    /// @brief 处理合格的重复 ACK；第三次触发快速重传并返回 true，next 为恢复的结束边界。
     bool duplicate(uint32_t flight, uint32_t next) noexcept {
         if (m_recovering) {
             m_window = std::min(0x3fffffffu, m_window + m_mss);
@@ -67,6 +77,7 @@ public:
         return true;
     }
 
+    /// @brief 重传超时后退出快速恢复并将窗口降为一个 MSS。
     void timeout(uint32_t flight) noexcept {
         set_threshold(flight);
         m_window = m_mss;
@@ -75,6 +86,7 @@ public:
     }
 
 private:
+    /// @brief 以一半在途数据量更新慢启动阈值（至少两个 MSS），并清空已累计的 ACK 字节数。
     void set_threshold(uint32_t flight) noexcept {
         m_threshold = std::max<uint32_t>(flight / 2, 2 * m_mss);
         m_ack_credit = 0;

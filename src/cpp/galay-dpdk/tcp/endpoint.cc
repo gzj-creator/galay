@@ -1,20 +1,27 @@
+/** @file endpoint.cc
+ *  @brief 复用 RX mbuf 的载荷引用，并构造出站 TCP/IPv4 帧。
+ */
 #include "endpoint.h"
 
 #include <rte_ethdev.h>
 
 namespace galay::dpdk::tcp::detail {
 
+/// @brief 有载荷时将 RX mbuf 引用移交给载荷对象；空载荷不接管原报文。
 TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept {
     if (payload.empty()) {
         return {};
     }
     return TcpPayload::adopt(payload, packet.release(), [](void* raw) noexcept {
+        // 复制或切分载荷时，为新视图增加一个 mbuf 引用。
         rte_pktmbuf_refcnt_update(static_cast<rte_mbuf*>(raw), 1);
     }, [](void* raw) noexcept {
+        // 载荷销毁或被替换时归还其持有的 mbuf 引用。
         rte_pktmbuf_free(static_cast<rte_mbuf*>(raw));
     });
 }
 
+/// @brief 分配出站 mbuf 并写入 TCP/IPv4/Ethernet 头，再由 ARP 解析器补齐目的 MAC。
 std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::ArpResolver& arp,
                                                 MacAddress mac, const TcpSegment& segment) {
     constexpr size_t l2_length = EthernetView::kHeaderLength;

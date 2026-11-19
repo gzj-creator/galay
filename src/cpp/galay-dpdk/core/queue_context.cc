@@ -1,3 +1,6 @@
+/** @file queue_context.cc
+ *  @brief 单队列的 RX/TX 批处理、mbuf 所有权转移与本地计数。
+ */
 #include "queue_context.h"
 
 #include <algorithm>
@@ -7,15 +10,18 @@
 
 namespace galay::dpdk {
 
+/// @brief 借用端口的报文池并缓存队列编号和 TX 卸载能力。
 QueueContext::QueueContext(const Port& port, uint16_t queue_id, uint16_t tx_burst) noexcept
     : m_pool(port.m_pool), m_port_id(port.id()), m_queue_id(queue_id), m_tx_burst(tx_burst),
       m_tx_offloads(port.tx_offloads()) {}
 
+/// @brief 移入待发批次、计数和时间快照，清除源对象的池引用及待发送数。
 QueueContext::QueueContext(QueueContext&& other) noexcept
     : m_pool(std::exchange(other.m_pool, nullptr)), m_port_id(other.m_port_id), m_queue_id(other.m_queue_id),
       m_tx_burst(other.m_tx_burst), m_pending(std::exchange(other.m_pending, 0)), m_now_tsc(other.m_now_tsc),
       m_tx_offloads(other.m_tx_offloads), m_stats(other.m_stats), m_packets(std::move(other.m_packets)) {}
 
+/// @brief 检查端口已启动、队列编号有效且批次容量在固定缓存范围内。
 std::expected<QueueContext, DpdkError> QueueContext::create(const Port& port, uint16_t queue_id,
                                                           uint16_t tx_burst) noexcept {
     if (!port.m_started || queue_id >= port.queue_count() || tx_burst == 0 || tx_burst > kMaxBurst) {
@@ -24,6 +30,7 @@ std::expected<QueueContext, DpdkError> QueueContext::create(const Port& port, ui
     return QueueContext{port, queue_id, tx_burst};
 }
 
+/// @brief 通过绑定的池分配带队列元数据的报文，并累计池返回的失败次数。
 std::expected<Mbuf, DpdkError> QueueContext::allocate(size_t headroom, size_t length) noexcept {
     if (!m_pool) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
@@ -35,6 +42,7 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate(size_t headroom, size_t le
     return packet;
 }
 
+/// @brief 验证上下文和报文并检查容量，只有入队成功时才移动报文。
 std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {
     if (!m_pool || !packet) {
         ++m_stats.tx_rejected;
@@ -48,6 +56,7 @@ std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {
     return {};
 }
 
+/// @brief 清空待发批次并调用 PMD；提交后释放其未接收的报文并更新统计。
 TxBurst QueueContext::flush() noexcept {
     if (m_pending == 0) {
         return {};
@@ -67,6 +76,7 @@ TxBurst QueueContext::flush() noexcept {
     return {sent, dropped};
 }
 
+/// @brief 批量接收并预取 mbuf 元数据，将单分段报文紧凑写入输出槽位。
 uint16_t QueueContext::receive(std::span<Mbuf> out, uint16_t prefetch) noexcept {
     if (!m_pool || out.empty()) {
         return 0;

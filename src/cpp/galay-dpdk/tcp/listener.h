@@ -11,6 +11,7 @@
 
 namespace galay::dpdk::tcp {
 
+/// @brief 本队列的 TCP 监听参数；端口和半开连接上限必须非零。
 struct TcpListener {
     uint16_t port = 0;
     uint32_t backlog = 128;

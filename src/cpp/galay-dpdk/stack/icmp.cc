@@ -1,8 +1,12 @@
+/** @file icmp.cc
+ *  @brief ICMPv4 回显请求和应答的编解码与软件校验。
+ */
 #include "icmp.h"
 #include "../common/checksum.h"
 
 namespace galay::dpdk::stack {
 
+/// @brief 验证回显类型、零代码和整条消息的校验和，再返回字段和借用的载荷。
 std::expected<IcmpEcho, ParseError> parse_icmp_echo(std::span<const std::byte> message) noexcept {
     if (message.size() < IcmpEcho::kHeaderLength) {
         return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(message.size())});
@@ -17,6 +21,7 @@ std::expected<IcmpEcho, ParseError> parse_icmp_echo(std::span<const std::byte> m
     return IcmpEcho{type, read_be16(message, 4), read_be16(message, 6), message.subspan(IcmpEcho::kHeaderLength)};
 }
 
+/// @brief 写入回显头，以现有载荷计算整条消息的校验和，不改动载荷。
 std::expected<size_t, ParseError> write_icmp_echo(std::span<std::byte> out, IcmpEchoType type,
                                                  uint16_t identifier, uint16_t sequence) noexcept {
     if (out.size() < IcmpEcho::kHeaderLength) {

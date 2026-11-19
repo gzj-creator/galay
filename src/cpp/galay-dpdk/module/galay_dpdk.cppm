@@ -1,3 +1,7 @@
+/** @file galay_dpdk.cppm
+ *  @brief galay.dpdk 的 C++ 模块入口。
+ *  @details 始终导出报文协议与 TCP 核心，启用 DPDK I/O 时才导出队列和端点接口。
+ */
 module;
 #include "module_prelude.hpp"
 

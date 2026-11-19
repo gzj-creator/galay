@@ -1,3 +1,6 @@
+/** @file tcp.cc
+ *  @brief TCP 头部与选项边界验证、零拷贝迭代和段头构造。
+ */
 #include "tcp.h"
 #include "../common/checksum.h"
 
@@ -7,6 +10,7 @@
 namespace galay::dpdk {
 namespace {
 
+/// @brief 识别仅含时间戳及 NOP/EOL 填充的常见布局；未命中时返回选项区长度。
 size_t timestamp_offset(std::span<const std::byte> options) noexcept {
     if (options.size() == 12 && read_be32(options, 0) == 0x0101080a) {
         return 2;
@@ -22,6 +26,7 @@ size_t timestamp_offset(std::span<const std::byte> options) noexcept {
     return options.size();
 }
 
+/// @brief 检查含类型和长度字段的选项长度；单字节 NOP 与 EOL 由调用者处理。
 bool option_length_valid(TcpOptionKind kind, size_t length) noexcept {
     switch (kind) {
     case TcpOptionKind::kMaximumSegmentSize: return length == 4;
@@ -33,7 +38,9 @@ bool option_length_valid(TcpOptionKind kind, size_t length) noexcept {
     }
 }
 
+/// @brief 在 EOL 前检查每个选项的边界和规定长度，失败时携带相对 TCP 头的字节偏移。
 std::expected<void, ParseError> validate_options(std::span<const std::byte> options) noexcept {
+    // 常见时间戳布局已连同其 NOP/EOL 检查，无需再逐项遍历。
     if (options.empty() || timestamp_offset(options) != options.size()) {
         return {};
     }
@@ -57,6 +64,7 @@ std::expected<void, ParseError> validate_options(std::span<const std::byte> opti
     return {};
 }
 
+/// @brief 将八个布尔控制标志编码为 TCP 头中的一个字节。
 uint8_t encode_flags(TcpFlags flags) noexcept {
     return (flags.cwr ? 0x80 : 0) | (flags.ece ? 0x40 : 0) | (flags.urg ? 0x20 : 0) |
            (flags.ack ? 0x10 : 0) | (flags.psh ? 0x08 : 0) | (flags.rst ? 0x04 : 0) |
@@ -65,10 +73,12 @@ uint8_t encode_flags(TcpFlags flags) noexcept {
 
 } // namespace
 
+/// @brief 将空区间和 EOL 统一为同一个末尾迭代位置。
 TcpOptionIterator::TcpOptionIterator(std::span<const std::byte> remaining) noexcept
     : m_remaining(remaining.empty() || remaining.front() == std::byte{0} ?
                   std::span<const std::byte>{} : remaining) {}
 
+/// @brief 借用当前选项中类型和长度之后的数据；NOP 不含数据，不可解引用末尾。
 TcpOption TcpOptionIterator::operator*() const noexcept {
     const auto kind = static_cast<TcpOptionKind>(read_u8(m_remaining, 0));
     if (kind == TcpOptionKind::kNoOperation) {
@@ -77,24 +87,34 @@ TcpOption TcpOptionIterator::operator*() const noexcept {
     return {kind, m_remaining.subspan(2, read_u8(m_remaining, 1) - 2)};
 }
 
+/// @brief 将非末尾迭代器推进一个选项；NOP 占一字节，其他选项使用其长度字段。
 TcpOptionIterator& TcpOptionIterator::operator++() noexcept {
     const size_t length = m_remaining.front() == std::byte{1} ? 1 : read_u8(m_remaining, 1);
     *this = TcpOptionIterator{m_remaining.subspan(length)};
     return *this;
 }
 
+/// @brief 同时比较剩余区间的起点与长度，不比较字节内容。
 bool TcpOptionIterator::operator==(const TcpOptionIterator& other) const noexcept {
     return m_remaining.data() == other.m_remaining.data() && m_remaining.size() == other.m_remaining.size();
 }
 
+/// @brief 从 TCP 头的起始字段读取主机序源端口。
 uint16_t TcpView::source_port() const noexcept { return read_be16(m_bytes, 0); }
+/// @brief 从源端口之后读取主机序目的端口。
 uint16_t TcpView::destination_port() const noexcept { return read_be16(m_bytes, 2); }
+/// @brief 解码段起始序号，不解释 SYN 或 FIN 占用的序号空间。
 uint32_t TcpView::sequence() const noexcept { return read_be32(m_bytes, 4); }
+/// @brief 解码对端确认号，不判断确认是否有效。
 uint32_t TcpView::acknowledgement() const noexcept { return read_be32(m_bytes, 8); }
+/// @brief 返回解析时从数据偏移字段换算出的头部字节数。
 uint8_t TcpView::header_length() const noexcept { return m_header_length; }
+/// @brief 读取未做缩放的 16 位接收窗口字段。
 uint16_t TcpView::window() const noexcept { return read_be16(m_bytes, 14); }
+/// @brief 读取紧急指针字段，不根据 URG 位过滤。
 uint16_t TcpView::urgent_pointer() const noexcept { return read_be16(m_bytes, 18); }
 
+/// @brief 将控制字节拆成独立标志，不解释其组合含义。
 TcpFlags TcpView::flags() const noexcept {
     const auto flags = read_u8(m_bytes, 13);
     return {.fin = (flags & 1) != 0, .syn = (flags & 2) != 0, .rst = (flags & 4) != 0,
@@ -102,12 +122,15 @@ TcpFlags TcpView::flags() const noexcept {
             .ece = (flags & 64) != 0, .cwr = (flags & 128) != 0};
 }
 
+/// @brief 借用固定头末尾到已验证头部末尾之间的选项区。
 TcpOptionRange TcpView::options() const noexcept {
     return TcpOptionRange{m_bytes.first(m_header_length).subspan(kMinHeaderLength)};
 }
 
+/// @brief 借用 TCP 头之后的字节，排除选项和填充。
 std::span<const std::byte> TcpView::payload() const noexcept { return m_bytes.subspan(m_header_length); }
 
+/// @brief 按线路顺序遍历有效选项，返回首个匹配项的数据部分。
 std::span<const std::byte> TcpView::find_option(TcpOptionKind kind) const noexcept {
     for (const auto option : options()) {
         if (option.kind == kind) {
@@ -117,16 +140,19 @@ std::span<const std::byte> TcpView::find_option(TcpOptionKind kind) const noexce
     return {};
 }
 
+/// @brief 读取 MSS 选项中的 16 位载荷上限，不应用本端限制。
 std::optional<uint16_t> TcpView::maximum_segment_size() const noexcept {
     const auto data = find_option(TcpOptionKind::kMaximumSegmentSize);
     return data.empty() ? std::nullopt : std::optional{read_be16(data, 0)};
 }
 
+/// @brief 读出对端声明的窗口缩放值；未携带选项时不返回默认值。
 std::optional<uint8_t> TcpView::window_scale() const noexcept {
     const auto data = find_option(TcpOptionKind::kWindowScale);
     return data.empty() ? std::nullopt : std::optional{read_u8(data, 0)};
 }
 
+/// @brief 按选项类型判断是否允许 SACK，因为该选项没有数据字段。
 bool TcpView::sack_permitted() const noexcept {
     for (const auto option : options()) {
         if (option.kind == TcpOptionKind::kSackPermitted) {
@@ -136,6 +162,7 @@ bool TcpView::sack_permitted() const noexcept {
     return false;
 }
 
+/// @brief 优先从常见布局直接取时间戳，否则遍历选项查找 TSval 和 TSecr。
 std::optional<std::pair<uint32_t, uint32_t>> TcpView::timestamp() const noexcept {
     const auto raw = m_bytes.first(m_header_length).subspan(kMinHeaderLength);
     const size_t offset = timestamp_offset(raw);
@@ -143,6 +170,7 @@ std::optional<std::pair<uint32_t, uint32_t>> TcpView::timestamp() const noexcept
     return data.empty() ? std::nullopt : std::optional{std::pair{read_be32(data, 0), read_be32(data, 4)}};
 }
 
+/// @brief 按线路顺序解码最多四个 SACK 块，只写实际存在的块。
 size_t TcpView::sack_blocks(std::span<std::pair<uint32_t, uint32_t>, 4> out) const noexcept {
     const auto data = find_option(TcpOptionKind::kSack);
     const size_t count = data.size() / 8;
@@ -152,6 +180,7 @@ size_t TcpView::sack_blocks(std::span<std::pair<uint32_t, uint32_t>, 4> out) con
     return count;
 }
 
+/// @brief 校验段长度、数据偏移和选项边界，再按需结合 IPv4 伪首部校验整段。
 std::expected<TcpView, ParseError>
 parse_tcp(std::span<const std::byte> segment, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept {
@@ -178,6 +207,7 @@ parse_tcp(std::span<const std::byte> segment, std::span<const uint8_t, 4> source
     return TcpView{segment, header_length};
 }
 
+/// @brief 验证长度与选项后写入头部，再基于预置载荷生成校验和或卸载初值。
 std::expected<size_t, ParseError>
 write_tcp(std::span<std::byte> out, const TcpSpec& spec, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept {

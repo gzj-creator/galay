@@ -1,3 +1,6 @@
+/** @file module_prelude.hpp
+ *  @brief 在全局模块片段引入标准库和 DPDK 头文件，再导出 Galay 声明。
+ */
 #ifndef GALAY_DPDK_MODULE_PRELUDE_H
 #define GALAY_DPDK_MODULE_PRELUDE_H
 

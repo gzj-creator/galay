@@ -13,6 +13,10 @@
 
 namespace galay::dpdk::stack {
 
+/** @brief 队列线程的本地 IPv4 分发计数。
+ *  @details *_replied 统计应答成功进入 TX 批次，不代表 PMD 已接收；
+ *  *_delivered 统计处理器调用次数，不代表应用已接受报文。
+ */
 struct Ipv4RouterStats {
     uint64_t invalid_ethernet = 0;
     uint64_t invalid_arp = 0;
@@ -33,12 +37,15 @@ struct Ipv4RouterStats {
 };
 
 namespace detail {
+/// @brief 将 ARP 请求所在的 mbuf 原地改写为应答并提交到 TX 批次。
 std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
                                         Ipv4Address address, MacAddress mac);
+/// @brief 复用入站 mbuf 构造 ICMPv4 回显应答，保留标识、序号和载荷。
 std::expected<void, DpdkError> reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                          const IcmpEcho& echo);
 }
 
+/// @brief TCP 处理器契约：接收通过 IPv4 分发的报文，并在每轮轮询推进自身状态。
 template <typename Handler>
 concept TcpPacketHandler = requires(Handler& handler, QueueContext& context, Mbuf& packet, ArpResolver& arp,
                                     const Ipv4Ingress& ingress) {
@@ -46,20 +53,27 @@ concept TcpPacketHandler = requires(Handler& handler, QueueContext& context, Mbu
     { handler.on_tick(context, arp) } -> std::same_as<void>;
 };
 
+/// @brief 队列线程的本地 IPv4 入口；处理 ARP 和 ICMP echo，分发 UDP 和可选的 TCP。
 template <UdpHandler Handler, typename TcpHandler = void>
     requires (std::same_as<TcpHandler, void> || TcpPacketHandler<TcpHandler>)
 class Ipv4Router {
 public:
+    /** @brief 为本队列的本地 IP 和 MAC 初始化分发器及邻居表。
+     *  @note udp、非空 fanout 和非空 tcp 均由调用方持有且须比本对象活得更久。
+     *  tsc_hz 是队列时钟每秒的 TSC 周期数，用于邻居及待发报文的老化。
+     */
     Ipv4Router(Ipv4Address address, MacAddress mac, UdpEndpoint<Handler>& udp, uint64_t tsc_hz,
                ArpFanout* fanout = nullptr, TcpHandler* tcp = nullptr)
         : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout), m_tcp(tcp) {}
 
+    /// @brief 顺序处理本轮收到的连续帧；未交给应答或处理器的 mbuf 仍由调用方持有。
     void on_packets(QueueContext& context, std::span<Mbuf> packets) {
         for (auto& packet : packets) {
             dispatch(context, packet);
         }
     }
 
+    /// @brief 使用当前队列的 TSC 快照先推进 ARP，再推进可选 TCP 处理器。
     void on_tick(QueueContext& context, uint64_t) {
         m_arp.on_tick(context);
         if constexpr (!std::same_as<TcpHandler, void>) {
@@ -69,10 +83,13 @@ public:
         }
     }
 
+    /// @brief 借用本队列的累计分发计数，只能在所属队列线程访问。
     const Ipv4RouterStats& stats() const noexcept { return m_stats; }
+    /// @brief 借用本队列的邻居解析器，供应用发送本链路 IPv4 帧。
     ArpResolver& arp() noexcept { return m_arp; }
 
 private:
+    /// @brief 校验 ARP 的链路地址与目标，学习有效发送者并对本机请求产生应答。
     void handle_arp(QueueContext& context, Mbuf& packet, const EthernetView& ethernet) {
         constexpr MacAddress broadcast{255, 255, 255, 255, 255, 255};
         if (ethernet.destination() != m_mac && ethernet.destination() != broadcast) {
@@ -102,6 +119,7 @@ private:
         }
     }
 
+    /// @brief 分类单帧并更新统计，仅向协议处理器分发通过本机地址和 IPv4 分片检查的报文。
     void dispatch(QueueContext& context, Mbuf& packet) {
         const auto ethernet = parse_ethernet(packet.data());
         if (!ethernet) {
@@ -116,6 +134,7 @@ private:
             ++m_stats.filtered;
             return;
         }
+        // 只有 PMD 明确确认校验通过时，才跳过软件头校验。
         const auto ip_status = packet.ip_checksum();
         if (ip_status == ChecksumStatus::kBad) {
             ++m_stats.bad_checksum;

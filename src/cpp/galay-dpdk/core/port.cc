@@ -1,3 +1,6 @@
+/** @file port.cc
+ *  @brief 配置收发队列，并验证设备实际启用的对称 RSS 参数。
+ */
 #include "port.h"
 
 #include <algorithm>
@@ -13,18 +16,22 @@ constexpr uint64_t kRssTypes = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_TCP |
 
 } // namespace
 
+/// @brief 记录已完成配置的端口、队列数及卸载标志，不执行启动操作。
 Port::Port(const PortConfig& config, const Mempool& pool) noexcept
     : m_pool(&pool), m_id(config.port_id), m_queues(config.queue_count), m_rx_offloads(config.rx_offloads),
       m_tx_offloads(config.tx_offloads) {}
 
+/// @brief 转移端口清理责任和读回的 RSS 配置，源句柄不再停止或关闭设备。
 Port::Port(Port&& other) noexcept
     : m_pool(other.m_pool), m_id(other.m_id), m_queues(other.m_queues), m_rx_offloads(other.m_rx_offloads),
       m_tx_offloads(other.m_tx_offloads), m_configured(std::exchange(other.m_configured, false)),
       m_started(std::exchange(other.m_started, false)), m_rss_key(std::move(other.m_rss_key)),
       m_rss_reta(std::move(other.m_rss_reta)) {}
 
+/// @brief 尝试停止并关闭仍持有的端口，析构失败只作诊断报告。
 Port::~Port() { detail::report_cleanup_error(close()); }
 
+/// @brief 验证 PMD 能力后配置并启动收发队列；需要 RSS 时还要校验设备读回值。
 std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempool& pool) {
     if (!pool.m_pool || config.queue_count == 0 || config.rx_descriptors == 0 || config.tx_descriptors == 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
@@ -66,6 +73,7 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
         return std::unexpected(DpdkError{rss ? DpdkErrorCode::kRssConfigFailed : DpdkErrorCode::kPortConfigureFailed,
                                          -status});
     }
+    // 配置成功后立即交给 Port；后续队列设置或验证失败时由其析构清理。
     Port port{config, pool};
     auto rx_descriptors = config.rx_descriptors;
     auto tx_descriptors = config.tx_descriptors;
@@ -100,7 +108,9 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     return port;
 }
 
+/// @brief 读回哈希配置及完整 RETA，拒绝与所需配置不符或指向无效队列的结果。
 std::expected<void, DpdkError> Port::read_rss(uint16_t reta_size, std::span<const uint8_t> expected_key) {
+    // 软件选源端口使用读回值，而不是假定 PMD 已应用请求的哈希配置。
     m_rss_key.resize(expected_key.size());
     rte_eth_rss_conf hash{};
     hash.rss_key = m_rss_key.data();
@@ -130,6 +140,7 @@ std::expected<void, DpdkError> Port::read_rss(uint16_t reta_size, std::span<cons
     return {};
 }
 
+/// @brief 从 PMD 查询当前 MAC 地址，失败时保留底层错误号。
 std::expected<MacAddress, DpdkError> Port::mac_address() const noexcept {
     rte_ether_addr address{};
     if (const auto status = rte_eth_macaddr_get(m_id, &address); status < 0) {
@@ -138,6 +149,7 @@ std::expected<MacAddress, DpdkError> Port::mac_address() const noexcept {
     return std::to_array(address.addr_bytes);
 }
 
+/// @brief 按启动和配置状态依次停止、关闭端口，只在各步成功后清除对应状态。
 std::expected<void, DpdkError> Port::close() noexcept {
     if (m_started) {
         if (const auto status = rte_eth_dev_stop(m_id); status < 0) {

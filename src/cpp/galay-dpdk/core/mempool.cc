@@ -1,3 +1,6 @@
+/** @file mempool.cc
+ *  @brief 报文池生命周期、预留头部空间和分配边界检查。
+ */
 #include "mempool.h"
 
 #include <algorithm>
@@ -7,6 +10,7 @@
 
 namespace galay::dpdk {
 
+/// @brief 验证名称、容量和数据区配置，以默认或指定的数据区大小创建 DPDK 池。
 std::expected<Mempool, DpdkError> Mempool::create(const MempoolConfig& config) {
     if (config.name.empty() || config.capacity == 0 ||
         (config.data_room_size != 0 && config.data_room_size <= RTE_PKTMBUF_HEADROOM)) {
@@ -21,13 +25,17 @@ std::expected<Mempool, DpdkError> Mempool::create(const MempoolConfig& config) {
     return Mempool{pool};
 }
 
+/// @brief 将池指针和清理责任移入，源对象不再持有池。
 Mempool::Mempool(Mempool&& other) noexcept : m_pool(std::exchange(other.m_pool, nullptr)) {}
+/// @brief 尝试释放池；报文仍在使用时不释放，只报告清理失败。
 Mempool::~Mempool() { detail::report_cleanup_error(close()); }
 
+/// @brief 分配不绑定端口的报文，队列元数据置为默认值 0。
 std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length) const noexcept {
     return allocate(headroom, length, RTE_MBUF_PORT_INVALID, 0);
 }
 
+/// @brief 先接管分配出的 mbuf，再设置头部预留、初始数据长度及队列元数据。
 std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length,
                                                uint16_t port, uint16_t queue) const noexcept {
     if (!m_pool) {
@@ -50,8 +58,10 @@ std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length,
     return packet;
 }
 
+/// @brief 查询 DPDK 池的可用对象计数，没有池时返回 0。
 uint32_t Mempool::available() const noexcept { return m_pool ? rte_mempool_avail_count(m_pool) : 0; }
 
+/// @brief 仅在没有借出报文时释放池；若仍有引用，保留池以便稍后重试。
 std::expected<void, DpdkError> Mempool::close() noexcept {
     if (m_pool) {
         if (rte_mempool_in_use_count(m_pool) != 0) {

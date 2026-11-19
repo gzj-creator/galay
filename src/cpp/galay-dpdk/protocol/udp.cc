@@ -1,3 +1,6 @@
+/** @file udp.cc
+ *  @brief IPv4 UDP 长度和校验和验证，以及 UDP 头部构造。
+ */
 #include "udp.h"
 #include "../common/checksum.h"
 
@@ -5,11 +8,16 @@
 
 namespace galay::dpdk {
 
+/// @brief 从 UDP 头的第一个网络序字段读取源端口。
 uint16_t UdpView::source_port() const noexcept { return read_be16(m_bytes, 0); }
+/// @brief 从 UDP 头的第二个网络序字段读取目的端口。
 uint16_t UdpView::destination_port() const noexcept { return read_be16(m_bytes, 2); }
+/// @brief 使用已和线路长度字段核对过的范围大小返回总长度。
 uint16_t UdpView::length() const noexcept { return static_cast<uint16_t>(m_bytes.size()); }
+/// @brief 跳过固定的 8 字节头并借用剩余数据。
 std::span<const std::byte> UdpView::payload() const noexcept { return m_bytes.subspan(kHeaderLength); }
 
+/// @brief 要求长度字段恰好覆盖整个数据报，对非零校验和按需结合 IPv4 伪首部验证。
 std::expected<UdpView, ParseError>
 parse_udp(std::span<const std::byte> datagram, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept {
@@ -28,6 +36,7 @@ parse_udp(std::span<const std::byte> datagram, std::span<const uint8_t, 4> sourc
     return UdpView{datagram};
 }
 
+/// @brief 从目标范围得出长度，只写 UDP 头，并填入软件校验和或卸载所需的伪首部和。
 std::expected<uint16_t, ParseError>
 write_udp(std::span<std::byte> out, const UdpSpec& spec, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept {
@@ -43,6 +52,7 @@ write_udp(std::span<std::byte> out, const UdpSpec& spec, std::span<const uint8_t
                                           kIpProtocolUdp, length);
     const auto checksum = skip_checksum ? static_cast<uint16_t>(~internet_checksum_finish(pseudo)) :
                                           internet_checksum(out, pseudo);
+    // IPv4 UDP 的线路值 0 表示未提供校验和；软件计算得到 0 时改用等价的全 1。
     write_be16(out, 6, !skip_checksum && checksum == 0 ? 0xffff : checksum);
     return length;
 }
