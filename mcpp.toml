@@ -50,6 +50,21 @@ main = "test/cpp/config/t2_mcpp_full_import.cc"
 required_features = ["full"]
 cxxflags = ["-UNDEBUG"]
 
+[targets.test_dpdk_import]
+kind = "bin"
+main = "test/cpp/dpdk/t20_import_smoke.cc"
+required_features = ["dpdk"]
+
+[targets.example_dpdk_udp_echo_import]
+kind = "bin"
+main = "examples/cpp/dpdk/mcpp/e1_udp_echo.cc"
+required_features = ["dpdk-io"]
+
+[targets.example_dpdk_udp_server_import]
+kind = "bin"
+main = "examples/cpp/dpdk/mcpp/e2_udp_server.cc"
+required_features = ["dpdk-io"]
+
 [targets.test_redis_pool_initialize_move]
 kind = "bin"
 main = "test/cpp/redis/t26_pool_initialize_move.cc"
@@ -283,9 +298,8 @@ backend-kqueue = { defines = ["USE_KQUEUE"] }
 backend-io-uring = { defines = ["USE_IOURING"] }
 ws = ["websocket"]
 
-# One opt-in that mirrors a CMake build with every C++ module enabled.  SSL is
-# still explicit in ordinary builds so users can keep the dependency graph
-# small and choose plaintext-only protocol surfaces.
+# Enable the usual C++ modules together. DPDK remains a separate Linux-only
+# opt-in; ordinary builds can keep their dependency graph small.
 full = [
     "serde",
     "ssl",
@@ -299,6 +313,29 @@ full = [
     "rpc-etcd",
     "mcp",
     "tracing",
+]
+
+[features.dpdk]
+sources = [
+    "src/cpp/galay-dpdk/module/galay_dpdk.cppm",
+    "src/cpp/galay-dpdk/protocol/*.cc",
+    "src/cpp/galay-dpdk/stack/arp.cc",
+    "src/cpp/galay-dpdk/stack/icmp.cc",
+    "src/cpp/galay-dpdk/tcp/segment.cc",
+    "src/cpp/galay-dpdk/tcp/stack.cc",
+    "src/cpp/galay-dpdk/tcp/timer_wheel.cc",
+]
+
+[features.dpdk-io]
+implies = ["dpdk"]
+defines = ["GALAY_DPDK_HAS_IO=1"]
+sources = [
+    "src/cpp/galay-dpdk/common/error.cc",
+    "src/cpp/galay-dpdk/core/*.cc",
+    "src/cpp/galay-dpdk/stack/arp_resolver.cc",
+    "src/cpp/galay-dpdk/stack/ipv4_router.cc",
+    "src/cpp/galay-dpdk/tcp/endpoint.cc",
+    "src/cpp/galay-dpdk/tcp/rss.cc",
 ]
 
 # Kernel implementation and its C++23 module.  This is deliberately not a

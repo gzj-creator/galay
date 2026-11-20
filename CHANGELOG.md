@@ -17,6 +17,7 @@
 - 接入 DPDK EAL、端口与对称 RSS、mempool/mbuf 所有权和每核模板轮询；新增 `net_ring` 测试、UDP echo 示例、收发微基准及 C++23 模块接口。
 - 新增每队列 ARP 表与跨队列学习广播、ICMP echo、IPv4 单播过滤和 UDP 端口分发，支持不复制载荷的原地 UDP 应答。
 - 新增独立于 DPDK 的 IPv4 TCP 核心与每队列轮询端点，支持 NewReno、重传与乱序重组、窗口探测、半关闭、RX mbuf 引用和 RSS 源端口选择；增加虚拟链路故障注入及 Linux TAP 互通、长稳验证。
+- mcpp 新增 Linux `dpdk` 与 `dpdk-io` feature，分别启用无 DPDK 依赖的协议和 TCP 核心、以及通过 `pkg-config` 接入 DPDK 23.11 及以上版本的轮询收发；新增模块导入测试和 UDP ring 示例构建目标，默认及 `full` 构建仍不启用 DPDK。
 
 ### Docs
 

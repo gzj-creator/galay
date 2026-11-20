@@ -1,0 +1,84 @@
+/** @file build.mcpp
+ *  @brief 为 mcpp 的可选 DPDK 收发构建读取系统编译及链接参数。
+ */
+#include <cstdio>
+#include <string>
+#include <string_view>
+
+import mcpp;
+
+namespace {
+
+/// @brief 查询 pkg-config 并去除输出末尾的空白，失败时返回空字符串。
+std::string query_pkg_config(const char* arguments) {
+    const auto command = std::string{"pkg-config --print-errors "} + arguments;
+    auto* output = ::popen(command.c_str(), "r");
+    if (!output) {
+        std::perror("pkg-config");
+        return {};
+    }
+
+    std::string result;
+    char buffer[1024];
+    while (std::fgets(buffer, sizeof(buffer), output)) {
+        result += buffer;
+    }
+    const bool read_failed = std::ferror(output) != 0;
+    if (read_failed) {
+        std::perror("pkg-config output");
+    }
+    const int status = ::pclose(output);
+    if (status < 0) {
+        std::perror("pkg-config status");
+    }
+    const auto last = result.find_last_not_of(" \t\r\n");
+    if (status != 0 || read_failed || last == std::string::npos) {
+        return {};
+    }
+    result.resize(last + 1);
+    return result;
+}
+
+}
+
+/** @brief 校验 DPDK 的目标平台，仅在启用收发时探测并传递 DPDK 参数。
+ *  @details mcpp 仅向根包提供依赖图；仅在根包构建时为 ring 示例添加驱动库。
+ */
+int main() {
+    if (!mcpp::has_feature("dpdk")) {
+        return 0;
+    }
+    if (std::string_view{mcpp::target_os()} != "linux") {
+        return std::fputs("galay-dpdk requires a Linux target.\n", stderr) < 0 ? 2 : 1;
+    }
+    if (!mcpp::has_feature("dpdk-io")) {
+        return 0;
+    }
+
+    for (const auto* variable : {"PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"}) {
+        mcpp::rerun_if_env_changed(variable);
+    }
+    const auto cxxflags = query_pkg_config("--cflags 'libdpdk >= 23.11'");
+    const auto ldflags = cxxflags.empty() ? std::string{} : query_pkg_config("--libs libdpdk");
+    const auto lib_dir = ldflags.empty() ? std::string{} : query_pkg_config("--variable=libdir libdpdk");
+    if (lib_dir.empty()) {
+        return std::fputs("galay-dpdk IO requires libdpdk >= 23.11 via pkg-config. "
+                          "Install libdpdk-dev, set PKG_CONFIG_PATH, or use --features dpdk.\n", stderr) < 0 ? 2 : 1;
+    }
+    for (const auto* package : {"libdpdk", "libdpdk-libs"}) {
+        const auto pc_dir = query_pkg_config((std::string{"--variable=pcfiledir "} + package).c_str());
+        if (!pc_dir.empty()) {
+            mcpp::rerun_if_changed((pc_dir + "/" + package + ".pc").c_str());
+        }
+    }
+
+    mcpp::cxxflag(cxxflags.c_str());
+    mcpp::link_search(lib_dir.c_str());
+    mcpp::link_flag(ldflags.c_str());
+    mcpp::runtime_search_dir(lib_dir.c_str());
+    const bool build_examples = *mcpp::graph_file() != '\0';
+    if (build_examples) {
+        mcpp::link_flag("-lrte_net_ring -Wl,--push-state,--no-as-needed -lrte_mempool_ring -Wl,--pop-state");
+    }
+    return 0;
+}

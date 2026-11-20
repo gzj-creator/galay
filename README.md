@@ -100,6 +100,9 @@ mcpp build
 清单中的命名空间声明不等于发布；新机器使用 `9.0.0` 前，官方或自建索引必须
 提供该版本及可下载的包资源。
 
+在 Linux 上用 mcpp 构建 DPDK 时，`--features dpdk` 启用协议与 TCP 核心，
+`--features dpdk-io` 额外启用收发。安装要求和运行命令见 [DPDK 快速开始](docs/cpp/modules/dpdk/00-快速开始.md#使用-mcpp)。
+
 按需关闭部分构建：
 
 ```bash
