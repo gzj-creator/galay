@@ -18,10 +18,12 @@
 - 新增每队列 ARP 表与跨队列学习广播、ICMP echo、IPv4 单播过滤和 UDP 端口分发，支持不复制载荷的原地 UDP 应答。
 - 新增独立于 DPDK 的 IPv4 TCP 核心与每队列轮询端点，支持 NewReno、重传与乱序重组、窗口探测、半关闭、RX mbuf 引用和 RSS 源端口选择；增加虚拟链路故障注入及 Linux TAP 互通、长稳验证。
 - mcpp 新增 Linux `dpdk` 与 `dpdk-io` feature，分别启用无 DPDK 依赖的协议和 TCP 核心、以及通过 `pkg-config` 接入 DPDK 23.11 及以上版本的轮询收发；新增模块导入测试和 UDP ring 示例构建目标，默认及 `full` 构建仍不启用 DPDK。
+- 公开 `PollThread::bind()`，支持调用方自管 DPDK 轮询线程的 CPU 亲和性和 lcore 注册，由绑定线程负责恢复亲和性并清理自身注册；不接入 Galay 协程或 fd 后端。
 
 ### Docs
 
 - 补齐 `galay-dpdk` 的中文函数注释，覆盖公开与私有函数的声明和定义，以及局部回调；明确缓冲区所有权、调用前提和错误返回，不改变接口或运行行为。
+- 明确 DPDK 独立网络 I/O 的使用边界，归档协程接入提案与实验，记录 Linux 原生 TCP 经 TAP/veth 的长流、并发与弱网验收结果。
 
 ## [v9.0.0] - 2026-11-18
 

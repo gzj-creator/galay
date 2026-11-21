@@ -23,7 +23,8 @@ add_dpdk_test(t17_tcp_recovery)
 if(GALAY_DPDK_ENABLE_IO)
     find_package(Threads REQUIRED)
     foreach(scenario IN ITEMS t9_eal_lifecycle t10_mbuf_ownership t11_poll_loop_ring
-                              t12_handler_dispatch t13_port_rss_config t15_ipv4_router t18_tcp_ring)
+                              t12_handler_dispatch t13_port_rss_config t15_ipv4_router t18_tcp_ring
+                              t21_poll_thread)
         add_dpdk_test(${scenario})
         target_link_libraries(test_dpdk_${scenario} PRIVATE galay_dpdk_ring_fixture Threads::Threads)
     endforeach()

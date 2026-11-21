@@ -28,9 +28,12 @@
 | `Mempool::allocate(headroom, length)` / `QueueContext::allocate` | 返回拥有指定数据长度和至少所需 headroom 的 `Mbuf`，失败保留 errno 语义。 |
 | `Mbuf::prepend_span` / `adjust_head` / `trim` | 分别增加首部、移除首部、裁减尾部，越界返回错误。`release` / `adopt` 用于原始指针的所有权移交。 |
 | `QueueContext::send` / `flush` | `send` 成功接管 mbuf；队列满时拒绝但不移动对象，增加 `tx_rejected`。`flush` 归还 PMD 未接收的 mbuf，返回并累计 `tx_dropped`。 |
-| `PollLoop::poll_once` / `run` | 单轮返回 RX 个数及 TX 结果；`run` 忙轮询直到 `request_stop`。Handler 持久存活，`on_packets` 必需，`on_idle` 和 `on_tick` 可选。 |
+| `PollThread::bind(cpu)` / `close()` | `core/poll_thread.h` 或 `import galay.dpdk;`。EAL 启动后将当前线程绑到指定 Linux CPU，`-1` 选择当前亲和性掩码中的首个 CPU。按需注册非 EAL 线程，受 DPDK 的单进程限制；在原线程关闭时恢复亲和性，只注销自己注册的 lcore。 |
+| `PollLoop::poll_once` / `run` | 单轮返回 RX 个数及 TX 结果，不绑核。`run` 用 `PollThread` 绑核并在当前线程忙轮询直到 `request_stop`，不创建线程。Handler 持久存活，`on_packets` 必需，`on_idle` 和 `on_tick` 可选。 |
 
 资源错误使用 `DpdkError::code()` 与 `rte_errno_value()` 区分模块阶段和系统原因。需要检查收尾状态时显式调用 `close()`。
+
+生效的 `PollThread` 句柄必须在绑定线程退出或 EAL 关闭前由原线程清理，且不支持并发访问。异线程调用 `close()` 返回 `kParamInvalid`，不会更改亲和性或 lcore 注册。`run()` 已管理整个绑定周期，自行绑定用于 `poll_once()` 或直接操作队列。
 
 ## ARP、ICMP、UDP 分发
 

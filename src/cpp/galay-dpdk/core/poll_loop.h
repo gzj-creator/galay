@@ -7,39 +7,15 @@
 #ifndef GALAY_DPDK_CORE_POLL_LOOP_H
 #define GALAY_DPDK_CORE_POLL_LOOP_H
 
+#include "poll_thread.h"
 #include "queue_context.h"
 
 #include <atomic>
 #include <concepts>
 #include <rte_cycles.h>
 #include <rte_pause.h>
-#include <rte_thread.h>
 
 namespace galay::dpdk {
-namespace detail {
-
-/// @brief 管理当前轮询线程的亲和性，并在需要时为其注册 DPDK lcore。
-class PollThread {
-public:
-    /// @brief 绑定当前线程到指定 CPU；-1 选择当前亲和性掩码中的首个 CPU。
-    static std::expected<PollThread, DpdkError> bind(int cpu) noexcept;
-    /// @brief 转移回滚线程设置的责任，移动后仍须在原线程上清理。
-    PollThread(PollThread&& other) noexcept;
-    /// @brief 在原线程回滚尚未清理的设置，失败时只作诊断报告。
-    ~PollThread();
-    /// @brief 在原线程注销本对象注册的 lcore，并还原其原有亲和性。
-    std::expected<void, DpdkError> close() noexcept;
-
-private:
-    /// @brief 保存修改前的 CPU 亲和性，此时尚未绑定或注册线程。
-    explicit PollThread(rte_cpuset_t affinity) noexcept : m_previous(affinity) {}
-
-    rte_cpuset_t m_previous;
-    bool m_bound = false;
-    bool m_registered = false;
-};
-
-} // namespace detail
 
 /// @brief 收到非空 RX 批次时调用 on_packets；可移走要保留的 Mbuf，但不可保留批次数组视图。
 template <typename Handler>
@@ -77,7 +53,7 @@ public:
         if (m_config.rx_burst == 0 || m_config.rx_burst > kMaxBurst) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid});
         }
-        auto thread = detail::PollThread::bind(m_config.cpu);
+        auto thread = PollThread::bind(m_config.cpu);
         if (!thread) {
             return std::unexpected(thread.error());
         }

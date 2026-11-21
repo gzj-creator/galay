@@ -26,6 +26,7 @@ export extern "C++" {
 #include "../core/mempool.h"
 #include "../core/port.h"
 #include "../core/queue_context.h"
+#include "../core/poll_thread.h"
 #include "../core/poll_loop.h"
 #include "../stack/ipv4_router.h"
 #include "../tcp/endpoint.h"

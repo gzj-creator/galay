@@ -107,8 +107,12 @@ int run_udp_echo(Handler& handler) {
     const auto inject = inject_udp(*peer, payload);
     if (!inject) { return example_error(inject.error()); }
     if (peer->flush().sent != 1) { return 1; }
+    auto binding = PollThread::bind();
+    if (!binding) { return example_error(binding.error()); }
     PollLoop loop{handler, *local};
     if (loop.poll_once().tx.sent != 1) { return 1; }
+    const auto closed = binding->close();
+    if (!closed) { return example_error(closed.error()); }
     std::array<Mbuf, 1> received{};
     if (peer->receive(received) != 1 || !verify_echo(received.front(), payload)) { return 1; }
     return std::puts("UDP echo: 4 bytes verified") < 0 ? 1 : 0;
