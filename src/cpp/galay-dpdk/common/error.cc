@@ -9,22 +9,37 @@
 namespace galay::dpdk {
 namespace {
 
-/// @brief 查找 Galay 错误码对应的固定文本，未知枚举值使用通用描述。
 const char* error_name(DpdkErrorCode code) noexcept {
-    constexpr const char* names[]{
-        "EAL initialization failed", "EAL cleanup failed", "port not found", "port configuration failed",
-        "port start failed", "port stop failed", "port close failed", "queue setup failed",
-        "mempool creation failed", "mempool still in use", "symmetric RSS configuration failed",
-        "thread registration failed", "CPU affinity failed", "mbuf allocation failed", "mbuf bounds exceeded",
-        "TX queue full", "requested offload not supported", "invalid DPDK parameter",
-    };
-    const auto index = static_cast<uint8_t>(code);
-    return index < sizeof(names) / sizeof(names[0]) ? names[index] : "unknown DPDK error";
+    switch (code) {
+    case DpdkErrorCode::kEalInitFailed: return "EAL initialization failed";
+    case DpdkErrorCode::kEalCleanupFailed: return "EAL cleanup failed";
+    case DpdkErrorCode::kPortNotFound: return "port not found";
+    case DpdkErrorCode::kPortConfigureFailed: return "port configuration failed";
+    case DpdkErrorCode::kPortStartFailed: return "port start failed";
+    case DpdkErrorCode::kPortStopFailed: return "port stop failed";
+    case DpdkErrorCode::kPortCloseFailed: return "port close failed";
+    case DpdkErrorCode::kQueueSetupFailed: return "queue setup failed";
+    case DpdkErrorCode::kMempoolCreateFailed: return "mempool creation failed";
+    case DpdkErrorCode::kMempoolInUse: return "mempool still in use";
+    case DpdkErrorCode::kRssConfigFailed: return "RSS configuration failed";
+    case DpdkErrorCode::kThreadRegisterFailed: return "thread registration failed";
+    case DpdkErrorCode::kAffinitySetFailed: return "CPU affinity failed";
+    case DpdkErrorCode::kMbufAllocFailed: return "mbuf allocation failed";
+    case DpdkErrorCode::kMbufBounds: return "mbuf bounds exceeded";
+    case DpdkErrorCode::kTxQueueFull: return "TX queue full";
+    case DpdkErrorCode::kUnsupportedOffload: return "requested offload not supported";
+    case DpdkErrorCode::kParamInvalid: return "invalid DPDK parameter";
+    case DpdkErrorCode::kRingCreateFailed: return "ring creation failed";
+    case DpdkErrorCode::kWrongThread: return "operation requires the owner thread";
+    case DpdkErrorCode::kSourcePortUnavailable: return "no matching source port available";
+    case DpdkErrorCode::kArpPendingFull: return "ARP pending queue full";
+    case DpdkErrorCode::kPacketEncodeFailed: return "packet encoding failed";
+    }
+    return "unknown DPDK error";
 }
 
 } // namespace
 
-/// @brief 生成面向诊断的错误文本；有 DPDK 错误号时附加其描述。
 std::string DpdkError::message() const {
     std::string result = error_name(m_code);
     if (m_errno != 0) {
@@ -34,7 +49,6 @@ std::string DpdkError::message() const {
     return result;
 }
 
-/// @brief 仅在清理失败时向标准错误输出 Galay 错误名和底层错误号。
 void detail::report_cleanup_error(std::expected<void, DpdkError> result) noexcept {
     if (!result) {
         // 析构路径无返回通道，标准错误不可用时也无法上报。

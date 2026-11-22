@@ -9,12 +9,14 @@ namespace fixture = dpdk::test;
 
 int main() {
     auto server = tcp::TcpStack::create(fixture::tcp_config(), 100);
-    auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp), 100);
+    auto client_config = fixture::tcp_config(fixture::kClientIp);
+    client_config.max_connections = 1;
+    auto client = tcp::TcpStack::create(client_config, 100);
     CHECK(server && client && !tcp::TcpStack::create({}));
     fixture::Connection link{*client, *server};
     CHECK(link.open());
-    const auto& client_id = link.client_id;
-    const auto& server_id = link.server_id;
+    const auto client_id = link.client_id;
+    const auto server_id = link.server_id;
     auto established = server->connection_info(server_id);
     CHECK(established && established->state == tcp::TcpState::kEstablished && established->sack && established->timestamps);
     CHECK(established->send_window > 65535 && established->receive_window == 262144);
@@ -85,11 +87,50 @@ int main() {
     CHECK(link.from_client.events[1].type == tcp::TcpEventType::kPeerClosed);
     fixture::transfer(link.from_client, *server);
     CHECK(server->connection_count() == 0);
+    CHECK(!client->connect(fixture::kServerIp, fixture::kServerPort, fixture::kClientPort));
     client->advance(120);
     client->input(fixture::flip(fin));
     client->advance(159);
     CHECK(client->connection_count() == 1);
-    client->advance(160);
-    CHECK(client->connection_count() == 0 && !client->connection_info(client_id));
+
+    client->drain(link.from_client);
+    server->drain(link.from_server);
+    link.clear();
+    server->advance(159);
+    CHECK(server->unlisten(fixture::kServerPort) && link.open(fixture::kClientPort + 1));
+    const auto blocked = client->connect(fixture::kServerIp, fixture::kServerPort, fixture::kClientPort + 2);
+    CHECK(!blocked && blocked.error() == tcp::TcpErrorCode::kCapacity);
+    CHECK(client->shutdown_write(link.client_id));
+    client->drain(link.from_client);
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    CHECK(server->shutdown_write(link.server_id));
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    client->drain(link.from_client);
+    CHECK(client->connection_count() == 1 && !client->connection_info(client_id));
+    CHECK(client->connection_info(link.client_id)->state == tcp::TcpState::kTimeWait);
+    CHECK(std::ranges::any_of(link.from_client.events, [&](const auto& event) {
+        return event.connection == client_id && event.type == tcp::TcpEventType::kClosed;
+    }));
+    client->advance(198);
+    CHECK(client->connection_count() == 1);
+    client->advance(199);
+    CHECK(client->connection_count() == 0 && !client->connection_info(link.client_id));
+
+    auto half_open = tcp::TcpStack::create(fixture::tcp_config());
+    CHECK(half_open && half_open->listen({.port = fixture::kServerPort, .backlog = 1}));
+    tcp::TcpSegment syn{.flow = server_id.flow, .sequence = 123, .flags = {.syn = true}};
+    half_open->input(syn);
+    ++syn.flow.remote_port;
+    half_open->input(syn);
+    CHECK(half_open->connection_count() == 1);
+    half_open->advance(139);
+    CHECK(half_open->connection_count() == 1);
+    half_open->advance(140);
+    CHECK(half_open->connection_count() == 0);
+    half_open->input(syn);
+    CHECK(half_open->connection_count() == 1);
     return 0;
 }

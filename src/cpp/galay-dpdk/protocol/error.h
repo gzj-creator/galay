@@ -32,14 +32,21 @@ public:
     constexpr uint32_t detail() const noexcept { return m_detail; }
     /// @brief 返回静态诊断文本，不拼接数值详情。
     std::string_view message() const noexcept {
-        constexpr std::string_view messages[]{
-            "truncated packet", "unsupported EtherType", "unsupported IP protocol", "invalid IPv4 version",
-            "invalid IPv4 header length", "invalid IPv4 total length", "invalid UDP length",
-            "invalid TCP data offset", "invalid TCP option length", "invalid checksum", "invalid ARP header",
-            "invalid ICMP echo header",
-        };
-        const auto index = static_cast<uint8_t>(m_code);
-        return index < sizeof(messages) / sizeof(messages[0]) ? messages[index] : "unknown parse error";
+        switch (m_code) {
+        case ParseErrorCode::kTruncated: return "truncated packet";
+        case ParseErrorCode::kUnsupportedEtherType: return "unsupported EtherType";
+        case ParseErrorCode::kUnsupportedIpProtocol: return "unsupported IP protocol";
+        case ParseErrorCode::kBadVersion: return "invalid IPv4 version";
+        case ParseErrorCode::kBadIhl: return "invalid IPv4 header length";
+        case ParseErrorCode::kBadTotalLength: return "invalid IPv4 total length";
+        case ParseErrorCode::kBadUdpLength: return "invalid UDP length";
+        case ParseErrorCode::kBadTcpDataOffset: return "invalid TCP data offset";
+        case ParseErrorCode::kBadOptionLength: return "invalid TCP option length";
+        case ParseErrorCode::kBadChecksum: return "invalid checksum";
+        case ParseErrorCode::kBadArpHeader: return "invalid ARP header";
+        case ParseErrorCode::kBadIcmpHeader: return "invalid ICMP echo header";
+        }
+        return "unknown parse error";
     }
 
 private:

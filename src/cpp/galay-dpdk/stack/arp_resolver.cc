@@ -29,7 +29,7 @@ std::expected<ArpFanout, DpdkError> ArpFanout::create(const std::string& name, u
         const auto ring_name = name + "_" + std::to_string(worker);
         auto* ring = rte_ring_create_elem(ring_name.c_str(), sizeof(ArpUpdate), 256, SOCKET_ID_ANY, RING_F_SC_DEQ);
         if (!ring) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kQueueSetupFailed, rte_errno});
+            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
         }
         fanout.m_rings.push_back(ring);
     }
@@ -97,9 +97,9 @@ std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, Ipv4A
         return std::unexpected(request.error());
     }
     auto frame = request->data();
-    if (write_ethernet(frame, kBroadcast, m_mac, kEtherTypeArp) != EthernetView::kHeaderLength ||
+    if (!write_ethernet(frame, kBroadcast, m_mac, kEtherTypeArp) ||
         !write_arp(frame.subspan(EthernetView::kHeaderLength), {ArpOperation::kRequest, m_mac, m_ip, {}, ip})) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return context.send(std::move(*request));
 }
@@ -114,7 +114,7 @@ std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, Ipv4
         return send_resolved(context, *mac, std::move(packet));
     }
     if (m_pending.size() == kMaxPending) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kTxQueueFull, ENOBUFS});
+        return std::unexpected(DpdkError{DpdkErrorCode::kArpPendingFull, ENOBUFS});
     }
     // 同一下一跳有报文待发时，后续报文复用已发起的解析请求。
     if (std::ranges::none_of(m_pending, [next_hop](const Pending& entry) { return entry.address == next_hop; })) {

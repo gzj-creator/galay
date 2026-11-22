@@ -19,6 +19,7 @@ enum class DpdkErrorCode : uint8_t {
     kPortStopFailed, kPortCloseFailed, kQueueSetupFailed, kMempoolCreateFailed, kMempoolInUse,
     kRssConfigFailed, kThreadRegisterFailed, kAffinitySetFailed, kMbufAllocFailed, kMbufBounds,
     kTxQueueFull, kUnsupportedOffload, kParamInvalid,
+    kRingCreateFailed, kWrongThread, kSourcePortUnavailable, kArpPendingFull, kPacketEncodeFailed,
 };
 
 /// @brief 保留模块错误分类与底层原始错误号，便于程序处理和诊断。

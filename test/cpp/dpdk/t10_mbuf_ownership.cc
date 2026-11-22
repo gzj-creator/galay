@@ -24,7 +24,7 @@ int main() {
         CHECK(!moved.adjust_head(9) && !moved.prepend_span(201) && !moved.trim(9));
         CHECK(moved.trim(1) && moved.data().size() == 7);
         auto* raw = moved.release();
-        CHECK(raw && !moved && pool->available() == 62);
+        CHECK(raw && !moved && pool->available() == 62 && raw->pool->cache_size == 15);
         raw->ol_flags = RTE_MBUF_F_RX_IP_CKSUM_NONE | RTE_MBUF_F_RX_L4_CKSUM_BAD;
         auto adopted = dpdk::Mbuf::adopt(raw, 9);
         CHECK(adopted && adopted.queue() == 9 && adopted.data().front() == std::byte{42});

@@ -48,7 +48,9 @@ int recovery() {
     link.clear();
 
     CHECK(client->send(link.client_id, std::span{data}.first(3)) == 3);
+    CHECK(client->send(link.client_id, std::span{data}.subspan(3, 3)) == 3);
     client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 2);
     const auto initial = link.from_client.segments[0].sequence;
     link.clear();
     client->advance(119);
@@ -59,12 +61,119 @@ int recovery() {
     CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == initial);
     CHECK(client->connection_info(link.client_id)->retransmission_timeout_ms == 40);
     CHECK(client->connection_info(link.client_id)->congestion_window == mss);
+    link.clear();
+    client->advance(159);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.empty());
+    client->advance(160);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == initial);
+    CHECK(client->connection_info(link.client_id)->retransmission_timeout_ms == 80);
+    server->advance(160);
+    fixture::transfer(link.from_client, *server);
+    server->advance(164);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == initial + 3);
     CHECK(client->reset(link.client_id));
     client->drain(link.from_client);
     fixture::transfer(link.from_client, *server);
     server->drain(link.from_server);
     CHECK(server->connection_count() == 0 && !link.from_server.events.empty() &&
           link.from_server.events.back().error == tcp::TcpErrorCode::kReset);
+    return 0;
+}
+
+int rto_configuration() {
+    tcp::TcpConfig config{.address = fixture::kClientIp, .isn_secret = {1, 2}};
+    auto client = tcp::TcpStack::create(config);
+    CHECK(client);
+    const auto id = client->connect(fixture::kServerIp, fixture::kServerPort, fixture::kClientPort);
+    CHECK(id && client->connection_info(*id)->retransmission_timeout_ms == 1000);
+    for (const auto invalid : {0u, config.initial_rto_ms + 1}) {
+        config.min_rto_ms = invalid;
+        const auto result = tcp::TcpStack::create(config);
+        CHECK(!result && result.error() == tcp::TcpErrorCode::kInvalidConfig);
+    }
+    return 0;
+}
+
+int timeout_recovery(bool timestamps, size_t delivered_segments, std::optional<uint32_t> minimum_rto = {}) {
+    constexpr uint64_t start = 100;
+    constexpr size_t initial_segments = 10;
+    auto server_config = fixture::tcp_config();
+    tcp::TcpConfig client_config{.address = fixture::kClientIp, .isn_secret = server_config.isn_secret,
+                                 .timestamps = timestamps, .nagle = false};
+    if (minimum_rto) {
+        client_config.min_rto_ms = *minimum_rto;
+    }
+    server_config.mtu = client_config.mtu;
+    server_config.timestamps = timestamps;
+    server_config.delayed_ack_ms = 0;
+    auto server = tcp::TcpStack::create(server_config, start);
+    auto client = tcp::TcpStack::create(client_config, start);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    const size_t mss = timestamps ? 1448 : 1460;
+    std::vector<std::byte> data(mss * (initial_segments + 1));
+    for (size_t index = 0; index < data.size(); ++index) { data[index] = static_cast<std::byte>(index % 251); }
+    size_t received = 0;
+    const auto exchange_segments = [&] {
+        fixture::transfer(link.from_client, *server);
+        server->drain(link.from_server);
+        for (const auto& event : link.from_server.events) {
+            CHECK(event.type == tcp::TcpEventType::kData && received + event.data.size() <= data.size());
+            CHECK(std::ranges::equal(event.data.bytes(), std::span{data}.subspan(received, event.data.size())));
+            received += event.data.size();
+        }
+        link.from_server.events.clear();
+        fixture::transfer(link.from_server, *client);
+        return 0;
+    };
+
+    const auto initial = std::span{data}.first(mss * initial_segments);
+    CHECK(client->send(link.client_id, initial) == initial.size());
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == initial_segments);
+    link.from_client.segments.resize(delivered_segments);
+    CHECK(exchange_segments() == 0 && received == mss * delivered_segments);
+
+    const auto base_rto = client->connection_info(link.client_id)->retransmission_timeout_ms;
+    CHECK(base_rto == minimum_rto.value_or(200));
+    const auto deadline = start + base_rto;
+    client->advance(deadline - 1);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.empty());
+    client->advance(deadline);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments.front().payload.size() == mss);
+    CHECK(client->connection_info(link.client_id)->retransmission_timeout_ms == 2 * base_rto);
+    CHECK(client->send(link.client_id, std::span{data}.last(mss)) == mss);
+
+    for (uint64_t now = deadline; now <= deadline + initial_segments && received < data.size(); ++now) {
+        client->advance(now);
+        server->advance(now);
+        client->drain(link.from_client);
+        const auto info = client->connection_info(link.client_id);
+        CHECK(info);
+        size_t offset = received;
+        for (const auto& segment : link.from_client.segments) {
+            CHECK(segment.sequence == link.client_next + static_cast<uint32_t>(offset));
+            offset += segment.payload.size();
+        }
+        CHECK(offset - received <= std::min(info->congestion_window, info->send_window));
+        CHECK(exchange_segments() == 0);
+        if (now == deadline) {
+            const auto resumed = client->connection_info(link.client_id);
+            CHECK(resumed && resumed->retransmission_timeout_ms == base_rto);
+        }
+    }
+    CHECK(received == data.size());
+    const auto info = client->connection_info(link.client_id);
+    CHECK(info && info->send_buffered == 0);
     return 0;
 }
 
@@ -170,5 +279,7 @@ int nagle_and_backpressure() {
 }
 
 int main() {
-    return recovery() || zero_window() || keepalive() || nagle_and_backpressure();
+    return recovery() || rto_configuration() || timeout_recovery(false, 0) || timeout_recovery(true, 0) ||
+           timeout_recovery(false, 5, 20) || timeout_recovery(true, 5, 20) || zero_window() ||
+           keepalive() || nagle_and_backpressure();
 }

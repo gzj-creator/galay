@@ -38,16 +38,15 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
         return std::unexpected(trimmed.error());
     }
     frame = packet.data();
-    if (write_ethernet(frame, ingress.source_mac, ingress.destination_mac, kEtherTypeIpv4) != ethernet_size ||
+    if (!write_ethernet(frame, ingress.source_mac, ingress.destination_mac, kEtherTypeIpv4) ||
         !write_ipv4(frame.subspan(ethernet_size), spec, offload_ip)) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return frame.subspan(prefix);
 }
 
 } // namespace
 
-/// @brief 保留 UDP 载荷，交换端口，并按队列能力设置校验和及卸载后排入 TX 批次。
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     const auto source = datagram.ingress.ip.destination();
@@ -60,7 +59,7 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
         return std::unexpected(transport.error());
     }
     if (!write_udp(*transport, spec, source, destination, offload_udp)) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     const uint64_t flags = (offload_ip || offload_udp ? RTE_MBUF_F_TX_IPV4 : 0) |
                            (offload_ip ? RTE_MBUF_F_TX_IP_CKSUM : 0) |
@@ -69,20 +68,18 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     return context.send(std::move(packet));
 }
 
-/// @brief 将原 mbuf 改为发给 ARP 请求者的单播应答，清除 TX 卸载设置。
 std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
                                                 Ipv4Address address, MacAddress mac) {
     auto frame = packet.data();
-    if (write_ethernet(frame, request.sender_mac, mac, kEtherTypeArp) != EthernetView::kHeaderLength ||
+    if (!write_ethernet(frame, request.sender_mac, mac, kEtherTypeArp) ||
         !write_arp(frame.subspan(EthernetView::kHeaderLength),
                    {ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     packet.set_tx_offload(0, 0, 0);
     return context.send(std::move(packet));
 }
 
-/// @brief 原地构造回显应答，使用软件计算 IPv4 和 ICMP 校验和后排入 TX 批次。
 std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                                  const IcmpEcho& echo) {
     auto transport = prepare_reply(packet, ingress, false);
@@ -90,7 +87,7 @@ std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& p
         return std::unexpected(transport.error());
     }
     if (!write_icmp_echo(*transport, IcmpEchoType::kReply, echo.identifier, echo.sequence)) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     packet.set_tx_offload(0, 0, 0);
     return context.send(std::move(packet));

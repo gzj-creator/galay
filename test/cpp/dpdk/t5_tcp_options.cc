@@ -36,6 +36,11 @@ int main() {
     CHECK(dpdk::write_tcp(std::span{packet}.first(32), spec, address, address, true));
     CHECK(dpdk::parse_tcp(std::span{packet}.first(32), address, address, true)->timestamp() ==
           std::pair<uint32_t, uint32_t>{5, 6});
+    const std::array<uint8_t, 12> timestamp_with_eol{8, 10, 0, 0, 0, 5, 0, 0, 0, 6, 0, 0};
+    spec.options = std::as_bytes(std::span{timestamp_with_eol});
+    CHECK(dpdk::write_tcp(std::span{packet}.first(32), spec, address, address, true));
+    CHECK(dpdk::parse_tcp(std::span{packet}.first(32), address, address, true)->timestamp() ==
+          std::pair<uint32_t, uint32_t>{5, 6});
     const std::array<uint8_t, 8> unknown{76, 3, 0, 1, 0, 8, 0, 0};
     spec.options = std::as_bytes(std::span{unknown});
     CHECK(dpdk::write_tcp(std::span{packet}.first(28), spec, address, address, true));

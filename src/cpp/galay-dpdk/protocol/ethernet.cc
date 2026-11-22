@@ -36,11 +36,11 @@ std::expected<EthernetView, ParseError> parse_ethernet(std::span<const std::byte
     return EthernetView{frame};
 }
 
-/// @brief 仅覆盖固定帧头；空间不足时不写入并返回 0。
-size_t write_ethernet(std::span<std::byte> out, std::span<const uint8_t, 6> destination,
-                      std::span<const uint8_t, 6> source, uint16_t ether_type) noexcept {
+std::expected<size_t, ParseError>
+write_ethernet(std::span<std::byte> out, std::span<const uint8_t, 6> destination,
+               std::span<const uint8_t, 6> source, uint16_t ether_type) noexcept {
     if (out.size() < EthernetView::kHeaderLength) {
-        return 0;
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(out.size())});
     }
     write_octets(out, 0, destination);
     write_octets(out, 6, source);

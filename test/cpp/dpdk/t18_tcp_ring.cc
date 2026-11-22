@@ -13,10 +13,6 @@ namespace stack = dpdk::stack;
 namespace tcp = dpdk::tcp;
 namespace fixture = dpdk::test;
 
-struct NoUdp {
-    void on_udp(dpdk::QueueContext&, dpdk::Mbuf&, const stack::UdpDatagram&) {}
-};
-
 struct Application {
     std::optional<tcp::ConnectionId> id;
     std::vector<std::byte> received;
@@ -106,7 +102,18 @@ int main() {
     CHECK(client && server && server->listen({.port = fixture::kServerPort}));
     const auto port = tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 1);
     CHECK(port && *port == 49153 && !tcp::select_source_port(*client, *client_port, 1, fixture::kServerIp, fixture::kServerPort, 0));
-    const auto key = dpdk::PortConfig{}.rss_key;
+    const std::array<uint8_t, 16> reference_key{
+        0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0};
+    std::array<uint16_t, 512> reference_reta;
+    for (uint16_t index = 0; index < reference_reta.size(); ++index) {
+        reference_reta[index] = index;
+    }
+    CHECK(tcp::rss_queue({{66, 9, 149, 187}, {161, 142, 100, 80}, 2794, 1766},
+                         reference_key, reference_reta) == (0x51ccc178 & 511));
+    auto key = reference_key;
+    for (size_t index = 0; index < key.size(); ++index) {
+        key[index] = reference_key[index % 2];
+    }
     const std::array<uint16_t, 8> reta{0, 1, 2, 3, 0, 1, 2, 3};
     const auto forward = tcp::rss_queue({fixture::kClientIp, fixture::kServerIp, *port, fixture::kServerPort}, key, reta);
     const auto reverse = tcp::rss_queue({fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, *port}, key, reta);
@@ -118,28 +125,39 @@ int main() {
     const auto hz = rte_get_tsc_hz();
     Application client_app;
     Application server_app;
-    tcp::TcpEndpoint client_endpoint{*client, client_mac, client_app, hz};
-    tcp::TcpEndpoint server_endpoint{*server, server_mac, server_app, hz};
-    stack::UdpEndpoint<NoUdp> client_udp;
-    stack::UdpEndpoint<NoUdp> server_udp;
-    stack::Ipv4Router client_router{fixture::kClientIp, client_mac, client_udp, hz, nullptr, &client_endpoint};
-    stack::Ipv4Router server_router{fixture::kServerIp, server_mac, server_udp, hz, nullptr, &server_endpoint};
+    tcp::TcpEndpoint client_endpoint{*client_context, *client, client_mac, client_app, hz};
+    tcp::TcpEndpoint server_endpoint{*server_context, *server, server_mac, server_app, hz};
+    stack::Ipv4Router client_router{client_endpoint};
+    stack::Ipv4Router server_router{server_endpoint};
     LinkFaults faults{server_router, server_app};
     dpdk::PollLoop client_loop{client_router, *client_context};
     dpdk::PollLoop server_loop{faults, *server_context};
     const auto progress = [&](auto finished) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (!finished() && std::chrono::steady_clock::now() < deadline) {
-            if (client_loop.poll_once().tx.dropped || server_loop.poll_once().tx.dropped) { return false; }
+            if (client_loop.poll_once().tx.pending || server_loop.poll_once().tx.pending) { return false; }
         }
         return finished();
     };
-    const auto connection = client_endpoint.connect(*client_port, 0, fixture::kServerIp, fixture::kServerPort, 1);
+    const auto connection = client_endpoint.connect(fixture::kServerIp, fixture::kServerPort, 1);
     CHECK(connection && progress([&] { return client_app.id && server_app.id; }));
+    const auto used = tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort,
+                                              0, {*port, *port});
+    CHECK(!used && used.error().code() == dpdk::DpdkErrorCode::kSourcePortUnavailable);
     constexpr size_t mss = 524;
     std::array<std::byte, mss * 4> data;
     for (size_t index = 0; index < data.size(); ++index) { data[index] = static_cast<std::byte>(index % 251); }
     CHECK(client->send(*connection, data) == data.size());
+    {
+        std::vector<dpdk::Mbuf> held;
+        for (auto packet = client_context->allocate(0, 1); packet; packet = client_context->allocate(0, 1)) {
+            held.push_back(std::move(*packet));
+        }
+        CHECK(pool->available() == 0);
+        CHECK(client_loop.poll_once().tx.sent == 0);
+        CHECK(client_context->stats().allocation_failures > 0);
+    }
+    CHECK(client_loop.poll_once().tx.sent == 4);
     CHECK(progress([&] { return server_app.received.size() == data.size(); }));
     CHECK(std::ranges::equal(server_app.received, data) && server_app.zero_copy);
     CHECK(faults.payloads == 5 && faults.retransmissions == 1 && faults.ticks_elapsed == 2);

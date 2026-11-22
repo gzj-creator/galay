@@ -21,7 +21,7 @@ struct Echo {
 int main() {
     auto eal = dpdk::Eal::init(dpdk::example::ring_eal_config());
     CHECK(eal);
-    auto pool = dpdk::Mempool::create({.capacity = 127});
+    auto pool = dpdk::Mempool::create({.capacity = 127, .cache_size = 0});
     CHECK(pool);
     auto rings = dpdk::example::RingPair::create(8);
     CHECK(rings);
@@ -46,10 +46,11 @@ int main() {
         CHECK(!full && full.error().code() == dpdk::DpdkErrorCode::kTxQueueFull && *packet);
     }
     const auto injected = peer->flush();
-    CHECK(injected.sent == 7 && injected.dropped == 1 && peer->stats().tx_rejected == 1);
-    CHECK(peer->stats().tx_dropped == 1);
+    CHECK(injected.sent == 7 && injected.pending == 1 && peer->stats().tx_rejected == 1);
+    const auto blocked = peer->flush();
+    CHECK(blocked.sent == 0 && blocked.pending == 1);
     const auto iter = loop.poll_once();
-    CHECK(iter.received == 7 && iter.tx.sent == 7 && iter.tx.dropped == 0 && handler.errors == 0);
+    CHECK(iter.received == 7 && iter.tx.sent == 7 && iter.tx.pending == 0 && handler.errors == 0);
     CHECK(context->stats().rx_packets == 7 && context->stats().tx_packets == 7);
     {
         std::array<dpdk::Mbuf, 8> received{};
@@ -57,6 +58,13 @@ int main() {
         for (size_t index = 0; index < 7; ++index) {
             CHECK(received[index].data().front() == static_cast<std::byte>(index));
         }
+    }
+    CHECK(peer->flush().sent == 1);
+    CHECK(loop.poll_once().received == 1);
+    {
+        std::array<dpdk::Mbuf, 1> received{};
+        CHECK(peer->receive(received) == 1 && received.front().data().front() == std::byte{7});
+        CHECK(peer->receive(received) == 0);
     }
     CHECK(pool->available() == 127);
     {

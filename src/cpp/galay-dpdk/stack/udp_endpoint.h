@@ -10,8 +10,10 @@
 #include "../core/queue_context.h"
 #include "../protocol/udp.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <concepts>
+#include <vector>
 
 namespace galay::dpdk::stack {
 
@@ -28,14 +30,6 @@ struct UdpDatagram {
     UdpView udp;
 };
 
-/** @brief 复用入站 packet 生成 UDP 回显，交换地址和端口，保留 UDP 载荷。
- *  @param datagram 由 packet 解析出的入口视图，调用时仍须有效。
- *  @return 成功将原 mbuf 交给 TX 批次；失败保留所有权，但缓冲区可能已改写。
- *  @note 调用后不应再访问原入口视图；校验和由软件计算或按端口配置卸载。
- */
-std::expected<void, DpdkError>
-reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram);
-
 /// @brief UDP 处理器契约：在队列线程内处理借用视图，可移动 packet 接管报文。
 template <typename Handler>
 concept UdpHandler = requires(Handler& handler, QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
@@ -46,29 +40,31 @@ concept UdpHandler = requires(Handler& handler, QueueContext& context, Mbuf& pac
 template <UdpHandler Handler>
 class UdpEndpoint {
 public:
-    /// @brief 注册非零本地端口；端口已绑定时返回错误，handler 必须活到解绑或本对象销毁。
-    std::expected<void, DpdkError> bind(uint16_t port, Handler& handler) noexcept {
-        if (port == 0 || m_handlers[port]) {
+    /// @brief 注册非零本地端口；端口已绑定时返回错误，handler 须比本端点活得更久。
+    std::expected<void, DpdkError> bind(uint16_t port, Handler& handler) {
+        if (port == 0 || std::ranges::find(m_handlers, port, &Binding::port) != m_handlers.end()) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, port == 0 ? EINVAL : EADDRINUSE});
         }
-        m_handlers[port] = &handler;
+        m_handlers.push_back({port, &handler});
         return {};
     }
 
-    /// @brief 移除端口绑定；未绑定时无操作。
-    void unbind(uint16_t port) noexcept { m_handlers[port] = nullptr; }
-
     /// @brief 按目的端口调用处理器；返回值只表示是否找到并调用了处理器。
     bool dispatch(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
-        if (auto* handler = m_handlers[datagram.udp.destination_port()]) {
-            handler->on_udp(context, packet, datagram);
+        const auto binding = std::ranges::find(m_handlers, datagram.udp.destination_port(), &Binding::port);
+        if (binding != m_handlers.end()) {
+            binding->handler->on_udp(context, packet, datagram);
             return true;
         }
         return false;
     }
 
 private:
-    std::array<Handler*, 65536> m_handlers{};
+    struct Binding {
+        uint16_t port;
+        Handler* handler;
+    };
+    std::vector<Binding> m_handlers;
 };
 
 } // namespace galay::dpdk::stack

@@ -7,6 +7,8 @@ add_library(galay-dpdk
     stack/icmp.cc
     tcp/segment.cc
     tcp/stack.cc
+    tcp/stack_receive.cc
+    tcp/stack_timers.cc
     tcp/timer_wheel.cc
 )
 add_library(galay::dpdk ALIAS galay-dpdk)

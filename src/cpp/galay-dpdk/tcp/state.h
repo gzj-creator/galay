@@ -12,6 +12,7 @@
 #include "timer_wheel.h"
 
 #include <deque>
+#include <string_view>
 
 namespace galay::dpdk::tcp {
 
@@ -25,6 +26,23 @@ enum class TcpErrorCode : uint8_t {
     kNone, kInvalidConfig, kInvalidAddress, kAddressInUse, kCapacity, kNoConnection, kInvalidState,
     kWouldBlock, kInvalidCount, kReset, kTimedOut,
 };
+
+constexpr std::string_view tcp_error_name(TcpErrorCode code) noexcept {
+    switch (code) {
+    case TcpErrorCode::kNone: return "no error";
+    case TcpErrorCode::kInvalidConfig: return "invalid TCP configuration";
+    case TcpErrorCode::kInvalidAddress: return "invalid TCP address";
+    case TcpErrorCode::kAddressInUse: return "TCP address already in use";
+    case TcpErrorCode::kCapacity: return "TCP connection limit reached";
+    case TcpErrorCode::kNoConnection: return "TCP connection not found";
+    case TcpErrorCode::kInvalidState: return "invalid TCP state";
+    case TcpErrorCode::kWouldBlock: return "TCP send buffer full";
+    case TcpErrorCode::kInvalidCount: return "invalid TCP consume length";
+    case TcpErrorCode::kReset: return "TCP connection reset";
+    case TcpErrorCode::kTimedOut: return "TCP connection timed out";
+    }
+    return "unknown TCP error";
+}
 
 /// @brief 队列内连接句柄；代次区分四元组相同的不同连接实例。
 struct ConnectionId {
@@ -86,6 +104,8 @@ struct TcpControlBlock {
     uint16_t send_mss = 536;
     uint32_t send_unacknowledged = 0;
     uint32_t send_next = 0;
+    /// @brief 超时后尚待重发的序号数，覆盖 send_next 之前的连续尾部。
+    uint32_t retransmit_remaining = 0;
     uint32_t send_window = 0;
     /// @brief 最近一次有效窗口更新对应的段序号与 ACK。
     uint32_t window_sequence = 0;
@@ -103,7 +123,6 @@ struct TcpControlBlock {
     uint8_t delayed_acks = 0;
     uint8_t retries = 0;
     uint8_t keepalive_probes = 0;
-    uint32_t initial_rto = 1000;
     uint32_t rto = 1000;
     uint32_t smoothed_rtt = 0;
     uint32_t rtt_variance = 0;

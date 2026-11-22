@@ -18,8 +18,8 @@ struct EphemeralPorts {
     uint16_t last = 65535;
 };
 
-/** @brief 用对称 Toeplitz RSS 预测四元组在端口上的入站队列。
- *  @param flow 本地/远端四元组；交换方向不改变哈希结果。
+/** @brief 用标准 Toeplitz RSS 预测四元组所在队列。
+ *  @param flow 本地/远端四元组；仅使用对称密钥时交换方向不改变结果。
  *  @param key 从端口读回的 RSS 密钥，至少 16 字节。
  *  @param reta 从端口读回的队列重定向表，表项数须为非零的 2 的幂。
  *  @return 命中的队列编号；密钥或表长度不合法时返回 RSS 配置错误。

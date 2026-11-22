@@ -323,6 +323,8 @@ sources = [
     "src/cpp/galay-dpdk/stack/icmp.cc",
     "src/cpp/galay-dpdk/tcp/segment.cc",
     "src/cpp/galay-dpdk/tcp/stack.cc",
+    "src/cpp/galay-dpdk/tcp/stack_receive.cc",
+    "src/cpp/galay-dpdk/tcp/stack_timers.cc",
     "src/cpp/galay-dpdk/tcp/timer_wheel.cc",
 ]
 

@@ -18,6 +18,8 @@ int main() {
     frame[12] = std::byte{0x81};
     const auto vlan = dpdk::parse_ethernet(frame);
     CHECK(!vlan && vlan.error().code() == dpdk::ParseErrorCode::kUnsupportedEtherType);
-    CHECK(dpdk::write_ethernet(std::span{frame}.first(13), destination, source, 0x0800) == 0);
+    const auto short_write = dpdk::write_ethernet(std::span{frame}.first(13), destination, source, dpdk::kEtherTypeIpv4);
+    CHECK(!short_write && short_write.error().code() == dpdk::ParseErrorCode::kTruncated);
+    CHECK(short_write.error().detail() == 13);
     return 0;
 }

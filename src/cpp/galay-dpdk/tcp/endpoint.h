@@ -11,18 +11,20 @@
 #include "../stack/ipv4_router.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <deque>
 #include <rte_cycles.h>
 
 namespace galay::dpdk::tcp {
 
-/// @brief 本队列的 TCP 端点收发计数；PollLoop 最后提交时的丢包查看 QueueContext::stats()。
+/// @brief 本队列的 TCP 端点收发计数。
 struct TcpEndpointStats {
     /// @brief TCP 结构解析失败的报文数，不含校验失败。
     uint64_t malformed = 0;
     uint64_t bad_checksum = 0;
-    /// @brief TCP 输出失败次数，以及端点提前 flush 时 PMD 未接受的报文数。
+    /// @brief 因永久错误或端点重试队列已满而丢弃的 TCP 段数。
     uint64_t tx_errors = 0;
-    /// @brief 最近一次有具体错误码的 TCP 输出错误；批量提交丢弃不更新此字段。
+    /// @brief 最近一次导致端点丢段的错误。
     std::optional<DpdkError> last_tx_error{};
 };
 
@@ -53,19 +55,25 @@ public:
     /** @brief 借用 stack 和 app，记录 TSC 起点。
      *  @param tsc_hz 每秒 TSC 周期数，用于转换为 TCP 核心的毫秒时钟。
      *  @param now_ms TSC 起点对应的时间，与 stack 当前毫秒时间使用同一基准。
-     *  @note stack 和 app 必须比本端点活得更久；调用均在所属队列线程进行。
+     *  @note context、stack 和 app 必须比本端点活得更久；调用均在所属队列线程进行。
      */
-    TcpEndpoint(TcpStack& stack, MacAddress mac, App& app, uint64_t tsc_hz, uint64_t now_ms = 0) noexcept
-        : m_stack(stack), m_mac(mac), m_app(app), m_base(rte_get_tsc_cycles()),
+    TcpEndpoint(QueueContext& context, TcpStack& stack, MacAddress mac, App& app,
+                uint64_t tsc_hz, uint64_t now_ms = 0) noexcept
+        : m_context(context), m_stack(stack), m_mac(mac), m_app(app), m_tsc_hz(tsc_hz), m_base(rte_get_tsc_cycles()),
           m_ticks_per_ms(std::max<uint64_t>(1, tsc_hz / 1000)), m_start_ms(now_ms) {}
+
+    Ipv4Address address() const noexcept { return m_stack.config().address; }
+    MacAddress mac() const noexcept { return m_mac; }
+    uint64_t tsc_hz() const noexcept { return m_tsc_hz; }
 
     /** @brief 为当前队列选择源端口并启动主动握手；entropy 影响临时端口范围的扫描起点。
      *  @return 成功返回待握手的句柄，失败区分源端口选择错误和 TCP 核心错误。
-     *  @note queue_id 须对应驱动本端点的 RX/TX 队列；SYN 由后续轮询的输出路径送出。
+     *  @note SYN 由后续轮询的输出路径送出。
      */
-    std::expected<ConnectionId, TcpConnectError> connect(const Port& port, uint16_t queue_id,
-            Ipv4Address remote, uint16_t remote_port, uint32_t entropy, EphemeralPorts range = {}) {
-        const auto local = select_source_port(m_stack, port, queue_id, remote, remote_port, entropy, range);
+    std::expected<ConnectionId, TcpConnectError> connect(Ipv4Address remote, uint16_t remote_port,
+                                                       uint32_t entropy, EphemeralPorts range = {}) {
+        const auto local = select_source_port(m_stack, m_context.port(), m_context.queue_id(),
+                                              remote, remote_port, entropy, range);
         if (!local) {
             return std::unexpected(TcpConnectError{local.error()});
         }
@@ -78,6 +86,9 @@ public:
 
     /// @brief 验证入站 TCP 段，推进核心并交付输出；非空载荷可能接管 packet 的原始引用。
     void on_tcp(QueueContext& context, Mbuf& packet, const stack::Ipv4Ingress& ingress, stack::ArpResolver& arp) {
+        if (&context != &m_context) {
+            return;
+        }
         const auto status = packet.l4_checksum();
         if (status == ChecksumStatus::kBad) {
             ++m_stats.bad_checksum;
@@ -93,15 +104,21 @@ public:
             }
             return;
         }
-        advance(context);
+        advance();
         m_stack.input(decode_segment(ingress.ip, *wire, detail::retain_input(packet, wire->payload())));
-        drain(context, arp);
+        drain(arp);
     }
 
-    /// @brief 使用队列的 TSC 快照推进 TCP 定时器，并交付核心积压的段和事件。
+    /// @brief 推进定时器，先重试早先未交接的段，再交付新段和事件。
     void on_tick(QueueContext& context, stack::ArpResolver& arp) {
-        advance(context);
-        drain(context, arp);
+        if (&context != &m_context) {
+            return;
+        }
+        advance();
+        while (!m_pending.empty() && transmit(arp, m_pending.front())) {
+            m_pending.pop_front();
+        }
+        drain(arp);
     }
 
     /// @brief 借用端点的累计统计，仅由所属队列线程读取。
@@ -110,18 +127,17 @@ public:
 private:
     struct Output {
         TcpEndpoint& endpoint;
-        QueueContext& context;
         stack::ArpResolver& arp;
 
-        /// @brief TX 批次满时先提交，再发送该段并记录丢包数或构造、入队错误。
         void on_segment(TcpSegment segment) {
-            if (context.tx_is_full()) {
-                endpoint.m_stats.tx_errors += context.flush().dropped;
+            auto& pending = endpoint.m_pending;
+            if (pending.empty() && endpoint.transmit(arp, segment)) {
+                return;
             }
-            const auto sent = detail::transmit_segment(context, arp, endpoint.m_mac, segment);
-            if (!sent) {
-                ++endpoint.m_stats.tx_errors;
-                endpoint.m_stats.last_tx_error = sent.error();
+            if (pending.size() < kMaxBurst) {
+                pending.push_back(std::move(segment));
+            } else {
+                endpoint.record_drop({DpdkErrorCode::kTxQueueFull, ENOBUFS});
             }
         }
 
@@ -129,25 +145,50 @@ private:
         void on_event(TcpEvent event) { endpoint.m_app.on_tcp_event(endpoint.m_stack, std::move(event)); }
     };
 
+    /// @brief 返回 false 时段未交接且可重试；永久错误记为端点丢包。
+    bool transmit(stack::ArpResolver& arp, const TcpSegment& segment) {
+        if (m_context.tx_is_full() && m_context.flush().sent == 0) {
+            return false;
+        }
+        const auto sent = detail::transmit_segment(m_context, arp, m_mac, segment);
+        if (!sent) {
+            const auto code = sent.error().code();
+            if (code == DpdkErrorCode::kMbufAllocFailed || code == DpdkErrorCode::kTxQueueFull ||
+                code == DpdkErrorCode::kArpPendingFull) {
+                return false;
+            }
+            record_drop(sent.error());
+        }
+        return true;
+    }
+
+    void record_drop(DpdkError error) noexcept {
+        ++m_stats.tx_errors;
+        m_stats.last_tx_error = error;
+    }
+
     /// @brief 将队列时间快照换算为 TCP 毫秒时钟；早于端点起点的快照不推进。
-    void advance(QueueContext& context) {
-        if (context.now_tsc() >= m_base) {
-            m_stack.advance(m_start_ms + (context.now_tsc() - m_base) / m_ticks_per_ms);
+    void advance() {
+        if (m_context.now_tsc() >= m_base) {
+            m_stack.advance(m_start_ms + (m_context.now_tsc() - m_base) / m_ticks_per_ms);
         }
     }
 
     /// @brief 通过当前队列派发 TCP 核心积累的出站段和应用事件。
-    void drain(QueueContext& context, stack::ArpResolver& arp) {
-        Output output{*this, context, arp};
+    void drain(stack::ArpResolver& arp) {
+        Output output{*this, arp};
         m_stack.drain(output);
     }
 
+    QueueContext& m_context;
     TcpStack& m_stack;
     MacAddress m_mac;
     App& m_app;
+    uint64_t m_tsc_hz;
     uint64_t m_base;
     uint64_t m_ticks_per_ms;
     uint64_t m_start_ms;
+    std::deque<TcpSegment> m_pending;
     TcpEndpointStats m_stats{};
 };
 

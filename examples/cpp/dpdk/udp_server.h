@@ -22,7 +22,7 @@ inline int run_udp_server() {
     if (!bound) {
         return example_error(bound.error());
     }
-    stack::Ipv4Router router{kLocalIp, kLocalMac, endpoint, rte_get_tsc_hz()};
+    stack::Ipv4Router router{kLocalIp, kLocalMac, rte_get_tsc_hz(), &endpoint};
     return run_udp_echo(router);
 }
 

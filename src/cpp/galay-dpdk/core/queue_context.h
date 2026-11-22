@@ -38,7 +38,7 @@ public:
      *  @return 成功时接管 packet；失败仍由调用者持有，例如批次满时返回 kTxQueueFull。
      */
     std::expected<void, DpdkError> send(Mbuf&& packet) noexcept;
-    /// @brief 提交整个 TX 批次；移交 PMD 接收的报文，释放未被接收的报文，不重试。
+    /// @brief 移交 PMD 接收的报文；未被接收的尾部保留至下次 flush。
     TxBurst flush() noexcept;
     /** @brief 接收一批报文，将连续报文的所有权交给 out 的前若干项。
      *  @param out 输出槽位；单次最多从 PMD 取 min(out.size(), kMaxBurst) 个报文。
@@ -55,6 +55,8 @@ public:
     uint16_t port_id() const noexcept { return m_port_id; }
     /// @brief 返回本上下文使用的 RX 和 TX 队列编号。
     uint16_t queue_id() const noexcept { return m_queue_id; }
+    /// @brief 借用绑定端口；不可在已移出的上下文上调用。
+    const Port& port() const noexcept { return *m_port; }
     /// @brief 返回所属端口已配置的 TX 卸载位掩码。
     uint64_t tx_offloads() const noexcept { return m_tx_offloads; }
     /// @brief 判断软件 TX 批次是否已满；不反映硬件队列状态。
@@ -66,7 +68,7 @@ private:
     /// @brief 为已校验的队列记录端口、池及软件 TX 批次容量，不配置设备。
     QueueContext(const Port& port, uint16_t queue_id, uint16_t tx_burst) noexcept;
 
-    const Mempool* m_pool;
+    const Port* m_port;
     uint16_t m_port_id;
     uint16_t m_queue_id;
     uint16_t m_tx_burst;

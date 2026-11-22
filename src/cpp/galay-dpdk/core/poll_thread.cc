@@ -64,7 +64,7 @@ PollThread::~PollThread() { detail::report_cleanup_error(close()); }
 /// @brief 先注销自身注册的 lcore，再尝试恢复系统和 DPDK 记录的 CPU 亲和性。
 std::expected<void, DpdkError> PollThread::close() noexcept {
     if (m_bound && !rte_thread_equal(m_owner, rte_thread_self())) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EPERM});
+        return std::unexpected(DpdkError{DpdkErrorCode::kWrongThread, EPERM});
     }
     if (std::exchange(m_registered, false)) {
         rte_thread_unregister();

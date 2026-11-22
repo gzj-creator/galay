@@ -21,19 +21,17 @@ struct Stats {
     uint64_t tx_packets = 0;
     /// @brief send 未接管的报文数，例如本地批次已满。
     uint64_t tx_rejected = 0;
-    /// @brief flush 提交时未被 PMD 接受并由本上下文释放的报文数。
-    uint64_t tx_dropped = 0;
     /// @brief 报文池拒绝分配的次数（例如池耗尽或长度越界）。
     uint64_t allocation_failures = 0;
 };
 
-/// @brief 一批 TX 中 PMD 接受及未接受而被释放的报文数。
+/// @brief PMD 接受的报文数及提交后仍在本地批次中的报文数。
 struct TxBurst {
     uint64_t sent = 0;
-    uint64_t dropped = 0;
+    uint16_t pending = 0;
 };
 
-/// @brief 单轮轮询结果：交给 Handler 的 RX 数及本轮各次 flush 的 TX 合计。
+/// @brief 单轮轮询结果：交付的 RX、本轮发送总数及轮末待提交数。
 struct PollIteration {
     uint16_t received = 0;
     TxBurst tx{};

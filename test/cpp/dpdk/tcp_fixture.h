@@ -12,7 +12,7 @@ inline constexpr uint16_t kServerPort = 8080;
 
 inline tcp::TcpConfig tcp_config(Ipv4Address ip = kServerIp) {
     return {.address = ip, .isn_secret = {0x750053d17083640c, 0x6699ca6bd373acd4},
-            .mtu = 576, .initial_rto_ms = 20, .delayed_ack_ms = 4,
+            .mtu = 576, .initial_rto_ms = 20, .min_rto_ms = 20, .delayed_ack_ms = 4,
             .time_wait_ms = 40, .fin_wait_ms = 100, .nagle = false};
 }
 
@@ -41,11 +41,11 @@ class Connection {
 public:
     Connection(tcp::TcpStack& client_stack, tcp::TcpStack& server_stack) : client(client_stack), server(server_stack) {}
 
-    bool open() {
+    bool open(uint16_t local_port = kClientPort) {
         if (!server.listen({.port = kServerPort})) {
             return false;
         }
-        const auto connected = client.connect(kServerIp, kServerPort, kClientPort);
+        const auto connected = client.connect(kServerIp, kServerPort, local_port);
         if (!connected) {
             return false;
         }

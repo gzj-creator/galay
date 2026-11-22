@@ -28,10 +28,6 @@ volatile std::sig_atomic_t stopping = 0;
 
 void stop(int) { stopping = 1; }
 
-struct NoUdp {
-    void on_udp(dpdk::QueueContext&, dpdk::Mbuf&, const stack::UdpDatagram&) {}
-};
-
 struct Session {
     tcp::ConnectionId id;
     std::deque<tcp::TcpPayload> pending{};
@@ -247,9 +243,8 @@ int main(int argc, char** argv) {
     CHECK(socket && socket->listen({.port = kEcho}) && socket->listen({.port = kHttp}) && socket->listen({.port = kProxy}));
     Application app;
     const auto hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint endpoint{*socket, *mac, app, hz};
-    stack::UdpEndpoint<NoUdp> udp;
-    stack::Ipv4Router router{kAddress, *mac, udp, hz, nullptr, &endpoint};
+    tcp::TcpEndpoint endpoint{*context, *socket, *mac, app, hz};
+    stack::Ipv4Router router{endpoint};
     dpdk::PollLoop loop{router, *context, {.rx_burst = 64}};
     CHECK(std::puts("dpdk_tap_ready") >= 0 && std::fflush(stdout) == 0);
     while (!stopping) {
@@ -260,9 +255,9 @@ int main(int argc, char** argv) {
     const auto stats = context->stats();
     CHECK(socket->connection_count() == 0 && app.sessions.empty() && app.errors == 0 && port->close());
     const auto& tx_error = endpoint.stats().last_tx_error;
-    CHECK(std::printf("echo_bytes=%lu rx_packets=%lu tx_packets=%lu tx_dropped=%lu endpoint_errors=%lu last_tx_errno=%d "
+    CHECK(std::printf("echo_bytes=%lu rx_packets=%lu tx_packets=%lu tx_rejected=%lu endpoint_errors=%lu last_tx_errno=%d "
                       "connections=%zu pool_available=%u app_errors=%lu resets=%lu upstream_resets=%lu\n",
-                      app.echo_bytes, stats.rx_packets, stats.tx_packets, stats.tx_dropped, endpoint.stats().tx_errors,
+                      app.echo_bytes, stats.rx_packets, stats.tx_packets, stats.tx_rejected, endpoint.stats().tx_errors,
                       tx_error ? tx_error->rte_errno_value() : 0, socket->connection_count(), pool->available(),
                       app.errors, app.resets, app.upstream_resets) >= 0);
     CHECK(pool->available() == 8191 && pool->close() && eal->close());

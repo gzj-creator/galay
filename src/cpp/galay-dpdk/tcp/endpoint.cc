@@ -39,8 +39,8 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
     constexpr MacAddress unresolved{};
     if (!encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
         !write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
-        write_ethernet(frame, unresolved, mac, kEtherTypeIpv4) != l2_length) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        !write_ethernet(frame, unresolved, mac, kEtherTypeIpv4)) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     const uint64_t flags = (offload_ip || offload_tcp ? RTE_MBUF_F_TX_IPV4 : 0) |
                            (offload_ip ? RTE_MBUF_F_TX_IP_CKSUM : 0) |

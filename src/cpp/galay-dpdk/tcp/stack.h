@@ -55,7 +55,7 @@ struct TcpConfig {
     uint32_t receive_capacity = 262144;
     /// @brief 每连接已接受但尚未累计确认的发送数据上限（字节）。
     uint32_t send_capacity = 262144;
-    /// @brief 连接表容量，包含半开连接及 TIME_WAIT。
+    /// @brief 活跃连接上限，包含半开连接；TIME_WAIT 另有等量上限。
     uint32_t max_connections = 1024;
     /// @brief 每连接可暂存的乱序片段数上限。
     uint16_t max_fragments = 128;
@@ -63,12 +63,14 @@ struct TcpConfig {
     uint16_t timer_slots = 1000;
     /// @brief 定时轮每个刻度的毫秒数。
     uint16_t timer_precision_ms = 1;
-    /// @brief 初始重传超时，也作为 RTT 估算所得超时的下限。
+    /// @brief 尚无 RTT 样本时使用的初始重传超时（毫秒）。
     uint32_t initial_rto_ms = 1000;
+    /// @brief RTT 估算所得重传超时的下限（毫秒），不得大于初始值。
+    uint32_t min_rto_ms = 200;
     /// @brief 延迟 ACK 的最长等待时间（毫秒）；0 表示立即应答。
     uint32_t delayed_ack_ms = 40;
     /// @brief TIME_WAIT 的保留时间（毫秒）。
-    uint32_t time_wait_ms = 120000;
+    uint32_t time_wait_ms = 60000;
     /// @brief 本端 FIN 已获确认后，等待对端 FIN 的超时（毫秒）。
     uint32_t fin_wait_ms = 60000;
     /// @brief 发出首次保活探测前的空闲时间（毫秒）；0 关闭保活。
@@ -167,6 +169,12 @@ public:
     }
 
 private:
+    static constexpr uint32_t kMaxRto = 60000;
+    static bool is_unicast(Ipv4Address address) noexcept { return address[0] != 0 && address[0] < 224; }
+    static bool can_send(TcpState state) noexcept {
+        return state == TcpState::kEstablished || state == TcpState::kCloseWait;
+    }
+
     struct ListenerState {
         uint32_t backlog;
         uint32_t half_open = 0;
@@ -202,6 +210,8 @@ private:
     void send_tracked(Control& connection, TcpFlags flags, TcpPayload payload = {});
     /// @brief 重发最早的在途段；select_unsacked 为 true 时跳过已被 SACK 覆盖的段。
     void retransmit(Control& connection, bool select_unsacked);
+    /// @brief 重发在途段的指定序号区间，不改动重传定时器。
+    void retransmit(Control& connection, detail::TcpTransmission& sent, uint32_t sequence, uint32_t length);
     /// @brief 返回尚可接收的字节数，不进行线路窗口字段的缩放。
     uint32_t receive_window(const Control& connection) const noexcept;
     /// @brief 由流密钥散列、当前时钟和连接代次派生 32 位初始发送序号。
@@ -226,7 +236,7 @@ private:
     void receive_fin(Control& connection);
     /// @brief 将按序载荷排为数据事件；纯借用载荷须在交付前复制。
     void deliver(Control& connection, TcpPayload payload);
-    /// @brief 在对端窗口和拥塞窗口额度内发送数据及待发 FIN，零窗口时安排探测。
+    /// @brief 在对端窗口和拥塞窗口内先补发超时段，再发送新数据及 FIN；零窗口时安排探测。
     void pump(Control& connection);
     /// @brief 将连接的定时节点挂到最近的截止时间；没有截止时间时取消挂载。
     void refresh_timer(Control& connection);
@@ -234,8 +244,10 @@ private:
     void handle_timeout(Control& connection);
     /// @brief 转入 TIME_WAIT，仅保留该状态的关闭定时，等待迟到的 FIN。
     void enter_time_wait(Control& connection);
-    /// @brief 使用毫秒 RTT 样本更新平滑值、偏差和有上下限的重传超时。
+    /// @brief 使用毫秒 RTT 样本更新平滑值和偏差。
     void update_rtt(Control& connection, uint64_t elapsed);
+    /// @brief 根据现有 RTT 估算未退避的 RTO；无样本时使用初始值。
+    uint32_t estimate_rto(const Control& connection) const noexcept;
     /// @brief 标记被有效 SACK 块完整覆盖的在途数据段，返回是否新增标记。
     bool update_sack(Control& connection, const TcpSegment& segment);
 
@@ -244,6 +256,7 @@ private:
     uint64_t m_generation = 0;
     detail::TimerWheel m_timers;
     std::unordered_map<TcpFlow, Control, FlowHash> m_connections;
+    size_t m_time_wait = 0;
     std::unordered_map<uint16_t, ListenerState> m_listeners;
     std::vector<Action> m_actions;
     std::vector<void*> m_due;

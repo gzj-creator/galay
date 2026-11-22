@@ -7,8 +7,8 @@
 #ifndef GALAY_DPDK_COMMON_CONFIG_H
 #define GALAY_DPDK_COMMON_CONFIG_H
 
-#include <array>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,8 +25,8 @@ struct MempoolConfig {
     std::string name = "galay_dpdk";
     /// @brief 池中的 mbuf 数量。
     uint32_t capacity = 4095;
-    /// @brief 每个 lcore 的缓存容量；0 关闭缓存。
-    uint16_t cache_size = 0;
+    /// @brief 每个 lcore 的缓存容量；默认取 256 和池容量四分之一中较小者，0 关闭。
+    std::optional<uint16_t> cache_size{};
     /// @brief 每个 mbuf 的数据区字节数（含 headroom）；0 使用 DPDK 默认值。
     uint16_t data_room_size = 0;
     /// @brief 分配使用的 NUMA 节点；-1 表示不指定。
@@ -47,15 +47,6 @@ struct PortConfig {
     uint64_t rx_offloads = 0;
     /// @brief 端口级 TX 卸载位掩码；不支持的请求会使启动失败。
     uint64_t tx_offloads = 0;
-    /// @brief 单队列也要求启用并验证对称 RSS。
-    bool require_symmetric_rss = false;
-    /// @brief 对称 Toeplitz 密钥；启用 RSS 时长度须与设备能力一致。
-    std::vector<uint8_t> rss_key{
-        0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67,
-        0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0, 0xd0, 0xca, 0x2b, 0xcb,
-        0xae, 0x7b, 0x30, 0xb4, 0x77, 0xcb, 0x2d, 0xa3, 0x80, 0x30,
-        0xf2, 0x0c, 0x6a, 0x42, 0xb7, 0x3b, 0xbe, 0xac, 0x01, 0xfa,
-    };
 };
 
 } // namespace galay::dpdk

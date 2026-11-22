@@ -60,7 +60,7 @@ public:
         uint32_t idle = 0;
         while (!is_stopping()) {
             const auto iter = poll_once();
-            if (iter.received || iter.tx.sent || iter.tx.dropped) {
+            if (iter.received || iter.tx.sent) {
                 idle = 0;
             } else if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
                 rte_pause();
@@ -76,7 +76,6 @@ public:
      */
     PollIteration poll_once() {
         const auto tx_before = m_context.stats().tx_packets;
-        const auto drops_before = m_context.stats().tx_dropped;
         const auto limit = m_config.rx_burst > kMaxBurst ? kMaxBurst : m_config.rx_burst;
         const auto received = m_context.receive(std::span{m_packets}.first(limit), m_config.rx_prefetch);
         m_context.set_now_tsc(rte_get_tsc_cycles());
@@ -92,10 +91,8 @@ public:
         if constexpr (requires { { m_handler.on_tick(m_context, m_context.now_tsc()) } -> std::same_as<void>; }) {
             m_handler.on_tick(m_context, m_context.now_tsc());
         }
-        const auto submitted = m_context.stats().tx_packets - tx_before;
-        const auto dropped = m_context.stats().tx_dropped - drops_before;
-        const auto remaining = m_context.flush();
-        return {received, {submitted + remaining.sent, dropped + remaining.dropped}};
+        const auto tx = m_context.flush();
+        return {received, {m_context.stats().tx_packets - tx_before, tx.pending}};
     }
 
     /// @brief 从任意线程请求 run 在轮次之间退出；不等待线程结束或重置停止标志。

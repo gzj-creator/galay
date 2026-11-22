@@ -67,7 +67,7 @@ int main() {
     bool rejected = false;
     std::thread foreign{[&] {
         const auto closed = binding->close();
-        rejected = !closed && closed.error().code() == dpdk::DpdkErrorCode::kParamInvalid &&
+        rejected = !closed && closed.error().code() == dpdk::DpdkErrorCode::kWrongThread &&
                    closed.error().rte_errno_value() == EPERM && rte_lcore_id() == LCORE_ID_ANY;
     }};
     foreign.join();

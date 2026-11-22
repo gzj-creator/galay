@@ -17,7 +17,8 @@ std::expected<Mempool, DpdkError> Mempool::create(const MempoolConfig& config) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     const auto room = config.data_room_size == 0 ? RTE_MBUF_DEFAULT_BUF_SIZE : config.data_room_size;
-    auto* pool = rte_pktmbuf_pool_create(config.name.c_str(), config.capacity, config.cache_size,
+    const auto cache = config.cache_size.value_or(std::min<uint32_t>(256, config.capacity / 4));
+    auto* pool = rte_pktmbuf_pool_create(config.name.c_str(), config.capacity, cache,
                                          0, room, config.socket_id);
     if (!pool) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMempoolCreateFailed, rte_errno});

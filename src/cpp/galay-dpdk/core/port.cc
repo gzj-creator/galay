@@ -13,6 +13,7 @@ namespace galay::dpdk {
 namespace {
 
 constexpr uint64_t kRssTypes = RTE_ETH_RSS_IPV4 | RTE_ETH_RSS_NONFRAG_IPV4_TCP | RTE_ETH_RSS_NONFRAG_IPV4_UDP;
+constexpr std::array<uint8_t, 2> kSymmetricKey{0x6d, 0x5a};
 
 } // namespace
 
@@ -49,29 +50,35 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
         return std::unexpected(DpdkError{DpdkErrorCode::kUnsupportedOffload, ENOTSUP});
     }
 
-    const bool rss = config.queue_count > 1 || config.require_symmetric_rss;
+    const bool rss = config.queue_count > 1;
     rte_eth_conf eth_config{};
     eth_config.rxmode.offloads = config.rx_offloads;
     eth_config.txmode.offloads = config.tx_offloads;
-    auto key = rss ? config.rss_key : std::vector<uint8_t>{};
+    std::vector<uint8_t> key;
+    auto algorithm = RTE_ETH_HASH_FUNCTION_DEFAULT;
     if (rss) {
-        if (!(info.rss_algo_capa & RTE_ETH_HASH_ALGO_CAPA_MASK(SYMMETRIC_TOEPLITZ)) ||
-            (info.flow_type_rss_offloads & kRssTypes) != kRssTypes || !std::has_single_bit(info.reta_size)) {
+        if ((info.flow_type_rss_offloads & kRssTypes) != kRssTypes || !std::has_single_bit(info.reta_size) ||
+            info.hash_key_size < 16) {
             return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, ENOTSUP});
         }
-        if (key.size() < 16 || key.size() != info.hash_key_size) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, EINVAL});
+        if (info.rss_algo_capa & RTE_ETH_HASH_ALGO_CAPA_MASK(TOEPLITZ)) {
+            algorithm = RTE_ETH_HASH_FUNCTION_TOEPLITZ;
+        } else if (info.rss_algo_capa & ~(RTE_ETH_HASH_ALGO_CAPA_MASK(DEFAULT))) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, ENOTSUP});
+        }
+        key.resize(info.hash_key_size);
+        for (size_t index = 0; index < key.size(); ++index) {
+            key[index] = kSymmetricKey[index % kSymmetricKey.size()];
         }
         eth_config.rxmode.mq_mode = RTE_ETH_MQ_RX_RSS;
         eth_config.rx_adv_conf.rss_conf = {key.data(), static_cast<uint8_t>(key.size()), kRssTypes,
-                                          RTE_ETH_HASH_FUNCTION_SYMMETRIC_TOEPLITZ};
+                                          algorithm};
     }
     if (config.queue_count > info.max_rx_queues || config.queue_count > info.max_tx_queues) {
         return std::unexpected(DpdkError{DpdkErrorCode::kQueueSetupFailed, EINVAL});
     }
     if (const auto status = rte_eth_dev_configure(id, config.queue_count, config.queue_count, &eth_config); status < 0) {
-        return std::unexpected(DpdkError{rss ? DpdkErrorCode::kRssConfigFailed : DpdkErrorCode::kPortConfigureFailed,
-                                         -status});
+        return std::unexpected(DpdkError{DpdkErrorCode::kPortConfigureFailed, -status});
     }
     // 配置成功后立即交给 Port；后续队列设置或验证失败时由其析构清理。
     Port port{config, pool};
@@ -100,7 +107,7 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     }
     port.m_started = true;
     if (rss) {
-        const auto status = port.read_rss(info.reta_size, key);
+        const auto status = port.read_rss(info.reta_size, key, algorithm == RTE_ETH_HASH_FUNCTION_DEFAULT);
         if (!status) {
             return std::unexpected(status.error());
         }
@@ -109,7 +116,8 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
 }
 
 /// @brief 读回哈希配置及完整 RETA，拒绝与所需配置不符或指向无效队列的结果。
-std::expected<void, DpdkError> Port::read_rss(uint16_t reta_size, std::span<const uint8_t> expected_key) {
+std::expected<void, DpdkError> Port::read_rss(uint16_t reta_size, std::span<const uint8_t> expected_key,
+                                            bool legacy_default) {
     // 软件选源端口使用读回值，而不是假定 PMD 已应用请求的哈希配置。
     m_rss_key.resize(expected_key.size());
     rte_eth_rss_conf hash{};
@@ -118,7 +126,9 @@ std::expected<void, DpdkError> Port::read_rss(uint16_t reta_size, std::span<cons
     if (const auto status = rte_eth_dev_rss_hash_conf_get(m_id, &hash); status < 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, -status});
     }
-    if (hash.algorithm != RTE_ETH_HASH_FUNCTION_SYMMETRIC_TOEPLITZ || (hash.rss_hf & kRssTypes) != kRssTypes ||
+    if ((hash.algorithm != RTE_ETH_HASH_FUNCTION_TOEPLITZ &&
+         !(legacy_default && hash.algorithm == RTE_ETH_HASH_FUNCTION_DEFAULT)) ||
+        (hash.rss_hf & kRssTypes) != kRssTypes || hash.rss_key_len != expected_key.size() ||
         !std::ranges::equal(m_rss_key, expected_key)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, ENOTSUP});
     }

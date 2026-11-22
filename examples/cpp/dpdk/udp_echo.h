@@ -24,8 +24,8 @@ inline std::expected<void, DpdkError> inject_udp(QueueContext& peer, std::span<c
     }
     if (!write_udp(frame.subspan(14 + 20), {kPeerPort, kEchoPort}, kPeerIp, kLocalIp, false) ||
         !write_ipv4(frame.subspan(14), {.source = kPeerIp, .destination = kLocalIp, .protocol = 17}, false) ||
-        write_ethernet(frame, kLocalMac, kPeerMac, kEtherTypeIpv4) != 14) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        !write_ethernet(frame, kLocalMac, kPeerMac, kEtherTypeIpv4)) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return peer.send(std::move(*outgoing));
 }
@@ -75,7 +75,7 @@ struct ManualEcho {
             auto frame = packet.data();
             if (!write_udp(frame.subspan(34), {udp->destination_port(), udp->source_port()}, source, destination, false) ||
                 !write_ipv4(frame.subspan(14), {.source = source, .destination = destination, .protocol = 17}, false) ||
-                write_ethernet(frame, destination_mac, source_mac, kEtherTypeIpv4) != 14) {
+                !write_ethernet(frame, destination_mac, source_mac, kEtherTypeIpv4)) {
                 continue;
             }
             if (!context.send(std::move(packet))) {

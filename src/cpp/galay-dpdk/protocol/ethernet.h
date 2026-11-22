@@ -49,10 +49,11 @@ private:
  */
 std::expected<EthernetView, ParseError> parse_ethernet(std::span<const std::byte> frame) noexcept;
 /** @brief 写入二层头，不修改其后的载荷；ether_type 为主机序。
- *  @return 成功返回头部长度；缓冲区不足时返回 0 且不写入。
+ *  @return 成功返回头部长度；缓冲区不足时返回 kTruncated 且不写入。
  */
-size_t write_ethernet(std::span<std::byte> out, std::span<const uint8_t, 6> destination,
-                      std::span<const uint8_t, 6> source, uint16_t ether_type) noexcept;
+std::expected<size_t, ParseError>
+write_ethernet(std::span<std::byte> out, std::span<const uint8_t, 6> destination,
+               std::span<const uint8_t, 6> source, uint16_t ether_type) noexcept;
 
 } // namespace galay::dpdk
 

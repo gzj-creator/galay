@@ -24,11 +24,11 @@ public:
         RingPair pair;
         pair.m_forward = rte_ring_create("galay_dpdk_to_peer", capacity, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
         if (!pair.m_forward) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kQueueSetupFailed, rte_errno});
+            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
         }
         pair.m_reverse = rte_ring_create("galay_dpdk_to_local", capacity, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
         if (!pair.m_reverse) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kQueueSetupFailed, rte_errno});
+            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
         }
         pair.m_local = rte_eth_from_rings("galay_local", &pair.m_reverse, 1, &pair.m_forward, 1, SOCKET_ID_ANY);
         if (pair.m_local < 0) {

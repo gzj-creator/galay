@@ -10,18 +10,10 @@
 namespace galay::dpdk {
 namespace {
 
-/// @brief 识别仅含时间戳及 NOP/EOL 填充的常见布局；未命中时返回选项区长度。
+/// @brief 识别 NOP NOP TS 布局；未命中时返回选项区长度。
 size_t timestamp_offset(std::span<const std::byte> options) noexcept {
     if (options.size() == 12 && read_be32(options, 0) == 0x0101080a) {
         return 2;
-    }
-    if (options.size() >= 12 && read_be16(options, 0) == 0x080a) {
-        const auto suffix = read_u8(options, 10);
-        if (suffix == 0 || (options.size() == 12 && suffix == 1 && read_u8(options, 11) <= 1) ||
-            (options.size() == 16 && read_be32(options, 10) == 0x01010101 &&
-             (read_u8(options, 14) == 0 || (read_u8(options, 14) == 1 && read_u8(options, 15) <= 1)))) {
-            return 0;
-        }
     }
     return options.size();
 }

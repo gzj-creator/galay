@@ -26,7 +26,7 @@ int main() {
     fixture::UdpEchoEndpoint handler;
     stack::UdpEndpoint<fixture::UdpEchoEndpoint> udp;
     CHECK(udp.bind(fixture::kEchoPort, handler) && !udp.bind(fixture::kEchoPort, handler));
-    stack::Ipv4Router router{fixture::kLocalIp, fixture::kLocalMac, udp, rte_get_tsc_hz()};
+    stack::Ipv4Router router{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz(), &udp};
     dpdk::PollLoop loop{router, *local};
     std::array<std::byte, 13> payload{};
     for (size_t round = 0; round < 8; ++round) {
@@ -110,6 +110,9 @@ int main() {
 
     auto fanout = stack::ArpFanout::create("dpdk_test_arp", 2);
     CHECK(fanout);
+    const auto duplicate = stack::ArpFanout::create("dpdk_test_arp", 2);
+    CHECK(!duplicate && duplicate.error().code() == dpdk::DpdkErrorCode::kRingCreateFailed);
+    CHECK(duplicate.error().rte_errno_value() == EEXIST);
     stack::ArpResolver resolver{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz(), &*fanout};
     auto queued = local->allocate(0, 60);
     CHECK(queued && resolver.transmit(*local, fixture::kPeerIp, std::move(*queued)) && !*queued);

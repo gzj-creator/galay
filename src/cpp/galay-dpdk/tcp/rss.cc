@@ -10,7 +10,6 @@
 
 namespace galay::dpdk::tcp {
 
-/// @brief 以对称四元组和对齐后的密钥前缀计算 RSS 哈希，用低位索引 RETA。
 std::expected<uint16_t, DpdkError> rss_queue(const TcpFlow& flow, std::span<const uint8_t> key,
                                             std::span<const uint16_t> reta) noexcept {
     if (key.size() < 16 || !std::has_single_bit(reta.size())) {
@@ -21,16 +20,13 @@ std::expected<uint16_t, DpdkError> rss_queue(const TcpFlow& flow, std::span<cons
     for (size_t index = 0; index < key_bytes.size(); ++index) {
         key_bytes[index] = static_cast<std::byte>(key[index]);
     }
-    // 对称 Toeplitz 先异或地址对和端口对，使交换收发方向后的输入保持一致。
-    const auto address = read_be32(std::as_bytes(std::span{flow.local_address}), 0) ^
-                         read_be32(std::as_bytes(std::span{flow.remote_address}), 0);
-    const auto ports = static_cast<uint32_t>(flow.local_port ^ flow.remote_port);
-    std::array tuple{address, address, (ports << 16) | ports};
+    std::array tuple{read_be32(std::as_bytes(std::span{flow.local_address}), 0),
+                     read_be32(std::as_bytes(std::span{flow.remote_address}), 0),
+                     (static_cast<uint32_t>(flow.local_port) << 16) | flow.remote_port};
     const auto hash = rte_softrss(tuple.data(), tuple.size(), reinterpret_cast<const uint8_t*>(aligned_key.data()));
     return reta[hash & (reta.size() - 1)];
 }
 
-/// @brief 从 entropy 决定的起点环扫端口范围，返回首个未占用且匹配目标队列的候选。
 std::expected<uint16_t, DpdkError> select_source_port(const TcpStack& stack, const Port& port,
     uint16_t queue, Ipv4Address remote, uint16_t remote_port, uint32_t entropy, EphemeralPorts range) noexcept {
     if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
@@ -55,7 +51,7 @@ std::expected<uint16_t, DpdkError> select_source_port(const TcpStack& stack, con
             return candidate;
         }
     }
-    return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, EADDRNOTAVAIL});
+    return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
 }
 
 } // namespace galay::dpdk::tcp

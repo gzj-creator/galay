@@ -51,7 +51,8 @@ private:
     /// @brief 接管已配置但未启动的端口，并借用队列使用的报文池。
     Port(const PortConfig& config, const Mempool& pool) noexcept;
     /// @brief 校验设备实际使用的对称 RSS 算法、哈希类型和密钥，并缓存 RETA。
-    std::expected<void, DpdkError> read_rss(uint16_t reta_size, std::span<const uint8_t> expected_key);
+    std::expected<void, DpdkError> read_rss(uint16_t reta_size, std::span<const uint8_t> expected_key,
+                                           bool legacy_default);
 
     const Mempool* m_pool;
     uint16_t m_id;

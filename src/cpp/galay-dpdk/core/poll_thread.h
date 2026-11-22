@@ -23,7 +23,7 @@ public:
     /// @brief 清理尚未关闭的绑定；无法返回的错误只作诊断报告。
     ~PollThread();
 
-    /// @brief 在原线程注销本对象注册的 lcore 并恢复亲和性；异线程调用返回 kParamInvalid。
+    /// @brief 在原线程注销本对象注册的 lcore 并恢复亲和性；异线程调用返回 kWrongThread。
     std::expected<void, DpdkError> close() noexcept;
 
 private:

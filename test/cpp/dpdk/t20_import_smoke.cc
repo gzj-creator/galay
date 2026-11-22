@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstddef>
+#include <string_view>
 
 import galay.dpdk;
 
@@ -20,5 +21,7 @@ int main() {
 
     auto tcp = dpdk::tcp::TcpStack::create({.address = {192, 0, 2, 1}, .isn_secret = {1, 2}});
     CHECK(tcp && tcp->listen({.port = 8080}));
+    const auto duplicate = tcp->listen({.port = 8080});
+    CHECK(!duplicate && dpdk::tcp::tcp_error_name(duplicate.error()) == "TCP address already in use");
     return 0;
 }

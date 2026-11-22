@@ -14,7 +14,7 @@ int main() {
     std::array<std::byte, 64> frame{};
     auto ip = std::span{frame}.subspan(14);
     if (!dpdk::write_udp(ip.subspan(20), {8000, 9000}, spec.source, spec.destination, false) ||
-        !dpdk::write_ipv4(ip, spec, false) || dpdk::write_ethernet(frame, destination, source, 0x0800) != 14) {
+        !dpdk::write_ipv4(ip, spec, false) || !dpdk::write_ethernet(frame, destination, source, dpdk::kEtherTypeIpv4)) {
         return 1;
     }
     size_t total = 0;
