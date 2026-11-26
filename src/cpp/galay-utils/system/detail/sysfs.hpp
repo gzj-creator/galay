@@ -27,6 +27,36 @@ inline std::string_view trim_system_text(std::string_view text)
     return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
 }
 
+[[nodiscard]] inline std::expected<void, std::error_code>
+validate_sysfs_name(std::string_view name) noexcept
+{
+    if (name.empty() || name == "." || name == ".." ||
+        name.find('/') != std::string_view::npos ||
+        name.find('\\') != std::string_view::npos ||
+        name.find('\0') != std::string_view::npos) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+    return {};
+}
+
+[[nodiscard]] inline std::expected<int, std::error_code>
+parse_signed_system_int(std::string_view text) noexcept
+{
+    text = trim_system_text(text);
+    if (text.empty()) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+    int value = 0;
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (parsed.ec != std::errc{}) {
+        return std::unexpected(std::make_error_code(parsed.ec));
+    }
+    if (parsed.ptr != text.data() + text.size()) {
+        return std::unexpected(std::make_error_code(std::errc::invalid_argument));
+    }
+    return value;
+}
+
 // Linux cpulist/nodelist syntax; limit is an exclusive ID bound, never a count
 // of online CPUs/nodes. Empty cpulists are valid for CPU-less NUMA nodes.
 [[nodiscard]] inline std::expected<std::vector<unsigned>, std::error_code>
@@ -136,7 +166,21 @@ read_system_ids(const std::string& path, unsigned limit, bool allowEmpty = false
     if (!text) {
         return std::unexpected(text.error());
     }
+    const auto trimmed = trim_system_text(*text);
+    if (allowEmpty && trimmed == "(null)") {
+        return std::vector<unsigned>{};
+    }
     return parse_system_ids(*text, limit, allowEmpty);
+}
+
+[[nodiscard]] inline std::expected<int, std::error_code>
+read_signed_system_int(const std::string& path)
+{
+    const auto text = read_system_text(path);
+    if (!text) {
+        return std::unexpected(text.error());
+    }
+    return parse_signed_system_int(*text);
 }
 #endif
 

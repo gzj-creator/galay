@@ -36,6 +36,10 @@ foreach(test_source IN LISTS GALAY_UTILS_TEST_SOURCES)
         target_link_options("${test_name}" PRIVATE
             "-Wl,--wrap=syscall" "-Wl,--wrap=sysconf")
     endif()
+    if(test_name STREQUAL "t29_memory_lock_thp_syscalls" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_link_options("${test_name}" PRIVATE
+            "-Wl,--wrap=mlockall" "-Wl,--wrap=munlockall" "-Wl,--wrap=prctl")
+    endif()
     if(test_name STREQUAL "t_import_smoke")
         set_target_properties(t_import_smoke PROPERTIES CXX_SCAN_FOR_MODULES ON)
         set_tests_properties(utils.import_smoke PROPERTIES LABELS "utils;surface")

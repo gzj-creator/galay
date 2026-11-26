@@ -81,6 +81,9 @@
 #if __has_include(<cstring>)
 #include <cstring>
 #endif
+#if __has_include(<ctime>)
+#include <ctime>
+#endif
 #if __has_include(<deque>)
 #include <deque>
 #endif

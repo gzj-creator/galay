@@ -84,6 +84,9 @@
 #if __has_include("../../galay-kernel/common/timer_wheel.hpp")
 #include "../../galay-kernel/common/timer_wheel.hpp"
 #endif
+#if __has_include("../../galay-kernel/concurrency/detail/channel_cpu_pause.h")
+#include "../../galay-kernel/concurrency/detail/channel_cpu_pause.h"
+#endif
 #if __has_include("../../galay-kernel/concurrency/mpsc/unbounded_channel.h")
 #include "../../galay-kernel/concurrency/mpsc/unbounded_channel.h"
 #endif
@@ -119,6 +122,9 @@
 #endif
 #if __has_include("../../galay-kernel/core/io_scheduler.hpp")
 #include "../../galay-kernel/core/io_scheduler.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
+#include "../../galay-kernel/core/io_scheduler_adapter.hpp"
 #endif
 #if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
@@ -260,6 +266,9 @@
 #endif
 #if __has_include(<cstring>)
 #include <cstring>
+#endif
+#if __has_include(<ctime>)
+#include <ctime>
 #endif
 #if __has_include(<deque>)
 #include <deque>

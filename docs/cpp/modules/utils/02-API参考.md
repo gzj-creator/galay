@@ -77,19 +77,29 @@
 | 静态方法 / 类型 | 成功类型 | 契约 |
 |---|---|---|
 | `CPU::count() noexcept` | `unsigned` | 原样返回 `std::thread::hardware_concurrency()` 的硬件并发度提示，可能为 0 |
+| `CPU::try_claim(unsigned)` / `release_claim(unsigned)` / `is_claimed(unsigned)` | `bool` / `void` | 进程内跨动态库唯一无锁原子独占核位图（支持 `[0, 4096)`） |
 | `CPU::online_cpus()` | `std::vector<unsigned>` | 系统在线逻辑 CPU ID 快照，排序去重，不按调用线程的 cpuset 过滤 |
+| `CPU::thread_siblings(unsigned cpu)` | `std::vector<unsigned>` | 指定在线逻辑 CPU 所属物理核的全部在线超线程同胞 ID |
+| `CPU::physical_cpus()` / `filter_physical_primaries(cpus)` | `std::vector<unsigned>` | 每物理核仅保留最小逻辑 CPU ID，消除超线程同核争抢 |
+| `CPU::isolated_cpus()` / `nohz_full_cpus()` | `std::vector<unsigned>` | 内核 `isolcpus` 与 `nohz_full` 专用核快照；未配置或内核输出 `(null)` 时返回空集 |
 | `CPU::current_id()` | `unsigned` | 查询瞬间正在执行调用线程的 CPU ID，不保证后续不迁移 |
 | `CPU::cpu_affinity()` | `std::vector<unsigned>` | 当前调用线程的有效 CPU ID 集合，按 ID 排序 |
-| `CPU::bind_current_thread(std::span<const unsigned> cpus)` | `std::vector<unsigned>` | 设置当前线程，回读实际 CPU 集合；输入不能为空，重复 ID 合并 |
-| `Numa::online_nodes()` | `std::vector<unsigned>` | 系统在线 NUMA 节点快照，不按 cpuset 过滤 |
+| `CPU::bind_current_thread(std::span<const unsigned> cpus)` | `std::vector<unsigned>` | 设置当前线程并回读实际集合；回读失败时自动回滚原掩码 |
+| `CPU::bind_scoped(cpus)` / `claim_and_bind(cpu)` / `claim_first_available(candidates, physical_only)` | `CpuAffinityGuard` | RAII 绑核与可选独占核认领守卫，析构或原线程 `restore()` 时自动回滚亲和性并释放认领 |
+| `Numa::online_nodes()` / `snapshot()` | `std::vector<unsigned>` / `NumaSnapshot` | 在线节点快照或一次性加载的节点 CPU + 距离矩阵快照（零重复 sysfs I/O） |
 | `Numa::node_of_cpu(unsigned cpu)` | `unsigned` | 在线 CPU 所属的在线 NUMA 节点；未找到该 CPU 为 `no_such_device` |
 | `Numa::cpus_of_node(unsigned node)` | `std::vector<unsigned>` | 在线节点的在线 CPU ID 集合，不按线程 affinity 过滤；无 CPU 的节点成功返回空集 |
+| `Numa::usable_cpus_of_node(unsigned node, bool physical_only)` | `std::vector<unsigned>` | 节点在线 CPU 与当前线程 `cpu_affinity()` 的交集，可选剔除超线程副核 |
+| `Numa::node_of_netdev(ifname)` / `node_of_pci(pci_address)` | `std::optional<unsigned>` | 查询网卡或 PCI 设备归属节点；单路 UMA 或虚拟设备报告 `-1` 时返回 `std::nullopt` |
 | `Numa::distance(unsigned from, unsigned to)` | `unsigned` | sysfs 报告的正整数相对距离，无时间/字节单位，不承诺对称或固定值 |
 | `Numa::allowed_numa_nodes()` | `std::vector<unsigned>` | 当前线程所属 cpuset 允许使用的内存节点 |
-| `Memory::page_size()` | `std::size_t` | 系统基础页大小，单位为字节，必须为正；不表示 huge page 大小 |
+| `Memory::page_size()` / `prefault(std::span<std::byte>)` | `std::size_t` / `void` | 系统基础页大小及按页步长无损原位预触发物理页映射 |
+| `Memory::lock_all(MemoryLockFlag)` / `unlock_all()` | `void` | 进程级虚拟内存锁定（`kCurrent` / `kFuture` / Linux `kOnFault`）与解锁 |
+| `Memory::set_thp_disabled(bool)` / `thp_disabled()` | `void` / `bool` | Linux 进程级禁用/恢复或查询透明大页（`PR_SET_THP_DISABLE` / `PR_GET_THP_DISABLE`） |
 | `Memory::numa_policy()` | `Memory::PolicyState` | 当前线程的原生 mode（包括 flags）和原生 nodemask 中的节点集合 |
 | `Memory::set_numa_policy(Policy policy, std::span<const unsigned> nodes)` | `void` | 枚举接口仅覆盖 `Default` / `Bind` / `Interleave` |
 | `Memory::restore_numa_policy(const PolicyState& state)` | `void` | 将保存的原生 mode、flags 和 nodemask 原样传给内核，失败必须向上传播 |
+| `Memory::bind_current_thread_to_node(node, physical_only)` | `NumaThreadGuard` | 事务式认领节点可用核并绑定 `MPOL_BIND`；内存策略失败自动回滚已生效绑核 |
 
 `CPU::count()` 保留标准库提示语义，避免改变线程池/调度器的并发度推导。在线 CPU 集合、当前线程 affinity 集合与该提示是三个不同概念；需要可运行 CPU 数量时，检查 `cpu_affinity()` 后使用集合的 `.size()`。CPU ID 不保证连续，例如 `{0, 2}` 的数量是 2，但 CPU 2 仍是合法 ID，不能用 `cpu < count()` 校验，也不能把线程索引直接作为 CPU ID。
 

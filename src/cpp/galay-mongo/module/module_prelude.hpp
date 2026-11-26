@@ -84,6 +84,9 @@
 #if __has_include("../../galay-kernel/core/io_scheduler.hpp")
 #include "../../galay-kernel/core/io_scheduler.hpp"
 #endif
+#if __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
+#include "../../galay-kernel/core/io_scheduler_adapter.hpp"
+#endif
 #if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
 #endif
@@ -203,6 +206,9 @@
 #endif
 #if __has_include(<cstring>)
 #include <cstring>
+#endif
+#if __has_include(<ctime>)
+#include <ctime>
 #endif
 #if __has_include(<deque>)
 #include <deque>

@@ -168,6 +168,15 @@
 #if __has_include("../../galay-kernel/common/timer_wheel.hpp")
 #include "../../galay-kernel/common/timer_wheel.hpp"
 #endif
+#if __has_include("../../galay-kernel/concurrency/detail/channel_backoff.h")
+#include "../../galay-kernel/concurrency/detail/channel_backoff.h"
+#endif
+#if __has_include("../../galay-kernel/concurrency/detail/channel_cpu_pause.h")
+#include "../../galay-kernel/concurrency/detail/channel_cpu_pause.h"
+#endif
+#if __has_include("../../galay-kernel/concurrency/detail/channel_waiter_state.h")
+#include "../../galay-kernel/concurrency/detail/channel_waiter_state.h"
+#endif
 #if __has_include("../../galay-kernel/concurrency/mpmc/bounded_channel.h")
 #include "../../galay-kernel/concurrency/mpmc/bounded_channel.h"
 #endif
@@ -206,6 +215,9 @@
 #endif
 #if __has_include("../../galay-kernel/core/io_scheduler.hpp")
 #include "../../galay-kernel/core/io_scheduler.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
+#include "../../galay-kernel/core/io_scheduler_adapter.hpp"
 #endif
 #if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
