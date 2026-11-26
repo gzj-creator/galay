@@ -199,6 +199,59 @@ parse_tcp(std::span<const std::byte> segment, std::span<const uint8_t, 4> source
     return TcpView{segment, header_length};
 }
 
+/// @brief 验证选项后仅写入 TCP 头与选项，支持链式负载软件校验、硬件校验卸载与 TSO 卸载。
+std::expected<size_t, ParseError>
+write_tcp_header(std::span<std::byte> header_out, const TcpSpec& spec, size_t payload_length,
+                 uint32_t payload_checksum_sum, std::span<const uint8_t, 4> source_address,
+                 std::span<const uint8_t, 4> destination_address, TcpChecksumMode mode) noexcept {
+    if (spec.options.size() > 40 || spec.options.size() % 4 != 0) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadOptionLength, static_cast<uint32_t>(spec.options.size())});
+    }
+    const auto header_length = TcpView::kMinHeaderLength + spec.options.size();
+    const auto total_length = header_length + payload_length;
+    if (header_out.size() < header_length) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(header_out.size())});
+    }
+    if (total_length > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, static_cast<uint32_t>(total_length)});
+    }
+    if (!spec.options.empty()) {
+        const auto checked = validate_options(spec.options);
+        if (!checked) {
+            return std::unexpected(checked.error());
+        }
+        // memmove 返回目标地址，不报告错误。
+        static_cast<void>(std::memmove(header_out.data() + TcpView::kMinHeaderLength,
+                                      spec.options.data(), spec.options.size()));
+    }
+    write_be16(header_out, 0, spec.source_port);
+    write_be16(header_out, 2, spec.destination_port);
+    write_be32(header_out, 4, spec.sequence);
+    write_be32(header_out, 8, spec.acknowledgement);
+    header_out[12] = static_cast<std::byte>((header_length / 4) << 4);
+    header_out[13] = static_cast<std::byte>(encode_flags(spec.flags));
+    write_be16(header_out, 14, spec.window);
+    write_be16(header_out, 16, 0);
+    write_be16(header_out, 18, spec.urgent_pointer);
+
+    if (mode == TcpChecksumMode::kHardwareTso) {
+        const auto pseudo = tso_pseudo_header_sum(std::as_bytes(source_address),
+                                                  std::as_bytes(destination_address), kIpProtocolTcp);
+        write_be16(header_out, 16, internet_checksum_fold(pseudo));
+    } else {
+        const auto pseudo = pseudo_header_sum(std::as_bytes(source_address), std::as_bytes(destination_address),
+                                              kIpProtocolTcp, static_cast<uint16_t>(total_length));
+        if (mode == TcpChecksumMode::kHardwareChecksum) {
+            write_be16(header_out, 16, internet_checksum_fold(pseudo));
+        } else {
+            const uint32_t header_sum = internet_checksum_sum(header_out.first(header_length));
+            write_be16(header_out, 16,
+                       internet_checksum_finish(pseudo + header_sum + payload_checksum_sum));
+        }
+    }
+    return header_length;
+}
+
 /// @brief 验证长度与选项后写入头部，再基于预置载荷生成校验和或卸载初值。
 std::expected<size_t, ParseError>
 write_tcp(std::span<std::byte> out, const TcpSpec& spec, std::span<const uint8_t, 4> source_address,
@@ -210,28 +263,14 @@ write_tcp(std::span<std::byte> out, const TcpSpec& spec, std::span<const uint8_t
     if (out.size() < header_length || out.size() > std::numeric_limits<uint16_t>::max()) {
         return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, static_cast<uint32_t>(out.size())});
     }
-    if (!spec.options.empty()) {
-        const auto checked = validate_options(spec.options);
-        if (!checked) {
-            return std::unexpected(checked.error());
-        }
-        // memmove 返回目标地址，不报告错误。
-        static_cast<void>(std::memmove(out.data() + TcpView::kMinHeaderLength,
-                                      spec.options.data(), spec.options.size()));
+    const auto payload = out.subspan(header_length);
+    const uint32_t payload_sum = skip_checksum ? 0 : internet_checksum_sum(payload);
+    const auto written = write_tcp_header(
+        out.first(header_length), spec, payload.size(), payload_sum, source_address, destination_address,
+        skip_checksum ? TcpChecksumMode::kHardwareChecksum : TcpChecksumMode::kSoftware);
+    if (!written) {
+        return std::unexpected(written.error());
     }
-    write_be16(out, 0, spec.source_port);
-    write_be16(out, 2, spec.destination_port);
-    write_be32(out, 4, spec.sequence);
-    write_be32(out, 8, spec.acknowledgement);
-    out[12] = static_cast<std::byte>((header_length / 4) << 4);
-    out[13] = static_cast<std::byte>(encode_flags(spec.flags));
-    write_be16(out, 14, spec.window);
-    write_be16(out, 16, 0);
-    write_be16(out, 18, spec.urgent_pointer);
-    const auto pseudo = pseudo_header_sum(std::as_bytes(source_address), std::as_bytes(destination_address),
-                                          kIpProtocolTcp, static_cast<uint16_t>(out.size()));
-    write_be16(out, 16, skip_checksum ? static_cast<uint16_t>(~internet_checksum_finish(pseudo)) :
-                                      internet_checksum(out, pseudo));
     return out.size();
 }
 

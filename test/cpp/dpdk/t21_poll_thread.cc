@@ -1,6 +1,7 @@
 #include "check.h"
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_thread.h>
+#include <galay/cpp/galay-utils/system/cpu.hpp>
 #include "ring_fixture.h"
 
 #include <array>
@@ -65,13 +66,28 @@ int main() {
     CHECK(binding && main_lcore != LCORE_ID_ANY && rte_lcore_id() == main_lcore);
 
     bool rejected = false;
+    bool busy_rejected = false;
     std::thread foreign{[&] {
         const auto closed = binding->close();
         rejected = !closed && closed.error().code() == dpdk::DpdkErrorCode::kWrongThread &&
                    closed.error().rte_errno_value() == EPERM && rte_lcore_id() == LCORE_ID_ANY;
+        const auto busy = dpdk::PollThread::bind(first_cpu);
+        busy_rejected = !busy && busy.error().code() == dpdk::DpdkErrorCode::kCpuBusy &&
+                        busy.error().rte_errno_value() == EBUSY &&
+                        galay::utils::CPU::is_claimed(static_cast<unsigned>(first_cpu)) &&
+                        !galay::utils::CPU::claim_and_bind(static_cast<unsigned>(first_cpu)).has_value();
     }};
     foreign.join();
-    CHECK(rejected && binding->close() && rte_lcore_id() == main_lcore);
+    CHECK(rejected && busy_rejected && binding->close() && rte_lcore_id() == main_lcore);
+    CHECK(!galay::utils::CPU::is_claimed(static_cast<unsigned>(first_cpu)));
+
+    {
+        auto socket_bound = dpdk::PollThread::bind_on_socket(-1, true);
+        CHECK(socket_bound && socket_bound->cpu() >= 0);
+        const auto bad_socket = dpdk::PollThread::bind_on_socket(-2, true);
+        CHECK(!bad_socket && bad_socket.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
+        CHECK(socket_bound->close());
+    }
 
     int worker_result = 1;
     std::thread worker{[&] { worker_result = check_worker_binding(allowed, first_cpu, last_cpu); }};

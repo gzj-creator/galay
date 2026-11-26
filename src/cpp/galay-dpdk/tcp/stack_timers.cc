@@ -1,3 +1,6 @@
+/** @file stack_timers.cc
+ *  @brief TCP 毫秒定时轮驱动：RTO 退避、TLP 尾包探测、零窗口持久探测、延迟 ACK 与保活。
+ */
 #include "stack.h"
 
 #include <algorithm>
@@ -7,8 +10,9 @@ namespace galay::dpdk::tcp {
 using detail::kNoDeadline;
 
 void TcpStack::refresh_timer(Control& connection) {
-    m_timers.schedule(connection.timer, std::min({connection.rto_at, connection.ack_at, connection.keepalive_at,
-                                                  connection.persist_at, connection.close_at}));
+    m_timers.schedule(connection.timer, std::min({connection.rto_at, connection.pto_at, connection.ack_at,
+                                                  connection.keepalive_at, connection.persist_at,
+                                                  connection.close_at}));
 }
 
 void TcpStack::handle_timeout(Control& connection) {
@@ -22,53 +26,51 @@ void TcpStack::handle_timeout(Control& connection) {
             return;
         }
         ++connection.retries;
-        connection.rto = std::min(2 * connection.rto, kMaxRto);
+        connection.rto = std::min(2u * connection.rto, kMaxRto);
         const auto unacknowledged = connection.send_next - connection.send_unacknowledged;
         connection.congestion.timeout(unacknowledged);
+        connection.sacked_bytes = 0;
+        connection.lost_bytes = 0;
         for (auto& sent : connection.flight) {
             sent.sacked = false;
+            sent.lost = true;
+            connection.lost_bytes += sent.seq_len();
         }
-        if (connection.state == TcpState::kSynSent || connection.state == TcpState::kSynReceived) {
-            retransmit(connection, false);
-        } else {
-            connection.retransmit_remaining = unacknowledged;
-            connection.rto_at = m_now + connection.rto;
-            pump(connection);
+        connection.rto_at = m_now + connection.rto;
+        connection.pto_at = kNoDeadline;
+        connection.pending_tlp_probe = false;
+        enqueue_tx_ready(connection);
+    } else if (connection.pto_at <= m_now) {
+        // RFC 8985 Tail Loss Probe：在 RTO 到期前主动重发尾部单段以触发快速恢复或累计 ACK。
+        connection.pto_at = kNoDeadline;
+        if (!connection.flight.empty() && connection.send_window > 0 && connection.lost_bytes == 0) {
+            connection.pending_tlp_probe = true;
+            enqueue_tx_ready(connection);
         }
     }
+
     if (connection.persist_at <= m_now) {
-        if (!connection.flight.empty()) {
-            auto& first = connection.flight.front();
-            retransmit(connection, first, first.sequence, 1);
-        } else if (!connection.pending.empty()) {
-            auto& first = connection.pending.front();
-            auto probe = first.slice(0, 1);
-            if (first.size() == 1) {
-                connection.pending.pop_front();
-            } else {
-                first = first.slice(1);
-            }
-            send_tracked(connection, {.ack = true}, std::move(probe));
-            connection.rto_at = kNoDeadline;
-        } else {
-            emit(connection, connection.send_unacknowledged - 1, {.ack = true});
-        }
-        connection.persist = std::min(kMaxRto, connection.persist * 2);
+        connection.pending_persist_probe = true;
+        enqueue_tx_ready(connection);
+        connection.persist = std::min(kMaxRto, connection.persist * 2u);
         connection.persist_at = m_now + connection.persist;
     }
     if (connection.ack_at <= m_now) {
-        send_ack(connection);
+        connection.ack_at = kNoDeadline;
+        schedule_ack(connection);
     }
     if (connection.keepalive_at <= m_now) {
         if (!connection.flight.empty() || !connection.pending.empty()) {
             connection.keepalive_at = m_now + m_config.keepalive_idle_ms;
         } else if (connection.keepalive_probes >= m_config.keepalive_probes) {
-            emit(connection, connection.send_next, {.rst = true, .ack = true});
+            m_stateless_tx.emplace_back(build_segment(connection, connection.send_next, {.rst = true, .ack = true}, {}));
+            m_stateless_tx.back().connection_slot = kNoConnectionSlot;
             remove(connection, TcpErrorCode::kTimedOut);
             return;
         } else {
             ++connection.keepalive_probes;
-            emit(connection, connection.send_unacknowledged - 1, {.ack = true});
+            connection.pending_keepalive_probe = true;
+            enqueue_tx_ready(connection);
             connection.keepalive_at = m_now + m_config.keepalive_interval_ms;
         }
     }

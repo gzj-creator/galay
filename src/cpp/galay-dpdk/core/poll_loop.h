@@ -1,7 +1,7 @@
 /** @file poll_loop.h
- *  @brief 模板分发的每核忙轮询循环。
+ *  @brief 模板分发的每核忙轮询循环，支持批量回收未移走 mbuf 与空闲 TX 描述符清理。
  *  @author galay-dpdk
- *  @version 1.0
+ *  @version 2.0
  *  @details Handler 与 QueueContext 必须活得比 PollLoop 久。
  */
 #ifndef GALAY_DPDK_CORE_POLL_LOOP_H
@@ -30,16 +30,22 @@ concept PacketHandler = requires(Handler& handler, QueueContext& context, std::s
 template <PacketHandler Handler>
 class PollLoop {
 public:
-    /// @brief 每轮 RX 批次和连续空转时的暂停提示配置。
+    /// @brief 每轮 RX 批次、预取距离、空转暂停与 TX 环清理配置。
     struct Config {
-        /// @brief 要绑定的 CPU；-1 使用当前允许的首个 CPU。
+        /// @brief 要绑定的 CPU；-1 自动选取首个未被占用的允许 CPU。
         int cpu = -1;
+        /// @brief 当 cpu < 0 时可选限制在指定 NUMA 节点（如 Port::socket_id()）内选核。
+        int socket_id = -1;
+        /// @brief 当 cpu < 0 时可选仅挑选每物理核的首个超线程同胞。
+        bool physical_only = false;
         /// @brief 单轮最多读取的报文数；run 要求位于 [1, kMaxBurst]。
-        uint16_t rx_burst = 32;
-        /// @brief RX mbuf 元数据的预取距离；0 禁用预取。
+        uint16_t rx_burst = 64;
+        /// @brief RX 报文头预取距离；0 禁用预取。
         uint16_t rx_prefetch = 4;
         /// @brief 连续空轮达到该数量时执行 rte_pause；0 禁用暂停提示。
         uint32_t idle_pause_every = 1;
+        /// @brief 连续空轮达到该次数时尝试清理已完成 TX 描述符；0 禁用空闲清理。
+        uint32_t idle_tx_reclaim_every = 1024;
     };
 
     /// @brief 借用 Handler 和队列上下文；二者应比本对象活得更久。
@@ -53,26 +59,36 @@ public:
         if (m_config.rx_burst == 0 || m_config.rx_burst > kMaxBurst) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid});
         }
-        auto thread = PollThread::bind(m_config.cpu);
+        auto thread = (m_config.cpu < 0 && (m_config.socket_id >= 0 || m_config.physical_only))
+                          ? PollThread::bind_on_socket(m_config.socket_id, m_config.physical_only)
+                          : PollThread::bind(m_config.cpu);
         if (!thread) {
             return std::unexpected(thread.error());
         }
         uint32_t idle = 0;
+        uint32_t idle_reclaim = 0;
         while (!is_stopping()) {
             const auto iter = poll_once();
             if (iter.received || iter.tx.sent) {
                 idle = 0;
-            } else if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
-                rte_pause();
-                idle = 0;
+                idle_reclaim = 0;
+            } else {
+                if (m_config.idle_tx_reclaim_every && ++idle_reclaim == m_config.idle_tx_reclaim_every) {
+                    static_cast<void>(m_context.reclaim_tx_done());
+                    idle_reclaim = 0;
+                }
+                if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
+                    rte_pause();
+                    idle = 0;
+                }
             }
         }
+        static_cast<void>(m_context.reclaim_tx_done(0));
         return thread->close();
     }
 
-    /** @brief 执行一轮 RX、回调和 TX 提交；不绑定线程，也不检查停止标志。
+    /** @brief 执行一轮 RX、回调、批量回收未移走 mbuf 和 TX 提交；不绑定线程，也不检查停止标志。
      *  @return 本轮交付的 RX 数及 TX 提交统计（包括回调内提前 flush 的结果）。
-     *  @note 只能由队列拥有者调用；on_packets 返回后，未移走的 mbuf 当轮释放。
      */
     PollIteration poll_once() {
         const auto tx_before = m_context.stats().tx_packets;
@@ -82,8 +98,15 @@ public:
         if (received) {
             auto packets = std::span{m_packets}.first(received);
             m_handler.on_packets(m_context, packets);
+            std::array<rte_mbuf*, kMaxBurst> to_free;
+            uint16_t free_count = 0;
             for (auto& packet : packets) {
-                packet = Mbuf{};
+                if (packet) {
+                    to_free[free_count++] = packet.release();
+                }
+            }
+            if (free_count > 0) {
+                Mempool::free_bulk(std::span{to_free}.first(free_count));
             }
         } else if constexpr (requires { { m_handler.on_idle(m_context) } -> std::same_as<void>; }) {
             m_handler.on_idle(m_context);

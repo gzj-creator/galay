@@ -1,5 +1,5 @@
 /** @file mempool.cc
- *  @brief 报文池生命周期、预留头部空间和分配边界检查。
+ *  @brief 报文池生命周期、批量分配/回收、预留头部空间和分配边界检查。
  */
 #include "mempool.h"
 
@@ -28,21 +28,22 @@ std::expected<Mempool, DpdkError> Mempool::create(const MempoolConfig& config) {
 
 /// @brief 将池指针和清理责任移入，源对象不再持有池。
 Mempool::Mempool(Mempool&& other) noexcept : m_pool(std::exchange(other.m_pool, nullptr)) {}
+
 /// @brief 尝试释放池；报文仍在使用时不释放，只报告清理失败。
 Mempool::~Mempool() { detail::report_cleanup_error(close()); }
 
 /// @brief 分配不绑定端口的报文，队列元数据置为默认值 0。
 std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length) const noexcept {
-    return allocate(headroom, length, RTE_MBUF_PORT_INVALID, 0);
+    return allocate_from(m_pool, headroom, length, RTE_MBUF_PORT_INVALID, 0);
 }
 
 /// @brief 先接管分配出的 mbuf，再设置头部预留、初始数据长度及队列元数据。
-std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length,
-                                               uint16_t port, uint16_t queue) const noexcept {
-    if (!m_pool) {
+std::expected<Mbuf, DpdkError> Mempool::allocate_from(rte_mempool* pool, size_t headroom, size_t length,
+                                                      uint16_t port, uint16_t queue) noexcept {
+    if (!pool) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    auto* raw = rte_pktmbuf_alloc(m_pool);
+    auto* raw = rte_pktmbuf_alloc(pool);
     if (!raw) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
     }
@@ -58,6 +59,48 @@ std::expected<Mbuf, DpdkError> Mempool::allocate(size_t headroom, size_t length,
     }
     return packet;
 }
+
+/// @brief 批量从底层 pool 分配并初始化 mbuf，越界时统一批量释放。
+std::expected<void, DpdkError> Mempool::allocate_bulk_from(rte_mempool* pool, std::span<rte_mbuf*> out,
+                                                           size_t headroom, size_t length,
+                                                           uint16_t port) noexcept {
+    if (!pool) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (out.empty()) {
+        return {};
+    }
+    if (rte_pktmbuf_alloc_bulk(pool, out.data(), static_cast<unsigned>(out.size())) != 0) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
+    }
+    for (auto* raw : out) {
+        const size_t effective_headroom = std::max(headroom, static_cast<size_t>(raw->data_off));
+        if (effective_headroom > raw->buf_len || length > raw->buf_len - effective_headroom) {
+            rte_pktmbuf_free_bulk(out.data(), static_cast<unsigned>(out.size()));
+            return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
+        }
+        raw->data_off = static_cast<uint16_t>(effective_headroom);
+        raw->port = port;
+        if (!rte_pktmbuf_append(raw, static_cast<uint16_t>(length))) {
+            rte_pktmbuf_free_bulk(out.data(), static_cast<unsigned>(out.size()));
+            return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
+        }
+    }
+    return {};
+}
+
+/// @brief 批量释放紧凑数组中的原始 mbuf。
+void Mempool::free_bulk(std::span<rte_mbuf*> packets) noexcept {
+    if (!packets.empty()) {
+        rte_pktmbuf_free_bulk(packets.data(), static_cast<unsigned>(packets.size()));
+    }
+}
+
+/// @brief 返回底层池所在 NUMA 节点编号，已关闭时返回 -1。
+int Mempool::socket_id() const noexcept { return m_pool ? m_pool->socket_id : -1; }
+
+/// @brief 返回每个 mbuf 的数据室容量，已关闭时返回 0。
+uint16_t Mempool::data_room_size() const noexcept { return m_pool ? rte_pktmbuf_data_room_size(m_pool) : 0; }
 
 /// @brief 查询 DPDK 池的可用对象计数，没有池时返回 0。
 uint32_t Mempool::available() const noexcept { return m_pool ? rte_mempool_avail_count(m_pool) : 0; }

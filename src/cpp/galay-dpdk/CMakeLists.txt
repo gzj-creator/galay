@@ -14,6 +14,7 @@ add_library(galay-dpdk
 add_library(galay::dpdk ALIAS galay-dpdk)
 target_compile_features(galay-dpdk PUBLIC cxx_std_23)
 target_compile_options(galay-dpdk PRIVATE -Wall -Wextra)
+target_link_libraries(galay-dpdk PUBLIC galay::utils)
 target_include_directories(galay-dpdk PUBLIC
     $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -34,7 +35,6 @@ if(GALAY_DPDK_ENABLE_IO)
     target_sources(galay-dpdk PRIVATE
         common/error.cc
         core/eal.cc
-        core/mbuf.cc
         core/mempool.cc
         core/port.cc
         core/queue_context.cc

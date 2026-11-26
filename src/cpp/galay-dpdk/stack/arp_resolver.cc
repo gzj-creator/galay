@@ -1,6 +1,14 @@
 /** @file arp_resolver.cc
- *  @brief 跨队列邻居更新及未知下一跳的延迟发送。
+ *  @brief 跨队列邻居更新、默认网关选路、ARP 250ms 重传与 45s 单播预刷新实现。
  */
+// DPDK 25.11 includes <rte_ring_elem.h> before extern "C" in <rte_ring.h>,
+// leaving rte_ring_create_elem() with C++ linkage unless wrapped here first.
+#include <rte_ring_core.h>
+extern "C" {
+#include <rte_ring_elem.h>
+#include <rte_ring.h>
+}
+
 #include "arp_resolver.h"
 #include "../common/binary.h"
 
@@ -8,146 +16,198 @@
 #include <cerrno>
 #include <utility>
 #include <rte_errno.h>
-#include <rte_ring.h>
 
 namespace galay::dpdk::stack {
 namespace {
 
 constexpr size_t kMaxPending = 128;
+constexpr uint8_t kMaxSolicitAttempts = 4;
 constexpr MacAddress kBroadcast{255, 255, 255, 255, 255, 255};
+
+bool same_subnet(Ipv4Address a, Ipv4Address b, Ipv4Address mask) noexcept {
+    for (size_t i = 0; i < 4; ++i) {
+        if ((a[i] & mask[i]) != (b[i] & mask[i])) {
+            return false;
+        }
+    }
+    return true;
+}
 
 } // namespace
 
-/// @brief 按队列编号创建单消费者更新环；中途失败时由局部对象释放已建的环。
-std::expected<ArpFanout, DpdkError> ArpFanout::create(const std::string& name, uint16_t workers) {
-    if (name.empty() || workers == 0) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
-    }
-    ArpFanout fanout;
-    fanout.m_rings.reserve(workers);
-    for (uint16_t worker = 0; worker < workers; ++worker) {
-        const auto ring_name = name + "_" + std::to_string(worker);
-        auto* ring = rte_ring_create_elem(ring_name.c_str(), sizeof(ArpUpdate), 256, SOCKET_ID_ANY, RING_F_SC_DEQ);
-        if (!ring) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
-        }
-        fanout.m_rings.push_back(ring);
-    }
-    return fanout;
-}
-
-/// @brief 移入全部更新环并清空源对象的环列表。
-ArpFanout::ArpFanout(ArpFanout&& other) noexcept : m_rings(std::exchange(other.m_rings, {})) {}
-
-/// @brief 释放每个更新环；前提是所有发布者和接收者已停止使用。
-ArpFanout::~ArpFanout() {
-    for (auto* ring : m_rings) {
+detail::ArpFanoutState::~ArpFanoutState() {
+    for (auto* ring : rings) {
         rte_ring_free(ring);
     }
 }
 
-/// @brief 将更新按值入环，跳过发送队列并累加各环的入队失败数。
+std::expected<ArpFanout, DpdkError> ArpFanout::create(const std::string& name, uint16_t workers, int socket_id) {
+    if (name.empty() || workers == 0) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    auto state = std::make_shared<detail::ArpFanoutState>();
+    state->rings.reserve(workers);
+    const int numa = socket_id < 0 ? SOCKET_ID_ANY : socket_id;
+    for (uint16_t worker = 0; worker < workers; ++worker) {
+        const auto ring_name = name + "_" + std::to_string(worker);
+        auto* ring = rte_ring_create_elem(ring_name.c_str(), sizeof(ArpUpdate), 256, numa, RING_F_SC_DEQ);
+        if (!ring) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kRingCreateFailed, rte_errno});
+        }
+        state->rings.push_back(ring);
+    }
+    return ArpFanout{std::move(state)};
+}
+
 size_t ArpFanout::publish(size_t sender, ArpUpdate update) noexcept {
+    if (!m_state) {
+        return 0;
+    }
     size_t dropped = 0;
-    for (size_t worker = 0; worker < m_rings.size(); ++worker) {
-        if (worker != sender && rte_ring_enqueue_elem(m_rings[worker], &update, sizeof(update)) != 0) {
+    for (size_t worker = 0; worker < m_state->rings.size(); ++worker) {
+        if (worker != sender && rte_ring_enqueue_elem(m_state->rings[worker], &update, sizeof(update)) != 0) {
             ++dropped;
         }
     }
     return dropped;
 }
 
-/// @brief 从指定消费者的环取一条完整更新，编号非法或未取到时返回空。
 std::optional<ArpUpdate> ArpFanout::receive(size_t worker) noexcept {
+    if (!m_state || worker >= m_state->rings.size()) {
+        return std::nullopt;
+    }
     ArpUpdate update;
-    if (worker >= m_rings.size() || rte_ring_dequeue_elem(m_rings[worker], &update, sizeof(update)) != 0) {
+    if (rte_ring_dequeue_elem(m_state->rings[worker], &update, sizeof(update)) != 0) {
         return std::nullopt;
     }
     return update;
 }
 
-/// @brief 将邻居有效期设为 60 秒，并预留固定上限的待发报文空间。
-ArpResolver::ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout)
-    : m_ip(ip), m_mac(mac), m_second(std::max<uint64_t>(tsc_hz, 1)), m_table(m_second * 60), m_fanout(fanout) {
+ArpResolver::ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout,
+                         Ipv4RouteConfig route)
+    : m_ip(ip), m_mac(mac), m_route(route), m_second(std::max<uint64_t>(tsc_hz, 1)),
+      m_retry_interval(std::max<uint64_t>(m_second / 4, 1)), m_table(m_second * 60),
+      m_fanout(fanout ? fanout->m_state : nullptr) {
     m_pending.reserve(kMaxPending);
+    m_solicitations.reserve(16);
 }
 
-/// @brief 拒绝学习本机 IP，以本轮时钟更新邻居表并记录跨队列发布失败。
+Ipv4Address ArpResolver::resolve_next_hop(Ipv4Address destination) const noexcept {
+    if (m_route.gateway != Ipv4Address{} && !same_subnet(destination, m_ip, m_route.netmask)) {
+        return m_route.gateway;
+    }
+    return destination;
+}
+
 bool ArpResolver::learn(QueueContext& context, Ipv4Address ip, MacAddress mac) {
     if (ip == m_ip || !m_table.learn(ip, mac, context.now_tsc())) {
         return false;
     }
     if (m_fanout) {
-        m_broadcast_drops += m_fanout->publish(context.queue_id(), ArpUpdate{ip, mac});
+        size_t dropped = 0;
+        ArpUpdate update{ip, mac};
+        for (size_t worker = 0; worker < m_fanout->rings.size(); ++worker) {
+            if (worker != context.queue_id() &&
+                rte_ring_enqueue_elem(m_fanout->rings[worker], &update, sizeof(update)) != 0) {
+                ++dropped;
+            }
+        }
+        m_broadcast_drops += dropped;
     }
     return true;
 }
 
-/// @brief 直接改写已验证帧的目的地址并提交给队列，不再查找邻居表。
+void ArpResolver::confirm_reachable(Ipv4Address destination, uint64_t now) noexcept {
+    static_cast<void>(m_table.confirm_reachable(resolve_next_hop(destination), now));
+}
+
 std::expected<void, DpdkError>
 ArpResolver::send_resolved(QueueContext& context, MacAddress mac, Mbuf&& packet) {
     write_octets(packet.data(), 0, mac);
     return context.send(std::move(packet));
 }
 
-/// @brief 使用本机 IP 和 MAC 构造二层广播请求，目标 MAC 在 ARP 载荷中置零。
-std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, Ipv4Address ip) {
-    auto request = context.allocate(0, EthernetView::kHeaderLength + ArpMessage::kWireSize);
+std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, Ipv4Address ip,
+                                                    std::optional<MacAddress> unicast_target) {
+    auto request = context.allocate_header(0, EthernetView::kHeaderLength + ArpMessage::kWireSize);
     if (!request) {
         return std::unexpected(request.error());
     }
     auto frame = request->data();
-    if (!write_ethernet(frame, kBroadcast, m_mac, kEtherTypeArp) ||
-        !write_arp(frame.subspan(EthernetView::kHeaderLength), {ArpOperation::kRequest, m_mac, m_ip, {}, ip})) {
+    const MacAddress dst_mac = unicast_target.value_or(kBroadcast);
+    const MacAddress arp_target_mac = unicast_target.value_or(MacAddress{});
+    if (!write_ethernet(frame, dst_mac, m_mac, kEtherTypeArp) ||
+        !write_arp(frame.subspan(EthernetView::kHeaderLength),
+                   {ArpOperation::kRequest, m_mac, m_ip, arp_target_mac, ip})) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return context.send(std::move(*request));
 }
 
-/// @brief 命中邻居表时直接排队；未命中时为同一下一跳合并解析请求并暂存报文。
-std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, Ipv4Address next_hop, Mbuf&& packet) {
-    if (!packet.is_contiguous() || packet.data().size() < EthernetView::kHeaderLength ||
-        next_hop[0] == 0 || next_hop[0] >= 224 || next_hop == m_ip) {
+ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, Ipv4Address destination) {
+    const Ipv4Address next_hop = resolve_next_hop(destination);
+    const auto status = m_table.lookup_status(next_hop, context.now_tsc());
+    if (status.mac && status.should_refresh && !context.tx_is_full()) {
+        // 后台单播预刷新失败不影响当前数据包发送，到期前仍会再次尝试。
+        static_cast<void>(solicit(context, next_hop, status.mac));
+    }
+    return status;
+}
+
+std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, Ipv4Address destination, Mbuf&& packet) {
+    if (!packet || packet.data().size() < EthernetView::kHeaderLength ||
+        destination[0] == 0 || destination[0] >= 224 || destination == m_ip) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    if (const auto mac = lookup(next_hop, context.now_tsc())) {
-        return send_resolved(context, *mac, std::move(packet));
+    const Ipv4Address next_hop = resolve_next_hop(destination);
+    if (next_hop[0] == 0 || next_hop[0] >= 224 || next_hop == m_ip) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const auto resolved = m_table.lookup_status(next_hop, context.now_tsc());
+    if (resolved.mac) {
+        if (resolved.should_refresh && context.tx_free_slots() >= 2) {
+            // 后台单播预刷新失败不影响数据帧发送。
+            static_cast<void>(solicit(context, next_hop, resolved.mac));
+        }
+        return send_resolved(context, *resolved.mac, std::move(packet));
     }
     if (m_pending.size() == kMaxPending) {
         return std::unexpected(DpdkError{DpdkErrorCode::kArpPendingFull, ENOBUFS});
     }
-    // 同一下一跳有报文待发时，后续报文复用已发起的解析请求。
-    if (std::ranges::none_of(m_pending, [next_hop](const Pending& entry) { return entry.address == next_hop; })) {
+    const auto tracker = std::ranges::find(m_solicitations, next_hop, &SolicitTracker::address);
+    if (tracker == m_solicitations.end()) {
         const auto sent = solicit(context, next_hop);
         if (!sent) {
             return std::unexpected(sent.error());
         }
+        m_solicitations.push_back(SolicitTracker{next_hop, context.now_tsc(), 1});
     }
     m_pending.push_back(Pending{next_hop, std::move(packet), context.now_tsc()});
     return {};
 }
 
-/// @brief 每轮先吸收最多 32 条更新，再释放超时报文并重试已解析但尚未入队的报文。
 void ArpResolver::on_tick(QueueContext& context) {
-    if (m_fanout) {
+    if (m_fanout && context.queue_id() < m_fanout->rings.size()) {
+        auto* ring = m_fanout->rings[context.queue_id()];
         for (size_t drained = 0; drained < 32; ++drained) {
-            const auto update = m_fanout->receive(context.queue_id());
-            if (!update) {
+            ArpUpdate update;
+            if (rte_ring_dequeue_elem(ring, &update, sizeof(update)) != 0) {
                 break;
             }
-            if (!m_table.learn(update->address, update->mac, context.now_tsc())) {
+            if (!m_table.learn(update.address, update.mac, context.now_tsc())) {
                 ++m_broadcast_drops;
             }
         }
     }
+    const uint64_t now = context.now_tsc();
     size_t kept = 0;
     for (size_t index = 0; index < m_pending.size(); ++index) {
         auto& pending = m_pending[index];
-        if (context.now_tsc() - pending.queued_at >= m_second) {
+        if (now >= pending.queued_at && now - pending.queued_at >= m_second) {
             ++m_pending_drops;
             continue;
         }
-        const auto mac = lookup(pending.address, context.now_tsc());
+        const auto mac = lookup(pending.address, now);
         if (mac && send_resolved(context, *mac, std::move(pending.packet))) {
             continue;
         }
@@ -157,6 +217,29 @@ void ArpResolver::on_tick(QueueContext& context) {
         ++kept;
     }
     m_pending.resize(kept);
+
+    // 对仍有待发报文且尚未解析的下一跳，按 250ms 周期重发 ARP 请求（最多 4 次）。
+    size_t kept_solicits = 0;
+    for (size_t index = 0; index < m_solicitations.size(); ++index) {
+        auto& tracker = m_solicitations[index];
+        const bool still_pending = std::ranges::any_of(
+            m_pending, [addr = tracker.address](const Pending& entry) { return entry.address == addr; });
+        if (!still_pending || lookup(tracker.address, now).has_value()) {
+            continue;
+        }
+        if (tracker.attempts < kMaxSolicitAttempts && now >= tracker.last_solicited &&
+            now - tracker.last_solicited >= m_retry_interval && !context.tx_is_full()) {
+            if (solicit(context, tracker.address)) {
+                tracker.last_solicited = now;
+                ++tracker.attempts;
+            }
+        }
+        if (kept_solicits != index) {
+            m_solicitations[kept_solicits] = tracker;
+        }
+        ++kept_solicits;
+    }
+    m_solicitations.resize(kept_solicits);
 }
 
 } // namespace galay::dpdk::stack

@@ -1,0 +1,295 @@
+#include "check.h"
+#include "tcp_fixture.h"
+#include <galay/cpp/galay-dpdk/common/checksum.h>
+#include <galay/cpp/galay-dpdk/protocol/ipv4.h>
+#include <galay/cpp/galay-dpdk/protocol/tcp.h>
+
+#include <algorithm>
+#include <atomic>
+#include <vector>
+
+namespace dpdk = galay::dpdk;
+namespace tcp = dpdk::tcp;
+namespace fixture = dpdk::test;
+
+namespace {
+
+int test_checksum_and_split_headers() {
+    std::array<std::byte, 97> payload{};
+    for (size_t i = 0; i < payload.size(); ++i) {
+        payload[i] = static_cast<std::byte>((i * 37 + 11) & 0xff);
+    }
+    const uint16_t whole = dpdk::internet_checksum(payload);
+    dpdk::ChecksumAccumulator acc;
+    // 故意在奇数偏移切分（1, 3, 17, 76）验证跨段奇偶对齐累加器。
+    acc.add(std::span{payload}.subspan(0, 1));
+    acc.add(std::span{payload}.subspan(1, 3));
+    acc.add(std::span{payload}.subspan(4, 17));
+    acc.add(std::span{payload}.subspan(21));
+    CHECK(acc.finish() == whole);
+
+    constexpr dpdk::Ipv4Address src{10, 1, 2, 3};
+    constexpr dpdk::Ipv4Address dst{10, 4, 5, 6};
+    std::array<std::byte, 20> ip_hdr{};
+    CHECK(dpdk::write_ipv4_header(ip_hdr, static_cast<uint16_t>(20 + 20 + payload.size()),
+                                  {.source = src, .destination = dst, .protocol = dpdk::kIpProtocolTcp, .dont_fragment = true},
+                                  false) == 20);
+    CHECK(dpdk::internet_checksum(ip_hdr) == 0);
+
+    std::array<std::byte, 20 + 97> contiguous{};
+    std::ranges::copy(payload, contiguous.begin() + 20);
+    const dpdk::TcpSpec spec{.source_port = 12345, .destination_port = 80, .sequence = 1000,
+                             .acknowledgement = 2000, .flags = {.psh = true, .ack = true}, .window = 4096};
+    CHECK(dpdk::write_tcp(contiguous, spec, src, dst, false) == contiguous.size());
+    std::array<std::byte, 20> split_tcp_hdr{};
+    const uint32_t payload_sum = dpdk::internet_checksum_sum(payload);
+    CHECK(dpdk::write_tcp_header(split_tcp_hdr, spec, payload.size(), payload_sum, src, dst,
+                                 dpdk::TcpChecksumMode::kSoftware) == 20);
+    CHECK(std::ranges::equal(split_tcp_hdr, std::span{contiguous}.first(20)));
+
+    std::array<std::byte, 20> tso_hdr{};
+    CHECK(dpdk::write_tcp_header(tso_hdr, spec, 4096, 0, src, dst, dpdk::TcpChecksumMode::kHardwareTso) == 20);
+    const uint16_t expected_tso_cksum = dpdk::internet_checksum_fold(
+        dpdk::tso_pseudo_header_sum(std::as_bytes(std::span{src}), std::as_bytes(std::span{dst}), dpdk::kIpProtocolTcp));
+    CHECK(dpdk::read_be16(tso_hdr, 16) == expected_tso_cksum);
+    return 0;
+}
+
+int test_sack_pipe_multi_loss_and_rto_skip() {
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    server_cfg.timestamps = client_cfg.timestamps = false;
+    server_cfg.delayed_ack_ms = 0;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    constexpr size_t mss = 536;
+    constexpr size_t total_segs = 10;
+    std::vector<std::byte> data(mss * total_segs);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::byte>(i % 251);
+    }
+    CHECK(client->send(link.client_id, data) == data.size());
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == total_segs);
+    const auto originals = std::exchange(link.from_client.segments, {});
+
+    // 丢弃 seg 0, 1, 2, 3，仅送达 seg 4..9，验证 RFC 6675 SACK Pipe 在单个 RTT 内批量补发多段！
+    for (size_t i = 4; i < total_segs; ++i) {
+        server->input(fixture::flip(originals[i]));
+        server->drain(link.from_server);
+        fixture::transfer(link.from_server, *client);
+    }
+    client->drain(link.from_client);
+    // 一次性应补发超过 1 个丢失段（修复原每 RTT 仅补发 1 段的缺陷）
+    CHECK(link.from_client.segments.size() >= 2);
+    for (const auto& seg : link.from_client.segments) {
+        CHECK(seg.sequence < originals[4].sequence);
+    }
+
+    // 接着验证 RTO 后跳过已被 SACK 确认的段：把全部补发段送达，再模拟一次 RTO 场景。
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    client->drain(link.from_client);
+    if (!link.from_client.segments.empty()) {
+        fixture::transfer(link.from_client, *server);
+        server->drain(link.from_server);
+        fixture::transfer(link.from_server, *client);
+    }
+    CHECK(client->connection_info(link.client_id)->send_buffered == 0);
+    CHECK(server->consume(link.server_id, data.size()));
+    return 0;
+}
+
+int test_rto_skips_sacked_segments() {
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    server_cfg.timestamps = client_cfg.timestamps = false;
+    server_cfg.delayed_ack_ms = 0;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    constexpr size_t mss = 536;
+    // 发 6 段，丢 seg 0、seg 1，送达 seg 2..5，模拟 dupACK 也丢失以强制进入 RTO；
+    // RTO 重发 seg 0 被 ACK 且携带 SACK [2..6) 后，只应重发 seg 1，绝不重发已 SACK 的 seg 2..5！
+    std::vector<std::byte> batch2(mss * 6, std::byte{0x5a});
+    CHECK(client->send(link.client_id, batch2) == batch2.size());
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 6);
+    const auto b2 = std::exchange(link.from_client.segments, {});
+    for (size_t i = 2; i < 6; ++i) {
+        server->input(fixture::flip(b2[i]));
+    }
+    server->drain(link.from_server);
+    link.from_server.segments.clear();
+
+    client->advance(130);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == b2[0].sequence);
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == b2[1].sequence);
+    return 0;
+}
+
+int test_tlp_tail_loss_probe() {
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    client_cfg.initial_rto_ms = 200;
+    client_cfg.min_rto_ms = 200;
+    client_cfg.tlp = true;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    const std::array<std::byte, 64> msg{};
+    CHECK(client->send(link.client_id, msg) == msg.size());
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1);
+    const uint32_t expected_seq = link.from_client.segments[0].sequence;
+    link.from_client.segments.clear(); // 尾包丢失！
+
+    // 远早于 200ms RTO（t=300），在 t=120 内 TLP 应主动探测重发该尾包。
+    client->advance(120);
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 && link.from_client.segments[0].sequence == expected_seq);
+    CHECK(client->connection_info(link.client_id)->retransmission_timeout_ms == 200);
+    return 0;
+}
+
+int test_pull_backpressure_and_small_packet_truesize() {
+    auto server = tcp::TcpStack::create(fixture::tcp_config(), 100);
+    auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp), 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    // 1. 拉模式背压：限制 sink 最多接收 1 段，确认其余段绝不丢弃且后续可完整拉出（带时间戳时 MSS = 524）。
+    std::array<std::byte, 524 * 4> data{};
+    CHECK(client->send(link.client_id, data) == data.size());
+    link.from_client.accept_limit = 1;
+    CHECK(client->drain(link.from_client) == 1);
+    CHECK(link.from_client.segments.size() == 1 && client->has_pending_tx());
+    link.from_client.accept_limit = std::numeric_limits<size_t>::max();
+    CHECK(client->drain(link.from_client) == 3);
+    CHECK(link.from_client.segments.size() == 4 && !client->has_pending_tx());
+    link.clear();
+
+    // 2. 小包 truesize 防内存池枯竭：1 字节外部大缓冲（truesize=2048）入栈后应立即紧凑拷贝并释放外部引用！
+    std::atomic<int> live_external{0};
+    struct Tracked {
+        std::byte b;
+        int refs;
+        std::atomic<int>* counter;
+    };
+    // 投递 100 个 1 字节乱序小包，检查外部大缓冲指针均已被立即替换释放（不钉死 Mempool）且扣减窗口。
+    const uint32_t win_before = server->connection_info(link.server_id)->receive_window;
+    for (uint32_t i = 0; i < 100; ++i) {
+        auto* tracked = new Tracked{static_cast<std::byte>(i), 1, &live_external};
+        live_external.fetch_add(1, std::memory_order_relaxed);
+        auto payload = tcp::TcpPayload::adopt(
+            std::span<const std::byte>{&tracked->b, 1}, tracked,
+            [](void* p) noexcept { ++static_cast<Tracked*>(p)->refs; },
+            [](void* p) noexcept {
+                auto* t = static_cast<Tracked*>(p);
+                if (--t->refs == 0) {
+                    t->counter->fetch_sub(1, std::memory_order_relaxed);
+                    delete t;
+                }
+            },
+            2048);
+        tcp::TcpSegment ooo{
+            .flow = link.server_flow,
+            .sequence = link.client_next + 10 + i * 2,
+            .acknowledgement = link.server_next,
+            .window = 4096,
+            .flags = {.ack = true},
+            .timestamp = {{100, 100}},
+            .payload = std::move(payload),
+        };
+        server->input(std::move(ooo));
+    }
+    CHECK(live_external.load(std::memory_order_relaxed) == 0);
+    CHECK(server->connection_info(link.server_id)->receive_window < win_before);
+    return 0;
+}
+
+int test_syn_cookie_and_time_wait_reuse() {
+    auto cfg = fixture::tcp_config();
+    cfg.max_connections = 4;
+    cfg.syn_cookies = true;
+    auto server = tcp::TcpStack::create(cfg, 1000);
+    CHECK(server && server->listen({.port = fixture::kServerPort, .backlog = 1}));
+
+    // 用 1 个半开连接占满 backlog=1，后续合法 SYN 应由无状态 SYN Cookie 响应（不增加 connection_count）。
+    tcp::TcpSegment flood_syn{.flow = {fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, 40001},
+                              .sequence = 1000, .window = 4096, .flags = {.syn = true}};
+    server->input(flood_syn);
+    CHECK(server->connection_count() == 1);
+    fixture::Sink sink;
+    server->drain(sink);
+    sink.segments.clear();
+
+    tcp::TcpSegment legit_syn{.flow = {fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, 40002},
+                              .sequence = 5000, .window = 8192, .flags = {.syn = true},
+                              .maximum_segment_size = 1460};
+    server->input(legit_syn);
+    CHECK(server->connection_count() == 1); // 无状态，不分配控制块！
+    server->drain(sink);
+    CHECK(sink.segments.size() == 1 && sink.segments[0].flags.syn && sink.segments[0].flags.ack);
+    const uint32_t cookie_seq = sink.segments[0].sequence;
+    sink.segments.clear();
+
+    // 发回合法第三次握手 ACK，连接应立即建立并触发 kConnected！
+    tcp::TcpSegment legit_ack{.flow = legit_syn.flow, .sequence = 5001, .acknowledgement = cookie_seq + 1,
+                              .window = 8192, .flags = {.ack = true}};
+    server->input(legit_ack);
+    server->drain(sink);
+    CHECK(server->connection_count() == 2);
+    CHECK(sink.events.size() == 1 && sink.events[0].type == tcp::TcpEventType::kConnected);
+    const auto established_id = sink.events[0].connection;
+    sink.events.clear();
+
+    // 主动关闭进入 TIME_WAIT 后，同四元组收到递增序号的新 SYN 应立刻回收旧 TIME_WAIT 并建连。
+    CHECK(server->shutdown_write(established_id));
+    server->drain(sink);
+    CHECK(sink.segments.size() == 1 && sink.segments[0].flags.fin);
+    const uint32_t fin_seq = sink.segments[0].sequence;
+    sink.segments.clear();
+    tcp::TcpSegment peer_fin_ack{.flow = legit_syn.flow, .sequence = 5001, .acknowledgement = fin_seq + 1,
+                                 .window = 8192, .flags = {.fin = true, .ack = true}};
+    server->input(peer_fin_ack);
+    server->drain(sink);
+    CHECK(server->connection_info(established_id)->state == tcp::TcpState::kTimeWait);
+    sink.segments.clear();
+    sink.events.clear();
+
+    // 复用同一四元组发新 SYN（序号递增）
+    tcp::TcpSegment reuse_syn{.flow = legit_syn.flow, .sequence = 9000, .window = 8192, .flags = {.syn = true}};
+    server->input(reuse_syn);
+    server->drain(sink);
+    CHECK(std::ranges::any_of(sink.segments, [](const auto& s) { return s.flags.syn && s.flags.ack; }));
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    return test_checksum_and_split_headers() ||
+           test_sack_pipe_multi_loss_and_rto_skip() ||
+           test_rto_skips_sacked_segments() ||
+           test_tlp_tail_loss_probe() ||
+           test_pull_backpressure_and_small_packet_truesize() ||
+           test_syn_cookie_and_time_wait_reuse();
+}

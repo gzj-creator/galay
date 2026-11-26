@@ -1,8 +1,8 @@
 /** @file congestion.h
- *  @brief TCP NewReno 发送窗口与快速恢复。
+ *  @brief TCP NewReno / RFC 6675 SACK 快速恢复拥塞控制。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 窗口单位为字节；序号比较遵守 32 位环绕。
+ *  @version 2.0
+ *  @details 窗口单位为字节；序号比较遵守 32 位环绕；支持 SACK Pipe 恢复与常规 NewReno。
  */
 #ifndef GALAY_DPDK_TCP_CONGESTION_H
 #define GALAY_DPDK_TCP_CONGESTION_H
@@ -18,32 +18,51 @@ inline bool seq_before(uint32_t sequence, uint32_t other) noexcept {
     return std::bit_cast<int32_t>(sequence - other) < 0;
 }
 
-/// @brief 维护单连接的拥塞窗口、慢启动阈值和 NewReno 恢复状态。
+/// @brief 维护单连接的拥塞窗口、慢启动阈值及 NewReno/SACK 快速恢复状态。
 class NewReno {
 public:
-    /// @brief 以协商的 MSS 为新连接设定初始拥塞窗口。
+    /// @brief 以协商的 MSS 为新连接设定初始拥塞窗口（RFC 6928 IW10）。
     void reset(uint16_t mss) noexcept {
         m_mss = mss;
-        m_window = std::min<uint32_t>(10 * mss, std::max<uint32_t>(2 * mss, 14600));
+        m_window = std::min<uint32_t>(10u * mss, std::max<uint32_t>(2u * mss, 14600u));
+        m_threshold = 0x3fffffff;
+        m_recover = 0;
+        m_ack_credit = 0;
+        m_duplicates = 0;
+        m_recovering = false;
     }
 
-    /// @brief 返回拥塞窗口字节数，不包含对端通告窗口的限制。
     uint32_t window() const noexcept { return m_window; }
-    /// @brief 判断是否处于快速恢复阶段。
+    uint32_t threshold() const noexcept { return m_threshold; }
     bool in_recovery() const noexcept { return m_recovering; }
-    /// @brief 清空连续重复 ACK 计数，不改变窗口或恢复状态。
     void reset_duplicates() noexcept { m_duplicates = 0; }
 
+    /// @brief 由 SACK 记分牌检测到丢失时直接进入 RFC 6675 快速恢复（cwnd 降至 ssthresh）。
+    bool enter_sack_recovery(uint32_t flight, uint32_t next) noexcept {
+        if (m_recovering) {
+            return false;
+        }
+        set_threshold(flight);
+        m_window = m_threshold;
+        m_recover = next;
+        m_recovering = true;
+        m_duplicates = 0;
+        return true;
+    }
+
     /** @brief 处理推进累计确认序号的 ACK；bytes 为新增确认字节，flight 为剩余在途序号数。
-     *  @return 快速恢复中的部分 ACK 返回 true，要求继续重传；其他情况返回 false。
+     *  @param sack_active 是否启用 SACK 记分牌恢复（启用时由 pipe 驱动，不做 NewReno 膨胀/收缩）。
+     *  @return 快速恢复中的部分 ACK 返回 true，提示继续补发；其他情况返回 false。
      */
-    bool acknowledge(uint32_t bytes, uint32_t acknowledgement, uint32_t flight) noexcept {
+    bool acknowledge(uint32_t bytes, uint32_t acknowledgement, uint32_t flight, bool sack_active = false) noexcept {
         reset_duplicates();
         if (m_recovering) {
             if (seq_before(acknowledgement, m_recover)) {
-                m_window -= std::min(m_window - m_mss, bytes);
-                if (bytes >= m_mss) {
-                    m_window += m_mss;
+                if (!sack_active) {
+                    m_window -= std::min(m_window - m_mss, bytes);
+                    if (bytes >= m_mss) {
+                        m_window += m_mss;
+                    }
                 }
                 return true;
             }
@@ -61,17 +80,19 @@ public:
         return false;
     }
 
-    /// @brief 处理合格的重复 ACK；第三次触发快速重传并返回 true，next 为恢复的结束边界。
-    bool duplicate(uint32_t flight, uint32_t next) noexcept {
+    /// @brief 处理合格的重复 ACK；第三次触发快速重传并返回 true，next 为恢复结束边界。
+    bool duplicate(uint32_t flight, uint32_t next, bool sack_active = false) noexcept {
         if (m_recovering) {
-            m_window = std::min(0x3fffffffu, m_window + m_mss);
+            if (!sack_active) {
+                m_window = std::min(0x3fffffffu, m_window + m_mss);
+            }
             return false;
         }
         if (++m_duplicates != 3) {
             return false;
         }
         set_threshold(flight);
-        m_window = m_threshold + 3 * m_mss;
+        m_window = sack_active ? m_threshold : m_threshold + 3u * m_mss;
         m_recover = next;
         m_recovering = true;
         return true;
@@ -86,9 +107,8 @@ public:
     }
 
 private:
-    /// @brief 以一半在途数据量更新慢启动阈值（至少两个 MSS），并清空已累计的 ACK 字节数。
     void set_threshold(uint32_t flight) noexcept {
-        m_threshold = std::max<uint32_t>(flight / 2, 2 * m_mss);
+        m_threshold = std::max<uint32_t>(flight / 2, 2u * m_mss);
         m_ack_credit = 0;
     }
 

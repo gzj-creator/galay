@@ -21,7 +21,7 @@ int main() {
     CHECK(established && established->state == tcp::TcpState::kEstablished && established->sack && established->timestamps);
     CHECK(established->send_window > 65535 && established->receive_window == 262144);
 
-    tcp::TcpSegment old{.flow = server_id.flow, .sequence = link.client_next, .acknowledgement = link.server_next,
+    tcp::TcpSegment old{.flow = link.server_flow, .sequence = link.client_next, .acknowledgement = link.server_next,
         .flags = {.ack = true}, .timestamp = {{99, 100}}};
     const std::array bytes{std::byte{7}, std::byte{8}, std::byte{9}};
     old.payload = tcp::TcpPayload::borrow(bytes);
@@ -58,7 +58,7 @@ int main() {
     CHECK(link.from_client.events.size() == 1 && link.from_client.events[0].type == tcp::TcpEventType::kWritable);
     link.clear();
 
-    tcp::TcpSegment challenge{.flow = server_id.flow,
+    tcp::TcpSegment challenge{.flow = link.server_flow,
         .sequence = link.client_next + static_cast<uint32_t>(bytes.size()) + 1, .flags = {.rst = true}};
     server->input(challenge);
     server->drain(link.from_server);
@@ -119,9 +119,11 @@ int main() {
     client->advance(199);
     CHECK(client->connection_count() == 0 && !client->connection_info(link.client_id));
 
-    auto half_open = tcp::TcpStack::create(fixture::tcp_config());
+    auto half_open_cfg = fixture::tcp_config();
+    half_open_cfg.syn_cookies = false;
+    auto half_open = tcp::TcpStack::create(half_open_cfg);
     CHECK(half_open && half_open->listen({.port = fixture::kServerPort, .backlog = 1}));
-    tcp::TcpSegment syn{.flow = server_id.flow, .sequence = 123, .flags = {.syn = true}};
+    tcp::TcpSegment syn{.flow = link.server_flow, .sequence = 123, .flags = {.syn = true}};
     half_open->input(syn);
     ++syn.flow.remote_port;
     half_open->input(syn);

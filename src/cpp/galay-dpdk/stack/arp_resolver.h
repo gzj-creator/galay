@@ -1,8 +1,8 @@
 /** @file arp_resolver.h
- *  @brief ARP 学习广播与有界待发送队列。
+ *  @brief ARP 跨队列学习广播、默认网关路由、重传探测与平滑预刷新。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 只有更新消息跨核共享，不共享邻居表或 mbuf。
+ *  @version 2.0
+ *  @details 支持同网段直连与跨网段默认网关；ARP 请求丢失按 250ms 自动重传，到期前自动单播续期。
  */
 #ifndef GALAY_DPDK_STACK_ARP_RESOLVER_H
 #define GALAY_DPDK_STACK_ARP_RESOLVER_H
@@ -10,7 +10,18 @@
 #include "arp.h"
 #include "../core/queue_context.h"
 
+#include <memory>
+#include <string>
+
+struct rte_ring;
+
 namespace galay::dpdk::stack {
+
+/// @brief IPv4 子网掩码与默认网关配置；gateway 为全零时仅支持同网段直连 ARP。
+struct Ipv4RouteConfig {
+    Ipv4Address netmask{255, 255, 255, 0};
+    Ipv4Address gateway{};
+};
 
 /// @brief 跨队列复制的邻居映射，只含地址，不持有 mbuf 或邻居表引用。
 struct ArpUpdate {
@@ -20,18 +31,25 @@ struct ArpUpdate {
     std::array<uint8_t, 2> padding{};
 };
 
+namespace detail {
+struct ArpFanoutState {
+    std::vector<rte_ring*> rings;
+    ~ArpFanoutState();
+};
+} // namespace detail
+
 /** @brief 为每个工作队列提供一个多生产者、单消费者更新环。
- *  @details 多个队列可并发 publish；每个 worker 仅由对应队列线程 receive。
- *  所有使用者停止后才能销毁广播对象。
+ *  @details 内部使用共享稳定状态持有 rte_ring* 数组，移动 ArpFanout 不会导致已绑定的解析器悬垂。
  */
 class ArpFanout {
 public:
-    /// @brief 用 name 作为环名的唯一前缀，为编号 [0, workers) 的队列创建更新环。
-    static std::expected<ArpFanout, DpdkError> create(const std::string& name, uint16_t workers);
-    /// @brief 转移更新环所有权；已有解析器借用时不可再移动。
-    ArpFanout(ArpFanout&& other) noexcept;
-    /// @brief 释放更新环，不等待使用它们的工作线程结束。
-    ~ArpFanout();
+    /// @brief 用 name 作为环名唯一前缀，在指定 NUMA 节点为 [0, workers) 队列创建更新环。
+    static std::expected<ArpFanout, DpdkError> create(const std::string& name, uint16_t workers,
+                                                      int socket_id = -1);
+    /// @brief 转移更新环所有权，已关联解析器仍安全有效。
+    ArpFanout(ArpFanout&& other) noexcept = default;
+    ArpFanout& operator=(ArpFanout&&) = delete;
+    ~ArpFanout() = default;
 
     /// @brief 向除 sender 外的队列复制映射；返回未能入环的副本数，不等待也不重试。
     size_t publish(size_t sender, ArpUpdate update) noexcept;
@@ -39,28 +57,42 @@ public:
     std::optional<ArpUpdate> receive(size_t worker) noexcept;
 
 private:
-    /// @brief 建立尚不持有更新环的对象，由 create 逐个创建并接管。
-    ArpFanout() = default;
+    friend class ArpResolver;
 
-    std::vector<rte_ring*> m_rings;
+    explicit ArpFanout(std::shared_ptr<detail::ArpFanoutState> state) noexcept : m_state(std::move(state)) {}
+
+    std::shared_ptr<detail::ArpFanoutState> m_state;
 };
 
-/// @brief 单队列的邻居解析器；缓存映射，并暂存等待 ARP 解析的出站报文。
+/// @brief 单队列邻居解析器：支持默认网关选路、MAC epoch 缓存、ARP 250ms 重传与 45s 单播预刷新。
 class ArpResolver {
 public:
-    /// @brief 指定本地地址和每秒 TSC 周期数；可选 fanout 须比本解析器活得更久。
-    ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout = nullptr);
+    /// @brief 指定本地地址、MAC、TSC 频率、可选跨队列广播器及子网/网关路由配置。
+    ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout = nullptr,
+                Ipv4RouteConfig route = {});
 
-    /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功，不表示广播全部成功。
+    /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址。
+    Ipv4Address resolve_next_hop(Ipv4Address destination) const noexcept;
+    /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功。
     bool learn(QueueContext& context, Ipv4Address ip, MacAddress mac);
+    /// @brief 上层双向确认（例如收到合法 TCP ACK）后刷新对应下一跳邻居的可达时间戳。
+    void confirm_reachable(Ipv4Address destination, uint64_t now) noexcept;
     /// @brief 以 TSC 周期为时间戳查找本队列中的有效邻居；不发出请求。
-    std::optional<MacAddress> lookup(Ipv4Address ip, uint64_t now) { return m_table.lookup(ip, now); }
-    /** @brief 将已有 Ethernet 头的连续报文发往本链路下一跳，由解析器填写目的 MAC。
-     *  @details 命中邻居表时进入 TX 批次；未命中时按需请求 ARP，并进入容量为 128 的待发队列。
+    std::optional<MacAddress> lookup(Ipv4Address ip, uint64_t now) noexcept { return m_table.lookup(ip, now); }
+    /// @brief 借用底层邻居表（供连接缓存校验 epoch）。
+    const ArpTable& table() const noexcept { return m_table; }
+
+    /** @brief 解析目的 IP 的下一跳 MAC；若命中且接近到期，自动触发一次后台单播预刷新。
+     *  @return 命中返回 MAC 与当前表 epoch；未命中返回空。
+     */
+    ArpLookupResult resolve_for_tx(QueueContext& context, Ipv4Address destination);
+
+    /** @brief 将已有 Ethernet 头的连续或多段报文发往目的 IP，由解析器选路并填写目的 MAC。
+     *  @details 命中邻居表时直接提交 TX 批次；未命中时发起 ARP 请求并暂存于有界待发队列。
      *  @return 成功接管 packet（可能尚待解析）；失败仍归调用者，但目的 MAC 可能已被改写。
      */
-    std::expected<void, DpdkError> transmit(QueueContext& context, Ipv4Address next_hop, Mbuf&& packet);
-    /// @brief 收取其他队列的更新并重试已解析的待发报文；释放等待至少一秒的报文。
+    std::expected<void, DpdkError> transmit(QueueContext& context, Ipv4Address destination, Mbuf&& packet);
+    /// @brief 收取跨队列 ARP 更新、按 250ms 重试丢失的 ARP 请求并释放超过 1 秒的超时报文。
     void on_tick(QueueContext& context);
 
     /// @brief 累计未能发布或未被本队列接受的更新数。
@@ -74,18 +106,27 @@ private:
         Mbuf packet;
         uint64_t queued_at;
     };
+    struct SolicitTracker {
+        Ipv4Address address;
+        uint64_t last_solicited;
+        uint8_t attempts;
+    };
 
-    /// @brief 为下一跳分配并排入一条广播 ARP 请求，不修改待发列表。
-    std::expected<void, DpdkError> solicit(QueueContext& context, Ipv4Address ip);
-    /// @brief 以已解析地址填充二层目的 MAC；只有成功入队才转移报文所有权。
+    /// @brief 使用 TX 头池分配并排入广播或单播 ARP 请求。
+    std::expected<void, DpdkError> solicit(QueueContext& context, Ipv4Address ip,
+                                           std::optional<MacAddress> unicast_target = std::nullopt);
+    /// @brief 填写二层目的 MAC 并提交给队列；仅成功入队才转移报文所有权。
     std::expected<void, DpdkError> send_resolved(QueueContext& context, MacAddress mac, Mbuf&& packet);
 
     Ipv4Address m_ip;
     MacAddress m_mac;
+    Ipv4RouteConfig m_route;
     uint64_t m_second;
+    uint64_t m_retry_interval;
     ArpTable m_table;
-    ArpFanout* m_fanout;
+    std::shared_ptr<detail::ArpFanoutState> m_fanout;
     std::vector<Pending> m_pending;
+    std::vector<SolicitTracker> m_solicitations;
     uint64_t m_broadcast_drops = 0;
     uint64_t m_pending_drops = 0;
 };

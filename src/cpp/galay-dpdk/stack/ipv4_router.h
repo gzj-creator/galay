@@ -1,8 +1,8 @@
 /** @file ipv4_router.h
- *  @brief 本地单播 IPv4 分发及 ARP/ICMP 应答。
+ *  @brief 本地单播 IPv4 两阶段批处理分发及 ARP/ICMP 应答。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 不转发报文，不重组分片；每队列独立状态与计数。
+ *  @version 2.0
+ *  @details RX Burst 内先批量入栈 TCP，批次末尾统一触发一次 on_rx_burst_complete 合并交付与出站。
  */
 #ifndef GALAY_DPDK_STACK_IPV4_ROUTER_H
 #define GALAY_DPDK_STACK_IPV4_ROUTER_H
@@ -47,46 +47,54 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram);
 namespace detail {
 /// @brief 将 ARP 请求所在的 mbuf 原地改写为应答并提交到 TX 批次。
 std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
-                                        Ipv4Address address, MacAddress mac);
+                                         Ipv4Address address, MacAddress mac);
 /// @brief 复用入站 mbuf 构造 ICMPv4 回显应答，保留标识、序号和载荷。
 std::expected<void, DpdkError> reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
-                                         const IcmpEcho& echo);
-}
+                                          const IcmpEcho& echo);
+} // namespace detail
 
-/// @brief TCP 处理器契约：接收通过 IPv4 分发的报文，并在每轮轮询推进自身状态。
+/// @brief 两阶段批处理 TCP 处理器契约：单帧仅入栈，批次末尾统一合并交付事件与按配额发包。
 template <typename Handler>
 concept TcpPacketHandler = requires(Handler& handler, QueueContext& context, Mbuf& packet, ArpResolver& arp,
                                     const Ipv4Ingress& ingress) {
-    { handler.on_tcp(context, packet, ingress, arp) } -> std::same_as<void>;
+    { handler.on_tcp_packet(context, packet, ingress, arp) } -> std::same_as<void>;
+    { handler.on_rx_burst_complete(context, arp) } -> std::same_as<void>;
     { handler.on_tick(context, arp) } -> std::same_as<void>;
     { handler.address() } -> std::same_as<Ipv4Address>;
     { handler.mac() } -> std::same_as<MacAddress>;
     { handler.tsc_hz() } -> std::same_as<uint64_t>;
 };
 
-/// @brief 队列线程的本地 IPv4 入口；处理 ARP 和 ICMP echo，分发 UDP 和可选的 TCP。
+/// @brief 队列线程的本地 IPv4 入口；处理 ARP 和 ICMP echo，分发 UDP 和可选的两阶段批处理 TCP。
 template <typename Udp = void, typename TcpHandler = void>
     requires (std::same_as<TcpHandler, void> || TcpPacketHandler<TcpHandler>)
 class Ipv4Router {
 public:
-    /** @brief 为本队列的本地 IP 和 MAC 初始化分发器及邻居表。
+    /** @brief 为本队列的本地 IP 和 MAC 初始化分发器、邻居表与可选默认网关路由。
      *  @note udp、非空 fanout 和非空 tcp 均由调用方持有且须比本对象活得更久。
-     *  tsc_hz 是队列时钟每秒的 TSC 周期数，用于邻居及待发报文的老化。
      */
-    Ipv4Router(Ipv4Address address, MacAddress mac, uint64_t tsc_hz, Udp* udp, ArpFanout* fanout = nullptr)
+    Ipv4Router(Ipv4Address address, MacAddress mac, uint64_t tsc_hz, Udp* udp,
+               ArpFanout* fanout = nullptr, Ipv4RouteConfig route = {})
         requires std::same_as<TcpHandler, void>
-        : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout) {}
+        : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout, route) {}
 
     template <TcpPacketHandler Endpoint>
         requires std::same_as<Endpoint, TcpHandler>
-    explicit Ipv4Router(Endpoint& tcp, ArpFanout* fanout = nullptr, Udp* udp = nullptr)
+    explicit Ipv4Router(Endpoint& tcp, ArpFanout* fanout = nullptr, Udp* udp = nullptr,
+                        Ipv4RouteConfig route = {})
         : m_address(tcp.address()), m_mac(tcp.mac()), m_udp(udp),
-          m_arp(m_address, m_mac, tcp.tsc_hz(), fanout), m_tcp(&tcp) {}
+          m_arp(m_address, m_mac, tcp.tsc_hz(), fanout, route), m_tcp(&tcp) {}
 
-    /// @brief 顺序处理本轮收到的连续帧；未交给应答或处理器的 mbuf 仍由调用方持有。
+    /// @brief 批量处理本轮收到的连续帧；若本批包含 TCP 帧，在末尾统一触发一次批处理完成回调。
     void on_packets(QueueContext& context, std::span<Mbuf> packets) {
+        bool had_tcp = false;
         for (auto& packet : packets) {
-            dispatch(context, packet);
+            had_tcp |= dispatch(context, packet);
+        }
+        if constexpr (!std::same_as<TcpHandler, void>) {
+            if (had_tcp) {
+                m_tcp->on_rx_burst_complete(context, m_arp);
+            }
         }
     }
 
@@ -100,11 +108,10 @@ public:
 
     /// @brief 借用本队列的累计分发计数，只能在所属队列线程访问。
     const Ipv4RouterStats& stats() const noexcept { return m_stats; }
-    /// @brief 借用本队列的邻居解析器，供应用发送本链路 IPv4 帧。
+    /// @brief 借用本队列的邻居解析器，供应用发送本链路或跨网段 IPv4 帧。
     ArpResolver& arp() noexcept { return m_arp; }
 
 private:
-    /// @brief 校验 ARP 的链路地址与目标，学习有效发送者并对本机请求产生应答。
     void handle_arp(QueueContext& context, Mbuf& packet, const EthernetView& ethernet) {
         constexpr MacAddress broadcast{255, 255, 255, 255, 255, 255};
         if (ethernet.destination() != m_mac && ethernet.destination() != broadcast) {
@@ -134,26 +141,25 @@ private:
         }
     }
 
-    /// @brief 分类单帧并更新统计，仅向协议处理器分发通过本机地址和 IPv4 分片检查的报文。
-    void dispatch(QueueContext& context, Mbuf& packet) {
+    /// @brief 分类单帧并更新统计；若成功交付 TCP 处理器则返回 true。
+    bool dispatch(QueueContext& context, Mbuf& packet) {
         const auto ethernet = parse_ethernet(packet.data());
         if (!ethernet) {
             ++m_stats.invalid_ethernet;
-            return;
+            return false;
         }
         if (ethernet->ether_type() == kEtherTypeArp) {
             handle_arp(context, packet, *ethernet);
-            return;
+            return false;
         }
         if (ethernet->destination() != m_mac) {
             ++m_stats.filtered;
-            return;
+            return false;
         }
-        // 只有 PMD 明确确认校验通过时，才跳过软件头校验。
         const auto ip_status = packet.ip_checksum();
         if (ip_status == ChecksumStatus::kBad) {
             ++m_stats.bad_checksum;
-            return;
+            return false;
         }
         const auto ip = parse_ipv4(ethernet->payload(), ip_status == ChecksumStatus::kGood);
         if (!ip) {
@@ -162,15 +168,15 @@ private:
             } else {
                 ++m_stats.invalid_ipv4;
             }
-            return;
+            return false;
         }
         if (ip->destination() != m_address || ip->ttl() == 0 || ip->source()[0] == 0 || ip->source()[0] >= 224) {
             ++m_stats.filtered;
-            return;
+            return false;
         }
         if (ip->more_fragments() || ip->fragment_offset() != 0) {
             ++m_stats.fragments;
-            return;
+            return false;
         }
         const Ipv4Ingress ingress{ethernet->source(), m_mac, *ip};
         if (ip->protocol() == kIpProtocolIcmp) {
@@ -188,18 +194,18 @@ private:
                     ++m_stats.response_errors;
                 }
             }
-            return;
+            return false;
         }
         if (ip->protocol() != kIpProtocolUdp) {
             if constexpr (!std::same_as<TcpHandler, void>) {
                 if (ip->protocol() == kIpProtocolTcp) {
-                    m_tcp->on_tcp(context, packet, ingress, m_arp);
+                    m_tcp->on_tcp_packet(context, packet, ingress, m_arp);
                     ++m_stats.tcp_delivered;
-                    return;
+                    return true;
                 }
             }
             ++m_stats.unsupported_protocol;
-            return;
+            return false;
         }
         if constexpr (std::same_as<Udp, void>) {
             ++m_stats.unsupported_protocol;
@@ -208,6 +214,7 @@ private:
         } else {
             ++m_stats.unsupported_protocol;
         }
+        return false;
     }
 
     void dispatch_udp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress)
@@ -241,7 +248,7 @@ private:
 };
 
 template <TcpPacketHandler Endpoint, typename Udp = void>
-Ipv4Router(Endpoint&, ArpFanout* = nullptr, Udp* = nullptr) -> Ipv4Router<Udp, Endpoint>;
+Ipv4Router(Endpoint&, ArpFanout* = nullptr, Udp* = nullptr, Ipv4RouteConfig = {}) -> Ipv4Router<Udp, Endpoint>;
 
 } // namespace galay::dpdk::stack
 

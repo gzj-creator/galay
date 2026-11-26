@@ -1,5 +1,5 @@
 /** @file eal.cc
- *  @brief EAL 启动参数转换与进程级清理。
+ *  @brief EAL 启动参数转换、无锁防并发初始化与进程级清理。
  */
 #include "eal.h"
 
@@ -12,17 +12,24 @@
 
 namespace galay::dpdk {
 namespace {
-std::atomic<bool> eal_initialized{false};
-}
 
-/// @brief 补齐程序名和 argv 结束标记，仅在底层初始化成功后交出清理句柄。
+enum class EalState : uint8_t { kIdle = 0, kInitializing = 1, kInitialized = 2 };
+
+std::atomic<uint8_t> g_eal_state{static_cast<uint8_t>(EalState::kIdle)};
+
+} // namespace
+
+/// @brief 原子互斥保护 EAL 初始化，补齐程序名和 argv 结束标记，仅在底层成功后交出清理句柄。
 std::expected<Eal, DpdkError> Eal::init(const EalConfig& config) {
-    if (eal_initialized.load(std::memory_order_acquire)) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kEalInitFailed, EALREADY});
-    }
     if (config.arguments.size() >= std::numeric_limits<int>::max() - 1) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
+    uint8_t expected = static_cast<uint8_t>(EalState::kIdle);
+    if (!g_eal_state.compare_exchange_strong(expected, static_cast<uint8_t>(EalState::kInitializing),
+                                             std::memory_order_acq_rel, std::memory_order_acquire)) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kEalInitFailed, EALREADY});
+    }
+
     auto arguments = config.arguments;
     arguments.insert(arguments.begin(), "galay-dpdk");
     std::vector<char*> argv;
@@ -32,14 +39,17 @@ std::expected<Eal, DpdkError> Eal::init(const EalConfig& config) {
     }
     argv.push_back(nullptr);
     if (rte_eal_init(static_cast<int>(arguments.size()), argv.data()) < 0) {
-        return std::unexpected(DpdkError{DpdkErrorCode::kEalInitFailed, rte_errno});
+        const int err = rte_errno;
+        g_eal_state.store(static_cast<uint8_t>(EalState::kIdle), std::memory_order_release);
+        return std::unexpected(DpdkError{DpdkErrorCode::kEalInitFailed, err});
     }
-    eal_initialized.store(true, std::memory_order_release);
+    g_eal_state.store(static_cast<uint8_t>(EalState::kInitialized), std::memory_order_release);
     return Eal{true};
 }
 
 /// @brief 接管源对象的活动标志并将其清除，避免重复清理。
 Eal::Eal(Eal&& other) noexcept : m_active(std::exchange(other.m_active, false)) {}
+
 /// @brief 清理尚未关闭的 EAL，析构期间无法返回的错误只作诊断报告。
 Eal::~Eal() { detail::report_cleanup_error(close()); }
 

@@ -13,14 +13,22 @@ inline constexpr uint16_t kServerPort = 8080;
 inline tcp::TcpConfig tcp_config(Ipv4Address ip = kServerIp) {
     return {.address = ip, .isn_secret = {0x750053d17083640c, 0x6699ca6bd373acd4},
             .mtu = 576, .initial_rto_ms = 20, .min_rto_ms = 20, .delayed_ack_ms = 4,
-            .time_wait_ms = 40, .fin_wait_ms = 100, .nagle = false};
+            .time_wait_ms = 40, .fin_wait_ms = 100, .tlp = false, .nagle = false};
 }
 
 struct Sink {
     std::vector<tcp::TcpSegment> segments;
     std::vector<tcp::TcpEvent> events;
+    size_t accept_limit = std::numeric_limits<size_t>::max();
 
-    void on_segment(tcp::TcpSegment segment) { segments.push_back(std::move(segment)); }
+    bool on_segment(const tcp::TcpSegment& segment) {
+        if (segments.size() >= accept_limit) {
+            return false;
+        }
+        segments.push_back(segment);
+        return true;
+    }
+
     void on_event(tcp::TcpEvent event) { events.push_back(std::move(event)); }
 };
 
@@ -74,6 +82,7 @@ public:
             return false;
         }
         server_id = from_server.events[0].connection;
+        server_flow = from_server.events[0].flow;
         clear();
         return true;
     }
@@ -91,6 +100,7 @@ public:
     Sink from_server;
     tcp::ConnectionId client_id{};
     tcp::ConnectionId server_id{};
+    tcp::TcpFlow server_flow{};
     uint32_t client_next = 0;
     uint32_t server_next = 0;
 };

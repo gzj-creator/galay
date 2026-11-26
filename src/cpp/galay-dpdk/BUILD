@@ -13,4 +13,5 @@ cc_library(
     strip_include_prefix = ".",
     include_prefix = "galay/cpp/galay-dpdk",
     copts = ["-std=c++23"],
+    deps = ["//src/cpp/galay-utils:galay-utils"],
 )

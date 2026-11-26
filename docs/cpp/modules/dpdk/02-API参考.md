@@ -23,13 +23,12 @@
 |---|---|
 | `Eal::init(EalConfig)` | EAL 参数不含程序名。返回进程级所有者；关闭后不能重新初始化。 |
 | `Mempool::create(MempoolConfig)` | 默认每个 lcore 缓存 `min(256, capacity / 4)` 个 mbuf；显式设置 `cache_size = 0` 关闭。`close()` 在有 mbuf 未归还时失败。 |
-| `Port::start(PortConfig, pool)` | 校验端口、描述符、队列和卸载；多队列须读回重复 `0x6d5a` RSS 密钥和 RETA。 |
-| `QueueContext::create(port, queue_id, tx_burst)` | 调用者保证每对队列仅一个线程操作；`tx_burst` 取 `1..256`。 |
-| `Mempool::allocate(headroom, length)` / `QueueContext::allocate` | 返回拥有指定数据长度和至少所需 headroom 的 `Mbuf`，失败保留 errno 语义。 |
-| `Mbuf::prepend_span` / `adjust_head` / `trim` | 分别增加首部、移除首部、裁减尾部，越界返回错误。`release` / `adopt` 用于原始指针的所有权移交。 |
-| `QueueContext::send` / `flush` | `send` 成功接管 mbuf；批次满时拒绝但不移动对象，增加 `tx_rejected`。`flush` 返回 `sent` 和 `pending`，未被 PMD 接收的 mbuf 按序保留在原批次，下次提交；销毁上下文时归还剩余 mbuf。 |
-| `PollThread::bind(cpu)` / `close()` | `core/poll_thread.h` 或 `import galay.dpdk;`。EAL 启动后将当前线程绑到指定 Linux CPU，`-1` 选择当前亲和性掩码中的首个 CPU。按需注册非 EAL 线程，受 DPDK 的单进程限制；在原线程关闭时恢复亲和性，只注销自己注册的 lcore。 |
-| `PollLoop::poll_once` / `run` | 单轮返回 RX 个数及 TX 结果，不绑核。`run` 用 `PollThread` 绑核并在当前线程忙轮询直到 `request_stop`，不创建线程。Handler 持久存活，`on_packets` 必需，`on_idle` 和 `on_tick` 可选。 |
+| `Port::start(PortConfig, pool)` | 校验端口、MTU 与数据室容量、队列与显式卸载；`auto_offloads=true` 自动启用校验和/多段/TSO；多队列优先启用 `SYMMETRIC_TOEPLITZ_SORT` 并均匀写入 RETA；提供 `link_status()` 与 `hardware_stats()`。 |
+| `QueueContext::create(port, queue_id, [tx_header_pool,] tx_burst)` | 调用者保证每对队列仅一个线程操作；支持传入独立 TX 头池隔离 RX 积压；`tx_free_slots()` 与 `reclaim_tx_done()` 支撑拉模式背压与空闲回收。 |
+| `Mempool::allocate` / `allocate_bulk_from` / `free_bulk` | 支持单包、批量分配与批量回收；`native_handle()` 地址跨移动稳定。 |
+| `Mbuf`（全内联） | 除 `prepend_span`/`adjust_head`/`trim` 外新增 `packet_length()`、`segment_count()`、`chain()`、`retain()` 与 `for_each_segment()` 支持多段零拷贝。 |
+| `PollThread::bind(cpu)` / `bind_on_socket(socket_id, physical_only)` / `close()` | 与 `galay::utils::CPU` 共享进程级独占核位图；非 EAL 线程先注册 lcore 再绑核，支持按 `Port::socket_id()` 自动选取本地 NUMA 物理核，冲突返回 `kCpuBusy`。 |
+| `PollLoop::poll_once` / `run` | 双级预取 RX、批次末尾 `free_bulk` 回收未移走 mbuf，空闲自动触发 `reclaim_tx_done()`。 |
 
 资源错误使用 `DpdkError::code()` 与 `rte_errno_value()` 区分模块阶段和系统原因。需要检查收尾状态时显式调用 `close()`。
 
@@ -50,8 +49,10 @@
 |---|---|
 | `TcpStack::create(config, now_ms)` | 设置本地 IPv4、MTU、收发窗口、容量和定时器；`isn_secret` 必须从系统随机源取得。时间轮默认 1000 槽、1 ms 精度。 |
 | `listen({.port = port, .backlog = backlog})` / `unlisten(port)` | 在本队列注册监听端口；backlog 限制尚未完成握手的连接。端口不存在或仍有半开连接时 `unlisten` 返回 `false`。 |
-| `TcpStack::connect(remote, remote_port, local_port)` | 启动主动连接，返回带代次的 `ConnectionId`；待 `kConnected` 才可发送。直接调用核心时须自行选定源端口。 |
-| `TcpEndpoint::connect(remote, remote_port, entropy, range)` | 使用端点绑定的队列选取符合 RSS 分流的源端口；`entropy` 决定扫描起点，失败返回 `TcpConnectError`。 |
+| `TcpStack::connect(remote, remote_port, local_port)` | 启动主动连接，返回 8 字节紧凑 `ConnectionId{slot, generation}`；通过 `connection_flow(id)` 或 `TcpEvent::flow` 读取四元组。 |
+| `TcpEndpoint::connect` / `connect_with_pool` / `SourcePortPool` | 支持传统扫描与预分桶 $O(1)$ 源端口池，自动匹配端口 `rss_mode()`。 |
+| `drain_events` / `drain_segments(max_segments, sink)` | 拉模式出站契约：`on_segment` 返回 `false` 时不提交 `send_next` 与窗口状态，下轮无损重试，永不静默丢段。 |
+| `begin_rx_burst` / `finish_rx_burst` | 批内合并累计 ACK 并通过回调刷新活跃邻居可达时间；极小载荷（`<= 256B`）自动紧凑拷贝释放外部 `rte_mbuf`。 |
 | `send(id, bytes)` | 返回实际接受的字节数；有所有权的 `TcpPayload` 保留引用，借用的 span 会复制。缓冲区已满返回 `kWouldBlock`；`kWritable` 表示 ACK 已释放部分发送空间。 |
 | `consume(id, length)` | 归还已经交付的接收窗口额度，超出未消费字节数返回 `kInvalidCount`；不会替应用释放 `TcpPayload`。 |
 | `shutdown_write(id)` / `reset(id)` | 前者发送缓冲数据后发 FIN，仍允许收数据；后者立即丢弃该连接并交付错误事件。 |

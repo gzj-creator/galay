@@ -66,28 +66,46 @@ std::expected<Ipv4View, ParseError> parse_ipv4(std::span<const std::byte> packet
     return view;
 }
 
+/// @brief 仅写入 20 字节无选项 IPv4 头，支持头部与载荷分离的链式报文。
+std::expected<size_t, ParseError>
+write_ipv4_header(std::span<std::byte> header_out, uint16_t total_length,
+                  const Ipv4Spec& spec, bool skip_checksum) noexcept {
+    if (header_out.size() < Ipv4View::kMinHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(header_out.size())});
+    }
+    if (total_length < Ipv4View::kMinHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, total_length});
+    }
+    if (spec.fragment_offset > 0x1fff) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, spec.fragment_offset});
+    }
+    header_out[0] = std::byte{0x45};
+    header_out[1] = std::byte{0};
+    write_be16(header_out, 2, total_length);
+    write_be16(header_out, 4, spec.identification);
+    write_be16(header_out, 6, static_cast<uint16_t>((spec.dont_fragment ? 0x4000 : 0) |
+                                                    (spec.more_fragments ? 0x2000 : 0) | spec.fragment_offset));
+    header_out[8] = static_cast<std::byte>(spec.ttl);
+    header_out[9] = static_cast<std::byte>(spec.protocol);
+    write_be16(header_out, 10, 0);
+    write_octets(header_out, 12, spec.source);
+    write_octets(header_out, 16, spec.destination);
+    if (!skip_checksum) {
+        write_be16(header_out, 10, internet_checksum(header_out.first(Ipv4View::kMinHeaderLength)));
+    }
+    return Ipv4View::kMinHeaderLength;
+}
+
 /// @brief 以输出范围的大小填写总长度，构造无选项 IPv4 头并按需计算校验和。
 std::expected<size_t, ParseError>
 write_ipv4(std::span<std::byte> out, const Ipv4Spec& spec, bool skip_checksum) noexcept {
     if (out.size() < Ipv4View::kMinHeaderLength || out.size() > std::numeric_limits<uint16_t>::max()) {
         return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, static_cast<uint32_t>(out.size())});
     }
-    if (spec.fragment_offset > 0x1fff) {
-        return std::unexpected(ParseError{ParseErrorCode::kBadTotalLength, spec.fragment_offset});
-    }
-    out[0] = std::byte{0x45};
-    out[1] = std::byte{0};
-    write_be16(out, 2, static_cast<uint16_t>(out.size()));
-    write_be16(out, 4, spec.identification);
-    write_be16(out, 6, static_cast<uint16_t>((spec.dont_fragment ? 0x4000 : 0) |
-                                            (spec.more_fragments ? 0x2000 : 0) | spec.fragment_offset));
-    out[8] = static_cast<std::byte>(spec.ttl);
-    out[9] = static_cast<std::byte>(spec.protocol);
-    write_be16(out, 10, 0);
-    write_octets(out, 12, spec.source);
-    write_octets(out, 16, spec.destination);
-    if (!skip_checksum) {
-        write_be16(out, 10, internet_checksum(out.first(Ipv4View::kMinHeaderLength)));
+    const auto written = write_ipv4_header(out.first(Ipv4View::kMinHeaderLength),
+                                           static_cast<uint16_t>(out.size()), spec, skip_checksum);
+    if (!written) {
+        return std::unexpected(written.error());
     }
     return out.size();
 }

@@ -4,13 +4,16 @@
 #include <galay/cpp/galay-dpdk/tcp/endpoint.h>
 #include "ring_fixture.h"
 
+#include <cinttypes>
 #include <csignal>
+#include <optional>
 #include <poll.h>
 #include <string_view>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <vector>
 
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
@@ -29,7 +32,8 @@ volatile std::sig_atomic_t stopping = 0;
 void stop(int) { stopping = 1; }
 
 struct Session {
-    tcp::ConnectionId id;
+    tcp::ConnectionId id{};
+    uint16_t local_port = 0;
     std::deque<tcp::TcpPayload> pending{};
     std::string headers{};
     int upstream = -1;
@@ -44,11 +48,15 @@ struct Session {
 };
 
 struct Application {
-    std::unordered_map<uint64_t, Session> sessions{};
+    // 直接按 ConnectionId::slot 做 O(1) 连续数组索引，消除会话哈希表查找。
+    std::vector<std::optional<Session>> sessions{};
+    size_t active_sessions = 0;
     uint64_t echo_bytes = 0;
     uint64_t errors = 0;
     uint64_t resets = 0;
     uint64_t upstream_resets = 0;
+
+    explicit Application(uint32_t slot_capacity) : sessions(slot_capacity) {}
 
     void release(Session& session) {
         if (session.upstream != -1 && ::close(std::exchange(session.upstream, -1)) != 0) { ++errors; }
@@ -157,41 +165,57 @@ struct Application {
     }
 
     void on_tcp_event(tcp::TcpStack& socket, tcp::TcpEvent event) {
+        const uint32_t slot = event.connection.slot;
+        if (slot >= sessions.size()) {
+            ++errors;
+            return;
+        }
         if (event.type == tcp::TcpEventType::kConnected) {
-            auto [found, inserted] = sessions.try_emplace(event.connection.generation, Session{.id = event.connection, .downstream = {}});
-            if (!inserted || (event.connection.flow.local_port == kProxy && !connect_upstream(found->second))) {
-                fail(socket, found->second);
+            if (sessions[slot].has_value()) {
+                ++errors;
+                return;
+            }
+            sessions[slot].emplace(Session{.id = event.connection, .local_port = event.flow.local_port, .downstream = {}});
+            ++active_sessions;
+            if (event.flow.local_port == kProxy && !connect_upstream(*sessions[slot])) {
+                fail(socket, *sessions[slot]);
             }
             return;
         }
-        const auto found = sessions.find(event.connection.generation);
-        if (found == sessions.end()) { return; }
-        auto& session = found->second;
+        if (!sessions[slot].has_value() || sessions[slot]->id != event.connection) {
+            return;
+        }
+        auto& session = *sessions[slot];
         if (event.type == tcp::TcpEventType::kClosed || event.type == tcp::TcpEventType::kError) {
             if (event.error == tcp::TcpErrorCode::kReset) { ++resets; }
             if (event.error == tcp::TcpErrorCode::kTimedOut) { ++errors; }
             release(session);
-            sessions.erase(found);
+            sessions[slot].reset();
+            --active_sessions;
             return;
         }
         if (event.type == tcp::TcpEventType::kPeerClosed) { session.peer_eof = true; }
         if (event.type == tcp::TcpEventType::kData) {
-            if (session.id.flow.local_port == kHttp) {
+            if (session.local_port == kHttp) {
                 if (!answer_http(socket, session, event.data)) { fail(socket, session); }
             } else {
                 session.pending.push_back(std::move(event.data));
             }
         }
-        if (session.id.flow.local_port == kEcho && !flush_echo(socket, session)) { fail(socket, session); }
-        if (session.id.flow.local_port == kHttp && session.peer_eof && !session.write_closed) {
+        if (session.local_port == kEcho && !flush_echo(socket, session)) { fail(socket, session); }
+        if (session.local_port == kHttp && session.peer_eof && !session.write_closed) {
             session.write_closed = true;
             if (!socket.shutdown_write(session.id)) { fail(socket, session); }
         }
     }
 
     void pump_proxy(tcp::TcpStack& socket) {
-        for (auto& entry : sessions) {
-            auto& session = entry.second;
+        if (active_sessions == 0) {
+            return;
+        }
+        for (auto& maybe : sessions) {
+            if (!maybe.has_value()) { continue; }
+            auto& session = *maybe;
             if (session.upstream == -1 || !socket.connection_info(session.id)) { continue; }
             if (session.connecting && !finish_connect(session)) {
                 fail(socket, session);
@@ -228,22 +252,24 @@ int main(int argc, char** argv) {
     if (!eal) { return dpdk::example::example_error(eal.error()); }
     uint16_t port_id = 0;
     CHECK(rte_eth_dev_get_port_by_name("net_tap0", &port_id) == 0);
-    auto pool = dpdk::Mempool::create({.capacity = 8191});
+    auto pool = dpdk::Mempool::create({.name = "galay_tap_rx", .capacity = 8191});
     if (!pool) { return dpdk::example::example_error(pool.error()); }
+    auto tx_hdr_pool = dpdk::Mempool::create({.name = "galay_tap_tx_hdr", .capacity = 4095, .data_room_size = 512});
+    if (!tx_hdr_pool) { return dpdk::example::example_error(tx_hdr_pool.error()); }
     auto port = dpdk::Port::start({.port_id = port_id}, *pool);
     if (!port) { return dpdk::example::example_error(port.error()); }
     const auto mac = port->mac_address();
     CHECK(mac);
-    auto context = dpdk::QueueContext::create(*port, 0, 128);
+    auto context = dpdk::QueueContext::create(*port, 0, *tx_hdr_pool, 128);
     CHECK(context);
     tcp::TcpConfig tcp_config{.address = kAddress, .receive_capacity = 524288, .send_capacity = 524288,
         .initial_rto_ms = 200, .delayed_ack_ms = 4, .time_wait_ms = 500, .fin_wait_ms = 5000, .nagle = false};
     CHECK(getrandom(tcp_config.isn_secret.data(), sizeof(tcp_config.isn_secret), 0) == sizeof(tcp_config.isn_secret));
     auto socket = tcp::TcpStack::create(tcp_config);
     CHECK(socket && socket->listen({.port = kEcho}) && socket->listen({.port = kHttp}) && socket->listen({.port = kProxy}));
-    Application app;
+    Application app{socket->slot_capacity()};
     const auto hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint endpoint{*context, *socket, *mac, app, hz};
+    tcp::TcpEndpoint endpoint{*context, *socket, *mac, app, hz, 0, &*port};
     stack::Ipv4Router router{endpoint};
     dpdk::PollLoop loop{router, *context, {.rx_burst = 64}};
     CHECK(std::puts("dpdk_tap_ready") >= 0 && std::fflush(stdout) == 0);
@@ -253,13 +279,17 @@ int main(int argc, char** argv) {
         if (!iteration.received && !iteration.tx.sent) { rte_pause(); }
     }
     const auto stats = context->stats();
-    CHECK(socket->connection_count() == 0 && app.sessions.empty() && app.errors == 0 && port->close());
+    CHECK(socket->connection_count() == 0 && app.active_sessions == 0 && app.errors == 0 && port->close());
     const auto& tx_error = endpoint.stats().last_tx_error;
-    CHECK(std::printf("echo_bytes=%lu rx_packets=%lu tx_packets=%lu tx_rejected=%lu endpoint_errors=%lu last_tx_errno=%d "
-                      "connections=%zu pool_available=%u app_errors=%lu resets=%lu upstream_resets=%lu\n",
+    CHECK(std::printf("echo_bytes=%" PRIu64 " rx_packets=%" PRIu64 " tx_packets=%" PRIu64
+                      " tx_rejected=%" PRIu64 " endpoint_errors=%" PRIu64
+                      " tx_backpressured=%" PRIu64 " last_tx_errno=%d connections=%zu pool_available=%u "
+                      "tx_hdr_available=%u app_errors=%" PRIu64 " resets=%" PRIu64 " upstream_resets=%" PRIu64 "\n",
                       app.echo_bytes, stats.rx_packets, stats.tx_packets, stats.tx_rejected, endpoint.stats().tx_errors,
-                      tx_error ? tx_error->rte_errno_value() : 0, socket->connection_count(), pool->available(),
+                      endpoint.stats().tx_backpressured, tx_error ? tx_error->rte_errno_value() : 0,
+                      socket->connection_count(), pool->available(), tx_hdr_pool->available(),
                       app.errors, app.resets, app.upstream_resets) >= 0);
-    CHECK(pool->available() == 8191 && pool->close() && eal->close());
+    CHECK(pool->available() == 8191 && tx_hdr_pool->available() == 4095 &&
+          tx_hdr_pool->close() && pool->close() && eal->close());
     return 0;
 }

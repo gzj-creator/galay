@@ -34,6 +34,9 @@ const char* error_name(DpdkErrorCode code) noexcept {
     case DpdkErrorCode::kSourcePortUnavailable: return "no matching source port available";
     case DpdkErrorCode::kArpPendingFull: return "ARP pending queue full";
     case DpdkErrorCode::kPacketEncodeFailed: return "packet encoding failed";
+    case DpdkErrorCode::kMtuInvalid: return "invalid port MTU or mempool data room";
+    case DpdkErrorCode::kLinkDown: return "port link did not come up";
+    case DpdkErrorCode::kCpuBusy: return "CPU core already bound by another poll thread";
     }
     return "unknown DPDK error";
 }

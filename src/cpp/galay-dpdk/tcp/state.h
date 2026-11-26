@@ -1,18 +1,22 @@
 /** @file state.h
- *  @brief TCP 状态、连接句柄与控制块。
+ *  @brief TCP 状态、紧凑 8 字节连接句柄与支持记分牌/背压/MAC 缓存的控制块。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 连接状态由所属工作线程独占。
+ *  @version 2.0
+ *  @details ConnectionId 使用 {slot, generation} 实现 O(1) 连接与会话数组直索引。
  */
 #ifndef GALAY_DPDK_TCP_STATE_H
 #define GALAY_DPDK_TCP_STATE_H
 
 #include "congestion.h"
 #include "segment.h"
+#include "slab_pool.h"
 #include "timer_wheel.h"
+#include "../protocol/ethernet.h"
 
 #include <deque>
+#include <optional>
 #include <string_view>
+#include <vector>
 
 namespace galay::dpdk::tcp {
 
@@ -44,17 +48,19 @@ constexpr std::string_view tcp_error_name(TcpErrorCode code) noexcept {
     return "unknown TCP error";
 }
 
-/// @brief 队列内连接句柄；代次区分四元组相同的不同连接实例。
+/// @brief 紧凑 8 字节队列内连接句柄；支持 O(1) 槽位直接寻址与代次防悬挂。
 struct ConnectionId {
-    TcpFlow flow{};
-    uint64_t generation = 0;
-    /// @brief 同时比较四元组和连接代次，避免把重用四元组的连接视作同一个实例。
+    uint32_t slot = 0;
+    uint32_t generation = 0;
+
+    constexpr bool valid() const noexcept { return generation != 0; }
     bool operator==(const ConnectionId&) const noexcept = default;
 };
 
 /// @brief 连接状态快照；窗口和缓存量以字节计，重传超时以毫秒计。
 struct ConnectionInfo {
     TcpState state;
+    TcpFlow flow;
     uint32_t send_window;
     uint32_t congestion_window;
     uint32_t receive_window;
@@ -69,29 +75,32 @@ struct ConnectionInfo {
 
 namespace detail {
 
-/// @brief 等待累计确认的一个发送段；保留载荷以供重传。
+/// @brief 等待累计确认的一个发送段；支持 RFC 6675 SACK 与丢失记分牌。
 struct TcpTransmission {
-    uint32_t sequence;
-    TcpFlags flags;
-    TcpPayload payload;
-    uint64_t sent_at;
+    uint32_t sequence = 0;
+    TcpFlags flags{};
+    TcpPayload payload{};
+    uint64_t sent_at = 0;
     bool retransmitted = false;
     bool sacked = false;
-    /// @brief 返回段的右开序号边界，SYN 和 FIN 各占一个序号。
+    bool lost = false;
+
     uint32_t end() const noexcept { return sequence + static_cast<uint32_t>(payload.size()) + flags.syn + flags.fin; }
+    uint32_t seq_len() const noexcept { return static_cast<uint32_t>(payload.size()) + flags.syn + flags.fin; }
 };
 
 /// @brief 已收到但未按序交付的载荷片段；片段只占用数据字节对应的序号。
 struct TcpFragment {
-    uint32_t sequence;
-    TcpPayload payload;
-    /// @brief 返回载荷末尾的右开序号边界，按 32 位序号空间回绕。
+    uint32_t sequence = 0;
+    TcpPayload payload{};
+
     uint32_t end() const noexcept { return sequence + static_cast<uint32_t>(payload.size()); }
 };
 
-/// @brief 一个连接的协议状态；定时器引用该对象，移除连接前须先摘除定时节点。
+/// @brief 预分配于 SlabPool 的连接控制块；支持侵入式 TX 队列、TIME_WAIT 队列与 MAC 缓存。
 struct TcpControlBlock {
-    ConnectionId id;
+    ConnectionId id{};
+    TcpFlow flow{};
     TcpState state = TcpState::kSynSent;
     bool passive = false;
     bool peer_closed = false;
@@ -102,24 +111,29 @@ struct TcpControlBlock {
     uint8_t send_scale = 0;
     uint8_t receive_scale = 0;
     uint16_t send_mss = 536;
+
     uint32_t send_unacknowledged = 0;
     uint32_t send_next = 0;
-    /// @brief 超时后尚待重发的序号数，覆盖 send_next 之前的连续尾部。
-    uint32_t retransmit_remaining = 0;
+    uint32_t sacked_bytes = 0;
+    uint32_t lost_bytes = 0;
     uint32_t send_window = 0;
-    /// @brief 最近一次有效窗口更新对应的段序号与 ACK。
     uint32_t window_sequence = 0;
     uint32_t window_ack = 0;
+
     uint32_t receive_next = 0;
     uint32_t last_ack_sent = 0;
     uint32_t last_window_sent = 0;
     uint32_t receive_buffered = 0;
+    uint32_t receive_truesize = 0;
+    uint32_t ooo_bytes = 0;
+    uint32_t ooo_truesize = 0;
     uint32_t send_buffered = 0;
+
     uint32_t timestamp_recent = 0;
     uint64_t timestamp_recent_at = 0;
     uint32_t sack_hint = 0;
-    /// @brief 先于缺失数据到达的 FIN 序号，按序到达该位置后才确认 FIN。
     std::optional<uint32_t> received_fin{};
+
     uint8_t delayed_acks = 0;
     uint8_t retries = 0;
     uint8_t keepalive_probes = 0;
@@ -127,19 +141,40 @@ struct TcpControlBlock {
     uint32_t smoothed_rtt = 0;
     uint32_t rtt_variance = 0;
     uint32_t persist = 1000;
+
     uint64_t rto_at = kNoDeadline;
+    uint64_t pto_at = kNoDeadline;
     uint64_t ack_at = kNoDeadline;
     uint64_t keepalive_at = kNoDeadline;
     uint64_t persist_at = kNoDeadline;
     uint64_t close_at = kNoDeadline;
+
     NewReno congestion{};
-    /// @brief 一个连接只挂一个节点，其截止时间为各类协议定时的最小值。
     TimerNode timer{};
-    /// @brief 已接受、尚未首次发送的数据。
+
+    // 拉模式背压与控制帧挂起标志
+    bool in_tx_queue = false;
+    uint32_t tx_next = kInvalidSlot;
+    bool pending_syn = false;
+    bool pending_syn_ack = false;
+    bool pending_ack = false;
+    bool pending_persist_probe = false;
+    bool pending_keepalive_probe = false;
+    bool pending_tlp_probe = false;
+    bool rx_burst_ack_needed = false;
+    bool in_rx_dirty_list = false;
+    bool ack_progressed_in_burst = false;
+
+    // 侵入式 O(1) TIME_WAIT FIFO 双向链表
+    uint32_t tw_prev = kInvalidSlot;
+    uint32_t tw_next = kInvalidSlot;
+
+    // 每连接二层邻居缓存（避免每包查询 ARP 哈希表）
+    MacAddress cached_mac{};
+    uint64_t cached_arp_epoch = 0;
+
     std::deque<TcpPayload> pending;
-    /// @brief 已首次发送、尚未累计确认的段，按序号保存。
     std::deque<TcpTransmission> flight;
-    /// @brief 按接收序号排序且互不重叠的乱序数据，补齐缺口后按序交付。
     std::vector<TcpFragment> out_of_order;
 };
 

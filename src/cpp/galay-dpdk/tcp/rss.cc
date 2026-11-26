@@ -1,18 +1,21 @@
 /** @file rss.cc
- *  @brief 以设备 RSS 参数预测队列，并选择符合本队列分流的源端口。
+ *  @brief 对称 RSS 队列预测（含 SYMMETRIC_TOEPLITZ_SORT）与预分桶 O(1) 源端口池实现。
  */
 #include "rss.h"
 #include "../common/binary.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cerrno>
 #include <rte_thash.h>
 
 namespace galay::dpdk::tcp {
 
-std::expected<uint16_t, DpdkError> rss_queue(const TcpFlow& flow, std::span<const uint8_t> key,
-                                            std::span<const uint16_t> reta) noexcept {
-    if (key.size() < 16 || !std::has_single_bit(reta.size())) {
+std::expected<uint16_t, DpdkError>
+rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
+          RssHashMode mode) noexcept {
+    if (key.size() < 16 || reta.empty()) {
         return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, EINVAL});
     }
     std::array<uint32_t, 4> aligned_key;
@@ -20,20 +23,34 @@ std::expected<uint16_t, DpdkError> rss_queue(const TcpFlow& flow, std::span<cons
     for (size_t index = 0; index < key_bytes.size(); ++index) {
         key_bytes[index] = static_cast<std::byte>(key[index]);
     }
-    std::array tuple{read_be32(std::as_bytes(std::span{flow.local_address}), 0),
-                     read_be32(std::as_bytes(std::span{flow.remote_address}), 0),
-                     (static_cast<uint32_t>(flow.local_port) << 16) | flow.remote_port};
+    uint32_t ip0 = read_be32(std::as_bytes(std::span{flow.local_address}), 0);
+    uint32_t ip1 = read_be32(std::as_bytes(std::span{flow.remote_address}), 0);
+    uint16_t p0 = flow.local_port;
+    uint16_t p1 = flow.remote_port;
+    if (mode == RssHashMode::kSymmetricToeplitzSort) {
+        if (ip0 > ip1) {
+            std::swap(ip0, ip1);
+        }
+        if (p0 > p1) {
+            std::swap(p0, p1);
+        }
+    }
+    std::array<uint32_t, 3> tuple{ip0, ip1, (static_cast<uint32_t>(p0) << 16) | p1};
     const auto hash = rte_softrss(tuple.data(), tuple.size(), reinterpret_cast<const uint8_t*>(aligned_key.data()));
-    return reta[hash & (reta.size() - 1)];
+    const size_t idx = std::has_single_bit(reta.size()) ? (hash & (reta.size() - 1)) : (hash % reta.size());
+    return reta[idx];
 }
 
-std::expected<uint16_t, DpdkError> select_source_port(const TcpStack& stack, const Port& port,
-    uint16_t queue, Ipv4Address remote, uint16_t remote_port, uint32_t entropy, EphemeralPorts range) noexcept {
+std::expected<uint16_t, DpdkError>
+select_source_port(const TcpStack& stack, const Port& port, uint16_t queue,
+                   Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
+                   EphemeralPorts range) noexcept {
     if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     const auto count = static_cast<uint32_t>(range.last) - range.first + 1;
     const auto start = entropy % count;
+    const auto mode = port.rss_mode();
     for (uint32_t offset = 0; offset < count; ++offset) {
         const auto candidate = static_cast<uint16_t>(range.first + (start + offset) % count);
         if (!stack.port_available(remote, remote_port, candidate)) {
@@ -43,11 +60,54 @@ std::expected<uint16_t, DpdkError> select_source_port(const TcpStack& stack, con
             return candidate;
         }
         const auto target = rss_queue(TcpFlow{stack.config().address, remote, candidate, remote_port},
-                                      port.rss_key(), port.rss_reta());
+                                      port.rss_key(), port.rss_reta(), mode);
         if (!target) {
             return std::unexpected(target.error());
         }
         if (*target == queue) {
+            return candidate;
+        }
+    }
+    return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
+}
+
+std::expected<SourcePortPool, DpdkError>
+SourcePortPool::create(const Port& port, uint16_t queue, Ipv4Address local_ip,
+                       Ipv4Address remote_ip, uint16_t remote_port, EphemeralPorts range) {
+    if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const size_t total = static_cast<size_t>(range.last) - range.first + 1;
+    std::vector<uint16_t> ports;
+    ports.reserve(std::max<size_t>(1, total / port.queue_count()));
+    const auto mode = port.rss_mode();
+    for (uint32_t p = range.first; p <= range.last; ++p) {
+        const auto candidate = static_cast<uint16_t>(p);
+        if (port.queue_count() == 1) {
+            ports.push_back(candidate);
+            continue;
+        }
+        const auto target = rss_queue(TcpFlow{local_ip, remote_ip, candidate, remote_port},
+                                      port.rss_key(), port.rss_reta(), mode);
+        if (!target) {
+            return std::unexpected(target.error());
+        }
+        if (*target == queue) {
+            ports.push_back(candidate);
+        }
+    }
+    if (ports.empty()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
+    }
+    return SourcePortPool{remote_ip, remote_port, std::move(ports)};
+}
+
+std::expected<uint16_t, DpdkError> SourcePortPool::acquire(const TcpStack& stack) noexcept {
+    const size_t n = m_ports.size();
+    for (size_t probed = 0; probed < n; ++probed) {
+        const uint16_t candidate = m_ports[m_cursor];
+        m_cursor = (m_cursor + 1 == n) ? 0 : m_cursor + 1;
+        if (stack.port_available(m_remote_ip, m_remote_port, candidate)) {
             return candidate;
         }
     }

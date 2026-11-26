@@ -48,6 +48,7 @@ int recovery() {
     link.clear();
 
     CHECK(client->send(link.client_id, std::span{data}.first(3)) == 3);
+    client->drain(link.from_client);
     CHECK(client->send(link.client_id, std::span{data}.subspan(3, 3)) == 3);
     client->drain(link.from_client);
     CHECK(link.from_client.segments.size() == 2);
@@ -104,7 +105,7 @@ int timeout_recovery(bool timestamps, size_t delivered_segments, std::optional<u
     constexpr size_t initial_segments = 10;
     auto server_config = fixture::tcp_config();
     tcp::TcpConfig client_config{.address = fixture::kClientIp, .isn_secret = server_config.isn_secret,
-                                 .timestamps = timestamps, .nagle = false};
+                                 .tlp = false, .timestamps = timestamps, .nagle = false};
     if (minimum_rto) {
         client_config.min_rto_ms = *minimum_rto;
     }

@@ -92,6 +92,16 @@ std::expected<Ipv4View, ParseError> parse_ipv4(std::span<const std::byte> packet
  */
 std::expected<size_t, ParseError>
 write_ipv4(std::span<std::byte> out, const Ipv4Spec& spec, bool skip_checksum) noexcept;
+/** @brief 仅写入 20 字节 IPv4 头，载荷可位于独立的链式分段中。
+ *  @param header_out 至少 20 字节的头部缓冲区。
+ *  @param total_length IPv4 头与载荷的逻辑总长度（字节）。
+ *  @param spec 无选项 IPv4 头的字段值。
+ *  @param skip_checksum 为 true 时将头校验和置零，供发送卸载使用。
+ *  @return 成功返回固定头长 20；长度或片偏移非法时返回错误。
+ */
+std::expected<size_t, ParseError>
+write_ipv4_header(std::span<std::byte> header_out, uint16_t total_length,
+                  const Ipv4Spec& spec, bool skip_checksum) noexcept;
 
 } // namespace galay::dpdk
 

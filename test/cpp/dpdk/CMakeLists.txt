@@ -19,12 +19,14 @@ add_dpdk_test(t8_truncation_fuzz)
 add_dpdk_test(t14_arp_icmp)
 add_dpdk_test(t16_tcp_lifecycle)
 add_dpdk_test(t17_tcp_recovery)
+add_dpdk_test(t22_tcp_sack_tlp_syn_cookie)
+add_dpdk_test(t23_arp_gateway_refresh)
 
 if(GALAY_DPDK_ENABLE_IO)
     find_package(Threads REQUIRED)
     foreach(scenario IN ITEMS t9_eal_lifecycle t10_mbuf_ownership t11_poll_loop_ring
                               t12_handler_dispatch t13_port_rss_config t15_ipv4_router t18_tcp_ring
-                              t21_poll_thread)
+                              t21_poll_thread t24_resource_move_backpressure)
         add_dpdk_test(${scenario})
         target_link_libraries(test_dpdk_${scenario} PRIVATE galay_dpdk_ring_fixture Threads::Threads)
     endforeach()

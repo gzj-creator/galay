@@ -1,18 +1,20 @@
 /** @file stack.h
- *  @brief 确定性的每线程 IPv4 TCP 协议核心。
+ *  @brief 高性能确定性每线程 IPv4 TCP 协议核心（预分配 SlabPool、拉模式背压、SACK Pipe 与 TLP）。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 输入为 TCP 段和单调毫秒时钟，输出为段和应用事件。
+ *  @version 2.0
+ *  @details 输入为 TCP 段和单调毫秒时钟；通过 drain_events 与按配额拉取的 drain_segments 输出。
  */
 #ifndef GALAY_DPDK_TCP_STACK_H
 #define GALAY_DPDK_TCP_STACK_H
 
+#include "flat_flow_map.h"
 #include "listener.h"
 #include "state.h"
 
 #include <concepts>
+#include <deque>
 #include <unordered_map>
-#include <variant>
+#include <vector>
 
 namespace galay::dpdk::tcp {
 
@@ -26,28 +28,38 @@ namespace galay::dpdk::tcp {
  */
 enum class TcpEventType : uint8_t { kConnected, kData, kWritable, kPeerClosed, kClosed, kError };
 
-/// @brief 一条连接事件；关闭和错误通知所携带的句柄仅用于标识，不能继续操作连接。
+/// @brief 一条连接事件；携带紧凑句柄及关联四元组，关闭/错误后不可继续操作连接。
 struct TcpEvent {
     TcpEventType type;
     ConnectionId connection;
+    TcpFlow flow{};
     /// @brief kData 事件的载荷；需要跨回调保留时应移动或复制此对象，而非只保存 bytes()。
     TcpPayload data{};
     /// @brief 仅在 kError 事件中携带错误原因。
     TcpErrorCode error = TcpErrorCode::kNone;
 };
 
-/// @brief drain 的输出契约：on_segment 接收出站段，on_event 接收应用事件。
+/// @brief 应用事件输出契约。
 template <typename Sink>
-concept EventSink = requires(Sink& sink, TcpSegment segment, TcpEvent event) {
-    { sink.on_segment(std::move(segment)) } -> std::same_as<void>;
+concept TcpEventSink = requires(Sink& sink, TcpEvent event) {
     { sink.on_event(std::move(event)) } -> std::same_as<void>;
 };
 
-/// @brief 单队列 TCP 核心的本地地址、容量上限、定时与选项协商配置。
+/// @brief 拉模式出站段输出契约：返回 true 表示底层已成功接管；返回 false 表示队列暂时满，段状态不提交。
+template <typename Sink>
+concept TcpSegmentSink = requires(Sink& sink, const TcpSegment& segment) {
+    { sink.on_segment(segment) } -> std::same_as<bool>;
+};
+
+/// @brief 组合事件与段输出的便捷契约（on_segment 返回 bool 支持背压）。
+template <typename Sink>
+concept EventSink = TcpEventSink<Sink> && TcpSegmentSink<Sink>;
+
+/// @brief 单队列 TCP 核心的本地地址、容量上限、定时、TSO、SYN Cookie 与选项协商配置。
 struct TcpConfig {
     /// @brief 本队列接收的本地 IPv4 单播地址。
     Ipv4Address address{};
-    /// @brief 初始序号与流表散列所用的密钥；必须由调用方提供非全零值。
+    /// @brief 初始序号、流表散列与 SYN Cookie 所用的密钥；必须由调用方提供非全零值。
     std::array<uint64_t, 2> isn_secret{};
     /// @brief IPv4 层 MTU（字节），不含 Ethernet 头。
     uint16_t mtu = 1500;
@@ -55,7 +67,7 @@ struct TcpConfig {
     uint32_t receive_capacity = 262144;
     /// @brief 每连接已接受但尚未累计确认的发送数据上限（字节）。
     uint32_t send_capacity = 262144;
-    /// @brief 活跃连接上限，包含半开连接；TIME_WAIT 另有等量上限。
+    /// @brief 活跃连接上限，包含半开连接；TIME_WAIT 另有等量独立槽位。
     uint32_t max_connections = 1024;
     /// @brief 每连接可暂存的乱序片段数上限。
     uint16_t max_fragments = 128;
@@ -81,95 +93,164 @@ struct TcpConfig {
     uint8_t keepalive_probes = 9;
     /// @brief 无新的累计确认时，允许的连续超时重传次数。
     uint8_t retransmission_limit = 8;
+    /// @brief TSO 单次允许生成的最大逻辑段载荷字节数；0 禁用 TSO（由 TcpEndpoint 按网卡能力自动启用）。
+    uint32_t max_tso_size = 0;
+    /// @brief 每秒允许发送的 RFC 5961 Challenge ACK 上限（0 表示不限速）。
+    uint32_t challenge_ack_limit = 1000;
+    /// @brief 是否在半连接满额时启用无状态 SYN Cookie 防护。
+    bool syn_cookies = true;
+    /// @brief 是否启用 RFC 8985 Tail Loss Probe（TLP）尾包探测，避免尾包丢失触发完整 RTO。
+    bool tlp = true;
     /// @brief 是否提出并协商窗口缩放；关闭时 receive_capacity 不得超过 65535。
     bool window_scale = true;
     /// @brief 是否协商 TCP 时间戳。
     bool timestamps = true;
     /// @brief 是否协商选择确认（SACK）。
     bool sack = true;
-    /// @brief 是否启用 Nagle 合并小块数据，减少有未确认数据时发送的小段。
+    /// @brief 是否启用 Nagle 合并小块数据。
     bool nagle = true;
 };
 
-/** @brief 与 DPDK 无关的单线程 TCP 状态机。
- *  @details 调用方驱动输入和时钟，并通过 drain 取出段及事件；所有操作由所属队列线程串行执行。
+/** @brief 与 DPDK 无关的单线程高性能 TCP 状态机。
+ *  @details 使用预分配 SlabPool 与 FlatFlowMap；所有出站段经 drain_segments 按配额拉取，永不静默丢段。
  */
 class TcpStack {
 public:
-    /** @brief 验证配置并创建空连接表与定时轮。
-     *  @param config 本队列的地址、容量、定时和选项设置。
-     *  @param now_ms 起始单调毫秒时间，与后续 advance 使用同一时间基准。
-     *  @return 成功返回 TCP 核心，配置不合法时返回 kInvalidConfig。
-     */
     static std::expected<TcpStack, TcpErrorCode> create(const TcpConfig& config, uint64_t now_ms = 0);
-    /// @brief 移动连接表、定时轮和待交付动作；不能在栈操作或回调执行期间移动。
     TcpStack(TcpStack&&) noexcept = default;
-    /// @brief 禁止通过赋值替换已有 TCP 核心及其连接状态。
     TcpStack& operator=(TcpStack&&) = delete;
 
-    /// @brief 借用创建时采用的本地配置。
     const TcpConfig& config() const noexcept { return m_config; }
-    /// @brief 注册本队列的监听端口；零端口、零 backlog 或占用的本地端口会被拒绝。
+    /// @brief 端点在检测到端口支持硬件 TSO 时可动态开启或调整最大 TSO 段载荷。
+    void set_max_tso_size(uint32_t max_bytes) noexcept { m_config.max_tso_size = max_bytes; }
+    /// @brief 返回连接槽位数组容量上限（便于上层应用按 ConnectionId::slot 预分配 O(1) 会话数组）。
+    uint32_t slot_capacity() const noexcept { return m_pool.capacity(); }
+
     std::expected<void, TcpErrorCode> listen(TcpListener listener);
-    /// @brief 停止接收该端口的新连接；没有监听或仍有半开连接时返回 false。
     bool unlisten(uint16_t port) noexcept;
-    /// @brief 检查源端口非零、未监听且目标四元组未被占用；此检查不保留端口。
     bool port_available(Ipv4Address remote, uint16_t remote_port, uint16_t local_port) const noexcept;
-    /** @brief 以指定本地源端口启动主动握手，将 SYN 放入输出队列。
-     *  @return 成功返回连接句柄，失败返回地址、端口占用或连接容量错误。
-     *  @note 返回句柄不表示已建立；应用应等到 kConnected 后再发送数据。
-     */
     std::expected<ConnectionId, TcpErrorCode> connect(Ipv4Address remote, uint16_t remote_port, uint16_t local_port);
-    /// @brief 写入借用的字节，只复制已接受的前缀；返回值与 TcpPayload 重载相同。
     std::expected<size_t, TcpErrorCode> send(ConnectionId id, std::span<const std::byte> bytes);
-    /** @brief 将可容纳的前缀排入发送缓冲；自有载荷保留引用，借用载荷会复制。
-     *  @return 接受的字节数（可能小于输入）；非空输入无空间时返回 kWouldBlock。
-     *  @note 被接受不表示已经发出或到达对端；等待 kWritable 后再尝试发送剩余数据。
-     */
     std::expected<size_t, TcpErrorCode> send(ConnectionId id, const TcpPayload& bytes);
-    /** @brief 归还已交付的接收窗口额度；必要时排入更新窗口的 ACK。
-     *  @return 成功返回空值；连接不存在或 length 超过未消费的交付字节数时返回错误。
-     *  @note 只更新窗口，不释放应用持有的 TcpPayload 引用。
-     */
     std::expected<void, TcpErrorCode> consume(ConnectionId id, size_t length);
-    /// @brief 停止新增发送，待缓冲数据发出后发送 FIN；读方向仍可收数据。
     std::expected<void, TcpErrorCode> shutdown_write(ConnectionId id);
-    /// @brief 中止非 TIME_WAIT 连接并产生 kError；SYN_SENT 以外的状态还会排入 RST。
     std::expected<void, TcpErrorCode> reset(ConnectionId id);
 
-    /// @brief 输入已解析的 TCP 段（flow 为本地视角）；需保留的借用载荷会复制，输出由 drain 交付。
+    /// @brief 开始一个 RX 批次；批内延迟合并累计 ACK 与邻居可达性确认，直到 finish_rx_burst()。
+    void begin_rx_burst() noexcept { m_in_rx_burst = true; }
+    /// @brief 结束当前 RX 批次，对本批活跃连接统一评估单次累计 ACK，并通过回调通知可达对端 IP。
+    template <typename ReachableFn>
+    void finish_rx_burst(ReachableFn&& on_reachable) {
+        m_in_rx_burst = false;
+        for (const uint32_t slot : m_rx_dirty_slots) {
+            auto* connection = m_pool.at_slot(slot);
+            if (!connection) {
+                continue;
+            }
+            connection->in_rx_dirty_list = false;
+            if (connection->ack_progressed_in_burst) {
+                connection->ack_progressed_in_burst = false;
+                on_reachable(connection->flow.remote_address);
+            }
+            if (connection->rx_burst_ack_needed) {
+                connection->rx_burst_ack_needed = false;
+                schedule_ack(*connection);
+            }
+            refresh_timer(*connection);
+        }
+        m_rx_dirty_slots.clear();
+    }
+    void finish_rx_burst() {
+        finish_rx_burst([](Ipv4Address) noexcept {});
+    }
+
+    /// @brief 输入已解析的 TCP 段（flow 为本地视角）；小包碎片自动紧凑拷贝释放外部 mbuf。
     void input(TcpSegment segment);
     /// @brief 以单调毫秒时间推进并处理到期定时器；不晚于当前时刻的输入忽略。
     void advance(uint64_t now_ms);
 
-    /// @brief 返回连接表项数，包含握手中及 TIME_WAIT 的连接。
-    size_t connection_count() const noexcept { return m_connections.size(); }
-    /// @brief 返回连接状态快照；句柄过期或连接已被移除时为空。
+    size_t connection_count() const noexcept { return m_pool.size(); }
     std::optional<ConnectionInfo> connection_info(ConnectionId id) const noexcept;
+    std::optional<TcpFlow> connection_flow(ConnectionId id) const noexcept;
+    /// @brief 查询指定槽位缓存的二层目标 MAC 及对应 ARP 表 epoch（零哈希 O(1)）。
+    bool cached_neighbor(uint32_t slot, uint64_t arp_epoch, MacAddress& mac_out) const noexcept;
+    /// @brief 更新指定槽位缓存的二层目标 MAC 与 ARP 表 epoch。
+    void update_cached_neighbor(uint32_t slot, MacAddress mac, uint64_t arp_epoch) noexcept;
+    /// @brief 判断当前是否仍有待发段等待底层队列消费。
+    bool has_pending_tx() const noexcept { return !m_stateless_tx.empty() || m_tx_head != detail::kInvalidSlot; }
 
-    /** @brief 按入队顺序将出站段和事件移交给 sink。
-     *  @details 回调可在同一线程调用栈接口；新产生的输出由本次 drain 继续处理，递归 drain 无操作。
-     */
-    template <EventSink Sink>
-    void drain(Sink& sink) {
-        if (m_draining) {
+    /// @brief 交付全部累计的连接事件；回调可在同一线程调用栈接口，递归调用无操作。
+    template <TcpEventSink Sink>
+    void drain_events(Sink& sink) {
+        if (m_draining_events) {
             return;
         }
-        m_draining = true;
-        for (size_t index = 0; index < m_actions.size(); ++index) {
-            auto action = std::move(m_actions[index]);
-            if (auto* segment = std::get_if<TcpSegment>(&action)) {
-                sink.on_segment(std::move(*segment));
-            } else if (auto* event = std::get_if<TcpEvent>(&action)) {
-                sink.on_event(std::move(*event));
+        m_draining_events = true;
+        for (size_t index = 0; index < m_events.size(); ++index) {
+            auto ev = std::move(m_events[index]);
+            sink.on_event(std::move(ev));
+        }
+        m_events.clear();
+        m_draining_events = false;
+    }
+
+    /** @brief 拉模式按配额输出待发 TCP 段，严格遵守底层背压不静默丢段。
+     *  @param max_segments 本次最多尝试向 sink 交付的段数。
+     *  @param sink 返回 true 表示成功接管并提交状态；返回 false 停止本轮拉取并保留待发状态。
+     *  @return 实际成功交付的段数。
+     */
+    template <TcpSegmentSink Sink>
+    size_t drain_segments(size_t max_segments, Sink& sink) {
+        size_t emitted = 0;
+        // 1. 高优先级无状态控制帧（RST / SYN Cookie SYN+ACK）
+        while (emitted < max_segments && !m_stateless_tx.empty()) {
+            if (!sink.on_segment(m_stateless_tx.front())) {
+                return emitted;
+            }
+            m_stateless_tx.pop_front();
+            ++emitted;
+        }
+        // 2. Round-Robin 轮询活跃连接，每轮单连接至多配额 4 段防止大流饿死其他连接 ACK
+        constexpr size_t kQuantum = 4;
+        size_t passes_limit = m_tx_count + 1;
+        while (emitted < max_segments && m_tx_head != detail::kInvalidSlot && passes_limit > 0) {
+            const uint32_t slot = pop_tx_ready();
+            auto* connection = m_pool.at_slot(slot);
+            if (!connection) {
+                continue;
+            }
+            size_t quota = std::min(kQuantum, max_segments - emitted);
+            bool blocked = false;
+            bool has_more = false;
+            const size_t sent_here = emit_for_connection(*connection, quota, sink, blocked, has_more);
+            emitted += sent_here;
+            if (has_more || blocked) {
+                enqueue_tx_ready(*connection);
+            }
+            refresh_timer(*connection);
+            if (blocked) {
+                break;
+            }
+            if (sent_here == 0) {
+                --passes_limit;
             }
         }
-        m_actions.clear();
-        m_draining = false;
+        return emitted;
+    }
+
+    /// @brief 便捷单次排水：先交付事件，再按配额拉取待发段，最后交付回调期间新增事件。
+    template <EventSink Sink>
+    size_t drain(Sink& sink, size_t max_segments = 1024) {
+        drain_events(sink);
+        const size_t sent = drain_segments(max_segments, sink);
+        drain_events(sink);
+        return sent;
     }
 
 private:
     static constexpr uint32_t kMaxRto = 60000;
+    static constexpr size_t kSmallPacketCopyThreshold = 256;
+
     static bool is_unicast(Ipv4Address address) noexcept { return address[0] != 0 && address[0] < 224; }
     static bool can_send(TcpState state) noexcept {
         return state == TcpState::kEstablished || state == TcpState::kCloseWait;
@@ -179,89 +260,309 @@ private:
         uint32_t backlog;
         uint32_t half_open = 0;
     };
-    struct FlowHash {
-        std::array<uint64_t, 2> secret;
-        /// @brief 对保留本地与远端角色的四元组计算带密钥的连接表散列。
-        size_t operator()(const TcpFlow& flow) const noexcept;
-    };
 
     using Control = detail::TcpControlBlock;
-    using Action = std::variant<TcpSegment, TcpEvent>;
 
-    /// @brief 使用已验证的配置初始化时间基准、定时轮和空连接表。
     TcpStack(const TcpConfig& config, uint64_t now_ms);
-    /// @brief 为未占用的四元组创建控制块，并分配新代次和初始发送序号。
-    Control& add_connection(const TcpFlow& flow);
-    /// @brief 根据四元组及代次取得可写控制块；句柄已失效时返回空指针。
+
+    Control* add_connection(const TcpFlow& flow);
     Control* find(ConnectionId id) noexcept;
-    /// @brief 根据四元组及代次取得只读控制块；句柄已失效时返回空指针。
     const Control* find(ConnectionId id) const noexcept;
-    /// @brief 注销定时器并移除连接，输出关闭或错误事件；原控制块引用随即失效。
     void remove(Control& connection, TcpErrorCode error = TcpErrorCode::kNone);
-    /// @brief 将携带连接句柄的事件和可选载荷追加到输出队列，不同步回调应用。
-    void event(Control& connection, TcpEventType type, TcpPayload payload = {}, TcpErrorCode error = TcpErrorCode::kNone);
-    /// @brief 按当前连接状态构造并排入段；带 ACK 的非 RST 段会更新已通告的接收状态。
-    void emit(Control& connection, uint32_t sequence, TcpFlags flags, const TcpPayload& payload = {});
-    /// @brief 以当前发送序号和接收进度排入纯 ACK，不占用发送序号。
-    void send_ack(Control& connection);
-    /// @brief 根据入站段构造无连接 RST 响应；不响应其他 RST。
-    void send_reset(const TcpSegment& segment);
-    /// @brief 发出占用序号的段，保留载荷用于重传并启动尚未挂起的重传计时。
-    void send_tracked(Control& connection, TcpFlags flags, TcpPayload payload = {});
-    /// @brief 重发最早的在途段；select_unsacked 为 true 时跳过已被 SACK 覆盖的段。
-    void retransmit(Control& connection, bool select_unsacked);
-    /// @brief 重发在途段的指定序号区间，不改动重传定时器。
-    void retransmit(Control& connection, detail::TcpTransmission& sent, uint32_t sequence, uint32_t length);
-    /// @brief 返回尚可接收的字节数，不进行线路窗口字段的缩放。
+    void event(const Control& connection, TcpEventType type, TcpPayload payload = {},
+               TcpErrorCode error = TcpErrorCode::kNone);
+
+    void enqueue_tx_ready(Control& connection) noexcept;
+    uint32_t pop_tx_ready() noexcept;
+    void mark_rx_dirty(Control& connection);
+
+    void schedule_ack(Control& connection) noexcept;
+    void queue_stateless_reset(const TcpSegment& input);
+    void queue_syn_cookie_reply(const TcpSegment& syn);
+    bool try_accept_syn_cookie(const TcpSegment& ack);
+    bool allow_challenge_ack() noexcept;
+
+    TcpSegment build_segment(const Control& connection, uint32_t sequence, TcpFlags flags,
+                             const TcpPayload& payload, uint16_t gso_mss = 0) const noexcept;
+    void commit_ack_sent(Control& connection, const TcpSegment& segment) noexcept;
+
+    uint32_t compute_pipe(const Control& connection) const noexcept;
+    uint32_t effective_send_window(const Control& connection) const noexcept;
     uint32_t receive_window(const Control& connection) const noexcept;
-    /// @brief 由流密钥散列、当前时钟和连接代次派生 32 位初始发送序号。
     uint32_t initial_sequence(const TcpFlow& flow) const noexcept;
-    /// @brief 根据对端 SYN 初始化接收进度、发送窗口与双方支持的选项。
+    uint32_t make_syn_cookie(const TcpFlow& flow, uint32_t peer_isn, uint8_t time_bucket,
+                             uint8_t mss_index) const noexcept;
+
     void negotiate(Control& connection, const TcpSegment& segment);
-    /// @brief 完成握手，释放被动连接的半开名额并向应用报告连接建立。
     void established(Control& connection);
-    /// @brief 处理无控制块的入站段，仅在有监听且未超出容量时接收新 SYN。
     void receive_new_connection(const TcpSegment& segment);
-    /// @brief 处理主动握手期间的响应，包括复位和双方同时主动打开。
     void receive_syn_sent(Control& connection, const TcpSegment& segment);
-    /** @brief 处理累计 ACK、选择确认和发送窗口，推进拥塞及关闭状态。
-     *  @return 可继续处理该段时返回 true；ACK 超前或连接已移除时返回 false。
-     */
     bool acknowledge(Control& connection, const TcpSegment& segment);
-    /// @brief 检查段序号与接收窗口是否相容，单独处理零长度段和零窗口。
     bool acceptable(const Control& connection, const TcpSegment& segment) const noexcept;
-    /// @brief 裁剪并接收段内数据，缓存乱序片段，按序交付数据和 FIN。
     void receive_data(Control& connection, TcpSegment& segment);
-    /// @brief 消费已经到达接收队首的 FIN，推进半关闭状态并报告对端关闭。
     void receive_fin(Control& connection);
-    /// @brief 将按序载荷排为数据事件；纯借用载荷须在交付前复制。
     void deliver(Control& connection, TcpPayload payload);
-    /// @brief 在对端窗口和拥塞窗口内先补发超时段，再发送新数据及 FIN；零窗口时安排探测。
-    void pump(Control& connection);
-    /// @brief 将连接的定时节点挂到最近的截止时间；没有截止时间时取消挂载。
+
+    void schedule_tx_work(Control& connection) noexcept;
     void refresh_timer(Control& connection);
-    /// @brief 执行该连接已到期的操作；未关闭时按剩余的截止时间重新挂载。
     void handle_timeout(Control& connection);
-    /// @brief 转入 TIME_WAIT，仅保留该状态的关闭定时，等待迟到的 FIN。
     void enter_time_wait(Control& connection);
-    /// @brief 使用毫秒 RTT 样本更新平滑值和偏差。
+    void unlink_time_wait(Control& connection) noexcept;
     void update_rtt(Control& connection, uint64_t elapsed);
-    /// @brief 根据现有 RTT 估算未退避的 RTO；无样本时使用初始值。
     uint32_t estimate_rto(const Control& connection) const noexcept;
-    /// @brief 标记被有效 SACK 块完整覆盖的在途数据段，返回是否新增标记。
+    void arm_tlp_timer(Control& connection) noexcept;
     bool update_sack(Control& connection, const TcpSegment& segment);
+
+    /// @brief 尝试为单个连接构造最多 quota 个出站段并提交给 sink。
+    template <TcpSegmentSink Sink>
+    size_t emit_for_connection(Control& connection, size_t quota, Sink& sink, bool& blocked, bool& has_more);
+
+    bool prepare_next_new_segment(Control& connection, uint32_t max_bytes, TcpPayload& out_payload,
+                                  bool& out_psh, uint16_t& out_gso_mss);
+    void commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload);
 
     TcpConfig m_config;
     uint64_t m_now;
-    uint64_t m_generation = 0;
     detail::TimerWheel m_timers;
-    std::unordered_map<TcpFlow, Control, FlowHash> m_connections;
+    detail::SlabPool<Control> m_pool;
+    detail::FlatFlowMap m_flow_map;
     size_t m_time_wait = 0;
+    uint32_t m_tw_head = detail::kInvalidSlot;
+    uint32_t m_tw_tail = detail::kInvalidSlot;
+    uint32_t m_tx_head = detail::kInvalidSlot;
+    uint32_t m_tx_tail = detail::kInvalidSlot;
+    size_t m_tx_count = 0;
+    uint64_t m_challenge_window_ms = 0;
+    uint32_t m_challenge_sent = 0;
     std::unordered_map<uint16_t, ListenerState> m_listeners;
-    std::vector<Action> m_actions;
+    std::deque<TcpSegment> m_stateless_tx;
+    std::vector<TcpEvent> m_events;
+    std::vector<uint32_t> m_rx_dirty_slots;
     std::vector<void*> m_due;
-    bool m_draining = false;
+    bool m_in_rx_burst = false;
+    bool m_draining_events = false;
 };
+
+template <TcpSegmentSink Sink>
+size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& sink,
+                                     bool& blocked, bool& has_more) {
+    size_t emitted = 0;
+    const auto try_send = [&](const TcpSegment& seg) -> bool {
+        if (!sink.on_segment(seg)) {
+            blocked = true;
+            return false;
+        }
+        if (seg.flags.ack && !seg.flags.rst) {
+            commit_ack_sent(connection, seg);
+        }
+        ++emitted;
+        return true;
+    };
+
+    // 1. 主动握手 SYN / 被动握手 SYN+ACK 首次发射
+    if (emitted < quota && (connection.pending_syn || connection.pending_syn_ack)) {
+        const TcpFlags flags{.syn = true, .ack = connection.pending_syn_ack};
+        const auto seg = build_segment(connection, connection.send_next, flags, {});
+        if (!try_send(seg)) {
+            return emitted;
+        }
+        connection.pending_syn = false;
+        connection.pending_syn_ack = false;
+        connection.flight.emplace_back(detail::TcpTransmission{connection.send_next, flags, {}, m_now});
+        connection.send_next += 1;
+        if (connection.rto_at == detail::kNoDeadline) {
+            connection.rto_at = m_now + connection.rto;
+        }
+    }
+
+    // 2. 零窗口持续探测（Persist Probe）
+    if (emitted < quota && connection.pending_persist_probe) {
+        if (!connection.flight.empty()) {
+            auto& first = connection.flight.front();
+            auto flags = first.flags;
+            const bool whole = first.seq_len() <= 1;
+            flags.fin &= whole;
+            flags.psh &= whole;
+            TcpPayload probe = whole ? first.payload : first.payload.slice(0, 1);
+            const auto seg = build_segment(connection, first.sequence, flags, probe);
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            first.retransmitted = true;
+        } else if (!connection.pending.empty()) {
+            auto& first = connection.pending.front();
+            auto probe = first.slice(0, 1);
+            const auto seg = build_segment(connection, connection.send_next, {.ack = true}, probe);
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            if (first.size() == 1) {
+                connection.pending.pop_front();
+            } else {
+                first = first.slice(1);
+            }
+            connection.flight.emplace_back(detail::TcpTransmission{
+                connection.send_next, {.ack = true}, std::move(probe), m_now});
+            connection.send_next += 1;
+            connection.rto_at = detail::kNoDeadline;
+        } else {
+            const auto seg = build_segment(connection, connection.send_unacknowledged - 1, {.ack = true}, {});
+            if (!try_send(seg)) {
+                return emitted;
+            }
+        }
+        connection.pending_persist_probe = false;
+    }
+
+    // 3. 保活探测（Keepalive Probe）
+    if (emitted < quota && connection.pending_keepalive_probe) {
+        const auto seg = build_segment(connection, connection.send_unacknowledged - 1, {.ack = true}, {});
+        if (!try_send(seg)) {
+            return emitted;
+        }
+        connection.pending_keepalive_probe = false;
+    }
+
+    // 4. 记分牌丢失段重传（RFC 6675 SACK Pipe / RTO 后跳过已 SACK 段）
+    if (emitted < quota && connection.lost_bytes > 0 &&
+        connection.state != TcpState::kTimeWait) {
+        const bool handshake = connection.state == TcpState::kSynSent || connection.state == TcpState::kSynReceived;
+        const uint32_t window = handshake ? std::numeric_limits<uint32_t>::max() : effective_send_window(connection);
+        for (auto& sent : connection.flight) {
+            if (emitted >= quota) {
+                break;
+            }
+            if (!sent.lost || sent.sacked) {
+                continue;
+            }
+            const uint32_t pipe = compute_pipe(connection);
+            if (!handshake && pipe >= window && sent.sequence != connection.send_unacknowledged) {
+                break;
+            }
+            const uint32_t seq_len = sent.seq_len();
+            const uint32_t allow = handshake ? seq_len : std::max<uint32_t>(1, window > pipe ? window - pipe : 0);
+            if (!handshake && window == 0) {
+                break;
+            }
+            if (allow < seq_len && !handshake && !sent.payload.empty()) {
+                // 窗口不足以重传整段且当前无在途数据时，先发可容纳前缀；已有在途则等待 ACK 腾窗。
+                if (pipe > 0) {
+                    break;
+                }
+                const uint32_t part_len = std::min<uint32_t>(allow, static_cast<uint32_t>(sent.payload.size()));
+                auto flags = sent.flags;
+                flags.fin = false;
+                flags.psh = false;
+                const auto seg = build_segment(connection, sent.sequence, flags, sent.payload.slice(0, part_len));
+                if (!try_send(seg)) {
+                    return emitted;
+                }
+                sent.retransmitted = true;
+                sent.lost = false;
+                connection.lost_bytes -= std::min(connection.lost_bytes, seq_len);
+                if (connection.rto_at == detail::kNoDeadline) {
+                    connection.rto_at = m_now + connection.rto;
+                }
+                break;
+            }
+            const auto seg = build_segment(connection, sent.sequence, sent.flags, sent.payload);
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            sent.retransmitted = true;
+            sent.lost = false;
+            connection.lost_bytes -= std::min(connection.lost_bytes, seq_len);
+            if (connection.rto_at == detail::kNoDeadline) {
+                connection.rto_at = m_now + connection.rto;
+            }
+        }
+    }
+
+    // 5. Tail Loss Probe（TLP）：重发最末一个未确认数据段探测尾包丢失
+    if (emitted < quota && connection.pending_tlp_probe) {
+        if (!connection.flight.empty() && connection.send_window > 0) {
+            auto& tail = connection.flight.back();
+            const auto seg = build_segment(connection, tail.sequence, tail.flags, tail.payload);
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            tail.retransmitted = true;
+        }
+        connection.pending_tlp_probe = false;
+    }
+
+    // 6. 新数据发送（支持 Nagle 与硬件 TSO 超大段）及延迟 FIN
+    if (emitted < quota && can_send(connection.state) && connection.lost_bytes == 0 &&
+        connection.send_window > 0) {
+        const uint32_t window = effective_send_window(connection);
+        while (emitted < quota && !connection.pending.empty()) {
+            const uint32_t pipe = compute_pipe(connection);
+            if (pipe >= window) {
+                break;
+            }
+            const uint32_t avail_window = window - pipe;
+            TcpPayload payload;
+            bool psh = false;
+            uint16_t gso_mss = 0;
+            if (!prepare_next_new_segment(connection, avail_window, payload, psh, gso_mss)) {
+                break;
+            }
+            const TcpFlags flags{.psh = psh, .ack = true};
+            const auto seg = build_segment(connection, connection.send_next, flags, payload, gso_mss);
+            if (!try_send(seg)) {
+                // 失败时不修改 pending / flight / send_next，保持完全无损重试。
+                return emitted;
+            }
+            commit_new_segment(connection, flags, std::move(payload));
+        }
+
+        if (emitted < quota && connection.shutdown && connection.pending.empty() &&
+            compute_pipe(connection) < window) {
+            const TcpFlags flags{.fin = true, .ack = true};
+            const auto seg = build_segment(connection, connection.send_next, flags, {});
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            connection.state = connection.state == TcpState::kEstablished ? TcpState::kFinWait1 : TcpState::kLastAck;
+            connection.keepalive_at = detail::kNoDeadline;
+            connection.flight.emplace_back(detail::TcpTransmission{connection.send_next, flags, {}, m_now});
+            connection.send_next += 1;
+            if (connection.rto_at == detail::kNoDeadline) {
+                connection.rto_at = m_now + connection.rto;
+            }
+        }
+    }
+
+    // 7. 若仍有未捎带的纯 ACK / 窗口更新，单独发射纯 ACK
+    if (emitted < quota && connection.pending_ack) {
+        const auto seg = build_segment(connection, connection.send_next, {.ack = true}, {});
+        if (!try_send(seg)) {
+            return emitted;
+        }
+    }
+
+    // 检查是否因配额耗尽仍有剩余工作需继续排入下轮调度
+    if (connection.pending_syn || connection.pending_syn_ack || connection.pending_ack ||
+        connection.pending_persist_probe || connection.pending_keepalive_probe || connection.pending_tlp_probe) {
+        has_more = true;
+    } else if (connection.lost_bytes > 0 && connection.send_window > 0 &&
+               compute_pipe(connection) < effective_send_window(connection)) {
+        has_more = true;
+    } else if (can_send(connection.state) && connection.lost_bytes == 0 && connection.send_window > 0 &&
+               compute_pipe(connection) < effective_send_window(connection) &&
+               (!connection.pending.empty() || connection.shutdown)) {
+        // 避免 Nagle 故意暂缓时无意义自旋：仅当非 Nagle 阻塞或已 shutdown 或满 MSS 时继续排队。
+        const uint32_t mss = std::min<uint32_t>(connection.send_mss, m_config.mtu - (connection.timestamps ? 52 : 40));
+        const uint32_t unsent = connection.send_buffered - (connection.send_next - connection.send_unacknowledged);
+        const uint32_t avail = effective_send_window(connection) - compute_pipe(connection);
+        const bool nagle_hold = m_config.nagle && !connection.shutdown && compute_pipe(connection) > 0 &&
+                                std::min(unsent, avail) < mss && avail >= mss;
+        if (!nagle_hold && (unsent > 0 || (connection.shutdown && connection.pending.empty()))) {
+            has_more = true;
+        }
+    }
+    return emitted;
+}
 
 } // namespace galay::dpdk::tcp
 

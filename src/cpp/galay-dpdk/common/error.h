@@ -20,6 +20,7 @@ enum class DpdkErrorCode : uint8_t {
     kRssConfigFailed, kThreadRegisterFailed, kAffinitySetFailed, kMbufAllocFailed, kMbufBounds,
     kTxQueueFull, kUnsupportedOffload, kParamInvalid,
     kRingCreateFailed, kWrongThread, kSourcePortUnavailable, kArpPendingFull, kPacketEncodeFailed,
+    kMtuInvalid, kLinkDown, kCpuBusy,
 };
 
 /// @brief 保留模块错误分类与底层原始错误号，便于程序处理和诊断。

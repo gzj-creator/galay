@@ -1,33 +1,31 @@
 /** @file segment.h
- *  @brief 与网卡无关的 TCP 段及共享载荷。
+ *  @brief 与网卡无关的 TCP 段、带 truesize 记账的共享载荷及头部分离编码器。
  *  @author galay-dpdk
- *  @version 1.0
- *  @details 所有权回调用于在同一工作线程内保留原始报文。
+ *  @version 2.0
+ *  @details 支持零拷贝外部 mbuf 载荷、truesize 防内存池枯竭记账、TSO 超大段与链式发送。
  */
 #ifndef GALAY_DPDK_TCP_SEGMENT_H
 #define GALAY_DPDK_TCP_SEGMENT_H
 
 #include "../protocol/tcp.h"
 
+#include <limits>
+
 namespace galay::dpdk::tcp {
 
-/// @brief 单线程使用的只读载荷，既可借用字节，也可通过引用回调共享其所有权。
+inline constexpr uint32_t kNoConnectionSlot = std::numeric_limits<uint32_t>::max();
+
+/// @brief 单线程使用的只读载荷，既可借用字节，也可通过引用回调共享底层缓冲区所有权。
 class TcpPayload {
 public:
     /// @brief 增加或释放底层缓冲区引用的回调；owner 由 adopt 提供。
     using Ref = void (*)(void*) noexcept;
 
-    /// @brief 建立不持有缓冲区引用的空载荷。
     TcpPayload() noexcept = default;
-    /// @brief 复制视图；有底层所有者时另取一个引用。
     TcpPayload(const TcpPayload& other) noexcept;
-    /// @brief 替换视图并管理新旧所有者的引用。
     TcpPayload& operator=(const TcpPayload& other) noexcept;
-    /// @brief 转移视图和引用，并清空源对象。
     TcpPayload(TcpPayload&& other) noexcept;
-    /// @brief 释放原有引用后接管源对象，源对象变为空。
     TcpPayload& operator=(TcpPayload&& other) noexcept;
-    /// @brief 若持有引用则调用 release；借用视图不释放其来源。
     ~TcpPayload();
 
     /// @brief 仅借用 bytes；调用者须保证字节在所有借用视图和子切片使用期间有效。
@@ -37,8 +35,10 @@ public:
      *  @param owner 非空时必须提供有效的 retain 和 release；为空时只借用。
      *  @param retain 复制或切片时增加引用的回调。
      *  @param release 覆盖或销毁载荷时释放引用的回调。
+     *  @param truesize 底层物理缓冲区占用字节数（如 rte_mbuf::buf_len）；0 表示等于 bytes.size()。
      */
-    static TcpPayload adopt(std::span<const std::byte> bytes, void* owner, Ref retain, Ref release) noexcept;
+    static TcpPayload adopt(std::span<const std::byte> bytes, void* owner, Ref retain, Ref release,
+                            uint32_t truesize = 0) noexcept;
     /// @brief 复制字节到独立的共享缓冲区；空输入返回空载荷。
     static TcpPayload copy(std::span<const std::byte> bytes);
 
@@ -46,18 +46,23 @@ public:
     TcpPayload slice(size_t offset, size_t count = std::dynamic_extent) const noexcept;
     /// @brief 借用字节视图；仅保存此 span 不会延长缓冲区的生命周期。
     std::span<const std::byte> bytes() const noexcept { return m_bytes; }
-    /// @brief 返回视图的字节数。
+    /// @brief 返回视图的有效载荷字节数。
     size_t size() const noexcept { return m_bytes.size(); }
+    /// @brief 返回底层物理缓冲区估算占用（用于接收窗口防小包耗尽内存池记账）。
+    uint32_t truesize() const noexcept { return m_truesize; }
     /// @brief 判断视图是否没有字节，与是否持有所有者引用无关。
     bool empty() const noexcept { return m_bytes.empty(); }
     /// @brief 判断此载荷是否持有底层缓冲区引用。
     bool owns_bytes() const noexcept { return m_owner != nullptr; }
+    /// @brief 返回底层所有者指针（例如 rte_mbuf*），供端点零拷贝链式复用。
+    void* owner() const noexcept { return m_owner; }
 
 private:
     std::span<const std::byte> m_bytes{};
     void* m_owner = nullptr;
     Ref m_retain = nullptr;
     Ref m_release = nullptr;
+    uint32_t m_truesize = 0;
 };
 
 /// @brief 由本地和远端地址、端口组成的四元组；收发方向不改变本地/远端的角色。
@@ -67,7 +72,6 @@ struct TcpFlow {
     uint16_t local_port = 0;
     uint16_t remote_port = 0;
 
-    /// @brief 仅当本地和远端的地址及端口全部相等时，视为同一四元组。
     bool operator==(const TcpFlow&) const noexcept = default;
 };
 
@@ -85,6 +89,10 @@ struct TcpSegment {
     /// @brief SACK 块的左右序号边界（左闭右开）；有效项数由 sack_count 给出。
     std::array<std::pair<uint32_t, uint32_t>, 4> sack{};
     uint8_t sack_count = 0;
+    /// @brief 非零时表示此段为 TSO 超大段，硬件须按 gso_mss 切片。
+    uint16_t gso_mss = 0;
+    /// @brief 关联的连接槽位下标（无状态段为 kNoConnectionSlot），供端点零哈希查缓存 MAC。
+    uint32_t connection_slot = kNoConnectionSlot;
     TcpPayload payload{};
 
     /// @brief 返回段占用的序号空间：数据字节加上 SYN 和 FIN 各占的一个序号。
@@ -97,6 +105,17 @@ struct TcpSegment {
 TcpSegment decode_segment(const Ipv4View& ip, const TcpView& wire, TcpPayload payload) noexcept;
 /// @brief 计算序列化所需的 TCP 头长度（含选项和四字节对齐填充）。
 size_t segment_header_length(const TcpSegment& segment) noexcept;
+
+/** @brief 仅编码 TCP 头与选项到 header_out，不拷贝载荷（用于多段零拷贝 TX 与 TSO）。
+ *  @param header_out 长度至少等于 segment_header_length(segment) 的可写范围。
+ *  @param segment 待编码出站段。
+ *  @param mode 软件校验、常规硬件校验和卸载或硬件 TSO 卸载。
+ *  @return 成功返回写入的头部字节数；参数非法返回解析错误。
+ */
+std::expected<size_t, ParseError> encode_segment_header(std::span<std::byte> header_out,
+                                                        const TcpSegment& segment,
+                                                        TcpChecksumMode mode) noexcept;
+
 /** @brief 序列化出站段的头部、选项及载荷；IPv4 源地址取自 flow.local_address。
  *  @param out 目标范围，大小须等于段头长度与段载荷长度之和。
  *  @param segment 待编码的出站段。
@@ -104,7 +123,7 @@ size_t segment_header_length(const TcpSegment& segment) noexcept;
  *  @return 成功返回段总字节数，大小或头部不合法时返回解析错误。
  */
 std::expected<size_t, ParseError> encode_segment(std::span<std::byte> out, const TcpSegment& segment,
-                                               bool skip_checksum) noexcept;
+                                                 bool skip_checksum) noexcept;
 
 } // namespace galay::dpdk::tcp
 

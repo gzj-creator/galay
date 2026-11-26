@@ -125,8 +125,8 @@ int main() {
     const auto hz = rte_get_tsc_hz();
     Application client_app;
     Application server_app;
-    tcp::TcpEndpoint client_endpoint{*client_context, *client, client_mac, client_app, hz};
-    tcp::TcpEndpoint server_endpoint{*server_context, *server, server_mac, server_app, hz};
+    tcp::TcpEndpoint client_endpoint{*client_context, *client, client_mac, client_app, hz, 0, &*client_port};
+    tcp::TcpEndpoint server_endpoint{*server_context, *server, server_mac, server_app, hz, 0, &*server_port};
     stack::Ipv4Router client_router{client_endpoint};
     stack::Ipv4Router server_router{server_endpoint};
     LinkFaults faults{server_router, server_app};

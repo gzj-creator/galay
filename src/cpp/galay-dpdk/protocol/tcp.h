@@ -147,6 +147,24 @@ std::expected<TcpView, ParseError>
 parse_tcp(std::span<const std::byte> segment, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept;
 
+/// @brief TCP 校验和生成模式：全软件计算、常规 TX 硬件卸载或 TSO 卸载。
+enum class TcpChecksumMode : uint8_t { kSoftware, kHardwareChecksum, kHardwareTso };
+
+/** @brief 仅写入 TCP 头和选项，载荷可位于独立链式分段中。
+ *  @param header_out 长度至少为 20 + spec.options.size() 的可写头部缓冲区。
+ *  @param spec TCP 头部字段及已填充到 4 字节边界的选项。
+ *  @param payload_length 紧随头部之后的载荷总字节数。
+ *  @param payload_checksum_sum 仅 kSoftware 模式使用：载荷的未取反主机序累加和（internet_checksum_sum）。
+ *  @param source_address 用于 IPv4 伪首部的源地址。
+ *  @param destination_address 用于 IPv4 伪首部的目的地址。
+ *  @param mode 软件计算、常规硬件校验和卸载或硬件 TSO 卸载。
+ *  @return 成功返回写入的 TCP 头长；参数或选项非法时返回解析错误。
+ */
+std::expected<size_t, ParseError>
+write_tcp_header(std::span<std::byte> header_out, const TcpSpec& spec, size_t payload_length,
+                 uint32_t payload_checksum_sum, std::span<const uint8_t, 4> source_address,
+                 std::span<const uint8_t, 4> destination_address, TcpChecksumMode mode) noexcept;
+
 /** @brief 写入 TCP 头和选项；载荷须预先位于最小头和填充后的选项之后。
  *  @param out 恰好覆盖整个 TCP 段的目标范围。
  *  @param spec TCP 头部字段及已填充到 4 字节边界的选项。

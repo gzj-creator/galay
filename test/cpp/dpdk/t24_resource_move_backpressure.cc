@@ -1,0 +1,183 @@
+#include "check.h"
+#include "tcp_fixture.h"
+#include <galay/cpp/galay-dpdk/core/eal.h>
+#include <galay/cpp/galay-dpdk/core/poll_loop.h>
+#include <galay/cpp/galay-dpdk/tcp/endpoint.h>
+#include "ring_fixture.h"
+
+#include <algorithm>
+#include <chrono>
+#include <vector>
+
+namespace dpdk = galay::dpdk;
+namespace stack = dpdk::stack;
+namespace tcp = dpdk::tcp;
+namespace fixture = dpdk::test;
+
+namespace {
+
+struct Bundle {
+    dpdk::Mempool rx_pool;
+    dpdk::Mempool tx_hdr_pool;
+    dpdk::example::RingPair rings;
+    dpdk::Port local_port;
+    dpdk::Port peer_port;
+    dpdk::QueueContext local_ctx;
+    dpdk::QueueContext peer_ctx;
+};
+
+// 验证工厂函数按值移动返回 (Mempool, Port, QueueContext) 后无悬垂指针（ASan 下严测 UAF）。
+std::expected<Bundle, dpdk::DpdkError> create_bundle() {
+    auto rx_pool = dpdk::Mempool::create({.name = "t24_rx", .capacity = 255});
+    if (!rx_pool) { return std::unexpected(rx_pool.error()); }
+    auto tx_hdr_pool = dpdk::Mempool::create({.name = "t24_tx_hdr", .capacity = 127, .data_room_size = 512});
+    if (!tx_hdr_pool) { return std::unexpected(tx_hdr_pool.error()); }
+    auto rings = dpdk::example::RingPair::create(64);
+    if (!rings) { return std::unexpected(rings.error()); }
+    auto local_port = dpdk::Port::start({.port_id = rings->local()}, *rx_pool);
+    if (!local_port) { return std::unexpected(local_port.error()); }
+    auto peer_port = dpdk::Port::start({.port_id = rings->peer()}, *rx_pool);
+    if (!peer_port) { return std::unexpected(peer_port.error()); }
+    auto local_ctx = dpdk::QueueContext::create(*local_port, 0, *tx_hdr_pool, 32);
+    if (!local_ctx) { return std::unexpected(local_ctx.error()); }
+    auto peer_ctx = dpdk::QueueContext::create(*peer_port, 0, *tx_hdr_pool, 32);
+    if (!peer_ctx) { return std::unexpected(peer_ctx.error()); }
+    return Bundle{
+        std::move(*rx_pool), std::move(*tx_hdr_pool), std::move(*rings),
+        std::move(*local_port), std::move(*peer_port),
+        std::move(*local_ctx), std::move(*peer_ctx),
+    };
+}
+
+struct EchoApp {
+    std::optional<tcp::ConnectionId> id;
+    size_t received = 0;
+    size_t errors = 0;
+
+    void on_tcp_event(tcp::TcpStack& socket, tcp::TcpEvent event) {
+        if (event.type == tcp::TcpEventType::kConnected) {
+            id = event.connection;
+        } else if (event.type == tcp::TcpEventType::kData) {
+            received += event.data.size();
+            if (!socket.consume(event.connection, event.data.size())) { ++errors; }
+        } else if (event.type == tcp::TcpEventType::kError) {
+            ++errors;
+        }
+    }
+};
+
+} // namespace
+
+int main() {
+    auto eal = dpdk::Eal::init(dpdk::example::ring_eal_config());
+    CHECK(eal);
+    auto bundle = create_bundle();
+    CHECK(bundle);
+
+    // 1. 验证移动后池与队列句柄完好，且隔离 TX 头池在 RX 池耗尽时仍可正常分配控制帧。
+    CHECK(bundle->local_port.hardware_stats().has_value());
+    CHECK(bundle->local_port.link_status().has_value());
+    {
+        std::vector<dpdk::Mbuf> drained;
+        while (auto p = bundle->local_ctx.allocate(0, 64)) {
+            drained.push_back(std::move(*p));
+        }
+        CHECK(bundle->rx_pool.available() == 0);
+        // RX 池完全枯竭时，独立 TX 头池仍可正常分配控制帧！
+        auto hdr = bundle->local_ctx.allocate_header(0, 64);
+        CHECK(hdr && hdr->data().size() == 64);
+    }
+    CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
+
+    // 2. 验证多段 Mbuf::chain 与 Mbuf::retain 引用计数无泄漏。
+    {
+        auto head = bundle->local_ctx.allocate_header(0, 54);
+        auto tail = bundle->local_ctx.allocate(0, 100);
+        CHECK(head && tail && head->chain(std::move(*tail)));
+        CHECK(head->segment_count() == 2 && head->packet_length() == 154);
+        auto clone = head->retain();
+        CHECK(clone.packet_length() == 154);
+    }
+    CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
+
+    // 3. 验证跨网段默认网关选路与 ARP 250ms 重传机制。
+    constexpr dpdk::MacAddress local_mac{2, 0, 0, 0, 0, 11};
+    constexpr dpdk::MacAddress peer_mac{2, 0, 0, 0, 0, 22};
+    constexpr dpdk::Ipv4Address local_ip{192, 0, 2, 10};
+    constexpr dpdk::Ipv4Address gw_ip{192, 0, 2, 1};
+    constexpr dpdk::Ipv4Address remote_ip{198, 51, 100, 99};
+    const uint64_t hz = 1000; // 模拟 1000 ticks/sec，便于确定性推进 250ms
+    stack::ArpResolver resolver{local_ip, local_mac, hz, nullptr,
+                                {.netmask = {255, 255, 255, 0}, .gateway = gw_ip}};
+    CHECK(resolver.resolve_next_hop(remote_ip) == gw_ip);
+    CHECK(resolver.resolve_next_hop({192, 0, 2, 55}) == dpdk::Ipv4Address{192, 0, 2, 55});
+    bundle->local_ctx.set_now_tsc(1000);
+    auto frame = bundle->local_ctx.allocate(0, 60);
+    CHECK(frame && resolver.transmit(bundle->local_ctx, remote_ip, std::move(*frame)));
+    CHECK(bundle->local_ctx.flush().sent == 1); // 发出首个针对 gw_ip 的 ARP 请求
+    {
+        std::array<dpdk::Mbuf, 1> req{};
+        CHECK(bundle->peer_ctx.receive(req) == 1);
+        const auto parsed = stack::parse_arp(req[0].data().subspan(14));
+        CHECK(parsed && parsed->target_ip == gw_ip);
+    }
+    // 丢弃首个 ARP 请求后，前进 250ms 应自动重传 ARP 请求！
+    bundle->local_ctx.set_now_tsc(1260);
+    resolver.on_tick(bundle->local_ctx);
+    CHECK(bundle->local_ctx.flush().sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> retry{};
+        CHECK(bundle->peer_ctx.receive(retry) == 1);
+        const auto parsed = stack::parse_arp(retry[0].data().subspan(14));
+        CHECK(parsed && parsed->target_ip == gw_ip);
+    }
+    // 学习网关 MAC 后，原待发报文应成功发往 gw_mac。
+    CHECK(resolver.learn(bundle->local_ctx, gw_ip, peer_mac));
+    resolver.on_tick(bundle->local_ctx);
+    CHECK(bundle->local_ctx.flush().sent == 1);
+    {
+        std::array<dpdk::Mbuf, 1> delivered{};
+        CHECK(bundle->peer_ctx.receive(delivered) == 1);
+        CHECK(dpdk::read_octets<6>(delivered[0].data(), 0) == peer_mac);
+    }
+
+    // 4. 验证 SourcePortPool O(1) 分配与拉模式大流零 ENOBUFS 丢段。
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    auto server_cfg = fixture::tcp_config(fixture::kServerIp);
+    auto client_stack = tcp::TcpStack::create(client_cfg);
+    auto server_stack = tcp::TcpStack::create(server_cfg);
+    CHECK(client_stack && server_stack && server_stack->listen({.port = fixture::kServerPort}));
+    auto port_pool = tcp::SourcePortPool::create(bundle->local_port, 0, fixture::kClientIp,
+                                                 fixture::kServerIp, fixture::kServerPort, {50000, 50015});
+    CHECK(port_pool && port_pool->capacity() == 16);
+
+    EchoApp client_app;
+    EchoApp server_app;
+    const uint64_t real_hz = rte_get_tsc_hz();
+    tcp::TcpEndpoint client_ep{bundle->local_ctx, *client_stack, local_mac, client_app, real_hz, 0, &bundle->local_port};
+    tcp::TcpEndpoint server_ep{bundle->peer_ctx, *server_stack, peer_mac, server_app, real_hz, 0, &bundle->peer_port};
+    stack::Ipv4Router client_router{client_ep};
+    stack::Ipv4Router server_router{server_ep};
+    dpdk::PollLoop client_loop{client_router, bundle->local_ctx};
+    dpdk::PollLoop server_loop{server_router, bundle->peer_ctx};
+
+    const auto cid = client_ep.connect_with_pool(fixture::kServerIp, fixture::kServerPort, *port_pool);
+    CHECK(cid);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while ((!client_app.id || !server_app.id) && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(client_loop.poll_once());
+        static_cast<void>(server_loop.poll_once());
+    }
+    CHECK(client_app.id && server_app.id);
+
+    std::vector<std::byte> bulk(65536, std::byte{0x3c});
+    CHECK(client_stack->send(*cid, bulk) == bulk.size());
+    while (server_app.received < bulk.size() && std::chrono::steady_clock::now() < deadline) {
+        static_cast<void>(client_loop.poll_once());
+        static_cast<void>(server_loop.poll_once());
+    }
+    CHECK(server_app.received == bulk.size());
+    CHECK(client_ep.stats().tx_errors == 0 && server_ep.stats().tx_errors == 0);
+    CHECK(client_app.errors == 0 && server_app.errors == 0);
+    return 0;
+}
