@@ -63,14 +63,13 @@ RecvRpcResponseChainAwaitable<SocketType, Strategy>::RecvRpcResponseChainAwaitab
     const RpcReaderSetting& setting,
     uint32_t expected_request_id,
     RpcResponse& response)
-    : m_state(std::make_shared<ReadState>(
-          ring_buffer,
-          setting,
-          expected_request_id,
-          response))
-    , m_inner(AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(AwaitableBuilder<Result>::from_state_machine(
                   nullptr,
-                  detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                  detail::RpcRingBufferReadMachine<ReadState>(
+                      ring_buffer,
+                      setting,
+                      expected_request_id,
+                      response))
                   .build())
 {
 }

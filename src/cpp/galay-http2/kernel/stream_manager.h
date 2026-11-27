@@ -1373,7 +1373,7 @@ private:
                 break;
             }
 
-            const size_t bytes_read = recv_result->size();
+            const size_t bytes_read = recv_result.value();
             if (bytes_read == 0) {
                 m_conn.mark_peer_closed();
                 break;

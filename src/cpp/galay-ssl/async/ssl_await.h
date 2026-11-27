@@ -19,7 +19,6 @@
 #define GALAY_SSL_AWAIT_H
 
 #include "../common/error.h"
-#include "../../galay-utils/buffer/bytes.hpp"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/timeout.hpp"
 #include <concepts>
@@ -36,7 +35,6 @@ namespace galay::ssl
 {
 
 using namespace galay::kernel;
-using ::galay::utils::Bytes;
 
 class SslSocket;
 
@@ -200,7 +198,7 @@ template <typename MachineT>
 concept SslAwaitableStateMachine =
     requires(MachineT& machine,
              std::expected<void, SslError> handshake_result,
-             std::expected<Bytes, SslError> recv_result,
+             std::expected<size_t, SslError> recv_result,
              std::expected<size_t, SslError> send_result,
              std::expected<void, SslError> shutdown_result) {
         typename MachineT::result_type;
@@ -221,7 +219,7 @@ struct SslHandshakeContext {
 
 /**
  * @brief SSL 接收上下文
- * @details 保存接收操作的缓冲区和结果
+ * @details 保存接收操作的缓冲区和已解密写入的字节数
  */
 struct SslRecvContext {
     /**
@@ -235,7 +233,7 @@ struct SslRecvContext {
 
     char* m_buffer = nullptr;                      ///< 接收缓冲区指针
     size_t m_length = 0;                           ///< 缓冲区大小
-    std::expected<Bytes, SslError> m_result{};     ///< 接收结果
+    std::expected<size_t, SslError> m_result{};    ///< 接收结果（实际写入 m_buffer 的明文字节数，0 表示对端关闭）
 };
 
 /**
@@ -523,9 +521,9 @@ public:
 
     /**
      * @brief 取出接收结果
-     * @return 接收结果（包含字节数据）
+     * @return 接收结果（写入调用方缓冲区的明文字节数，0 表示对端关闭）
      */
-    std::expected<Bytes, SslError> take_recv_result();
+    std::expected<size_t, SslError> take_recv_result();
 
     /**
      * @brief 取出发送结果
@@ -755,7 +753,7 @@ private:
     struct RecvState {
         char* plain_buffer = nullptr;                    ///< 明文缓冲区
         size_t plain_length = 0;                         ///< 明文长度
-        std::expected<Bytes, SslError> result{};         ///< 接收结果
+        std::expected<size_t, SslError> result{};        ///< 接收结果（明文字节数）
         bool result_set = false;                         ///< 结果是否已设置
     } m_recv;
 
@@ -780,10 +778,6 @@ private:
         bool wait_read_after_write = false;              ///< 写入后是否等待读取
         bool read_pending = false;                       ///< 是否有待处理的读取
     } m_shutdown;
-    std::vector<char> m_handshake_buffer;                ///< 握手密文缓冲区
-    std::vector<char> m_shutdown_buffer;                 ///< 关闭密文缓冲区
-    std::vector<char> m_recv_cipher_buffer;              ///< 接收密文缓冲区
-    std::vector<char> m_send_cipher_buffer;              ///< 发送密文缓冲区
     OperationKind m_operation = OperationKind::kNone;    ///< 当前操作类型
 };
 
@@ -921,7 +915,7 @@ public:
             m_machine.on_handshake(std::expected<void, SslError>(timeout));
             break;
         case SslMachineSignal::kRecv:
-            m_machine.on_recv(std::expected<Bytes, SslError>(timeout));
+            m_machine.on_recv(std::expected<size_t, SslError>(timeout));
             break;
         case SslMachineSignal::kSend:
             m_machine.on_send(std::expected<size_t, SslError>(timeout));
@@ -1299,7 +1293,7 @@ public:
      * @brief 未使用
      * @return 无返回值
      */
-    void on_recv(std::expected<Bytes, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
     /**
      * @brief 未使用
      * @return 无返回值
@@ -1319,7 +1313,7 @@ public:
  * @details 执行一次 SSL 接收操作，完成后返回接收到的数据
  */
 struct SslSingleRecvMachine {
-    using result_type = std::expected<Bytes, SslError>;  ///< 结果类型
+    using result_type = std::expected<size_t, SslError>;  ///< 结果类型
 
     /**
      * @brief 构造接收状态机
@@ -1359,7 +1353,7 @@ public:
      * @param result 结果对象
      * @return 无返回值
      */
-    void on_recv(std::expected<Bytes, SslError> result) { m_result = std::move(result); }
+    void on_recv(std::expected<size_t, SslError> result) { m_result = std::move(result); }
     /**
      * @brief 未使用
      * @return 无返回值
@@ -1420,7 +1414,7 @@ public:
      * @brief 未使用
      * @return 无返回值
      */
-    void on_recv(std::expected<Bytes, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
     /**
      * @brief 处理发送结果
      * @param result 结果对象
@@ -1474,7 +1468,7 @@ public:
      * @brief 未使用
      * @return 无返回值
      */
-    void on_recv(std::expected<Bytes, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
     /**
      * @brief 未使用
      * @return 无返回值
@@ -1780,7 +1774,7 @@ public:
      * @param result 接收结果
      * @return 无返回值
      */
-    void on_recv(std::expected<Bytes, SslError> result)
+    void on_recv(std::expected<size_t, SslError> result)
     {
         if (m_pending_kind != NodeKind::kRecv || m_pending_index >= m_nodes.size()) {
             set_error(SslError(SslErrorCode::kUnknown));

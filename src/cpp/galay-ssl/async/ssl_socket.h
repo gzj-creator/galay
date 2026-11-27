@@ -318,10 +318,7 @@ private:
 
     std::unique_ptr<IOController> m_controller;  ///< 地址稳定、独占持有的 IO 事件控制器
     SslEngine m_engine;         ///< SSL 引擎
-    std::vector<char> m_handshakeBuffer;   ///< 握手阶段的密文缓冲区
-    std::vector<char> m_shutdownBuffer;    ///< 关闭阶段的密文缓冲区
-    std::vector<char> m_recvCipherBuffer;  ///< 接收密文缓冲区
-    std::vector<char> m_sendCipherBuffer;  ///< 发送密文缓冲区
+    std::vector<char> m_cipher_buffer;     ///< 复用的单一密文收发缓冲区（单连接串行驱动共享）
     SslContext* m_ctx;          ///< SSL 上下文（不拥有）
     bool m_isServer;            ///< 是否为服务端模式
     bool m_engineInitialized;   ///< SSL 引擎是否已初始化

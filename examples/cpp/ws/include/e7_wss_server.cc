@@ -67,7 +67,7 @@ Task<void> handle_wss_connection(galay::ssl::SslSocket& socket) {
             break;
         }
 
-        size_t bytes_received = recv_result.value().size();
+        size_t bytes_received = recv_result.value();
         if (bytes_received == 0) {
             break;
         }

@@ -58,7 +58,7 @@ using namespace galay::async;
 struct RpcServerConfig {
     std::string host = "0.0.0.0";       ///< 监听地址
     uint16_t port = 9000;               ///< 监听端口
-    int backlog = 128;                  ///< 监听队列长度
+    int backlog = 4096;                 ///< 监听队列长度
     bool tcp_no_delay = true;           ///< 是否为已接受连接启用 TCP_NODELAY
     size_t io_scheduler_count = 0;      ///< IO调度器数量，0表示自动
     size_t parallel_scheduler_count = 0; ///< 计算调度器数量，0表示自动
@@ -229,50 +229,79 @@ public:
             return std::unexpected(std::move(error));
         }
 
-        auto listener_result = AsyncTcpSocket::create(IPType::IPV4);
+        auto create_listener = [&](bool reuse_port) -> std::expected<AsyncTcpSocket, RpcError> {
+            auto listener_result = AsyncTcpSocket::create(IPType::IPV4);
+            if (!listener_result.has_value()) {
+                return std::unexpected(RpcError::from(listener_result.error()));
+            }
+            AsyncTcpSocket sock = std::move(*listener_result);
+
+            auto reuse_addr_result = sock.option().handle_reuse_addr();
+            if (!reuse_addr_result.has_value()) {
+                return std::unexpected(RpcError::from(reuse_addr_result.error()));
+            }
+            if (reuse_port) {
+                auto reuse_port_result = sock.option().handle_reuse_port();
+                if (!reuse_port_result.has_value()) {
+                    return std::unexpected(RpcError::from(reuse_port_result.error()));
+                }
+            }
+            auto non_block_result = sock.option().handle_non_block();
+            if (!non_block_result.has_value()) {
+                return std::unexpected(RpcError::from(non_block_result.error()));
+            }
+
+            Host host(IPType::IPV4, m_config.host, m_config.port);
+            auto bind_result = sock.bind(host);
+            if (!bind_result.has_value()) {
+                return std::unexpected(RpcError::from(bind_result.error()));
+            }
+            auto listen_result = sock.listen(m_config.backlog);
+            if (!listen_result.has_value()) {
+                return std::unexpected(RpcError::from(listen_result.error()));
+            }
+            return sock;
+        };
+
+#if defined(__linux__)
+        const size_t io_count = m_runtime.io_scheduler_count();
+        if (m_config.port != 0 && io_count > 1) {
+            std::vector<AsyncTcpSocket> listeners;
+            listeners.reserve(io_count);
+            bool reuseport_ok = true;
+            for (size_t i = 0; i < io_count; ++i) {
+                auto sock = create_listener(true);
+                if (!sock.has_value()) {
+                    reuseport_ok = false;
+                    break;
+                }
+                listeners.push_back(std::move(*sock));
+            }
+            if (reuseport_ok) {
+                m_running.store(true, std::memory_order_release);
+                for (size_t i = 0; i < io_count; ++i) {
+                    auto* scheduler = m_runtime.get_io_scheduler(i);
+                    if (scheduler == nullptr ||
+                        !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler))) {
+                        RpcError error(RpcErrorCode::INTERNAL_ERROR,
+                                       "Failed to schedule accept loop");
+                        RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
+                        m_running.store(false, std::memory_order_release);
+                        m_runtime.stop();
+                        return std::unexpected(std::move(error));
+                    }
+                }
+                return {};
+            }
+        }
+#endif
+
+        auto listener_result = create_listener(false);
         if (!listener_result.has_value()) {
-            RpcError error = RpcError::from(listener_result.error());
-            RPC_LOG_ERROR("[server] [socket] [create-fail]",
-                          "error={}", error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-        AsyncTcpSocket listener = std::move(*listener_result);
-
-        auto reuse_addr_result = listener.option().handle_reuse_addr();
-        if (!reuse_addr_result.has_value()) {
-            RpcError error = RpcError::from(reuse_addr_result.error());
-            RPC_LOG_ERROR("[server] [socket] [reuseaddr-fail]",
-                          "error={}", error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-        auto non_block_result = listener.option().handle_non_block();
-        if (!non_block_result.has_value()) {
-            RpcError error = RpcError::from(non_block_result.error());
-            RPC_LOG_ERROR("[server] [socket] [nonblock-fail]",
-                          "error={}", error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-
-        Host host(IPType::IPV4, m_config.host, m_config.port);
-        auto bind_result = listener.bind(host);
-        if (!bind_result.has_value()) {
-            RpcError error = RpcError::from(bind_result.error());
-            RPC_LOG_ERROR("[server] [bind] [fail]",
-                          "host={} port={} error={}",
-                          m_config.host,
-                          m_config.port,
-                          error.message());
-            m_runtime.stop();
-            return std::unexpected(std::move(error));
-        }
-        auto listen_result = listener.listen(m_config.backlog);
-        if (!listen_result.has_value()) {
-            RpcError error = RpcError::from(listen_result.error());
+            RpcError error = listener_result.error();
             RPC_LOG_ERROR("[server] [listen] [fail]",
-                          "port={} backlog={} error={}",
+                          "host={} port={} backlog={} error={}",
+                          m_config.host,
                           m_config.port,
                           m_config.backlog,
                           error.message());
@@ -282,7 +311,7 @@ public:
 
         m_running.store(true, std::memory_order_release);
         auto* scheduler = m_runtime.get_next_io_scheduler();
-        if (!schedule_task(scheduler, accept_loop(std::move(listener)))) {
+        if (!schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
             RpcError error(RpcErrorCode::INTERNAL_ERROR,
                            "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
@@ -467,7 +496,7 @@ private:
      * @param listener 监听 socket
      * @return 执行该操作的协程任务，完成后无结果值
      */
-    Task<void> accept_loop(AsyncTcpSocket listener) {
+    Task<void> accept_loop(AsyncTcpSocket listener, Scheduler* pinned_scheduler) {
         while (m_running.load(std::memory_order_acquire)) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
@@ -479,8 +508,10 @@ private:
                 continue;
             }
 
-            // 分发到下一个IO调度器处理
-            auto* scheduler = m_runtime.get_next_io_scheduler();
+            // SO_REUSEPORT 模式下原地绑定到当前 IO 调度器，避免跨线程迁移；否则轮询分发。
+            auto* scheduler = pinned_scheduler != nullptr
+                ? pinned_scheduler
+                : m_runtime.get_next_io_scheduler();
             if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
                 m_last_error = RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule connection handler");
                 RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
@@ -521,8 +552,7 @@ private:
                              nodelay_result.error().message());
             }
         }
-        auto reader = conn.get_reader();
-        auto writer = conn.get_writer();
+
         std::array<RouteCacheEntry, kRouteCacheSize> route_cache{};
         for (auto& entry : route_cache) {
             entry.service_name.reserve(kRouteStringReserve);
@@ -531,176 +561,301 @@ private:
         size_t route_cache_cursor = 0;
         RouteCacheEntry* last_hit = nullptr;
 
-        while (m_running.load(std::memory_order_acquire)) {
-            // 读取请求（co_await直到完整消息）
-            RpcRequest request;
-            RpcHeader header;
-            auto result = co_await GetRpcHeaderAwaitable<AsyncTcpSocket>(conn.ring_buffer(), header, conn.socket());
-            if (!result) {
-                // 错误，关闭连接
-                m_last_error = result.error();
+        RpcRequest request;
+        RpcResponse response;
+        std::vector<char> body_scratch;
+        std::vector<char> write_buf;
+        write_buf.reserve(4096);
+
+        static constexpr size_t kWriteFlushThreshold = 64 * 1024;
+
+        auto& rb = conn.ring_buffer();
+        bool conn_failed = false;
+
+        while (m_running.load(std::memory_order_acquire) && !conn_failed) {
+            // 批量排空 RingBuffer 中所有已就绪的完整帧，并将流水线响应合并写入 write_buf。
+            while (m_running.load(std::memory_order_acquire)) {
+                const size_t readable = rb.readable();
+                if (readable < RPC_HEADER_SIZE) {
+                    break;
+                }
+
+                std::array<struct iovec, 2> read_iovecs{};
+                const size_t iov_count = rb.get_read_iovecs(read_iovecs);
+                const std::span<const struct iovec> read_span(read_iovecs.data(), iov_count);
+
+                char header_buf[RPC_HEADER_SIZE];
+                const char* header_ptr = nullptr;
+                if (iov_count > 0 && read_iovecs[0].iov_len >= RPC_HEADER_SIZE) {
+                    header_ptr = static_cast<const char*>(read_iovecs[0].iov_base);
+                } else {
+                    detail::copy_from_iovecs(read_span, 0, header_buf, RPC_HEADER_SIZE);
+                    header_ptr = header_buf;
+                }
+
+                RpcHeader header;
+                if (!header.deserialize(header_ptr)) {
+                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid header");
+                    conn_failed = true;
+                    break;
+                }
+
+                if (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT)) {
+                    rb.consume(RPC_HEADER_SIZE);
+                    const size_t base = write_buf.size();
+                    write_buf.resize(base + RPC_HEADER_SIZE);
+                    RpcHeader hb_reply;
+                    hb_reply.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
+                    hb_reply.m_request_id = header.m_request_id;
+                    hb_reply.m_body_length = 0;
+                    hb_reply.serialize(write_buf.data() + base);
+                    if (write_buf.size() >= kWriteFlushThreshold) {
+                        size_t sent = 0;
+                        while (sent < write_buf.size()) {
+                            auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
+                            if (!sr.has_value() || sr.value() == 0) {
+                                m_last_error = sr.has_value()
+                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
+                                    : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                                write_buf.clear();
+                                conn_failed = true;
+                                break;
+                            }
+                            sent += sr.value();
+                        }
+                        write_buf.clear();
+                        if (conn_failed) {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+
+                if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
+                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unexpected RPC message type");
+                    conn_failed = true;
+                    break;
+                }
+
+                if (header.m_body_length > RPC_MAX_BODY_SIZE) {
+                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Message too large");
+                    conn_failed = true;
+                    break;
+                }
+                if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
+                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unsupported request reserved bits");
+                    conn_failed = true;
+                    break;
+                }
+
+                const size_t frame_size = RPC_HEADER_SIZE + header.m_body_length;
+                const bool has_metadata = (header.m_reserved & RPC_RESERVED_METADATA) != 0;
+                request.request_id(header.m_request_id);
+                request.call_mode(rpc_decode_call_mode(header.m_flags));
+                request.end_of_stream(rpc_is_end_stream(header.m_flags));
+
+                if (readable >= frame_size) {
+                    bool parsed = false;
+                    if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
+                        const auto* base = static_cast<const char*>(read_iovecs[0].iov_base);
+                        parsed = request.deserialize_body(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata);
+                    } else {
+                        body_scratch.resize(header.m_body_length);
+                        if (header.m_body_length > 0) {
+                            detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, body_scratch.data(), header.m_body_length);
+                        }
+                        parsed = request.deserialize_body(body_scratch.data(), header.m_body_length, has_metadata);
+                    }
+                    rb.consume(frame_size);
+                    if (!parsed) {
+                        m_last_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body");
+                        conn_failed = true;
+                        break;
+                    }
+                } else if (frame_size > rb.capacity()) {
+                    // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 body_scratch。
+                    if (!write_buf.empty()) {
+                        size_t sent = 0;
+                        while (sent < write_buf.size()) {
+                            auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
+                            if (!sr.has_value() || sr.value() == 0) {
+                                m_last_error = sr.has_value()
+                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
+                                    : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                                write_buf.clear();
+                                conn_failed = true;
+                                break;
+                            }
+                            sent += sr.value();
+                        }
+                        write_buf.clear();
+                        if (conn_failed) {
+                            break;
+                        }
+                    }
+                    rb.consume(RPC_HEADER_SIZE);
+                    body_scratch.resize(header.m_body_length);
+                    size_t filled = 0;
+                    const size_t avail = std::min(static_cast<size_t>(header.m_body_length), rb.readable());
+                    if (avail > 0) {
+                        std::array<struct iovec, 2> rem_iovs{};
+                        const size_t rem_cnt = rb.get_read_iovecs(rem_iovs);
+                        detail::copy_from_iovecs(
+                            std::span<const struct iovec>(rem_iovs.data(), rem_cnt),
+                            0,
+                            body_scratch.data(),
+                            avail);
+                        rb.consume(avail);
+                        filled = avail;
+                    }
+                    while (filled < header.m_body_length && m_running.load(std::memory_order_acquire)) {
+                        auto r = co_await conn.socket().recv(
+                            body_scratch.data() + filled,
+                            header.m_body_length - filled);
+                        if (!r.has_value()) {
+                            m_last_error = detail::map_rpc_read_error(r.error());
+                            conn_failed = true;
+                            break;
+                        }
+                        if (r.value() == 0) {
+                            m_last_error = RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+                            conn_failed = true;
+                            break;
+                        }
+                        filled += r.value();
+                    }
+                    if (conn_failed || !m_running.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    if (!request.deserialize_body(body_scratch.data(), header.m_body_length, has_metadata)) {
+                        m_last_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body");
+                        conn_failed = true;
+                        break;
+                    }
+                } else {
+                    // 帧不完整，等待下一次 readv。
+                    break;
+                }
+
+                // 复用 response 容量处理本次请求。
+                response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::OK);
+
+                auto intercept_result = m_config.interceptor(request);
+                if (!intercept_result.has_value()) {
+                    response.error_code(intercept_result.error().code());
+                } else {
+                    const uint64_t route_hash = build_route_hash(request.service_name(),
+                                                                 request.method_name(),
+                                                                 request.call_mode());
+                    RpcMethodHandler* handler = find_cached_handler(request,
+                                                                    route_hash,
+                                                                    route_cache,
+                                                                    last_hit);
+                    if (handler == nullptr) {
+                        auto resolve_result = resolve_method_handler(request);
+                        if (!resolve_result.has_value()) {
+                            response.error_code(resolve_result.error());
+                            RPC_LOG_WARN("[server] [route] [not-found]",
+                                         "service={} method={} mode={} code={}",
+                                         request.service_name(),
+                                         request.method_name(),
+                                         static_cast<int>(request.call_mode()),
+                                         static_cast<int>(resolve_result.error()));
+                        } else {
+                            handler = resolve_result.value();
+                            update_route_cache(request,
+                                               route_hash,
+                                               handler,
+                                               route_cache,
+                                               route_cache_cursor,
+                                               last_hit);
+                        }
+                    }
+
+                    if (handler != nullptr) {
+                        RpcContext ctx(request, response);
+                        co_await (*handler)(ctx);
+                    }
+                }
+
+                auto appended = response.append_serialized(write_buf);
+                if (!appended.has_value()) {
+                    m_last_error = appended.error();
+                    conn_failed = true;
+                    break;
+                }
+
+                if (write_buf.size() >= kWriteFlushThreshold) {
+                    size_t sent = 0;
+                    while (sent < write_buf.size()) {
+                        auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
+                        if (!sr.has_value() || sr.value() == 0) {
+                            m_last_error = sr.has_value()
+                                ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
+                                : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                            RPC_LOG_WARN("[server] [send] [fail]",
+                                         "code={} error={}",
+                                         static_cast<int>(m_last_error->code()),
+                                         m_last_error->message());
+                            write_buf.clear();
+                            conn_failed = true;
+                            break;
+                        }
+                        sent += sr.value();
+                    }
+                    write_buf.clear();
+                    if (conn_failed) {
+                        break;
+                    }
+                }
+            }
+
+            if (!write_buf.empty()) {
+                size_t sent = 0;
+                while (sent < write_buf.size()) {
+                    auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
+                    if (!sr.has_value() || sr.value() == 0) {
+                        m_last_error = sr.has_value()
+                            ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
+                            : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                        RPC_LOG_WARN("[server] [send] [fail]",
+                                     "code={} error={}",
+                                     static_cast<int>(m_last_error->code()),
+                                     m_last_error->message());
+                        write_buf.clear();
+                        conn_failed = true;
+                        break;
+                    }
+                    sent += sr.value();
+                }
+                write_buf.clear();
+            }
+            if (conn_failed || !m_running.load(std::memory_order_acquire)) {
+                break;
+            }
+
+            std::array<struct iovec, 2> write_iovecs{};
+            const size_t write_iov_count = rb.get_write_iovecs(write_iovecs);
+            if (write_iov_count == 0) {
+                m_last_error = RpcError(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space");
+                break;
+            }
+
+            auto read_result = co_await conn.socket().readv(
+                std::span<const struct iovec>(write_iovecs.data(), write_iov_count));
+            if (!read_result.has_value()) {
+                m_last_error = detail::map_rpc_read_error(read_result.error());
                 RPC_LOG_WARN("[server] [recv] [fail]",
                              "code={} error={}",
                              static_cast<int>(m_last_error->code()),
                              m_last_error->message());
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                    RPC_LOG_WARN("[server] [close] [fail]",
-                                 "error={}",
-                                 m_last_error->message());
-                }
-                co_return;
+                break;
             }
-
-            if (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT)) {
-                auto heartbeat_result = co_await SendRawDataAwaitable<AsyncTcpSocket>(
-                    rpc_build_heartbeat_frame(header.m_request_id),
-                    conn.socket());
-                if (!heartbeat_result) {
-                    m_last_error = heartbeat_result.error();
-                    RPC_LOG_WARN("[server] [heartbeat] [send-fail]",
-                                 "request_id={} code={} error={}",
-                                 header.m_request_id,
-                                 static_cast<int>(m_last_error->code()),
-                                 m_last_error->message());
-                    auto close_result = co_await conn.close();
-                    if (!close_result) {
-                        m_last_error = RpcError::from(close_result.error());
-                    }
-                    co_return;
-                }
-                continue;
+            if (read_result.value() == 0) {
+                m_last_error = RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+                break;
             }
-
-            if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
-                m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unexpected RPC message type");
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                }
-                co_return;
-            }
-
-            if (header.m_body_length > RPC_MAX_BODY_SIZE) {
-                m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Message too large");
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                }
-                co_return;
-            }
-            if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
-                m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unsupported request reserved bits");
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                }
-                co_return;
-            }
-
-            std::vector<char> request_body(header.m_body_length);
-            if (header.m_body_length > 0) {
-                result = co_await GetRpcBodyAwaitable<AsyncTcpSocket>(
-                    conn.ring_buffer(),
-                    request_body.data(),
-                    request_body.size(),
-                    conn.socket());
-                if (!result) {
-                    m_last_error = result.error();
-                    auto close_result = co_await conn.close();
-                    if (!close_result) {
-                        m_last_error = RpcError::from(close_result.error());
-                    }
-                    co_return;
-                }
-            }
-
-            request.request_id(header.m_request_id);
-            request.call_mode(rpc_decode_call_mode(header.m_flags));
-            request.end_of_stream(rpc_is_end_stream(header.m_flags));
-            if (!request.deserialize_body(request_body.data(),
-                                         request_body.size(),
-                                         (header.m_reserved & RPC_RESERVED_METADATA) != 0)) {
-                m_last_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body");
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                }
-                co_return;
-            }
-
-            // 处理请求
-            RpcResponse response(request.request_id());
-            response.call_mode(request.call_mode());
-            response.end_of_stream(true);
-
-            auto intercept_result = m_config.interceptor(request);
-            if (!intercept_result.has_value()) {
-                response.error_code(intercept_result.error().code());
-                result = co_await writer.send_response(response);
-                if (!result) {
-                    m_last_error = result.error();
-                    auto close_result = co_await conn.close();
-                    (void)close_result;
-                    co_return;
-                }
-                continue;
-            }
-
-            const uint64_t route_hash = build_route_hash(request.service_name(),
-                                                       request.method_name(),
-                                                       request.call_mode());
-            RpcMethodHandler* handler = find_cached_handler(request,
-                                                          route_hash,
-                                                          route_cache,
-                                                          last_hit);
-            if (handler == nullptr) {
-                auto resolve_result = resolve_method_handler(request);
-                if (!resolve_result.has_value()) {
-                    response.error_code(resolve_result.error());
-                    RPC_LOG_WARN("[server] [route] [not-found]",
-                                 "service={} method={} mode={} code={}",
-                                 request.service_name(),
-                                 request.method_name(),
-                                 static_cast<int>(request.call_mode()),
-                                 static_cast<int>(resolve_result.error()));
-                } else {
-                    handler = resolve_result.value();
-                    update_route_cache(request,
-                                     route_hash,
-                                     handler,
-                                     route_cache,
-                                     route_cache_cursor,
-                                     last_hit);
-                }
-            }
-
-            if (handler != nullptr) {
-                RpcContext ctx(request, response);
-                co_await (*handler)(ctx);
-            }
-
-            response.materialize_payload();
-
-            // 发送响应（co_await直到完整发送）
-            result = co_await writer.send_response(response);
-            if (!result) {
-                m_last_error = result.error();
-                RPC_LOG_WARN("[server] [send] [fail]",
-                             "request_id={} code={} error={}",
-                             response.request_id(),
-                             static_cast<int>(m_last_error->code()),
-                             m_last_error->message());
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
-                    RPC_LOG_WARN("[server] [close] [fail]",
-                                 "error={}",
-                                 m_last_error->message());
-                }
-                co_return;
-            }
+            rb.produce(read_result.value());
         }
 
         auto close_result = co_await conn.close();

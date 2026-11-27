@@ -156,8 +156,7 @@ int main() {
         }
         std::memcpy(first.read_buffer, encoded.data(), encoded.size());
 
-        machine.on_recv(std::expected<galay::utils::Bytes, galay::ssl::SslError>(
-            galay::utils::Bytes(first.read_buffer, encoded.size())));
+        machine.on_recv(std::expected<size_t, galay::ssl::SslError>(encoded.size()));
 
         const auto second = machine.advance();
         if (!check(second.signal == galay::ssl::SslMachineSignal::kSend,
@@ -241,8 +240,7 @@ int main() {
             return 1;
         }
         std::memcpy(first.read_buffer, encoded.data(), encoded.size());
-        machine.on_recv(std::expected<galay::utils::Bytes, galay::ssl::SslError>(
-            galay::utils::Bytes(first.read_buffer, encoded.size())));
+        machine.on_recv(std::expected<size_t, galay::ssl::SslError>(encoded.size()));
 
         const auto second = machine.advance();
         if (!check(second.signal == galay::ssl::SslMachineSignal::kSend,
@@ -317,8 +315,7 @@ int main() {
 
         const auto encoded = encode_masked_frame(WsOpcode::Ping, "ping");
         std::memcpy(first.read_buffer, encoded.data(), encoded.size());
-        machine.on_recv(std::expected<galay::utils::Bytes, galay::ssl::SslError>(
-            galay::utils::Bytes(first.read_buffer, encoded.size())));
+        machine.on_recv(std::expected<size_t, galay::ssl::SslError>(encoded.size()));
 
         const auto second = machine.advance();
         if (!check(second.signal == galay::ssl::SslMachineSignal::kComplete,

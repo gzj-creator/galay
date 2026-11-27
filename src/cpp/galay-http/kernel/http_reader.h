@@ -164,14 +164,14 @@ struct HttpRingBufferSslReadMachine {
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
 
-    void on_recv(std::expected<Bytes, galay::ssl::SslError> result) {
+    void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
             m_state->set_ssl_recv_error(result.error());
             m_result = m_state->take_result();
             return;
         }
 
-        const size_t recv_bytes = result.value().size();
+        const size_t recv_bytes = result.value();
         if (recv_bytes == 0) {
             m_state->on_peer_closed();
             m_result = m_state->take_result();
@@ -1178,7 +1178,7 @@ private:
                     co_return state->take_result();
                 }
 
-                const size_t recv_bytes = recv_result.value().size();
+                const size_t recv_bytes = recv_result.value();
                 if (recv_bytes == 0) {
                     state->on_peer_closed();
                     co_return state->take_result();

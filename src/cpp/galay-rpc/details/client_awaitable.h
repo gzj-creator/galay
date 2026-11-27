@@ -18,7 +18,7 @@ namespace detail
 /**
  * @brief 期望特定 request_id 的 RPC 响应读取状态
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class ExpectedRpcResponseReadState
     : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
@@ -45,7 +45,7 @@ private:
  * @note 等待体通过状态机挂起协程，不阻塞调用线程；错误使用 RpcAwaitableResult 显式返回。
  */
 template<typename SocketType,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RecvRpcResponseChainAwaitable
     : public ForwardingAwaitable<RecvRpcResponseChainAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<RecvRpcResponseChainAwaitable<SocketType, Strategy>>
@@ -68,9 +68,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state; ///< 读取状态
-
-private:
     InnerAwaitable m_inner;             ///< 内部状态机等待体
 };
 

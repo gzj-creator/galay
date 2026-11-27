@@ -60,7 +60,7 @@ struct RecvSendMachine {
 
     void on_handshake(std::expected<void, SslError>) {}
 
-    void on_recv(std::expected<Bytes, SslError> result)
+    void on_recv(std::expected<size_t, SslError> result)
     {
         if (!result) {
             m_result = std::unexpected(result.error());
@@ -68,7 +68,7 @@ struct RecvSendMachine {
             return;
         }
 
-        if (result.value().to_string_view() != kPayload) {
+        if (std::string_view(m_buffer.data(), result.value()) != kPayload) {
             m_result = std::unexpected(SslError(SslErrorCode::kReadFailed));
             m_phase = Phase::kDone;
             return;
@@ -245,7 +245,7 @@ Task<void> run_client(SslContext* ctx, TestState* state)
         co_return;
     }
 
-    state->echoed = recv_result.value().to_string();
+    state->echoed.assign(buffer, recv_result.value());
 
     auto shutdown_result = co_await socket.shutdown();
     if (!shutdown_result) {

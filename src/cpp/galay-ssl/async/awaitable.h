@@ -18,7 +18,7 @@ namespace galay::ssl
 
 /**
  * @brief SSL 异步接收可等待对象
- * @details 封装单次 SSL 接收操作的状态机，co_await 返回 std::expected<Bytes, SslError>
+ * @details 封装单次 SSL 接收操作的状态机，直接解密写入调用方 buffer，co_await 返回 std::expected<size_t, SslError>
  */
 struct SslRecvAwaitable
     : public SslStateMachineAwaitable<detail::SslSingleRecvMachine> {

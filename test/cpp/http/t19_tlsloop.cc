@@ -5,7 +5,6 @@
 #include <vector>
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-#include <galay/cpp/galay-utils/buffer/bytes.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-ssl/common/error.h>
 
@@ -17,7 +16,6 @@
 
 using namespace galay::http2;
 using namespace galay::kernel;
-using ::galay::utils::Bytes;
 
 namespace {
 
@@ -75,7 +73,7 @@ public:
             return false;
         }
 
-        std::expected<Bytes, galay::ssl::SslError> await_resume() {
+        std::expected<size_t, galay::ssl::SslError> await_resume() {
             return m_socket->consume_recv(m_buffer, m_length);
         }
 
@@ -118,7 +116,7 @@ private:
         return length;
     }
 
-    std::expected<Bytes, galay::ssl::SslError> consume_recv(char*, size_t) {
+    std::expected<size_t, galay::ssl::SslError> consume_recv(char*, size_t) {
         ++m_recv_call_count;
         return std::unexpected(galay::ssl::SslError(galay::ssl::SslErrorCode::kPeerClosed));
     }

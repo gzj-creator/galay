@@ -133,15 +133,15 @@ Task<void> handle_client(SslContext* ctx, GHandle handle) {
             break;
         }
 
-        auto& bytes = recvResult.value();
-        if (bytes.size() == 0) {
+        const size_t recv_len = recvResult.value();
+        if (recv_len == 0) {
             break;  // 对端关闭
         }
 
-        g_bytes_recv += bytes.size();
+        g_bytes_recv += recv_len;
 
         // Echo 回去
-        auto sendResult = co_await client.send(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        auto sendResult = co_await client.send(buffer, recv_len);
         if (!sendResult) {
             break;
         }

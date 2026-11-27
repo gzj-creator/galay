@@ -482,7 +482,7 @@ namespace detail {
  * @details 从RingBuffer中逐步读取流消息（头部+体）。
  *          内部维护ReadHeader/ReadBody两阶段状态。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class StreamMessageReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
 public:
@@ -633,9 +633,7 @@ public:
         header.m_body_length = 0;
         header.serialize(m_header.data());
 
-        auto& iovecs = mutable_iovecs();
-        iovecs.reserve(1);
-        iovecs.push_back(iovec{m_header.data(), RPC_HEADER_SIZE});
+        push_iovec(m_header.data(), RPC_HEADER_SIZE);
     }
 
 private:
@@ -706,16 +704,14 @@ public:
 
         m_service_len = rpc_htons(static_cast<uint16_t>(m_service.size()));
         m_method_len = rpc_htons(static_cast<uint16_t>(m_method.size()));
-        auto& iovecs = mutable_iovecs();
-        iovecs.reserve(5);
-        iovecs.push_back(iovec{m_header.data(), RPC_HEADER_SIZE});
-        iovecs.push_back(iovec{&m_service_len, sizeof(m_service_len)});
+        push_iovec(m_header.data(), RPC_HEADER_SIZE);
+        push_iovec(&m_service_len, sizeof(m_service_len));
         if (!m_service.empty()) {
-            iovecs.push_back(iovec{const_cast<char*>(m_service.data()), m_service.size()});
+            push_iovec(const_cast<char*>(m_service.data()), m_service.size());
         }
-        iovecs.push_back(iovec{&m_method_len, sizeof(m_method_len)});
+        push_iovec(&m_method_len, sizeof(m_method_len));
         if (!m_method.empty()) {
-            iovecs.push_back(iovec{const_cast<char*>(m_method.data()), m_method.size()});
+            push_iovec(const_cast<char*>(m_method.data()), m_method.size());
         }
     }
 
@@ -746,20 +742,12 @@ private:
         header.m_request_id = stream_id;
         header.m_body_length = static_cast<uint32_t>(payload_view.size());
         header.serialize(m_header.data());
-        auto& iovecs = mutable_iovecs();
-        iovecs.reserve(3);
-        iovecs.push_back(iovec{m_header.data(), RPC_HEADER_SIZE});
+        push_iovec(m_header.data(), RPC_HEADER_SIZE);
         if (payload_view.segment1_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment1),
-                payload_view.segment1_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment1), payload_view.segment1_len);
         }
         if (payload_view.segment2_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment2),
-                payload_view.segment2_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment2), payload_view.segment2_len);
         }
     }
 
@@ -812,7 +800,7 @@ private:
 /**
  * @brief 流消息接收等待体
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class GetStreamMessageAwaitable
     : public ForwardingAwaitable<GetStreamMessageAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<GetStreamMessageAwaitable<SocketType, Strategy>>
@@ -826,11 +814,10 @@ public:
                               SocketType& socket,
                               StreamMessage& msg,
                               RpcStreamLimits limits = {})
-        : m_state(std::make_shared<ReadState>(ring_buffer, msg, limits))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                detail::RpcRingBufferReadMachine<ReadState>(ring_buffer, msg, limits))
                 .build())
     {}
 
@@ -843,16 +830,13 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state;
-
-private:
     InnerAwaitable m_inner;
 };
 
 /**
  * @brief 流读取器
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class StreamReaderImpl {
 public:
     StreamReaderImpl(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, SocketType& socket, RpcStreamLimits limits = {})
@@ -1015,7 +999,7 @@ private:
  *          以及流ID和路由信息。每条连接同一时刻只处理一个活跃流会话。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcStreamImpl {
 public:
     /**

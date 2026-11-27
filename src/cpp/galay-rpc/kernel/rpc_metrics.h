@@ -37,6 +37,10 @@ public:
     {
     }
 
+    bool enabled() const noexcept {
+        return static_cast<bool>(m_callback);
+    }
+
     void emit(const RpcMetricEvent& event) const {
         if (m_callback) {
             m_callback(event);

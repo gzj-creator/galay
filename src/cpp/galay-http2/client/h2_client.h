@@ -750,14 +750,14 @@ struct H2RequestMachine {
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
 
-    void on_recv(std::expected<Bytes, galay::ssl::SslError> result) {
+    void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
             set_ssl_recv_error(result.error());
             m_result = std::unexpected(*m_error);
             return;
         }
 
-        const size_t bytes_read = result.value().size();
+        const size_t bytes_read = result.value();
         if (bytes_read == 0) {
             m_error = Http2ErrorCode::ConnectError;
             m_result = std::unexpected(*m_error);

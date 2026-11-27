@@ -139,9 +139,15 @@ inline std::expected<void, IOError> handle_connect(GHandle handle, const Host& h
     int result = ::connect(handle.fd, host.sock_addr(), host.addr_len());
     if (result == 0) {
         return {};
-    } else if (errno == EINPROGRESS) {
+    } else if (errno == EINPROGRESS || errno == EALREADY) {
         return std::unexpected(IOError(kNotReady, 0));
     } else if (errno == EISCONN) {
+        int so_error = 0;
+        socklen_t so_len = sizeof(so_error);
+        if (::getsockopt(handle.fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == 0 &&
+            so_error != 0) {
+            return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(so_error)));
+        }
         return {};
     } else {
         return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(errno)));

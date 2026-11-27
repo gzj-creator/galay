@@ -361,7 +361,7 @@
 
             galay::ssl::SslMachineAction<result_type> advance();
             void on_handshake(std::expected<void, galay::ssl::SslError> result);
-            void on_recv(std::expected<galay::utils::Bytes, galay::ssl::SslError> result);
+            void on_recv(std::expected<size_t, galay::ssl::SslError> result);
             void on_send(std::expected<size_t, galay::ssl::SslError> result);
             void on_shutdown(std::expected<void, galay::ssl::SslError> result);
 
@@ -441,7 +441,7 @@
             void set_recv_error(const galay::ssl::SslError& ssl_error) noexcept;
             void handle_handshake_result(std::expected<void, galay::ssl::SslError> result);
             void handle_send_result(std::expected<size_t, galay::ssl::SslError> result);
-            void handle_recv_result(std::expected<galay::utils::Bytes, galay::ssl::SslError> result);
+            void handle_recv_result(std::expected<size_t, galay::ssl::SslError> result);
 
             std::shared_ptr<RedissConnectSharedState> m_state;
             galay::ssl::SslOperationDriver m_driver;

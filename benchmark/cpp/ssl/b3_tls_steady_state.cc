@@ -155,13 +155,13 @@ Task<void> handle_accepted_client(SslContext* ctx, GHandle handle, SteadyState* 
             break;
         }
         state->server_recv_ops.fetch_add(1, std::memory_order_relaxed);
-        if (recv_result->size() != kPayloadSize) {
+        if (recv_result.value() != kPayloadSize) {
             fail(state, "server recv size mismatch");
             break;
         }
 
-        auto send_result = co_await client.send(recv_buffer.data(), recv_result->size());
-        if (!send_result || send_result.value() != recv_result->size()) {
+        auto send_result = co_await client.send(recv_buffer.data(), recv_result.value());
+        if (!send_result || send_result.value() != recv_result.value()) {
             fail(state, "server send failed");
             break;
         }
@@ -262,7 +262,7 @@ Task<void> run_client(SslContext* ctx, SteadyState* state, int client_id)
             break;
         }
         state->client_recv_ops.fetch_add(1, std::memory_order_relaxed);
-        if (recv_result->size() != payload.size()) {
+        if (recv_result.value() != payload.size()) {
             fail(state, "client recv size mismatch");
             break;
         }

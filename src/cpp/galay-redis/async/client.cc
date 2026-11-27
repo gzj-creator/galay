@@ -1017,7 +1017,7 @@ namespace galay::redis
         {
         }
 
-        void RedissExchangeMachine::on_recv(std::expected<galay::utils::Bytes, galay::ssl::SslError> result)
+        void RedissExchangeMachine::on_recv(std::expected<size_t, galay::ssl::SslError> result)
         {
             if (!m_state || m_state->result.has_value()) {
                 return;
@@ -1026,14 +1026,14 @@ namespace galay::redis
                 set_recv_error(result.error());
                 return;
             }
-            if (result->empty()) {
+            if (result.value() == 0) {
                 set_error(RedisError(
                     RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
                     "TLS redis connection closed"));
                 return;
             }
 
-            m_state->impl->ring_buffer->produce(result->size());
+            m_state->impl->ring_buffer->produce(result.value());
             m_state->phase = RedissExchangeSharedState::Phase::Parse;
         }
 
@@ -1277,21 +1277,21 @@ namespace galay::redis
             }
         }
 
-        void RedissConnectMachine::handle_recv_result(std::expected<galay::utils::Bytes, galay::ssl::SslError> result)
+        void RedissConnectMachine::handle_recv_result(std::expected<size_t, galay::ssl::SslError> result)
         {
             m_ssl_active = false;
             if (!result) {
                 set_recv_error(result.error());
                 return;
             }
-            if (result->empty()) {
+            if (result.value() == 0) {
                 set_error(RedisError(
                     RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
                     "TLS redis connection closed"));
                 return;
             }
 
-            m_state->impl->ring_buffer->produce(result->size());
+            m_state->impl->ring_buffer->produce(result.value());
             m_state->phase = RedissConnectSharedState::Phase::Parse;
         }
 

@@ -92,10 +92,7 @@ void SslOperationDriver::clear_operation()
 
 void SslOperationDriver::clear_transient_buffers()
 {
-    m_handshake_buffer.clear();
-    m_shutdown_buffer.clear();
-    m_recv_cipher_buffer.clear();
-    m_send_cipher_buffer.clear();
+    // 保留 m_socket->m_cipher_buffer 容量与长度，避免每次 TLS 读写重复 resize 零填充 16KB。
     reset_contexts();
 }
 
@@ -127,7 +124,7 @@ std::expected<void, SslError> SslOperationDriver::take_handshake_result()
     return result;
 }
 
-std::expected<Bytes, SslError> SslOperationDriver::take_recv_result()
+std::expected<size_t, SslError> SslOperationDriver::take_recv_result()
 {
     auto result = m_recv.result_set
         ? std::move(m_recv.result)
@@ -225,7 +222,7 @@ void SslOperationDriver::start_recv(char* buffer, size_t length)
         return;
     }
     if (length == 0) {
-        m_recv.result = Bytes();
+        m_recv.result = size_t{0};
         m_recv.result_set = true;
     }
 }
@@ -320,9 +317,7 @@ SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
 
         if (ssl_ret == SslIOResult::WantWrite) {
             if (total_read > 0) {
-                m_recv.result = Bytes::from_string(
-                    std::string_view(m_recv.plain_buffer, total_read)
-                );
+                m_recv.result = total_read;
                 m_recv.result_set = true;
                 return RecvPollAction::kCompleted;
             }
@@ -330,21 +325,13 @@ SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
         }
 
         if (ssl_ret == SslIOResult::ZeroReturn) {
-            if (total_read > 0) {
-                m_recv.result = Bytes::from_string(
-                    std::string_view(m_recv.plain_buffer, total_read)
-                );
-            } else {
-                m_recv.result = Bytes();
-            }
+            m_recv.result = total_read;
             m_recv.result_set = true;
             return RecvPollAction::kCompleted;
         }
 
         if (total_read > 0) {
-            m_recv.result = Bytes::from_string(
-                std::string_view(m_recv.plain_buffer, total_read)
-            );
+            m_recv.result = total_read;
             m_recv.result_set = true;
         } else {
             set_recv_failure(SslError::from_open_ssl(SslErrorCode::kReadFailed));
@@ -353,9 +340,7 @@ SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
     }
 
     if (total_read > 0) {
-        m_recv.result = Bytes::from_string(
-            std::string_view(m_recv.plain_buffer, total_read)
-        );
+        m_recv.result = total_read;
         m_recv.result_set = true;
         return RecvPollAction::kCompleted;
     }
@@ -377,7 +362,7 @@ bool SslOperationDriver::prepare_recv_send_chunk(size_t pending)
         return false;
     }
 
-    if (!prepare_write_from_pending(m_recv_cipher_buffer, pending, SslErrorCode::kReadFailed)) {
+    if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kReadFailed)) {
         set_recv_failure(SslError(SslErrorCode::kReadFailed));
         return false;
     }
@@ -395,7 +380,7 @@ bool SslOperationDriver::fill_send_chunk(size_t pending)
             pending = m_socket->m_engine.pending_encrypted_output();
         }
         if (pending > 0) {
-            if (!prepare_write_from_pending(m_send_cipher_buffer, pending, SslErrorCode::kWriteFailed)) {
+            if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kWriteFailed)) {
                 set_send_failure(SslError(SslErrorCode::kWriteFailed));
                 return false;
             }
@@ -468,7 +453,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_handshake()
         return {&m_send_context, WaitKind::kWrite};
     }
     if (m_handshake.read_pending) {
-        if (!prepare_read_buffer(m_handshake_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
             return {};
         }
@@ -482,7 +467,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_handshake()
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
-                if (!prepare_write_from_pending(m_handshake_buffer, pending, SslErrorCode::kHandshakeFailed)) {
+                if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kHandshakeFailed)) {
                     set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
                     return {};
                 }
@@ -496,7 +481,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_handshake()
     case SslIOResult::WantWrite:
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
-            if (!prepare_write_from_pending(m_handshake_buffer, pending, SslErrorCode::kHandshakeFailed)) {
+            if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kHandshakeFailed)) {
                 set_handshake_failure(SslError::from_open_ssl(SslErrorCode::kHandshakeFailed));
                 return {};
             }
@@ -508,7 +493,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_handshake()
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
-                if (!prepare_write_from_pending(m_handshake_buffer, pending, SslErrorCode::kHandshakeFailed)) {
+                if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kHandshakeFailed)) {
                     set_handshake_failure(SslError::from_open_ssl(SslErrorCode::kHandshakeFailed));
                     return {};
                 }
@@ -516,7 +501,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_handshake()
                 return {&m_send_context, WaitKind::kWrite};
             }
         }
-        if (!prepare_read_buffer(m_handshake_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
             return {};
         }
@@ -552,7 +537,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_recv()
         }
         return {&m_send_context, WaitKind::kWrite};
     case RecvPollAction::kNeedRecv:
-        if (!prepare_read_buffer(m_recv_cipher_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_recv_failure(SslError(SslErrorCode::kReadFailed));
             return {};
         }
@@ -569,7 +554,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_send()
         return {};
     }
     if (m_send.read_pending) {
-        if (!prepare_read_buffer(m_send_cipher_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_send_failure(SslError(SslErrorCode::kWriteFailed));
             return {};
         }
@@ -594,7 +579,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
         return {&m_send_context, WaitKind::kWrite};
     }
     if (m_shutdown.read_pending) {
-        if (!prepare_read_buffer(m_shutdown_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_shutdown_success();
             return {};
         }
@@ -611,7 +596,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
     case SslIOResult::WantWrite:
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
-            if (!prepare_write_from_pending(m_shutdown_buffer, pending, SslErrorCode::kShutdownFailed)) {
+            if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kShutdownFailed)) {
                 set_shutdown_success();
                 return {};
             }
@@ -622,7 +607,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
         {
             const size_t pending = m_socket->m_engine.pending_encrypted_output();
             if (pending > 0) {
-                if (!prepare_write_from_pending(m_shutdown_buffer, pending, SslErrorCode::kShutdownFailed)) {
+                if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kShutdownFailed)) {
                     set_shutdown_success();
                     return {};
                 }
@@ -630,7 +615,7 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
                 return {&m_send_context, WaitKind::kWrite};
             }
         }
-        if (!prepare_read_buffer(m_shutdown_buffer)) {
+        if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_shutdown_success();
             return {};
         }
@@ -718,7 +703,7 @@ void SslOperationDriver::on_handshake_write(std::expected<size_t, IOError> resul
 
     const size_t pending = m_socket->m_engine.pending_encrypted_output();
     if (pending > 0) {
-        if (!prepare_write_from_pending(m_handshake_buffer, pending, SslErrorCode::kHandshakeFailed)) {
+        if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kHandshakeFailed)) {
             set_handshake_failure(SslError(SslErrorCode::kHandshakeFailed));
         }
         return;
@@ -741,7 +726,7 @@ void SslOperationDriver::on_recv_read(std::expected<size_t, IOError> result)
 {
     if (!result) {
         if (IOError::contains(result.error().code(), kDisconnectError)) {
-            m_recv.result = Bytes();
+            m_recv.result = size_t{0};
             m_recv.result_set = true;
         } else {
             set_recv_failure(SslError(SslErrorCode::kReadFailed));
@@ -750,7 +735,7 @@ void SslOperationDriver::on_recv_read(std::expected<size_t, IOError> result)
     }
 
     if (result.value() == 0) {
-        m_recv.result = Bytes();
+        m_recv.result = size_t{0};
         m_recv.result_set = true;
         return;
     }
@@ -852,7 +837,7 @@ void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result
 
     const size_t pending = m_socket->m_engine.pending_encrypted_output();
     if (pending > 0) {
-        if (!prepare_write_from_pending(m_shutdown_buffer, pending, SslErrorCode::kShutdownFailed)) {
+        if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kShutdownFailed)) {
             set_shutdown_success();
         }
         return;

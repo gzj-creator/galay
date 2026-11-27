@@ -85,8 +85,7 @@ Task<void> ssl_client(SslContext* ctx, const std::string& host, uint16_t port) {
     auto recvResult = co_await socket.recv(buffer, sizeof(buffer));
     if (!recvResult) {
     } else {
-        auto& bytes = recvResult.value();
-        std::cout << "Received: " << bytes.to_string_view() << std::endl;
+        std::cout << "Received: " << std::string_view(buffer, recvResult.value()) << std::endl;
     }
 
     // 关闭连接

@@ -33,48 +33,13 @@ using ::galay::utils::RingBuffer;
 namespace detail {
 
 /**
- * @brief 消耗writev的iovec数组中已写入的字节数
- * @param iovecs iovec数组引用
- * @param consumed 已消耗的字节数
- * @return 无返回值
- */
-inline void consume_writev_iovecs(std::vector<iovec>& iovecs, size_t consumed)
-{
-    if (consumed == 0 || iovecs.empty()) {
-        return;
-    }
-
-    size_t idx = 0;
-    while (idx < iovecs.size() && consumed >= iovecs[idx].iov_len) {
-        consumed -= iovecs[idx].iov_len;
-        ++idx;
-    }
-
-    if (idx >= iovecs.size()) {
-        iovecs.clear();
-        return;
-    }
-
-    if (consumed > 0) {
-        auto* base = static_cast<char*>(iovecs[idx].iov_base);
-        iovecs[idx].iov_base = base + consumed;
-        iovecs[idx].iov_len -= consumed;
-    }
-
-    if (idx > 0) {
-        iovecs.erase(iovecs.begin(),
-                     iovecs.begin() + static_cast<std::ptrdiff_t>(idx));
-    }
-}
-
-/**
  * @brief 准备环形缓冲区的读取窗口
  * @param ring_buffer 环形缓冲区引用
  * @param read_iovecs 输出的iovec数组
  * @param read_iov_count 输出的iovec数量
  * @return 是否有可写空间
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 inline bool prepare_ring_buffer_read_window(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
                                         std::array<struct iovec, 2>& read_iovecs,
                                         size_t& read_iov_count)
@@ -110,7 +75,7 @@ inline RpcError map_rpc_read_error(const IOError& io_error,
  * @tparam ResultT 结果类型，默认为std::expected<bool, RpcError>
  */
 template<typename ResultT = std::expected<bool, RpcError>,
-         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcRingBufferReadStateBase
 {
 public:
@@ -219,11 +184,13 @@ public:
     RpcWriteStateBase& operator=(RpcWriteStateBase&&) = delete;
     ~RpcWriteStateBase() = default;
 
+    static constexpr size_t kMaxInlineIovecs = 8;
+
     /// @brief 判断写入是否完成（出错或所有iovec已消耗）
     /// @return 满足所检查条件时返回 true，否则返回 false
     bool is_complete() const
     {
-        return m_error.has_value() || m_iovecs.empty();
+        return m_error.has_value() || m_iovec_head >= m_iovec_count;
     }
 
     /// @brief 准备写入iovec（默认无额外准备）
@@ -235,17 +202,26 @@ public:
 
     /// @brief 获取写入iovec数组指针
     /// @return struct iovec* 指针
-    const struct iovec* write_iovecs_data() const { return m_iovecs.data(); }
+    const struct iovec* write_iovecs_data() const { return m_iovecs.data() + m_iovec_head; }
     /// @brief 获取写入iovec数量
     /// @return 对应的大小或数量
-    size_t write_iovecs_count() const { return m_iovecs.size(); }
+    size_t write_iovecs_count() const { return m_iovec_count - m_iovec_head; }
 
     /// @brief 处理已写入的字节数
     /// @param bytes_written 已写入字节数
     /// @return 无返回值
     void on_bytes_written(size_t bytes_written)
     {
-        consume_writev_iovecs(m_iovecs, bytes_written);
+        size_t consumed = bytes_written;
+        while (m_iovec_head < m_iovec_count && consumed >= m_iovecs[m_iovec_head].iov_len) {
+            consumed -= m_iovecs[m_iovec_head].iov_len;
+            ++m_iovec_head;
+        }
+        if (m_iovec_head < m_iovec_count && consumed > 0) {
+            auto* base = static_cast<char*>(m_iovecs[m_iovec_head].iov_base);
+            m_iovecs[m_iovec_head].iov_base = base + consumed;
+            m_iovecs[m_iovec_head].iov_len -= consumed;
+        }
     }
 
     /// @brief 设置发送错误
@@ -274,9 +250,20 @@ public:
     }
 
 protected:
-    /// @brief 获取可修改的iovec数组引用
-    /// @return std::vector<struct iovec>& 引用
-    std::vector<struct iovec>& mutable_iovecs() { return m_iovecs; }
+    /// @brief 清空内联 iovec 数组
+    void clear_iovecs() noexcept
+    {
+        m_iovec_head = 0;
+        m_iovec_count = 0;
+    }
+
+    /// @brief 追加一个写入 iovec（最多 kMaxInlineIovecs 段）
+    void push_iovec(void* base, size_t len) noexcept
+    {
+        if (m_iovec_count < kMaxInlineIovecs) {
+            m_iovecs[m_iovec_count++] = iovec{base, len};
+        }
+    }
 
     /// @brief 设置写入错误
     /// @param error 错误信息
@@ -287,8 +274,10 @@ protected:
     }
 
 private:
-    std::vector<struct iovec> m_iovecs;  ///< 写入iovec数组
-    std::optional<RpcError> m_error;      ///< 可选的错误信息
+    std::array<struct iovec, kMaxInlineIovecs> m_iovecs{};  ///< 内联写入iovec数组（0堆分配）
+    size_t m_iovec_head = 0;                                ///< 当前未写完的首段索引
+    size_t m_iovec_count = 0;                               ///< 有效iovec总数
+    std::optional<RpcError> m_error;                        ///< 可选的错误信息
 };
 
 /**
@@ -307,7 +296,7 @@ public:
         : m_data(std::move(data))
     {
         if (!m_data.empty()) {
-            mutable_iovecs().push_back(iovec{m_data.data(), m_data.size()});
+            push_iovec(m_data.data(), m_data.size());
         }
     }
 
@@ -327,7 +316,8 @@ private:
  *
  * @details 驱动从RingBuffer中逐步读取并解析数据的状态机。
  *          每次advance尝试从环形缓冲区解析，不完整时等待readv填入更多数据。
- * @tparam StateT 状态类型，必须提供parseFromRingBuffer等接口
+ *          状态对象直接内联在状态机中，消除每次读等待体的堆分配。
+ * @tparam StateT 状态类型，必须提供parse_from_ring_buffer等接口
  */
 template<typename StateT>
 struct RpcRingBufferReadMachine
@@ -336,11 +326,12 @@ struct RpcRingBufferReadMachine
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Read;
 
     /**
-     * @brief 构造读取状态机
-     * @param state 共享的状态对象
+     * @brief 构造读取状态机（值内联状态对象）
+     * @param args 透传给 StateT 构造函数的参数
      */
-    explicit RpcRingBufferReadMachine(std::shared_ptr<StateT> state)
-        : m_state(std::move(state))
+    template<typename... Args>
+    explicit RpcRingBufferReadMachine(Args&&... args)
+        : m_state(std::forward<Args>(args)...)
     {
     }
 
@@ -352,19 +343,19 @@ struct RpcRingBufferReadMachine
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (m_state->parse_from_ring_buffer()) {
-            m_result = m_state->take_result();
+        if (m_state.parse_from_ring_buffer()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->prepare_read_window()) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_read_window()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         return MachineAction<result_type>::wait_readv(
-            m_state->recv_iovecs_data(),
-            m_state->recv_iovecs_count());
+            m_state.recv_iovecs_data(),
+            m_state.recv_iovecs_count());
     }
 
     /// @brief 处理readv完成事件
@@ -373,18 +364,18 @@ struct RpcRingBufferReadMachine
     void on_read(std::expected<size_t, IOError> result)
     {
         if (!result.has_value()) {
-            m_state->set_recv_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_recv_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         if (result.value() == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
+            m_state.on_peer_closed();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_received(result.value());
+        m_state.on_bytes_received(result.value());
     }
 
     /// @brief 写入完成回调（读取状态机中无操作）
@@ -393,7 +384,7 @@ struct RpcRingBufferReadMachine
     {
     }
 
-    std::shared_ptr<StateT> m_state;         ///< 状态对象
+    StateT m_state;                          ///< 内联状态对象
     std::optional<result_type> m_result;     ///< 缓存的最终结果
 };
 

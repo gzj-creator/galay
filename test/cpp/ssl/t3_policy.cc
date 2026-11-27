@@ -111,8 +111,8 @@ Task<void> run_server(IOScheduler* scheduler, SslContext* ctx, SmokeState* state
         co_return;
     }
 
-    auto& bytes = recvResult.value();
-    if (bytes.to_string_view() != kPayload) {
+    const size_t received = recvResult.value();
+    if (std::string_view(buffer, received) != kPayload) {
         fail(state, "server payload mismatch");
         co_await client.close();
         co_await listener.close();
@@ -120,7 +120,7 @@ Task<void> run_server(IOScheduler* scheduler, SslContext* ctx, SmokeState* state
         co_return;
     }
 
-    auto sendResult = co_await client.send(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    auto sendResult = co_await client.send(buffer, received);
     if (!sendResult) {
         fail(state, "server send failed");
         co_await client.close();
@@ -189,7 +189,7 @@ Task<void> run_client(SslContext* ctx, SmokeState* state)
         co_return;
     }
 
-    state->echoed = recvResult.value().to_string();
+    state->echoed.assign(buffer, recvResult.value());
 
     auto shutdownResult = co_await socket.shutdown();
     if (!shutdownResult) {

@@ -66,9 +66,9 @@ struct EchoMachine {
         m_phase = Phase::kRecv;
     }
 
-    void on_recv(std::expected<Bytes, SslError> result)
+    void on_recv(std::expected<size_t, SslError> result)
     {
-        if (!result || result.value().to_string_view() != kPayload) {
+        if (!result || std::string_view(m_buffer.data(), result.value()) != kPayload) {
             m_result = std::unexpected(result ? SslError(SslErrorCode::kReadFailed) : result.error());
             m_phase = Phase::kDone;
             return;
@@ -187,7 +187,7 @@ Task<void> client_task(SslContext* ctx, ExampleState* state)
 
     char buffer[16];
     auto recv_result = co_await socket.recv(buffer, sizeof(buffer));
-    if (recv_result && recv_result.value().to_string_view() == kReply) {
+    if (recv_result && std::string_view(buffer, recv_result.value()) == kReply) {
         state->ok.store(true, std::memory_order_relaxed);
     }
 

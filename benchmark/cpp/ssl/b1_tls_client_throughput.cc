@@ -226,12 +226,12 @@ Task<void> ssl_client(SslContext* ctx,
                 metrics->recv_fail += 1;
                 break;
             }
-            if (recvResult.value().size() == 0) {
+            const size_t received = recvResult.value();
+            if (received == 0) {
                 recvFailed = true;
                 metrics->peer_closed += 1;
                 break;
             }
-            const size_t received = recvResult.value().size();
             metrics->bytes_recv += received;
             if (statsEnabled) {
                 bench::ssl_stats_add_recv(received);

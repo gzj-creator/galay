@@ -107,8 +107,8 @@ public:
     /// @return 当前对象引用
     RpcClientBuilder& metrics_callback(RpcMetricCallback callback) { m_config.channel_options.metrics_callback = std::move(callback); return *this; }
     /// @brief 构建RpcClient实例
-    /// @return 按当前配置创建的 RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Mmap> 对象
-    RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Mmap> build() const;
+    /// @return 按当前配置创建的 RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Vector> 对象
+    RpcClientImpl<AsyncTcpSocket, RingBufferBackendStrategy::Vector> build() const;
     /// @brief 仅导出配置
     /// @return 当前构建器的配置快照
     RpcClientConfig build_config() const                       { return m_config; }
@@ -124,7 +124,7 @@ private:
  *          支持超时控制，使用协程进行异步IO操作。
  * @tparam SocketType 底层Socket类型，默认为TcpSocket
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcClientImpl {
 public:
     /**
@@ -488,14 +488,12 @@ private:
             co_return RpcCallResult(std::unexpected(
                 RpcError::from(reconnect_result.value().error(), RpcErrorCode::UNAVAILABLE)));
         }
-        const char* payload_data = payload.empty() ? nullptr : payload.data();
-        auto call_result = co_await m_channel->call_with_mode(service,
-                                                            method,
-                                                            mode,
-                                                            end_of_stream,
-                                                            payload_data,
-                                                            payload.size(),
-                                                            options);
+        auto call_result = co_await m_channel->call_with_mode_owned(std::move(service),
+                                                                    std::move(method),
+                                                                    mode,
+                                                                    end_of_stream,
+                                                                    std::move(payload),
+                                                                    std::move(options));
         if (!call_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule RPC call")));

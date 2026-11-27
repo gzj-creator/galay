@@ -70,7 +70,7 @@ struct BuilderFlow {
             ops.complete(std::unexpected(ctx.m_result.error()));
             return;
         }
-        inbox.append(ctx.m_result.value().to_string_view());
+        inbox.append(std::string_view(ctx.m_buffer, ctx.m_result.value()));
     }
 
     ParseStatus on_parse(SslBuilderOps<ExampleResult, 8>& ops)
@@ -218,7 +218,7 @@ Task<void> client_task(SslContext* ctx, ExampleState* state)
 
     char buffer[8];
     auto recv_result = co_await socket.recv(buffer, 4);
-    if (recv_result && recv_result.value().to_string_view() == "pong") {
+    if (recv_result && std::string_view(buffer, recv_result.value()) == "pong") {
         state->ok.store(true, std::memory_order_relaxed);
     }
 

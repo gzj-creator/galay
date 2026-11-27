@@ -11,8 +11,7 @@ namespace galay::ssl
 SslSocket::SslSocket(SslContext* ctx, IPType type)
     : m_controller(std::make_unique<IOController>(GHandle::invalid()))
     , m_engine(ctx)
-    , m_recvCipherBuffer()
-    , m_sendCipherBuffer()
+    , m_cipher_buffer()
     , m_ctx(ctx)
     , m_isServer(false)
     , m_engineInitialized(false)
@@ -27,8 +26,7 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
 SslSocket::SslSocket(SslContext* ctx, GHandle handle)
     : m_controller(std::make_unique<IOController>(handle))
     , m_engine(ctx)
-    , m_recvCipherBuffer()
-    , m_sendCipherBuffer()
+    , m_cipher_buffer()
     , m_ctx(ctx)
     , m_isServer(true)
     , m_engineInitialized(false)
@@ -44,8 +42,7 @@ SslSocket::~SslSocket()
 SslSocket::SslSocket(SslSocket&& other) noexcept
     : m_controller(std::move(other.m_controller))
     , m_engine(std::move(other.m_engine))
-    , m_recvCipherBuffer(std::move(other.m_recvCipherBuffer))
-    , m_sendCipherBuffer(std::move(other.m_sendCipherBuffer))
+    , m_cipher_buffer(std::move(other.m_cipher_buffer))
     , m_ctx(other.m_ctx)
     , m_isServer(other.m_isServer)
     , m_engineInitialized(other.m_engineInitialized)
@@ -62,8 +59,7 @@ SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
         m_engine = std::move(other.m_engine);
         m_isServer = other.m_isServer;
         m_engineInitialized = other.m_engineInitialized;
-        m_recvCipherBuffer = std::move(other.m_recvCipherBuffer);
-        m_sendCipherBuffer = std::move(other.m_sendCipherBuffer);
+        m_cipher_buffer = std::move(other.m_cipher_buffer);
 
         other.m_ctx = nullptr;
         other.m_engineInitialized = false;

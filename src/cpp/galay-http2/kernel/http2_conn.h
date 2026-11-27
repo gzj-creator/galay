@@ -874,13 +874,13 @@ struct Http2SslReadMachine {
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
 
-    void on_recv(std::expected<Bytes, galay::ssl::SslError> result) {
+    void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
             m_state.set_ssl_recv_error(result.error());
             return;
         }
 
-        const size_t recv_bytes = result.value().size();
+        const size_t recv_bytes = result.value();
         if (recv_bytes == 0) {
             m_state.set_protocol_error(Http2ErrorCode::ProtocolError, "peer closed");
             return;
@@ -1099,7 +1099,7 @@ struct Http2SslWriteMachine {
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
 
-    void on_recv(std::expected<Bytes, galay::ssl::SslError>) {}
+    void on_recv(std::expected<size_t, galay::ssl::SslError>) {}
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {

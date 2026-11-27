@@ -63,15 +63,15 @@ Task<void> handle_client(SslContext* ctx, GHandle handle) {
             break;
         }
 
-        auto& bytes = recvResult.value();
-        if (bytes.size() == 0) {
+        const size_t recv_len = recvResult.value();
+        if (recv_len == 0) {
             std::cout << "Client disconnected" << std::endl;
             break;
         }
 
-        std::cout << "Received: " << bytes.to_string_view() << std::endl;
+        std::cout << "Received: " << std::string_view(buffer, recv_len) << std::endl;
 
-        auto sendResult = co_await client.send(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        auto sendResult = co_await client.send(buffer, recv_len);
         if (!sendResult) {
             break;
         }

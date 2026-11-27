@@ -1404,10 +1404,10 @@ private:
         size_t received = 0;
         while (received < preface.size()) {
             auto recv_result = co_await socket.recv(preface.data() + received, preface.size() - received);
-            if (!recv_result || recv_result.value().size() == 0) {
+            if (!recv_result || recv_result.value() == 0) {
                 co_return;
             }
-            received += recv_result.value().size();
+            received += recv_result.value();
         }
         ok = true;
         co_return;

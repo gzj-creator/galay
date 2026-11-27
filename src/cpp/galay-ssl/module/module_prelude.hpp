@@ -141,9 +141,6 @@
 #if __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
 #include "../../galay-kernel/parallel/parallel_scheduler.h"
 #endif
-#if __has_include("../../galay-utils/buffer/bytes.hpp")
-#include "../../galay-utils/buffer/bytes.hpp"
-#endif
 #if __has_include("../../galay-utils/common/cache_line.hpp")
 #include "../../galay-utils/common/cache_line.hpp"
 #endif

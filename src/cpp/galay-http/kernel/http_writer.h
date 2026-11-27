@@ -199,7 +199,7 @@ struct HttpSslSendMachine {
     }
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
-    void on_recv(std::expected<Bytes, galay::ssl::SslError>) {}
+    void on_recv(std::expected<size_t, galay::ssl::SslError>) {}
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {

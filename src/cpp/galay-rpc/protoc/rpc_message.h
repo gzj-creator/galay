@@ -375,18 +375,23 @@ public:
     }
 
     /**
-     * @brief 序列化请求
-     * @return 序列化后的消息字节
+     * @brief 追加序列化请求到已有缓冲区（避免额外临时 vector 分配）
+     * @param out 目标输出缓冲区
+     * @return 成功返回 void，校验失败返回 RpcError
      */
-    std::vector<char> serialize() const {
-        if (!validate_for_write().has_value()) {
-            return {};
+    std::expected<void, RpcError> append_serialized(std::vector<char>& out) const {
+        auto validation = validate_for_write();
+        if (!validation.has_value()) {
+            return validation;
         }
 
-        RpcPayloadView payload_view = this->payload_view();
-        size_t body_size = serialized_body_size();
-        std::vector<char> buffer(RPC_HEADER_SIZE + body_size);
+        const RpcPayloadView payload_view = this->payload_view();
+        const size_t body_size = serialized_body_size();
+        const size_t frame_size = RPC_HEADER_SIZE + body_size;
+        const size_t base_offset = out.size();
+        out.resize(base_offset + frame_size);
 
+        char* frame = out.data() + base_offset;
         RpcHeader header;
         header.m_type = static_cast<uint8_t>(RpcMessageType::REQUEST);
         header.m_flags = rpc_encode_flags(m_call_mode, m_end_of_stream);
@@ -395,9 +400,9 @@ public:
         }
         header.m_request_id = m_request_id;
         header.m_body_length = static_cast<uint32_t>(body_size);
-        header.serialize(buffer.data());
+        header.serialize(frame);
 
-        char* body = buffer.data() + RPC_HEADER_SIZE;
+        char* body = frame + RPC_HEADER_SIZE;
         size_t offset = 0;
 
         offset += serialize_metadata(body + offset);
@@ -406,15 +411,19 @@ public:
         uint16_t service_len = rpc_htons(static_cast<uint16_t>(m_service_name.size()));
         std::memcpy(body + offset, &service_len, 2);
         offset += 2;
-        std::memcpy(body + offset, m_service_name.data(), m_service_name.size());
-        offset += m_service_name.size();
+        if (!m_service_name.empty()) {
+            std::memcpy(body + offset, m_service_name.data(), m_service_name.size());
+            offset += m_service_name.size();
+        }
 
         // method name
         uint16_t method_len = rpc_htons(static_cast<uint16_t>(m_method_name.size()));
         std::memcpy(body + offset, &method_len, 2);
         offset += 2;
-        std::memcpy(body + offset, m_method_name.data(), m_method_name.size());
-        offset += m_method_name.size();
+        if (!m_method_name.empty()) {
+            std::memcpy(body + offset, m_method_name.data(), m_method_name.size());
+            offset += m_method_name.size();
+        }
 
         // payload
         if (payload_view.segment1_len > 0) {
@@ -425,6 +434,18 @@ public:
             std::memcpy(body + offset, payload_view.segment2, payload_view.segment2_len);
         }
 
+        return {};
+    }
+
+    /**
+     * @brief 序列化请求
+     * @return 序列化后的消息字节
+     */
+    std::vector<char> serialize() const {
+        std::vector<char> buffer;
+        if (!append_serialized(buffer).has_value()) {
+            return {};
+        }
         return buffer;
     }
 
@@ -826,27 +847,46 @@ public:
         return {};
     }
 
+    /// @brief 重置响应字段以便复用底层 payload 容量
+    void reset(uint32_t request_id = 0,
+               RpcCallMode call_mode = RpcCallMode::UNARY,
+               bool end_of_stream = true,
+               RpcErrorCode error_code = RpcErrorCode::OK) noexcept {
+        m_request_id = request_id;
+        m_call_mode = call_mode;
+        m_end_of_stream = end_of_stream;
+        m_error_code = error_code;
+        m_payload.clear();
+        m_payload_view = RpcPayloadView{};
+        m_payload_owned = true;
+    }
+
     /**
-     * @brief 序列化响应
-     * @return 序列化后的消息字节
+     * @brief 追加序列化响应到已有缓冲区（避免额外临时 vector 分配）
+     * @param out 目标输出缓冲区
+     * @return 成功返回 void，校验失败返回 RpcError
      */
-    std::vector<char> serialize() const {
-        if (!validate_for_write().has_value()) {
-            return {};
+    std::expected<void, RpcError> append_serialized(std::vector<char>& out) const {
+        auto validation = validate_for_write();
+        if (!validation.has_value()) {
+            return validation;
         }
 
-        RpcPayloadView payload_view = this->payload_view();
-        size_t body_size = 2 + payload_view.size();
-        std::vector<char> buffer(RPC_HEADER_SIZE + body_size);
+        const RpcPayloadView payload_view = this->payload_view();
+        const size_t body_size = 2 + payload_view.size();
+        const size_t frame_size = RPC_HEADER_SIZE + body_size;
+        const size_t base_offset = out.size();
+        out.resize(base_offset + frame_size);
 
+        char* frame = out.data() + base_offset;
         RpcHeader header;
         header.m_type = static_cast<uint8_t>(RpcMessageType::RESPONSE);
         header.m_flags = rpc_encode_flags(m_call_mode, m_end_of_stream);
         header.m_request_id = m_request_id;
         header.m_body_length = static_cast<uint32_t>(body_size);
-        header.serialize(buffer.data());
+        header.serialize(frame);
 
-        char* body = buffer.data() + RPC_HEADER_SIZE;
+        char* body = frame + RPC_HEADER_SIZE;
 
         // error code
         uint16_t error_code = rpc_htons(static_cast<uint16_t>(m_error_code));
@@ -862,6 +902,18 @@ public:
             std::memcpy(body + payload_offset, payload_view.segment2, payload_view.segment2_len);
         }
 
+        return {};
+    }
+
+    /**
+     * @brief 序列化响应
+     * @return 序列化后的消息字节
+     */
+    std::vector<char> serialize() const {
+        std::vector<char> buffer;
+        if (!append_serialized(buffer).has_value()) {
+            return {};
+        }
         return buffer;
     }
 

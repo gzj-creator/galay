@@ -160,13 +160,20 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
         return 0;
     }
 
+    const bool contiguous_header = !iovecs.empty() && iovecs[0].iov_len >= RPC_HEADER_SIZE;
     char header_buf[RPC_HEADER_SIZE];
-    if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Failed to read request header"));
+    const char* header_ptr = nullptr;
+    if (contiguous_header) {
+        header_ptr = static_cast<const char*>(iovecs[0].iov_base);
+    } else {
+        if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
+            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Failed to read request header"));
+        }
+        header_ptr = header_buf;
     }
 
     RpcHeader header;
-    if (!header.deserialize(header_buf)) {
+    if (!header.deserialize(header_ptr)) {
         return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid message header"));
     }
 
@@ -189,14 +196,35 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
     request.request_id(header.m_request_id);
     request.call_mode(rpc_decode_call_mode(header.m_flags));
     request.end_of_stream(rpc_is_end_stream(header.m_flags));
+    const bool has_metadata = (header.m_reserved & RPC_RESERVED_METADATA) != 0;
+
+    // 连续段零拷贝快速路径：直接从 RingBuffer 内存反序列化，避免每次分配临时 body vector。
+    if (!iovecs.empty() && iovecs[0].iov_len >= msg_len) {
+        const auto* base = static_cast<const char*>(iovecs[0].iov_base);
+        if (!request.deserialize_body(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata)) {
+            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+        }
+        return msg_len;
+    }
+
+    // 跨回绕段：小消息走栈缓冲，仅超大回绕消息回退堆缓冲。
+    if (header.m_body_length <= 1024) {
+        char stack_body[1024];
+        if (header.m_body_length > 0 &&
+            !copy_from_iovecs(iovecs, RPC_HEADER_SIZE, stack_body, header.m_body_length)) {
+            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+        }
+        if (!request.deserialize_body(stack_body, header.m_body_length, has_metadata)) {
+            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+        }
+        return msg_len;
+    }
+
     std::vector<char> body(header.m_body_length);
-    if (header.m_body_length > 0 &&
-        !copy_from_iovecs(iovecs, RPC_HEADER_SIZE, body.data(), body.size())) {
+    if (!copy_from_iovecs(iovecs, RPC_HEADER_SIZE, body.data(), body.size())) {
         return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
     }
-    if (!request.deserialize_body(body.data(),
-                                 body.size(),
-                                 (header.m_reserved & RPC_RESERVED_METADATA) != 0)) {
+    if (!request.deserialize_body(body.data(), body.size(), has_metadata)) {
         return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
     }
     return msg_len;
@@ -219,12 +247,18 @@ inline std::expected<size_t, RpcError> try_parse_response_message(std::span<cons
     }
 
     char header_buf[RPC_HEADER_SIZE];
-    if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Failed to read response header"));
+    const char* header_ptr = nullptr;
+    if (!iovecs.empty() && iovecs[0].iov_len >= RPC_HEADER_SIZE) {
+        header_ptr = static_cast<const char*>(iovecs[0].iov_base);
+    } else {
+        if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
+            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Failed to read response header"));
+        }
+        header_ptr = header_buf;
     }
 
     RpcHeader header;
-    if (!header.deserialize(header_buf)) {
+    if (!header.deserialize(header_ptr)) {
         return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Invalid message header"));
     }
 
@@ -295,7 +329,7 @@ using RpcAwaitableResult = std::expected<bool, RpcError>;
  *
  * @details 从RingBuffer中逐步读取并解析完整的RPC请求消息。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcRequestReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
 public:
@@ -352,7 +386,7 @@ private:
  *
  * @details 从RingBuffer中逐步读取并解析完整的RPC响应消息。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcResponseReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
 public:
@@ -409,7 +443,7 @@ private:
  *
  * @details 仅从RingBuffer中读取并解析RPC消息头（16字节）。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcHeaderReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
 public:
@@ -453,7 +487,7 @@ private:
  *
  * @details 从RingBuffer中读取指定长度的消息体数据。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcBodyReadState : public RpcRingBufferReadStateBase<RpcAwaitableResult, Strategy>
 {
 public:
@@ -547,42 +581,30 @@ private:
         m_method_len = rpc_htons(static_cast<uint16_t>(m_request->method_name().size()));
         rebuild_metadata_buffer();
 
-        auto& iovecs = mutable_iovecs();
-        iovecs.clear();
-        iovecs.reserve(7);
-        iovecs.push_back(iovec{m_header.data(), RPC_HEADER_SIZE});
+        clear_iovecs();
+        push_iovec(m_header.data(), RPC_HEADER_SIZE);
         if (!m_metadata.empty()) {
-            iovecs.push_back(iovec{m_metadata.data(), m_metadata.size()});
+            push_iovec(m_metadata.data(), m_metadata.size());
         }
-        iovecs.push_back(iovec{&m_service_len, sizeof(m_service_len)});
+        push_iovec(&m_service_len, sizeof(m_service_len));
 
         if (!m_request->service_name().empty()) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(m_request->service_name().data()),
-                m_request->service_name().size()
-            });
+            push_iovec(const_cast<char*>(m_request->service_name().data()),
+                       m_request->service_name().size());
         }
 
-        iovecs.push_back(iovec{&m_method_len, sizeof(m_method_len)});
+        push_iovec(&m_method_len, sizeof(m_method_len));
         if (!m_request->method_name().empty()) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(m_request->method_name().data()),
-                m_request->method_name().size()
-            });
+            push_iovec(const_cast<char*>(m_request->method_name().data()),
+                       m_request->method_name().size());
         }
 
         if (payload_view.segment1_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment1),
-                payload_view.segment1_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment1), payload_view.segment1_len);
         }
 
         if (payload_view.segment2_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment2),
-                payload_view.segment2_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment2), payload_view.segment2_len);
         }
     }
 
@@ -676,24 +698,16 @@ private:
 
         m_error_code = rpc_htons(static_cast<uint16_t>(m_response->error_code()));
 
-        auto& iovecs = mutable_iovecs();
-        iovecs.clear();
-        iovecs.reserve(4);
-        iovecs.push_back(iovec{m_header.data(), RPC_HEADER_SIZE});
-        iovecs.push_back(iovec{&m_error_code, sizeof(m_error_code)});
+        clear_iovecs();
+        push_iovec(m_header.data(), RPC_HEADER_SIZE);
+        push_iovec(&m_error_code, sizeof(m_error_code));
 
         if (payload_view.segment1_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment1),
-                payload_view.segment1_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment1), payload_view.segment1_len);
         }
 
         if (payload_view.segment2_len > 0) {
-            iovecs.push_back(iovec{
-                const_cast<char*>(payload_view.segment2),
-                payload_view.segment2_len
-            });
+            push_iovec(const_cast<char*>(payload_view.segment2), payload_view.segment2_len);
         }
     }
 
@@ -710,7 +724,7 @@ private:
  * @details 支持超时控制的RPC请求接收协程等待体。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class GetRpcRequestAwaitable
     : public ForwardingAwaitable<GetRpcRequestAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<GetRpcRequestAwaitable<SocketType, Strategy>>
@@ -731,11 +745,10 @@ public:
                            const RpcReaderSetting& setting,
                            RpcRequest& request,
                            SocketType& socket)
-        : m_state(std::make_shared<ReadState>(ring_buffer, setting, request))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                detail::RpcRingBufferReadMachine<ReadState>(ring_buffer, setting, request))
                 .build())
     {}
 
@@ -748,9 +761,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state;  ///< 读取状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -760,7 +770,7 @@ private:
  * @details 支持超时控制的RPC响应接收协程等待体。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class GetRpcResponseAwaitable
     : public ForwardingAwaitable<GetRpcResponseAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<GetRpcResponseAwaitable<SocketType, Strategy>>
@@ -781,11 +791,10 @@ public:
                             const RpcReaderSetting& setting,
                             RpcResponse& response,
                             SocketType& socket)
-        : m_state(std::make_shared<ReadState>(ring_buffer, setting, response))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                detail::RpcRingBufferReadMachine<ReadState>(ring_buffer, setting, response))
                 .build())
     {}
 
@@ -798,9 +807,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state;  ///< 读取状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -942,7 +948,7 @@ private:
  * @details 仅读取RPC消息头的协程等待体，支持超时控制。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class GetRpcHeaderAwaitable
     : public ForwardingAwaitable<GetRpcHeaderAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<GetRpcHeaderAwaitable<SocketType, Strategy>>
@@ -959,11 +965,10 @@ public:
      * @param socket Socket引用
      */
     GetRpcHeaderAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, RpcHeader& header, SocketType& socket)
-        : m_state(std::make_shared<ReadState>(ring_buffer, header))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                detail::RpcRingBufferReadMachine<ReadState>(ring_buffer, header))
                 .build())
     {}
 
@@ -976,9 +981,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state;  ///< 读取状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -988,7 +990,7 @@ private:
  * @details 读取指定长度消息体的协程等待体，支持超时控制。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class GetRpcBodyAwaitable
     : public ForwardingAwaitable<GetRpcBodyAwaitable<SocketType, Strategy>>
     , public TimeoutSupport<GetRpcBodyAwaitable<SocketType, Strategy>>
@@ -1006,11 +1008,10 @@ public:
      * @param socket Socket引用
      */
     GetRpcBodyAwaitable(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer, char* body, size_t body_len, SocketType& socket)
-        : m_state(std::make_shared<ReadState>(ring_buffer, body, body_len))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcRingBufferReadMachine<ReadState>(m_state))
+                detail::RpcRingBufferReadMachine<ReadState>(ring_buffer, body, body_len))
                 .build())
     {}
 
@@ -1023,9 +1024,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadState>>;
 
-    std::shared_ptr<ReadState> m_state;  ///< 读取状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -1035,7 +1033,7 @@ private:
  * @details 提供从连接中读取RPC请求、响应、消息头和消息体的接口。
  * @tparam SocketType Socket类型
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcReaderImpl
 {
 public:
@@ -1192,7 +1190,7 @@ using RpcWriter = RpcWriterImpl<AsyncTcpSocket>;
  *
  * @details 封装TCP连接，使用RingBuffer配合readv/writev提供高效IO。
  */
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcConnImpl
 {
 public:

@@ -84,7 +84,7 @@ struct BuilderFlow {
             ops.complete(std::unexpected(ctx.m_result.error()));
             return;
         }
-        inbox.append(ctx.m_result.value().to_string_view());
+        inbox.append(ctx.m_buffer, ctx.m_result.value());
     }
 
     ParseStatus on_parse(SslBuilderOps<BuilderResult, 8>& ops)
@@ -296,7 +296,7 @@ Task<void> run_client(SslContext* ctx, TestState* state)
         co_return;
     }
 
-    state->echoed = recv_result.value().to_string();
+    state->echoed.assign(buffer, recv_result.value());
 
     auto shutdown_result = co_await socket.shutdown();
     if (!shutdown_result) {

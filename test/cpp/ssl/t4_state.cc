@@ -27,7 +27,7 @@ struct SurfaceMachine {
     }
 
     void on_handshake(std::expected<void, SslError>) {}
-    void on_recv(std::expected<Bytes, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
     void on_send(std::expected<size_t, SslError>) {}
     void on_shutdown(std::expected<void, SslError>) {}
 };
@@ -41,7 +41,7 @@ struct MapperOnlyMachine {
     }
 
     void on_handshake(std::expected<void, SslError>) {}
-    void on_recv(std::expected<Bytes, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
     void on_send(std::expected<size_t, SslError>) {}
     void on_shutdown(std::expected<void, SslError>) {}
 
