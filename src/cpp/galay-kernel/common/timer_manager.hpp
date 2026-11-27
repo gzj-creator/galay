@@ -208,6 +208,50 @@ namespace galay::kernel
         }
 
         /**
+         * @brief 向时间轮添加非拥有裸指针定时器（仅限 owner 线程、帧内联生命周期）
+         * @param timer 非空裸定时器指针；到期或取消摘链前必须保持存活
+         * @return 若已添加（或已过期并立即执行）则返回 true，超出范围或无效返回 false
+         */
+        bool push_raw(Timer* timer)
+        {
+            if (timer == nullptr || timer->done() || timer->cancelled()) {
+                return false;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t nowNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count());
+            const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
+
+            if (m_size == 0) {
+                m_startTime = now;
+                m_currentTick = 0;
+            }
+
+            if (expireTimeNs <= nowNs) {
+                timer->handle_timeout();
+                return true;
+            }
+
+            const uint64_t remainingNs = expireTimeNs - nowNs;
+            const uint64_t delayTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
+            if (delayTicks >= WHEEL5_SPAN) {
+                return false;
+            }
+
+            const uint64_t elapsed = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now - m_startTime).count());
+            const uint64_t currentTickFromStart = elapsed / m_tickDuration;
+            const uint64_t absoluteTick = Wheel::expiry_tick(currentTickFromStart, delayTicks);
+
+            insert_raw_timer(Wheel::layer_for_delay(delayTicks), absoluteTick, timer);
+            ++m_size;
+            return true;
+        }
+
+        /**
          * @brief 检查时间轮是否包含任何活跃定时器
          * @return 若没有待处理的定时器则返回 true
          */
@@ -366,9 +410,10 @@ namespace galay::kernel
 
                 // 取消/已完成的 timer 仍可能由跨线程 cancel 留在槽中；
                 // 直接丢弃，避免再次进入虚调用和超时裁决热路径。
-                if (!timer->done() && !timer->cancelled()) {
-                    timer->handle_timeout();
+                if (!node->done() && !node->cancelled()) {
+                    node->handle_timeout();
                 }
+                (void)timer;
             }
         }
 
@@ -406,15 +451,15 @@ namespace galay::kernel
                 node->m_wheel_unlink = nullptr;
                 Timer::ptr timer = std::move(node->m_wheel_self);
 
-                if (timer->done() || timer->cancelled()) {
+                if (node->done() || node->cancelled()) {
                     --m_size;
                     continue;
                 }
 
-                const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
+                const uint64_t expireTimeNs = node->get_expire_time(nowNs);
                 if (expireTimeNs <= nowNs) {
                     --m_size;
-                    timer->handle_timeout();
+                    node->handle_timeout();
                     continue;
                 }
 
@@ -423,42 +468,61 @@ namespace galay::kernel
 
                 if (remainingTicks == 0) {
                     --m_size;
-                    timer->handle_timeout();
+                    node->handle_timeout();
                     continue;
                 }
 
                 const uint64_t absoluteTick = Wheel::expiry_tick(m_currentTick, remainingTicks);
 
                 if (remainingTicks < WHEEL5_SPAN) {
-                    insert_timer(Wheel::layer_for_delay(remainingTicks), absoluteTick, std::move(timer));
+                    if (timer) {
+                        insert_timer(Wheel::layer_for_delay(remainingTicks), absoluteTick, std::move(timer));
+                    } else {
+                        insert_raw_timer(Wheel::layer_for_delay(remainingTicks), absoluteTick, node);
+                    }
                 } else {
                     --m_size;
                 }
             }
         }
 
-        void insert_timer(size_t layer, uint64_t absoluteTick, Timer::ptr timer) noexcept
+        TimerList* target_slot_for(size_t layer, uint64_t absoluteTick) noexcept
         {
             const size_t slot_idx = Wheel::slot_index(layer, absoluteTick);
-            TimerList* target = nullptr;
             if (layer == 0) {
-                target = &m_wheel1[slot_idx];
-            } else if (layer == 1) {
-                target = &m_wheel2[slot_idx];
-            } else if (layer == 2) {
-                target = &m_wheel3[slot_idx];
-            } else if (layer == 3) {
-                target = &m_wheel4[slot_idx];
-            } else {
-                target = &m_wheel5[slot_idx];
+                return &m_wheel1[slot_idx];
             }
+            if (layer == 1) {
+                return &m_wheel2[slot_idx];
+            }
+            if (layer == 2) {
+                return &m_wheel3[slot_idx];
+            }
+            if (layer == 3) {
+                return &m_wheel4[slot_idx];
+            }
+            return &m_wheel5[slot_idx];
+        }
 
+        void insert_timer(size_t layer, uint64_t absoluteTick, Timer::ptr timer) noexcept
+        {
+            TimerList* target = target_slot_for(layer, absoluteTick);
             Timer* raw = timer.get();
             raw->m_wheel_self = std::move(timer);
             target->push_back(raw);
             raw->m_wheel_owner = this;
             raw->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
             raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
+        }
+
+        void insert_raw_timer(size_t layer, uint64_t absoluteTick, Timer* raw) noexcept
+        {
+            TimerList* target = target_slot_for(layer, absoluteTick);
+            raw->m_wheel_self.reset();
+            target->push_back(raw);
+            raw->m_wheel_owner = this;
+            raw->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
+            raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_relaxed);
         }
 
         void reset()

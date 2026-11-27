@@ -263,6 +263,7 @@ private:
     bool m_alive = true;
 };
 
+template <size_t Bytes, size_t Align>
 inline TimeoutTimerPool& timeout_timer_pool_local() noexcept
 {
     thread_local TimeoutTimerPool pool;
@@ -291,7 +292,7 @@ struct TimeoutTimerPoolAllocator
     {
         if (count == 1) {
             return static_cast<T*>(
-                timeout_timer_pool_local().acquire_block(sizeof(T), alignof(T)));
+                timeout_timer_pool_local<sizeof(T), alignof(T)>().acquire_block(sizeof(T), alignof(T)));
         }
         return static_cast<T*>(
             ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
@@ -303,7 +304,7 @@ struct TimeoutTimerPoolAllocator
             return;
         }
         if (count == 1 && current_thread_timer_tag() == owner_tag) {
-            timeout_timer_pool_local().release_block(ptr, sizeof(T), alignof(T));
+            timeout_timer_pool_local<sizeof(T), alignof(T)>().release_block(ptr, sizeof(T), alignof(T));
         } else {
             ::operator delete(ptr, std::align_val_t{alignof(T)});
         }
@@ -631,66 +632,146 @@ inline TimeoutTimer::ptr TimeoutTimer::create(std::chrono::milliseconds duration
         duration);
 }
 
+/**
+ * @brief 单线程 owner IOScheduler 专用的协程帧内联超时定时器（零堆分配、零 shared_ptr、零原子竞争）。
+ * @details 仅当挂起、时间轮 tick、reactor 完成取消与 await_resume 均在同一所属 IO 线程串行执行时启用。
+ */
+class InlineIoTimeoutTimer final : public Timer
+{
+public:
+    InlineIoTimeoutTimer() noexcept
+        : Timer(std::chrono::milliseconds::zero())
+    {
+    }
+
+    InlineIoTimeoutTimer(InlineIoTimeoutTimer&&) noexcept
+        : Timer(std::chrono::milliseconds::zero())
+    {
+    }
+
+    InlineIoTimeoutTimer& operator=(InlineIoTimeoutTimer&&) noexcept
+    {
+        return *this;
+    }
+
+    InlineIoTimeoutTimer(const InlineIoTimeoutTimer&) = delete;
+    InlineIoTimeoutTimer& operator=(const InlineIoTimeoutTimer&) = delete;
+
+    ~InlineIoTimeoutTimer() override
+    {
+        if (is_linked_in_wheel_owner()) {
+            unlink_from_wheel_if_owner();
+        }
+    }
+
+    void arm_on_owner(std::chrono::milliseconds duration, TaskState* waiter_state) noexcept
+    {
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+        reset_inline_owner(ns > 0 ? static_cast<uint64_t>(ns) : 0ULL);
+        m_waiter_state = waiter_state;
+        m_timed_out = false;
+        m_operation_won = false;
+        m_arming = true;
+    }
+
+    void finish_arming() noexcept
+    {
+        m_arming = false;
+    }
+
+    void cancel_on_owner() noexcept
+    {
+        if (!m_timed_out) {
+            m_operation_won = true;
+        }
+        cancel_on_owner_thread();
+        m_waiter_state = nullptr;
+    }
+
+    bool timed_out() const noexcept
+    {
+        return m_timed_out;
+    }
+
+    void handle_timeout() override
+    {
+        if (m_operation_won) {
+            return;
+        }
+        m_timed_out = true;
+        TaskState* waiter = std::exchange(m_waiter_state, nullptr);
+        const int prev = m_flag.load(std::memory_order_relaxed);
+        m_flag.store(prev | static_cast<int>(TimerFlag::kDone), std::memory_order_relaxed);
+        if (!m_arming && waiter != nullptr) {
+            (void)detail::request_task_resume_state(waiter);
+        }
+    }
+
+private:
+    TaskState* m_waiter_state = nullptr;
+    bool m_timed_out = false;
+    bool m_operation_won = false;
+    bool m_arming = false;
+};
+
 template<typename Awaitable,
          typename TimeoutPolicyT = detail::DefaultTimeoutPolicy<Awaitable>>
 struct WithTimeout;
 
 /**
- * @brief 保存完成路径观察的超时定时器绑定。
- *
- * 普通 IO awaitable 和 sequence awaitable 共享这段完成时裁决逻辑；定时器
- * 的实际所有权仍由 WithTimeout 持有，绑定只保存非拥有观察指针。
+ * @brief 保存完成路径观察的超时定时器绑定（支持共享 TimeoutTimer* 与帧内联 InlineIoTimeoutTimer*）。
  */
 struct TimeoutTimerBinding {
-    /**
-     * @brief 绑定当前挂起操作对应的超时裁决定时器。
-     *
-     * WithTimeout 在 inner.await_suspend() 前调用；完成路径必须在唤醒协程
-     * 前取消该定时器，把成功与超时的竞争裁决提前到完成派发时刻。组合
-     * awaitable 可先暂存绑定，再在自己的 await_suspend() 中转交给 inner。
-     * @param timer 定时器
-     * @return 无返回值
-     */
+    static constexpr uintptr_t kInlineTagBit = 1U;
+
     void bind_timeout_timer(TimeoutTimer* timer) noexcept {
-        m_bound_timeout_timer = timer;
+        m_bound_timeout_encoded = reinterpret_cast<uintptr_t>(timer);
+    }
+
+    void bind_inline_timeout_timer(InlineIoTimeoutTimer* timer) noexcept {
+        m_bound_timeout_encoded = timer != nullptr
+            ? (reinterpret_cast<uintptr_t>(timer) | kInlineTagBit)
+            : uintptr_t{0};
+    }
+
+    void bind_encoded_timeout_timer(uintptr_t encoded) noexcept {
+        m_bound_timeout_encoded = encoded;
     }
 
 protected:
-    /**
-     * @brief 将尚未发布给完成方的绑定转交给实际 inner awaitable。
-     *
-     * 组合 awaitable 先在外层保存 timer，再在 inner.await_suspend() 前转交，
-     * 从而不要求 inner 必须在外层 bind_timeout_timer() 调用前完成构造。
-     * @param awaitable 等待体
-     * @return 无返回值
-     */
     template <typename AwaitableT>
     requires requires(AwaitableT& awaitable, TimeoutTimer* timer) {
         { awaitable.bind_timeout_timer(timer) } noexcept;
     }
     void forward_bound_timeout_timer(AwaitableT& awaitable) noexcept {
-        auto* timer = std::exchange(m_bound_timeout_timer, nullptr);
-        if (timer != nullptr) {
-            awaitable.bind_timeout_timer(timer);
+        const uintptr_t encoded = std::exchange(m_bound_timeout_encoded, uintptr_t{0});
+        if (encoded == 0) {
+            return;
+        }
+        if constexpr (requires { { awaitable.bind_encoded_timeout_timer(encoded) } noexcept; }) {
+            awaitable.bind_encoded_timeout_timer(encoded);
+        } else if ((encoded & kInlineTagBit) == 0) {
+            awaitable.bind_timeout_timer(reinterpret_cast<TimeoutTimer*>(encoded));
         }
     }
 
 public:
-    /**
-     * @brief 完成派发时刻取消竞争；幂等且不反转已发生的超时结果。
-     * @return 无返回值
-     */
     void cancel_bound_timeout_timer() noexcept {
-        // reactor 和 await_resume() 都可能报告完成。取消前先清除非拥有观察
-        // 指针，避免后续通知解引用已由 WithTimeout wrapper 释放的 timer。
-        auto* timer = std::exchange(m_bound_timeout_timer, nullptr);
-        if (timer != nullptr) {
+        const uintptr_t encoded = std::exchange(m_bound_timeout_encoded, uintptr_t{0});
+        if (encoded == 0) {
+            return;
+        }
+        if ((encoded & kInlineTagBit) != 0) {
+            auto* inline_timer = reinterpret_cast<InlineIoTimeoutTimer*>(encoded & ~kInlineTagBit);
+            inline_timer->cancel_on_owner();
+        } else {
+            auto* timer = reinterpret_cast<TimeoutTimer*>(encoded);
             timer->cancel();
         }
     }
 
 private:
-    TimeoutTimer* m_bound_timeout_timer = nullptr;
+    uintptr_t m_bound_timeout_encoded = 0;
 };
 
 /**
@@ -751,7 +832,9 @@ struct WithTimeout {
     std::chrono::milliseconds m_duration{};
     Awaitable m_inner;
     TimeoutTimer::ptr m_timer;
+    InlineIoTimeoutTimer m_inline_timer{};
     Scheduler* m_scheduler = nullptr;
+    bool m_using_inline_timer = false;
 
     WithTimeout(Awaitable&& inner, std::chrono::milliseconds timeout)
         : m_inner(std::move(inner)), m_duration(timeout) {}
@@ -775,31 +858,12 @@ struct WithTimeout {
     template<typename Promise>
     requires concepts::AwaitableWith<Awaitable, Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
-        // 叶子 IO awaitable 仅在 owner 线程上向 reactor 登记；先尝试非阻塞提交，
-        // 同步完成时彻底跳过 TimeoutTimer 与 Waker 构造，零开销返回。
+        // 叶子与状态机 IO awaitable 仅在 owner 线程上向 reactor 登记；先尝试非阻塞提交，
+        // 同步完成时彻底跳过定时器与 Waker 构造，挂起时在 owner IO 线程使用零分配内联定时器。
         if constexpr (requires {
             requires Awaitable::kSupportsPostSuspendTimeoutBind;
         }) {
-            auto* state = handle.promise().task_ref_view().state();
-            Scheduler* scheduler = state != nullptr ? state->m_scheduler : nullptr;
-            m_scheduler = scheduler;
-            if (scheduler == nullptr) {
-                inject_timeout_result();
-                return false;
-            }
-            const bool suspended = m_inner.await_suspend(handle);
-            if (!suspended) {
-                return false;
-            }
-            ensure_timer();
-            auto* raw_timer = m_timer.get();
-            raw_timer->set_waker(Waker(handle));
-            m_inner.bind_timeout_timer(raw_timer);
-            const bool timerAdded = scheduler->add_timer(m_timer);
-            if (!timerAdded) {
-                raw_timer->timeout_now();
-            }
-            return raw_timer->arm_waker();
+            return suspend_post_bind(handle);
         }
 
         ensure_timer();
@@ -845,6 +909,26 @@ struct WithTimeout {
     }
 
     auto await_resume() -> decltype(m_inner.await_resume()) {
+        if (m_using_inline_timer) {
+            m_using_inline_timer = false;
+            const bool timed_out = m_inline_timer.timed_out();
+            m_inline_timer.cancel_on_owner();
+            if (timed_out) [[unlikely]] {
+                if (!check_owns_io_registration()) {
+                    return m_inner.await_resume();
+                }
+                if constexpr (requires(Awaitable& awaitable) {
+                    awaitable.m_controller;
+                }) {
+                    const int removed_registration =
+                        detail::remove_timed_out_io_registration(m_scheduler, m_inner.m_controller);
+                    (void)removed_registration;
+                }
+                inject_timeout_result();
+            }
+            return m_inner.await_resume();
+        }
+
         auto timer = std::move(m_timer);
         if (!timer) {
             return m_inner.await_resume();
@@ -853,16 +937,7 @@ struct WithTimeout {
         // 当前协程已在执行，timer 不再需要保留独立 TaskRef。
         timer->clear_waker();
         if (timedOut) [[unlikely]] {
-            const bool owns_registration = [&]() noexcept {
-                if constexpr (requires(Awaitable& awaitable) {
-                    { TimeoutPolicyT::owns_io_registration(awaitable) } -> std::convertible_to<bool>;
-                }) {
-                    return static_cast<bool>(TimeoutPolicyT::owns_io_registration(m_inner));
-                } else {
-                    return detail::awaitable_still_owns_io_registration(m_inner);
-                }
-            }();
-            if (!owns_registration) {
+            if (!check_owns_io_registration()) {
                 timer->cancel();
                 return m_inner.await_resume();
             }
@@ -900,6 +975,71 @@ struct WithTimeout {
     void mark_timeout() { inject_timeout_result(); }
 
 private:
+    bool check_owns_io_registration() noexcept
+    {
+        if constexpr (requires(Awaitable& awaitable) {
+            { TimeoutPolicyT::owns_io_registration(awaitable) } -> std::convertible_to<bool>;
+        }) {
+            return static_cast<bool>(TimeoutPolicyT::owns_io_registration(m_inner));
+        } else {
+            return detail::awaitable_still_owns_io_registration(m_inner);
+        }
+    }
+
+    template <typename Promise>
+    bool suspend_post_bind(std::coroutine_handle<Promise> handle)
+    {
+        auto* waiter_state = handle.promise().task_ref_view().state();
+        Scheduler* scheduler = waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
+        m_scheduler = scheduler;
+        if (scheduler == nullptr) {
+            inject_timeout_result();
+            return false;
+        }
+        const bool suspended = m_inner.await_suspend(handle);
+        if (!suspended) {
+            return false;
+        }
+
+        // Owner IO 调度器本地快速路径：零堆分配、零 shared_ptr、零原子竞争的帧内联定时器。
+        if (scheduler->type() == kIOScheduler && detail::current_scheduler() == scheduler) {
+            m_inline_timer.arm_on_owner(m_duration, waiter_state);
+            m_inner.bind_inline_timeout_timer(&m_inline_timer);
+            const bool added = scheduler->add_raw_timer(&m_inline_timer);
+            m_inline_timer.finish_arming();
+            if (!added || m_inline_timer.timed_out()) [[unlikely]] {
+                m_inner.cancel_bound_timeout_timer();
+                m_inline_timer.cancel_on_owner();
+                if (check_owns_io_registration()) {
+                    if constexpr (requires(Awaitable& awaitable) { awaitable.m_controller; }) {
+                        (void)detail::remove_timed_out_io_registration(scheduler, m_inner.m_controller);
+                    }
+                    inject_timeout_result();
+                }
+                return false;
+            }
+            m_using_inline_timer = true;
+            return true;
+        }
+
+        // 跨线程或测试手动调度器回退路径。
+        ensure_timer();
+        auto timer = m_timer;
+        raw_bind_fallback(timer.get(), handle);
+        const bool timer_added = scheduler->add_timer(timer);
+        if (!timer_added) {
+            timer->timeout_now();
+        }
+        return timer->arm_waker();
+    }
+
+    template <typename Promise>
+    void raw_bind_fallback(TimeoutTimer* raw_timer, std::coroutine_handle<Promise> handle)
+    {
+        raw_timer->set_waker(Waker(handle));
+        m_inner.bind_timeout_timer(raw_timer);
+    }
+
     void inject_timeout_result()
     {
         if constexpr (std::same_as<TimeoutPolicyT, detail::DefaultTimeoutPolicy<Awaitable>>) {

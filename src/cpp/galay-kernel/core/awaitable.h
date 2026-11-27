@@ -155,6 +155,24 @@ public:
         noexcept(noexcept(inner().bind_timeout_timer(std::forward<TimerT>(timer)))) {
         inner().bind_timeout_timer(std::forward<TimerT>(timer));
     }
+
+    template <typename D = Derived>
+    requires requires(D& value, InlineIoTimeoutTimer* timer) {
+        value.m_inner.bind_inline_timeout_timer(timer);
+    }
+    void bind_inline_timeout_timer(InlineIoTimeoutTimer* timer)
+        noexcept(noexcept(inner().bind_inline_timeout_timer(timer))) {
+        inner().bind_inline_timeout_timer(timer);
+    }
+
+    template <typename D = Derived>
+    requires requires(D& value) {
+        value.m_inner.cancel_bound_timeout_timer();
+    }
+    void cancel_bound_timeout_timer()
+        noexcept(noexcept(inner().cancel_bound_timeout_timer())) {
+        inner().cancel_bound_timeout_timer();
+    }
 };
 
 /**
@@ -215,6 +233,24 @@ public:
     void bind_timeout_timer(TimerT&& timer)
         noexcept(noexcept(m_inner.bind_timeout_timer(std::forward<TimerT>(timer)))) {
         m_inner.bind_timeout_timer(std::forward<TimerT>(timer));
+    }
+
+    template <typename T = InnerT>
+    requires requires(T& value, InlineIoTimeoutTimer* timer) {
+        value.bind_inline_timeout_timer(timer);
+    }
+    void bind_inline_timeout_timer(InlineIoTimeoutTimer* timer)
+        noexcept(noexcept(m_inner.bind_inline_timeout_timer(timer))) {
+        m_inner.bind_inline_timeout_timer(timer);
+    }
+
+    template <typename T = InnerT>
+    requires requires(T& value) {
+        value.cancel_bound_timeout_timer();
+    }
+    void cancel_bound_timeout_timer()
+        noexcept(noexcept(m_inner.cancel_bound_timeout_timer())) {
+        m_inner.cancel_bound_timeout_timer();
     }
 
 protected:
@@ -591,7 +627,10 @@ struct AcceptAwaitable : public AwaitableBase {
      */
     void ensure_timer() {
         if (m_duration && !m_timer) {
-            m_timer = std::make_shared<AcceptTimeoutTimer>(*m_duration);
+            m_timer = std::allocate_shared<AcceptTimeoutTimer>(
+                detail::TimeoutTimerPoolAllocator<AcceptTimeoutTimer>(
+                    detail::current_thread_timer_tag()),
+                *m_duration);
         }
     }
 
@@ -629,6 +668,8 @@ private:
 };
 #else
 struct AcceptAwaitable: public AcceptIOContext, public TimeoutSupport<AcceptAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     AcceptAwaitable(IOController* controller, Host* host)
         : AcceptIOContext(host), m_controller(controller) {}
 
@@ -929,6 +970,8 @@ struct ConnectIOContext: public IOContextBase {
  * @brief connect 的可等待对象
  */
 struct ConnectAwaitable: public ConnectIOContext, public TimeoutSupport<ConnectAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     ConnectAwaitable(IOController* controller, const Host& host)
         : ConnectIOContext(host), m_controller(controller) {}
 
@@ -998,7 +1041,6 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
     bool await_ready() { return false; }
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
-        m_waker = Waker(handle);
         if (m_controller == nullptr) {
             // 控制器为空说明句柄已关闭或从未打开。
             m_result = std::unexpected(IOError(kClosed, 0));
@@ -1010,7 +1052,7 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
             cancel_bound_timeout_timer();
             return false;
         }
-        auto scheduler = m_waker.get_scheduler();
+        Scheduler* scheduler = handle.promise().task_ref_view().belong_scheduler();
         if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
             m_result = std::unexpected(IOError(kNotRunningOnIOScheduler, errno));
             // close 在 await_suspend() 中同步提交；在 awaiter 可能销毁前
@@ -1046,7 +1088,7 @@ struct CloseAwaitable: public AwaitableBase, public TimeoutSupport<CloseAwaitabl
 
     std::shared_ptr<IOController> m_owned;  ///< 共享模式下接管的控制器引用；借用模式为空
     IOController* m_controller;  ///< 关联的 IO 控制器
-    Waker m_waker;  ///< 恢复等待协程的唤醒器
+    Waker m_waker;  ///< 保留兼容字段；同步关闭路径不再做原子 retain/release
     std::expected<void, IOError> m_result;  ///< 关闭操作结果
 
 private:
@@ -1097,6 +1139,8 @@ struct RecvFromIOContext: public IOContextBase {
  * @brief recvfrom 的可等待对象
  */
 struct RecvFromAwaitable: public RecvFromIOContext, public TimeoutSupport<RecvFromAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     RecvFromAwaitable(IOController* controller, char* buffer, size_t length, Host* from)
         : RecvFromIOContext(buffer, length, from), m_controller(controller) {}
 
@@ -1152,6 +1196,8 @@ struct SendToIOContext: public IOContextBase {
  * @brief sendto 的可等待对象
  */
 struct SendToAwaitable: public SendToIOContext, public TimeoutSupport<SendToAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     SendToAwaitable(IOController* controller, const char* buffer, size_t length, const Host& to)
         : SendToIOContext(buffer, length, to), m_controller(controller) {}
 
@@ -1216,6 +1262,8 @@ struct FileReadIOContext: public IOContextBase {
  * @brief 文件读的可等待对象
  */
 struct FileReadAwaitable: public FileReadIOContext, public TimeoutSupport<FileReadAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
 #ifdef USE_EPOLL
     FileReadAwaitable(IOController* controller,
                       char* buffer, size_t length, off_t offset,
@@ -1290,6 +1338,8 @@ struct FileWriteIOContext: public IOContextBase {
  * @brief 文件写的可等待对象
  */
 struct FileWriteAwaitable: public FileWriteIOContext, public TimeoutSupport<FileWriteAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
 #ifdef USE_EPOLL
     FileWriteAwaitable(IOController* controller,
                        const char* buffer, size_t length, off_t offset,
@@ -1365,6 +1415,8 @@ struct FileWatchIOContext: public IOContextBase {
  * @brief 文件监控的可等待对象
  */
 struct FileWatchAwaitable: public FileWatchIOContext, public TimeoutSupport<FileWatchAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
 #ifdef USE_KQUEUE
     FileWatchAwaitable(IOController* controller,
                        char* buffer, size_t buffer_size,
@@ -1436,6 +1488,8 @@ struct SendFileIOContext: public IOContextBase {
  * @brief sendfile 的可等待对象
  */
 struct SendFileAwaitable: public SendFileIOContext, public TimeoutSupport<SendFileAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     SendFileAwaitable(IOController* controller, int file_fd, off_t offset, size_t count)
         : SendFileIOContext(file_fd, offset, count), m_controller(controller) {}
 
@@ -2210,6 +2264,7 @@ class StateMachineAwaitable
     : public SequenceAwaitableBase
     , public TimeoutMethods<StateMachineAwaitable<MachineT>> {
 public:
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
     using result_type = typename MachineT::result_type;
 
     StateMachineAwaitable(IOController* controller, MachineT machine)
@@ -2899,6 +2954,165 @@ private:
 namespace detail {
 
 /**
+ * @brief 带栈上 SBO 内联缓冲区的节点列表，避免 AwaitableBuilder 每次构造分配 std::vector。
+ */
+template <typename T, size_t InlineN>
+class InlineNodeList
+{
+public:
+    static constexpr size_t kInlineCap = InlineN > 0 ? InlineN : 1;
+
+    InlineNodeList() noexcept = default;
+
+    InlineNodeList(const InlineNodeList& other)
+    {
+        reserve(other.m_size);
+        for (size_t i = 0; i < other.m_size; ++i) {
+            push_back(other[i]);
+        }
+    }
+
+    InlineNodeList& operator=(const InlineNodeList& other)
+    {
+        if (this != &other) {
+            clear();
+            reserve(other.m_size);
+            for (size_t i = 0; i < other.m_size; ++i) {
+                push_back(other[i]);
+            }
+        }
+        return *this;
+    }
+
+    InlineNodeList(InlineNodeList&& other) noexcept
+    {
+        move_from(std::move(other));
+    }
+
+    InlineNodeList& operator=(InlineNodeList&& other) noexcept
+    {
+        if (this != &other) {
+            destroy_storage();
+            move_from(std::move(other));
+        }
+        return *this;
+    }
+
+    ~InlineNodeList()
+    {
+        destroy_storage();
+    }
+
+    void reserve(size_t requested)
+    {
+        if (requested <= m_capacity) {
+            return;
+        }
+        grow_to(requested);
+    }
+
+    void push_back(const T& value)
+    {
+        if (m_size >= m_capacity) {
+            grow_to(m_capacity * 2);
+        }
+        new (&data()[m_size]) T(value);
+        ++m_size;
+    }
+
+    void push_back(T&& value)
+    {
+        if (m_size >= m_capacity) {
+            grow_to(m_capacity * 2);
+        }
+        new (&data()[m_size]) T(std::move(value));
+        ++m_size;
+    }
+
+    size_t size() const noexcept { return m_size; }
+    bool empty() const noexcept { return m_size == 0; }
+
+    T* data() noexcept
+    {
+        return m_heap != nullptr ? m_heap : reinterpret_cast<T*>(m_inline);
+    }
+
+    const T* data() const noexcept
+    {
+        return m_heap != nullptr ? m_heap : reinterpret_cast<const T*>(m_inline);
+    }
+
+    T& operator[](size_t index) noexcept { return data()[index]; }
+    const T& operator[](size_t index) const noexcept { return data()[index]; }
+
+    T* begin() noexcept { return data(); }
+    T* end() noexcept { return data() + m_size; }
+    const T* begin() const noexcept { return data(); }
+    const T* end() const noexcept { return data() + m_size; }
+
+    void clear() noexcept
+    {
+        T* ptr = data();
+        for (size_t i = 0; i < m_size; ++i) {
+            ptr[i].~T();
+        }
+        m_size = 0;
+    }
+
+private:
+    void grow_to(size_t target)
+    {
+        const size_t new_cap = target < (m_capacity * 2) ? (m_capacity * 2) : target;
+        T* next = static_cast<T*>(::operator new(sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
+        T* cur = data();
+        for (size_t i = 0; i < m_size; ++i) {
+            new (&next[i]) T(std::move_if_noexcept(cur[i]));
+            cur[i].~T();
+        }
+        if (m_heap != nullptr) {
+            ::operator delete(m_heap, std::align_val_t{alignof(T)});
+        }
+        m_heap = next;
+        m_capacity = new_cap;
+    }
+
+    void move_from(InlineNodeList&& other) noexcept
+    {
+        if (other.m_heap != nullptr) {
+            m_heap = std::exchange(other.m_heap, nullptr);
+            m_size = std::exchange(other.m_size, 0);
+            m_capacity = std::exchange(other.m_capacity, kInlineCap);
+            return;
+        }
+        m_heap = nullptr;
+        m_capacity = kInlineCap;
+        m_size = other.m_size;
+        T* dst = reinterpret_cast<T*>(m_inline);
+        T* src = reinterpret_cast<T*>(other.m_inline);
+        for (size_t i = 0; i < m_size; ++i) {
+            new (&dst[i]) T(std::move(src[i]));
+            src[i].~T();
+        }
+        other.m_size = 0;
+    }
+
+    void destroy_storage() noexcept
+    {
+        clear();
+        if (m_heap != nullptr) {
+            ::operator delete(m_heap, std::align_val_t{alignof(T)});
+            m_heap = nullptr;
+            m_capacity = kInlineCap;
+        }
+    }
+
+    alignas(T) std::byte m_inline[sizeof(T) * kInlineCap];
+    T* m_heap = nullptr;
+    size_t m_size = 0;
+    size_t m_capacity = kInlineCap;
+};
+
+/**
  * @brief 线性状态机实现
  * @tparam ResultT 线性状态机结果类型
  * @tparam InlineN 内联 sequence 容量
@@ -2947,18 +3161,13 @@ public:
         NodeKind kind = NodeKind::kLocal;  ///< 节点类型
     };
 
-    using NodeList = std::vector<Node>;
+    using NodeList = InlineNodeList<Node, InlineN>;
 
     LinearMachine(IOController* controller, FlowT* flow, NodeList nodes)
         : m_controller(controller)
         , m_flow(flow)
         , m_nodes(std::move(nodes))
-        , m_ops_owner(nullptr)
-        , m_recv_context(nullptr, 0)
-        , m_readv_context(std::span<const struct iovec>{})
-        , m_send_context(nullptr, 0)
-        , m_writev_context(std::span<const struct iovec>{})
-        , m_connect_context(Host{}) {}
+        , m_ops_owner(nullptr) {}
 
     template <auto Handler>
     static Node make_recv_node(char* buffer, size_t length) {
@@ -3059,30 +3268,24 @@ public:
         const Node& node = m_nodes[m_cursor];
         switch (node.kind) {
         case NodeKind::kRecv:
-            m_recv_context.m_buffer = node.read_buffer;
-            m_recv_context.m_length = node.io_length;
+            m_io_context.template emplace<RecvIOContext>(node.read_buffer, node.io_length);
             m_pending_io = PendingIO::kRead;
             m_pending_index = m_cursor;
             return MachineAction<result_type>::wait_read(node.read_buffer, node.io_length);
         case NodeKind::kReadv:
-            m_readv_context.m_iovecs = std::span<const struct iovec>(node.iovecs, node.iov_count);
-#ifdef USE_IOURING
-            m_readv_context.init_msghdr();
-#endif
+            m_io_context.template emplace<ReadvIOContext>(
+                std::span<const struct iovec>(node.iovecs, node.iov_count));
             m_pending_io = PendingIO::kReadv;
             m_pending_index = m_cursor;
             return MachineAction<result_type>::wait_readv(node.iovecs, node.iov_count);
         case NodeKind::kSend:
-            m_send_context.m_buffer = node.write_buffer;
-            m_send_context.m_length = node.io_length;
+            m_io_context.template emplace<SendIOContext>(node.write_buffer, node.io_length);
             m_pending_io = PendingIO::kWrite;
             m_pending_index = m_cursor;
             return MachineAction<result_type>::wait_write(node.write_buffer, node.io_length);
         case NodeKind::kWritev:
-            m_writev_context.m_iovecs = std::span<const struct iovec>(node.iovecs, node.iov_count);
-#ifdef USE_IOURING
-            m_writev_context.init_msghdr();
-#endif
+            m_io_context.template emplace<WritevIOContext>(
+                std::span<const struct iovec>(node.iovecs, node.iov_count));
             m_pending_io = PendingIO::kWritev;
             m_pending_index = m_cursor;
             return MachineAction<result_type>::wait_writev(node.iovecs, node.iov_count);
@@ -3112,11 +3315,21 @@ public:
         }
         const Node& node = m_nodes[m_pending_index];
         if (m_pending_io == PendingIO::kRead) {
-            m_recv_context.m_result = std::move(result);
-            invoke_io_node(node, m_recv_context);
+            auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+            if (ctx == nullptr) {
+                set_io_error(IOError(kParamInvalid, 0));
+                return;
+            }
+            ctx->m_result = std::move(result);
+            invoke_io_node(node, *ctx);
         } else {
-            m_readv_context.m_result = std::move(result);
-            invoke_io_node(node, m_readv_context);
+            auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+            if (ctx == nullptr) {
+                set_io_error(IOError(kParamInvalid, 0));
+                return;
+            }
+            ctx->m_result = std::move(result);
+            invoke_io_node(node, *ctx);
         }
         clear_pending_io();
 
@@ -3144,11 +3357,21 @@ public:
         }
         const Node& node = m_nodes[m_pending_index];
         if (m_pending_io == PendingIO::kWrite) {
-            m_send_context.m_result = std::move(result);
-            invoke_io_node(node, m_send_context);
+            auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+            if (ctx == nullptr) {
+                set_io_error(IOError(kParamInvalid, 0));
+                return;
+            }
+            ctx->m_result = std::move(result);
+            invoke_io_node(node, *ctx);
         } else {
-            m_writev_context.m_result = std::move(result);
-            invoke_io_node(node, m_writev_context);
+            auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+            if (ctx == nullptr) {
+                set_io_error(IOError(kParamInvalid, 0));
+                return;
+            }
+            ctx->m_result = std::move(result);
+            invoke_io_node(node, *ctx);
         }
         clear_pending_io();
 
@@ -3173,10 +3396,15 @@ public:
         if (!has_value) {
             io_error = result.error();
         }
-        m_connect_context.m_result = std::move(result);
+        auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
+        if (ctx == nullptr) {
+            set_io_error(IOError(kParamInvalid, 0));
+            return;
+        }
+        ctx->m_result = std::move(result);
 
         const Node& node = m_nodes[m_pending_index];
-        invoke_io_node(node, m_connect_context);
+        invoke_io_node(node, *ctx);
         clear_pending_io();
 
         if (absorb_ops_outcome()) {
@@ -3223,7 +3451,7 @@ private:
             return emit_action_from_outcome();
         }
 
-        m_connect_context.m_host = node.connect_host;
+        m_io_context.template emplace<ConnectIOContext>(node.connect_host);
         m_pending_io = PendingIO::kConnect;
         m_pending_index = m_cursor;
         return MachineAction<result_type>::wait_connect(node.connect_host);
@@ -3331,6 +3559,7 @@ private:
     void clear_pending_io() {
         m_pending_io = PendingIO::kNone;
         m_pending_index = kInvalidIndex;
+        m_io_context.template emplace<std::monostate>();
     }
 
     void set_io_error(IOError error) {
@@ -3344,15 +3573,19 @@ private:
         m_error = std::move(error);
     }
 
+    using PendingContextVariant = std::variant<
+        std::monostate,
+        RecvIOContext,
+        ReadvIOContext,
+        SendIOContext,
+        WritevIOContext,
+        ConnectIOContext>;
+
     IOController* m_controller;  ///< 关联的 IO 控制器
     FlowT* m_flow;  ///< 宿主 flow 对象
-    NodeList m_nodes;  ///< 线性节点列表
+    NodeList m_nodes;  ///< 线性节点列表（栈上 SBO 内联）
     SequenceAwaitable<ResultT, InlineN> m_ops_owner;  ///< 复用的 sequence 操作容器
-    RecvIOContext m_recv_context;  ///< recv 上下文缓存
-    ReadvIOContext m_readv_context;  ///< readv 上下文缓存
-    SendIOContext m_send_context;  ///< send 上下文缓存
-    WritevIOContext m_writev_context;  ///< writev 上下文缓存
-    ConnectIOContext m_connect_context;  ///< connect 上下文缓存
+    PendingContextVariant m_io_context;  ///< 互斥复用的挂起 IO 上下文缓存
 
     std::optional<result_type> m_result;  ///< 成功结果
     std::optional<IOError> m_error;  ///< 错误结果
@@ -3517,7 +3750,7 @@ private:
 
     IOController* m_controller;  ///< 关联的 IO 控制器
     FlowT* m_flow;  ///< 宿主 flow 对象
-    std::vector<MachineNode> m_nodes;  ///< 构造中的线性节点列表
+    typename MachineT::NodeList m_nodes;  ///< 构造中的线性节点列表（栈上 SBO 内联）
     size_t m_last_recv_index = MachineT::kInvalidIndex;  ///< 最近一次接收节点索引，供 parser 重挂起使用
 };
 

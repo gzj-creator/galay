@@ -163,9 +163,8 @@ foreach(TEST_SOURCE ${TEST_SOURCES})
     endif()
 endforeach()
 
-# 阶段 5 已确认的生产缺陷。修正实现后移除对应 DISABLED 属性，恢复常规回归。
 set_tests_properties(kernel.child_await_affinity
-    PROPERTIES TIMEOUT 10 DISABLED TRUE)
+    PROPERTIES TIMEOUT 10)
 set_tests_properties(kernel.parallel_resume_delay
     PROPERTIES TIMEOUT 10 DISABLED TRUE)
 

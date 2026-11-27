@@ -24,11 +24,12 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
-#include <deque>
 #include <expected>
 #include <memory>
+#include <new>
 #include <optional>
 #include <utility>
+#include <vector>
 #endif
 
 namespace galay::kernel
@@ -64,6 +65,234 @@ struct SequenceAwaitableBase;
 struct IOController;
 
 #ifdef USE_IOURING
+namespace detail {
+
+inline uint64_t current_sqe_arena_tag() noexcept
+{
+    static std::atomic<uint64_t> g_next_sqe_arena_tag{1};
+    thread_local const uint64_t t_tag =
+        g_next_sqe_arena_tag.fetch_add(1, std::memory_order_relaxed);
+    return t_tag;
+}
+
+class SqeHandleArenaBlockPool
+{
+public:
+    static constexpr size_t kMaxCached = 2048;
+
+    SqeHandleArenaBlockPool()
+    {
+        m_free.reserve(kMaxCached);
+    }
+
+    ~SqeHandleArenaBlockPool()
+    {
+        m_alive = false;
+        for (void* block : m_free) {
+            ::operator delete(block, std::align_val_t{m_align});
+        }
+    }
+
+    void* acquire(size_t bytes, size_t alignment)
+    {
+        if (m_bytes == bytes && m_align == alignment && !m_free.empty()) {
+            void* block = m_free.back();
+            m_free.pop_back();
+            return block;
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    }
+
+    void release(void* block, size_t bytes, size_t alignment) noexcept
+    {
+        if (block == nullptr) {
+            return;
+        }
+        if (m_bytes == 0) {
+            m_bytes = bytes;
+            m_align = alignment;
+        }
+        if (m_alive &&
+            m_bytes == bytes &&
+            m_align == alignment &&
+            m_free.size() < kMaxCached &&
+            m_free.size() < m_free.capacity()) {
+            m_free.push_back(block);
+        } else {
+            ::operator delete(block, std::align_val_t{alignment});
+        }
+    }
+
+private:
+    std::vector<void*> m_free;
+    size_t m_bytes = 0;
+    size_t m_align = 0;
+    bool m_alive = true;
+};
+
+template <size_t Bytes, size_t Align>
+inline SqeHandleArenaBlockPool& sqe_arena_pool_local() noexcept
+{
+    thread_local SqeHandleArenaBlockPool pool;
+    return pool;
+}
+
+template <typename T>
+struct SqeHandleArenaAllocator
+{
+    using value_type = T;
+    uint64_t owner_tag = 0;
+
+    explicit constexpr SqeHandleArenaAllocator(uint64_t tag) noexcept
+        : owner_tag(tag) {}
+
+    template <typename U>
+    constexpr SqeHandleArenaAllocator(const SqeHandleArenaAllocator<U>& other) noexcept
+        : owner_tag(other.owner_tag) {}
+
+    T* allocate(size_t count)
+    {
+        if (count == 1) {
+            return static_cast<T*>(
+                sqe_arena_pool_local<sizeof(T), alignof(T)>().acquire(sizeof(T), alignof(T)));
+        }
+        return static_cast<T*>(::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
+    }
+
+    void deallocate(T* ptr, size_t count) noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (count == 1 && current_sqe_arena_tag() == owner_tag) {
+            sqe_arena_pool_local<sizeof(T), alignof(T)>().release(ptr, sizeof(T), alignof(T));
+        } else {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        }
+    }
+
+    template <typename U>
+    bool operator==(const SqeHandleArenaAllocator<U>& other) const noexcept
+    {
+        return owner_tag == other.owner_tag;
+    }
+};
+
+/**
+ * @brief 零初始分配的紧凑环形队列，替代 std::deque 消除空连接上的 512B 桶块预分配。
+ */
+template <typename T>
+class CompactIoQueue
+{
+public:
+    CompactIoQueue() noexcept = default;
+    CompactIoQueue(const CompactIoQueue&) = delete;
+    CompactIoQueue& operator=(const CompactIoQueue&) = delete;
+
+    CompactIoQueue(CompactIoQueue&& other) noexcept
+        : m_data(std::exchange(other.m_data, nullptr))
+        , m_capacity(std::exchange(other.m_capacity, 0))
+        , m_head(std::exchange(other.m_head, 0))
+        , m_size(std::exchange(other.m_size, 0))
+    {
+    }
+
+    CompactIoQueue& operator=(CompactIoQueue&& other) noexcept
+    {
+        if (this != &other) {
+            destroy_storage();
+            m_data = std::exchange(other.m_data, nullptr);
+            m_capacity = std::exchange(other.m_capacity, 0);
+            m_head = std::exchange(other.m_head, 0);
+            m_size = std::exchange(other.m_size, 0);
+        }
+        return *this;
+    }
+
+    ~CompactIoQueue()
+    {
+        destroy_storage();
+    }
+
+    bool empty() const noexcept { return m_size == 0; }
+    size_t size() const noexcept { return m_size; }
+
+    T& front() noexcept { return m_data[m_head]; }
+    const T& front() const noexcept { return m_data[m_head]; }
+
+    void pop_front() noexcept
+    {
+        if (m_size == 0) {
+            return;
+        }
+        m_data[m_head].~T();
+        m_head = (m_head + 1) & (m_capacity - 1);
+        --m_size;
+    }
+
+    void push_back(const T& value)
+    {
+        ensure_extra_capacity();
+        const uint32_t tail = (m_head + m_size) & (m_capacity - 1);
+        new (&m_data[tail]) T(value);
+        ++m_size;
+    }
+
+    void push_back(T&& value)
+    {
+        ensure_extra_capacity();
+        const uint32_t tail = (m_head + m_size) & (m_capacity - 1);
+        new (&m_data[tail]) T(std::move(value));
+        ++m_size;
+    }
+
+    void clear() noexcept
+    {
+        while (m_size > 0) {
+            pop_front();
+        }
+        m_head = 0;
+    }
+
+private:
+    void ensure_extra_capacity()
+    {
+        if (m_size < m_capacity) {
+            return;
+        }
+        const uint32_t new_cap = m_capacity == 0 ? 4U : (m_capacity * 2U);
+        T* next = static_cast<T*>(::operator new(sizeof(T) * new_cap, std::align_val_t{alignof(T)}));
+        for (uint32_t i = 0; i < m_size; ++i) {
+            const uint32_t idx = (m_head + i) & (m_capacity - 1);
+            new (&next[i]) T(std::move_if_noexcept(m_data[idx]));
+            m_data[idx].~T();
+        }
+        if (m_data != nullptr) {
+            ::operator delete(m_data, std::align_val_t{alignof(T)});
+        }
+        m_data = next;
+        m_capacity = new_cap;
+        m_head = 0;
+    }
+
+    void destroy_storage() noexcept
+    {
+        clear();
+        if (m_data != nullptr) {
+            ::operator delete(m_data, std::align_val_t{alignof(T)});
+            m_data = nullptr;
+            m_capacity = 0;
+        }
+    }
+
+    T* m_data = nullptr;
+    uint32_t m_capacity = 0;
+    uint32_t m_head = 0;
+    uint32_t m_size = 0;
+};
+
+} // namespace detail
+
 /**
  * @brief SQE 标签，生命周期与 IOController 绑定
  * @details 用作 io_uring sqe 的 user_data，避免超时销毁 awaitable 后 CQE 解引用野指针
@@ -111,18 +340,33 @@ struct SqeRequestHandle {
 
 /**
  * @brief io_uring 请求句柄池
- * @details 预分配稳定地址的 handle 块，避免热路径 `new/delete`，并允许晚到 CQE 在控制器迁移后安全回收。
+ * @details 内联首个句柄块并由线程本地池回收 arena 控制块，避免每连接热路径 `new/delete`，
+ *          并允许晚到 CQE 在控制器迁移或关闭后安全回收。
  */
 struct SqeHandleArena {
+    static constexpr size_t kInlineHandleCount = 4;
+
+    static std::shared_ptr<SqeHandleArena> create(IOController* owner, uint8_t slot)
+    {
+        return std::allocate_shared<SqeHandleArena>(
+            detail::SqeHandleArenaAllocator<SqeHandleArena>(detail::current_sqe_arena_tag()),
+            owner,
+            slot);
+    }
+
     /**
      * @brief 构造请求句柄池
      * @param owner 所属对象
      * @param slot 队列槽位
-     * @details 初始化首个句柄块，保证常规热路径可直接获取 handle。
+     * @details 初始化内联句柄链表，保证常规热路径零额外堆分配获取 handle。
      */
-    SqeHandleArena(IOController* owner, uint8_t slot)
+    SqeHandleArena(IOController* owner, uint8_t slot) noexcept
         : m_state(owner, slot) {
-        grow();
+        for (size_t i = kInlineHandleCount; i > 0; --i) {
+            auto& handle = m_inline_handles[i - 1];
+            handle.next_free = m_free;
+            m_free = &handle;
+        }
     }
 
     SqeHandleArena(const SqeHandleArena&) = delete;
@@ -210,7 +454,8 @@ private:
 
     msghdr m_recvfrom_message{};  ///< UDP multishot recvmsg 的稳定参数存储
     SqeState m_state;  ///< 由 arena 保活的稳定 SQE 状态对象
-    std::unique_ptr<Block> m_blocks;  ///< 所有已分配 handle 块
+    SqeRequestHandle m_inline_handles[kInlineHandleCount]{};  ///< 内联稳定地址句柄块（零堆分配）
+    std::unique_ptr<Block> m_blocks;  ///< 溢出已分配 handle 块
     SqeRequestHandle* m_free = nullptr;  ///< 空闲 handle 单链表头
 };
 
@@ -394,8 +639,8 @@ struct IOController {
         : m_handle(handle)
 #ifdef USE_IOURING
         , m_sqe_handle_pool{
-            std::make_shared<SqeHandleArena>(this, READ),
-            std::make_shared<SqeHandleArena>(this, WRITE)}
+            SqeHandleArena::create(this, READ),
+            SqeHandleArena::create(this, WRITE)}
         , m_sqe_state{
             nullptr,
             nullptr}
@@ -495,8 +740,8 @@ struct IOController {
 #endif
 #ifdef USE_IOURING
         clear_sqe_state();
-        m_sqe_handle_pool[READ] = std::make_shared<SqeHandleArena>(this, READ);
-        m_sqe_handle_pool[WRITE] = std::make_shared<SqeHandleArena>(this, WRITE);
+        m_sqe_handle_pool[READ] = SqeHandleArena::create(this, READ);
+        m_sqe_handle_pool[WRITE] = SqeHandleArena::create(this, WRITE);
         m_sqe_state[READ] = m_sqe_handle_pool[READ]->state();
         m_sqe_state[WRITE] = m_sqe_handle_pool[WRITE]->state();
         m_ready_accepts.clear();
@@ -750,9 +995,9 @@ struct IOController {
 #ifdef USE_IOURING
     std::shared_ptr<SqeHandleArena> m_sqe_handle_pool[SIZE];  ///< io_uring READ/WRITE 槽位句柄池
     SqeState* m_sqe_state[SIZE] = {nullptr, nullptr};  ///< 借用 handle arena 内部的稳定 SQE 状态
-    std::deque<GHandle> m_ready_accepts;  ///< listener 缓存的 accepted fd，供下一次 accept() 直接消费
-    std::deque<ReadyRecvChunk> m_ready_recvs;  ///< socket 缓存的 ready recv 片段，供下一次 recv() 直接消费
-    std::deque<ReadyRecvDatagram> m_ready_recvfrom;  ///< UDP socket 缓存的完整数据报
+    detail::CompactIoQueue<GHandle> m_ready_accepts;  ///< listener 缓存的 accepted fd，供下一次 accept() 直接消费
+    detail::CompactIoQueue<ReadyRecvChunk> m_ready_recvs;  ///< socket 缓存的 ready recv 片段，供下一次 recv() 直接消费
+    detail::CompactIoQueue<ReadyRecvDatagram> m_ready_recvfrom;  ///< UDP socket 缓存的完整数据报
     SqeRequestHandle* m_accept_multishot_handle = nullptr;  ///< 当前 listener 持有的 multishot accept handle
     SqeRequestHandle* m_recv_multishot_handle = nullptr;  ///< 当前 socket 持有的 multishot recv handle
     SqeRequestHandle* m_recvfrom_multishot_handle = nullptr;  ///< 当前 UDP socket 持有的 multishot recvmsg handle

@@ -40,13 +40,20 @@ namespace detail
 
 struct TaskRefStorageAccess;
 
-/** @brief 完成与阻塞等待注册共享同一个原子状态，避免跨原子握手丢唤醒。 */
+/** @brief 完成与阻塞/协程等待注册共享同一个原子状态，避免跨原子握手丢唤醒。 */
 enum class TaskCompletionStatus : uint32_t {
     kPending,
     kWaiting,
+    kAttachingAwaiter,
+    kAwaiterAttached,
     kDone,
 };
 static_assert(std::atomic<TaskCompletionStatus>::is_always_lock_free);
+
+struct TaskCompletionWaiter
+{
+    std::coroutine_handle<> (*on_complete)(TaskCompletionWaiter* self) noexcept = nullptr;
+};
 
 /**
  * @brief 内部任务结果消费错误类别。
@@ -121,6 +128,7 @@ Scheduler* current_scheduler() noexcept;
  * @return 之前的槽位指针
  */
 TaskRef* swap_resume_keepalive(TaskRef* slot) noexcept;
+TaskRef* current_resume_keepalive_slot() noexcept;
 /**
  * @brief 分配 C++ coroutine frame 的存储。
  * @param size 编译器请求的 frame 字节数
@@ -360,7 +368,7 @@ private:
 struct alignas(::galay::utils::kCacheLineSize) TaskState
 {
     static constexpr size_t kInlineResultBytes = 32;
-    enum class ResultStorageKind : uint8_t { Empty, Inline, Heap };
+    enum class ResultStorageKind : uint8_t { Empty, Inline, Heap, DirectCaller };
 
     template <typename Promise>
     explicit TaskState(std::coroutine_handle<Promise> handle) noexcept
@@ -436,15 +444,33 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
         return !m_result_consumed.exchange(true, std::memory_order_acq_rel);
     }
 
-    // Empty 状态下不读取结果字节；store() 先构造对象或写入指针，再发布存储类型。
-    // 因此复用状态时无需清零尚未持有对象的 32 字节缓冲区。
+    void set_caller_result_slot(void* slot) noexcept
+    {
+        if (slot == nullptr) {
+            m_has_caller_slot = false;
+            return;
+        }
+        *reinterpret_cast<void**>(m_result_storage) = slot;
+        m_has_caller_slot = true;
+    }
+
+    void* take_caller_result_slot() noexcept
+    {
+        if (!m_has_caller_slot) {
+            return nullptr;
+        }
+        m_has_caller_slot = false;
+        return *reinterpret_cast<void**>(m_result_storage);
+    }
+
+    // Empty 状态下不读取结果字节；同调度器 awaiter 在启动子任务前可将直写槽指针暂存于前 8 字节，
+    // store() 取出直写槽或构造结果后再发布存储类型。
     alignas(std::max_align_t) std::byte m_result_storage[kInlineResultBytes];  ///< 小对象内联结果存储
     std::coroutine_handle<> m_handle = nullptr;  ///< 底层协程句柄
     Scheduler* m_scheduler = nullptr;  ///< 任务所属调度器
     Runtime* m_runtime = nullptr;  ///< 任务继承到的 Runtime 上下文
     TaskState* m_resume_queue_next = nullptr;  ///< owner scheduler 专用侵入式 resume 链接
-    // 将所有权/接纳标记放在冷结果和 continuation 字段之前；在保持 128 字节
-    // 状态大小的同时，减少热路径跨越的缓存行。
+    // 将所有权/接纳标记放在冷结果和 continuation 字段之前；保持单缓存行（<= 128 字节）状态大小。
     std::atomic<uint64_t> m_refs{1};  ///< TaskRef 引用计数
     // 使用 32 位状态，使支持 futex 的标准库可直接等待此地址，避免 bool 等待的
     // 共享版本计数；kWaiting 仍表示任务未完成，只有 kDone 发布结果。
@@ -452,15 +478,17 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     std::atomic<bool> m_queued{false};  ///< 任务是否已在调度队列中
     std::atomic<bool> m_resume_queue_claimed{false};  ///< 是否已被 resume admission 接管
     std::atomic<bool> m_result_consumed{false};  ///< 任务结果是否已被 join/await 消费
-    std::optional<detail::TaskResultError> m_result_error;  ///< 任务错误
     ResultStorageKind m_result_kind = ResultStorageKind::Empty;  ///< 当前结果存储形态
+    std::optional<detail::TaskResultError> m_result_error;  ///< 任务错误
     bool m_symmetric_continuation = false;  ///< 是否允许在 final_suspend 直接对称转移回父任务
+    bool m_has_caller_slot = false;  ///< m_result_storage 前 8 字节是否暂存了父 awaiter 直写槽
     /**
      * @brief 销毁尚未消费的结果对象
      * @return 无返回值
      */
     void (*m_destroy_result)(TaskState&) noexcept = nullptr;
     TaskRef m_next;  ///< 当前 `co_await` 后要恢复的父任务
+    detail::TaskCompletionWaiter* m_completion_waiter = nullptr;  ///< 结构化并发（when_all/when_any）完成等待器
 };
 
 // Keep ownership transfers visible to CRTP callers so moved-from cleanup and

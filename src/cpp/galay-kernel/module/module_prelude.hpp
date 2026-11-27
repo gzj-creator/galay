@@ -192,6 +192,9 @@
 #if __has_include(<thread>)
 #include <thread>
 #endif
+#if __has_include(<tuple>)
+#include <tuple>
+#endif
 #if __has_include(<type_traits>)
 #include <type_traits>
 #endif

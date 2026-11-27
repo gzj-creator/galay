@@ -152,6 +152,7 @@ public:
      * @return true 定时器已被调度器接管；false 注册失败
      */
     bool add_timer(Timer::ptr timer);
+    bool add_raw_timer(Timer* timer);
 
     /**
      * @brief 配置或取消调度器线程绑核
@@ -241,6 +242,7 @@ public:
         return schedule_ready_entry(&derived(), entry);
     }
     bool add_timer(Timer::ptr timer) { return add_timer(&derived(), std::move(timer)); }
+    bool add_raw_timer(Timer* timer) { return add_raw_timer(&derived(), timer); }
 
     static std::expected<void, IOError> start(Derived* scheduler) {
         return scheduler->start_impl();
@@ -268,6 +270,15 @@ public:
     }
     static bool add_timer(Derived* scheduler, Timer::ptr timer) {
         return scheduler->add_timer_impl(std::move(timer));
+    }
+    static bool add_raw_timer(Derived* scheduler, Timer* timer) {
+        if constexpr (Type == kIOScheduler) {
+            return scheduler->add_raw_timer(timer);
+        } else {
+            (void)scheduler;
+            (void)timer;
+            return false;
+        }
     }
     static constexpr SchedulerType type() noexcept { return Type; }
 

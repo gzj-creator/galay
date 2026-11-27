@@ -139,6 +139,10 @@ private:
     std::atomic<bool> m_stopFlag{false};            ///< 停止标志
 };
 
+namespace detail {
+bool add_timer_cross_thread_fallback(Timer::ptr timer);
+} // namespace detail
+
 } // namespace galay::kernel
 
 #endif // GALAY_KERNEL_TIMER_SCHEDULER_H

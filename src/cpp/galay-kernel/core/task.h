@@ -45,6 +45,43 @@ template <typename T, typename Promise>
 class TaskPromiseBase;
 
 template <typename T>
+struct DirectTaskResultSlot
+{
+    union {
+        char empty;
+        T value;
+    };
+    bool constructed = false;
+
+    DirectTaskResultSlot() noexcept : empty(0) {}
+    ~DirectTaskResultSlot() { reset(); }
+
+    DirectTaskResultSlot(const DirectTaskResultSlot&) = delete;
+    DirectTaskResultSlot& operator=(const DirectTaskResultSlot&) = delete;
+
+    template <typename U>
+    void emplace(U&& input) noexcept(std::is_nothrow_constructible_v<T, U&&>)
+    {
+        reset();
+        std::construct_at(&value, std::forward<U>(input));
+        constructed = true;
+    }
+
+    void reset() noexcept
+    {
+        if (constructed) {
+            std::destroy_at(&value);
+            constructed = false;
+        }
+    }
+};
+
+template <>
+struct DirectTaskResultSlot<void>
+{
+};
+
+template <typename T>
 struct TaskResultStorageTraits
 {
     static_assert(!std::is_reference_v<T>, "Task<T> does not support reference results");
@@ -74,6 +111,12 @@ struct TaskResultStorageTraits
     template <typename U>
     static void store(TaskState& state, U&& value)
     {
+        if (void* raw_slot = state.take_caller_result_slot(); raw_slot != nullptr) {
+            auto* slot = static_cast<DirectTaskResultSlot<T>*>(raw_slot);
+            slot->emplace(std::forward<U>(value));
+            state.set_result_storage_kind(TaskState::ResultStorageKind::DirectCaller);
+            return;
+        }
         if constexpr (kInline) {
             std::construct_at(reinterpret_cast<T*>(state.result_storage()), std::forward<U>(value));
             state.set_result_storage_kind(TaskState::ResultStorageKind::Inline);
@@ -185,48 +228,46 @@ struct TaskCompletionState
 {
     static_assert(!std::is_reference_v<T>, "Task<T> does not support reference results");
 
-    /**
-     * @brief 写入任务返回值并唤醒等待者
-     * @tparam U 可转换到 `T` 的值类型
-     * @param value 要保存的任务结果
-     * @return 无返回值
-     */
     template <typename U>
     void set_value(U&& value)
     {
         m_value = std::forward<U>(value);
-        m_completion_status.store(detail::TaskCompletionStatus::kDone,
-                                  std::memory_order_release);
-        m_completion_status.notify_all();
+        finish_publish();
     }
 
-    /**
-     * @brief 写入任务错误并唤醒等待者
-     * @param error 要返回给 join() 的任务错误
-     * @return 无返回值
-     */
     void set_error(detail::TaskResultError error)
     {
         m_error = std::move(error);
-        m_completion_status.store(detail::TaskCompletionStatus::kDone,
-                                  std::memory_order_release);
-        m_completion_status.notify_all();
+        finish_publish();
     }
 
-    /**
-     * @brief 阻塞等待任务结束
-     * @return 无返回值
-     * @note 只等待完成，不消耗结果
-     */
+    bool is_done() const noexcept
+    {
+        return m_completion_status.load(std::memory_order_acquire) ==
+               detail::TaskCompletionStatus::kDone;
+    }
+
+    bool attach_awaiter(TaskRef waiter) noexcept
+    {
+        auto expected = detail::TaskCompletionStatus::kPending;
+        if (!m_completion_status.compare_exchange_strong(
+                expected,
+                detail::TaskCompletionStatus::kAttachingAwaiter,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return false;
+        }
+        m_async_waiter = std::move(waiter);
+        m_completion_status.store(detail::TaskCompletionStatus::kAwaiterAttached,
+                                  std::memory_order_release);
+        return true;
+    }
+
     void wait() const
     {
         wait_ready();
     }
 
-    /**
-     * @brief 取走任务结果
-     * @return 成功时返回任务结果；重复消费或结果缺失时返回 TaskResultError
-     */
     std::expected<T, detail::TaskResultError> take()
     {
         wait_ready();
@@ -243,11 +284,42 @@ struct TaskCompletionState
     }
 
 private:
-    /** @brief 等待生产者发布完成状态；acquire 保证结果字段可见。 */
+    void finish_publish() noexcept
+    {
+        auto status = m_completion_status.load(std::memory_order_acquire);
+        while (status == detail::TaskCompletionStatus::kAttachingAwaiter) {
+            status = m_completion_status.load(std::memory_order_acquire);
+        }
+        const auto prev = m_completion_status.exchange(
+            detail::TaskCompletionStatus::kDone,
+            std::memory_order_acq_rel);
+        if (prev == detail::TaskCompletionStatus::kWaiting) {
+            m_completion_status.notify_all();
+        } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
+            TaskRef waiter = std::move(m_async_waiter);
+            m_async_waiter = TaskRef{};
+            if (waiter.is_valid()) {
+                (void)detail::request_task_resume(waiter);
+            }
+        }
+    }
+
     void wait_ready() const
     {
         auto status = m_completion_status.load(std::memory_order_acquire);
         while (status != detail::TaskCompletionStatus::kDone) {
+            if (status == detail::TaskCompletionStatus::kPending) {
+                if (m_completion_status.compare_exchange_strong(
+                        status,
+                        detail::TaskCompletionStatus::kWaiting,
+                        std::memory_order_acquire,
+                        std::memory_order_acquire)) {
+                    status = detail::TaskCompletionStatus::kWaiting;
+                }
+            }
+            if (status == detail::TaskCompletionStatus::kDone) {
+                break;
+            }
             m_completion_status.wait(status, std::memory_order_acquire);
             status = m_completion_status.load(std::memory_order_acquire);
         }
@@ -255,7 +327,8 @@ private:
 
     std::optional<T> m_value;
     std::optional<detail::TaskResultError> m_error;
-    std::atomic<detail::TaskCompletionStatus> m_completion_status{
+    TaskRef m_async_waiter;
+    mutable std::atomic<detail::TaskCompletionStatus> m_completion_status{
         detail::TaskCompletionStatus::kPending};  ///< 完成状态与等待通知共享同一原子地址
     std::atomic<bool> m_consumed{false};  ///< 保证并发 take() 只有一个消费者取得结果
 };
@@ -269,17 +342,35 @@ struct TaskCompletionState<void>
 {
     void set_value()  ///< 标记任务成功完成并唤醒等待者
     {
-        m_completion_status.store(detail::TaskCompletionStatus::kDone,
-                                  std::memory_order_release);
-        m_completion_status.notify_all();
+        finish_publish();
     }
 
     void set_error(detail::TaskResultError error)  ///< 写入任务错误并唤醒等待者
     {
         m_error = std::move(error);
-        m_completion_status.store(detail::TaskCompletionStatus::kDone,
+        finish_publish();
+    }
+
+    bool is_done() const noexcept
+    {
+        return m_completion_status.load(std::memory_order_acquire) ==
+               detail::TaskCompletionStatus::kDone;
+    }
+
+    bool attach_awaiter(TaskRef waiter) noexcept
+    {
+        auto expected = detail::TaskCompletionStatus::kPending;
+        if (!m_completion_status.compare_exchange_strong(
+                expected,
+                detail::TaskCompletionStatus::kAttachingAwaiter,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return false;
+        }
+        m_async_waiter = std::move(waiter);
+        m_completion_status.store(detail::TaskCompletionStatus::kAwaiterAttached,
                                   std::memory_order_release);
-        m_completion_status.notify_all();
+        return true;
     }
 
     void wait() const  ///< 阻塞等待任务结束，不消耗完成状态
@@ -300,18 +391,50 @@ struct TaskCompletionState<void>
     }
 
 private:
-    /** @brief 等待生产者发布完成状态；acquire 保证错误字段可见。 */
+    void finish_publish() noexcept
+    {
+        auto status = m_completion_status.load(std::memory_order_acquire);
+        while (status == detail::TaskCompletionStatus::kAttachingAwaiter) {
+            status = m_completion_status.load(std::memory_order_acquire);
+        }
+        const auto prev = m_completion_status.exchange(
+            detail::TaskCompletionStatus::kDone,
+            std::memory_order_acq_rel);
+        if (prev == detail::TaskCompletionStatus::kWaiting) {
+            m_completion_status.notify_all();
+        } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
+            TaskRef waiter = std::move(m_async_waiter);
+            m_async_waiter = TaskRef{};
+            if (waiter.is_valid()) {
+                (void)detail::request_task_resume(waiter);
+            }
+        }
+    }
+
     void wait_ready() const
     {
         auto status = m_completion_status.load(std::memory_order_acquire);
         while (status != detail::TaskCompletionStatus::kDone) {
+            if (status == detail::TaskCompletionStatus::kPending) {
+                if (m_completion_status.compare_exchange_strong(
+                        status,
+                        detail::TaskCompletionStatus::kWaiting,
+                        std::memory_order_acquire,
+                        std::memory_order_acquire)) {
+                    status = detail::TaskCompletionStatus::kWaiting;
+                }
+            }
+            if (status == detail::TaskCompletionStatus::kDone) {
+                break;
+            }
             m_completion_status.wait(status, std::memory_order_acquire);
             status = m_completion_status.load(std::memory_order_acquire);
         }
     }
 
     std::optional<detail::TaskResultError> m_error;
-    std::atomic<detail::TaskCompletionStatus> m_completion_status{
+    TaskRef m_async_waiter;
+    mutable std::atomic<detail::TaskCompletionStatus> m_completion_status{
         detail::TaskCompletionStatus::kPending};  ///< 完成状态与等待通知共享同一原子地址
     std::atomic<bool> m_consumed{false};  ///< 保证并发 take() 只有一个消费者取得结果
 };
@@ -387,10 +510,15 @@ private:
     TaskRef m_task;
 };
 
+namespace detail {
+template <typename T>
+class JoinHandleAwaiter;
+} // namespace detail
+
 /**
- * @brief 同步等待任务结果的句柄
+ * @brief 同步或协程等待任务结果的句柄
  * @tparam T 任务结果类型
- * @details 可跨线程使用；`join()` 会消费结果，`wait()` 只等待完成。
+ * @details 可在协程内 `co_await`（非阻塞挂起恢复），也可在外部线程调用 `join()` / `wait()`。
  */
 template <typename T>
 class JoinHandle
@@ -426,6 +554,21 @@ public:
      */
     bool is_valid() const noexcept { return m_task.is_valid() || static_cast<bool>(m_blocking_completion); }
 
+    bool done() const noexcept
+    {
+        if (m_task.is_valid()) {
+            auto* state = m_task.state();
+            return state == nullptr || state->is_done();
+        }
+        if (m_blocking_completion) {
+            return m_blocking_completion->is_done();
+        }
+        return true;
+    }
+
+    auto operator co_await() & noexcept;
+    auto operator co_await() && noexcept;
+
     std::expected<void, detail::TaskResultError> wait() const  ///< 阻塞等待任务结束，不消费结果
     {
         if (m_task.is_valid()) {
@@ -453,6 +596,9 @@ public:
     }
 
 private:
+    template <typename U>
+    friend class detail::JoinHandleAwaiter;
+
     TaskRef m_task;
     std::shared_ptr<TaskCompletionState<T>> m_blocking_completion;
 };
@@ -499,7 +645,7 @@ namespace detail
 /**
  * @brief `co_await Task<T>` 使用的 awaiter
  * @tparam T 任务结果类型
- * @details 在父任务挂起前安排子任务执行，并在子任务完成后恢复父任务。
+ * @details 在父任务挂起前安排子任务执行，并在同调度器路径下支持零堆分配栈槽直写与对称转移。
  */
 template <typename T>
 class TaskAwaiter
@@ -509,6 +655,21 @@ public:
         : m_task(std::move(task))
     {
     }
+
+    TaskAwaiter(TaskAwaiter&& other) noexcept
+        : m_task(std::move(other.m_task))
+    {
+        if constexpr (!std::is_void_v<T>) {
+            if (other.m_direct_slot.constructed) {
+                m_direct_slot.emplace(std::move(other.m_direct_slot.value));
+                other.m_direct_slot.reset();
+            }
+        }
+    }
+
+    TaskAwaiter(const TaskAwaiter&) = delete;
+    TaskAwaiter& operator=(const TaskAwaiter&) = delete;
+    TaskAwaiter& operator=(TaskAwaiter&&) = delete;
 
     bool await_ready() const noexcept  ///< 子任务已完成或无效时无需挂起父任务
     {
@@ -537,11 +698,14 @@ public:
             childState->m_scheduler = scheduler;
         }
 
-        // 同调度器工作线程快速路径：直接 C++20 对称转移（O(1) 栈深度，零队列往返）。
+        // 同调度器工作线程快速路径：直接 C++20 对称转移 + 调用方栈槽直写（O(1) 栈深度，0 结果堆分配）。
         if (childState->m_scheduler == scheduler &&
             detail::current_scheduler() == scheduler &&
             childState->m_handle != nullptr &&
             (childState->m_runtime == nullptr || childState->m_runtime == detail::current_runtime())) {
+            if constexpr (!std::is_void_v<T>) {
+                childState->set_caller_result_slot(static_cast<void*>(&m_direct_slot));
+            }
             childState->m_next = TaskRef(parentState, true);
             childState->m_symmetric_continuation = true;
             childState->m_queued.store(false, std::memory_order_relaxed);
@@ -549,10 +713,14 @@ public:
             return childState->m_handle;
         }
 
-        // 跨调度器或测试手动调度器路径：保持通过 scheduler 调度器接口分发。
+        // 跨调度器或测试手动调度器路径：跨调度器预绑定子任务必须排入目标调度器，不得在父线程直接 resume。
+        childState->set_caller_result_slot(nullptr);
         childState->m_next = TaskRef(parentState, true);
         childState->m_symmetric_continuation = false;
-        if (!detail::schedule_task_immediately(childTask)) {
+        const bool scheduled = (childState->m_scheduler != scheduler)
+            ? detail::schedule_task(childTask)
+            : detail::schedule_task_immediately(childTask);
+        if (!scheduled) {
             childState->m_next = TaskRef{};
             detail::store_task_error(childState, TaskResultError(TaskResultErrorCode::kScheduleFailed));
             detail::complete_task_state(childState);
@@ -563,14 +731,105 @@ public:
 
     std::expected<T, TaskResultError> await_resume()  ///< 返回或消费子任务结果
     {
+        if constexpr (!std::is_void_v<T>) {
+            if (m_direct_slot.constructed) {
+                auto* state = TaskAccess::task_ref(m_task).state();
+                if (state != nullptr) {
+                    if (state->has_result_error()) {
+                        m_direct_slot.reset();
+                        return std::unexpected(state->result_error());
+                    }
+                    if (!state->try_mark_result_consumed()) {
+                        m_direct_slot.reset();
+                        return std::unexpected(TaskResultError(TaskResultErrorCode::kAlreadyConsumed));
+                    }
+                    state->set_result_storage_kind(TaskState::ResultStorageKind::Empty);
+                }
+                T value = std::move(m_direct_slot.value);
+                m_direct_slot.reset();
+                return value;
+            }
+        }
         return TaskAccess::take_result(m_task);
     }
 
 private:
     Task<T> m_task;
+    [[no_unique_address]] DirectTaskResultSlot<T> m_direct_slot;
+};
+
+template <typename T>
+class JoinHandleAwaiter
+{
+public:
+    explicit JoinHandleAwaiter(JoinHandle<T>&& handle) noexcept
+        : m_handle(std::move(handle))
+    {
+    }
+
+    bool await_ready() const noexcept
+    {
+        return !m_handle.is_valid() || m_handle.done();
+    }
+
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> caller_handle) noexcept
+    {
+        const TaskRef& waiting_ref = caller_handle.promise().task_ref_view();
+        auto* parent_state = waiting_ref.state();
+        if (parent_state == nullptr || parent_state->m_scheduler == nullptr) {
+            return false;
+        }
+
+        if (m_handle.m_task.is_valid()) {
+            auto* child_state = m_handle.m_task.state();
+            if (child_state == nullptr) {
+                return false;
+            }
+            auto expected = TaskCompletionStatus::kPending;
+            if (!child_state->m_completion_status.compare_exchange_strong(
+                    expected,
+                    TaskCompletionStatus::kAttachingAwaiter,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                return false;
+            }
+            child_state->m_next = TaskRef(parent_state, true);
+            child_state->m_symmetric_continuation = false;
+            child_state->m_completion_status.store(TaskCompletionStatus::kAwaiterAttached,
+                                                   std::memory_order_release);
+            return true;
+        }
+
+        if (m_handle.m_blocking_completion) {
+            return m_handle.m_blocking_completion->attach_awaiter(TaskRef(parent_state, true));
+        }
+
+        return false;
+    }
+
+    std::expected<T, TaskResultError> await_resume()
+    {
+        return m_handle.join();
+    }
+
+private:
+    JoinHandle<T> m_handle;
 };
 
 } // namespace detail
+
+template <typename T>
+inline auto JoinHandle<T>::operator co_await() & noexcept
+{
+    return detail::JoinHandleAwaiter<T>(std::move(*this));
+}
+
+template <typename T>
+inline auto JoinHandle<T>::operator co_await() && noexcept
+{
+    return detail::JoinHandleAwaiter<T>(std::move(*this));
+}
 
 template <typename T>
 inline auto Task<T>::operator co_await() &  ///< 以左值任务创建 awaiter

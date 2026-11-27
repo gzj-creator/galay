@@ -112,6 +112,18 @@ inline bool Scheduler::add_timer(Timer::ptr timer)
         static_cast<ParallelScheduler*>(this), std::move(timer));
 }
 
+inline bool Scheduler::add_raw_timer(Timer* timer)
+{
+#ifdef GALAY_KERNEL_TEST_SCHEDULER
+    if (m_test_hooks) { return false; }
+#endif
+    if (m_type != kIOScheduler) {
+        return false;
+    }
+    return SchedulerBase<IOSchedulerBackend, kIOScheduler>::add_raw_timer(
+        static_cast<IOSchedulerBackend*>(this), timer);
+}
+
 } // namespace galay::kernel
 
 #endif

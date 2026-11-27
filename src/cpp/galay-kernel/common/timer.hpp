@@ -123,6 +123,37 @@ public:
     }
 
     /**
+     * @brief 在单线程 owner 时间轮上无原子重置内联定时器状态
+     * @param delay_ns 相对延迟（纳秒）
+     * @return 无返回值
+     */
+    void reset_inline_owner(uint64_t delay_ns) noexcept {
+        m_delay = delay_ns;
+        m_expireTime = 0;
+        m_flag.store(0, std::memory_order_relaxed);
+    }
+
+    /**
+     * @brief 当前定时器是否仍挂接在时间轮槽位中（仅限 owner 线程读取）
+     * @return 挂接在槽位中时返回 true
+     */
+    bool is_linked_in_wheel_owner() const noexcept {
+        return m_wheel_slot != nullptr;
+    }
+
+    /**
+     * @brief 在所属单线程时间轮的 owner 线程上零原子直接取消并摘链
+     * @return 无返回值
+     */
+    void cancel_on_owner_thread() noexcept {
+        const int prev = m_flag.load(std::memory_order_relaxed);
+        m_flag.store(prev | static_cast<int>(TimerFlag::kCancel), std::memory_order_relaxed);
+        if (m_wheel_slot != nullptr && m_wheel_unlink != nullptr) {
+            m_wheel_unlink(m_wheel_owner, this);
+        }
+    }
+
+    /**
      * @brief 检查定时器是否已被取消
      * @return 若在过期前调用了 cancel() 则返回 true
      */

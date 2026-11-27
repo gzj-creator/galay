@@ -68,7 +68,7 @@ int main() {
         return 1;
     }
 
-    if (!contains_text(iocontroller_text, "std::deque<GHandle> m_ready_accepts")) {
+    if (!contains_text(iocontroller_text, "m_ready_accepts")) {
         std::cerr << "[T107] expected IOController to keep queued accepted handles\n";
         return 1;
     }

@@ -128,7 +128,9 @@ inline bool AcceptIOContext::handle_complete(GHandle handle) {
     if (!detail::store_handle_complete_result(std::move(result), m_result)) {
         return false;
     }
-    *m_host = std::move(host);
+    if (m_host != nullptr) {
+        *m_host = std::move(host);
+    }
     return true;
 }
 

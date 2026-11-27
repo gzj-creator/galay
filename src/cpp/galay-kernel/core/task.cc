@@ -16,6 +16,7 @@
 #include "scheduler.hpp"
 #include "scheduler_dispatch.hpp"
 
+#include <bit>
 #include <limits>
 #include <thread>
 
@@ -88,15 +89,22 @@ struct FrameFreeNode
 struct alignas(std::max_align_t) FrameAllocationHeader
 {
     void* base = nullptr;
-    std::uint64_t magic = 0;
-    std::size_t alignment = 0;
-    std::size_t bucket = kFrameSizeClassCount;
+    std::uint32_t magic = 0;
+    std::uint16_t bucket = static_cast<std::uint16_t>(kFrameSizeClassCount);
+    std::uint8_t alignment_shift = 0;
+    std::uint8_t reserved = 0;
 };
 
-static_assert(sizeof(FrameAllocationHeader) % alignof(std::max_align_t) == 0);
-constexpr std::uint64_t kFrameAllocationMagic = 0x47414c415946524dULL;
+static_assert(sizeof(FrameAllocationHeader) == alignof(std::max_align_t) ||
+              sizeof(FrameAllocationHeader) % alignof(std::max_align_t) == 0);
+constexpr std::uint32_t kFrameAllocationMagic = 0x4746524dU;
 
 FrameAllocationHeader* frame_allocation_header(void* ptr) noexcept;
+
+inline std::size_t header_alignment_bytes(const FrameAllocationHeader* header) noexcept
+{
+    return std::size_t{1} << header->alignment_shift;
+}
 
 struct FrameFreeList
 {
@@ -111,7 +119,7 @@ struct FrameFreeList
             head = node->next;
             if (auto* header = frame_allocation_header(node); header != nullptr) {
                 ::operator delete(header->base,
-                                  std::align_val_t(header->alignment));
+                                  std::align_val_t(header_alignment_bytes(header)));
             } else {
                 ::operator delete(node);
             }
@@ -182,6 +190,13 @@ void* allocate_frame_storage_block(std::size_t size,
     }
 
     const auto max = std::numeric_limits<std::size_t>::max();
+    if (!std::has_single_bit(alignment)) {
+        if (alignment > (max >> 1)) {
+            return nullptr;
+        }
+        alignment = std::bit_ceil(alignment);
+    }
+
     // 在进入 sanitizer/libc 分配入口前拦截不可能的请求；部分分配器会在
     // nothrow 返回 nullptr 前直接诊断 SIZE_MAX 请求。
     const auto extra = alignment > kFrameDefaultAlignment
@@ -208,8 +223,10 @@ void* allocate_frame_storage_block(std::size_t size,
         aligned - sizeof(FrameAllocationHeader));
     header->base = base;
     header->magic = kFrameAllocationMagic;
-    header->alignment = static_cast<std::size_t>(globalAlignment);
-    header->bucket = bucket;
+    header->bucket = static_cast<std::uint16_t>(bucket);
+    header->alignment_shift = static_cast<std::uint8_t>(
+        std::countr_zero(static_cast<std::size_t>(globalAlignment)));
+    header->reserved = 0;
     return reinterpret_cast<void*>(aligned);
 }
 
@@ -231,7 +248,7 @@ void release_frame_raw(void* ptr, std::size_t alignment) noexcept
     }
 
     if (auto* header = frame_allocation_header(ptr); header != nullptr) {
-        ::operator delete(header->base, std::align_val_t(header->alignment));
+        ::operator delete(header->base, std::align_val_t(header_alignment_bytes(header)));
         return;
     }
     if (alignment == 0 || alignment <= kFrameDefaultAlignment) {
@@ -616,14 +633,30 @@ void complete_task_state(TaskState* state) noexcept
         return;
     }
 
+    while (state->m_completion_status.load(std::memory_order_acquire) ==
+           TaskCompletionStatus::kAttachingAwaiter) {
+    }
+
+    state->set_caller_result_slot(nullptr);
     state->m_symmetric_continuation = false;
+    auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
+    TaskRef next = std::move(state->m_next);
+
     if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
-                                            std::memory_order_release) ==
+                                            std::memory_order_acq_rel) ==
         TaskCompletionStatus::kWaiting) {
         state->m_completion_status.notify_all();
     }
 
-    schedule_continuation_queued(state->m_next);
+    if (waiter != nullptr && waiter->on_complete != nullptr) {
+        const auto resumed = waiter->on_complete(waiter);
+        if (resumed && resumed != std::noop_coroutine()) {
+            resumed.resume();
+        }
+        return;
+    }
+
+    schedule_continuation_queued(next);
 }
 
 std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* state) noexcept
@@ -632,15 +665,25 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
         return std::noop_coroutine();
     }
 
+    while (state->m_completion_status.load(std::memory_order_acquire) ==
+           TaskCompletionStatus::kAttachingAwaiter) {
+    }
+
     // 在发布 kDone 前摘出 continuation 状态，避免并发 waiter 醒来后访问已完成的 TaskState。
+    state->set_caller_result_slot(nullptr);
+    auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
     TaskRef next = std::move(state->m_next);
     const bool allow_symmetric = state->m_symmetric_continuation;
     state->m_symmetric_continuation = false;
 
     if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
-                                            std::memory_order_release) ==
+                                            std::memory_order_acq_rel) ==
         TaskCompletionStatus::kWaiting) {
         state->m_completion_status.notify_all();
+    }
+
+    if (waiter != nullptr && waiter->on_complete != nullptr) {
+        return waiter->on_complete(waiter);
     }
 
     if (!next.is_valid()) {
@@ -669,6 +712,11 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
     return std::noop_coroutine();
 }
 
+TaskRef* current_resume_keepalive_slot() noexcept
+{
+    return g_resumeKeepalive;
+}
+
 bool wait_task_completion(const TaskRef& task)
 {
     auto* state = task.state();
@@ -677,20 +725,21 @@ bool wait_task_completion(const TaskRef& task)
     }
 
     auto status = state->m_completion_status.load(std::memory_order_acquire);
-    if (status == TaskCompletionStatus::kPending) {
-        if (state->m_completion_status.compare_exchange_strong(
-                status,
-                TaskCompletionStatus::kWaiting,
-                std::memory_order_acquire,
-                std::memory_order_acquire)) {
-            status = TaskCompletionStatus::kWaiting;
+    while (status != TaskCompletionStatus::kDone) {
+        if (status == TaskCompletionStatus::kPending) {
+            if (state->m_completion_status.compare_exchange_strong(
+                    status,
+                    TaskCompletionStatus::kWaiting,
+                    std::memory_order_acquire,
+                    std::memory_order_acquire)) {
+                status = TaskCompletionStatus::kWaiting;
+            }
         }
-    }
-    if (status == TaskCompletionStatus::kWaiting) {
-        // wait 在值已变为 kDone 时直接返回；即使通知先于入睡也不会丢唤醒。
-        // kDone 是终态，不会出现 ABA；acquire 与完成方的 release 发布结果。
-        state->m_completion_status.wait(TaskCompletionStatus::kWaiting,
-                                         std::memory_order_acquire);
+        if (status == TaskCompletionStatus::kDone) {
+            break;
+        }
+        state->m_completion_status.wait(status, std::memory_order_acquire);
+        status = state->m_completion_status.load(std::memory_order_acquire);
     }
     return true;
 }

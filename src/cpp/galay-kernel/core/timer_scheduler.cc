@@ -137,6 +137,15 @@ size_t TimerScheduler::add_timer_batch(const std::vector<Timer::ptr>& timers)
     return pushed;
 }
 
+namespace detail {
+
+bool add_timer_cross_thread_fallback(Timer::ptr timer)
+{
+    return TimerScheduler::get_instance()->add_timer(std::move(timer));
+}
+
+} // namespace detail
+
 /**
  * @brief 定时轮主循环（运行在后台线程）
  * @return 无返回值

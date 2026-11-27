@@ -14,6 +14,7 @@
 #include "sched_loop.hpp"
 #include "backend_reactor.h"
 #include "io_controller.hpp"
+#include "timer_scheduler.h"
 #include "../common/timer_manager.hpp"
 #include <future>
 #include <type_traits>
@@ -59,6 +60,15 @@ public:
         m_timer_manager = std::move(manager);
     }
 
+
+    /**
+     * @brief 在 owner 线程上直接向本地时间轮注册帧内联裸定时器（零堆分配、零 shared_ptr）
+     * @param timer 非空裸定时器指针
+     * @return true 已加入本地时间轮或已触发；false 失败
+     */
+    bool add_raw_timer(Timer* timer) {
+        return m_timer_manager.push_raw(timer);
+    }
 
     /**
      * @brief 跨线程唤醒后端的阻塞 poll。
@@ -255,7 +265,10 @@ protected:
      * @return true 定时器已加入当前调度器的时间轮；false 插入失败
      */
     bool add_timer_impl(Timer::ptr timer) {
-        return m_timer_manager.push(timer);
+        if (!m_running.load(std::memory_order_acquire) || detail::current_scheduler() == this) {
+            return m_timer_manager.push(std::move(timer));
+        }
+        return detail::add_timer_cross_thread_fallback(std::move(timer));
     }
 
     /**
