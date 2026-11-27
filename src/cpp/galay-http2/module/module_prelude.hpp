@@ -54,6 +54,9 @@
 #if __has_include("../../galay-http/protoc/http_error.h")
 #include "../../galay-http/protoc/http_error.h"
 #endif
+#if __has_include("../../galay-http/protoc/http_fast.h")
+#include "../../galay-http/protoc/http_fast.h"
+#endif
 #if __has_include("../../galay-http/protoc/http_header.h")
 #include "../../galay-http/protoc/http_header.h"
 #endif
@@ -403,6 +406,9 @@
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #endif
+#if __has_include(<initializer_list>)
+#include <initializer_list>
+#endif
 #if defined(_MSC_VER) && __has_include(<intrin.h>)
 #include <intrin.h>
 #endif
@@ -428,9 +434,6 @@
 #endif
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>
-#endif
-#if __has_include(<list>)
-#include <list>
 #endif
 #if __has_include(<locale>)
 #include <locale>

@@ -155,7 +155,7 @@ void test_scalars() {
     require(plan->parameters[7].schema.type == "boolean", "bool enum schema");
 
     auto req = request({}, {});
-    req.set_route_params(std::map<std::string, std::string>{{"id", "18446744073709551615"}});
+    req.set_route_params(galay::http::RouteParams{{"id", "18446744073709551615"}});
     req.header().args() = {{"small", "-128"}, {"ratio", "1.25"}, {"enabled", "true"},
         {"text", "\xE4\xBD\xA0\xE5\xA5\xBD"}, {"mode", "disabled"},
         {"code", "18446744073709551615"}, {"flag", "false"}};
@@ -180,11 +180,11 @@ void test_scalars() {
     }
     for (const auto value : {"18446744073709551616", "-1", "1x", "", "+1"}) {
         auto invalid = req.clone();
-        invalid.set_route_params(std::map<std::string, std::string>{{"id", value}});
+        invalid.set_route_params(galay::http::RouteParams{{"id", value}});
         rejected(plan->decode(invalid), ApiErrorCode::kBadRequest, "invalid path integer");
     }
     auto missing = req.clone();
-    missing.set_route_params(std::map<std::string, std::string>{});
+    missing.set_route_params(galay::http::RouteParams{});
     rejected(plan->decode(missing), ApiErrorCode::kBadRequest, "missing path parameter");
     missing = req.clone();
     require(missing.header().args().erase("small") == 1, "erase mandatory query");
@@ -205,7 +205,7 @@ void test_mixed_body() {
             plan->body_schema->properties.contains("display-title"), "only remaining fields in schema");
     auto req = request(R"({"display-title":"Ada","nested":{"name":"inner"}})",
                        "Application/JSON; charset=utf-8");
-    req.set_route_params(std::map<std::string, std::string>{{"id", "7"}});
+    req.set_route_params(galay::http::RouteParams{{"id", "7"}});
     auto decoded = plan->decode(req);
     require(decoded && decoded->id == 7 && decoded->verbose == true && decoded->title == "Ada" &&
             decoded->nested.name == "inner" && decoded->retries == 3, "mixed body does not repeat query/path");

@@ -20,10 +20,12 @@
 
 #include <sys/epoll.h>
 
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <expected>
+#include <limits>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace galay::kernel {
@@ -197,8 +199,15 @@ public:
 
 private:
     friend struct EpollReactorTestAccess; // 无布局/分支成本；测试只注入已拷贝 ready event。
+    static constexpr uint32_t kNoPendingChange = std::numeric_limits<uint32_t>::max();
+    static constexpr size_t kFdChunkShift = 8;
+    static constexpr size_t kFdChunkSize = size_t{1} << kFdChunkShift;
+    static constexpr size_t kFdChunkMask = kFdChunkSize - 1;
+
     struct RegistrationEntry {
         IOController* controller = nullptr;  ///< 当前 fd 绑定的控制器；退役后置空过滤晚到事件
+        uint32_t generation = 1;             ///< fd 复用代次；用于零泄漏过滤同批过期事件
+        uint32_t pending_index = kNoPendingChange;  ///< 在 m_pending_changes 中的 O(1) 槽位下标
     };
 
     struct PendingChange {
@@ -206,87 +215,25 @@ private:
         uint32_t events = EPOLLET;  ///< 目标事件掩码；仅 EPOLLET 表示删除注册
     };
 
-    /**
-     * @brief 根据控制器状态计算目标 epoll 事件掩码
-     * @param controller IO 控制器
-     * @return uint32_t 操作结果
-     */
+    static uint64_t encode_event_token(int fd, uint32_t generation) noexcept {
+        return (static_cast<uint64_t>(generation) << 32) | static_cast<uint32_t>(fd);
+    }
+
+    RegistrationEntry* find_entry(int fd) const noexcept;
+    RegistrationEntry* ensure_entry(int fd);
+
     uint32_t build_events(IOController* controller) const;
-    /**
-     * @brief 为 recv/readv 保留持久 EPOLLET READ 兴趣
-     * @param controller IO 控制器
-     * @return int 操作结果
-     */
     int arm_persistent_read(IOController* controller);
-    /**
-     * @brief 为 send 保留持久 EPOLLET WRITE 兴趣
-     * @param controller IO 控制器
-     * @return int 操作结果
-     */
     int arm_persistent_write(IOController* controller);
-    /**
-     * @brief 排队变更；accept 提交期间禁止派发其他操作的错误恢复
-     * @param controller IO 控制器
-     * @param events 事件数组
-     * @param flush_at_threshold 达到阈值时是否提交
-     * @return int 操作结果
-     */
     int apply_events(IOController* controller, uint32_t events, bool flush_at_threshold = true);
-    /**
-     * @brief 只提交此资源的变更；不派发任何恢复回调
-     * @param controller IO 控制器
-     * @param events 事件数组
-     * @return int 操作结果
-     */
     int update_registration(IOController* controller, uint32_t events);
-    /**
-     * @brief 处理 sequence awaitable 的注册/同步逻辑
-     * @param type 类型
-     * @param controller IO 控制器
-     * @return int 操作结果
-     */
     int process_sequence(IOEventType type, IOController* controller);
-    /**
-     * @brief 消费单个 epoll 事件并唤醒对应 awaitable
-     * @param ev 事件对象
-     * @return 无返回值
-     */
     void process_event(struct epoll_event& ev);
-    /**
-     * @brief 同步控制器当前关注事件到 epoll
-     * @param controller IO 控制器
-     * @return 无返回值
-     */
     void sync_events(IOController* controller);
-    /**
-     * @brief 同时返回 pending 下标与已确认归属的稳定入口
-     * @param controller IO 控制器
-     * @return std::pair<size_t, RegistrationEntry*> 操作结果
-     */
     std::pair<size_t, RegistrationEntry*> find_pending_change(IOController* controller) const;
-    /**
-     * @brief 删除指定下标的 pending change
-     * @param index 元素索引
-     * @return 无返回值
-     */
     void erase_pending_change(size_t index);
-    /**
-     * @brief 丢弃控制器对应的 pending change
-     * @param controller IO 控制器
-     * @return 无返回值
-     */
     void discard_pending_change(IOController* controller);
-    /**
-     * @brief 获取 fd 对应的稳定注册入口
-     * @param controller IO 控制器
-     * @return RegistrationEntry* 指针
-     */
     RegistrationEntry* registration_entry_for_controller(IOController* controller);
-    /**
-     * @brief 退役 fd 对应注册入口，保留地址过滤晚到事件
-     * @param controller IO 控制器
-     * @return 无返回值
-     */
     void retire_registration_entry(IOController* controller);
 
     static constexpr size_t BATCH_THRESHOLD = 32;  ///< 累积到一定数量时主动 flush，避免队列无限增长
@@ -296,9 +243,7 @@ private:
     int m_max_events = 0;  ///< 单次 poll 处理的最大事件数
     std::vector<struct epoll_event> m_events;  ///< epoll_wait 复用缓冲区
     std::vector<PendingChange> m_pending_changes;  ///< 待批量提交的 epoll 事件变更
-    std::unordered_map<RegistrationEntry*, size_t> m_pending_change_index;  ///< O(1) 查找稳定注册入口对应的 pending change 索引
-    std::unordered_map<int, std::unique_ptr<RegistrationEntry>> m_registration_entries;  ///< fd 到稳定注册入口的映射
-    std::vector<std::unique_ptr<RegistrationEntry>> m_retired_entries;  ///< 已退役但保留地址的注册入口
+    std::vector<std::unique_ptr<std::array<RegistrationEntry, kFdChunkSize>>> m_fd_chunks;  ///< 按 fd 直接索引的稳定注册表（O(1) 零泄漏）
     std::atomic<uint64_t>& m_last_error_code;  ///< 最近一次后端错误编码输出槽位
     uint32_t m_next_accept_generation = 1; ///< 耗尽时拒绝提交，绝不重用旧 key。
     bool m_accept_stopping = false;

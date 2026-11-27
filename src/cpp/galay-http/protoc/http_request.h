@@ -15,13 +15,13 @@
 #include "http_body.h"
 #include "http_chunk.h"
 #include "route_params.h"
-#include <map>
-#include <optional>
 #include <vector>
 #include <sys/uio.h>
 
 namespace galay::http
 {
+
+class HttpRequestView;
 
 /**
  * @brief HTTP 请求消息
@@ -141,11 +141,12 @@ public:
 
     // ==================== 路由参数支持 ====================
     /**
-     * @brief 设置路由参数
-     * @param params 路径参数映射（例如 /user/:id 中的 id -> 123）
+     * @brief 从零拷贝请求视图物化到拥有存储的 HttpRequest（用于复用请求对象）
+     * @param view 已解析的请求视图
+     * @param params 已匹配的路由参数视图
      * @return 无返回值
      */
-    void set_route_params(std::map<std::string, std::string>&& params);
+    void populate_from_view(const HttpRequestView& view, const RouteParamsView& params);
 
     /**
      * @brief 设置路由参数
@@ -156,9 +157,9 @@ public:
 
     /**
      * @brief 获取所有路由参数
-     * @return 路由参数映射
+     * @return 路由参数小容器常量引用
      */
-    const std::map<std::string, std::string>& route_params() const;
+    const RouteParams& route_params() const noexcept;
 
     /**
      * @brief 获取指定的路由参数
@@ -166,14 +167,14 @@ public:
      * @param defaultValue 默认值（参数不存在时返回）
      * @return 参数值
      */
-    std::string get_route_param(const std::string& name, const std::string& defaultValue = "") const;
+    std::string get_route_param(std::string_view name, std::string_view defaultValue = "") const;
 
     /**
      * @brief 检查是否存在指定的路由参数
      * @param name 参数名
      * @return 是否存在
      */
-    bool has_route_param(const std::string& name) const;
+    bool has_route_param(std::string_view name) const;
 
 private:
     HttpRequest(const HttpRequest&) = delete;
@@ -186,7 +187,6 @@ private:
     size_t m_headerLength = 0;             ///< header 的字节长度
     ChunkParser m_chunkParser;             ///< chunked body 增量解析状态
     RouteParams m_routeParams; ///< 路由参数（由 HttpRouter 设置）
-    mutable std::optional<std::map<std::string, std::string>> m_routeParamMapCache; ///< 旧 map API 的懒加载缓存
     bool m_headerParsed = false;           ///< header 是否已解析完成
 };
 

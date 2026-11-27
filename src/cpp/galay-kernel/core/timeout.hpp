@@ -209,27 +209,58 @@ concept TimeoutPolicy = requires(Awaitable& awaitable) {
 namespace detail {
 
 /**
- * @brief TimeoutTimer 的调度线程本地回收池。
+ * @brief TimeoutTimer 的调度线程本地块回收池（配合 std::allocate_shared 实现零堆分配复用）。
  *
- * acquire 返回清零后的复用对象或新建对象；属主线程释放时归还线程本地
- * free-list，跨线程最后释放则直接析构，避免把对象发布到错误的池。
+ * 将控制块与 TimeoutTimer 本体合并在单块连续内存中，属主线程释放时直接归还
+ * 线程本地 free-list，跨线程最后释放则直接交回全局分配器，避免跨线程污染。
  */
 class TimeoutTimerPool
 {
 public:
     TimeoutTimerPool()
     {
-        // release() 是不抛异常路径，因此一次性预留有界空闲列表，避免
-        // vector 扩容在释放过程中分配内存。
+        // release_block() 是不抛异常路径，一次性预留有界空闲列表，避免释放时扩容。
         m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
     }
 
-    TimeoutTimer* acquire(std::chrono::milliseconds duration);
+    void* acquire_block(size_t bytes, size_t alignment)
+    {
+        if (m_block_size == bytes && m_block_align == alignment && !m_free.empty()) {
+            void* block = m_free.back();
+            m_free.pop_back();
+            return block;
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    }
+
+    void release_block(void* block, size_t bytes, size_t alignment) noexcept
+    {
+        if (block == nullptr) {
+            return;
+        }
+        if (m_block_size == 0) {
+            m_block_size = bytes;
+            m_block_align = alignment;
+        }
+        if (m_alive &&
+            m_block_size == bytes &&
+            m_block_align == alignment &&
+            m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
+            m_free.size() < m_free.capacity()) {
+            m_free.push_back(block);
+        } else {
+            ::operator delete(block, std::align_val_t{alignment});
+        }
+    }
+
     void release(TimeoutTimer* timer) noexcept;
     ~TimeoutTimerPool();
 
 private:
-    std::vector<TimeoutTimer*> m_free;
+    std::vector<void*> m_free;
+    size_t m_block_size = 0;
+    size_t m_block_align = 0;
+    bool m_alive = true;
 };
 
 inline TimeoutTimerPool& timeout_timer_pool_local() noexcept
@@ -237,6 +268,53 @@ inline TimeoutTimerPool& timeout_timer_pool_local() noexcept
     thread_local TimeoutTimerPool pool;
     return pool;
 }
+
+template <typename T>
+struct TimeoutTimerPoolAllocator
+{
+    using value_type = T;
+
+    uint64_t owner_tag = 0;
+
+    explicit constexpr TimeoutTimerPoolAllocator(uint64_t tag) noexcept
+        : owner_tag(tag)
+    {
+    }
+
+    template <typename U>
+    constexpr TimeoutTimerPoolAllocator(const TimeoutTimerPoolAllocator<U>& other) noexcept
+        : owner_tag(other.owner_tag)
+    {
+    }
+
+    T* allocate(size_t count)
+    {
+        if (count == 1) {
+            return static_cast<T*>(
+                timeout_timer_pool_local().acquire_block(sizeof(T), alignof(T)));
+        }
+        return static_cast<T*>(
+            ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
+    }
+
+    void deallocate(T* ptr, size_t count) noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (count == 1 && current_thread_timer_tag() == owner_tag) {
+            timeout_timer_pool_local().release_block(ptr, sizeof(T), alignof(T));
+        } else {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        }
+    }
+
+    template <typename U>
+    bool operator==(const TimeoutTimerPoolAllocator<U>& other) const noexcept
+    {
+        return owner_tag == other.owner_tag;
+    }
+};
 
 }  // namespace detail
 
@@ -533,58 +611,24 @@ private:
     std::atomic<Completion> m_completion{Completion::kPending};
 };
 
-inline TimeoutTimer* detail::TimeoutTimerPool::acquire(std::chrono::milliseconds duration)
-{
-    if (!m_free.empty()) {
-        auto* timer = m_free.back();
-        m_free.pop_back();
-        timer->reset_for_reuse(duration);
-        return timer;
-    }
-    return new TimeoutTimer(duration);
-}
-
 inline void detail::TimeoutTimerPool::release(TimeoutTimer* timer) noexcept
 {
-    if (timer == nullptr) {
-        return;
-    }
-    // 无抛出 deleter 可能在协程/frame 清理期间执行，不能让 vector 扩容把
-    // 释放路径变成 terminate；空闲列表耗尽时直接销毁 timer。
-    // 同时检查 capacity 与配置上限。构造函数会预留该上限，但 capacity
-    // 检查可在不同翻译单元配置宏不一致时继续保证 noexcept 契约。
-    if (m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
-        m_free.size() < m_free.capacity()) {
-        m_free.push_back(timer);
-    } else {
-        delete timer;
-    }
+    delete timer;
 }
 
 inline detail::TimeoutTimerPool::~TimeoutTimerPool()
 {
-    for (auto* timer : m_free) {
-        delete timer;
+    m_alive = false;
+    for (void* block : m_free) {
+        ::operator delete(block, std::align_val_t{m_block_align});
     }
 }
 
 inline TimeoutTimer::ptr TimeoutTimer::create(std::chrono::milliseconds duration)
 {
-    struct PoolDeleter {
-        std::thread::id owner;
-
-        void operator()(TimeoutTimer* timer) const noexcept {
-            if (std::this_thread::get_id() == owner) {
-                detail::timeout_timer_pool_local().release(timer);
-            } else {
-                // 共享 timer 可能在其他线程晚于 scheduler frame 释放；不要
-                // 把它发布到其他线程的本地对象池。
-                delete timer;
-            }
-        }
-    };
-    return ptr(detail::timeout_timer_pool_local().acquire(duration),
-               PoolDeleter{std::this_thread::get_id()});
+    return std::allocate_shared<TimeoutTimer>(
+        detail::TimeoutTimerPoolAllocator<TimeoutTimer>(detail::current_thread_timer_tag()),
+        duration);
 }
 
 template<typename Awaitable,
@@ -731,6 +775,33 @@ struct WithTimeout {
     template<typename Promise>
     requires concepts::AwaitableWith<Awaitable, Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
+        // 叶子 IO awaitable 仅在 owner 线程上向 reactor 登记；先尝试非阻塞提交，
+        // 同步完成时彻底跳过 TimeoutTimer 与 Waker 构造，零开销返回。
+        if constexpr (requires {
+            requires Awaitable::kSupportsPostSuspendTimeoutBind;
+        }) {
+            auto* state = handle.promise().task_ref_view().state();
+            Scheduler* scheduler = state != nullptr ? state->m_scheduler : nullptr;
+            m_scheduler = scheduler;
+            if (scheduler == nullptr) {
+                inject_timeout_result();
+                return false;
+            }
+            const bool suspended = m_inner.await_suspend(handle);
+            if (!suspended) {
+                return false;
+            }
+            ensure_timer();
+            auto* raw_timer = m_timer.get();
+            raw_timer->set_waker(Waker(handle));
+            m_inner.bind_timeout_timer(raw_timer);
+            const bool timerAdded = scheduler->add_timer(m_timer);
+            if (!timerAdded) {
+                raw_timer->timeout_now();
+            }
+            return raw_timer->arm_waker();
+        }
+
         ensure_timer();
         auto timer = m_timer;
         auto waker = Waker(handle);
@@ -805,9 +876,8 @@ struct WithTimeout {
             inject_timeout_result();
             timer->cancel();
         } else {
-            // reactor 通常会在唤醒协程前取消绑定 timer。同步或自定义 awaitable
-            // 的完成路径可能不经过 reactor，因此保留第二次取消；cancel()
-            // 在这些路径之间刻意设计为幂等。
+            // reactor 通常会在唤醒协程前取消绑定 timer。同步或跨线程完成路径
+            // 可能尚未在 owner 线程摘链，cancel() 保证此处 O(1) 摘链回收。
             timer->cancel();
         }
         return m_inner.await_resume();

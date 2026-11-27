@@ -32,6 +32,7 @@ std::thread::id scheduler_thread_id(Scheduler* scheduler) noexcept
 }
 
 thread_local Runtime* g_currentRuntime = nullptr;
+thread_local TaskRef* g_resumeKeepalive = nullptr;
 struct TaskStateFreeNode
 {
     TaskStateFreeNode* next = nullptr;
@@ -495,6 +496,13 @@ Runtime* swap_current_runtime(Runtime* runtime) noexcept
     return previous;
 }
 
+TaskRef* swap_resume_keepalive(TaskRef* slot) noexcept
+{
+    TaskRef* previous = g_resumeKeepalive;
+    g_resumeKeepalive = slot;
+    return previous;
+}
+
 bool schedule_task(const TaskRef& task) noexcept
 {
     auto* scheduler = task.belong_scheduler();
@@ -536,7 +544,8 @@ TaskResumeResult request_task_resume_state_detailed(TaskState* state) noexcept
         return TaskResumeResult::kRejected;
     }
 
-    if (state->m_queued.exchange(true, std::memory_order_acq_rel)) {
+    if (state->m_queued.load(std::memory_order_relaxed) ||
+        state->m_queued.exchange(true, std::memory_order_acq_rel)) {
         return TaskResumeResult::kAlreadyQueued;
     }
     if (state->m_scheduler->schedule_resume(TaskRef(state, true))) {
@@ -557,59 +566,107 @@ void complete_task_state(const TaskRef& task) noexcept
     complete_task_state(task.state());
 }
 
+namespace
+{
+
+void schedule_continuation_queued(TaskRef& continuation) noexcept
+{
+    if (!continuation.is_valid()) {
+        return;
+    }
+
+    TaskRef next = std::move(continuation);
+    continuation = TaskRef{};
+    if (request_task_resume(next)) {
+        return;
+    }
+
+    auto* nextState = next.state();
+    auto* scheduler = next.belong_scheduler();
+    bool expected = false;
+    // stop() 会先关闭 resume admission 再排空普通任务。只有 owner 线程
+    // 可以把 completion continuation 降级到普通延后队列，避免跨线程恢复。
+    if (nextState != nullptr && scheduler != nullptr &&
+        !nextState->is_done() &&
+        (current_scheduler() == scheduler ||
+         std::this_thread::get_id() == scheduler_thread_id(scheduler)) &&
+        nextState->m_queued.compare_exchange_strong(
+            expected,
+            true,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        if (scheduler->schedule_deferred(next)) {
+            return;
+        }
+        nextState->m_queued.store(false, std::memory_order_release);
+    }
+
+    if (nextState != nullptr &&
+        !nextState->is_done() &&
+        !nextState->m_queued.load(std::memory_order_acquire)) {
+        continuation = std::move(next);
+    }
+}
+
+} // namespace
+
 void complete_task_state(TaskState* state) noexcept
 {
     if (!state) {
         return;
     }
 
-    // exchange 与 kPending -> kWaiting 注册在同一原子修改序中：注册先发生就
-    // 通知全部等待者；完成先发生则注册失败并 acquire 观察结果，无需 seq_cst。
-    // 无阻塞等待者时不调用 notify_all，避免进入标准库共享等待池。
+    state->m_symmetric_continuation = false;
     if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
                                             std::memory_order_release) ==
         TaskCompletionStatus::kWaiting) {
         state->m_completion_status.notify_all();
     }
 
-    auto schedule_continuation = [](TaskRef& continuation) {
-        if (!continuation.is_valid()) {
-            return;
-        }
+    schedule_continuation_queued(state->m_next);
+}
 
-        TaskRef next = std::move(continuation);
-        continuation = TaskRef{};
-        if (request_task_resume(next)) {
-            return;
-        }
+std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* state) noexcept
+{
+    if (!state) {
+        return std::noop_coroutine();
+    }
 
-        auto* nextState = next.state();
-        auto* scheduler = next.belong_scheduler();
-        bool expected = false;
-        // stop() 会先关闭 resume admission 再排空普通任务。只有 owner 线程
-        // 可以把 completion continuation 降级到普通延后队列，避免跨线程恢复。
-        if (nextState != nullptr && scheduler != nullptr &&
-            !nextState->is_done() &&
-            std::this_thread::get_id() == scheduler_thread_id(scheduler) &&
-            nextState->m_queued.compare_exchange_strong(
-                expected,
-                true,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
-            if (scheduler->schedule_deferred(next)) {
-                return;
-            }
-            nextState->m_queued.store(false, std::memory_order_release);
-        }
+    // 在发布 kDone 前摘出 continuation 状态，避免并发 waiter 醒来后访问已完成的 TaskState。
+    TaskRef next = std::move(state->m_next);
+    const bool allow_symmetric = state->m_symmetric_continuation;
+    state->m_symmetric_continuation = false;
 
-        if (nextState != nullptr &&
-            !nextState->is_done() &&
-            !nextState->m_queued.load(std::memory_order_acquire)) {
-            continuation = std::move(next);
-        }
-    };
+    if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
+                                            std::memory_order_release) ==
+        TaskCompletionStatus::kWaiting) {
+        state->m_completion_status.notify_all();
+    }
 
-    schedule_continuation(state->m_next);
+    if (!next.is_valid()) {
+        return std::noop_coroutine();
+    }
+
+    TaskState* next_state = next.state();
+    Scheduler* next_scheduler = next_state != nullptr ? next_state->m_scheduler : nullptr;
+
+    if (allow_symmetric &&
+        g_resumeKeepalive != nullptr &&
+        next_state != nullptr &&
+        next_scheduler != nullptr &&
+        current_scheduler() == next_scheduler &&
+        !next_state->is_done(std::memory_order_relaxed) &&
+        next_state->m_handle != nullptr &&
+        (next_state->m_runtime == nullptr || next_state->m_runtime == g_currentRuntime)) {
+        const std::coroutine_handle<> next_handle = next_state->m_handle;
+        next_state->m_queued.store(false, std::memory_order_relaxed);
+        next_state->m_resume_queue_claimed.store(false, std::memory_order_release);
+        *g_resumeKeepalive = std::move(next);
+        return next_handle;
+    }
+
+    schedule_continuation_queued(next);
+    return std::noop_coroutine();
 }
 
 bool wait_task_completion(const TaskRef& task)

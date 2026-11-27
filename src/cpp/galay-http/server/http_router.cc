@@ -59,29 +59,14 @@ std::string to_canonical_header_key(std::string value) {
     return value;
 }
 
-void remove_header_pair_loose(HeaderPair& headers, const std::string& key) {
+void remove_header_pair_loose(HeaderPair& headers, std::string_view key) {
     if (key.empty()) {
         return;
     }
-
-    headers.remove_header_pair(key);
-
-    const std::string lower = to_lower_ascii(key);
-    const std::string upper = to_upper_ascii(key);
-    const std::string canonical = to_canonical_header_key(key);
-
-    if (lower != key) {
-        headers.remove_header_pair(lower);
-    }
-    if (upper != key && upper != lower) {
-        headers.remove_header_pair(upper);
-    }
-    if (canonical != key && canonical != lower && canonical != upper) {
-        headers.remove_header_pair(canonical);
-    }
+    (void)headers.remove_header_pair(key);
 }
 
-std::string get_header_value_loose(const HeaderPair& headers, const std::string& key) {
+std::string get_header_value_loose(const HeaderPair& headers, std::string_view key) {
     return headers.get_value(key);
 }
 
@@ -337,7 +322,7 @@ HttpRouter::HttpRouter()
 
 void HttpRouter::add_handler_internal(HttpMethod method, const std::string& path, HttpRouteHandler handler)
 {
-    add_route(method, path, HttpRouteEntry{std::move(handler), {}});
+    add_route(method, path, HttpRouteEntry{std::move(handler), {}, {}});
 }
 
 void HttpRouter::add_route(HttpMethod method, const std::string& path, HttpRouteEntry handlers)
@@ -350,9 +335,10 @@ void HttpRouter::add_route(HttpMethod method, const std::string& path, HttpRoute
         return;
     }
 
+    const size_t idx = method_index(method);
     if (is_fuzzy_pattern(path)) {
         // 模糊匹配路由 - 使用Trie树
-        auto& root = m_fuzzyRoutes[method];
+        auto& root = m_fuzzyRoutes[idx];
         if (!root) {
             root = std::make_unique<RouteTrieNode>();
         }
@@ -361,10 +347,9 @@ void HttpRouter::add_route(HttpMethod method, const std::string& path, HttpRoute
         insert_route(root.get(), segments, std::move(handlers));
         m_routeCount++;
     } else {
-        // 精确匹配路由 - 使用unordered_map
-        // 检查是否已存在（冲突检测）
-        auto& methodRoutes = m_exactRoutes[method];
-        bool isNewRoute = !methodRoutes.count(path);
+        // 精确匹配路由 - 按 HttpMethod 直接索引 + 透明 string_view 查找
+        auto& methodRoutes = m_exactRoutes[idx];
+        const bool isNewRoute = methodRoutes.find(path) == methodRoutes.end();
 
         if (!isNewRoute) {
             HTTP_LOG_WARN("[route] [overwrite]",
@@ -375,45 +360,68 @@ void HttpRouter::add_route(HttpMethod method, const std::string& path, HttpRoute
 
         methodRoutes[path] = std::move(handlers);
 
-        // 只有新路由才增加计数
         if (isNewRoute) {
             m_routeCount++;
         }
     }
 }
 
-RouteMatch HttpRouter::find_handler(HttpMethod method, const std::string& path)
+HttpRouteEntry* HttpRouter::find_handler_view(HttpMethod method,
+                                              std::string_view path,
+                                              RouteParamsView& params_out) noexcept
+{
+    params_out.clear();
+    const size_t idx = method_index(method);
+
+    // 1. 精确匹配（O(1)，零 std::string 构造，零堆分配）
+    auto& exactRoutes = m_exactRoutes[idx];
+    if (!exactRoutes.empty()) {
+        if (auto pathIt = exactRoutes.find(path); pathIt != exactRoutes.end()) {
+            return &pathIt->second;
+        }
+    }
+
+    // 2. 模糊匹配（Trie 树，零堆分配）
+    if (auto& root = m_fuzzyRoutes[idx]; root != nullptr) {
+        return search_route_path_view(root.get(), path, params_out);
+    }
+
+    return nullptr;
+}
+
+RouteMatch HttpRouter::find_handler(HttpMethod method, std::string_view path)
 {
     RouteMatch result;
+    const size_t idx = method_index(method);
 
     // 1. 先尝试精确匹配（O(1)）
-    auto methodIt = m_exactRoutes.find(method);
-    if (methodIt != m_exactRoutes.end()) {
-        auto pathIt = methodIt->second.find(path);
-        if (pathIt != methodIt->second.end()) {
+    auto& exactRoutes = m_exactRoutes[idx];
+    if (!exactRoutes.empty()) {
+        if (auto pathIt = exactRoutes.find(path); pathIt != exactRoutes.end()) {
             auto& entry = pathIt->second;
             result.handler = entry.handler ? &entry.handler : nullptr;
             result.request_handler = entry.request_handler ? &entry.request_handler : nullptr;
+            result.fast_handler = entry.fast_handler ? &entry.fast_handler : nullptr;
             return result;
         }
     }
 
     // 2. 尝试模糊匹配 - 使用Trie树（O(k)，k为路径段数）
-    auto fuzzyIt = m_fuzzyRoutes.find(method);
-    if (fuzzyIt != m_fuzzyRoutes.end() && fuzzyIt->second) {
-        if (auto* entry = search_route_path(fuzzyIt->second.get(), path, result.params)) {
+    if (auto& root = m_fuzzyRoutes[idx]; root != nullptr) {
+        if (auto* entry = search_route_path(root.get(), path, result.params)) {
             result.handler = entry->handler ? &entry->handler : nullptr;
             result.request_handler = entry->request_handler ? &entry->request_handler : nullptr;
+            result.fast_handler = entry->fast_handler ? &entry->fast_handler : nullptr;
         }
     }
 
-    return result;  // 未找到，handler为nullptr
+    return result;
 }
 
 bool HttpRouter::has_connection_handlers() const
 {
     if (m_fallbackProxyHandlerState && m_fallbackProxyHandlerState->has_value()) return true;
-    for (const auto& [method, routes] : m_exactRoutes) {
+    for (const auto& routes : m_exactRoutes) {
         for (const auto& [path, entry] : routes) {
             if (entry.handler) return true;
         }
@@ -421,12 +429,15 @@ bool HttpRouter::has_connection_handlers() const
     const auto contains = [](auto&& self, const RouteTrieNode* node) -> bool {
         if (!node) return false;
         if (node->handlers.handler) return true;
+        if (self(self, node->param_child.get())) return true;
+        if (self(self, node->wildcard_child.get())) return true;
+        if (self(self, node->greedy_child.get())) return true;
         for (const auto& [segment, child] : node->children) {
             if (self(self, child.get())) return true;
         }
         return false;
     };
-    for (const auto& [method, root] : m_fuzzyRoutes) {
+    for (const auto& root : m_fuzzyRoutes) {
         if (contains(contains, root.get())) return true;
     }
     return false;
@@ -434,26 +445,22 @@ bool HttpRouter::has_connection_handlers() const
 
 bool HttpRouter::del_handler(HttpMethod method, const std::string& path)
 {
-    // 尝试从精确匹配中移除
-    auto methodIt = m_exactRoutes.find(method);
-    if (methodIt != m_exactRoutes.end()) {
-        auto removed = methodIt->second.erase(path);
-        if (removed > 0) {
-            m_routeCount--;
-            return true;
-        }
+    auto& methodRoutes = m_exactRoutes[method_index(method)];
+    if (const auto removed = methodRoutes.erase(path); removed > 0) {
+        m_routeCount--;
+        return true;
     }
-
-    // TODO: 从Trie树中移除路由（较复杂，暂不实现）
-    // Trie树的删除需要递归处理，避免留下空节点
-
     return false;
 }
 
 void HttpRouter::clear()
 {
-    m_exactRoutes.clear();
-    m_fuzzyRoutes.clear();
+    for (auto& routes : m_exactRoutes) {
+        routes.clear();
+    }
+    for (auto& root : m_fuzzyRoutes) {
+        root.reset();
+    }
     if (m_fallbackProxyHandlerState) {
         m_fallbackProxyHandlerState->reset();
     }
@@ -504,29 +511,28 @@ void HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string
     std::vector<std::string> paramNames;
 
     for (const auto& segment : segments) {
-        // 判断段类型
-        if (segment == "*" || segment == "**") {
-            // 通配符节点
-            auto& child = node->children[segment];
-            if (!child) {
-                child = std::make_unique<RouteTrieNode>();
-                child->isWildcard = true;
+        if (segment == "*") {
+            if (!node->wildcard_child) {
+                node->wildcard_child = std::make_unique<RouteTrieNode>();
+                node->wildcard_child->isWildcard = true;
             }
-            node = child.get();
+            node = node->wildcard_child.get();
+        } else if (segment == "**") {
+            if (!node->greedy_child) {
+                node->greedy_child = std::make_unique<RouteTrieNode>();
+                node->greedy_child->isWildcard = true;
+            }
+            node = node->greedy_child.get();
         } else if (!segment.empty() && segment[0] == ':') {
-            // 参数节点（:id）
-            // 所有参数节点共享同一个键 ":param"
-            std::string paramName = segment.substr(1);  // 去掉冒号
-            paramNames.push_back(paramName);
+            std::string paramName = segment.substr(1);
+            paramNames.push_back(std::move(paramName));
 
-            auto& child = node->children[":param"];
-            if (!child) {
-                child = std::make_unique<RouteTrieNode>();
-                child->isParam = true;
+            if (!node->param_child) {
+                node->param_child = std::make_unique<RouteTrieNode>();
+                node->param_child->isParam = true;
             }
-            node = child.get();
+            node = node->param_child.get();
         } else {
-            // 普通节点
             auto& child = node->children[segment];
             if (!child) {
                 child = std::make_unique<RouteTrieNode>();
@@ -535,7 +541,6 @@ void HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string
         }
     }
 
-    // 标记为路径终点并设置处理函数
     node->isEnd = true;
     node->handlers = std::move(handlers);
     node->paramNames = std::move(paramNames);
@@ -545,72 +550,51 @@ HttpRouteEntry* HttpRouter::search_route(RouteTrieNode* root, const std::vector<
                                           RouteParams& params)
 {
     params.clear();
-    std::vector<std::string> paramValues;
+    std::array<std::string_view, kMaxStackRouteParams> paramValues{};
 
-    // 使用递归进行深度优先搜索，收集参数值到 paramValues
-    auto dfs = [&](auto&& self, RouteTrieNode* node, size_t depth) -> HttpRouteEntry* {
-
-        // 到达路径末尾
+    auto dfs = [&](auto&& self, RouteTrieNode* node, size_t depth, size_t paramDepth) -> HttpRouteEntry* {
         if (depth == segments.size()) {
             if (node->isEnd) {
-                // 用终端节点的 paramNames 和收集到的 paramValues 构建 params
-                for (size_t i = 0; i < node->paramNames.size() && i < paramValues.size(); ++i) {
-                    const bool inserted = params.emplace(node->paramNames[i], paramValues[i]);
-                    if (!inserted) {
-                        return nullptr;
-                    }
+                for (size_t i = 0; i < node->paramNames.size() && i < paramDepth; ++i) {
+                    (void)params.emplace(node->paramNames[i], paramValues[i]);
                 }
                 return &node->handlers;
             }
             return nullptr;
         }
 
-        const std::string& segment = segments[depth];
-
-        // 1. 优先尝试精确匹配
-        auto exactIt = node->children.find(segment);
-        if (exactIt != node->children.end()) {
-            auto result = self(self, exactIt->second.get(), depth + 1);
-            if (result) return result;
-        }
-
-        // 2. 尝试参数匹配（:param）
-        auto paramIt = node->children.find(":param");
-        if (paramIt != node->children.end()) {
-            paramValues.push_back(segment);
-            auto result = self(self, paramIt->second.get(), depth + 1);
-            if (result) return result;
-            paramValues.pop_back();
-        }
-
-        // 3. 尝试单段通配符（*）
-        auto wildcardIt = node->children.find("*");
-        if (wildcardIt != node->children.end()) {
-            auto result = self(self, wildcardIt->second.get(), depth + 1);
-            if (result) return result;
-        }
-
-        // 4. 尝试贪婪通配符（**）- 匹配剩余所有段
-        auto greedyIt = node->children.find("**");
-        if (greedyIt != node->children.end()) {
-            auto* greedyNode = greedyIt->second.get();
-            if (greedyNode->isEnd) {
-                return &greedyNode->handlers;
+        const std::string_view segment = segments[depth];
+        if (auto exactIt = node->children.find(segment); exactIt != node->children.end()) {
+            if (auto* result = self(self, exactIt->second.get(), depth + 1, paramDepth)) {
+                return result;
             }
         }
-
+        if (node->param_child != nullptr && paramDepth < kMaxStackRouteParams) {
+            paramValues[paramDepth] = segment;
+            if (auto* result = self(self, node->param_child.get(), depth + 1, paramDepth + 1)) {
+                return result;
+            }
+        }
+        if (node->wildcard_child != nullptr) {
+            if (auto* result = self(self, node->wildcard_child.get(), depth + 1, paramDepth)) {
+                return result;
+            }
+        }
+        if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+            return &node->greedy_child->handlers;
+        }
         return nullptr;
     };
 
-    return dfs(dfs, root, 0);
+    return dfs(dfs, root, 0, 0);
 }
 
 namespace {
 
 bool next_route_segment(std::string_view path,
-                      size_t offset,
-                      std::string_view& segment,
-                      size_t& next_offset)
+                        size_t offset,
+                        std::string_view& segment,
+                        size_t& next_offset) noexcept
 {
     while (offset < path.size() && path[offset] == '/') {
         ++offset;
@@ -630,20 +614,6 @@ bool next_route_segment(std::string_view path,
     return true;
 }
 
-RouteTrieNode* find_child_by_segment(RouteTrieNode* node, std::string_view segment)
-{
-    if (node == nullptr) {
-        return nullptr;
-    }
-    for (auto& [key, child] : node->children) {
-        if (key.size() == segment.size() &&
-            std::string_view(key.data(), key.size()) == segment) {
-            return child.get();
-        }
-    }
-    return nullptr;
-}
-
 } // namespace
 
 HttpRouteEntry* HttpRouter::search_route_path(RouteTrieNode* root,
@@ -651,17 +621,27 @@ HttpRouteEntry* HttpRouter::search_route_path(RouteTrieNode* root,
                                               RouteParams& params)
 {
     params.clear();
-    std::vector<std::string_view> paramValues;
-    paramValues.reserve(8);
-    return search_route_path_recursive(root, path, 0, paramValues, params);
+    std::array<std::string_view, kMaxStackRouteParams> paramValues{};
+    return search_route_path_recursive(root, path, 0, paramValues, 0, params);
 }
 
+HttpRouteEntry* HttpRouter::search_route_path_view(RouteTrieNode* root,
+                                                   std::string_view path,
+                                                   RouteParamsView& params) noexcept
+{
+    params.clear();
+    std::array<std::string_view, kMaxStackRouteParams> paramValues{};
+    return search_route_path_recursive(root, path, 0, paramValues, 0, params);
+}
+
+template<typename ParamsTarget>
 HttpRouteEntry* HttpRouter::search_route_path_recursive(
     RouteTrieNode* node,
     std::string_view path,
     size_t offset,
-    std::vector<std::string_view>& paramValues,
-    RouteParams& params)
+    std::array<std::string_view, kMaxStackRouteParams>& paramValues,
+    size_t paramDepth,
+    ParamsTarget& params)
 {
     if (node == nullptr) {
         return nullptr;
@@ -674,51 +654,38 @@ HttpRouteEntry* HttpRouter::search_route_path_recursive(
         if (!node->isEnd) {
             return nullptr;
         }
-        for (size_t i = 0; i < node->paramNames.size() && i < paramValues.size(); ++i) {
-            const bool inserted = params.emplace(node->paramNames[i], paramValues[i]);
-            if (!inserted) {
-                return nullptr;
-            }
+        for (size_t i = 0; i < node->paramNames.size() && i < paramDepth; ++i) {
+            (void)params.emplace(node->paramNames[i], paramValues[i]);
         }
         return &node->handlers;
     }
 
-    if (auto* exact = find_child_by_segment(node, segment)) {
-        auto* result = search_route_path_recursive(exact, path, next_offset, paramValues, params);
-        if (result != nullptr) {
+    if (!node->children.empty()) {
+        if (auto exactIt = node->children.find(segment); exactIt != node->children.end()) {
+            if (auto* result = search_route_path_recursive(
+                    exactIt->second.get(), path, next_offset, paramValues, paramDepth, params)) {
+                return result;
+            }
+        }
+    }
+
+    if (node->param_child != nullptr && paramDepth < kMaxStackRouteParams) {
+        paramValues[paramDepth] = segment;
+        if (auto* result = search_route_path_recursive(
+                node->param_child.get(), path, next_offset, paramValues, paramDepth + 1, params)) {
             return result;
         }
     }
 
-    if (auto paramIt = node->children.find(":param"); paramIt != node->children.end()) {
-        paramValues.push_back(segment);
-        auto* result = search_route_path_recursive(paramIt->second.get(),
-                                                path,
-                                                next_offset,
-                                                paramValues,
-                                                params);
-        if (result != nullptr) {
-            return result;
-        }
-        paramValues.pop_back();
-    }
-
-    if (auto wildcardIt = node->children.find("*"); wildcardIt != node->children.end()) {
-        auto* result = search_route_path_recursive(wildcardIt->second.get(),
-                                                path,
-                                                next_offset,
-                                                paramValues,
-                                                params);
-        if (result != nullptr) {
+    if (node->wildcard_child != nullptr) {
+        if (auto* result = search_route_path_recursive(
+                node->wildcard_child.get(), path, next_offset, paramValues, paramDepth, params)) {
             return result;
         }
     }
 
-    if (auto greedyIt = node->children.find("**"); greedyIt != node->children.end()) {
-        auto* greedyNode = greedyIt->second.get();
-        if (greedyNode != nullptr && greedyNode->isEnd) {
-            return &greedyNode->handlers;
-        }
+    if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+        return &node->greedy_child->handlers;
     }
 
     return nullptr;

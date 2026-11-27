@@ -1,15 +1,15 @@
 #include "http_base.h"
-#include <vector>
+#include <array>
 
 namespace galay::http 
 {
-    std::vector<std::string> 
-    g_HttpMethods = {
-        "GET", "POST", "HEAD", "PUT", "DELETE", "TRACE", "OPTIONS", "CONNECT" , "PATCH", "PRI", "UNKNOWN"
+    namespace {
+
+    constexpr std::array<std::string_view, kHttpMethodCount> kHttpMethodNames = {
+        "GET", "POST", "HEAD", "PUT", "DELETE", "TRACE", "OPTIONS", "CONNECT", "PATCH", "PRI", "UNKNOWN"
     };
 
-    std::vector<std::string> 
-    g_HttpVersion = {
+    constexpr std::array<std::string_view, 5> kHttpVersionNames = {
         "HTTP/1.0",
         "HTTP/1.1",
         "HTTP/2.0",
@@ -17,45 +17,82 @@ namespace galay::http
         "Unknown"
     };
 
+    } // namespace
+
+    std::string_view http_version_to_string_view(HttpVersion version) noexcept
+    {
+        const int idx = static_cast<int>(version);
+        if (idx < 0 || idx >= static_cast<int>(kHttpVersionNames.size())) {
+            return kHttpVersionNames.back();
+        }
+        return kHttpVersionNames[static_cast<size_t>(idx)];
+    }
+
     std::string http_version_to_string(HttpVersion version)
     {
-        int idx = static_cast<int>(version);
-        if (idx < 0 || idx >= static_cast<int>(g_HttpVersion.size())) {
-            return g_HttpVersion.back();
-        }
-        return g_HttpVersion[idx];
+        return std::string(http_version_to_string_view(version));
     }
 
     HttpVersion string_to_http_version(std::string_view str)
     {
-        for (int i = 0; i < g_HttpVersion.size(); ++i) {
-            if (str == g_HttpVersion[i]) {
-                return static_cast<HttpVersion>(i);
+        if (str.size() == 8 && str[0] == 'H' && str[1] == 'T' && str[2] == 'T' &&
+            str[3] == 'P' && str[4] == '/' && str[6] == '.') {
+            if (str[5] == '1') {
+                if (str[7] == '1') return HttpVersion::HttpVersion_1_1;
+                if (str[7] == '0') return HttpVersion::HttpVersion_1_0;
+            } else if (str[5] == '2' && str[7] == '0') {
+                return HttpVersion::HttpVersion_2_0;
+            } else if (str[5] == '3' && str[7] == '0') {
+                return HttpVersion::HttpVersion_3_0;
             }
         }
         return HttpVersion::HttpVersion_Unknown;
     }
 
+    std::string_view http_method_to_string_view(HttpMethod method) noexcept
+    {
+        const int idx = static_cast<int>(method);
+        if (idx < 0 || idx >= static_cast<int>(kHttpMethodNames.size())) {
+            return kHttpMethodNames.back();
+        }
+        return kHttpMethodNames[static_cast<size_t>(idx)];
+    }
+
     std::string http_method_to_string(HttpMethod method)
     {
-        int idx = static_cast<int>(method);
-        if (idx < 0 || idx >= static_cast<int>(g_HttpMethods.size())) {
-            return g_HttpMethods.back();
-        }
-        return g_HttpMethods[idx];
+        return std::string(http_method_to_string_view(method));
     }
 
     HttpMethod string_to_http_method(std::string_view str)
     {
-        for (int i = 0; i < g_HttpMethods.size(); ++i) {
-            if (str == g_HttpMethods[i]) {
-                return static_cast<HttpMethod>(i);
-            }
+        switch (str.size()) {
+        case 3:
+            if (str == "GET") return HttpMethod::GET;
+            if (str == "PUT") return HttpMethod::PUT;
+            if (str == "PRI") return HttpMethod::PRI;
+            break;
+        case 4:
+            if (str == "POST") return HttpMethod::POST;
+            if (str == "HEAD") return HttpMethod::HEAD;
+            break;
+        case 5:
+            if (str == "PATCH") return HttpMethod::PATCH;
+            if (str == "TRACE") return HttpMethod::TRACE;
+            break;
+        case 6:
+            if (str == "DELETE") return HttpMethod::DELETE;
+            break;
+        case 7:
+            if (str == "OPTIONS") return HttpMethod::OPTIONS;
+            if (str == "CONNECT") return HttpMethod::CONNECT;
+            break;
+        default:
+            break;
         }
         return HttpMethod::UNKNOWN;
     }
 
-    std::string http_status_code_to_string(HttpStatusCode code)
+    std::string_view http_status_code_to_string_view(HttpStatusCode code) noexcept
     {
         switch (code)
         {
@@ -187,7 +224,11 @@ namespace galay::http
         case HttpStatusCode::InternalServerError_500:
             return "Internal Server Error";
         }
-        return "";
+    }
+
+    std::string http_status_code_to_string(HttpStatusCode code)
+    {
+        return std::string(http_status_code_to_string_view(code));
     }
 
     std::unordered_map<std::string, std::string> MimeType::mimeTypeMap = {

@@ -35,29 +35,28 @@ TaskRef make_task_ref() {
 bool run_scenario() {
     constexpr size_t kRemainingCapacity = 4;
     constexpr size_t kExtraInjected = 3;
-    constexpr size_t kRingCapacity = LocalReadyStack::kCapacity;
+    constexpr size_t kRingCapacity = 256;
 
-    IOReadyQueue single_item_worker;
-    if (!single_item_worker.local_stack.push_back(make_task_ref())) {
+    IOReadyQueue single_item_worker(GALAY_SCHEDULER_BATCH_SIZE, 8, 8, kRingCapacity);
+    if (!single_item_worker.local_ring.push_back(make_task_ref())) {
         std::cerr << "[T97] failed to enqueue single-item ring probe\n";
         return false;
     }
     TaskRef single_popped;
-    if (!single_item_worker.local_stack.pop_back(single_popped)) {
+    if (!single_item_worker.local_ring.pop_front(single_popped)) {
         std::cerr << "[T97] failed to pop single-item ring probe\n";
         return false;
     }
-    if (!single_item_worker.local_stack.empty()) {
-        std::cerr << "[T97] ring should be empty after single-item pop_back\n";
+    if (!single_item_worker.local_ring.empty()) {
+        std::cerr << "[T97] ring should be empty after single-item pop_front\n";
         return false;
     }
 
-    IOReadyQueue worker;
-    worker.resize_inject_buffer(8);
+    IOReadyQueue worker(8, 8, 8, kRingCapacity);
 
     const size_t fill_count = kRingCapacity - kRemainingCapacity;
     for (size_t i = 0; i < fill_count; ++i) {
-        if (!worker.local_stack.push_back(make_task_ref())) {
+        if (!worker.local_ring.push_back(make_task_ref())) {
             std::cerr << "[T97] failed to fill ring (index=" << i << ")\n";
             return false;
         }
@@ -92,7 +91,7 @@ bool run_scenario() {
 
     for (size_t i = 0; i < kRemainingCapacity; ++i) {
         TaskRef popped;
-        if (!worker.local_stack.pop_back(popped)) {
+        if (!worker.local_ring.pop_front(popped)) {
             std::cerr << "[T97] failed to free ring slot " << i << "\n";
             return false;
         }
@@ -145,7 +144,7 @@ bool run_resume_admission_scenario() {
 
     size_t popped = 0;
     TaskRef task;
-    while (worker.local_stack.pop_back(task)) {
+    while (worker.local_ring.pop_front(task)) {
         ++popped;
         task = TaskRef{};
     }
@@ -184,7 +183,7 @@ bool run_resume_fifo_scenario() {
 
     for (size_t i = 0; i < expected.size(); ++i) {
         TaskRef popped;
-        if (!worker.local_stack.pop_back(popped) ||
+        if (!worker.local_ring.pop_front(popped) ||
             popped.state() != expected[i]) {
             std::cerr << "[T97] resume order mismatch at index " << i << "\n";
             return false;
@@ -198,9 +197,9 @@ bool run_resume_fifo_scenario() {
 }
 
 bool run_resume_batched_fifo_scenario() {
-    constexpr size_t capacity = LocalReadyStack::kCapacity;
+    constexpr size_t capacity = 256;
     std::array<TaskRef, capacity + 17> tasks;
-    IOReadyQueue worker;
+    IOReadyQueue worker(GALAY_SCHEDULER_BATCH_SIZE, 8, 8, capacity);
     for (TaskRef& task : tasks) {
         task = make_task_ref();
         if (!worker.schedule_resume(task).has_value()) { return false; }
@@ -215,7 +214,7 @@ bool run_resume_batched_fifo_scenario() {
         }
         for (size_t i = 0; i < expected; ++i) {
             TaskRef popped;
-            if (!worker.local_stack.pop_back(popped) ||
+            if (!worker.local_ring.pop_front(popped) ||
                 popped.state() != tasks[offset + i].state() ||
                 !detail::resume_task_state(popped.state())) {
                 std::cerr << "[T97] partial resume batch FIFO mismatch\n";
@@ -223,7 +222,7 @@ bool run_resume_batched_fifo_scenario() {
             }
         }
         offset += expected;
-        if (!worker.local_stack.empty() ||
+        if (!worker.local_ring.empty() ||
             worker.injected_outstanding.load() != tasks.size() - offset) { return false; }
     }
     for (const TaskRef& task : tasks) {
@@ -261,7 +260,7 @@ bool run_resume_admission_lifecycle_scenario() {
     }
 
     TaskRef task;
-    if (!worker.local_stack.pop_back(task) || !task.is_valid() ||
+    if (!worker.local_ring.pop_front(task) || !task.is_valid() ||
         !detail::resume_task_state(task.state())) {
         std::cerr << "[T97] stopped worker failed to run accepted resume task\n";
         return false;
@@ -275,17 +274,8 @@ bool run_resume_admission_lifecycle_scenario() {
 }
 
 bool run_resume_fairness_scenario() {
-    constexpr size_t kRingCapacity = LocalReadyStack::kCapacity;
     constexpr size_t kAttempts = 8;
-    IOReadyQueue worker;
-    worker.resize_inject_buffer(8);
-
-    for (size_t i = 0; i + 1 < kRingCapacity; ++i) {
-        if (!worker.local_stack.push_back(make_task_ref())) {
-            std::cerr << "[T97] failed to fill fairness ring at " << i << "\n";
-            return false;
-        }
-    }
+    IOReadyQueue worker(8, 8, 8, 1);
 
     TaskRef resume_task = make_task_ref();
     const auto resume_admitted = worker.schedule_resume(resume_task);
@@ -306,7 +296,7 @@ bool run_resume_fairness_scenario() {
             return false;
         }
         TaskRef popped;
-        if (!worker.local_stack.pop_back(popped) || !popped.is_valid()) {
+        if (!worker.local_ring.pop_front(popped) || !popped.is_valid()) {
             std::cerr << "[T97] fairness probe failed to pop drained task\n";
             return false;
         }
@@ -521,8 +511,8 @@ bool run_resume_queue_ownership_scenario() {
 
 
 bool run_mixed_drain_accounting_scenario() {
-    IOReadyQueue worker;
-    worker.resize_inject_buffer(8);
+    constexpr size_t kSlots = 8;
+    IOReadyQueue worker(8, 8, 8, kSlots);
     std::array<TaskRef, 32> normal;
     std::array<TaskRef, 17> resumes;
     for (auto& task : normal) { task = make_task_ref(); }
@@ -535,10 +525,6 @@ bool run_mixed_drain_accounting_scenario() {
         const auto accepted = worker.schedule_resume(task);
         if (!accepted.has_value() || *accepted) { return false; }
     }
-    constexpr size_t kSlots = 7;
-    for (size_t i = kSlots; i < LocalReadyStack::kCapacity; ++i) {
-        if (!worker.local_stack.push_back(make_task_ref())) { return false; }
-    }
     size_t normal_seen = 0;
     size_t resume_seen = 0;
     while (worker.has_pending_injected()) {
@@ -548,7 +534,7 @@ bool run_mixed_drain_accounting_scenario() {
             worker.injected_outstanding.load() != before - drained) { return false; }
         for (size_t i = 0; i < drained; ++i) {
             TaskRef task;
-            if (!worker.local_stack.pop_back(task)) { return false; }
+            if (!worker.local_ring.pop_front(task)) { return false; }
             if (task.state()->m_resume_queue_claimed.load()) {
                 if (resume_seen >= resumes.size() ||
                     task.state() != resumes[resume_seen++].state() ||
@@ -611,7 +597,7 @@ bool run_mixed_drain_concurrent_scenario() {
             const size_t drained = worker.drain_injected();
             size_t popped = 0;
             TaskRef task;
-            while (worker.local_stack.pop_back(task)) {
+            while (worker.local_ring.pop_front(task)) {
                 const bool resume = task.state()->m_resume_queue_claimed.load();
                 ++consumed[resume ? 1 : 0];
                 if (resume && !detail::resume_task_state(task.state())) { valid = false; }
@@ -759,7 +745,7 @@ bool run_resume_duplicate_pending_scenario() {
     }
     if (worker.drain_injected() != 1 || worker.injected_outstanding.load() != 0) { return false; }
     TaskRef popped;
-    if (!worker.local_stack.pop_back(popped) || popped.state() != task.state() ||
+    if (!worker.local_ring.pop_front(popped) || popped.state() != task.state() ||
         worker.schedule_resume(task).has_value() || worker.injected_outstanding.load() != 0 ||
         !detail::resume_task_state(popped.state())) { return false; }
     popped = TaskRef{};

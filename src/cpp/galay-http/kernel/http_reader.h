@@ -274,8 +274,6 @@ struct HttpRequestReadState {
             return false;
         }
 
-        auto& header = m_request->header();
-        const std::string host = header.header_pairs().get_value("host");
         return true;
     }
 
@@ -942,7 +940,7 @@ public:
             }
 
             template <typename Promise>
-            bool await_suspend(std::coroutine_handle<Promise> handle) {
+            std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept {
                 return m_awaiter.await_suspend(handle);
             }
 
@@ -1217,8 +1215,6 @@ private:
                 }
                 state->on_bytes_received(recv_result.value());
             }
-
-            co_yield true;
         }
     }
 

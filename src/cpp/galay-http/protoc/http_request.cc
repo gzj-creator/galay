@@ -1,8 +1,10 @@
 #include "http_request.h"
 #include "http_chunk.h"
+#include "http_fast.h"
 #include "parse_utils.h"
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <string_view>
 
 namespace galay::http
@@ -46,12 +48,6 @@ namespace galay::http
         copy.m_headerLength = m_headerLength;
         copy.m_chunkParser = m_chunkParser.clone();
         copy.m_routeParams = m_routeParams.clone();
-        if (m_routeParamMapCache.has_value()) {
-            auto& cache = copy.m_routeParamMapCache.emplace(*m_routeParamMapCache);
-            if (cache.size() != m_routeParamMapCache->size()) {
-                copy.m_routeParamMapCache.reset();
-            }
-        }
         copy.m_headerParsed = m_headerParsed;
         return copy;
     }
@@ -265,47 +261,80 @@ namespace galay::http
         m_headerParsed = false;
         m_chunkParser.reset();
         m_routeParams.clear();
-        m_routeParamMapCache.reset();
+    }
+
+    void HttpRequest::populate_from_view(const HttpRequestView& view, const RouteParamsView& params)
+    {
+        reset();
+        m_header.method() = view.method();
+        m_header.version() = view.version();
+        const std::string_view path = view.path();
+        m_header.uri().assign(path.data(), path.size());
+        if (!view.raw_query().empty()) {
+            for (const auto& [k, v] : view.query()) {
+                (void)m_header.args().emplace(k, v);
+            }
+        }
+        auto& pairs = m_header.header_pairs();
+        const auto& headers_view = view.headers();
+        for (size_t i = 0; i < headers_view.size(); ++i) {
+            const auto& [k, v] = headers_view.at(i);
+            if (view.is_chunked() && fast_detail::equals_lower_literal(k, "transfer-encoding")) {
+                continue;
+            }
+            if (const auto* existing = pairs.get_value_ptr(k); existing != nullptr &&
+                fast_detail::match_common_header_icase(k) == CommonHeaderIndex::NotCommon) {
+                std::string merged;
+                merged.reserve(existing->size() + 2 + v.size());
+                merged.append(*existing);
+                merged.append(", ", 2);
+                merged.append(v.data(), v.size());
+                (void)pairs.add_header_pair(k, merged);
+            } else {
+                (void)pairs.add_header_pair(k, v);
+            }
+        }
+        const std::string_view body_sv = view.body();
+        if (!body_sv.empty()) {
+            m_body.assign(body_sv.data(), body_sv.size());
+        }
+        if (view.is_chunked()) {
+            char len_buf[32];
+            const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), m_body.size());
+            if (ec == std::errc{}) {
+                (void)pairs.add_header_pair("content-length",
+                                            std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
+            }
+        }
+        m_contentLength = m_body.size();
+        m_bodyParsed = m_contentLength;
+        m_headerLength = view.header_length();
+        m_headerParsed = true;
+        m_header.m_parseState = RequestParseState::Done;
+        for (size_t i = 0; i < params.size(); ++i) {
+            const auto& [k, v] = params.at(i);
+            (void)m_routeParams.emplace(k, v);
+        }
     }
 
     // ==================== 路由参数方法实现 ====================
-    void HttpRequest::set_route_params(std::map<std::string, std::string>&& params)
-    {
-        RouteParams compact;
-        for (const auto& [name, value] : params) {
-            const bool inserted = compact.emplace(name, value);
-            if (!inserted) {
-                compact.clear();
-                break;
-            }
-        }
-        m_routeParams = std::move(compact);
-        m_routeParamMapCache.reset();
-    }
-
     void HttpRequest::set_route_params(RouteParams&& params)
     {
         m_routeParams = std::move(params);
-        m_routeParamMapCache.reset();
     }
 
-    const std::map<std::string, std::string>& HttpRequest::route_params() const
+    const RouteParams& HttpRequest::route_params() const noexcept
     {
-        if (!m_routeParamMapCache.has_value()) {
-            auto materialized = m_routeParams.to_map();
-            auto& cache = m_routeParamMapCache.emplace(std::move(materialized));
-            return cache;
-        }
-        return *m_routeParamMapCache;
+        return m_routeParams;
     }
 
-    std::string HttpRequest::get_route_param(const std::string& name, const std::string& defaultValue) const
+    std::string HttpRequest::get_route_param(std::string_view name, std::string_view defaultValue) const
     {
         const std::string* value = m_routeParams.find(name);
-        return value != nullptr ? *value : defaultValue;
+        return value != nullptr ? *value : std::string(defaultValue);
     }
 
-    bool HttpRequest::has_route_param(const std::string& name) const
+    bool HttpRequest::has_route_param(std::string_view name) const
     {
         return m_routeParams.contains(name);
     }

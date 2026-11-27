@@ -39,23 +39,45 @@ inline uint8_t simple_event_mask(IOEventType type) {
 
 }  // namespace
 
+KqueueReactor::RegistrationEntry* KqueueReactor::find_entry(int fd) noexcept {
+    if (fd < 0) {
+        return nullptr;
+    }
+    const size_t chunk = static_cast<size_t>(fd) >> kFdChunkShift;
+    if (chunk >= m_fd_chunks.size() || !m_fd_chunks[chunk]) {
+        return nullptr;
+    }
+    return &(*m_fd_chunks[chunk])[static_cast<size_t>(fd) & kFdChunkMask];
+}
+
+KqueueReactor::RegistrationEntry* KqueueReactor::ensure_entry(int fd) {
+    if (fd < 0) {
+        return nullptr;
+    }
+    const size_t chunk = static_cast<size_t>(fd) >> kFdChunkShift;
+    if (chunk >= m_fd_chunks.size()) {
+        m_fd_chunks.resize(chunk + 1);
+    }
+    if (!m_fd_chunks[chunk]) {
+        m_fd_chunks[chunk] = std::make_unique<std::array<RegistrationEntry, kFdChunkSize>>();
+    }
+    return &(*m_fd_chunks[chunk])[static_cast<size_t>(fd) & kFdChunkMask];
+}
+
 KqueueReactor::RegistrationEntry* KqueueReactor::registration_entry_for_controller(IOController* controller) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return nullptr;
     }
 
-    const int fd = controller->m_handle.fd;
-    auto it = m_registration_entries.find(fd);
-    if (it == m_registration_entries.end()) {
-        auto entry = std::make_unique<RegistrationEntry>();
-        auto* raw = entry.get();
-        controller->bind_registration_owner_slot(&raw->controller);
-        m_registration_entries.emplace(fd, std::move(entry));
-        return raw;
+    auto* entry = ensure_entry(controller->m_handle.fd);
+    if (entry == nullptr) {
+        return nullptr;
     }
-
-    controller->bind_registration_owner_slot(&it->second->controller);
-    return it->second.get();
+    if (entry->controller != controller) {
+        entry->generation = entry->generation == UINT32_MAX ? 1u : (entry->generation + 1u);
+    }
+    controller->bind_registration_owner_slot(&entry->controller);
+    return entry;
 }
 
 void KqueueReactor::retire_registration_entry(IOController* controller) {
@@ -63,18 +85,13 @@ void KqueueReactor::retire_registration_entry(IOController* controller) {
         return;
     }
 
-    const int fd = controller->m_handle.fd;
-    auto it = m_registration_entries.find(fd);
-    if (it == m_registration_entries.end()) {
-        return;
-    }
-    if (it->second->controller != controller) {
+    auto* entry = find_entry(controller->m_handle.fd);
+    if (entry == nullptr || entry->controller != controller) {
         return;
     }
 
     controller->release_registration_owner_slot();
-    m_retired_entries.push_back(std::move(it->second));
-    m_registration_entries.erase(it);
+    entry->generation = entry->generation == UINT32_MAX ? 1u : (entry->generation + 1u);
 }
 
 KqueueReactor::KqueueReactor(int max_events, std::atomic<uint64_t>& last_error_code)
@@ -116,10 +133,14 @@ std::expected<void, IOError> KqueueReactor::start()
 }
 
 KqueueReactor::~KqueueReactor() {
-    for (auto& [fd, entry] : m_registration_entries) {
-        (void)fd;
-        if (entry && entry->controller) {
-            entry->controller->release_registration_owner_slot();
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
+            continue;
+        }
+        for (auto& entry : *chunk) {
+            if (entry.controller != nullptr) {
+                entry.controller->release_registration_owner_slot();
+            }
         }
     }
     if (m_kqueue_fd != -1) {
@@ -184,7 +205,7 @@ int KqueueReactor::update_simple_interest(IOController* controller,
                flags,
                0,
                0,
-               desired ? entry : nullptr);
+               desired ? encode_event_token(controller->m_handle.fd, entry->generation) : nullptr);
         m_pending_changes.push_back(change);
     }
     controller->m_simple_armed_mask = new_simple;
@@ -233,34 +254,38 @@ int KqueueReactor::add_accept(IOController* controller) {
     if (awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
-    auto* entry = registration_entry_for_controller(controller);
-    if (entry == nullptr) return -1;
-    struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, entry);
-    return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+    // 持久挂载 EVFILT_READ | EV_CLEAR，避免每次 accept 往返 EV_ADD / EV_DELETE 系统调用。
+    return update_simple_interest(controller, IOController::READ, true);
 }
 
 void KqueueReactor::stop_accepts()
 {
     m_accept_stopping = true;
     std::vector<Waker> pending;
-    for (const auto& [fd, entry] : m_registration_entries) {
-        (void)fd;
-        auto* controller = entry ? entry->controller : nullptr;
-        if (controller == nullptr || (static_cast<uint32_t>(controller->m_type) & ACCEPT) == 0) {
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
             continue;
         }
-        if (auto* awaitable = controller->get_awaitable<AcceptAwaitable>(); awaitable != nullptr) {
-            awaitable->m_result = std::unexpected(IOError(kClosed, 0));
-            awaitable->cancel_bound_timeout_timer();
-            controller->remove_awaitable(ACCEPT);
-            delete_one_shot_registration(controller->m_handle.fd, EVFILT_READ);
-            awaitable->m_controller = nullptr;
-            if (controller->m_type == IOEventType::INVALID &&
-                (controller->m_simple_armed_mask | controller->m_sequence_armed_mask) == 0) {
-                controller->release_registration_owner_slot();
+        for (auto& entry : *chunk) {
+            auto* controller = entry.controller;
+            if (controller == nullptr || (static_cast<uint32_t>(controller->m_type) & ACCEPT) == 0) {
+                continue;
             }
-            pending.push_back(std::move(awaitable->m_waker));
+            if (auto* awaitable = controller->get_awaitable<AcceptAwaitable>(); awaitable != nullptr) {
+                awaitable->m_result = std::unexpected(IOError(kClosed, 0));
+                awaitable->cancel_bound_timeout_timer();
+                controller->remove_awaitable(ACCEPT);
+                discard_pending_changes(controller);
+                controller->m_simple_armed_mask = static_cast<uint8_t>(
+                    controller->m_simple_armed_mask & ~detail::sequence_slot_mask(IOController::READ));
+                delete_one_shot_registration(controller->m_handle.fd, EVFILT_READ);
+                awaitable->m_controller = nullptr;
+                if (controller->m_type == IOEventType::INVALID &&
+                    (controller->m_simple_armed_mask | controller->m_sequence_armed_mask) == 0) {
+                    retire_registration_entry(controller);
+                }
+                pending.push_back(std::move(awaitable->m_waker));
+            }
         }
     }
 
@@ -279,7 +304,8 @@ int KqueueReactor::add_connect(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -387,7 +413,8 @@ int KqueueReactor::add_file_read(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -400,7 +427,8 @@ int KqueueReactor::add_file_write(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -413,7 +441,8 @@ int KqueueReactor::add_recv_from(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -426,7 +455,8 @@ int KqueueReactor::add_send_to(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -445,7 +475,8 @@ int KqueueReactor::add_file_watch(IOController* controller) {
     if (events & static_cast<uint32_t>(FileWatchEvent::Modify)) fflags |= NOTE_EXTEND;
 
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -458,7 +489,8 @@ int KqueueReactor::add_send_file(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0, entry);
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
+           encode_event_token(controller->m_handle.fd, entry->generation));
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -527,10 +559,11 @@ int KqueueReactor::flush_pending_changes() {
 }
 
 void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_coordinator) {
-    if (flush_pending_changes() < 0) {
-        return;
-    }
-    const int nev = kevent(m_kqueue_fd, nullptr, 0, m_events.data(), m_max_events, &timeout);
+    // 合并 changelist 与 eventlist 为单次 kevent 系统调用，减少内核往返。
+    const struct kevent* changelist = m_pending_changes.empty() ? nullptr : m_pending_changes.data();
+    const int nchanges = static_cast<int>(m_pending_changes.size());
+    const int nev = kevent(m_kqueue_fd, changelist, nchanges,
+                           m_events.data(), m_max_events, &timeout);
     if (nev < 0) {
         if (errno == EINTR) {
             return;
@@ -539,6 +572,7 @@ void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_c
             m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
         return;
     }
+    m_pending_changes.clear();
 
     for (int i = 0; i < nev; ++i) {
         struct kevent& ev = m_events[i];
@@ -547,7 +581,7 @@ void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_c
             continue;
         }
         if (ev.flags & EV_ERROR) {
-            if (ev.data > 0) {
+            if (ev.data > 0 && ev.data != ENOENT) {
                 detail::store_backend_error(
                     m_last_error_code, kNotReady, static_cast<uint32_t>(ev.data));
             }
@@ -561,10 +595,16 @@ void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_c
 }
 
 void KqueueReactor::process_event(struct kevent& ev) {
-    auto* entry = static_cast<RegistrationEntry*>(ev.udata);
-    auto* controller = entry ? entry->controller : nullptr;
+    const uint64_t token = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ev.udata));
+    const int token_fd = static_cast<int>(token & 0xffffffffULL);
+    const uint32_t token_gen = static_cast<uint32_t>(token >> 32);
+    auto* entry = find_entry(token_fd);
+    auto* controller = (entry != nullptr && entry->generation == token_gen)
+        ? entry->controller
+        : nullptr;
     if (!controller || controller->m_type == IOEventType::INVALID ||
         controller->m_handle == GHandle::invalid() ||
+        controller->m_handle.fd != token_fd ||
         static_cast<uintptr_t>(controller->m_handle.fd) != ev.ident) {
         return;
     }
@@ -578,18 +618,10 @@ void KqueueReactor::process_event(struct kevent& ev) {
         }
 
         controller->remove_awaitable(event_type);
-        const auto slot = filter == EVFILT_READ ? IOController::READ : IOController::WRITE;
-        const bool uses_cached_interest =
-            event_type == RECV || event_type == READV ||
+        const bool uses_persistent_interest =
+            event_type == ACCEPT || event_type == RECV || event_type == READV ||
             event_type == SEND || event_type == WRITEV;
-        const bool keep_armed = event_type == RECV || event_type == READV;
-        if (uses_cached_interest && !keep_armed) {
-            const int interest_result = update_simple_interest(controller, slot, false);
-            if (interest_result < 0) {
-                detail::store_backend_error(
-                    m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
-            }
-        } else if (!uses_cached_interest) {
+        if (!uses_persistent_interest) {
             delete_one_shot_registration(controller->m_handle.fd, filter);
         }
 
@@ -769,7 +801,7 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
                flags,
                fflags,
                data,
-               (flags & EV_ADD) != 0 ? entry : nullptr);
+               (flags & EV_ADD) != 0 ? encode_event_token(fd, entry->generation) : nullptr);
     };
 
     if (sequence_mask_uses_slot(to_delete, IOController::READ)) {

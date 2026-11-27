@@ -79,8 +79,8 @@ option(GALAY_INSTALL_CPP23_MODULE_INTERFACES
 
 # 是否将非纯头文件模块构建为共享库；关闭时构建静态库。
 option(GALAY_BUILD_SHARED_LIBS "Build non-header modules as shared libraries" ON)
-# 是否禁用 Linux io_uring；关闭时在可用环境中优先使用 io_uring。
-option(GALAY_DISABLE_IOURING "Disable io_uring and use epoll on Linux" ON)
+# 是否禁用 Linux io_uring；默认关闭，在可用环境中优先使用 io_uring。
+option(GALAY_DISABLE_IOURING "Disable io_uring and use epoll on Linux" OFF)
 
 # 是否构建 tracing 的 spdlog 适配器。
 option(GALAY_TRACING_ENABLE_SPDLOG "Enable the tracing spdlog adapter" OFF)

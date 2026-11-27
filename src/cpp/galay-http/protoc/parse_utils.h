@@ -114,7 +114,7 @@ inline bool header_value_contains_token(std::string_view value, std::string_view
  * @param key 头部键名
  * @return 值指针，不存在时返回 nullptr
  */
-inline const std::string* get_header_value_ptr_loose(const HeaderPair& headers, const std::string& key)
+inline const std::string* get_header_value_ptr_loose(const HeaderPair& headers, std::string_view key)
 {
     return headers.get_value_ptr(key);
 }
@@ -185,33 +185,9 @@ inline std::vector<iovec> slice_iovecs(const std::vector<iovec>& iovecs, size_t 
  * @return 无返回值
  * @details 依次尝试原始键名、全小写、全大写、首字母大写等形式进行移除
  */
-inline void remove_header_pair_loose(HeaderPair& headers, const std::string& key)
+inline void remove_header_pair_loose(HeaderPair& headers, std::string_view key)
 {
-    headers.remove_header_pair(key);
-
-    std::string lower = key;
-    std::transform(lower.begin(), lower.end(), lower.begin(),
-                   [](char c) { return to_lower_ascii_char(c); });
-    if (lower != key) {
-        headers.remove_header_pair(lower);
-    }
-
-    std::string upper = key;
-    std::transform(upper.begin(), upper.end(), upper.begin(),
-                   [](char c) { return to_upper_ascii_char(c); });
-    if (upper != key && upper != lower) {
-        headers.remove_header_pair(upper);
-    }
-
-    std::string canonical = lower;
-    bool word_start = true;
-    for (char& ch : canonical) {
-        ch = word_start ? to_upper_ascii_char(ch) : to_lower_ascii_char(ch);
-        word_start = (ch == '-');
-    }
-    if (canonical != key && canonical != lower && canonical != upper) {
-        headers.remove_header_pair(canonical);
-    }
+    (void)headers.remove_header_pair(key);
 }
 
 } // namespace galay::http::detail

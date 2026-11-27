@@ -325,9 +325,6 @@
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>
 #endif
-#if __has_include(<list>)
-#include <list>
-#endif
 #if __has_include(<memory>)
 #include <memory>
 #endif

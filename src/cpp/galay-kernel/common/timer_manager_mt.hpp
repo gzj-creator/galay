@@ -24,7 +24,6 @@
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <cstddef>
 #include <cstdint>
-#include <list>
 #include <vector>
 #include <chrono>
 #include <atomic>
@@ -33,28 +32,16 @@ namespace galay::kernel
 {
 
 /**
- * @brief 线程安全的多层时间轮定时器管理器
+ * @brief 线程安全的多层侵入式时间轮定时器管理器
  *
  * 使用无锁 MPSC 队列接收定时器，单线程处理时间轮。
- *
- * 线程安全性：
- * - push(): 多线程安全，可从任意线程调用
- * - tick(): 单线程调用，由定时器线程驱动
- * - size()/empty(): 近似值，用于监控
- *
- * 时间轮结构（默认 1ms tick）：
- * - 第1层：256个槽，每槽 1ms，覆盖 0-255ms
- * - 第2层：64个槽，每槽 256ms，覆盖 256ms-16s
- * - 第3层：64个槽，每槽 16s，覆盖 16s-17分钟
- * - 第4层：64个槽，每槽 17分钟，覆盖 17分钟-18小时
- * - 第5层：64个槽，每槽 18小时，覆盖 18小时-48天
  */
 class ThreadSafeTimerManager
     : public detail::TimerWheelGeometry
 {
 public:
     using ptr = std::shared_ptr<ThreadSafeTimerManager>;
-    using TimerList = std::list<Timer::ptr>;
+    using TimerList = detail::IntrusiveTimerList;
     using Wheel = detail::TimerWheelGeometry;
 
     // 时间轮配置
@@ -198,7 +185,10 @@ public:
 
         for (auto* wheel : {&m_wheel1, &m_wheel2, &m_wheel3, &m_wheel4, &m_wheel5}) {
             for (auto& slot : *wheel) {
-                slot.clear();
+                while (Timer* node = slot.pop_front()) {
+                    Timer::ptr self = std::move(node->m_wheel_self);
+                    (void)self;
+                }
             }
         }
 
@@ -273,7 +263,10 @@ public:
         }
     }
 
-    ~ThreadSafeTimerManager() = default;
+    ~ThreadSafeTimerManager()
+    {
+        clear();
+    }
 
 private:
     /**
@@ -352,15 +345,15 @@ private:
     void process_wheel1()
     {
         size_t idx = Wheel::slot_index(0, m_currentTick);
-        auto& slot = m_wheel1[idx];
+        TimerList ready = std::move(m_wheel1[idx]);
 
-        for (auto& timer : slot) {
+        while (Timer* node = ready.pop_front()) {
+            Timer::ptr timer = std::move(node->m_wheel_self);
+            m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
             if (!timer->done() && !timer->cancelled()) {
                 timer->handle_timeout();
             }
-            m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
         }
-        slot.clear();
     }
 
     /**
@@ -399,31 +392,33 @@ private:
     void cascade_slot(TimerList& slot)
     {
         TimerList temp = std::move(slot);
-        slot.clear();
 
-        auto now = std::chrono::steady_clock::now();
-        uint64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-            now.time_since_epoch()).count();
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t nowNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now.time_since_epoch()).count());
 
-        for (auto& timer : temp) {
+        while (Timer* node = temp.pop_front()) {
+            Timer::ptr timer = std::move(node->m_wheel_self);
+
             if (timer->done() || timer->cancelled()) {
                 m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
                 continue;
             }
 
-            uint64_t expireTimeNs = timer->get_expire_time();
+            const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
 
             if (expireTimeNs <= nowNs) {
-                timer->handle_timeout();
                 m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
+                timer->handle_timeout();
                 continue;
             }
 
-            uint64_t remainingNs = expireTimeNs - nowNs;
+            const uint64_t remainingNs = expireTimeNs - nowNs;
             // Preserve the deadline when cascading between wheel levels.
-            uint64_t remainingTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
+            const uint64_t remainingTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
 
-            uint64_t absoluteTick = Wheel::expiry_tick(m_currentTick, remainingTicks);
+            const uint64_t absoluteTick = Wheel::expiry_tick(m_currentTick, remainingTicks);
 
             // 重新分配到合适的层（不增加 wheel_size，因为已经在轮中）
             if (remainingTicks < WHEEL5_SPAN) {
@@ -444,20 +439,24 @@ private:
      * @param timer 要写入的定时器
      * @return 无返回值
      */
-    void insert_timer(size_t layer, uint64_t absolute_tick, Timer::ptr timer)
+    void insert_timer(size_t layer, uint64_t absolute_tick, Timer::ptr timer) noexcept
     {
         const size_t slot = Wheel::slot_index(layer, absolute_tick);
+        TimerList* target = nullptr;
         if (layer == 0) {
-            m_wheel1[slot].push_back(std::move(timer));
+            target = &m_wheel1[slot];
         } else if (layer == 1) {
-            m_wheel2[slot].push_back(std::move(timer));
+            target = &m_wheel2[slot];
         } else if (layer == 2) {
-            m_wheel3[slot].push_back(std::move(timer));
+            target = &m_wheel3[slot];
         } else if (layer == 3) {
-            m_wheel4[slot].push_back(std::move(timer));
+            target = &m_wheel4[slot];
         } else {
-            m_wheel5[slot].push_back(std::move(timer));
+            target = &m_wheel5[slot];
         }
+        Timer* raw = timer.get();
+        raw->m_wheel_self = std::move(timer);
+        target->push_back(raw);
     }
 
     /**

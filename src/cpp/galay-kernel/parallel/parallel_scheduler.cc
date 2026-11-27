@@ -52,7 +52,7 @@ std::expected<void, IOError> ParallelScheduler::start_impl()
     std::promise<void> thread_ready;
     auto ready = thread_ready.get_future();
     m_thread = std::thread([this, thread_ready = std::move(thread_ready)]() mutable {
-        detail::SchedulerThreadScope scheduler_thread_scope;
+        detail::SchedulerThreadScope scheduler_thread_scope(this);
         m_threadId = std::this_thread::get_id();  // 设置调度器线程ID
         m_worker_active.store(true, std::memory_order_release);
         thread_ready.set_value();
@@ -92,7 +92,7 @@ bool ParallelScheduler::schedule_work(ParallelWorkItem work) noexcept
     }
 
     m_submission_count.fetch_add(1, std::memory_order_acq_rel);
-    const bool owner_worker = std::this_thread::get_id() == m_threadId &&
+    const bool owner_worker = detail::current_scheduler() == this &&
         m_worker_active.load(std::memory_order_acquire);
     if (!m_running.load(std::memory_order_acquire) && !owner_worker) {
         m_submission_count.fetch_sub(1, std::memory_order_release);

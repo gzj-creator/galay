@@ -102,7 +102,7 @@ std::optional<MicroMeasurement> measure_io_resume_drain(size_t repetitions) {
         }
         for (size_t i = 0; i < BatchSize; ++i) {
             TaskRef popped;
-            if (!worker.local_stack.pop_back(popped)) {
+            if (!worker.local_ring.pop_front(popped)) {
                 return std::nullopt;
             }
             popped.state()->m_resume_queue_claimed.store(

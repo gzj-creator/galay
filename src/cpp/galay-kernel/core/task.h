@@ -516,36 +516,49 @@ public:
     }
 
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> handle)  ///< 安排子任务执行，并在必要时挂起父任务
+    std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) noexcept  ///< 对称转移进入子任务，或在跨调度器/手动调度器时回退入队
     {
-        TaskRef waitingTask = handle.promise().task_ref_view();
-        // awaiter 已持有子任务；调度器入队时取得自己的引用，无需临时增加引用计数。
+        const TaskRef& waitingTask = handle.promise().task_ref_view();
         const TaskRef& childTask = TaskAccess::task_ref(m_task);
-        if (!childTask.is_valid()) {
-            return false;
-        }
-        if (m_task.done()) {
-            return false;
+        if (!childTask.is_valid() || m_task.done()) {
+            return handle;
         }
 
-        detail::inherit_task_runtime(childTask, detail::task_runtime(waitingTask));
-        auto* scheduler = waitingTask.belong_scheduler();
+        auto* parentState = waitingTask.state();
+        auto* childState = childTask.state();
+        detail::inherit_task_runtime(childState, parentState ? parentState->m_runtime : nullptr);
+        auto* scheduler = parentState ? parentState->m_scheduler : nullptr;
         if (scheduler == nullptr) {
-            detail::store_task_error(childTask, TaskResultError(TaskResultErrorCode::kScheduleFailed));
-            detail::complete_task_state(childTask);
-            return false;
+            detail::store_task_error(childState, TaskResultError(TaskResultErrorCode::kScheduleFailed));
+            detail::complete_task_state(childState);
+            return handle;
         }
-        if (childTask.belong_scheduler() == nullptr) {
-            detail::set_task_scheduler(childTask, scheduler);
+        if (childState->m_scheduler == nullptr) {
+            childState->m_scheduler = scheduler;
         }
-        childTask.state()->m_next = std::move(waitingTask);
+
+        // 同调度器工作线程快速路径：直接 C++20 对称转移（O(1) 栈深度，零队列往返）。
+        if (childState->m_scheduler == scheduler &&
+            detail::current_scheduler() == scheduler &&
+            childState->m_handle != nullptr &&
+            (childState->m_runtime == nullptr || childState->m_runtime == detail::current_runtime())) {
+            childState->m_next = TaskRef(parentState, true);
+            childState->m_symmetric_continuation = true;
+            childState->m_queued.store(false, std::memory_order_relaxed);
+            childState->m_resume_queue_claimed.store(false, std::memory_order_release);
+            return childState->m_handle;
+        }
+
+        // 跨调度器或测试手动调度器路径：保持通过 scheduler 调度器接口分发。
+        childState->m_next = TaskRef(parentState, true);
+        childState->m_symmetric_continuation = false;
         if (!detail::schedule_task_immediately(childTask)) {
-            childTask.state()->m_next = TaskRef{};
-            detail::store_task_error(childTask, TaskResultError(TaskResultErrorCode::kScheduleFailed));
-            detail::complete_task_state(childTask);
-            return false;
+            childState->m_next = TaskRef{};
+            detail::store_task_error(childState, TaskResultError(TaskResultErrorCode::kScheduleFailed));
+            detail::complete_task_state(childState);
+            return handle;
         }
-        return true;
+        return std::noop_coroutine();
     }
 
     std::expected<T, TaskResultError> await_resume()  ///< 返回或消费子任务结果
@@ -692,16 +705,32 @@ public:
         return {};
     }
 
-    /**
-     * @brief 结束时不再二次挂起，由完成逻辑直接清理
-     * @return std::suspend_never 操作结果
-     */
-    std::suspend_never final_suspend() noexcept { return {}; }
+    struct FinalAwaiter
+    {
+        TaskState* state = nullptr;
 
-    void unhandled_exception() noexcept  ///< 捕获协程异常并写入完成态
+        bool await_ready() const noexcept { return false; }
+
+        std::coroutine_handle<> await_suspend(std::coroutine_handle<> self_handle) const noexcept
+        {
+            TaskState* s = state;
+            // 在发布 kDone 和切换父任务前立即销毁自身协程帧，保证回收内存并清零 m_handle。
+            self_handle.destroy();
+            return detail::complete_task_state_and_resume_continuation(s);
+        }
+
+        void await_resume() const noexcept {}
+    };
+
+    /**
+     * @brief 结束时立即销毁自身协程帧并对称转移回等待中的父任务
+     * @return FinalAwaiter 操作结果
+     */
+    FinalAwaiter final_suspend() noexcept { return {m_state}; }
+
+    void unhandled_exception() noexcept  ///< 捕获协程异常并写入完成态（完成发布由 final_suspend 执行）
     {
         detail::store_task_error(m_state, detail::TaskResultError(detail::TaskResultErrorCode::kTaskException));
-        detail::complete_task_state(m_state);
     }
 
     ~TaskPromiseBase() noexcept
@@ -740,14 +769,13 @@ class TaskPromise : public detail::TaskPromiseBase<T, TaskPromise<T>>
 {
 public:
     template <typename U>
-    void return_value(U&& value) noexcept(std::is_nothrow_constructible_v<T, U&&>)  ///< 写入协程返回值并标记完成
+    void return_value(U&& value) noexcept(std::is_nothrow_constructible_v<T, U&&>)  ///< 写入协程返回值（完成发布由 final_suspend 执行）
     {
         auto* state = this->task_state();
         if (!detail::store_task_result<T>(state, std::forward<U>(value))) {
             detail::store_task_error(state,
                                      detail::TaskResultError(detail::TaskResultErrorCode::kInvalidState));
         }
-        detail::complete_task_state(state);
     }
 };
 
@@ -759,9 +787,8 @@ template <>
 class TaskPromise<void> : public detail::TaskPromiseBase<void, TaskPromise<void>>
 {
 public:
-    void return_void() noexcept  ///< 标记 `void` 协程成功完成
+    void return_void() noexcept  ///< 完成发布由 final_suspend 统一执行
     {
-        detail::complete_task_state(this->task_state());
     }
 };
 

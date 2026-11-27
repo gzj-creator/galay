@@ -300,9 +300,15 @@ private:
      */
     void ensure_wake_read_armed();
 
+    /**
+     * @brief 获取空闲 SQE；当提交环暂时写满时先刷新一次批量提交再重试。
+     * @return 可用 SQE 指针；提交失败或仍无空槽时返回 nullptr
+     */
+    struct io_uring_sqe* acquire_sqe() noexcept;
+
     static constexpr uint16_t kRecvBufferGroup = 0;  ///< provided buffer ring 使用的固定 buffer group id
-    static constexpr uint16_t kRecvBufferCount = 256;  ///< provided buffer ring 中预留的 buffer 数量
-    static constexpr size_t kRecvBufferSize = 8192;  ///< 单个 provided buffer 的容量
+    static constexpr uint16_t kRecvBufferCount = 1024;  ///< provided buffer ring 中预留的 buffer 数量
+    static constexpr size_t kRecvBufferSize = 4096;  ///< 单个 provided buffer 的容量
     static constexpr uint16_t kRecvFromBufferGroup = 1;  ///< UDP recvmsg 使用的独立 buffer group id
     static constexpr uint16_t kRecvFromBufferCount = 256;  ///< UDP provided buffer ring 的 buffer 数量
     static constexpr size_t kRecvFromBufferSize =

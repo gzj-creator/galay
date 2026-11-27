@@ -285,6 +285,9 @@
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
+#if __has_include(<condition_variable>)
+#include <condition_variable>
+#endif
 #if __has_include(<coroutine>)
 #include <coroutine>
 #endif
@@ -333,6 +336,9 @@
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #endif
+#if __has_include(<initializer_list>)
+#include <initializer_list>
+#endif
 // <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
 #if __has_include(<libaio.h>)
 #include <libaio.h>
@@ -349,9 +355,6 @@
 #endif
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>
-#endif
-#if __has_include(<list>)
-#include <list>
 #endif
 #if __has_include(<map>)
 #include <map>

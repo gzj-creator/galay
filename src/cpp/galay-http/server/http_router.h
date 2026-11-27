@@ -16,20 +16,21 @@
 #include "file_settings.h"
 #include "http_policy.h"
 #include "http_range.h"
+#include "../protoc/http_fast.h"
 #include "../protoc/http_request.h"
 #include "../protoc/http_response.h"
 #include "../protoc/http_base.h"
 #include "../../galay-kernel/core/task.h"
-#include <functional>
-#include <unordered_map>
-#include <string>
-#include <ctime>
-#include <string_view>
-#include <memory>
-#include <vector>
-#include <map>
+#include <array>
 #include <cstdint>
+#include <ctime>
+#include <functional>
+#include <memory>
 #include <optional>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <vector>
 
 namespace galay::http
 {
@@ -49,10 +50,29 @@ using HttpRouteHandler = std::function<Task<void>(HttpConn&, HttpRequest)>;
 
 using HttpResponseResult = std::expected<HttpResponse, HttpError>;
 using HttpRequestHandler = std::function<Task<HttpResponseResult>(HttpRequest)>;
+using HttpFastHandler = std::function<void(const HttpRequestView&, HttpResponseWriter&)>;
+
+struct TransparentStringHash {
+    using is_transparent = void;
+    size_t operator()(std::string_view value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+    size_t operator()(const std::string& value) const noexcept {
+        return std::hash<std::string_view>{}(value);
+    }
+};
+
+struct TransparentStringEqual {
+    using is_transparent = void;
+    bool operator()(std::string_view lhs, std::string_view rhs) const noexcept {
+        return lhs == rhs;
+    }
+};
 
 struct HttpRouteEntry {
     HttpRouteHandler handler;
     HttpRequestHandler request_handler;
+    HttpFastHandler fast_handler;
 };
 
 /**
@@ -75,8 +95,9 @@ struct RouteMatch
     HttpRouteHandler* handler = nullptr; ///< 匹配到的处理器指针
     RouteParams params;  ///< 路径参数，例如 /user/:id 中的 id
     HttpRequestHandler* request_handler = nullptr;
+    HttpFastHandler* fast_handler = nullptr;
 
-    explicit operator bool() const noexcept { return handler || request_handler; }
+    explicit operator bool() const noexcept { return handler || request_handler || fast_handler; }
 };
 
 /**
@@ -84,12 +105,16 @@ struct RouteMatch
  */
 struct RouteTrieNode
 {
-    std::unordered_map<std::string, std::unique_ptr<RouteTrieNode>> children;  ///< 子节点
+    std::unordered_map<std::string, std::unique_ptr<RouteTrieNode>,
+                       TransparentStringHash, TransparentStringEqual> children; ///< 精确段子节点（透明 string_view 查找零分配）
+    std::unique_ptr<RouteTrieNode> param_child;     ///< 参数子节点（:id）
+    std::unique_ptr<RouteTrieNode> wildcard_child;  ///< 单段通配符子节点（*）
+    std::unique_ptr<RouteTrieNode> greedy_child;    ///< 贪婪通配符子节点（**）
     HttpRouteEntry handlers;
-    std::vector<std::string> paramNames;                                        ///< 该路由的参数名序列（仅isEnd节点）
-    bool isEnd = false;                                                         ///< 是否为路径终点
-    bool isParam = false;                                                       ///< 是否为参数节点（:id）
-    bool isWildcard = false;                                                    ///< 是否为通配符节点（*）
+    std::vector<std::string> paramNames;            ///< 该路由的参数名序列（仅isEnd节点）
+    bool isEnd = false;                             ///< 是否为路径终点
+    bool isParam = false;                           ///< 是否为参数节点（:id）
+    bool isWildcard = false;                        ///< 是否为通配符节点（*）
 };
 
 /**
@@ -149,10 +174,25 @@ public:
     // Request handlers return an owned response; the protocol server performs I/O.
     template<HttpMethod... Methods>
     void add_request_handler(const std::string& path, HttpRequestHandler handler) {
-        (add_route(Methods, path, HttpRouteEntry{{}, handler}), ...);
+        (add_route(Methods, path, HttpRouteEntry{{}, handler, {}}), ...);
+    }
+
+    /**
+     * @brief 注册同步零协程快速处理器（直接在连接循环内执行，零堆分配、支持 pipelining 批量写）
+     */
+    template<HttpMethod... Methods>
+    void add_fast_handler(const std::string& path, HttpFastHandler handler) {
+        (add_route(Methods, path, HttpRouteEntry{{}, {}, handler}), ...);
     }
 
     bool has_connection_handlers() const;
+
+    /**
+     * @brief 零分配路由匹配（热路径专用，直接填充 RouteParamsView 并返回路由条目指针）
+     */
+    HttpRouteEntry* find_handler_view(HttpMethod method,
+                                      std::string_view path,
+                                      RouteParamsView& params_out) noexcept;
 
     /**
      * @brief 查找路由处理器
@@ -160,7 +200,7 @@ public:
      * @param path 请求路径
      * @return RouteMatch 匹配结果，包含处理器和路径参数
      */
-    RouteMatch find_handler(HttpMethod method, const std::string& path);
+    RouteMatch find_handler(HttpMethod method, std::string_view path);
 
     /**
      * @brief 移除路由处理器
@@ -333,15 +373,23 @@ private:
      * @param params 输出参数：提取的路径参数
      * @return 处理函数指针，未找到返回nullptr
      */
+    static constexpr size_t kMaxStackRouteParams = 16;
+
     HttpRouteEntry* search_route_path(RouteTrieNode* root,
                                       std::string_view path,
                                       RouteParams& params);
 
+    HttpRouteEntry* search_route_path_view(RouteTrieNode* root,
+                                           std::string_view path,
+                                           RouteParamsView& params) noexcept;
+
+    template<typename ParamsTarget>
     HttpRouteEntry* search_route_path_recursive(RouteTrieNode* node,
-                                               std::string_view path,
-                                               size_t offset,
-                                               std::vector<std::string_view>& paramValues,
-                                               RouteParams& params);
+                                                std::string_view path,
+                                                size_t offset,
+                                                std::array<std::string_view, kMaxStackRouteParams>& paramValues,
+                                                size_t paramDepth,
+                                                ParamsTarget& params);
 
     /**
      * @brief 创建静态文件服务处理器（动态查找）
@@ -457,13 +505,19 @@ private:
                                          const StaticFileSetting& config);
 
 private:
-    // 精确匹配路由表：HttpMethod -> (path -> handler)
-    // 使用 unordered_map 实现 O(1) 查找
-    std::unordered_map<HttpMethod, std::unordered_map<std::string, HttpRouteEntry>> m_exactRoutes;
+    using ExactRouteMap = std::unordered_map<std::string, HttpRouteEntry,
+                                             TransparentStringHash, TransparentStringEqual>;
 
-    // 模糊匹配路由树：HttpMethod -> Trie树根节点
-    // 使用 Trie树 实现 O(k) 查找（k为路径段数）
-    std::unordered_map<HttpMethod, std::unique_ptr<RouteTrieNode>> m_fuzzyRoutes;
+    static size_t method_index(HttpMethod method) noexcept {
+        const size_t idx = static_cast<size_t>(method);
+        return idx < kHttpMethodCount ? idx : (kHttpMethodCount - 1);
+    }
+
+    // 精确匹配路由表：按 HttpMethod 直接数组索引，内部使用透明 string_view 哈希查找（零分配）
+    std::array<ExactRouteMap, kHttpMethodCount> m_exactRoutes;
+
+    // 模糊匹配路由树：按 HttpMethod 直接数组索引
+    std::array<std::unique_ptr<RouteTrieNode>, kHttpMethodCount> m_fuzzyRoutes;
 
     // 动态挂载的目录映射：路由前缀 -> 文件系统目录路径
     std::unordered_map<std::string, std::string> m_mountedDirs;

@@ -23,6 +23,24 @@
 namespace galay::kernel
 {
 
+class Timer;
+class TimingWheelTimerManager;
+class ThreadSafeTimerManager;
+
+namespace detail
+{
+
+inline uint64_t current_thread_timer_tag() noexcept {
+    static std::atomic<uint64_t> next_tag{1};
+    thread_local const uint64_t tag = next_tag.fetch_add(1, std::memory_order_relaxed);
+    return tag;
+}
+
+struct IntrusiveTimerList;
+using TimerUnlinkFn = void (*)(void* owner, ::galay::kernel::Timer* timer) noexcept;
+
+}  // namespace detail
+
 /**
  * @brief 跟踪定时器生命周期状态的位掩码标志
  */
@@ -35,8 +53,8 @@ enum class TimerFlag : int {
  * @brief galay-kernel 中所有定时器的基类
  *
  * @details 存储相对延迟，并在首次调用 get_expire_time() 时延迟计算
- * 绝对过期时间（steady-clock 纳秒）。支持通过原子标志取消；
- * 派生类重写 handle_timeout() 以实现自定义过期行为。
+ * 绝对过期时间（steady-clock 纳秒）。支持通过原子标志取消，并在 owner
+ * 线程取消时从单线程时间轮中 O(1) 立即摘链，避免已取消定时器滞留。
  */
 class Timer
 {
@@ -58,6 +76,8 @@ public:
         // 过期时间延迟到 get_expire_time() 时计算
         m_expireTime = 0;
     }
+
+    virtual ~Timer() = default;
 
     /**
      * @brief 定时器到期时调用
@@ -83,11 +103,23 @@ public:
      * @brief 取消定时器
      *
      * @return 无返回值
-     * @details 原子地设置 kCancel 标志。定时器管理器在
-     * 调用 handle_timeout() 前检查此标志。
+     * @details 原子地设置 kCancel 标志；若当前线程是所属单线程时间轮的 owner
+     * 线程，立即 O(1) 摘链并释放时间轮持有的共享引用。
      */
-    void cancel() {
-        m_flag.fetch_or(static_cast<int>(TimerFlag::kCancel), std::memory_order_release);
+    void cancel() noexcept {
+        m_flag.fetch_or(static_cast<int>(TimerFlag::kCancel), std::memory_order_acq_rel);
+        unlink_from_wheel_if_owner();
+    }
+
+    /**
+     * @brief 若当前线程是所属单线程时间轮的 owner 线程，立即从时间轮摘链
+     * @return 无返回值
+     */
+    void unlink_from_wheel_if_owner() noexcept {
+        const uint64_t owner_tag = m_wheel_owner_tag.load(std::memory_order_acquire);
+        if (owner_tag != 0 && owner_tag == detail::current_thread_timer_tag()) {
+            m_wheel_unlink(m_wheel_owner, this);
+        }
     }
 
     /**
@@ -117,9 +149,22 @@ public:
         if (m_expireTime == 0) {
             // 第一次调用时计算过期时间
             auto now = std::chrono::steady_clock::now();
-            auto expire_time = now + std::chrono::nanoseconds(m_delay);
-            m_expireTime = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                expire_time.time_since_epoch()).count();
+            const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count());
+            m_expireTime = now_ns + m_delay;
+        }
+        return m_expireTime;
+    }
+
+    /**
+     * @brief 使用调用方已采集的当前时间戳（纳秒）计算并缓存绝对过期时间
+     * @param now_ns steady_clock 纳秒时间戳
+     * @return 绝对过期时间（纳秒）
+     */
+    uint64_t get_expire_time(uint64_t now_ns) const noexcept {
+        if (m_expireTime == 0) {
+            m_expireTime = now_ns + m_delay;
         }
         return m_expireTime;
     }
@@ -128,7 +173,106 @@ protected:
     uint64_t m_delay = 0;                  ///< 相对延迟（纳秒）
     mutable uint64_t m_expireTime = 0;     ///< 绝对过期时间（纳秒，延迟计算）
     std::atomic<int> m_flag{0};
+
+private:
+    friend class TimingWheelTimerManager;
+    friend class ThreadSafeTimerManager;
+    friend struct detail::IntrusiveTimerList;
+
+    Timer* m_wheel_prev = nullptr;
+    Timer* m_wheel_next = nullptr;
+    detail::IntrusiveTimerList* m_wheel_slot = nullptr;
+    void* m_wheel_owner = nullptr;
+    detail::TimerUnlinkFn m_wheel_unlink = nullptr;
+    std::atomic<uint64_t> m_wheel_owner_tag{0};
+    ptr m_wheel_self;
 };
+
+namespace detail
+{
+
+struct IntrusiveTimerList
+{
+    Timer* head = nullptr;
+    Timer* tail = nullptr;
+
+    IntrusiveTimerList() noexcept = default;
+    ~IntrusiveTimerList() = default;
+
+    IntrusiveTimerList(const IntrusiveTimerList&) = delete;
+    IntrusiveTimerList& operator=(const IntrusiveTimerList&) = delete;
+
+    IntrusiveTimerList(IntrusiveTimerList&& other) noexcept
+        : head(other.head)
+        , tail(other.tail)
+    {
+        other.head = nullptr;
+        other.tail = nullptr;
+    }
+
+    IntrusiveTimerList& operator=(IntrusiveTimerList&& other) noexcept
+    {
+        if (this != &other) {
+            head = other.head;
+            tail = other.tail;
+            other.head = nullptr;
+            other.tail = nullptr;
+        }
+        return *this;
+    }
+
+    bool empty() const noexcept { return head == nullptr; }
+
+    void push_back(Timer* node) noexcept
+    {
+        node->m_wheel_prev = tail;
+        node->m_wheel_next = nullptr;
+        node->m_wheel_slot = this;
+        if (tail != nullptr) {
+            tail->m_wheel_next = node;
+        } else {
+            head = node;
+        }
+        tail = node;
+    }
+
+    void unlink(Timer* node) noexcept
+    {
+        if (node->m_wheel_prev != nullptr) {
+            node->m_wheel_prev->m_wheel_next = node->m_wheel_next;
+        } else {
+            head = node->m_wheel_next;
+        }
+        if (node->m_wheel_next != nullptr) {
+            node->m_wheel_next->m_wheel_prev = node->m_wheel_prev;
+        } else {
+            tail = node->m_wheel_prev;
+        }
+        node->m_wheel_prev = nullptr;
+        node->m_wheel_next = nullptr;
+        node->m_wheel_slot = nullptr;
+    }
+
+    Timer* pop_front() noexcept
+    {
+        Timer* node = head;
+        if (node == nullptr) {
+            return nullptr;
+        }
+        head = node->m_wheel_next;
+        if (head != nullptr) {
+            head->m_wheel_prev = nullptr;
+        } else {
+            tail = nullptr;
+        }
+        node->m_wheel_prev = nullptr;
+        node->m_wheel_next = nullptr;
+        node->m_wheel_slot = nullptr;
+        return node;
+    }
+};
+
+}  // namespace detail
 
 /**
  * @brief 回调驱动定时器

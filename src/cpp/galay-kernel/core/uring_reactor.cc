@@ -290,27 +290,34 @@ std::expected<void, IOError> IOUringReactor::start()
         return std::unexpected(IOError(kOpenFailed, static_cast<uint32_t>(errno)));
     }
 
+    // 优先使用 Linux 6.1+ SINGLE_ISSUER | COOP_TASKRUN | DEFER_TASKRUN（零额外 SQPOLL 线程、
+    // 零 IPI、任务工作延迟到 poll 时批量执行）；旧内核按能力优雅降级。
     struct io_uring_params params;
-    std::memset(&params, 0, sizeof(params));
-    params.flags = IORING_SETUP_SQPOLL | IORING_SETUP_COOP_TASKRUN;
-    params.sq_thread_idle = 1000;
-
-    int init_result = io_uring_queue_init_params(m_queue_depth, &m_ring, &params);
-    if (init_result < 0) {
+    int init_result = -EINVAL;
+    const unsigned flag_candidates[] = {
+#if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN,
+#endif
+#if defined(IORING_SETUP_SINGLE_ISSUER)
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
+#endif
+        IORING_SETUP_COOP_TASKRUN,
+        0u,
+    };
+    for (unsigned flags : flag_candidates) {
         std::memset(&params, 0, sizeof(params));
-        params.flags = IORING_SETUP_COOP_TASKRUN;
+        params.flags = flags;
         init_result = io_uring_queue_init_params(m_queue_depth, &m_ring, &params);
-        if (init_result < 0) {
-            std::memset(&params, 0, sizeof(params));
-            init_result = io_uring_queue_init_params(m_queue_depth, &m_ring, &params);
-            if (init_result < 0) {
-                const uint32_t system_code = static_cast<uint32_t>(-init_result);
-                close(m_event_fd);
-                m_event_fd = -1;
-                detail::store_backend_error(m_last_error_code, kOpenFailed, system_code);
-                return std::unexpected(IOError(kOpenFailed, system_code));
-            }
+        if (init_result >= 0) {
+            break;
         }
+    }
+    if (init_result < 0) {
+        const uint32_t system_code = static_cast<uint32_t>(-init_result);
+        close(m_event_fd);
+        m_event_fd = -1;
+        detail::store_backend_error(m_last_error_code, kOpenFailed, system_code);
+        return std::unexpected(IOError(kOpenFailed, system_code));
     }
     m_ring_initialized = true;
 
@@ -383,6 +390,16 @@ void IOUringReactor::notify() {
 
 GHandle IOUringReactor::get_handle() const {
     return {m_event_fd};
+}
+
+struct io_uring_sqe* IOUringReactor::acquire_sqe() noexcept {
+    if (struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring); sqe != nullptr) {
+        return sqe;
+    }
+    if (io_uring_submit(&m_ring) < 0) {
+        return nullptr;
+    }
+    return io_uring_get_sqe(&m_ring);
 }
 
 bool IOUringReactor::should_use_send_zc(size_t length) const noexcept {
@@ -628,7 +645,7 @@ int IOUringReactor::submit_multishot_recv(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -653,7 +670,7 @@ int IOUringReactor::add_send(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -677,7 +694,7 @@ int IOUringReactor::add_readv(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -705,7 +722,7 @@ int IOUringReactor::add_writev(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -1227,7 +1244,7 @@ void IOUringReactor::ensure_wake_read_armed() {
         return;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         return;
     }

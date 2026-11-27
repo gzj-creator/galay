@@ -350,12 +350,14 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                 std::optional<std::string_view> text;
                 if (member.source == ParameterSource::path) {
                     const auto& parameters = request.route_params();
-                    const auto found = parameters.find(member.name);
-                    if (found != parameters.end()) text = found->second;
+                    if (const auto* found = parameters.find(member.name); found != nullptr) {
+                        text = *found;
+                    }
                 } else if (member.source == ParameterSource::query) {
                     const auto& parameters = request.header().args();
-                    const auto found = parameters.find(member.name);
-                    if (found != parameters.end()) text = found->second;
+                    if (const auto* found = parameters.find(member.name); found != nullptr) {
+                        text = *found;
+                    }
                 } else return std::unexpected(binding_detail::invalid("unknown parameter source"));
                 if (auto decoded = member.decode(input, text); !decoded) return std::unexpected(std::move(decoded.error()));
             }

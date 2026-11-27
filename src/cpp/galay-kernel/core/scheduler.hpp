@@ -299,11 +299,12 @@ struct SchedulerTestHooks {
 namespace detail {
 
 bool is_scheduler_thread() noexcept;
+Scheduler* current_scheduler() noexcept;
 
 class SchedulerThreadScope
 {
 public:
-    SchedulerThreadScope() noexcept;
+    explicit SchedulerThreadScope(Scheduler* scheduler = nullptr) noexcept;
     ~SchedulerThreadScope();
 
     SchedulerThreadScope(const SchedulerThreadScope&) = delete;
@@ -311,6 +312,7 @@ public:
 
 private:
     bool m_previous;
+    Scheduler* m_previous_scheduler;
 };
 
 bool schedule_ready_entry_on_scheduler(Scheduler* scheduler, ReadyEntry& entry) noexcept;

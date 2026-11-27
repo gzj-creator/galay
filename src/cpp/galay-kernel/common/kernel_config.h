@@ -65,12 +65,11 @@
  * @def GALAY_KERNEL_TIMER_WHEEL_TICK_NS
  * @brief IOScheduler 时间轮默认 tick 粒度（纳秒）
  *
- * 决定 IO 超时（.timeout()）的触发精度上界：定时器在到期后的下一个
- * tick 边界触发，延迟不超过一个 tick。保持历史 50ms 默认值，避免在
- * 没有基准证据时增加空闲事件循环唤醒频率。
+ * 决定 IO 超时（.timeout()）与本地 sleep() 的触发精度上界：定时器在到期后的
+ * 下一个 tick 边界触发，延迟不超过一个 tick（默认 1ms，覆盖 48 天）。
  */
 #ifndef GALAY_KERNEL_TIMER_WHEEL_TICK_NS
-#define GALAY_KERNEL_TIMER_WHEEL_TICK_NS 50000000ULL
+#define GALAY_KERNEL_TIMER_WHEEL_TICK_NS 1000000ULL
 #endif
 
 /**
@@ -141,7 +140,7 @@
  * @brief 每个调度线程本地 TimeoutTimer 池最多缓存的对象数
  */
 #ifndef GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED
-#define GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED 256
+#define GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED 4096
 #endif
 
 #endif  // GALAY_KERNEL_CONFIG_H

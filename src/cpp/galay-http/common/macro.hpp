@@ -13,12 +13,12 @@
 
 /** @brief Default HTTP receive timeout in milliseconds. */
 #ifndef DEFAULT_HTTP_RECV_TIME_MS
-#define DEFAULT_HTTP_RECV_TIME_MS 5 * 60 * 1000
+#define DEFAULT_HTTP_RECV_TIME_MS (30 * 1000)
 #endif
 
 /** @brief Default HTTP send timeout in milliseconds. */
 #ifndef DEFAULT_HTTP_SEND_TIME_MS
-#define DEFAULT_HTTP_SEND_TIME_MS 5 * 60 * 1000
+#define DEFAULT_HTTP_SEND_TIME_MS (30 * 1000)
 #endif
 
 /** @brief Maximum HTTP header size in bytes. */
@@ -53,7 +53,7 @@
 
 /** @brief Default keep-alive idle timeout in milliseconds. */
 #ifndef DEFAULT_HTTP_KEEPALIVE_TIME_MS
-#define DEFAULT_HTTP_KEEPALIVE_TIME_MS (7500 * 1000)
+#define DEFAULT_HTTP_KEEPALIVE_TIME_MS (60 * 1000)
 #endif
 
 /** @brief HTTP server product name. */

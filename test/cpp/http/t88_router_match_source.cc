@@ -145,8 +145,8 @@ int main()
         return rc;
     }
     if (const int rc = require_contains(*source,
-                                       "std::vector<std::string_view>",
-                                       "HttpRouter fuzzy hot path must store borrowed param segments before materializing params")) {
+                                       "std::array<std::string_view",
+                                       "HttpRouter fuzzy hot path must store borrowed param segments on the stack without heap allocation")) {
         return rc;
     }
     if (const int rc = require_not_contains(*source,

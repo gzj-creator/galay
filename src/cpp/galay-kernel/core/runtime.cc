@@ -188,7 +188,7 @@ void Runtime::create_default_schedulers()
 {
     size_t cpu = get_cpu_count();
     const size_t ioCount = m_config.io_scheduler_count == GALAY_RUNTIME_SCHEDULER_COUNT_AUTO
-        ? cpu * 2
+        ? cpu
         : m_config.io_scheduler_count;
     const size_t parallelCount = m_config.parallel_scheduler_count == GALAY_RUNTIME_SCHEDULER_COUNT_AUTO
         ? cpu

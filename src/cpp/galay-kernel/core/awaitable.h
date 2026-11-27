@@ -47,6 +47,7 @@
 #include <optional>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <sys/socket.h>
 #include <sys/uio.h>
 
@@ -678,6 +679,8 @@ struct RecvIOContext: public IOContextBase {
  * @brief recv 的可等待对象
  */
 struct RecvAwaitable: public RecvIOContext, public TimeoutSupport<RecvAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     RecvAwaitable(IOController* controller, char* buffer, size_t length)
         : RecvIOContext(buffer, length), m_controller(controller) {}
 
@@ -727,6 +730,8 @@ struct SendIOContext: public IOContextBase {
  * @brief send 的可等待对象
  */
 struct SendAwaitable: public SendIOContext, public TimeoutSupport<SendAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     SendAwaitable(IOController* controller, const char* buffer, size_t length)
         : SendIOContext(buffer, length), m_controller(controller) {}
 
@@ -831,6 +836,8 @@ struct VectorIOContext: public IOContextBase {
  * @brief readv 的可等待对象
  */
 struct ReadvAwaitable: public ReadvIOContext, public TimeoutSupport<ReadvAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     ReadvAwaitable(IOController* controller, std::span<const struct iovec> iovecs)
         : ReadvIOContext(iovecs), m_controller(controller) {}
 
@@ -864,6 +871,8 @@ struct ReadvAwaitable: public ReadvIOContext, public TimeoutSupport<ReadvAwaitab
  * @brief writev 的可等待对象
  */
 struct WritevAwaitable: public WritevIOContext, public TimeoutSupport<WritevAwaitable> {
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
     WritevAwaitable(IOController* controller, std::span<const struct iovec> iovecs)
         : WritevIOContext(iovecs), m_controller(controller) {}
 
@@ -2205,11 +2214,6 @@ public:
 
     StateMachineAwaitable(IOController* controller, MachineT machine)
         : SequenceAwaitableBase(controller, detail::resolve_state_machine_owner_domain(machine))
-        , m_recv_context(nullptr, 0)
-        , m_readv_context(std::span<const struct iovec>{})
-        , m_send_context(nullptr, 0)
-        , m_writev_context(std::span<const struct iovec>{})
-        , m_connect_context(Host{})
         , m_machine(std::move(machine)) {}
 
 private:
@@ -2220,11 +2224,6 @@ private:
                           MachineT machine,
                           SequenceOwnerDomain requested_domain)
         : SequenceAwaitableBase(controller, requested_domain)
-        , m_recv_context(nullptr, 0)
-        , m_readv_context(std::span<const struct iovec>{})
-        , m_send_context(nullptr, 0)
-        , m_writev_context(std::span<const struct iovec>{})
-        , m_connect_context(Host{})
         , m_machine(std::move(machine)) {}
 
 public:
@@ -2327,46 +2326,51 @@ public:
             return pump();
         }
         if (m_active_kind == ActiveKind::kRead) {
-            if (!m_recv_context.handle_complete(cqe, handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(cqe, handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_recv_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_read(std::move(io_result));
             return pump();
         }
         if (m_active_kind == ActiveKind::kReadv) {
-            if (!m_readv_context.handle_complete(cqe, handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(cqe, handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_readv_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_read(std::move(io_result));
             return pump();
         }
         if (m_active_kind == ActiveKind::kWrite) {
-            if (!m_send_context.handle_complete(cqe, handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(cqe, handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_send_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_write(std::move(io_result));
             return pump();
         }
         if (m_active_kind == ActiveKind::kWritev) {
-            if (!m_writev_context.handle_complete(cqe, handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(cqe, handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_writev_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_write(std::move(io_result));
             return pump();
         }
         if (m_active_kind == ActiveKind::kConnect) {
-            if (!m_connect_context.handle_complete(cqe, handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(cqe, handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_connect_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             deliver_connect(std::move(io_result));
             return pump();
@@ -2385,46 +2389,51 @@ public:
                 return SequenceProgress::kCompleted;
             }
             if (m_active_kind == ActiveKind::kRead) {
-                if (!m_recv_context.handle_complete(handle)) {
-                    return SequenceProgress::kNeedWait;
+                auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
                 }
-                auto io_result = std::move(m_recv_context.m_result);
+                auto io_result = std::move(ctx->m_result);
                 clear_active_task();
                 m_machine.on_read(std::move(io_result));
                 continue;
             }
             if (m_active_kind == ActiveKind::kReadv) {
-                if (!m_readv_context.handle_complete(handle)) {
-                    return SequenceProgress::kNeedWait;
+                auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
                 }
-                auto io_result = std::move(m_readv_context.m_result);
+                auto io_result = std::move(ctx->m_result);
                 clear_active_task();
                 m_machine.on_read(std::move(io_result));
                 continue;
             }
             if (m_active_kind == ActiveKind::kWrite) {
-                if (!m_send_context.handle_complete(handle)) {
-                    return SequenceProgress::kNeedWait;
+                auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
                 }
-                auto io_result = std::move(m_send_context.m_result);
+                auto io_result = std::move(ctx->m_result);
                 clear_active_task();
                 m_machine.on_write(std::move(io_result));
                 continue;
             }
             if (m_active_kind == ActiveKind::kWritev) {
-                if (!m_writev_context.handle_complete(handle)) {
-                    return SequenceProgress::kNeedWait;
+                auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
                 }
-                auto io_result = std::move(m_writev_context.m_result);
+                auto io_result = std::move(ctx->m_result);
                 clear_active_task();
                 m_machine.on_write(std::move(io_result));
                 continue;
             }
             if (m_active_kind == ActiveKind::kConnect) {
-                if (!m_connect_context.handle_complete(handle)) {
-                    return SequenceProgress::kNeedWait;
+                auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
+                if (!ctx || !ctx->handle_complete(handle)) {
+                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
                 }
-                auto io_result = std::move(m_connect_context.m_result);
+                auto io_result = std::move(ctx->m_result);
                 clear_active_task();
                 deliver_connect(std::move(io_result));
                 continue;
@@ -2442,46 +2451,51 @@ public:
             return prepare_for_submit(handle);
         }
         if (m_active_kind == ActiveKind::kRead) {
-            if (!m_recv_context.handle_complete(handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_recv_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_read(std::move(io_result));
             return prepare_for_submit(handle);
         }
         if (m_active_kind == ActiveKind::kReadv) {
-            if (!m_readv_context.handle_complete(handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_readv_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_read(std::move(io_result));
             return prepare_for_submit(handle);
         }
         if (m_active_kind == ActiveKind::kWrite) {
-            if (!m_send_context.handle_complete(handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_send_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_write(std::move(io_result));
             return prepare_for_submit(handle);
         }
         if (m_active_kind == ActiveKind::kWritev) {
-            if (!m_writev_context.handle_complete(handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_writev_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             m_machine.on_write(std::move(io_result));
             return prepare_for_submit(handle);
         }
         if (m_active_kind == ActiveKind::kConnect) {
-            if (!m_connect_context.handle_complete(handle)) {
-                return SequenceProgress::kNeedWait;
+            auto* ctx = std::get_if<ConnectIOContext>(&m_io_context);
+            if (!ctx || !ctx->handle_complete(handle)) {
+                return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
             }
-            auto io_result = std::move(m_connect_context.m_result);
+            auto io_result = std::move(ctx->m_result);
             clear_active_task();
             deliver_connect(std::move(io_result));
             return prepare_for_submit(handle);
@@ -2529,9 +2543,11 @@ private:
                     m_machine.on_read(std::expected<size_t, IOError>(size_t{0}));
                     continue;
                 }
-                m_recv_context.m_buffer = action.read_buffer;
-                m_recv_context.m_length = action.read_length;
-                m_active_task = IOTask{nullptr, &m_recv_context, RECV};
+                {
+                    auto& ctx = m_io_context.emplace<RecvIOContext>(
+                        action.read_buffer, action.read_length);
+                    m_active_task = IOTask{nullptr, &ctx, RECV};
+                }
                 m_has_active_task = true;
                 m_active_kind = ActiveKind::kRead;
                 return SequenceProgress::kNeedWait;
@@ -2545,11 +2561,11 @@ private:
                     m_machine.on_read(std::expected<size_t, IOError>(size_t{0}));
                     continue;
                 }
-                m_readv_context.m_iovecs = std::span<const struct iovec>(action.iovecs, action.iov_count);
-#ifdef USE_IOURING
-                m_readv_context.init_msghdr();
-#endif
-                m_active_task = IOTask{nullptr, &m_readv_context, READV};
+                {
+                    auto& ctx = m_io_context.emplace<ReadvIOContext>(
+                        std::span<const struct iovec>(action.iovecs, action.iov_count));
+                    m_active_task = IOTask{nullptr, &ctx, READV};
+                }
                 m_has_active_task = true;
                 m_active_kind = ActiveKind::kReadv;
                 return SequenceProgress::kNeedWait;
@@ -2563,9 +2579,11 @@ private:
                     m_machine.on_write(std::expected<size_t, IOError>(size_t{0}));
                     continue;
                 }
-                m_send_context.m_buffer = action.write_buffer;
-                m_send_context.m_length = action.write_length;
-                m_active_task = IOTask{nullptr, &m_send_context, SEND};
+                {
+                    auto& ctx = m_io_context.emplace<SendIOContext>(
+                        action.write_buffer, action.write_length);
+                    m_active_task = IOTask{nullptr, &ctx, SEND};
+                }
                 m_has_active_task = true;
                 m_active_kind = ActiveKind::kWrite;
                 return SequenceProgress::kNeedWait;
@@ -2579,17 +2597,19 @@ private:
                     m_machine.on_write(std::expected<size_t, IOError>(size_t{0}));
                     continue;
                 }
-                m_writev_context.m_iovecs = std::span<const struct iovec>(action.iovecs, action.iov_count);
-#ifdef USE_IOURING
-                m_writev_context.init_msghdr();
-#endif
-                m_active_task = IOTask{nullptr, &m_writev_context, WRITEV};
+                {
+                    auto& ctx = m_io_context.emplace<WritevIOContext>(
+                        std::span<const struct iovec>(action.iovecs, action.iov_count));
+                    m_active_task = IOTask{nullptr, &ctx, WRITEV};
+                }
                 m_has_active_task = true;
                 m_active_kind = ActiveKind::kWritev;
                 return SequenceProgress::kNeedWait;
             case MachineSignal::kWaitConnect:
-                m_connect_context.m_host = action.connect_host;
-                m_active_task = IOTask{nullptr, &m_connect_context, CONNECT};
+                {
+                    auto& ctx = m_io_context.emplace<ConnectIOContext>(action.connect_host);
+                    m_active_task = IOTask{nullptr, &ctx, CONNECT};
+                }
                 m_has_active_task = true;
                 m_active_kind = ActiveKind::kConnect;
                 return SequenceProgress::kNeedWait;
@@ -2661,13 +2681,18 @@ private:
         m_active_task = IOTask{};
         m_has_active_task = false;
         m_active_kind = ActiveKind::kNone;
+        m_io_context.emplace<std::monostate>();
     }
 
-    RecvIOContext m_recv_context;  ///< 复用的 recv 上下文
-    ReadvIOContext m_readv_context;  ///< 复用的 readv 上下文
-    SendIOContext m_send_context;  ///< 复用的 send 上下文
-    WritevIOContext m_writev_context;  ///< 复用的 writev 上下文
-    ConnectIOContext m_connect_context;  ///< 复用的 connect 上下文
+    using ActiveIOContextVariant = std::variant<
+        std::monostate,
+        RecvIOContext,
+        ReadvIOContext,
+        SendIOContext,
+        WritevIOContext,
+        ConnectIOContext>;
+
+    ActiveIOContextVariant m_io_context;  ///< 互斥复用的当前活动 IO 上下文
     MachineT m_machine;  ///< 用户提供的状态机对象
     IOTask m_active_task{};  ///< 当前已激活的 sequence 任务
     std::optional<result_type> m_result;  ///< 状态机成功结果

@@ -29,6 +29,7 @@ namespace
 {
 
 thread_local bool g_is_scheduler_thread = false;
+thread_local Scheduler* g_current_scheduler = nullptr;
 
 } // namespace
 
@@ -37,15 +38,23 @@ bool is_scheduler_thread() noexcept
     return g_is_scheduler_thread;
 }
 
-SchedulerThreadScope::SchedulerThreadScope() noexcept
+Scheduler* current_scheduler() noexcept
+{
+    return g_current_scheduler;
+}
+
+SchedulerThreadScope::SchedulerThreadScope(Scheduler* scheduler) noexcept
     : m_previous(g_is_scheduler_thread)
+    , m_previous_scheduler(g_current_scheduler)
 {
     g_is_scheduler_thread = true;
+    g_current_scheduler = scheduler;
 }
 
 SchedulerThreadScope::~SchedulerThreadScope()
 {
     g_is_scheduler_thread = m_previous;
+    g_current_scheduler = m_previous_scheduler;
 }
 
 bool schedule_ready_entry(ReadyEntry& entry) noexcept

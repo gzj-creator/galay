@@ -29,6 +29,7 @@
 #include "../common/timer_manager_mt.hpp"
 #include <thread>
 #include <atomic>
+#include <condition_variable>
 #include <mutex>
 
 namespace galay::kernel
@@ -124,11 +125,16 @@ private:
     void timer_loop();
 
 private:
+    void wake_if_idle() noexcept;
+
     // Runtime lifecycle calls already join worker threads; serialize only that path.
     std::mutex m_lifecycle_mutex;
     size_t m_users = 0;
     std::thread m_thread;                           ///< 定时轮线程
     ThreadSafeTimerManager m_timerManager;          ///< 线程安全定时轮管理器
+    std::mutex m_wake_mutex;
+    std::condition_variable m_wake_cv;
+    std::atomic<bool> m_idle_sleeping{false};
     std::atomic<bool> m_running{false};             ///< 运行状态
     std::atomic<bool> m_stopFlag{false};            ///< 停止标志
 };

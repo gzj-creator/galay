@@ -16,6 +16,7 @@ export extern "C++" {
 #include "../protoc/http_header.h"
 #include "../protoc/http_request.h"
 #include "../protoc/http_response.h"
+#include "../protoc/http_fast.h"
 
 #include "../client/http_client.h"
 #include "../kernel/http_conn.h"

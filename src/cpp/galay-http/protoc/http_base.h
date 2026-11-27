@@ -13,9 +13,11 @@
 
 #include "../common/macro.hpp"
 
-#include <string>
-#include <unordered_map>
 #include <atomic>
+#include <cstddef>
+#include <string>
+#include <string_view>
+#include <unordered_map>
 
 namespace galay::http
 {
@@ -137,6 +139,15 @@ namespace galay::http
         NetworkAuthenticationRequired_511 = 511,            ///< 需要网络认证
     };
 
+    inline constexpr size_t kHttpMethodCount = static_cast<size_t>(HttpMethod::UNKNOWN) + 1;
+
+    /**
+     * @brief 将 HTTP 版本枚举转换为静态只读视图（零分配）
+     * @param version HTTP 版本枚举值
+     * @return 版本字符串视图，如 "HTTP/1.1"
+     */
+    extern std::string_view http_version_to_string_view(HttpVersion version) noexcept;
+
     /**
      * @brief 将 HTTP 版本枚举转换为字符串
      * @param version HTTP 版本枚举值
@@ -152,6 +163,13 @@ namespace galay::http
     extern HttpVersion string_to_http_version(std::string_view str);
 
     /**
+     * @brief 将 HTTP 方法枚举转换为静态只读视图（零分配）
+     * @param method HTTP 方法枚举值
+     * @return 方法字符串视图，如 "GET"
+     */
+    extern std::string_view http_method_to_string_view(HttpMethod method) noexcept;
+
+    /**
      * @brief 将 HTTP 方法枚举转换为字符串
      * @param method HTTP 方法枚举值
      * @return 方法字符串，如 "GET"
@@ -164,6 +182,13 @@ namespace galay::http
      * @return 对应的 HTTP 方法枚举值
      */
     extern HttpMethod string_to_http_method(std::string_view str);
+
+    /**
+     * @brief 将 HTTP 状态码枚举转换为状态描述静态视图（零分配）
+     * @param code HTTP 状态码枚举值
+     * @return 状态描述视图，如 "OK"、"Not Found"
+     */
+    extern std::string_view http_status_code_to_string_view(HttpStatusCode code) noexcept;
 
     /**
      * @brief 将 HTTP 状态码枚举转换为状态描述字符串

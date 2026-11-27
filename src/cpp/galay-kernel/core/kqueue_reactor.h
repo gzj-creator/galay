@@ -21,10 +21,10 @@
 #include <cstdint>
 #include <sys/event.h>
 
+#include <array>
 #include <atomic>
 #include <expected>
 #include <memory>
-#include <unordered_map>
 #include <vector>
 
 namespace galay::kernel {
@@ -174,61 +174,31 @@ public:
 private:
     struct RegistrationEntry {
         IOController* controller = nullptr;
+        uint32_t generation = 1;
     };
 
-    /**
-     * @brief 消费单个 kevent 事件并唤醒对应 awaitable
-     * @param ev 事件对象
-     * @return 无返回值
-     */
+    static constexpr size_t kFdChunkShift = 8;
+    static constexpr size_t kFdChunkSize = size_t{1} << kFdChunkShift;
+    static constexpr size_t kFdChunkMask = kFdChunkSize - 1;
+
+    static void* encode_event_token(int fd, uint32_t generation) noexcept {
+        const uint64_t token =
+            (static_cast<uint64_t>(generation) << 32) | static_cast<uint32_t>(fd);
+        return reinterpret_cast<void*>(static_cast<uintptr_t>(token));
+    }
+
+    RegistrationEntry* find_entry(int fd) noexcept;
+    RegistrationEntry* ensure_entry(int fd);
+
     void process_event(struct kevent& ev);
-    /**
-     * @brief 更新普通 awaitable 的逻辑兴趣位，并按需缓存物理 kevent 变更
-     * @param controller IO 控制器
-     * @param slot 队列槽位
-     * @param desired 目标状态
-     * @return int 操作结果
-     */
     int update_simple_interest(IOController* controller,
-                             IOController::Index slot,
-                             bool desired);
-    /**
-     * @brief 删除一次性注册并把非 ENOENT 错误写入 last_error
-     * @param fd 文件描述符
-     * @param filter 事件过滤类型
-     * @return 无返回值
-     */
+                               IOController::Index slot,
+                               bool desired);
     void delete_one_shot_registration(int fd, int16_t filter);
-    /**
-     * @brief 丢弃指定 controller 尚未提交的注册变更
-     * @param controller IO 控制器
-     * @return 无返回值
-     */
     void discard_pending_changes(IOController* controller);
-    /**
-     * @brief 同步 sequence awaitable 的注册状态
-     * @param controller IO 控制器
-     * @return int 操作结果
-     */
     int sync_sequence_registration(IOController* controller);
-    /**
-     * @brief 把 sequence 感兴趣的读写位应用到 kqueue
-     * @param controller IO 控制器
-     * @param desired_mask 目标事件掩码
-     * @return int 操作结果
-     */
     int apply_sequence_interest(IOController* controller, uint8_t desired_mask);
-    /**
-     * @brief 获取 fd 对应的稳定注册入口
-     * @param controller IO 控制器
-     * @return RegistrationEntry* 指针
-     */
     RegistrationEntry* registration_entry_for_controller(IOController* controller);
-    /**
-     * @brief 退役 fd 对应注册入口，保留地址以过滤晚到事件
-     * @param controller IO 控制器
-     * @return 无返回值
-     */
     void retire_registration_entry(IOController* controller);
 
     static constexpr size_t BATCH_THRESHOLD = 32;  ///< 达到该数量时提前提交，避免注册延迟无界增长
@@ -238,8 +208,7 @@ private:
     int m_max_events = 0;  ///< 单次 poll 处理的最大事件数
     std::vector<struct kevent> m_events;  ///< kevent 复用缓冲区
     std::vector<struct kevent> m_pending_changes;  ///< 待批量提交的 kevent 变更缓冲
-    std::unordered_map<int, std::unique_ptr<RegistrationEntry>> m_registration_entries;  ///< fd 到稳定注册入口的映射
-    std::vector<std::unique_ptr<RegistrationEntry>> m_retired_entries;  ///< 已退役但保留地址的注册入口
+    std::vector<std::unique_ptr<std::array<RegistrationEntry, kFdChunkSize>>> m_fd_chunks;  ///< 按 fd 直接索引的稳定槽位表（O(1) 零泄漏）
     std::atomic<uint64_t>& m_last_error_code;  ///< 最近一次后端错误编码输出槽位
     bool m_accept_stopping = false;
 };

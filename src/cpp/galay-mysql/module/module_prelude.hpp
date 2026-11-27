@@ -192,6 +192,9 @@
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
+#if __has_include(<condition_variable>)
+#include <condition_variable>
+#endif
 #if __has_include(<coroutine>)
 #include <coroutine>
 #endif
@@ -253,9 +256,6 @@
 #endif
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>
-#endif
-#if __has_include(<list>)
-#include <list>
 #endif
 #if __has_include(<memory>)
 #include <memory>

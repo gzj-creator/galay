@@ -189,7 +189,7 @@ private:
             return false;
         }
         m_submission_count.fetch_add(1, std::memory_order_acq_rel);
-        const bool owner_worker = std::this_thread::get_id() == m_threadId &&
+        const bool owner_worker = detail::current_scheduler() == this &&
             m_worker_active.load(std::memory_order_acquire);
         if (!m_running.load(std::memory_order_acquire) && !owner_worker) {
             m_submission_count.fetch_sub(1, std::memory_order_release);

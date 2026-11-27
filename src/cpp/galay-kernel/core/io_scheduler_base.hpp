@@ -176,26 +176,35 @@ protected:
     {
         if (m_running.exchange(true, std::memory_order_acq_rel)) { return {}; }
         m_last_error_code.store(0, std::memory_order_release);
-        const auto reactor_ready = m_reactor.start();
-        if (!reactor_ready) {
-            m_running.store(false, std::memory_order_release);
-            return std::unexpected(reactor_ready.error());
-        }
         if (!m_worker.reopen_resume_admission()) {
             m_running.store(false, std::memory_order_release);
             return std::unexpected(IOError(kNotReady, 0));
         }
-        std::promise<void> thread_ready;
+        std::promise<std::expected<void, IOError>> thread_ready;
         auto ready = thread_ready.get_future();
         m_thread = std::thread([this, thread_ready = std::move(thread_ready)]() mutable {
-            detail::SchedulerThreadScope scheduler_thread_scope;
+            detail::SchedulerThreadScope scheduler_thread_scope(this);
             this->m_threadId = std::this_thread::get_id();
-            thread_ready.set_value();
-            // 沿用现有亲和性行为；错误传播由后续亲和性配置改动处理。
+            this->m_timer_manager.bind_current_thread();
+            // 沿用现有亲和性行为；先绑核再初始化 reactor，使 io_uring SINGLE_ISSUER 环与缓冲池落在工作线程本地 NUMA 节点。
             (void)this->apply_configured_affinity();
+            const auto reactor_ready = m_reactor.start();
+            if (!reactor_ready) {
+                thread_ready.set_value(std::unexpected(reactor_ready.error()));
+                return;
+            }
+            thread_ready.set_value({});
             event_loop();
         });
-        ready.wait();
+        const auto reactor_ready = ready.get();
+        if (!reactor_ready) {
+            if (m_thread.joinable()) {
+                m_thread.join();
+            }
+            m_worker.close_resume_admission();
+            m_running.store(false, std::memory_order_release);
+            return std::unexpected(reactor_ready.error());
+        }
         return {};
     }
 
@@ -205,6 +214,7 @@ protected:
         if (!m_running.exchange(false, std::memory_order_acq_rel)) { return; }
         m_wake_coordinator.force_wake([this]() { notify(); });
         if (m_thread.joinable()) { m_thread.join(); }
+        m_timer_manager.bind_current_thread();
     }
 
     bool schedule_impl(TaskRef task) noexcept
@@ -310,7 +320,7 @@ private:
     template <typename Work>
     bool schedule_to_owner(Work&& work, SchedulePolicy policy) noexcept
     {
-        if (std::this_thread::get_id() == this->m_threadId) {
+        if (detail::current_scheduler() == this) {
             if (policy == SchedulePolicy::kDeferred) {
                 m_worker.schedule_local_deferred(std::forward<Work>(work));
             } else {

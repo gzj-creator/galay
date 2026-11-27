@@ -8,9 +8,8 @@
 
 #include <cerrno>
 #include <expected>
-#include <iterator>
-#include <list>
 #include <memory>
+#include <optional>
 #include <string>
 #include <sys/socket.h>
 #include <utility>
@@ -18,82 +17,121 @@
 
 namespace galay::http::server_detail {
 
+/**
+ * @brief 零堆分配、O(1) 侵入式连接追踪器（支持按 IO 调度器无锁优雅排空）
+ */
 class ServerConnections {
-    struct Entry {
-        int descriptor;
-        kernel::AsyncWaiter<void> completed;
-    };
+public:
+    class Scope;
+
+private:
     struct Lane {
-        kernel::IOScheduler* scheduler;
-        std::list<std::shared_ptr<Entry>> entries;
+        kernel::IOScheduler* scheduler = nullptr;
+        Scope* head = nullptr;
+        std::size_t active_count = 0;
+        std::optional<kernel::AsyncWaiter<void>> drained;
         bool stopping = false;
+
+        explicit Lane(kernel::IOScheduler* s) noexcept : scheduler(s) {}
     };
 
 public:
     class Scope {
     public:
         Scope(Scope&& other) noexcept
-            : lane_(std::exchange(other.lane_, nullptr)), position_(other.position_) {}
+            : lane_(std::exchange(other.lane_, nullptr))
+            , prev_(std::exchange(other.prev_, nullptr))
+            , next_(std::exchange(other.next_, nullptr))
+            , descriptor_(std::exchange(other.descriptor_, -1))
+        {
+            if (lane_ != nullptr) {
+                if (prev_ != nullptr) {
+                    prev_->next_ = this;
+                } else {
+                    lane_->head = this;
+                }
+                if (next_ != nullptr) {
+                    next_->prev_ = this;
+                }
+            }
+        }
+
         Scope(const Scope&) = delete;
         Scope& operator=(const Scope&) = delete;
         Scope& operator=(Scope&&) = delete;
         ~Scope() { finish(); }
 
-        void finish()
+        void finish() noexcept
         {
-            if (!lane_) return;
-            auto entry = *position_;
-            entry->descriptor = -1;
-            // The iterator after the removed connection is not needed.
-            const auto next = lane_->entries.erase(position_);
-            (void)next;
+            if (lane_ == nullptr) {
+                return;
+            }
+            Lane* lane = lane_;
             lane_ = nullptr;
-            if (!entry->completed.notify()) {
-                HTTP_LOG_WARN("[server] [drain-fail]", "connection completed twice");
+            descriptor_ = -1;
+
+            if (prev_ != nullptr) {
+                prev_->next_ = next_;
+            } else {
+                lane->head = next_;
+            }
+            if (next_ != nullptr) {
+                next_->prev_ = prev_;
+            }
+            prev_ = nullptr;
+            next_ = nullptr;
+
+            if (lane->active_count > 0) {
+                --lane->active_count;
+            }
+            if (lane->stopping && lane->active_count == 0 && lane->drained.has_value()) {
+                if (!lane->drained->notify()) {
+                    HTTP_LOG_WARN("[server] [drain-fail]", "lane drained notified twice");
+                }
             }
         }
 
         void release_handle() noexcept
         {
-            if (lane_) {
-                (*position_)->descriptor = -1;
-            }
+            descriptor_ = -1;
         }
 
     private:
         friend class ServerConnections;
-        Scope(Lane* lane, int descriptor) : lane_(lane)
+        Scope(Lane* lane, int descriptor) noexcept
+            : lane_(lane)
+            , prev_(nullptr)
+            , next_(lane->head)
+            , descriptor_(descriptor)
         {
-            lane_->entries.push_back(std::make_shared<Entry>(descriptor));
-            position_ = std::prev(lane_->entries.end());
+            if (lane_->head != nullptr) {
+                lane_->head->prev_ = this;
+            }
+            lane_->head = this;
+            ++lane_->active_count;
         }
-        Lane* lane_;
-        std::list<std::shared_ptr<Entry>>::iterator position_;
+
+        Lane* lane_ = nullptr;
+        Scope* prev_ = nullptr;
+        Scope* next_ = nullptr;
+        int descriptor_ = -1;
     };
 
     class AttachAwaitable {
     public:
-        AttachAwaitable(ServerConnections& connections, int descriptor)
+        AttachAwaitable(ServerConnections& connections, int descriptor) noexcept
             : connections_(connections), descriptor_(descriptor) {}
         bool await_ready() const noexcept { return false; }
         template<class Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle)
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
         {
             const auto& task = handle.promise().task_ref_view();
             scheduler_ = task.belong_scheduler();
             return false;
         }
-        std::expected<Scope, kernel::IOError> await_resume()
+        std::expected<Scope, kernel::IOError> await_resume() noexcept
         {
-            if (descriptor_ < 0) {
-                return std::unexpected(kernel::IOError(kernel::kParamInvalid, 0));
-            }
-            for (const auto& lane : connections_.lanes_) {
-                if (lane->scheduler != scheduler_) continue;
-                if (lane->stopping) return std::unexpected(kernel::IOError(kernel::kClosed, 0));
-                return Scope(lane.get(), descriptor_);
-            }
-            return std::unexpected(kernel::IOError(kernel::kNotRunningOnIOScheduler, 0));
+            return connections_.attach_on_scheduler(scheduler_, descriptor_);
         }
     private:
         ServerConnections& connections_;
@@ -104,18 +142,49 @@ public:
     void start(kernel::Runtime& runtime)
     {
         lanes_.clear();
-        for (std::size_t index = 0; index < runtime.get_io_scheduler_count(); ++index) {
+        const std::size_t count = runtime.get_io_scheduler_count();
+        lanes_.reserve(count);
+        for (std::size_t index = 0; index < count; ++index) {
             lanes_.push_back(std::make_unique<Lane>(runtime.get_io_scheduler(index)));
         }
         started_ = true;
     }
 
-    AttachAwaitable attach(int descriptor) { return AttachAwaitable(*this, descriptor); }
+    AttachAwaitable attach(int descriptor) noexcept { return AttachAwaitable(*this, descriptor); }
+
+    std::expected<Scope, kernel::IOError> attach_sync(std::size_t lane_index, int descriptor) noexcept
+    {
+        if (descriptor < 0) {
+            return std::unexpected(kernel::IOError(kernel::kParamInvalid, 0));
+        }
+        if (lane_index >= lanes_.size()) {
+            return std::unexpected(kernel::IOError(kernel::kNotRunningOnIOScheduler, 0));
+        }
+        Lane* lane = lanes_[lane_index].get();
+        if (lane->stopping) {
+            return std::unexpected(kernel::IOError(kernel::kClosed, 0));
+        }
+        return Scope(lane, descriptor);
+    }
+
+    std::expected<Scope, kernel::IOError> attach_on_scheduler(kernel::Scheduler* scheduler, int descriptor) noexcept
+    {
+        if (descriptor < 0) {
+            return std::unexpected(kernel::IOError(kernel::kParamInvalid, 0));
+        }
+        for (const auto& lane : lanes_) {
+            if (lane->scheduler != scheduler) continue;
+            if (lane->stopping) return std::unexpected(kernel::IOError(kernel::kClosed, 0));
+            return Scope(lane.get(), descriptor);
+        }
+        return std::unexpected(kernel::IOError(kernel::kNotRunningOnIOScheduler, 0));
+    }
 
     void stop(kernel::Runtime& runtime)
     {
         if (!started_) return;
         std::vector<kernel::JoinHandle<void>> pending;
+        pending.reserve(lanes_.size());
         for (const auto& lane : lanes_) {
             auto task = drain(lane.get());
             const auto& reference = kernel::detail::TaskAccess::task_ref(task);
@@ -139,22 +208,30 @@ private:
     static kernel::Task<void> drain(Lane* lane)
     {
         lane->stopping = true;
-        // Only the IO owner touches registrations. Keep its runtime/timers alive
-        // until interrupted reads, stream handlers and their continuations finish.
-        std::vector<std::shared_ptr<Entry>> entries(lane->entries.begin(), lane->entries.end());
-        for (const auto& entry : entries) {
-            if (entry->descriptor < 0) continue;
-            int result;
-            do { result = ::shutdown(entry->descriptor, SHUT_RDWR); } while (result < 0 && errno == EINTR);
-            if (result < 0 && errno != ENOTCONN) {
-                HTTP_LOG_WARN("[server] [shutdown-fail]", "fd={} errno={}", entry->descriptor, errno);
+        if (lane->active_count == 0) {
+            co_return;
+        }
+        lane->drained.emplace();
+        std::vector<int> descriptors;
+        descriptors.reserve(lane->active_count);
+        for (Scope* node = lane->head; node != nullptr; node = node->next_) {
+            if (node->descriptor_ >= 0) {
+                descriptors.push_back(node->descriptor_);
             }
         }
-        for (const auto& entry : entries) {
-            if (const auto completed = co_await entry->completed.wait(); !completed) {
+        for (int fd : descriptors) {
+            int result;
+            do { result = ::shutdown(fd, SHUT_RDWR); } while (result < 0 && errno == EINTR);
+            if (result < 0 && errno != ENOTCONN) {
+                HTTP_LOG_WARN("[server] [shutdown-fail]", "fd={} errno={}", fd, errno);
+            }
+        }
+        if (lane->active_count > 0) {
+            if (const auto completed = co_await lane->drained->wait(); !completed) {
                 HTTP_LOG_ERROR("[server] [drain-fail]", "error={}", completed.error().message());
             }
         }
+        lane->drained.reset();
     }
 
     std::vector<std::unique_ptr<Lane>> lanes_;

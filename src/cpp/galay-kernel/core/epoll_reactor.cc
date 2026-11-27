@@ -82,7 +82,7 @@ std::expected<void, IOError> EpollReactor::start()
 
     struct epoll_event ev;
     ev.events = EPOLLIN | EPOLLET;
-    ev.data.ptr = nullptr;
+    ev.data.u64 = 0;
     if (epoll_ctl(m_epoll_fd, EPOLL_CTL_ADD, m_event_fd, &ev) == -1) {
         close(m_epoll_fd);
         close(m_event_fd);
@@ -97,10 +97,14 @@ std::expected<void, IOError> EpollReactor::start()
 }
 
 EpollReactor::~EpollReactor() {
-    for (auto& [fd, entry] : m_registration_entries) {
-        (void)fd;
-        if (entry && entry->controller) {
-            entry->controller->release_registration_owner_slot();
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
+            continue;
+        }
+        for (auto& entry : *chunk) {
+            if (entry.controller != nullptr) {
+                entry.controller->release_registration_owner_slot();
+            }
         }
     }
     if (m_epoll_fd != -1) {
@@ -127,23 +131,48 @@ GHandle EpollReactor::get_poll_handle() const {
     return {m_epoll_fd};
 }
 
+EpollReactor::RegistrationEntry* EpollReactor::find_entry(int fd) const noexcept {
+    if (fd < 0) {
+        return nullptr;
+    }
+    const size_t chunk = static_cast<size_t>(fd) >> kFdChunkShift;
+    if (chunk >= m_fd_chunks.size() || !m_fd_chunks[chunk]) {
+        return nullptr;
+    }
+    return &(*m_fd_chunks[chunk])[static_cast<size_t>(fd) & kFdChunkMask];
+}
+
+EpollReactor::RegistrationEntry* EpollReactor::ensure_entry(int fd) {
+    if (fd < 0) {
+        return nullptr;
+    }
+    const size_t chunk = static_cast<size_t>(fd) >> kFdChunkShift;
+    if (chunk >= m_fd_chunks.size()) {
+        m_fd_chunks.resize(chunk + 1);
+    }
+    if (!m_fd_chunks[chunk]) {
+        m_fd_chunks[chunk] = std::make_unique<std::array<RegistrationEntry, kFdChunkSize>>();
+    }
+    return &(*m_fd_chunks[chunk])[static_cast<size_t>(fd) & kFdChunkMask];
+}
+
 EpollReactor::RegistrationEntry* EpollReactor::registration_entry_for_controller(IOController* controller) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return nullptr;
     }
 
-    const int fd = controller->m_handle.fd;
-    auto it = m_registration_entries.find(fd);
-    if (it == m_registration_entries.end()) {
-        auto entry = std::make_unique<RegistrationEntry>();
-        auto* raw = entry.get();
-        controller->bind_registration_owner_slot(&raw->controller);
-        m_registration_entries.emplace(fd, std::move(entry));
-        return raw;
+    auto* entry = ensure_entry(controller->m_handle.fd);
+    if (entry == nullptr) {
+        return nullptr;
     }
-
-    controller->bind_registration_owner_slot(&it->second->controller);
-    return it->second.get();
+    if (entry->controller != controller) {
+        if (entry->pending_index != kNoPendingChange) {
+            erase_pending_change(entry->pending_index);
+        }
+        entry->generation = entry->generation == UINT32_MAX ? 1u : (entry->generation + 1u);
+    }
+    controller->bind_registration_owner_slot(&entry->controller);
+    return entry;
 }
 
 void EpollReactor::retire_registration_entry(IOController* controller) {
@@ -151,30 +180,24 @@ void EpollReactor::retire_registration_entry(IOController* controller) {
         return;
     }
 
-    const int fd = controller->m_handle.fd;
-    auto it = m_registration_entries.find(fd);
-    if (it == m_registration_entries.end()) {
-        return;
-    }
-    if (it->second->controller != controller) {
+    auto* entry = find_entry(controller->m_handle.fd);
+    if (entry == nullptr || entry->controller != controller) {
         return;
     }
 
     controller->release_registration_owner_slot();
-    m_retired_entries.push_back(std::move(it->second));
-    m_registration_entries.erase(it);
+    entry->generation = entry->generation == UINT32_MAX ? 1u : (entry->generation + 1u);
 }
 
 std::pair<size_t, EpollReactor::RegistrationEntry*>
 EpollReactor::find_pending_change(IOController* controller) const {
-    const auto entry = m_registration_entries.find(controller->m_handle.fd);
-    if (entry == m_registration_entries.end() || entry->second->controller != controller) {
+    auto* registration = find_entry(controller->m_handle.fd);
+    if (registration == nullptr || registration->controller != controller) {
         return {m_pending_changes.size(), nullptr};
     }
-    auto* registration = entry->second.get();
-    auto it = m_pending_change_index.find(registration);
-    if (it != m_pending_change_index.end()) {
-        return {it->second, registration};
+    if (registration->pending_index != kNoPendingChange &&
+        registration->pending_index < m_pending_changes.size()) {
+        return {static_cast<size_t>(registration->pending_index), registration};
     }
     return {m_pending_changes.size(), registration};
 }
@@ -184,17 +207,15 @@ void EpollReactor::erase_pending_change(size_t index) {
         return;
     }
 
-    // PERF: swap-and-pop 删除，避免移动元素
-    // 注销或 controller 析构会清空 entry->controller，但 entry 的地址仍稳定。
-    // 用 entry 作 key，才能在这些路径上清除索引，避免后续注册覆盖其他 fd。
-    // erase 的计数仅报告是否存在；队列清理无需使用该计数。
-    (void)m_pending_change_index.erase(m_pending_changes[index].entry);
+    if (m_pending_changes[index].entry != nullptr) {
+        m_pending_changes[index].entry->pending_index = kNoPendingChange;
+    }
 
     if (index != m_pending_changes.size() - 1) {
-        // 将最后一个元素移到被删除位置
         m_pending_changes[index] = std::move(m_pending_changes.back());
-        // 更新被移动元素的索引
-        m_pending_change_index[m_pending_changes[index].entry] = index;
+        if (m_pending_changes[index].entry != nullptr) {
+            m_pending_changes[index].entry->pending_index = static_cast<uint32_t>(index);
+        }
     }
 
     m_pending_changes.pop_back();
@@ -282,13 +303,12 @@ int EpollReactor::apply_events(IOController* controller, uint32_t events, bool f
         if (entry == nullptr) {
             return -1;
         }
-        // PERF: 添加 pending change 时同步更新索引
         const size_t new_index = m_pending_changes.size();
         m_pending_changes.push_back(PendingChange{
             .entry = entry,
             .events = events,
         });
-        m_pending_change_index[entry] = new_index;
+        entry->pending_index = static_cast<uint32_t>(new_index);
     }
 
     if (flush_at_threshold && m_pending_changes.size() >= BATCH_THRESHOLD) {
@@ -313,10 +333,11 @@ int EpollReactor::update_registration(IOController* controller, uint32_t events)
         return -errno;
     }
 
+    auto* entry = registration_entry_for_controller(controller);
+    if (entry == nullptr) { return -EINVAL; }
     epoll_event event{};
     event.events = events;
-    event.data.ptr = registration_entry_for_controller(controller);
-    if (event.data.ptr == nullptr) { return -EINVAL; }
+    event.data.u64 = encode_event_token(fd, entry->generation);
     const int action = controller->m_registered_events == 0 ? EPOLL_CTL_ADD : EPOLL_CTL_MOD;
     int ret;
     do { ret = epoll_ctl(m_epoll_fd, action, fd, &event); }
@@ -535,15 +556,18 @@ void EpollReactor::timeout_accept(AcceptAwaitable& awaitable) {
 void EpollReactor::stop_accepts() {
     m_accept_stopping = true;
 
-    // PERF: O(n) 优化 - 预先收集所有待处理的 accept awaitable
     std::vector<AcceptAwaitable*> pending_accepts;
-    for (const auto& [fd, entry] : m_registration_entries) {
-        (void)fd;
-        auto* controller = entry->controller;
-        if (controller && (static_cast<uint32_t>(controller->m_type) & ACCEPT)) {
-            auto* awaitable = controller->get_awaitable<AcceptAwaitable>();
-            if (awaitable) {
-                pending_accepts.push_back(awaitable);
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
+            continue;
+        }
+        for (auto& entry : *chunk) {
+            auto* controller = entry.controller;
+            if (controller && (static_cast<uint32_t>(controller->m_type) & ACCEPT)) {
+                auto* awaitable = controller->get_awaitable<AcceptAwaitable>();
+                if (awaitable) {
+                    pending_accepts.push_back(awaitable);
+                }
             }
         }
     }
@@ -606,7 +630,7 @@ int EpollReactor::add_writev(IOController* controller) {
     if (awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
-    return apply_events(controller, build_events(controller));
+    return arm_persistent_write(controller);
 }
 
 int EpollReactor::add_send_file(IOController* controller) {
@@ -741,7 +765,7 @@ void EpollReactor::poll(int timeout_ms, WakeCoordinator& wake_coordinator) {
 
     for (int i = 0; i < nev; ++i) {
         struct epoll_event& ev = m_events[i];
-        if (ev.data.ptr == nullptr) {
+        if (ev.data.u64 == 0) {
             uint64_t val = 0;
             while (read(m_event_fd, &val, sizeof(val)) > 0) {}
             wake_coordinator.cancel_pending_wake();
@@ -757,11 +781,17 @@ void EpollReactor::poll(int timeout_ms, WakeCoordinator& wake_coordinator) {
 }
 
 void EpollReactor::process_event(struct epoll_event& ev) {
-    auto* entry = static_cast<RegistrationEntry*>(ev.data.ptr);
-    auto* controller = entry ? entry->controller : nullptr;
+    const uint64_t token = ev.data.u64;
+    const int token_fd = static_cast<int>(token & 0xffffffffULL);
+    const uint32_t token_gen = static_cast<uint32_t>(token >> 32);
+    auto* entry = find_entry(token_fd);
+    auto* controller = (entry != nullptr && entry->generation == token_gen)
+        ? entry->controller
+        : nullptr;
     if (!controller ||
         controller->m_type == IOEventType::INVALID ||
-        controller->m_handle == GHandle::invalid()) {
+        controller->m_handle == GHandle::invalid() ||
+        controller->m_handle.fd != token_fd) {
         return;
     }
 
@@ -777,7 +807,6 @@ void EpollReactor::process_event(struct epoll_event& ev) {
         awaitable->cancel_bound_timeout_timer();
         controller->remove_awaitable(event_type);
         sync_events(controller);
-        (void)flush_pending_changes();
         waker.wake_up();
         // A C coroutine may resume inline and destroy controller before this
         // dispatch returns.  No code below may dereference the old pointer.

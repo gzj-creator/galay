@@ -111,6 +111,17 @@ Runtime* current_runtime() noexcept;
  */
 Runtime* swap_current_runtime(Runtime* runtime) noexcept;
 /**
+ * @brief 返回当前线程正在执行的调度器；非调度器线程返回 nullptr
+ * @return Scheduler* 指针
+ */
+Scheduler* current_scheduler() noexcept;
+/**
+ * @brief 对称转移恢复期间固定父任务生命周期的线程局部槽位交换
+ * @param slot 当前栈上 TaskRef 槽位
+ * @return 之前的槽位指针
+ */
+TaskRef* swap_resume_keepalive(TaskRef* slot) noexcept;
+/**
  * @brief 分配 C++ coroutine frame 的存储。
  * @param size 编译器请求的 frame 字节数
  * @param alignment 编译器请求的对齐；超出 max_align_t 时不进入 TLS 桶
@@ -217,6 +228,12 @@ void complete_task_state(const TaskRef& task) noexcept;
  * @return 无返回值
  */
 void complete_task_state(TaskState* state) noexcept;
+/**
+ * @brief 在 final_suspend 帧销毁后发布完成态，并返回可直接对称转移的父协程句柄
+ * @param state 状态对象
+ * @return 同调度器父协程句柄，或 std::noop_coroutine()
+ */
+std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* state) noexcept;
 /**
  * @brief 阻塞等待任务完成；无有效任务状态时返回 false
  * @param task 协程任务
@@ -437,6 +454,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     std::atomic<bool> m_result_consumed{false};  ///< 任务结果是否已被 join/await 消费
     std::optional<detail::TaskResultError> m_result_error;  ///< 任务错误
     ResultStorageKind m_result_kind = ResultStorageKind::Empty;  ///< 当前结果存储形态
+    bool m_symmetric_continuation = false;  ///< 是否允许在 final_suspend 直接对称转移回父任务
     /**
      * @brief 销毁尚未消费的结果对象
      * @return 无返回值

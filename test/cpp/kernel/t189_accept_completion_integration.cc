@@ -38,7 +38,10 @@ struct EpollReactorTestAccess {
     static epoll_event event(EpollReactor& reactor, int fd) {
         epoll_event result{};
         result.events = EPOLLIN;
-        result.data.ptr = reactor.m_registration_entries.at(fd).get();
+        auto* entry = reactor.find_entry(fd);
+        result.data.u64 = entry != nullptr
+            ? EpollReactor::encode_event_token(fd, entry->generation)
+            : 0;
         return result;
     }
     static void deliver(EpollReactor& reactor, epoll_event event) { reactor.process_event(event); }

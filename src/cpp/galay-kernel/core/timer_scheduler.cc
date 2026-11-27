@@ -73,14 +73,28 @@ void TimerScheduler::stop()
         return;
     }
     m_running.store(false, std::memory_order_release);
-    m_stopFlag.store(true, std::memory_order_release);
+    {
+        const std::lock_guard wake_lock(m_wake_mutex);
+        m_stopFlag.store(true, std::memory_order_release);
+    }
+    m_wake_cv.notify_all();
 
     // 等待线程结束
     if (m_thread.joinable()) {
         m_thread.join();
     }
 
+    m_idle_sleeping.store(false, std::memory_order_relaxed);
     m_timerManager.clear();
+}
+
+void TimerScheduler::wake_if_idle() noexcept
+{
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (m_idle_sleeping.load(std::memory_order_acquire)) {
+        const std::lock_guard wake_lock(m_wake_mutex);
+        m_wake_cv.notify_one();
+    }
 }
 
 /**
@@ -96,8 +110,11 @@ bool TimerScheduler::add_timer(Timer::ptr timer)
         return false;
     }
 
-    // 直接使用线程安全的 push（无锁）
-    return m_timerManager.push(std::move(timer));
+    const bool pushed = m_timerManager.push(std::move(timer));
+    if (pushed) {
+        wake_if_idle();
+    }
+    return pushed;
 }
 
 /**
@@ -113,27 +130,37 @@ size_t TimerScheduler::add_timer_batch(const std::vector<Timer::ptr>& timers)
         return 0;
     }
 
-    return m_timerManager.push_batch(timers);
+    const size_t pushed = m_timerManager.push_batch(timers);
+    if (pushed > 0) {
+        wake_if_idle();
+    }
+    return pushed;
 }
 
 /**
  * @brief 定时轮主循环（运行在后台线程）
  * @return 无返回值
- * @details 每个 tick 间隔由 TimingWheel 的 during() 决定（纳秒级精度，取最小 1ms）。
- * 每次循环调用 m_timerManager.tick() 驱动定时轮处理到期定时器。
- * 退出前额外执行一次 tick 处理残余定时器。
+ * @details 无定时器时阻塞等待新任务唤醒（0% 空闲 CPU）；有活跃定时器时按 tick 推进。
  */
 void TimerScheduler::timer_loop()
 {
-    // tick 间隔（纳秒转毫秒，至少 1ms）
     auto tickMs = std::max(1ULL, m_timerManager.during() / 1000000ULL);
     auto tickDuration = std::chrono::milliseconds(tickMs);
 
     while (!m_stopFlag.load(std::memory_order_acquire)) {
-        // 驱动定时轮（内部会处理待添加的定时器）
         m_timerManager.tick();
 
-        // 休眠一个 tick
+        if (m_timerManager.empty()) {
+            std::unique_lock wake_lock(m_wake_mutex);
+            m_idle_sleeping.store(true, std::memory_order_seq_cst);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            m_wake_cv.wait(wake_lock, [this]() {
+                return m_stopFlag.load(std::memory_order_acquire) || !m_timerManager.empty();
+            });
+            m_idle_sleeping.store(false, std::memory_order_release);
+            continue;
+        }
+
         std::this_thread::sleep_for(tickDuration);
     }
 

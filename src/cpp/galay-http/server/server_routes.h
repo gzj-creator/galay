@@ -65,14 +65,21 @@ public:
     template<HttpMethod... Methods>
     api::ApiResult<void> add_handler(std::string path, HttpRouteHandler handler)
     {
-        return add_handlers<Methods...>(std::move(path), HttpRouteEntry{std::move(handler), {}});
+        return add_handlers<Methods...>(std::move(path), HttpRouteEntry{std::move(handler), {}, {}});
     }
 
     /** @brief 注册接收完整请求视图的普通路由；该路由不会生成 OpenAPI 操作。 */
     template<HttpMethod... Methods>
     api::ApiResult<void> add_request_handler(std::string path, HttpRequestHandler handler)
     {
-        return add_handlers<Methods...>(std::move(path), HttpRouteEntry{{}, std::move(handler)});
+        return add_handlers<Methods...>(std::move(path), HttpRouteEntry{{}, std::move(handler), {}});
+    }
+
+    /** @brief 注册同步零协程高速路由；在连接循环内直接执行，零堆分配并支持 pipelining 批量刷写。 */
+    template<HttpMethod... Methods>
+    api::ApiResult<void> add_fast_handler(std::string path, HttpFastHandler handler)
+    {
+        return add_handlers<Methods...>(std::move(path), HttpRouteEntry{{}, {}, std::move(handler)});
     }
 
     /** @brief 设置生成文档的标题、版本和说明；仅 EnableDocs 模式提供。 */
@@ -164,7 +171,7 @@ private:
     api::ApiResult<void> add_handlers(std::string path, HttpRouteEntry handler)
     {
         static_assert(sizeof...(Methods) > 0);
-        if (!handler.handler && !handler.request_handler) {
+        if (!handler.handler && !handler.request_handler && !handler.fast_handler) {
             return std::unexpected(api::ApiError{api::ApiErrorCode::kInvalidBinding, "empty route handler", 500});
         }
         constexpr std::array methods{Methods...};

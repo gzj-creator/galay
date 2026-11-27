@@ -1,10 +1,10 @@
 /**
  * @file route_params.h
- * @brief HTTP 路由参数小容器
+ * @brief HTTP 路由参数与查询参数小容器（零红黑树分配）
  * @author galay-http
  * @version 1.0.0
  *
- * @details 为动态路由热路径提供小型连续存储，避免每次匹配都构造 std::map 节点。
+ * @details 为动态路由热路径与查询参数提供内联连续小容器，避免构造 std::map 节点。
  */
 
 #ifndef GALAY_HTTP_ROUTE_PARAMS_H
@@ -12,7 +12,7 @@
 
 #include <array>
 #include <cstddef>
-#include <map>
+#include <initializer_list>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -22,11 +22,89 @@ namespace galay::http
 {
 
 /**
- * @brief 路由参数小容器
- * @details 常见路由参数数量很少，前 8 个参数保存在对象内联数组中；
- *          超出后才使用 overflow vector。该类型拥有参数名和值，不保存外部
- *          path 的 string_view，因而可安全从 HttpRouter::find_handler 返回。
- * @note 该类型不是线程安全容器；应只在单个请求处理路径内移动和读取。
+ * @brief 零拷贝路由参数视图（栈上内联，热路径零堆分配）
+ */
+class RouteParamsView
+{
+public:
+    using Entry = std::pair<std::string_view, std::string_view>;
+    static constexpr size_t kInlineCapacity = 8;
+
+    void clear() noexcept
+    {
+        m_inline_size = 0;
+        m_overflow.clear();
+    }
+
+    bool empty() const noexcept { return size() == 0; }
+    size_t size() const noexcept { return m_inline_size + m_overflow.size(); }
+
+    void emplace(std::string_view name, std::string_view value)
+    {
+        for (size_t i = 0; i < m_inline_size; ++i) {
+            if (m_inline[i].first == name) {
+                m_inline[i].second = value;
+                return;
+            }
+        }
+        for (auto& entry : m_overflow) {
+            if (entry.first == name) {
+                entry.second = value;
+                return;
+            }
+        }
+        if (m_inline_size < kInlineCapacity) {
+            m_inline[m_inline_size++] = {name, value};
+            return;
+        }
+        m_overflow.emplace_back(name, value);
+    }
+
+    std::string_view get(std::string_view name, std::string_view default_value = {}) const noexcept
+    {
+        for (size_t i = 0; i < m_inline_size; ++i) {
+            if (m_inline[i].first == name) {
+                return m_inline[i].second;
+            }
+        }
+        for (const auto& entry : m_overflow) {
+            if (entry.first == name) {
+                return entry.second;
+            }
+        }
+        return default_value;
+    }
+
+    bool contains(std::string_view name) const noexcept
+    {
+        for (size_t i = 0; i < m_inline_size; ++i) {
+            if (m_inline[i].first == name) {
+                return true;
+            }
+        }
+        for (const auto& entry : m_overflow) {
+            if (entry.first == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    const Entry& at(size_t index) const noexcept
+    {
+        return index < m_inline_size ? m_inline[index] : m_overflow[index - m_inline_size];
+    }
+
+private:
+    std::array<Entry, kInlineCapacity> m_inline{};
+    std::vector<Entry> m_overflow;
+    size_t m_inline_size = 0;
+};
+
+/**
+ * @brief 路由参数小容器（拥有存储，支持复用容量与范围遍历）
+ * @details 前 8 个参数保存在对象内联数组中；超出后才使用 overflow vector。
+ * @note 非线程安全；仅在单个请求处理路径内移动和读取。
  */
 class RouteParams
 {
@@ -34,39 +112,55 @@ public:
     using Entry = std::pair<std::string, std::string>;
     static constexpr size_t kInlineCapacity = 8;
 
+    class ConstIterator
+    {
+    public:
+        ConstIterator(const RouteParams* owner, size_t index) noexcept
+            : m_owner(owner), m_index(index) {}
+
+        const Entry& operator*() const noexcept { return m_owner->at_index(m_index); }
+        const Entry* operator->() const noexcept { return &m_owner->at_index(m_index); }
+        ConstIterator& operator++() noexcept { ++m_index; return *this; }
+        bool operator==(const ConstIterator& other) const noexcept { return m_index == other.m_index; }
+        bool operator!=(const ConstIterator& other) const noexcept { return m_index != other.m_index; }
+
+    private:
+        const RouteParams* m_owner;
+        size_t m_index;
+    };
+
     RouteParams() = default;
+    RouteParams(std::initializer_list<std::pair<std::string_view, std::string_view>> items)
+    {
+        for (const auto& [name, value] : items) {
+            (void)emplace(name, value);
+        }
+    }
     RouteParams(RouteParams&&) noexcept = default;
     RouteParams& operator=(RouteParams&&) noexcept = default;
     ~RouteParams() = default;
 
-    /**
-     * @brief 显式复制路由参数
-     * @return 独立副本
-     */
+    RouteParams& operator=(std::initializer_list<std::pair<std::string_view, std::string_view>> items)
+    {
+        clear();
+        for (const auto& [name, value] : items) {
+            (void)emplace(name, value);
+        }
+        return *this;
+    }
+
     RouteParams clone() const
     {
         RouteParams copy;
         for (size_t i = 0; i < m_inline_size; ++i) {
-            const bool inserted = copy.emplace(m_inline[i].first, m_inline[i].second);
-            if (!inserted) {
-                copy.clear();
-                return copy;
-            }
+            (void)copy.emplace(m_inline[i].first, m_inline[i].second);
         }
         for (const auto& entry : m_overflow) {
-            const bool inserted = copy.emplace(entry.first, entry.second);
-            if (!inserted) {
-                copy.clear();
-                return copy;
-            }
+            (void)copy.emplace(entry.first, entry.second);
         }
         return copy;
     }
 
-    /**
-     * @brief 清空参数但保留已分配的 overflow 容量以便复用。
-     * @return 无返回值
-     */
     void clear() noexcept
     {
         for (size_t i = 0; i < m_inline_size; ++i) {
@@ -77,57 +171,28 @@ public:
         m_overflow.clear();
     }
 
-    /**
-     * @brief 参数是否为空
-     * @return 无参数返回 true
-     */
-    bool empty() const noexcept
-    {
-        return size() == 0;
-    }
+    bool empty() const noexcept { return size() == 0; }
+    size_t size() const noexcept { return m_inline_size + m_overflow.size(); }
 
-    /**
-     * @brief 参数数量
-     * @return 当前参数数量
-     */
-    size_t size() const noexcept
-    {
-        return m_inline_size + m_overflow.size();
-    }
-
-    /**
-     * @brief 插入或更新参数
-     * @param name 参数名
-     * @param value 参数值
-     * @return 当前实现除分配异常外总返回 true
-     */
     bool emplace(std::string_view name, std::string_view value)
     {
         if (Entry* existing = find_mutable(name); existing != nullptr) {
-            assign_string(existing->second, value);
+            existing->second.assign(value.data(), value.size());
             return true;
         }
 
         if (m_inline_size < kInlineCapacity) {
             Entry& entry = m_inline[m_inline_size];
-            assign_string(entry.first, name);
-            assign_string(entry.second, value);
+            entry.first.assign(name.data(), name.size());
+            entry.second.assign(value.data(), value.size());
             ++m_inline_size;
             return true;
         }
 
-        Entry next;
-        assign_string(next.first, name);
-        assign_string(next.second, value);
-        Entry& inserted = m_overflow.emplace_back(std::move(next));
-        return inserted.first.size() == name.size();
+        m_overflow.emplace_back(std::string(name), std::string(value));
+        return true;
     }
 
-    /**
-     * @brief 查找参数值
-     * @param name 参数名
-     * @return 参数值指针；不存在返回 nullptr
-     */
     const std::string* find(std::string_view name) const noexcept
     {
         for (size_t i = 0; i < m_inline_size; ++i) {
@@ -143,21 +208,44 @@ public:
         return nullptr;
     }
 
-    /**
-     * @brief 检查参数是否存在
-     * @param name 参数名
-     * @return 存在返回 true
-     */
-    bool contains(std::string_view name) const noexcept
+    std::string_view get(std::string_view name, std::string_view default_value = {}) const noexcept
     {
-        return find(name) != nullptr;
+        const std::string* value = find(name);
+        return value != nullptr ? std::string_view(*value) : default_value;
     }
 
-    /**
-     * @brief map 兼容访问；不存在时插入空值。
-     * @param name 参数名
-     * @return 参数值引用
-     */
+    bool contains(std::string_view name) const noexcept { return find(name) != nullptr; }
+
+    size_t erase(std::string_view name) noexcept
+    {
+        for (size_t i = 0; i < m_inline_size; ++i) {
+            if (m_inline[i].first == name) {
+                if (!m_overflow.empty()) {
+                    m_inline[i] = std::move(m_overflow.back());
+                    m_overflow.pop_back();
+                } else {
+                    if (i + 1 < m_inline_size) {
+                        m_inline[i] = std::move(m_inline[m_inline_size - 1]);
+                    }
+                    m_inline[m_inline_size - 1].first.clear();
+                    m_inline[m_inline_size - 1].second.clear();
+                    --m_inline_size;
+                }
+                return 1;
+            }
+        }
+        for (size_t i = 0; i < m_overflow.size(); ++i) {
+            if (m_overflow[i].first == name) {
+                if (i + 1 < m_overflow.size()) {
+                    m_overflow[i] = std::move(m_overflow.back());
+                }
+                m_overflow.pop_back();
+                return 1;
+            }
+        }
+        return 0;
+    }
+
     std::string& operator[](std::string_view name)
     {
         if (Entry* existing = find_mutable(name); existing != nullptr) {
@@ -166,51 +254,25 @@ public:
 
         if (m_inline_size < kInlineCapacity) {
             Entry& entry = m_inline[m_inline_size];
-            assign_string(entry.first, name);
+            entry.first.assign(name.data(), name.size());
             entry.second.clear();
             ++m_inline_size;
             return entry.second;
         }
 
-        Entry next;
-        assign_string(next.first, name);
-        Entry& inserted = m_overflow.emplace_back(std::move(next));
-        return inserted.second;
+        return m_overflow.emplace_back(std::string(name), std::string{}).second;
     }
 
-    /**
-     * @brief 物化为 std::map，兼容旧 route_params() API。
-     * @return 参数 map 副本
-     */
-    std::map<std::string, std::string> to_map() const
-    {
-        std::map<std::string, std::string> params;
-        for (size_t i = 0; i < m_inline_size; ++i) {
-            upsert_map(params, m_inline[i]);
-        }
-        for (const auto& entry : m_overflow) {
-            upsert_map(params, entry);
-        }
-        return params;
-    }
+    ConstIterator begin() const noexcept { return ConstIterator(this, 0); }
+    ConstIterator end() const noexcept { return ConstIterator(this, size()); }
 
 private:
     RouteParams(const RouteParams&) = delete;
     RouteParams& operator=(const RouteParams&) = delete;
 
-    static void assign_string(std::string& target, std::string_view value)
+    const Entry& at_index(size_t index) const noexcept
     {
-        std::string next(value);
-        target.swap(next);
-    }
-
-    static void upsert_map(std::map<std::string, std::string>& params, const Entry& entry)
-    {
-        auto [it, inserted] = params.emplace(entry.first, entry.second);
-        if (!inserted) {
-            std::string next_value(entry.second);
-            it->second.swap(next_value);
-        }
+        return index < m_inline_size ? m_inline[index] : m_overflow[index - m_inline_size];
     }
 
     Entry* find_mutable(std::string_view name) noexcept
@@ -232,6 +294,8 @@ private:
     std::vector<Entry> m_overflow;
     size_t m_inline_size = 0;
 };
+
+using QueryParams = RouteParams;
 
 } // namespace galay::http
 

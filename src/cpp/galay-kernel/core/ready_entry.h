@@ -382,6 +382,27 @@ inline Scheduler* ready_entry_scheduler(const ReadyEntry& entry) noexcept
         : nullptr;
 }
 
+class ResumeKeepaliveScope
+{
+public:
+    ResumeKeepaliveScope() noexcept
+        : m_previous(swap_resume_keepalive(&m_keepalive))
+    {
+    }
+
+    ~ResumeKeepaliveScope() noexcept
+    {
+        swap_resume_keepalive(m_previous);
+    }
+
+    ResumeKeepaliveScope(const ResumeKeepaliveScope&) = delete;
+    ResumeKeepaliveScope& operator=(const ResumeKeepaliveScope&) = delete;
+
+private:
+    TaskRef m_keepalive;
+    TaskRef* m_previous;
+};
+
 inline bool resume_task_state(TaskState* state)
 {
     if (!state || !state->m_handle || state->is_done(std::memory_order_relaxed)) {
@@ -389,6 +410,7 @@ inline bool resume_task_state(TaskState* state)
     }
     state->m_queued.store(false, std::memory_order_relaxed);
     state->m_resume_queue_claimed.store(false, std::memory_order_release);
+    ResumeKeepaliveScope keepalive_scope;
     if (state->m_runtime == nullptr || state->m_runtime == current_runtime()) {
         state->m_handle.resume();
         return true;

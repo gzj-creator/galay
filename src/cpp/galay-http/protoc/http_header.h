@@ -13,15 +13,15 @@
 
 #include "http_base.h"
 #include "http_error.h"
-#include <cstddef>
-#include <string_view>
-#include <map>
-#include <memory>
-#include <vector>
-#include <sys/uio.h>
+#include "route_params.h"
 #include <array>
 #include <bitset>
+#include <cstddef>
 #include <functional>
+#include <memory>
+#include <string_view>
+#include <sys/uio.h>
+#include <vector>
 
 
 namespace galay::http {
@@ -141,28 +141,28 @@ namespace galay::http {
          * @param key 头部键名
          * @return 存在返回 true
          */
-        bool has_key(const std::string& key) const;
+        bool has_key(std::string_view key) const;
 
         /**
          * @brief 获取指定键名的值
          * @param key 头部键名
          * @return 对应的值字符串，不存在时返回空串
          */
-        std::string get_value(const std::string& key) const;
+        std::string get_value(std::string_view key) const;
 
         /**
          * @brief 获取指定键名的值指针
          * @param key 头部键名
          * @return 值的指针，不存在时返回 nullptr
          */
-        const std::string* get_value_ptr(const std::string& key) const;
+        const std::string* get_value_ptr(std::string_view key) const;
 
         /**
          * @brief 移除指定键名的头部字段
          * @param key 头部键名
          * @return 成功返回 kNoError，不存在返回 kHeaderPairNotExist
          */
-        HttpErrorCode remove_header_pair(const std::string& key);
+        HttpErrorCode remove_header_pair(std::string_view key);
 
         /**
          * @brief 仅在键名不存在时添加头部字段
@@ -170,15 +170,15 @@ namespace galay::http {
          * @param value 头部值
          * @return 成功返回 kNoError，已存在返回 kHeaderPairExist
          */
-        HttpErrorCode add_header_pair_if_not_exist(const std::string& key, const std::string& value);
+        HttpErrorCode add_header_pair_if_not_exist(std::string_view key, std::string_view value);
 
         /**
-         * @brief 添加头部字段（若键名已存在则覆盖）
+         * @brief 添加头部字段（若键名已存在则覆盖或按规范合并）
          * @param key 头部键名
          * @param value 头部值
          * @return 成功返回 kNoError
          */
-        HttpErrorCode add_header_pair(const std::string& key, const std::string& value);
+        HttpErrorCode add_header_pair(std::string_view key, std::string_view value);
 
         /**
          * @brief 添加已规范化的头部字段（fast-path 专用）
@@ -250,16 +250,25 @@ namespace galay::http {
         void for_each_header(std::function<void(std::string_view, std::string_view)> callback) const;
 
     private:
+        using Entry = std::pair<std::string, std::string>;
+        static constexpr size_t kInlineUncommonCapacity = 8;
+
         HeaderPair(const HeaderPair& other) = delete;
         HeaderPair& operator=(const HeaderPair& other) = delete;
 
+        Entry* find_uncommon_mutable(std::string_view key) noexcept;
+        const Entry* find_uncommon_const(std::string_view key) const noexcept;
+        void emplace_uncommon_entry(std::string_view normalized_key, std::string_view value);
+        void emplace_uncommon_entry_move(std::string normalized_key, std::string value);
         void set_normalized_uncommon_header_pair(std::string key, std::string value);
         void merge_normalized_uncommon_header_pair(std::string key, std::string value);
 
-        std::array<std::string, 15> m_commonHeaders;   ///< Fast-path 存储（仅 ServerSide 使用）
-        std::map<std::string, std::string> m_headerPairs; ///< Slow-path 存储
-        std::bitset<15> m_commonHeaderPresent;         ///< Fast-path 存在标记
-        Mode m_mode;                               ///< 存储模式
+        std::array<std::string, 15> m_commonHeaders;               ///< Fast-path 存储（仅 ServerSide 使用）
+        std::array<Entry, kInlineUncommonCapacity> m_inlineHeaders; ///< 内联非常见头存储（零红黑树分配）
+        std::vector<Entry> m_overflowHeaders;                       ///< 溢出非常见头存储
+        size_t m_inlineHeaderCount = 0;                             ///< 当前内联非常见头数量
+        std::bitset<15> m_commonHeaderPresent;                      ///< Fast-path 存在标记
+        Mode m_mode;                                                ///< 存储模式
     };
 
     /**
@@ -304,10 +313,16 @@ namespace galay::http {
         HttpVersion& version();
 
         /**
-         * @brief 获取 URI 查询参数映射的可变引用
-         * @return 查询参数 map 引用
+         * @brief 获取 URI 查询参数容器的可变引用
+         * @return 查询参数 QueryParams 引用
          */
-        std::map<std::string,std::string>& args();
+        QueryParams& args();
+
+        /**
+         * @brief 获取 URI 查询参数容器的常量引用
+         * @return 查询参数 QueryParams 常量引用
+         */
+        const QueryParams& args() const;
 
         // Shared target decoding for parsed HTTP/1 and structured HTTP/2 requests.
         HttpErrorCode set_request_target(std::string_view target);
@@ -317,6 +332,7 @@ namespace galay::http {
          * @return HeaderPair 引用
          */
         HeaderPair& header_pairs();
+        const HeaderPair& header_pairs() const;
 
         /**
          * @brief 将请求头序列化为字符串
@@ -407,7 +423,7 @@ namespace galay::http {
          * @param uri 资源 URI
          * @return 无返回值
          */
-        void parse_args(std::string uri);
+        void parse_args(std::string_view uri);
         /**
          * @brief URL 解码
          * @param url 目标 URL
@@ -446,7 +462,7 @@ namespace galay::http {
         bool from_hex_to_i(const std::string_view &s, size_t i, size_t cnt, int &val);
     private:
         std::string m_uri;                                    ///< 请求 URI
-        std::map<std::string, std::string> m_argList;         ///< URI 查询参数
+        QueryParams m_argList;                                ///< URI 查询参数（零红黑树分配）
         HeaderPair m_headerPairs;                             ///< 头部键值对
         std::string m_parseMethodStr;                         ///< 解析中的方法字符串
         std::string m_parseUriStr;                            ///< 解析中的 URI 字符串

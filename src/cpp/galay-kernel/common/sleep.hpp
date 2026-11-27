@@ -17,13 +17,132 @@
 #define GALAY_KERNEL_SLEEP_HPP
 
 #include "timer.hpp"
+#include "kernel_config.h"
+#include <algorithm>
+#include <cstdint>
 #include <memory>
+#include <new>
+#include <thread>
+#include <utility>
+#include <vector>
 #include "concepts.h"
+#include "../core/scheduler.hpp"
 #include "../core/waker.h"
 #include "../core/timer_scheduler.h"
 
 namespace galay::kernel
 {
+
+namespace detail
+{
+
+class SleepTimerPool
+{
+public:
+    SleepTimerPool()
+    {
+        m_free.reserve(GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED);
+    }
+
+    void* acquire_block(size_t bytes, size_t alignment)
+    {
+        if (m_block_size == bytes && m_block_align == alignment && !m_free.empty()) {
+            void* block = m_free.back();
+            m_free.pop_back();
+            return block;
+        }
+        return ::operator new(bytes, std::align_val_t{alignment});
+    }
+
+    void release_block(void* block, size_t bytes, size_t alignment) noexcept
+    {
+        if (block == nullptr) {
+            return;
+        }
+        if (m_block_size == 0) {
+            m_block_size = bytes;
+            m_block_align = alignment;
+        }
+        if (m_alive &&
+            m_block_size == bytes &&
+            m_block_align == alignment &&
+            m_free.size() < GALAY_KERNEL_TIMEOUT_TIMER_POOL_MAX_CACHED &&
+            m_free.size() < m_free.capacity()) {
+            m_free.push_back(block);
+        } else {
+            ::operator delete(block, std::align_val_t{alignment});
+        }
+    }
+
+    ~SleepTimerPool()
+    {
+        m_alive = false;
+        for (void* block : m_free) {
+            ::operator delete(block, std::align_val_t{m_block_align});
+        }
+    }
+
+private:
+    std::vector<void*> m_free;
+    size_t m_block_size = 0;
+    size_t m_block_align = 0;
+    bool m_alive = true;
+};
+
+inline SleepTimerPool& sleep_timer_pool_local() noexcept
+{
+    thread_local SleepTimerPool pool;
+    return pool;
+}
+
+template <typename T>
+struct SleepTimerPoolAllocator
+{
+    using value_type = T;
+
+    uint64_t owner_tag = 0;
+
+    explicit constexpr SleepTimerPoolAllocator(uint64_t tag) noexcept
+        : owner_tag(tag)
+    {
+    }
+
+    template <typename U>
+    constexpr SleepTimerPoolAllocator(const SleepTimerPoolAllocator<U>& other) noexcept
+        : owner_tag(other.owner_tag)
+    {
+    }
+
+    T* allocate(size_t count)
+    {
+        if (count == 1) {
+            return static_cast<T*>(
+                sleep_timer_pool_local().acquire_block(sizeof(T), alignof(T)));
+        }
+        return static_cast<T*>(
+            ::operator new(count * sizeof(T), std::align_val_t{alignof(T)}));
+    }
+
+    void deallocate(T* ptr, size_t count) noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (count == 1 && current_thread_timer_tag() == owner_tag) {
+            sleep_timer_pool_local().release_block(ptr, sizeof(T), alignof(T));
+        } else {
+            ::operator delete(ptr, std::align_val_t{alignof(T)});
+        }
+    }
+
+    template <typename U>
+    bool operator==(const SleepTimerPoolAllocator<U>& other) const noexcept
+    {
+        return owner_tag == other.owner_tag;
+    }
+};
+
+}  // namespace detail
 
 /**
  * @brief 在到期时唤醒挂起协程的定时器
@@ -36,32 +155,33 @@ class SleepTimer final: public Timer
 public:
     using ptr = std::shared_ptr<SleepTimer>;
 
-    /**
-     * @brief 以指定延迟构造休眠定时器
-     * @tparam Duration ChronoDuration 类型
-     * @param duration 休眠时长
-     */
     template<concepts::ChronoDuration Duration>
     SleepTimer(Duration duration)
-        :Timer(duration) {}
+        : Timer(duration) {}
+
+    template<concepts::ChronoDuration Duration>
+    SleepTimer(Duration duration, Waker waker) noexcept
+        : Timer(duration), m_waker(std::move(waker)) {}
+
+    template<concepts::ChronoDuration Duration>
+    static ptr create(Duration duration, Waker waker) {
+        return std::allocate_shared<SleepTimer>(
+            detail::SleepTimerPoolAllocator<SleepTimer>(detail::current_thread_timer_tag()),
+            duration,
+            std::move(waker));
+    }
 
 private:
     SleepTimer(const SleepTimer&) = delete;
     SleepTimer& operator=(const SleepTimer&) = delete;
 public:
 
-    /**
-     * @brief 存储超时时调用的 waker
-     * @param waker 包装 coroutine_handle 的 waker
-     * @return 无返回值
-     */
-    void set_waker(Waker waker) { m_waker = waker; }
+    void set_waker(Waker waker) { m_waker = std::move(waker); }
 
-    /**
-     * @brief 恢复挂起的协程并标记此定时器完成
-     * @return 无返回值
-     */
-    void handle_timeout() override {  m_waker.wake_up(); Timer::handle_timeout(); }
+    void handle_timeout() override {
+        m_waker.wake_up();
+        Timer::handle_timeout();
+    }
 
 private:
     Waker m_waker;
@@ -70,52 +190,39 @@ private:
 /**
  * @brief sleep() 返回的 Awaitable；将调用者挂起一段时长
  *
- * @details 在 await_suspend 时，将 SleepTimer 注册到全局
- * TimerScheduler。定时器触发时协程被恢复。
+ * @details 在 IOScheduler owner 线程上直接挂入当前调度器的本地 1ms 时间轮，
+ * 零跨线程唤醒开销；其他线程或 ParallelScheduler 上回退到全局 TimerScheduler。
  */
 struct SleepAwaitable
 {
-    SleepTimer::ptr m_timer;
+    uint64_t m_delay_ns = 0;
 
-    /**
-     * @brief 以时长构造
-     * @tparam Duration ChronoDuration 类型
-     * @param duration 休眠时长
-     */
     template<concepts::ChronoDuration Duration>
-    SleepAwaitable(Duration duration)
-        :m_timer(std::make_shared<SleepTimer>(duration)) {}
+    explicit SleepAwaitable(Duration duration) noexcept
+        : m_delay_ns(static_cast<uint64_t>(
+            std::max<int64_t>(
+                0,
+                std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()))) {}
 
     SleepAwaitable(SleepAwaitable&&) noexcept = default;
     SleepAwaitable& operator=(SleepAwaitable&&) noexcept = default;
 
-    /**
-     * @brief 始终返回 false，使协程挂起
-     * @return 无需挂起时返回 true，否则返回 false
-     */
-    bool await_ready() { return false; }
+    bool await_ready() const noexcept { return m_delay_ns == 0; }
 
-    /**
-     * @brief 将定时器注册到全局 TimerScheduler
-     * @tparam Promise 协程 promise 类型
-     * @param handle 挂起的协程句柄
-     * @return 若协程应挂起则返回 true，注册失败则返回 false
-     */
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
-        m_timer->set_waker(Waker(handle));
-        // 使用全局 TimerScheduler 而不是 IOScheduler 的定时器
-        if(!TimerScheduler::get_instance()->add_timer(m_timer)) {
-            return false;
+        Waker waker(handle);
+        Scheduler* scheduler = waker.get_scheduler();
+        auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
+        if (scheduler != nullptr &&
+            scheduler->type() == kIOScheduler &&
+            detail::current_scheduler() == scheduler) {
+            return scheduler->add_timer(std::move(timer));
         }
-        return true;
+        return TimerScheduler::get_instance()->add_timer(std::move(timer));
     }
 
-    /**
-     * @brief 空操作；协程以 void 恢复
-     * @return 无返回值
-     */
-    void await_resume() {}
+    void await_resume() const noexcept {}
 
 private:
     SleepAwaitable(const SleepAwaitable&) = delete;
