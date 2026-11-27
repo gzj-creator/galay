@@ -166,7 +166,7 @@ endforeach()
 set_tests_properties(kernel.child_await_affinity
     PROPERTIES TIMEOUT 10)
 set_tests_properties(kernel.parallel_resume_delay
-    PROPERTIES TIMEOUT 10 DISABLED TRUE)
+    PROPERTIES TIMEOUT 10)
 
 # Keep the accept-only stop pressure check distinct from the future Runtime
 # six-counter shutdown gate. Other backends still require their own migration.

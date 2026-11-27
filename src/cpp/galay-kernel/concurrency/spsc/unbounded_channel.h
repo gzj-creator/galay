@@ -841,6 +841,8 @@ public:
         while (try_recv().has_value()) {
         }
         destroy_block_chain(m_consumer.block);
+        Block* recycled = m_recycled.exchange(nullptr, std::memory_order_relaxed);
+        destroy_block_chain(recycled);
     }
 
     /// @brief 禁止复制构造；通道具有唯一身份。
@@ -1094,7 +1096,7 @@ public:
             Block* retired = consumer.block;
             consumer.block = next;
             consumer.index = 0;
-            delete retired;
+            recycle_retired_block(retired);
         }
 
         Slot& slot = consumer.block->slots[consumer.index];
@@ -1147,7 +1149,7 @@ public:
                 Block* retired = consumer.block;
                 consumer.block = next;
                 consumer.index = 0;
-                delete retired;
+                recycle_retired_block(retired);
             }
 
             Slot& slot = consumer.block->slots[consumer.index];
@@ -1206,7 +1208,7 @@ public:
                 Block* retired = consumer.block;
                 consumer.block = next;
                 consumer.index = 0;
-                delete retired;
+                recycle_retired_block(retired);
             }
 
             Slot& slot = consumer.block->slots[consumer.index];
@@ -1400,7 +1402,7 @@ private:
         Block* first = nullptr;
         Block* last = nullptr;
         for (size_t i = 0; i < blocksNeeded; ++i) {
-            Block* block = new (std::nothrow) Block;
+            Block* block = acquire_channel_block();
             if (block == nullptr) {
                 destroy_block_chain(first);
                 return false;
@@ -1713,9 +1715,28 @@ private:
         }
     }
 
+    Block* acquire_channel_block() noexcept
+    {
+        Block* block = m_recycled.exchange(nullptr, std::memory_order_acquire);
+        if (block == nullptr) {
+            block = new (std::nothrow) Block;
+        }
+        return block;
+    }
+
+    void recycle_retired_block(Block* retired) noexcept
+    {
+        retired->next.store(nullptr, std::memory_order_relaxed);
+        Block* displaced = m_recycled.exchange(retired, std::memory_order_release);
+        if (displaced != nullptr) {
+            delete displaced;
+        }
+    }
+
     ProducerState m_producer;
     ConsumerState m_consumer;
     WaitState m_waiter;
+    alignas(::galay::utils::kCacheLineSize) std::atomic<Block*> m_recycled{nullptr};
     std::atomic<bool> m_waiterPathUsed{false};
     WakeMode m_wakeMode;
     bool m_valid = false;

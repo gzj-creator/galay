@@ -1,40 +1,43 @@
 /**
  * @file blocking_executor.h
- * @brief 自适应阻塞任务线程池
+ * @brief 无锁提交队列与 SBO 闭包的自适应阻塞任务线程池
  * @author galay-kernel
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供按需伸缩的线程池，当线程空闲超过配置的保活超时后自动收缩。
- * 由 Runtime::spawn_blocking() 用于卸载不可协程化的阻塞调用。
+ * @details 提供按需伸缩的阻塞线程池：
+ * - `BlockingTask` 采用 48B 栈上 SBO 内联移动闭包，消除每次 `spawn_blocking` 的 `std::function` 堆分配；
+ * - 提交热路径采用无锁 `moodycamel::ConcurrentQueue<BlockingTask>`，仅在需要唤醒空闲线程或扩容时使用原子门控；
+ * - 首次使用后保留至少 1 个常驻热线程（可由显式构造函数覆盖），消除低频间歇调用反复 `pthread_create` 的抖动。
  */
 
 #ifndef GALAY_KERNEL_BLOCKING_EXECUTOR_H
 #define GALAY_KERNEL_BLOCKING_EXECUTOR_H
 
+#include "../../galay-utils/common/cache_line.hpp"
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
+
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <concepts>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <expected>
 #include <functional>
 #include <mutex>
+#include <new>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 
 namespace galay::kernel
 {
 
-/**
- * @brief 阻塞执行器提交错误类别。
- */
 enum class BlockingExecutorErrorCode : uint8_t {
-    kStopping  ///< 执行器正在停止，不能再接受新任务
+    kStopping
 };
 
-/**
- * @brief 阻塞执行器错误对象。
- */
 class BlockingExecutorError
 {
 public:
@@ -43,10 +46,6 @@ public:
     {
     }
 
-    /**
-     * @brief 返回阻塞执行器错误类别
-     * @return 当前对象的类型、状态或错误码
-     */
     BlockingExecutorErrorCode code() const noexcept { return m_code; }
     std::string_view message() const noexcept
     {
@@ -66,73 +65,174 @@ private:
 };
 
 /**
- * @brief 自适应阻塞任务执行器
- * @details 为 Runtime 的 `spawn_blocking()` 提供线程池，适合执行不可协程化的阻塞调用。
+ * @brief 48B SBO 移动闭包，避免常见 spawn_blocking 捕获在堆上分配。
  */
+class BlockingTask
+{
+public:
+    static constexpr size_t kInlineBytes = 48;
+
+    BlockingTask() noexcept = default;
+    BlockingTask(std::nullptr_t) noexcept {}
+
+    template <typename F>
+    requires (!std::same_as<std::remove_cvref_t<F>, BlockingTask> &&
+              std::invocable<std::decay_t<F>&> &&
+              std::move_constructible<std::decay_t<F>>)
+    BlockingTask(F&& fn)
+    {
+        using Fn = std::decay_t<F>;
+        if constexpr (requires(const Fn& f) { static_cast<bool>(f); }) {
+            if (!static_cast<bool>(fn)) {
+                return;
+            }
+        }
+        init_from(Fn(std::forward<F>(fn)));
+    }
+
+    BlockingTask(const BlockingTask&) = delete;
+    BlockingTask& operator=(const BlockingTask&) = delete;
+
+    BlockingTask(BlockingTask&& other) noexcept
+    {
+        move_from(std::move(other));
+    }
+
+    BlockingTask& operator=(BlockingTask&& other) noexcept
+    {
+        if (this != &other) {
+            reset();
+            move_from(std::move(other));
+        }
+        return *this;
+    }
+
+    ~BlockingTask()
+    {
+        reset();
+    }
+
+    explicit operator bool() const noexcept
+    {
+        return m_ops != nullptr;
+    }
+
+    void operator()()
+    {
+        if (m_ops != nullptr) {
+            m_ops->invoke(storage_ptr());
+        }
+    }
+
+    void reset() noexcept
+    {
+        if (m_ops != nullptr) {
+            m_ops->destroy(storage_ptr());
+            m_ops = nullptr;
+            m_heap = nullptr;
+        }
+    }
+
+private:
+    struct Ops
+    {
+        void (*invoke)(void* ptr);
+        void (*destroy)(void* ptr) noexcept;
+        void (*move_inline)(void* dst, void* src) noexcept;
+    };
+
+    void* storage_ptr() noexcept
+    {
+        return m_heap != nullptr ? m_heap : static_cast<void*>(m_inline);
+    }
+
+    template <typename Fn>
+    void init_from(Fn&& fn)
+    {
+        constexpr bool kFitsInline =
+            sizeof(Fn) <= kInlineBytes &&
+            alignof(Fn) <= alignof(std::max_align_t) &&
+            std::is_nothrow_move_constructible_v<Fn>;
+
+        if constexpr (kFitsInline) {
+            static constexpr Ops kOps{
+                +[](void* ptr) { (*static_cast<Fn*>(ptr))(); },
+                +[](void* ptr) noexcept { static_cast<Fn*>(ptr)->~Fn(); },
+                +[](void* dst, void* src) noexcept {
+                    new (dst) Fn(std::move(*static_cast<Fn*>(src)));
+                    static_cast<Fn*>(src)->~Fn();
+                },
+            };
+            new (m_inline) Fn(std::move(fn));
+            m_heap = nullptr;
+            m_ops = &kOps;
+        } else {
+            static constexpr Ops kOps{
+                +[](void* ptr) { (*static_cast<Fn*>(ptr))(); },
+                +[](void* ptr) noexcept { delete static_cast<Fn*>(ptr); },
+                nullptr,
+            };
+            m_heap = new Fn(std::move(fn));
+            m_ops = &kOps;
+        }
+    }
+
+    void move_from(BlockingTask&& other) noexcept
+    {
+        if (other.m_ops == nullptr) {
+            return;
+        }
+        m_ops = other.m_ops;
+        if (other.m_heap != nullptr) {
+            m_heap = std::exchange(other.m_heap, nullptr);
+            other.m_ops = nullptr;
+        } else {
+            m_heap = nullptr;
+            other.m_ops->move_inline(m_inline, other.m_inline);
+            other.m_ops = nullptr;
+        }
+    }
+
+    alignas(std::max_align_t) std::byte m_inline[kInlineBytes];
+    void* m_heap = nullptr;
+    const Ops* m_ops = nullptr;
+};
+
 class BlockingExecutor
 {
 public:
-    BlockingExecutor();  ///< 使用默认线程数与空闲超时配置构造执行器
-    /**
-     * @brief 自定义最小/最大线程数和空闲超时时间
-     * @param minWorkers 最少工作线程数量
-     * @param maxWorkers 最多工作线程数量
-     * @param keepAlive 空闲工作线程保留时长
-     */
+    BlockingExecutor();
     BlockingExecutor(size_t minWorkers, size_t maxWorkers, std::chrono::milliseconds keepAlive);
-    ~BlockingExecutor();  ///< 停止执行器并等待工作线程全部退出
+    ~BlockingExecutor();
 
-    /**
-     * @brief 停止接收任务并等待现有阻塞任务排空。
-     *
-     * Runtime 在停止 IO scheduler 前调用此方法，确保阻塞任务的异步
-     * completion 能够唤醒仍在 scheduler 上等待的协程。
-     * @return 无返回值
-     */
     void stop() noexcept;
 
     BlockingExecutor(const BlockingExecutor&) = delete;
     BlockingExecutor& operator=(const BlockingExecutor&) = delete;
 
-    /**
-     * @brief 提交一个阻塞任务；必要时会拉起额外工作线程
-     * @param task 协程任务
-     * @return 成功时返回空值，失败时返回 BlockingExecutorError 错误
-     */
-    std::expected<void, BlockingExecutorError> submit(std::function<void()> task);
+    std::expected<void, BlockingExecutorError> submit(BlockingTask task);
 
 private:
-    /**
-     * @brief 工作线程主循环，持续拉取并执行阻塞任务
-     * @param initial_task 初始任务
-     * @return 无返回值
-     */
-    void worker_loop(std::function<void()> initial_task);
-    /**
-     * @brief 在持锁状态下回收一个空闲工作线程计数
-     * @return 无返回值
-     */
-    void retire_worker_locked();
-    /**
-     * @brief 根据当前机器并发度推导默认最大线程数
-     * @return size_t 操作结果
-     */
+    void worker_loop(BlockingTask initial_task);
+    void retire_worker();
     static size_t default_max_workers();
 
-    size_t m_minWorkers;  ///< 最少保留的工作线程数
-    size_t m_maxWorkers;  ///< 允许扩张到的最大工作线程数
-    std::chrono::milliseconds m_keepAlive;  ///< 空闲线程超过该时间后允许退出
+    size_t m_minWorkers;
+    size_t m_maxWorkers;
+    std::chrono::milliseconds m_keepAlive;
 
-    std::mutex m_mutex;  ///< 保护任务队列和线程状态
-    std::condition_variable m_taskCv;  ///< 新任务到达时唤醒工作线程
-    std::condition_variable m_shutdownCv;  ///< 析构等待所有线程退出时使用
-    std::deque<std::function<void()>> m_tasks;  ///< 待执行阻塞任务队列
+    moodycamel::ConcurrentQueue<BlockingTask> m_tasks;
+    alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_pendingTasks{0};
+    alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_workerCount{0};
+    std::atomic<size_t> m_idleWorkers{0};
+    std::atomic<size_t> m_activeSubmits{0};
+    std::atomic<bool> m_stopping{false};
 
-    size_t m_workerCount{0};  ///< 当前已创建的工作线程数
-    size_t m_idleWorkers{0};  ///< 当前空闲工作线程数
-    bool m_stopping{false};  ///< 执行器是否处于停止中
+    std::mutex m_parkMutex;
+    std::condition_variable m_taskCv;
+    std::condition_variable m_shutdownCv;
 };
 
-} // namespace galay::kernel
+}  // namespace galay::kernel
 
-#endif // GALAY_KERNEL_BLOCKING_EXECUTOR_H
+#endif  // GALAY_KERNEL_BLOCKING_EXECUTOR_H

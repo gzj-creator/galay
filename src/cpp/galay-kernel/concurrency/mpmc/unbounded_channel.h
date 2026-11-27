@@ -774,43 +774,58 @@ private:
         return true;
     }
 
-    Block* take_block_locked(uint64_t base) noexcept
+    Block* take_recycled_block_locked() noexcept
     {
-        Block* block = nullptr;
         Block** link = &m_retiredBlocks;
         while (*link != nullptr) {
             if (block_slots_are_free(**link)) {
-                block = *link;
+                Block* block = *link;
                 *link = block->poolNext;
                 block->poolNext = nullptr;
-                break;
+                block->next.store(nullptr, std::memory_order_relaxed);
+                block->state.store(BlockState::kActive, std::memory_order_relaxed);
+                return block;
             }
             link = &(*link)->poolNext;
         }
-        if (block == nullptr) {
-            block = new (std::nothrow) Block;
-            if (block == nullptr) {
-                return nullptr;
-            }
-            block->allNext = m_allBlocks;
-            m_allBlocks = block;
-        }
+        return nullptr;
+    }
 
-        block->next.store(nullptr, std::memory_order_relaxed);
-        block->state.store(BlockState::kActive, std::memory_order_relaxed);
+    static void initialize_block_slots(Block& block, uint64_t base) noexcept
+    {
+        block.next.store(nullptr, std::memory_order_relaxed);
+        block.state.store(BlockState::kActive, std::memory_order_relaxed);
         for (uint64_t offset = 0; offset < kSlotsPerBlock; ++offset) {
-            block->slots[static_cast<size_t>(offset)].sequence.store(
+            block.slots[static_cast<size_t>(offset)].sequence.store(
                 base + offset, std::memory_order_relaxed);
         }
-        block->base.store(base, std::memory_order_release);
-        return block;
+        block.base.store(base, std::memory_order_release);
     }
 
     Block* allocate_block(uint64_t base) noexcept
     {
         lock_block_pool();
-        Block* block = take_block_locked(base);
+        Block* block = take_recycled_block_locked();
         unlock_block_pool();
+
+        bool freshly_allocated = false;
+        if (block == nullptr) {
+            block = new (std::nothrow) Block;
+            if (block == nullptr) {
+                return nullptr;
+            }
+            freshly_allocated = true;
+        }
+
+        // 在自旋锁外初始化 4,096 个槽位，消除跨块分配期间对其他并发线程的长时间阻塞。
+        initialize_block_slots(*block, base);
+
+        if (freshly_allocated) {
+            lock_block_pool();
+            block->allNext = m_allBlocks;
+            m_allBlocks = block;
+            unlock_block_pool();
+        }
         return block;
     }
 
@@ -836,6 +851,7 @@ private:
             return next;
         }
 
+        // 1. 先尝试从回收池快速认领空闲块（不执行堆分配与 4,096 槽位循环）。
         lock_block_pool();
         if (block.base.load(std::memory_order_acquire) != expectedBase ||
             block.state.load(std::memory_order_acquire) != BlockState::kActive) {
@@ -843,17 +859,64 @@ private:
             return nullptr;
         }
         next = block.next.load(std::memory_order_acquire);
-        if (next == nullptr) {
-            next = take_block_locked(nextBase);
-            if (next != nullptr) {
-                block.next.store(next, std::memory_order_release);
+        if (next != nullptr) {
+            const bool ok =
+                next->base.load(std::memory_order_acquire) == nextBase &&
+                next->state.load(std::memory_order_acquire) == BlockState::kActive;
+            unlock_block_pool();
+            return ok ? next : nullptr;
+        }
+        Block* candidate = take_recycled_block_locked();
+        unlock_block_pool();
+
+        // 2. 锁外分配新块并初始化 4,096 个 sequence 槽位。
+        bool freshly_allocated = false;
+        if (candidate == nullptr) {
+            candidate = new (std::nothrow) Block;
+            if (candidate == nullptr) {
+                return nullptr;
             }
-        } else if (next->base.load(std::memory_order_acquire) != nextBase ||
-                   next->state.load(std::memory_order_acquire) !=
-                       BlockState::kActive) {
-            next = nullptr;
+            freshly_allocated = true;
+        }
+        initialize_block_slots(*candidate, nextBase);
+
+        // 3. 重新加锁安装 block.next；若并发线程已先行安装，则把候选块放入回收池复用。
+        lock_block_pool();
+        if (freshly_allocated) {
+            candidate->allNext = m_allBlocks;
+            m_allBlocks = candidate;
+        }
+        if (block.base.load(std::memory_order_acquire) != expectedBase ||
+            block.state.load(std::memory_order_acquire) != BlockState::kActive) {
+            for (uint64_t offset = 0; offset < kSlotsPerBlock; ++offset) {
+                candidate->slots[static_cast<size_t>(offset)].sequence.store(
+                    nextBase + offset + kSlotsPerBlock, std::memory_order_relaxed);
+            }
+            candidate->state.store(BlockState::kRetired, std::memory_order_release);
+            candidate->poolNext = m_retiredBlocks;
+            m_retiredBlocks = candidate;
+            unlock_block_pool();
+            return nullptr;
+        }
+        next = block.next.load(std::memory_order_acquire);
+        if (next == nullptr) {
+            block.next.store(candidate, std::memory_order_release);
+            next = candidate;
+        } else {
+            for (uint64_t offset = 0; offset < kSlotsPerBlock; ++offset) {
+                candidate->slots[static_cast<size_t>(offset)].sequence.store(
+                    nextBase + offset + kSlotsPerBlock, std::memory_order_relaxed);
+            }
+            candidate->state.store(BlockState::kRetired, std::memory_order_release);
+            candidate->poolNext = m_retiredBlocks;
+            m_retiredBlocks = candidate;
+            if (next->base.load(std::memory_order_acquire) != nextBase ||
+                next->state.load(std::memory_order_acquire) != BlockState::kActive) {
+                next = nullptr;
+            }
         }
         unlock_block_pool();
+
         if (next != nullptr) {
             if ((m_tail.load(std::memory_order_acquire) & kPositionMask) >=
                     nextBase ||
@@ -1441,21 +1504,20 @@ private:
         if (count == 0) {
             return std::vector<T>{};
         }
+        auto first = try_recv_impl(token);
+        if (!first.has_value()) {
+            return std::nullopt;
+        }
         std::vector<T> values;
-        values.resize(count);
-        size_t received = 0;
-        while (received < count) {
+        values.reserve(std::min<size_t>(count, 256));
+        values.push_back(std::move(*first));
+        while (values.size() < count) {
             auto value = try_recv_impl(token);
             if (!value.has_value()) {
                 break;
             }
-            values[received] = std::move(*value);
-            ++received;
+            values.push_back(std::move(*value));
         }
-        if (received == 0) {
-            return std::nullopt;
-        }
-        values.resize(received);
         return values;
     }
 

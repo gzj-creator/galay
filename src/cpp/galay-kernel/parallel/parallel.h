@@ -205,8 +205,10 @@ class ParallelAwaitable;
 class ParallelWork
 {
 public:
+    static constexpr std::size_t kInlineBytes = 32;
     using Invoke = ParallelError (*)(void* object) noexcept;
     using Destroy = void (*)(void* object) noexcept;
+    using Relocate = void (*)(void* dst, void* src) noexcept;
 
     constexpr ParallelWork() noexcept = default;
 
@@ -214,21 +216,15 @@ public:
     ParallelWork& operator=(const ParallelWork&) = delete;
 
     ParallelWork(ParallelWork&& other) noexcept
-        : m_object(other.m_object),
-          m_invoke(other.m_invoke),
-          m_destroy(other.m_destroy)
     {
-        other.clear();
+        move_from(std::move(other));
     }
 
     ParallelWork& operator=(ParallelWork&& other) noexcept
     {
         if (this != &other) {
             reset();
-            m_object = other.m_object;
-            m_invoke = other.m_invoke;
-            m_destroy = other.m_destroy;
-            other.clear();
+            move_from(std::move(other));
         }
         return *this;
     }
@@ -237,21 +233,21 @@ public:
 
     bool valid() const noexcept
     {
-        return m_object != nullptr && m_invoke != nullptr && m_destroy != nullptr;
+        return m_invoke != nullptr && m_destroy != nullptr;
     }
 
-    ParallelError invoke() const noexcept
+    ParallelError invoke() noexcept
     {
         if (!valid()) {
             return ParallelError(ParallelErrorCode::kAllocationFailed);
         }
-        return m_invoke(m_object);
+        return m_invoke(storage_ptr());
     }
 
     void reset() noexcept
     {
-        if (m_object != nullptr && m_destroy != nullptr) {
-            m_destroy(m_object);
+        if (m_invoke != nullptr && m_destroy != nullptr) {
+            m_destroy(storage_ptr());
         }
         clear();
     }
@@ -281,14 +277,7 @@ public:
         static_assert(std::is_nothrow_invocable_v<Fn&>,
                       "parallel::work callable must be noexcept");
 
-        auto* model = new (std::nothrow) Model(Fn(std::forward<F>(function)));
-        if (model == nullptr) {
-            return {};
-        }
-
-        ParallelWork result;
-        result.m_object = model;
-        result.m_invoke = [](void* object) noexcept {
+        constexpr Invoke kInvokeFn = [](void* object) noexcept {
             auto& callable = static_cast<Model*>(object)->function;
             if constexpr (std::is_same_v<Result, void>) {
                 std::invoke(callable);
@@ -301,25 +290,74 @@ public:
                 return outcome.error();
             }
         };
-        result.m_destroy = [](void* object) noexcept {
-            delete static_cast<Model*>(object);
-        };
-        return result;
+
+        ParallelWork result;
+        if constexpr (sizeof(Model) <= kInlineBytes &&
+                      alignof(Model) <= alignof(std::max_align_t)) {
+            new (result.m_inline) Model(Fn(std::forward<F>(function)));
+            result.m_heap = nullptr;
+            result.m_invoke = kInvokeFn;
+            result.m_destroy = [](void* object) noexcept {
+                static_cast<Model*>(object)->~Model();
+            };
+            result.m_relocate = [](void* dst, void* src) noexcept {
+                new (dst) Model(std::move(*static_cast<Model*>(src)));
+                static_cast<Model*>(src)->~Model();
+            };
+            return result;
+        } else {
+            auto* model = new (std::nothrow) Model(Fn(std::forward<F>(function)));
+            if (model == nullptr) {
+                return {};
+            }
+            result.m_heap = model;
+            result.m_invoke = kInvokeFn;
+            result.m_destroy = [](void* object) noexcept {
+                delete static_cast<Model*>(object);
+            };
+            result.m_relocate = nullptr;
+            return result;
+        }
     }
 
 private:
     friend class detail::ParallelState;
 
-    void clear() noexcept
+    void* storage_ptr() noexcept
     {
-        m_object = nullptr;
-        m_invoke = nullptr;
-        m_destroy = nullptr;
+        return m_heap != nullptr ? m_heap : static_cast<void*>(m_inline);
     }
 
-    void* m_object = nullptr;
+    void move_from(ParallelWork&& other) noexcept
+    {
+        if (!other.valid()) {
+            return;
+        }
+        m_invoke = other.m_invoke;
+        m_destroy = other.m_destroy;
+        m_relocate = other.m_relocate;
+        if (other.m_heap != nullptr) {
+            m_heap = std::exchange(other.m_heap, nullptr);
+        } else {
+            m_heap = nullptr;
+            other.m_relocate(m_inline, other.m_inline);
+        }
+        other.clear();
+    }
+
+    void clear() noexcept
+    {
+        m_heap = nullptr;
+        m_invoke = nullptr;
+        m_destroy = nullptr;
+        m_relocate = nullptr;
+    }
+
+    alignas(std::max_align_t) std::byte m_inline[kInlineBytes]{};
+    void* m_heap = nullptr;
     Invoke m_invoke = nullptr;
     Destroy m_destroy = nullptr;
+    Relocate m_relocate = nullptr;
 };
 
 /**

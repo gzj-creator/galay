@@ -330,9 +330,6 @@
 #if __has_include(<future>)
 #include <future>
 #endif
-#if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>)
-#include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
-#endif
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #endif

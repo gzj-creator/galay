@@ -22,10 +22,12 @@
 
 #include "../core/scheduler.hpp"
 #include "../core/timer_scheduler.h"
+#include "../../galay-utils/common/cache_line.hpp"
 #include <cstddef>
+#include <cstdint>
 #include <thread>
 #include <atomic>
-#include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 
 namespace galay::kernel
 {
@@ -197,6 +199,9 @@ private:
         }
         const bool accepted = m_queue.enqueue(ParallelTask{std::move(task)});
         m_submission_count.fetch_sub(1, std::memory_order_release);
+        if (accepted && !owner_worker) {
+            notify_worker();
+        }
         return accepted;
     }
 
@@ -212,7 +217,13 @@ private:
         if (!bind_task(task)) {
             return false;
         }
-        return m_resumeQueue.push(std::move(task));
+        if (!m_resumeQueue.push(std::move(task))) {
+            return false;
+        }
+        if (detail::current_scheduler() != this) {
+            notify_worker();
+        }
+        return true;
     }
 
     /**
@@ -264,14 +275,24 @@ private:
      */
     void worker_loop();
 
+    void notify_worker() noexcept
+    {
+        m_wake_seq.fetch_add(1, std::memory_order_seq_cst);
+        if (m_sleeping.load(std::memory_order_seq_cst)) {
+            m_wake_seq.notify_one();
+        }
+    }
+
 private:
-    std::thread m_thread;                                       ///< 工作线程
-    moodycamel::BlockingConcurrentQueue<ParallelTask> m_queue;   ///< 任务队列（阻塞）
-    moodycamel::BlockingConcurrentQueue<ParallelWorkItem> m_workQueue; ///< 同步计算工作队列
-    detail::TaskResumeQueue m_resumeQueue;                       ///< Waker 专用无分配恢复队列
-    std::atomic<bool> m_running{false};                         ///< 运行状态
-    std::atomic<bool> m_worker_active{false};                    ///< worker 线程仍在执行（含停机排空阶段）
-    std::atomic<std::size_t> m_submission_count{0};              ///< 正在进入普通队列的提交者数量
+    std::thread m_thread;                                              ///< 工作线程
+    moodycamel::ConcurrentQueue<ParallelTask> m_queue;                 ///< 任务队列（无锁）
+    moodycamel::ConcurrentQueue<ParallelWorkItem> m_workQueue;         ///< 同步计算工作队列（无锁）
+    detail::TaskResumeQueue m_resumeQueue;                             ///< Waker 专用无分配恢复队列
+    alignas(::galay::utils::kCacheLineSize) std::atomic<uint32_t> m_wake_seq{0};  ///< 统一 futex/ulock 唤醒代数
+    std::atomic<bool> m_sleeping{false};                               ///< worker 是否正在睡眠等待
+    alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态
+    std::atomic<bool> m_worker_active{false};                          ///< worker 线程仍在执行（含停机排空阶段）
+    std::atomic<std::size_t> m_submission_count{0};                    ///< 正在进入普通队列的提交者数量
 };
 
 } // namespace galay::kernel

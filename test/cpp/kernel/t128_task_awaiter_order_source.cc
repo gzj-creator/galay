@@ -70,13 +70,13 @@ int main() {
     }
 
     const std::string await_suspend =
-        extract_function(task, "bool await_suspend(std::coroutine_handle<Promise> handle)");
+        extract_function(task, "std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle)");
     if (await_suspend.empty()) {
         std::cerr << "[T128] failed to locate TaskAwaiter::await_suspend\n";
         return 1;
     }
 
-    const auto attach_pos = await_suspend.find("childTask.state()->m_next");
+    const auto attach_pos = await_suspend.find("childState->m_next");
     const auto schedule_pos = await_suspend.find("schedule_task_immediately(childTask)");
     if (attach_pos == std::string::npos) {
         std::cerr << "[T128] TaskAwaiter::await_suspend must attach child_task.m_next\n";

@@ -1,51 +1,31 @@
 /**
  * @file async_waiter.h
- * @brief 异步等待器
+ * @brief 单原子状态机跨线程异步等待器
  * @author galay-kernel
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供跨线程的协程等待机制，支持返回结果。
- * 典型用于 ParallelScheduler 计算任务完成后通知 IO 协程。
- *
- * 使用方式：
- * @code
- * // IO 任务中
- * AsyncWaiter<int> waiter;
- * schedule_task(*parallelScheduler, compute_task(&waiter));
- * auto result = co_await waiter.wait();  // 挂起等待
- * if (result) {
- *     // 使用 result.value()
- * }
- *
- * // 使用超时
- * auto result = co_await waiter.wait().timeout(100ms);
- * if (!result) {
- *     // 超时或错误
- * }
- *
- * // 计算任务中
- * Task<void> compute_task(AsyncWaiter<int>* waiter) {
- *     int result = heavyCompute();
- *     waiter->notify(result);  // 唤醒等待任务
- *     co_return;
- * }
- * @endcode
+ * @details 提供跨线程一次性结果交付与唤醒原语（`AsyncWaiter<T>` 与 `AsyncWaiter<void>`）：
+ * - 统一单原子 `AsyncWaiterState` 状态机，消除旧实现三原子分裂以及 `notify()` 与 `mark_timeout()` / `await_resume()`
+ *   并发读写 `Waker` 的数据竞争；
+ * - 为非 `void` `AsyncWaiter<T>` 补齐完整的 `.timeout(...)` 取消与唤醒裁决支持。
  */
 
 #ifndef GALAY_KERNEL_ASYNC_WAITER_H
 #define GALAY_KERNEL_ASYNC_WAITER_H
 
+#include "../common/error.h"
 #include "../core/task.h"
 #include "../core/timeout.hpp"
 #include "../core/waker.h"
-#include "../common/error.h"
 #include <atomic>
 #include <concepts>
-#include <optional>
-#include <expected>
 #include <coroutine>
-#include <type_traits>
 #include <cstdint>
+#include <expected>
+#include <new>
+#include <optional>
+#include <type_traits>
+#include <utility>
 
 namespace galay::kernel
 {
@@ -54,323 +34,360 @@ enum class AsyncWaiterState : uint8_t {
     kEmpty,
     kWaiting,
     kReady,
+    kTimedOut,
 };
 
-template<typename T>
+template <typename T>
 class AsyncWaiter;
 
+namespace detail
+{
+
+class AsyncWaiterCore
+{
+public:
+    AsyncWaiterCore() noexcept = default;
+    AsyncWaiterCore(const AsyncWaiterCore&) = delete;
+    AsyncWaiterCore& operator=(const AsyncWaiterCore&) = delete;
+
+    bool try_begin_notify() noexcept
+    {
+        return !m_notified.exchange(true, std::memory_order_acq_rel);
+    }
+
+    void publish_ready_and_wake() noexcept
+    {
+        const auto previous = m_state.exchange(AsyncWaiterState::kReady, std::memory_order_acq_rel);
+        if (previous != AsyncWaiterState::kWaiting) {
+            return;
+        }
+        // m_state 从 kWaiting 原子转为 kReady：当前线程独占完成唤醒权，mark_timeout 的 CAS 必定失败。
+        if (m_timeout_timer != nullptr) {
+            auto timer = std::move(m_timeout_timer);
+            if (timer->try_complete_operation()) {
+                (void)timer->completion_waker().request_wake();
+            }
+            return;
+        }
+        (void)m_local_waker.request_wake();
+    }
+
+    bool prepare_wait(Waker&& waker, TimeoutTimer::ptr timeout_timer) noexcept
+    {
+        if (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kReady) {
+            return false;
+        }
+        m_has_timeout = static_cast<bool>(timeout_timer);
+        if (m_has_timeout) {
+            m_timeout_timer = std::move(timeout_timer);
+        } else {
+            m_local_waker.~DeferredWaker();
+            new (&m_local_waker) DeferredWaker(std::move(waker));
+        }
+        return true;
+    }
+
+    bool finish_wait_after_cas(bool cas_succeeded) noexcept
+    {
+        if (!cas_succeeded) {
+            // notify() 已先行发布 kReady，当前等待线程仍独占本地唤醒槽位，直接清理并同步恢复。
+            m_timeout_timer.reset();
+            m_local_waker.clear_waker();
+            return false;
+        }
+        if (m_has_timeout) {
+            return true;
+        }
+        return m_local_waker.arm();
+    }
+
+    void cancel_on_timeout() noexcept
+    {
+        AsyncWaiterState expected = AsyncWaiterState::kWaiting;
+        if (m_state.compare_exchange_strong(expected,
+                                            AsyncWaiterState::kTimedOut,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+            // 当前线程独占将 kWaiting -> kTimedOut，notify() 的 exchange 不会触碰唤醒器。
+            m_timeout_timer.reset();
+            m_local_waker.clear_waker();
+        }
+    }
+
+    void cleanup_after_ready_resume() noexcept
+    {
+        if (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kReady) {
+            m_timeout_timer.reset();
+            m_local_waker.clear_waker();
+        }
+    }
+
+    bool is_waiting() const noexcept
+    {
+        return m_state.load(std::memory_order_acquire) == AsyncWaiterState::kWaiting;
+    }
+
+    bool is_ready() const noexcept
+    {
+        return m_state.load(std::memory_order_acquire) == AsyncWaiterState::kReady;
+    }
+
+    std::atomic<AsyncWaiterState> m_state{AsyncWaiterState::kEmpty};
+
+private:
+    DeferredWaker m_local_waker{};
+    TimeoutTimer::ptr m_timeout_timer{};
+    std::atomic<bool> m_notified{false};
+    bool m_has_timeout = false;
+};
+
+}  // namespace detail
+
 /**
- * @brief AsyncWaiter 的等待体
- * @tparam T 等待结果类型
- * @details 支持和 `TimeoutSupport` 组合使用；超时后 `await_resume()` 返回 IOError。
+ * @brief AsyncWaiter<T> 的等待体
  */
-template<typename T>
-class AsyncWaiterAwaitable : public TimeoutSupport<AsyncWaiterAwaitable<T>>
+template <typename T>
+class AsyncWaiterAwaitable : public TimeoutMethods<AsyncWaiterAwaitable<T>>
 {
 public:
     static_assert(std::movable<T> && (!std::is_void_v<T>),
                   "AsyncWaiterAwaitable<T> requires movable, non-void T");
 
-    /**
-     * @brief 构造等待体
-     * @param waiter 关联的等待器；调用方需保证其在等待完成前保持有效
-     */
-    explicit AsyncWaiterAwaitable(AsyncWaiter<T>* waiter) : m_waiter(waiter) {}
+    explicit AsyncWaiterAwaitable(AsyncWaiter<T>* waiter) noexcept
+        : m_waiter(waiter)
+    {
+    }
 
-    /**
-     * @brief 如果结果已经 ready，则返回 true 以避免挂起
-     * @return 无需挂起时返回 true，否则返回 false
-     */
     bool await_ready() const noexcept;
-    /**
-     * @brief 注册等待协程并在结果未就绪时挂起
-     * @param handle 句柄
-     * @return 协程需要保持挂起时返回 true，否则返回 false
-     */
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) noexcept;
-    /**
-     * @brief 返回结果；若超时则返回 IOError(kTimeout, 0)
-     * @return 成功时返回 T，失败时返回 IOError 错误
-     */
+
     std::expected<T, IOError> await_resume() noexcept;
+
+    void mark_timeout() noexcept;
+
+    void bind_timeout_timer(const TimeoutTimer::ptr& timer) noexcept
+    {
+        m_timeout_timer = timer;
+    }
 
 private:
     friend struct WithTimeout<AsyncWaiterAwaitable<T>>;
-    AsyncWaiter<T>* m_waiter;
-    std::expected<T, IOError> m_result;
+    AsyncWaiter<T>* m_waiter = nullptr;
+    TimeoutTimer::ptr m_timeout_timer{};
+    bool m_timed_out = false;
 };
 
 /**
  * @brief void 特化的等待体
- * @details 用于不携带返回值、只传递完成信号的跨线程等待场景。
  */
-template<>
-class AsyncWaiterAwaitable<void> : public TimeoutSupport<AsyncWaiterAwaitable<void>>
+template <>
+class AsyncWaiterAwaitable<void> : public TimeoutMethods<AsyncWaiterAwaitable<void>>
 {
 public:
-    /**
-     * @brief 构造等待体
-     * @param waiter 关联的等待器；调用方需保证其在等待完成前保持有效
-     */
-    explicit AsyncWaiterAwaitable(AsyncWaiter<void>* waiter) : m_waiter(waiter) {}
+    explicit AsyncWaiterAwaitable(AsyncWaiter<void>* waiter) noexcept
+        : m_waiter(waiter)
+    {
+    }
 
-    /**
-     * @brief 如果完成信号已经到达，则返回 true 以避免挂起
-     * @return 无需挂起时返回 true，否则返回 false
-     */
     bool await_ready() const noexcept;
-    /**
-     * @brief 注册等待协程并在尚未完成时挂起
-     * @param handle 句柄
-     * @return 协程需要保持挂起时返回 true，否则返回 false
-     */
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) noexcept;
-    /**
-     * @brief 返回完成结果；超时时返回 IOError(kTimeout, 0)
-     * @return 成功时返回空值，失败时返回 IOError 错误
-     */
+
     std::expected<void, IOError> await_resume() noexcept;
-    /**
-     * @brief 标记超时并清理等待器中的外部 Waker
-     * @return 无返回值
-     */
+
     void mark_timeout() noexcept;
+
+    void bind_timeout_timer(const TimeoutTimer::ptr& timer) noexcept
+    {
+        m_timeout_timer = timer;
+    }
 
 private:
     friend struct WithTimeout<AsyncWaiterAwaitable<void>>;
-    AsyncWaiter<void>* m_waiter;
-    std::expected<void, IOError> m_result;
+    AsyncWaiter<void>* m_waiter = nullptr;
+    TimeoutTimer::ptr m_timeout_timer{};
+    std::expected<void, IOError> m_result{};
 };
 
 /**
  * @brief 异步等待器
- *
- * @tparam T 结果类型
- *
- * @details 用于跨线程 Task 同步。一个任务调用 wait() 挂起，
- * 另一个线程/任务调用 notify() 设置结果并唤醒。
- *
- * @note 线程安全，每个 AsyncWaiter 实例只能使用一次
  */
-template<typename T>
+template <typename T>
 class AsyncWaiter
 {
 public:
     static_assert(std::movable<T> && (!std::is_void_v<T>),
                   "AsyncWaiter<T> requires movable, non-void T");
-    AsyncWaiter() = default;
 
-    // 禁止拷贝和移动
+    AsyncWaiter() = default;
     AsyncWaiter(const AsyncWaiter&) = delete;
     AsyncWaiter& operator=(const AsyncWaiter&) = delete;
     AsyncWaiter(AsyncWaiter&&) = delete;
     AsyncWaiter& operator=(AsyncWaiter&&) = delete;
 
-    /**
-     * @brief 等待结果
-     * @return 与当前等待器绑定的 awaitable，可继续叠加 `.timeout(...)`
-     * @note 每个 AsyncWaiter 设计为单次使用；重复等待同一个实例不受支持
-     */
-    AsyncWaiterAwaitable<T> wait() {
+    AsyncWaiterAwaitable<T> wait() noexcept
+    {
         return AsyncWaiterAwaitable<T>(this);
     }
 
-    /**
-     * @brief 设置结果并唤醒等待的协程
-     * @param result 结果值
-     * @return true 成功通知，false 已经通知过
-     * @note 允许由其他线程调用；成功后会把等待协程唤醒回其原调度器
-     */
-    bool notify(T result) {
-        bool expected = false;
-        if (!m_notified.compare_exchange_strong(expected, true,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+    bool notify(T result)
+    {
+        if (!m_core.try_begin_notify()) {
             return false;
         }
-
-        m_result = std::move(result);
-        m_ready.store(true, std::memory_order_release);
-
-        const auto previous = m_state.exchange(AsyncWaiterState::kReady,
-                                               std::memory_order_acq_rel);
-        if (previous == AsyncWaiterState::kWaiting) {
-            m_waker.wake_up();
-        }
+        m_result.emplace(std::move(result));
+        m_core.publish_ready_and_wake();
         return true;
     }
 
-    /**
-     * @brief 检查是否正在等待
-     * @return true 当前已有协程注册在该等待器上并处于挂起状态
-     */
-    bool is_waiting() const {
-        return m_state.load(std::memory_order_acquire) == AsyncWaiterState::kWaiting;
-    }
-
-    /**
-     * @brief 检查结果是否就绪
-     * @return true 已调用 notify() 且结果对等待侧可见
-     */
-    bool is_ready() const {
-        return m_ready.load(std::memory_order_acquire);
-    }
+    bool is_waiting() const noexcept { return m_core.is_waiting(); }
+    bool is_ready() const noexcept { return m_core.is_ready(); }
 
 private:
     friend class AsyncWaiterAwaitable<T>;
 
-    std::optional<T> m_result;                  ///< 结果
-    std::atomic<AsyncWaiterState> m_state{AsyncWaiterState::kEmpty};  ///< 等待状态
-    std::atomic<bool> m_notified{false};        ///< 是否已经通知过
-    std::atomic<bool> m_ready{false};           ///< 结果是否就绪
-    Waker m_waker;
+    std::optional<T> m_result;
+    detail::AsyncWaiterCore m_core;
 };
 
 /**
  * @brief void 特化版本
- * @details 用于只需要完成通知、不需要返回值的场景。
  */
-template<>
+template <>
 class AsyncWaiter<void>
 {
 public:
     AsyncWaiter() = default;
-
     AsyncWaiter(const AsyncWaiter&) = delete;
     AsyncWaiter& operator=(const AsyncWaiter&) = delete;
     AsyncWaiter(AsyncWaiter&&) = delete;
     AsyncWaiter& operator=(AsyncWaiter&&) = delete;
 
-    /**
-     * @brief 等待完成通知
-     * @return 与当前等待器绑定的 awaitable，可继续叠加 `.timeout(...)`
-     */
-    AsyncWaiterAwaitable<void> wait() {
+    AsyncWaiterAwaitable<void> wait() noexcept
+    {
         return AsyncWaiterAwaitable<void>(this);
     }
 
-    /**
-     * @brief 发送完成通知并唤醒等待协程
-     * @return true 首次通知成功；false 已经通知过
-     * @note 允许由其他线程调用；成功后会把等待协程唤醒回其原调度器
-     */
-    bool notify() {
-        bool expected = false;
-        if (!m_notified.compare_exchange_strong(expected, true,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+    bool notify() noexcept
+    {
+        if (!m_core.try_begin_notify()) {
             return false;
         }
-
-        m_ready.store(true, std::memory_order_release);
-        const auto previous = m_state.exchange(AsyncWaiterState::kReady,
-                                               std::memory_order_acq_rel);
-        if (previous == AsyncWaiterState::kWaiting) {
-            m_waker.wake_up();
-        }
+        m_core.publish_ready_and_wake();
         return true;
     }
 
-    /**
-     * @brief 检查是否已有协程在等待
-     * @return true 当前已有协程注册在该等待器上并处于挂起状态
-     */
-    bool is_waiting() const {
-        return m_state.load(std::memory_order_acquire) == AsyncWaiterState::kWaiting;
-    }
-
-    /**
-     * @brief 检查完成信号是否已经到达
-     * @return true 已调用 notify() 且结果对等待侧可见
-     */
-    bool is_ready() const {
-        return m_ready.load(std::memory_order_acquire);
-    }
+    bool is_waiting() const noexcept { return m_core.is_waiting(); }
+    bool is_ready() const noexcept { return m_core.is_ready(); }
 
 private:
     friend class AsyncWaiterAwaitable<void>;
 
-    Waker m_waker;
-    std::atomic<AsyncWaiterState> m_state{AsyncWaiterState::kEmpty};
-    std::atomic<bool> m_notified{false};
-    std::atomic<bool> m_ready{false};
+    detail::AsyncWaiterCore m_core;
 };
 
-// AsyncWaiterAwaitable<T> 实现
-template<typename T>
-bool AsyncWaiterAwaitable<T>::await_ready() const noexcept {
-    return m_waiter->m_ready.load(std::memory_order_acquire);
+template <typename T>
+bool AsyncWaiterAwaitable<T>::await_ready() const noexcept
+{
+    return m_waiter != nullptr && m_waiter->is_ready();
 }
 
-template<typename T>
+template <typename T>
 template <typename Promise>
-bool AsyncWaiterAwaitable<T>::await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+bool AsyncWaiterAwaitable<T>::await_suspend(std::coroutine_handle<Promise> handle) noexcept
+{
     auto* waiter = m_waiter;
-    waiter->m_waker = Waker(handle);
-
-    if (waiter->m_ready.load(std::memory_order_acquire)) {
+    if (waiter == nullptr) {
+        m_timed_out = true;
+        return false;
+    }
+    if (!waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer))) {
         return false;
     }
 
     AsyncWaiterState expected = AsyncWaiterState::kEmpty;
-    if (waiter->m_state.compare_exchange_strong(expected,
-                                                AsyncWaiterState::kWaiting,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
-        return true;
-    }
-    return false;
+    const bool published = waiter->m_core.m_state.compare_exchange_strong(
+        expected,
+        AsyncWaiterState::kWaiting,
+        std::memory_order_acq_rel,
+        std::memory_order_acquire);
+    return waiter->m_core.finish_wait_after_cas(published);
 }
 
-template<typename T>
-std::expected<T, IOError> AsyncWaiterAwaitable<T>::await_resume() noexcept {
+template <typename T>
+void AsyncWaiterAwaitable<T>::mark_timeout() noexcept
+{
+    m_timed_out = true;
+    if (m_waiter != nullptr) {
+        m_waiter->m_core.cancel_on_timeout();
+    }
+}
+
+template <typename T>
+std::expected<T, IOError> AsyncWaiterAwaitable<T>::await_resume() noexcept
+{
+    if (m_waiter == nullptr) {
+        return std::unexpected(IOError(kParamInvalid, 0));
+    }
+    if (m_timed_out && !m_waiter->is_ready()) {
+        return std::unexpected(IOError(kTimeout, 0));
+    }
+    m_waiter->m_core.cleanup_after_ready_resume();
     if (m_waiter->m_result.has_value()) {
-        return std::move(m_waiter->m_result.value());
+        return std::move(*m_waiter->m_result);
     }
     return std::unexpected(IOError(kTimeout, 0));
 }
 
-// AsyncWaiterAwaitable<void> 实现
-inline bool AsyncWaiterAwaitable<void>::await_ready() const noexcept {
-    return m_waiter->m_ready.load(std::memory_order_acquire);
+inline bool AsyncWaiterAwaitable<void>::await_ready() const noexcept
+{
+    return m_waiter != nullptr && m_waiter->is_ready();
 }
 
 template <typename Promise>
-inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Promise> handle) noexcept
+{
     auto* waiter = m_waiter;
-    waiter->m_waker = Waker(handle);
-    if (waiter->m_ready.load(std::memory_order_acquire)) {
+    if (waiter == nullptr) {
+        m_result = std::unexpected(IOError(kParamInvalid, 0));
+        return false;
+    }
+    if (!waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer))) {
         return false;
     }
 
     AsyncWaiterState expected = AsyncWaiterState::kEmpty;
-    if (waiter->m_state.compare_exchange_strong(expected,
-                                                AsyncWaiterState::kWaiting,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
-        return true;
-    }
-    return false;
+    const bool published = waiter->m_core.m_state.compare_exchange_strong(
+        expected,
+        AsyncWaiterState::kWaiting,
+        std::memory_order_acq_rel,
+        std::memory_order_acquire);
+    return waiter->m_core.finish_wait_after_cas(published);
 }
 
-inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept {
+inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept
+{
     m_result = std::unexpected(IOError(kTimeout, 0));
-    AsyncWaiterState expected = AsyncWaiterState::kWaiting;
-    if (m_waiter->m_state.compare_exchange_strong(expected,
-                                                  AsyncWaiterState::kEmpty,
-                                                  std::memory_order_acq_rel,
-                                                  std::memory_order_acquire)) {
-        m_waiter->m_waker = Waker();
+    if (m_waiter != nullptr) {
+        m_waiter->m_core.cancel_on_timeout();
     }
 }
 
-inline std::expected<void, IOError> AsyncWaiterAwaitable<void>::await_resume() noexcept {
-    m_waiter->m_waker = Waker();
-    return m_result;
+inline std::expected<void, IOError> AsyncWaiterAwaitable<void>::await_resume() noexcept
+{
+    if (m_waiter == nullptr) {
+        return std::unexpected(IOError(kParamInvalid, 0));
+    }
+    if (!m_result.has_value() && !m_waiter->is_ready()) {
+        return m_result;
+    }
+    m_waiter->m_core.cleanup_after_ready_resume();
+    return {};
 }
 
-} // namespace galay::kernel
+}  // namespace galay::kernel
 
-#endif // GALAY_KERNEL_ASYNC_WAITER_H
+#endif  // GALAY_KERNEL_ASYNC_WAITER_H

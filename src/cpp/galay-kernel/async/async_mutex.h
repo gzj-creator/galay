@@ -1,47 +1,15 @@
 /**
  * @file async_mutex.h
- * @brief 异步互斥锁
+ * @brief 零分配侵入式 FIFO 异步互斥锁
  * @author galay-kernel
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供协程友好的互斥锁。当锁被占用时，调用方会挂起当前协程，
- * 而不是阻塞底层线程。`lock()` / `lock().timeout(...)` 的返回值均为
- * `std::expected<void, IOError>`：成功时为 value，超时或失败时为 error。
- *
- * 特性：
- * - 无锁等待队列（基于 moodycamel::ConcurrentQueue）
- * - 协程友好，支持 co_await
- * - 公平性：FIFO 顺序唤醒等待协程
- * - 线程安全
- * - 支持超时
- * - timeout / 直接抢锁成功后会清理 waiter，避免残留唤醒
- *
- * 使用方式：
- * @code
- * AsyncMutex mutex;
- *
- * galay::kernel::Task<void> task() {
- *     auto locked = co_await mutex.lock();
- *     if (!locked) {
- *         co_return;
- *     }
- *     // 临界区
- *     mutex.unlock();
- *     co_return;
- * }
- *
- * // 使用超时
- * galay::kernel::Task<void> task2() {
- *     auto locked = co_await mutex.lock().timeout(100ms);
- *     if (locked) {
- *         // 临界区
- *         mutex.unlock();
- *     } else if (galay::kernel::IOError::contains(locked.error().code(), galay::kernel::kTimeout)) {
- *         // 超时
- *     }
- *     co_return;
- * }
- * @endcode
+ * @details 提供协程友好的无锁状态机互斥锁：
+ * - 单原子字 `m_state` 同时编码锁占用位与新到达等待者的 Treiber 栈，彻底消除“先检查后重入队”丢唤醒死锁；
+ * - 持锁者在 `unlock()` 时将 Treiber 栈反转为私有 FIFO 链表并直接移交锁所有权，保证严格 FIFO 公平性；
+ * - 常规 `co_await mutex.lock()` 直接使用协程帧内联节点（0 堆分配、0 shared_ptr）；
+ * - 带 `.timeout(...)` 路径使用引用计数池化节点与 `TimeoutTimer::try_complete_operation()` 原子裁决，
+ *   超时协程立即安全销毁帧且绝不泄漏锁占用状态。
  */
 
 #ifndef GALAY_KERNEL_ASYNC_MUTEX_H
@@ -50,227 +18,394 @@
 #include "../core/task.h"
 #include "../core/timeout.hpp"
 #include "../core/waker.h"
-#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 #include <coroutine>
-#include <memory>
+#include <expected>
+#include <new>
+#include <utility>
+#include <vector>
 
 namespace galay::kernel
 {
 
 class AsyncMutex;
-class AsyncLockGuard;
+class AsyncMutexAwaitable;
 
-struct AsyncMutexWaiter
+namespace detail
 {
-    explicit AsyncMutexWaiter(Waker waiter_waker)
-        : waker(std::move(waiter_waker))
+
+struct alignas(16) AsyncMutexWaitNode
+{
+    AsyncMutexWaitNode* stack_next = nullptr;
+    AsyncMutexWaitNode* fifo_next = nullptr;
+    DeferredWaker local_waker{};
+    TimeoutTimer::ptr timeout_timer{};
+    std::atomic<uint32_t> refs{0};
+    bool pooled = false;
+
+    void reset_inline(Waker&& waker) noexcept
     {
+        stack_next = nullptr;
+        fifo_next = nullptr;
+        local_waker.~DeferredWaker();
+        new (&local_waker) DeferredWaker(std::move(waker));
+        timeout_timer.reset();
+        refs.store(0, std::memory_order_relaxed);
+        pooled = false;
     }
 
-    Waker waker;
-    std::atomic<bool> active{true};
+    void reset_timed(TimeoutTimer::ptr timer) noexcept
+    {
+        stack_next = nullptr;
+        fifo_next = nullptr;
+        local_waker.~DeferredWaker();
+        new (&local_waker) DeferredWaker{};
+        timeout_timer = std::move(timer);
+        refs.store(2, std::memory_order_relaxed);  // 1 awaitable + 1 mutex queue
+        pooled = true;
+    }
 };
 
+class AsyncMutexTimedNodePool
+{
+public:
+    static constexpr size_t kMaxCached = 512;
+
+    AsyncMutexTimedNodePool()
+    {
+        m_free.reserve(kMaxCached);
+    }
+
+    ~AsyncMutexTimedNodePool()
+    {
+        m_alive = false;
+        for (auto* node : m_free) {
+            delete node;
+        }
+    }
+
+    AsyncMutexWaitNode* acquire(TimeoutTimer::ptr timer)
+    {
+        AsyncMutexWaitNode* node = nullptr;
+        if (!m_free.empty()) {
+            node = m_free.back();
+            m_free.pop_back();
+        } else {
+            node = new (std::nothrow) AsyncMutexWaitNode{};
+        }
+        if (node != nullptr) {
+            node->reset_timed(std::move(timer));
+        }
+        return node;
+    }
+
+    void release(AsyncMutexWaitNode* node) noexcept
+    {
+        if (node == nullptr) {
+            return;
+        }
+        node->timeout_timer.reset();
+        node->local_waker.clear_waker();
+        if (m_alive && m_free.size() < kMaxCached && m_free.size() < m_free.capacity()) {
+            m_free.push_back(node);
+        } else {
+            delete node;
+        }
+    }
+
+private:
+    std::vector<AsyncMutexWaitNode*> m_free;
+    bool m_alive = true;
+};
+
+inline AsyncMutexTimedNodePool& async_mutex_node_pool() noexcept
+{
+    thread_local AsyncMutexTimedNodePool pool;
+    return pool;
+}
+
+inline void release_mutex_wait_node_ref(AsyncMutexWaitNode* node) noexcept
+{
+    if (node == nullptr || !node->pooled) {
+        return;
+    }
+    if (node->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        async_mutex_node_pool().release(node);
+    }
+}
+
+}  // namespace detail
 
 /**
  * @brief AsyncMutex 的等待体
  */
-class AsyncMutexAwaitable : public TimeoutSupport<AsyncMutexAwaitable>
+class AsyncMutexAwaitable : public TimeoutMethods<AsyncMutexAwaitable>
 {
 public:
-    /**
-     * @brief 构造与指定互斥锁绑定的等待体
-     * @param mutex 异步互斥锁
-     */
-    explicit AsyncMutexAwaitable(AsyncMutex* mutex) : m_mutex(mutex) {}
+    explicit AsyncMutexAwaitable(AsyncMutex* mutex) noexcept
+        : m_mutex(mutex)
+    {
+    }
 
-    /**
-     * @brief 若当前可直接抢锁则返回 true，避免挂起
-     * @return 无需挂起时返回 true，否则返回 false
-     */
-    bool await_ready() const noexcept;
-    /**
-     * @brief 注册 waiter，并在未抢到锁时挂起当前协程
-     * @param handle 句柄
-     * @return 协程需要保持挂起时返回 true，否则返回 false
-     */
+    AsyncMutexAwaitable(const AsyncMutexAwaitable&) = delete;
+    AsyncMutexAwaitable& operator=(const AsyncMutexAwaitable&) = delete;
+
+    AsyncMutexAwaitable(AsyncMutexAwaitable&& other) noexcept
+        : m_mutex(std::exchange(other.m_mutex, nullptr))
+        , m_result(std::move(other.m_result))
+        , m_timeout_timer(std::move(other.m_timeout_timer))
+        , m_waiter(std::exchange(other.m_waiter, nullptr))
+    {
+    }
+
+    AsyncMutexAwaitable& operator=(AsyncMutexAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            release_owned_node();
+            m_mutex = std::exchange(other.m_mutex, nullptr);
+            m_result = std::move(other.m_result);
+            m_timeout_timer = std::move(other.m_timeout_timer);
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+        }
+        return *this;
+    }
+
+    ~AsyncMutexAwaitable()
+    {
+        release_owned_node();
+    }
+
+    bool await_ready() noexcept;
+
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) noexcept;
+
     std::expected<void, IOError> await_resume() noexcept
     {
-        cancel_waiter();
-        m_waiter.reset();
+        if (m_waiter != nullptr && !m_waiter->pooled) {
+            m_waiter->local_waker.clear_waker();
+            m_waiter = nullptr;
+        } else {
+            release_owned_node();
+        }
         return m_result;
     }
-    /**
-     * @brief 标记等待超时，并让残留 waiter 在 unlock() 时失效
-     * @return 无返回值
-     */
-    void mark_timeout() noexcept;
+
+    void mark_timeout() noexcept
+    {
+        m_result = std::unexpected(IOError(kTimeout, 0));
+        release_owned_node();
+    }
+
+    void bind_timeout_timer(const TimeoutTimer::ptr& timer) noexcept
+    {
+        m_timeout_timer = timer;
+    }
 
 private:
     friend struct WithTimeout<AsyncMutexAwaitable>;
-    /**
-     * @brief 让当前 waiter 失效，防止后续陈旧唤醒
-     * @return 无返回值
-     */
-    void cancel_waiter() noexcept;
 
-    AsyncMutex* m_mutex;
-    std::expected<void, IOError> m_result;
-    std::shared_ptr<AsyncMutexWaiter> m_waiter;
+    void release_owned_node() noexcept
+    {
+        if (m_waiter != nullptr) {
+            auto* node = std::exchange(m_waiter, nullptr);
+            if (node->pooled) {
+                detail::release_mutex_wait_node_ref(node);
+            } else {
+                node->local_waker.clear_waker();
+            }
+        }
+    }
+
+    AsyncMutex* m_mutex = nullptr;
+    std::expected<void, IOError> m_result{};
+    TimeoutTimer::ptr m_timeout_timer{};
+    detail::AsyncMutexWaitNode* m_waiter = nullptr;
+    detail::AsyncMutexWaitNode m_inline_node{};
 };
 
 /**
- * @brief 异步互斥锁
- *
- * @details Task 友好的互斥锁实现，使用无锁队列管理等待任务。
- * 当锁被占用时，调用 lock() 的任务会被挂起并加入等待队列，
- * 而不是阻塞当前线程。unlock() 会唤醒队列中的下一个等待任务。
- *
- * 实现细节：
- * - 使用 atomic<bool> 管理锁状态
- * - 使用 moodycamel::ConcurrentQueue 作为无锁等待队列
- *
- * @note 线程安全，无锁实现
+ * @brief 零分配侵入式 FIFO 异步互斥锁
  */
 class AsyncMutex
 {
 public:
-    /**
-     * @brief 构造函数
-     * @param initial_capacity 等待队列初始容量，默认 32
-     */
-    explicit AsyncMutex(size_t initial_capacity = 32)
-        : m_waiters(initial_capacity) {}
+    explicit AsyncMutex(size_t /*initial_capacity*/ = 32) noexcept {}
 
-    // 禁止拷贝和移动
     AsyncMutex(const AsyncMutex&) = delete;
     AsyncMutex& operator=(const AsyncMutex&) = delete;
     AsyncMutex(AsyncMutex&&) = delete;
     AsyncMutex& operator=(AsyncMutex&&) = delete;
 
-    /**
-     * @brief 异步获取锁。
-     * @return 可等待对象；`co_await` 成功时返回 value，timeout 时返回 `IOError(kTimeout, ...)`
-     *
-     * @note
-     * - 不会阻塞底层线程，只会挂起当前协程
-     * - waiter 在 timeout 后会自动失效，避免残留唤醒
-     */
-    AsyncMutexAwaitable lock() {
+    AsyncMutexAwaitable lock() noexcept
+    {
         return AsyncMutexAwaitable(this);
     }
 
-    /**
-     * @brief 释放锁并唤醒一个仍然有效的等待协程。
-     *
-     * @return 无返回值
-     * @note
-     * - 必须仅由当前持锁路径调用
-     * - 如果队列中的 waiter 已 timeout 或已失效，会被跳过而不会重新占锁
-     */
-    void unlock() {
-        m_locked.store(false, std::memory_order_release);
-        wake_next_waiter_if_unlocked();
+    void unlock() noexcept
+    {
+        for (;;) {
+            // 1. 优先按严格 FIFO 顺序唤醒当前持锁者已接管的等待链表。
+            while (m_fifo_head != nullptr) {
+                detail::AsyncMutexWaitNode* node = m_fifo_head;
+                m_fifo_head = node->fifo_next;
+                node->fifo_next = nullptr;
+                if (transfer_lock_to_waiter(node)) {
+                    return;
+                }
+            }
+
+            // 2. FIFO 链表为空，若没有新入栈等待者则原子释放锁。
+            uintptr_t state = m_state.load(std::memory_order_acquire);
+            if (state == kLockedNoWaiters) {
+                if (m_state.compare_exchange_strong(state,
+                                                    kUnlocked,
+                                                    std::memory_order_release,
+                                                    std::memory_order_acquire)) {
+                    return;
+                }
+            }
+            if (state == kUnlocked) {
+                return;
+            }
+
+            // 3. 原子摘取 Treiber 栈（保持锁占用态 kLockedNoWaiters）并反转为严格 FIFO 顺序。
+            const uintptr_t raw_stack =
+                m_state.exchange(kLockedNoWaiters, std::memory_order_acq_rel);
+            if (raw_stack != kLockedNoWaiters && raw_stack != kUnlocked) {
+                detail::AsyncMutexWaitNode* fifo = nullptr;
+                auto* cursor = reinterpret_cast<detail::AsyncMutexWaitNode*>(raw_stack);
+                while (cursor != nullptr) {
+                    detail::AsyncMutexWaitNode* next = cursor->stack_next;
+                    cursor->stack_next = nullptr;
+                    cursor->fifo_next = fifo;
+                    fifo = cursor;
+                    cursor = next;
+                }
+                m_fifo_head = fifo;
+            }
+        }
     }
 
-    /**
-     * @brief 观察当前锁状态。
-     * @return `true` 表示当前有路径持锁；该结果只适合诊断/断言，不应用作无竞争同步条件
-     */
-    bool is_locked() const {
-        return m_locked.load(std::memory_order_acquire);
+    bool is_locked() const noexcept
+    {
+        return m_state.load(std::memory_order_acquire) != kUnlocked;
     }
 
 private:
     friend class AsyncMutexAwaitable;
-    friend class AsyncScopedLockAwaitable;
 
-    /**
-     * @brief 尝试获取锁（非阻塞，仅内部使用）
-     * @return true 成功获取锁，false 锁被占用
-     */
-    bool try_lock() {
-        bool expected = false;
-        return m_locked.compare_exchange_strong(expected, true,
-                                                 std::memory_order_acq_rel,
-                                                 std::memory_order_acquire);
+    static constexpr uintptr_t kUnlocked = 0;
+    static constexpr uintptr_t kLockedNoWaiters = 1;
+
+    bool try_lock() noexcept
+    {
+        uintptr_t expected = kUnlocked;
+        return m_state.compare_exchange_strong(expected,
+                                               kLockedNoWaiters,
+                                               std::memory_order_acquire,
+                                               std::memory_order_relaxed);
     }
 
-    /**
-     * @brief 当锁空闲时把锁转交给等待队列中的下一个有效 waiter。
-     * @return 无返回值
-     * @note 调用者不需要持锁；本函数不会阻塞线程。
-     */
-    void wake_next_waiter_if_unlocked() {
-        if (m_locked.load(std::memory_order_acquire)) {
-            return;
+    static bool transfer_lock_to_waiter(detail::AsyncMutexWaitNode* node) noexcept
+    {
+        if (!node->pooled) {
+            // 非超时内联节点：锁所有权直接移交给该等待协程；request_wake 是最后一次触碰帧内存。
+            (void)node->local_waker.request_wake();
+            return true;
         }
 
-        std::shared_ptr<AsyncMutexWaiter> waiter;
-        while (m_waiters.try_dequeue(waiter))
-        {
-            if (!waiter) {
-                continue;
+        TimeoutTimer* timer = node->timeout_timer.get();
+        if (timer != nullptr) {
+            if (!timer->try_complete_operation()) {
+                // 超时已先获胜，跳过该失效节点并继续将锁移交给后续等待者或解锁。
+                detail::release_mutex_wait_node_ref(node);
+                return false;
             }
-
-            bool expected = true;
-            if (!waiter->active.compare_exchange_strong(expected, false,
-                                                        std::memory_order_acq_rel,
-                                                        std::memory_order_acquire)) {
-                continue;
-            }
-
-            if (try_lock())
-            {
-                waiter->waker.wake_up();
-                return;
-            } else {
-                waiter->active.store(true, std::memory_order_release);
-                m_waiters.enqueue(std::move(waiter));
-                return;
-            }
+            auto& gate = timer->completion_waker();
+            (void)gate.request_wake();
+            detail::release_mutex_wait_node_ref(node);
+            return true;
         }
+
+        detail::release_mutex_wait_node_ref(node);
+        return false;
     }
 
-    moodycamel::ConcurrentQueue<std::shared_ptr<AsyncMutexWaiter>> m_waiters;  ///< 无锁等待队列
-    std::atomic<bool> m_locked{false};                      ///< 锁状态
+    std::atomic<uintptr_t> m_state{kUnlocked};
+    detail::AsyncMutexWaitNode* m_fifo_head = nullptr;
 };
 
-// AsyncMutexAwaitable 实现
-inline bool AsyncMutexAwaitable::await_ready() const noexcept {
-    if (m_mutex->try_lock()) {
-        const_cast<AsyncMutexAwaitable*>(this)->m_result = {};
+inline bool AsyncMutexAwaitable::await_ready() noexcept
+{
+    if (m_mutex != nullptr && m_mutex->try_lock()) {
+        m_result = {};
         return true;
     }
     return false;
 }
 
 template <typename Promise>
-inline bool AsyncMutexAwaitable::await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+inline bool AsyncMutexAwaitable::await_suspend(std::coroutine_handle<Promise> handle) noexcept
+{
     auto* mutex = m_mutex;
-    m_waiter = std::make_shared<AsyncMutexWaiter>(Waker(handle));
+    if (mutex == nullptr) {
+        m_result = std::unexpected(IOError(kParamInvalid, 0));
+        return false;
+    }
+
+    const bool has_timeout = static_cast<bool>(m_timeout_timer);
+    if (has_timeout) {
+        m_waiter = detail::async_mutex_node_pool().acquire(std::move(m_timeout_timer));
+        if (m_waiter == nullptr) {
+            m_result = std::unexpected(IOError(kOutOfMemory, 0));
+            return false;
+        }
+    } else {
+        m_inline_node.reset_inline(Waker(handle));
+        m_waiter = &m_inline_node;
+    }
+
     auto waiter = m_waiter;
-    mutex->m_waiters.enqueue(std::move(waiter));
-    mutex->wake_next_waiter_if_unlocked();
-    return true;
-}
+    uintptr_t state = mutex->m_state.load(std::memory_order_acquire);
+    for (;;) {
+        if (state == AsyncMutex::kUnlocked) {
+            if (mutex->m_state.compare_exchange_weak(state,
+                                                     AsyncMutex::kLockedNoWaiters,
+                                                     std::memory_order_acquire,
+                                                     std::memory_order_acquire)) {
+                if (has_timeout) {
+                    // 同步抢锁成功：回收队列侧与本地侧的池节点引用。
+                    detail::release_mutex_wait_node_ref(waiter);
+                    release_owned_node();
+                } else {
+                    waiter->local_waker.clear_waker();
+                    m_waiter = nullptr;
+                }
+                m_result = {};
+                return false;
+            }
+            continue;
+        }
 
-inline void AsyncMutexAwaitable::mark_timeout() noexcept {
-    cancel_waiter();
-    m_result = std::unexpected(IOError(kTimeout, 0));
-}
-
-inline void AsyncMutexAwaitable::cancel_waiter() noexcept {
-    if (m_waiter) {
-        const bool was_active = m_waiter->active.exchange(false, std::memory_order_acq_rel);
-        if (was_active) {
-            m_waiter->waker = Waker();
+        waiter->stack_next = (state == AsyncMutex::kLockedNoWaiters)
+            ? nullptr
+            : reinterpret_cast<detail::AsyncMutexWaitNode*>(state);
+        if (mutex->m_state.compare_exchange_weak(state,
+                                                 reinterpret_cast<uintptr_t>(waiter),
+                                                 std::memory_order_release,
+                                                 std::memory_order_acquire)) {
+            if (has_timeout) {
+                // WithTimeout 在注册定时器后统一调用 timer->arm_waker()。
+                return true;
+            }
+            return waiter->local_waker.arm();
         }
     }
 }
-} // namespace galay::kernel
 
-#endif // GALAY_KERNEL_ASYNC_MUTEX_H
+}  // namespace galay::kernel
+
+#endif  // GALAY_KERNEL_ASYNC_MUTEX_H

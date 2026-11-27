@@ -216,6 +216,7 @@ public:
         }
         // 1. 处理待添加的定时器
         process_pending_timers();
+        sweep_cancelled_higher_wheel_slots();
 
         // 2. 快速路径：如果没有定时器，直接返回
         if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
@@ -469,6 +470,48 @@ private:
         m_currentTick = 0;
     }
 
+    /**
+     * @brief 每次 tick 渐进扫描 4 个高层时间轮槽位，及时摘除已取消的长周期定时器，避免长期钉住内存。
+     */
+    void sweep_cancelled_higher_wheel_slots() noexcept
+    {
+        if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
+            return;
+        }
+        static constexpr size_t kTotalHigherSlots =
+            WHEEL2_SIZE + WHEEL3_SIZE + WHEEL4_SIZE + WHEEL5_SIZE;
+        static constexpr size_t kSlotsPerTick = 4;
+
+        for (size_t step = 0; step < kSlotsPerTick; ++step) {
+            const size_t cursor = (m_sweepCursor + step) % kTotalHigherSlots;
+            TimerList* slot = nullptr;
+            if (cursor < WHEEL2_SIZE) {
+                slot = &m_wheel2[cursor];
+            } else if (cursor < WHEEL2_SIZE + WHEEL3_SIZE) {
+                slot = &m_wheel3[cursor - WHEEL2_SIZE];
+            } else if (cursor < WHEEL2_SIZE + WHEEL3_SIZE + WHEEL4_SIZE) {
+                slot = &m_wheel4[cursor - WHEEL2_SIZE - WHEEL3_SIZE];
+            } else {
+                slot = &m_wheel5[cursor - WHEEL2_SIZE - WHEEL3_SIZE - WHEEL4_SIZE];
+            }
+            if (slot->empty()) {
+                continue;
+            }
+            TimerList retained;
+            while (Timer* node = slot->pop_front()) {
+                if (node->done() || node->cancelled()) {
+                    Timer::ptr dropped = std::move(node->m_wheel_self);
+                    (void)dropped;
+                    m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
+                } else {
+                    retained.push_back(node);
+                }
+            }
+            *slot = std::move(retained);
+        }
+        m_sweepCursor = (m_sweepCursor + kSlotsPerTick) % kTotalHigherSlots;
+    }
+
 private:
     // 计数器（原子操作，用于监控）
     alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_wheelSize;
@@ -476,6 +519,7 @@ private:
 
     uint64_t m_tickDuration;
     uint64_t m_currentTick;
+    size_t m_sweepCursor = 0;
 
     // 时间轮（只由定时器线程访问，无需加锁）
     std::vector<TimerList> m_wheel1;

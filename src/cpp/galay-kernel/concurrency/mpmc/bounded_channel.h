@@ -387,7 +387,7 @@ public:
     {
         const auto result = ring_enqueue_result(std::move(value));
         if (result == RingEnqueueResult::kSent) {
-            if (m_recvWaiterPathUsed.load(std::memory_order_seq_cst)) {
+            if (m_recvWaiterCount.load(std::memory_order_seq_cst) != 0) {
                 request_pump(kRecvWork);
             }
             return true;
@@ -431,7 +431,7 @@ public:
         if (ring_dequeue_to([&value](T&& item) {
                 value.emplace(std::move(item));
             })) {
-            if (m_sendWaiterPathUsed.load(std::memory_order_seq_cst)) {
+            if (m_sendWaiterCount.load(std::memory_order_seq_cst) != 0) {
                 request_pump(kSendWork);
             }
             return value;
@@ -653,7 +653,9 @@ private:
      * @param waiter 等待节点
      * @return 节点已在队列中或成功入队时返回 true，入队失败时返回 false
      */
-    bool enqueue_waiter(WaiterQueue& waiters, const WaiterPtr& waiter) noexcept
+    bool enqueue_waiter(WaiterQueue& waiters,
+                        std::atomic<size_t>& waiterCount,
+                        const WaiterPtr& waiter) noexcept
     {
         bool expected = false;
         if (!waiter->queued.compare_exchange_strong(expected,
@@ -662,9 +664,11 @@ private:
                                                     std::memory_order_acquire)) {
             return true;
         }
+        waiterCount.fetch_add(1, std::memory_order_seq_cst);
         if (waiters.enqueue(waiter)) {
             return true;
         }
+        waiterCount.fetch_sub(1, std::memory_order_acq_rel);
         waiter->queued.store(false, std::memory_order_release);
         return false;
     }
@@ -880,7 +884,7 @@ private:
             if (start == TimeoutTimer::OperationStart::kBusy) {
                 if (waiter->state.load(std::memory_order_acquire) ==
                         channel_detail::ChannelWaiterState::kWaiting &&
-                    enqueue_waiter(m_sendWaiters, waiter)) {
+                    enqueue_waiter(m_sendWaiters, m_sendWaiterCount, waiter)) {
                     return BoundedWaiterProgress::kWaiting;
                 }
                 return BoundedWaiterProgress::kSkipped;
@@ -960,7 +964,7 @@ private:
             return BoundedWaiterProgress::kCompleted;
         }
 
-        if (!enqueue_waiter(m_sendWaiters, waiter)) {
+        if (!enqueue_waiter(m_sendWaiters, m_sendWaiterCount, waiter)) {
             const bool committed =
                 !timeoutOperationStarted || timeoutTimer->commit_operation();
             waiter->state.store(committed ? channel_detail::ChannelWaiterState::kFailed
@@ -1016,7 +1020,7 @@ private:
             if (start == TimeoutTimer::OperationStart::kBusy) {
                 if (waiter->state.load(std::memory_order_acquire) ==
                         channel_detail::ChannelWaiterState::kWaiting &&
-                    enqueue_waiter(m_recvWaiters, waiter)) {
+                    enqueue_waiter(m_recvWaiters, m_recvWaiterCount, waiter)) {
                     return BoundedWaiterProgress::kWaiting;
                 }
                 return BoundedWaiterProgress::kSkipped;
@@ -1079,7 +1083,7 @@ private:
             return BoundedWaiterProgress::kCompleted;
         }
 
-        if (!enqueue_waiter(m_recvWaiters, waiter)) {
+        if (!enqueue_waiter(m_recvWaiters, m_recvWaiterCount, waiter)) {
             const bool committed =
                 !timeoutOperationStarted || timeoutTimer->commit_operation();
             waiter->state.store(committed ? channel_detail::ChannelWaiterState::kFailed
@@ -1139,34 +1143,24 @@ private:
         }
     }
 
-    /**
-     * @brief 推进接收 waiter，直到队列耗尽或首个 live waiter 因无数据重新阻塞。
-     * @param wakeHead 待唤醒链表的头节点引用
-     * @param wakeTail 待唤醒链表的尾节点引用
-     * @return 无返回值
-     */
     void drain_recv_waiters(WaiterPtr& wakeHead, WaiterPtr& wakeTail) noexcept
     {
         WaiterPtr waiter;
         while (try_dequeue_waiter(m_recvWaiters, waiter)) {
             const auto progress = try_complete_recv_waiter(waiter, wakeHead, wakeTail);
+            m_recvWaiterCount.fetch_sub(1, std::memory_order_acq_rel);
             if (progress == BoundedWaiterProgress::kWaiting) {
                 return;
             }
         }
     }
 
-    /**
-     * @brief 推进发送 waiter，直到队列耗尽或首个 live waiter 因 ring 满重新阻塞。
-     * @param wakeHead 待唤醒链表的头节点引用
-     * @param wakeTail 待唤醒链表的尾节点引用
-     * @return 无返回值
-     */
     void drain_send_waiters(WaiterPtr& wakeHead, WaiterPtr& wakeTail) noexcept
     {
         WaiterPtr waiter;
         while (try_dequeue_waiter(m_sendWaiters, waiter)) {
             const auto progress = try_complete_send_waiter(waiter, wakeHead, wakeTail);
+            m_sendWaiterCount.fetch_sub(1, std::memory_order_acq_rel);
             if (progress == BoundedWaiterProgress::kWaiting) {
                 return;
             }
@@ -1215,12 +1209,10 @@ private:
     alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> m_tail{0};
     alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> m_head{0};
     alignas(::galay::utils::kCacheLineSize) std::atomic<uint8_t> m_pumpState{0};
-    // Once an async waiter path has been used, keep the waiter-aware path enabled.
-    // Before that point, synchronous try_send/try_recv avoid polling empty waiter queues.
     alignas(::galay::utils::kCacheLineSize)
-        std::atomic<bool> m_recvWaiterPathUsed{false};
+        std::atomic<size_t> m_recvWaiterCount{0};
     alignas(::galay::utils::kCacheLineSize)
-        std::atomic<bool> m_sendWaiterPathUsed{false};
+        std::atomic<size_t> m_sendWaiterCount{0};
     const size_t m_capacity;
     const size_t m_mask;
     std::vector<Slot> m_slots;
@@ -1298,13 +1290,16 @@ inline bool BoundedSendAwaitable<T>::await_suspend(
         Waker(handle), std::move(timeoutTimer));
     waiter->value.emplace(std::move(m_value));
     m_waiter = waiter;
-    channel->m_sendWaiterPathUsed.store(true, std::memory_order_seq_cst);
-    if (!channel->enqueue_waiter(channel->m_sendWaiters, waiter)) {
+    if (!channel->enqueue_waiter(channel->m_sendWaiters,
+                                 channel->m_sendWaiterCount,
+                                 waiter)) {
         waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
         return false;
     }
     channel->synchronize_send_waiter_path();
-    channel->request_pump(BoundedChannel<T>::kSendWork);
+    if (channel->m_sendWaiterCount.load(std::memory_order_seq_cst) != 0) {
+        channel->request_pump(BoundedChannel<T>::kSendWork);
+    }
     if (waiter->timeoutTimer != nullptr) {
         // WithTimeout 在 timer 注册完成后统一发布共享 completion gate。
         return true;
@@ -1392,13 +1387,16 @@ inline bool BoundedRecvAwaitable<T>::await_suspend(
     auto waiter = std::make_shared<BoundedChannelWaiter<T>>(
         Waker(handle), std::move(timeoutTimer));
     m_waiter = waiter;
-    channel->m_recvWaiterPathUsed.store(true, std::memory_order_seq_cst);
-    if (!channel->enqueue_waiter(channel->m_recvWaiters, waiter)) {
+    if (!channel->enqueue_waiter(channel->m_recvWaiters,
+                                 channel->m_recvWaiterCount,
+                                 waiter)) {
         waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
         return false;
     }
     channel->synchronize_recv_waiter_path();
-    channel->request_pump(BoundedChannel<T>::kRecvWork);
+    if (channel->m_recvWaiterCount.load(std::memory_order_seq_cst) != 0) {
+        channel->request_pump(BoundedChannel<T>::kRecvWork);
+    }
     if (waiter->timeoutTimer != nullptr) {
         return true;
     }
@@ -1492,13 +1490,16 @@ inline bool BoundedRecvBatchAwaitable<T>::await_suspend(
     auto waiter = std::make_shared<BoundedChannelWaiter<T>>(
         Waker(handle), std::move(timeoutTimer));
     m_waiter = waiter;
-    channel->m_recvWaiterPathUsed.store(true, std::memory_order_seq_cst);
-    if (!channel->enqueue_waiter(channel->m_recvWaiters, waiter)) {
+    if (!channel->enqueue_waiter(channel->m_recvWaiters,
+                                 channel->m_recvWaiterCount,
+                                 waiter)) {
         waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
         return false;
     }
     channel->synchronize_recv_waiter_path();
-    channel->request_pump(BoundedChannel<T>::kRecvWork);
+    if (channel->m_recvWaiterCount.load(std::memory_order_seq_cst) != 0) {
+        channel->request_pump(BoundedChannel<T>::kRecvWork);
+    }
     if (waiter->timeoutTimer != nullptr) {
         return true;
     }
