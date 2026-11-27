@@ -12,17 +12,17 @@
 #define GALAY_UTILS_POOL_HPP
 
 #include "defn.hpp"
+#include <atomic>
 #include <chrono>
 #include <concepts>
-#include <cstddef>
-#include <type_traits>
-#include <memory>
-#include <functional>
-#include <queue>
-#include <mutex>
 #include <condition_variable>
-#include <atomic>
+#include <cstddef>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace galay::utils {
 
@@ -51,13 +51,79 @@ concept IsPoolable = std::is_base_of_v<PoolableObject, T> || requires(T t) {
 
 /**
  * @brief 泛型对象池（RAII 支持）
- * @details 提供对象的获取、归还、容量限制和收缩功能。支持自定义创建和销毁函数。
+ * @details 提供对象的获取、归还、容量限制和收缩功能。使用轻量类型化删除器替代
+ *          std::function 消除热路径类型擦除开销，并使用 LIFO vector 提升缓存局部性。
  * @tparam T 池化对象类型
  */
 template<typename T>
 class ObjectPool {
+private:
+    struct State {
+        using Creator = std::function<T*()>;
+        using Destroyer = std::function<void(T*)>;
+
+        State(size_t max_size, Creator create, Destroyer destroy)
+            : maxSize(max_size)
+            , creator(std::move(create))
+            , destroyer(std::move(destroy)) {}
+
+        ~State() {
+            clear();
+        }
+
+        void clear() {
+            std::vector<T*> to_destroy;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                to_destroy.swap(pool);
+                poolSize.store(0, std::memory_order_relaxed);
+            }
+            for (T* obj : to_destroy) {
+                destroyer(obj);
+            }
+        }
+
+        void release(T* obj) {
+            bool should_destroy = false;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (maxSize == 0 || pool.size() < maxSize) {
+                    pool.push_back(obj);
+                    poolSize.store(pool.size(), std::memory_order_relaxed);
+                } else {
+                    should_destroy = true;
+                }
+            }
+            if (should_destroy) {
+                destroyer(obj);
+            }
+        }
+
+        mutable std::mutex mutex;
+        std::vector<T*> pool;
+        size_t maxSize;
+        Creator creator;
+        Destroyer destroyer;
+        std::atomic<size_t> totalCreated{0};
+        std::atomic<size_t> poolSize{0};
+    };
+
 public:
-    using Ptr = std::unique_ptr<T, std::function<void(T*)>>; ///< RAII 智能指针类型
+    /** @brief 轻量类型化删除器：避免每次 acquire() 构造 std::function。 */
+    struct Deleter {
+        std::shared_ptr<State> state;
+
+        void operator()(T* p) const noexcept {
+            if (p != nullptr && state != nullptr) {
+                if constexpr (IsPoolable<T>) {
+                    p->reset();
+                }
+                state->release(p);
+            }
+        }
+    };
+
+    using Ptr = std::unique_ptr<T, Deleter>; ///< RAII 智能指针类型
     using Creator = std::function<T*()>; ///< 对象创建函数类型
     using Destroyer = std::function<void(T*)>; ///< 对象销毁函数类型
 
@@ -76,11 +142,12 @@ public:
               maxSize,
               creator ? std::move(creator) : []() { return new T(); },
               destroyer ? std::move(destroyer) : [](T* p) { delete p; })) {
+        m_state->pool.reserve(maxSize > 0 ? std::max(initialSize, maxSize) : initialSize);
         for (size_t i = 0; i < initialSize; ++i) {
-            m_state->pool.push(m_state->creator());
-            ++m_state->totalCreated;
-            ++m_state->poolSize;
+            m_state->pool.push_back(m_state->creator());
+            m_state->totalCreated.fetch_add(1, std::memory_order_relaxed);
         }
+        m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
     }
 
     ~ObjectPool() {
@@ -96,26 +163,18 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             if (!m_state->pool.empty()) {
-                obj = m_state->pool.front();
-                m_state->pool.pop();
-                --m_state->poolSize;
+                obj = m_state->pool.back();
+                m_state->pool.pop_back();
+                m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
             }
         }
 
         if (!obj) {
             obj = m_state->creator();
-            ++m_state->totalCreated;
+            m_state->totalCreated.fetch_add(1, std::memory_order_relaxed);
         }
 
-        auto state = m_state;
-        return Ptr(obj, [state](T* p) {
-            if (p) {
-                if constexpr (IsPoolable<T>) {
-                    p->reset();
-                }
-                state->release(p);
-            }
-        });
+        return Ptr(obj, Deleter{m_state});
     }
 
     /**
@@ -128,9 +187,9 @@ public:
         {
             std::lock_guard<std::mutex> lock(m_state->mutex);
             if (!m_state->pool.empty()) {
-                obj = m_state->pool.front();
-                m_state->pool.pop();
-                --m_state->poolSize;
+                obj = m_state->pool.back();
+                m_state->pool.pop_back();
+                m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
             }
         }
 
@@ -138,15 +197,7 @@ public:
             return nullptr;
         }
 
-        auto state = m_state;
-        return Ptr(obj, [state](T* p) {
-            if (p) {
-                if constexpr (IsPoolable<T>) {
-                    p->reset();
-                }
-                state->release(p);
-            }
-        });
+        return Ptr(obj, Deleter{m_state});
     }
 
     /**
@@ -163,7 +214,7 @@ public:
      * @return 总创建数量
      */
     size_t total_created() const {
-        return m_state->totalCreated.load();
+        return m_state->totalCreated.load(std::memory_order_relaxed);
     }
 
     /**
@@ -189,54 +240,21 @@ public:
      * @return 无返回值
      */
     void shrink(size_t targetSize) {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        while (m_state->pool.size() > targetSize) {
-            m_state->destroyer(m_state->pool.front());
-            m_state->pool.pop();
-            --m_state->poolSize;
+        std::vector<T*> to_destroy;
+        {
+            std::lock_guard<std::mutex> lock(m_state->mutex);
+            while (m_state->pool.size() > targetSize) {
+                to_destroy.push_back(m_state->pool.back());
+                m_state->pool.pop_back();
+            }
+            m_state->poolSize.store(m_state->pool.size(), std::memory_order_relaxed);
+        }
+        for (T* obj : to_destroy) {
+            m_state->destroyer(obj);
         }
     }
 
 private:
-    struct State {
-        State(size_t max_size, Creator create, Destroyer destroy)
-            : maxSize(max_size)
-            , creator(std::move(create))
-            , destroyer(std::move(destroy)) {}
-
-        ~State() {
-            clear();
-        }
-
-        void clear() {
-            std::lock_guard<std::mutex> lock(mutex);
-            while (!pool.empty()) {
-                destroyer(pool.front());
-                pool.pop();
-            }
-            poolSize = 0;
-        }
-
-        void release(T* obj) {
-            std::lock_guard<std::mutex> lock(mutex);
-
-            if (maxSize == 0 || pool.size() < maxSize) {
-                pool.push(obj);
-                ++poolSize;
-            } else {
-                destroyer(obj);
-            }
-        }
-
-        mutable std::mutex mutex;
-        std::queue<T*> pool;
-        size_t maxSize;
-        Creator creator;
-        Destroyer destroyer;
-        std::atomic<size_t> totalCreated{0};
-        std::atomic<size_t> poolSize{0};
-    };
-
     std::shared_ptr<State> m_state;
 };
 
@@ -248,7 +266,18 @@ private:
 template<typename T>
 class BlockingObjectPool {
 public:
-    using Ptr = std::unique_ptr<T, std::function<void(T*)>>; ///< RAII 智能指针类型
+    /** @brief 轻量指针删除器，零堆分配与零间接调用。 */
+    struct Deleter {
+        BlockingObjectPool* pool = nullptr;
+
+        void operator()(T* p) const noexcept {
+            if (p != nullptr && pool != nullptr) {
+                pool->release_internal(p);
+            }
+        }
+    };
+
+    using Ptr = std::unique_ptr<T, Deleter>; ///< RAII 智能指针类型
     using Creator = std::function<T*()>; ///< 对象创建函数类型
     using Destroyer = std::function<void(T*)>; ///< 对象销毁函数类型
 
@@ -257,17 +286,18 @@ public:
                                 Destroyer destroyer = nullptr)
         : m_creator(creator ? std::move(creator) : []() { return new T(); })
         , m_destroyer(destroyer ? std::move(destroyer) : [](T* p) { delete p; }) {
+        m_pool.reserve(poolSize);
         for (size_t i = 0; i < poolSize; ++i) {
-            m_pool.push(m_creator());
+            m_pool.push_back(m_creator());
         }
     }
 
     ~BlockingObjectPool() {
         std::lock_guard<std::mutex> lock(m_mutex);
-        while (!m_pool.empty()) {
-            m_destroyer(m_pool.front());
-            m_pool.pop();
+        for (T* obj : m_pool) {
+            m_destroyer(obj);
         }
+        m_pool.clear();
     }
 
     BlockingObjectPool(const BlockingObjectPool&) = delete;
@@ -282,21 +312,10 @@ public:
         std::unique_lock<std::mutex> lock(m_mutex);
         m_cv.wait(lock, [this] { return !m_pool.empty(); });
 
-        T* obj = m_pool.front();
-        m_pool.pop();
+        T* obj = m_pool.back();
+        m_pool.pop_back();
 
-        return Ptr(obj, [this](T* p) {
-            if (p) {
-                if constexpr (IsPoolable<T>) {
-                    p->reset();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    m_pool.push(p);
-                }
-                m_cv.notify_one();
-            }
-        });
+        return Ptr(obj, Deleter{this});
     }
 
     /**
@@ -314,21 +333,10 @@ public:
             return nullptr;
         }
 
-        T* obj = m_pool.front();
-        m_pool.pop();
+        T* obj = m_pool.back();
+        m_pool.pop_back();
 
-        return Ptr(obj, [this](T* p) {
-            if (p) {
-                if constexpr (IsPoolable<T>) {
-                    p->reset();
-                }
-                {
-                    std::lock_guard<std::mutex> lock(m_mutex);
-                    m_pool.push(p);
-                }
-                m_cv.notify_one();
-            }
-        });
+        return Ptr(obj, Deleter{this});
     }
 
     /**
@@ -341,9 +349,20 @@ public:
     }
 
 private:
+    void release_internal(T* p) noexcept {
+        if constexpr (IsPoolable<T>) {
+            p->reset();
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_mutex);
+            m_pool.push_back(p);
+        }
+        m_cv.notify_one();
+    }
+
     mutable std::mutex m_mutex;
     std::condition_variable m_cv;
-    std::queue<T*> m_pool;
+    std::vector<T*> m_pool;
     Creator m_creator;
     Destroyer m_destroyer;
 };

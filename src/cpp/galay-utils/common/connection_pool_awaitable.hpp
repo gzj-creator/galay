@@ -64,10 +64,22 @@ public:
     }
 
     /**
-     * @brief 检查获取操作能否同步完成。
-     * @return 固定返回 false，由 await_suspend 决定即时恢复或挂起。
+     * @brief 检查获取操作能否同步完成（命中空闲连接时直接完成，免除协程挂起开销）。
+     * @return 已同步取得空闲连接时返回 true；需要异步建连或排队等待时返回 false。
      */
-    bool await_ready() const noexcept { return false; }
+    bool await_ready() noexcept
+    {
+        if (m_state != State::kInvalid) {
+            return m_state == State::kReady;
+        }
+        m_client = Traits::try_acquire(m_pool);
+        if (m_client != nullptr) {
+            m_state = State::kReady;
+            m_connect_awaitable.reset();
+            return true;
+        }
+        return false;
+    }
 
     /**
      * @brief 尝试复用、创建或排队等待连接。
@@ -236,7 +248,7 @@ public:
      * @brief 检查租约获取能否同步完成。
      * @return 底层获取等待体的检查结果。
      */
-    bool await_ready() const noexcept { return m_acquire.await_ready(); }
+    bool await_ready() noexcept { return m_acquire.await_ready(); }
 
     /**
      * @brief 把协程挂起委托给底层连接获取状态机。

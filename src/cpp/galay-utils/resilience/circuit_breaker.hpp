@@ -11,6 +11,7 @@
 #ifndef GALAY_UTILS_CIRCUIT_BREAKER_HPP
 #define GALAY_UTILS_CIRCUIT_BREAKER_HPP
 
+#include "../common/cache_line.hpp"
 #include "../common/defn.hpp"
 #include <chrono>
 #include <atomic>
@@ -411,10 +412,11 @@ private:
         }
     }
 
+    // 将只读配置与高频读的 m_state 与高频写计数隔离在不同缓存行，消除多核伪共享。
     CircuitBreakerConfig m_config;
     int64_t m_resetTimeoutNs;
     std::atomic<int> m_state;
-    std::atomic<size_t> m_failureCount;
+    alignas(kCacheLineSize) std::atomic<size_t> m_failureCount;
     std::atomic<size_t> m_successCount;
     std::atomic<size_t> m_halfOpenInFlight;
     std::atomic<int64_t> m_lastFailureTimeNs;

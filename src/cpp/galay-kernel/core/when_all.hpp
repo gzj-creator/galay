@@ -64,6 +64,7 @@ inline std::coroutine_handle<> resume_parent_from_combinator(TaskRef&& parent,
         parent_state->m_queued.store(false, std::memory_order_relaxed);
         parent_state->m_resume_queue_claimed.store(false, std::memory_order_release);
         *keepalive_slot = std::move(parent);
+        swap_current_task_state(parent_state);
         return handle;
     }
 
@@ -166,11 +167,16 @@ public:
         m_remaining.store(1, std::memory_order_relaxed);
 
         std::coroutine_handle<> direct_first = std::noop_coroutine();
-        launch_branches(parent_state, scheduler, direct_first, std::index_sequence_for<Ts...>{});
+        TaskState* direct_first_state = nullptr;
+        launch_branches(parent_state, scheduler, direct_first, direct_first_state,
+                        std::index_sequence_for<Ts...>{});
 
         if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             m_parent = TaskRef{};
             return handle;
+        }
+        if (direct_first_state != nullptr) {
+            swap_current_task_state(direct_first_state);
         }
         return direct_first;
     }
@@ -217,15 +223,17 @@ private:
     void launch_branches(TaskState* parent_state,
                          Scheduler* scheduler,
                          std::coroutine_handle<>& direct_first,
+                         TaskState*& direct_first_state,
                          std::index_sequence<Is...>) noexcept
     {
-        (launch_single_branch<Is>(parent_state, scheduler, direct_first), ...);
+        (launch_single_branch<Is>(parent_state, scheduler, direct_first, direct_first_state), ...);
     }
 
     template <std::size_t Index>
     void launch_single_branch(TaskState* parent_state,
                               Scheduler* scheduler,
-                              std::coroutine_handle<>& direct_first) noexcept
+                              std::coroutine_handle<>& direct_first,
+                              TaskState*& direct_first_state) noexcept
     {
         auto& task = std::get<Index>(m_tasks);
         using ElemT = std::tuple_element_t<Index, std::tuple<Ts...>>;
@@ -236,6 +244,7 @@ private:
 
         TaskState* child_state = child_ref.state();
         inherit_task_runtime(child_state, parent_state->m_runtime);
+        inherit_task_context(child_state, parent_state);
         if (child_state->m_scheduler == nullptr) {
             child_state->m_scheduler = scheduler;
         }
@@ -258,6 +267,7 @@ private:
             child_state->m_queued.store(false, std::memory_order_relaxed);
             child_state->m_resume_queue_claimed.store(false, std::memory_order_release);
             direct_first = child_state->m_handle;
+            direct_first_state = child_state;
             return;
         }
 
@@ -350,6 +360,7 @@ public:
         m_remaining.store(1, std::memory_order_relaxed);
 
         std::coroutine_handle<> direct_first = std::noop_coroutine();
+        TaskState* direct_first_state = nullptr;
         for (std::size_t i = 0; i < m_tasks.size(); ++i) {
             auto& task = m_tasks[i];
             const TaskRef& child_ref = TaskAccess::task_ref(task);
@@ -358,6 +369,7 @@ public:
             }
             TaskState* child_state = child_ref.state();
             inherit_task_runtime(child_state, parent_state->m_runtime);
+            inherit_task_context(child_state, parent_state);
             if (child_state->m_scheduler == nullptr) {
                 child_state->m_scheduler = scheduler;
             }
@@ -380,6 +392,7 @@ public:
                 child_state->m_queued.store(false, std::memory_order_relaxed);
                 child_state->m_resume_queue_claimed.store(false, std::memory_order_release);
                 direct_first = child_state->m_handle;
+                direct_first_state = child_state;
                 continue;
             }
 
@@ -395,6 +408,9 @@ public:
         if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             m_parent = TaskRef{};
             return handle;
+        }
+        if (direct_first_state != nullptr) {
+            swap_current_task_state(direct_first_state);
         }
         return direct_first;
     }
@@ -603,6 +619,7 @@ public:
             const TaskRef& child_ref = TaskAccess::task_ref(branch.task);
             TaskState* child_state = child_ref.state();
             inherit_task_runtime(child_state, parent_state->m_runtime);
+            inherit_task_context(child_state, parent_state);
             if (child_state->m_scheduler == nullptr) {
                 child_state->m_scheduler = scheduler;
             }

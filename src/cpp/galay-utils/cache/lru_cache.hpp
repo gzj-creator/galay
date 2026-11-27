@@ -271,7 +271,7 @@ public:
     Value* get(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(key);
+        auto it = m_index.find(std::addressof(key));
         if (it == m_index.end()) {
             record_miss();
             return nullptr;
@@ -292,7 +292,7 @@ public:
     const Value* get(const Key& key) const {
         purge_expired();
 
-        auto it = m_index.find(key);
+        auto it = m_index.find(std::addressof(key));
         if (it == m_index.end()) {
             record_miss();
             return nullptr;
@@ -312,7 +312,7 @@ public:
     Value* peek(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(key);
+        auto it = m_index.find(std::addressof(key));
         if (it == m_index.end()) {
             record_miss();
             return nullptr;
@@ -329,7 +329,7 @@ public:
     const Value* peek(const Key& key) const {
         purge_expired();
 
-        auto it = m_index.find(key);
+        auto it = m_index.find(std::addressof(key));
         if (it == m_index.end()) {
             record_miss();
             return nullptr;
@@ -346,7 +346,7 @@ public:
      */
     bool contains(const Key& key) const {
         purge_expired();
-        const bool found = m_index.find(key) != m_index.end();
+        const bool found = m_index.find(std::addressof(key)) != m_index.end();
         if (found) {
             record_hit();
         } else {
@@ -363,7 +363,7 @@ public:
     bool remove(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(key);
+        auto it = m_index.find(std::addressof(key));
         if (it == m_index.end()) {
             return false;
         }
@@ -378,8 +378,18 @@ public:
      * @details 会对当前仍存在的元素触发 Cleared 淘汰回调。
      */
     void clear() {
+        if (!m_on_evict) {
+            if constexpr (EnableStats) {
+                m_stats.clears += m_items.size();
+            }
+            m_index.clear();
+            m_items.clear();
+            m_expirations = {};
+            return;
+        }
+
         while (!m_items.empty()) {
-            auto it = m_index.find(m_items.back().key);
+            auto it = m_index.find(std::addressof(m_items.back().key));
             if (it == m_index.end()) {
                 m_items.pop_back();
                 continue;
@@ -387,9 +397,7 @@ public:
             erase_entry(it, EvictReason::Cleared);
         }
 
-        while (!m_expirations.empty()) {
-            m_expirations.pop();
-        }
+        m_expirations = {};
     }
 
     /**
@@ -475,9 +483,24 @@ private:
         }
     };
 
+    struct KeyPtrHash {
+        [[no_unique_address]] Hash hasher{};
+        size_t operator()(const Key* key) const {
+            return hasher(*key);
+        }
+    };
+
+    struct KeyPtrEqual {
+        [[no_unique_address]] KeyEqual equal{};
+        bool operator()(const Key* lhs, const Key* rhs) const {
+            return equal(*lhs, *rhs);
+        }
+    };
+
     using ItemList = std::list<Entry>;
     using ListIterator = typename ItemList::iterator;
-    using IndexMap = std::unordered_map<Key, ListIterator, Hash, KeyEqual>;
+    // 键仅存储在 std::list<Entry> 节点内，哈希索引保存稳定地址 const Key*，消除双份 Key 副本与分配。
+    using IndexMap = std::unordered_map<const Key*, ListIterator, KeyPtrHash, KeyPtrEqual>;
 
     Expiration expiration_from_ttl(std::optional<duration> ttl) const {
         if (!ttl.has_value()) {
@@ -498,37 +521,61 @@ private:
     bool put_with_expiration(K&& key, V&& value, Expiration expiration) {
         purge_expired();
 
-        Key normalized_key(std::forward<K>(key));
-        if (is_expired(expiration.expiresAt)) {
-            remove_expired_key(normalized_key);
-            return false;
+        if constexpr (std::same_as<std::remove_cvref_t<K>, Key>) {
+            if (is_expired(expiration.expiresAt)) {
+                remove_expired_key(key);
+                return false;
+            }
+            if (m_capacity == 0) {
+                remove_capacity_key(key);
+                return false;
+            }
+            auto indexIt = m_index.find(std::addressof(key));
+            if (indexIt != m_index.end()) {
+                auto itemIt = indexIt->second;
+                itemIt->value = std::forward<V>(value);
+                update_expiration(itemIt, expiration);
+                touch(itemIt);
+                record_update();
+                return true;
+            }
+            m_items.push_front(Entry{
+                Key(std::forward<K>(key)),
+                Value(std::forward<V>(value)),
+                std::nullopt,
+                std::nullopt,
+                next_version()
+            });
+        } else {
+            Key normalized_key(std::forward<K>(key));
+            if (is_expired(expiration.expiresAt)) {
+                remove_expired_key(normalized_key);
+                return false;
+            }
+            if (m_capacity == 0) {
+                remove_capacity_key(normalized_key);
+                return false;
+            }
+            auto indexIt = m_index.find(std::addressof(normalized_key));
+            if (indexIt != m_index.end()) {
+                auto itemIt = indexIt->second;
+                itemIt->value = std::forward<V>(value);
+                update_expiration(itemIt, expiration);
+                touch(itemIt);
+                record_update();
+                return true;
+            }
+            m_items.push_front(Entry{
+                std::move(normalized_key),
+                Value(std::forward<V>(value)),
+                std::nullopt,
+                std::nullopt,
+                next_version()
+            });
         }
-
-        if (m_capacity == 0) {
-            remove_capacity_key(normalized_key);
-            return false;
-        }
-
-        auto indexIt = m_index.find(normalized_key);
-        if (indexIt != m_index.end()) {
-            auto itemIt = indexIt->second;
-            itemIt->value = std::forward<V>(value);
-            update_expiration(itemIt, expiration);
-            touch(itemIt);
-            record_update();
-            return true;
-        }
-
-        m_items.push_front(Entry{
-            std::move(normalized_key),
-            Value(std::forward<V>(value)),
-            std::nullopt,
-            std::nullopt,
-            next_version()
-        });
 
         auto itemIt = m_items.begin();
-        auto [insertedIt, inserted] = m_index.emplace(itemIt->key, itemIt);
+        auto [insertedIt, inserted] = m_index.emplace(std::addressof(itemIt->key), itemIt);
         if (!inserted || insertedIt == m_index.end()) {
             m_items.pop_front();
             return false;
@@ -543,37 +590,61 @@ private:
     bool emplace_with_expiration(K&& key, Expiration expiration, Args&&... args) {
         purge_expired();
 
-        Key normalized_key(std::forward<K>(key));
-        if (is_expired(expiration.expiresAt)) {
-            remove_expired_key(normalized_key);
-            return false;
+        if constexpr (std::same_as<std::remove_cvref_t<K>, Key>) {
+            if (is_expired(expiration.expiresAt)) {
+                remove_expired_key(key);
+                return false;
+            }
+            if (m_capacity == 0) {
+                remove_capacity_key(key);
+                return false;
+            }
+            auto indexIt = m_index.find(std::addressof(key));
+            if (indexIt != m_index.end()) {
+                auto itemIt = indexIt->second;
+                itemIt->value = Value(std::forward<Args>(args)...);
+                update_expiration(itemIt, expiration);
+                touch(itemIt);
+                record_update();
+                return true;
+            }
+            m_items.push_front(Entry{
+                Key(std::forward<K>(key)),
+                Value(std::forward<Args>(args)...),
+                std::nullopt,
+                std::nullopt,
+                next_version()
+            });
+        } else {
+            Key normalized_key(std::forward<K>(key));
+            if (is_expired(expiration.expiresAt)) {
+                remove_expired_key(normalized_key);
+                return false;
+            }
+            if (m_capacity == 0) {
+                remove_capacity_key(normalized_key);
+                return false;
+            }
+            auto indexIt = m_index.find(std::addressof(normalized_key));
+            if (indexIt != m_index.end()) {
+                auto itemIt = indexIt->second;
+                itemIt->value = Value(std::forward<Args>(args)...);
+                update_expiration(itemIt, expiration);
+                touch(itemIt);
+                record_update();
+                return true;
+            }
+            m_items.push_front(Entry{
+                std::move(normalized_key),
+                Value(std::forward<Args>(args)...),
+                std::nullopt,
+                std::nullopt,
+                next_version()
+            });
         }
-
-        if (m_capacity == 0) {
-            remove_capacity_key(normalized_key);
-            return false;
-        }
-
-        auto indexIt = m_index.find(normalized_key);
-        if (indexIt != m_index.end()) {
-            auto itemIt = indexIt->second;
-            itemIt->value = Value(std::forward<Args>(args)...);
-            update_expiration(itemIt, expiration);
-            touch(itemIt);
-            record_update();
-            return true;
-        }
-
-        m_items.push_front(Entry{
-            std::move(normalized_key),
-            Value(std::forward<Args>(args)...),
-            std::nullopt,
-            std::nullopt,
-            next_version()
-        });
 
         auto itemIt = m_items.begin();
-        auto [insertedIt, inserted] = m_index.emplace(itemIt->key, itemIt);
+        auto [insertedIt, inserted] = m_index.emplace(std::addressof(itemIt->key), itemIt);
         if (!inserted || insertedIt == m_index.end()) {
             m_items.pop_front();
             return false;
@@ -638,7 +709,7 @@ private:
             ExpireNode node = top;
             m_expirations.pop();
 
-            auto indexIt = m_index.find(node.key);
+            auto indexIt = m_index.find(std::addressof(node.key));
             if (indexIt == m_index.end()) {
                 continue;
             }
@@ -660,7 +731,7 @@ private:
     void enforce_capacity() const {
         while (m_items.size() > m_capacity) {
             auto last = std::prev(m_items.end());
-            auto indexIt = m_index.find(last->key);
+            auto indexIt = m_index.find(std::addressof(last->key));
             if (indexIt == m_index.end()) {
                 auto next = m_items.erase(last);
                 if (next != m_items.end()) {
@@ -673,14 +744,14 @@ private:
     }
 
     void remove_expired_key(const Key& key) {
-        auto indexIt = m_index.find(key);
+        auto indexIt = m_index.find(std::addressof(key));
         if (indexIt != m_index.end()) {
             erase_entry(indexIt, EvictReason::Expired);
         }
     }
 
     void remove_capacity_key(const Key& key) {
-        auto indexIt = m_index.find(key);
+        auto indexIt = m_index.find(std::addressof(key));
         if (indexIt != m_index.end()) {
             erase_entry(indexIt, EvictReason::Capacity);
         }

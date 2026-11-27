@@ -56,6 +56,33 @@ struct TaskCompletionWaiter
 };
 
 /**
+ * @brief 协程局部上下文的侵入式引用计数基类
+ * @details 允许上层模块（如 galay-tracing）在 TaskState 上挂载不可变写时复制上下文，
+ *          在协程恢复、挂起和对称转移时随当前 TaskState 自动切换，并在创建子 Task 时自动继承。
+ *          未挂载时指针为空，热路径零堆分配。
+ */
+struct CoroutineContextBase
+{
+    std::atomic<uint32_t> refs{1};
+    void (*destroy)(CoroutineContextBase*) noexcept = nullptr;
+
+    void retain() noexcept
+    {
+        refs.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    void release() noexcept
+    {
+        if (refs.load(std::memory_order_acquire) == 1 ||
+            refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (destroy != nullptr) {
+                destroy(this);
+            }
+        }
+    }
+};
+
+/**
  * @brief 内部任务结果消费错误类别。
  */
 enum class TaskResultErrorCode : uint8_t {
@@ -129,6 +156,17 @@ Scheduler* current_scheduler() noexcept;
  */
 TaskRef* swap_resume_keepalive(TaskRef* slot) noexcept;
 TaskRef* current_resume_keepalive_slot() noexcept;
+/**
+ * @brief 返回当前线程正在执行的协程 TaskState；不在协程中执行时返回 nullptr
+ * @return TaskState* 指针
+ */
+TaskState* current_task_state() noexcept;
+/**
+ * @brief 替换当前线程活跃协程 TaskState 并返回旧值
+ * @param state 新的活跃 TaskState
+ * @return 之前的活跃 TaskState 指针
+ */
+TaskState* swap_current_task_state(TaskState* state) noexcept;
 /**
  * @brief 分配 C++ coroutine frame 的存储。
  * @param size 编译器请求的 frame 字节数
@@ -489,6 +527,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     void (*m_destroy_result)(TaskState&) noexcept = nullptr;
     TaskRef m_next;  ///< 当前 `co_await` 后要恢复的父任务
     detail::TaskCompletionWaiter* m_completion_waiter = nullptr;  ///< 结构化并发（when_all/when_any）完成等待器
+    detail::CoroutineContextBase* m_context = nullptr;  ///< 协程局部上下文（如 TraceContext），写时复制共享
 };
 
 // Keep ownership transfers visible to CRTP callers so moved-from cleanup and
@@ -625,6 +664,65 @@ inline void set_task_scheduler(const TaskRef& task, Scheduler* scheduler) noexce
         state->m_scheduler = scheduler;
     }
 }
+
+inline void adopt_task_context(TaskState* state, CoroutineContextBase* context) noexcept
+{
+    if (state == nullptr) {
+        if (context != nullptr) {
+            context->release();
+        }
+        return;
+    }
+    CoroutineContextBase* previous = state->m_context;
+    state->m_context = context;
+    if (previous != nullptr) {
+        previous->release();
+    }
+}
+
+inline void set_task_context(TaskState* state, CoroutineContextBase* context) noexcept
+{
+    if (state == nullptr) {
+        return;
+    }
+    if (state->m_context == context) {
+        return;
+    }
+    if (context != nullptr) {
+        context->retain();
+    }
+    adopt_task_context(state, context);
+}
+
+inline void inherit_task_context(TaskState* child, const TaskState* parent) noexcept
+{
+    if (child != nullptr && child->m_context == nullptr &&
+        parent != nullptr && parent->m_context != nullptr) {
+        parent->m_context->retain();
+        child->m_context = parent->m_context;
+    }
+}
+
+/**
+ * @brief 作用域化切换当前线程活跃协程 TaskState
+ */
+class CurrentTaskStateScope
+{
+public:
+    explicit CurrentTaskStateScope(TaskState* state) noexcept
+        : m_previous(swap_current_task_state(state)) {}
+
+    ~CurrentTaskStateScope() noexcept
+    {
+        swap_current_task_state(m_previous);
+    }
+
+    CurrentTaskStateScope(const CurrentTaskStateScope&) = delete;
+    CurrentTaskStateScope& operator=(const CurrentTaskStateScope&) = delete;
+
+private:
+    TaskState* m_previous;
+};
 
 /**
  * @brief 作用域化切换当前线程 Runtime

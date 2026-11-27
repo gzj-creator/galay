@@ -70,7 +70,7 @@ namespace galay::kernel
     }
 
     /**
-     * @brief 将缓冲区内容清零但不释放内存
+     * @brief 重置缓冲区有效长度为 0，保留已分配内存
      * @return 无返回值
      */
     void Buffer::clear()

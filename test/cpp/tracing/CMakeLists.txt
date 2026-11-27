@@ -7,7 +7,7 @@ function(galay_add_tracing_test source_file)
     add_executable(${target_name} ${source_file})
     target_include_directories(${target_name} PRIVATE ${CMAKE_BINARY_DIR}/include)
 
-    if(test_name STREQUAL "t8_kernel_context")
+    if(test_name STREQUAL "t8_kernel_context" OR test_name STREQUAL "t18_coroutine_context_isolation")
         target_link_libraries(${target_name} PRIVATE galay::tracing-kernel)
     elseif(test_name STREQUAL "t6_spdlog_sink")
         target_link_libraries(${target_name} PRIVATE galay::tracing-spdlog)

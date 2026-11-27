@@ -81,6 +81,11 @@ public:
         }
         if (m_readOffset == m_storage.size()) {
             clear();
+        } else if (m_readOffset > 0 && m_storage.size() + length > m_storage.capacity()) {
+            const size_t readable = size();
+            std::memmove(m_storage.data(), m_storage.data() + m_readOffset, readable);
+            m_storage.resize(readable);
+            m_readOffset = 0;
         }
         m_storage.insert(m_storage.end(), data, data + length);
     }

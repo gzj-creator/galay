@@ -688,6 +688,7 @@ public:
         auto* parentState = waitingTask.state();
         auto* childState = childTask.state();
         detail::inherit_task_runtime(childState, parentState ? parentState->m_runtime : nullptr);
+        detail::inherit_task_context(childState, parentState);
         auto* scheduler = parentState ? parentState->m_scheduler : nullptr;
         if (scheduler == nullptr) {
             detail::store_task_error(childState, TaskResultError(TaskResultErrorCode::kScheduleFailed));
@@ -710,6 +711,7 @@ public:
             childState->m_symmetric_continuation = true;
             childState->m_queued.store(false, std::memory_order_relaxed);
             childState->m_resume_queue_claimed.store(false, std::memory_order_release);
+            detail::swap_current_task_state(childState);
             return childState->m_handle;
         }
 
@@ -925,6 +927,7 @@ public:
         m_task_view = TaskRefStorageAccess::borrow(state);
         detail::initialize_task_result<T>(state);
         detail::inherit_task_runtime(state, detail::current_runtime());
+        detail::inherit_task_context(state, detail::current_task_state());
         return Task<T>(TaskRef(state, false));
     }
 

@@ -165,14 +165,11 @@ inline void realloc_bytes(ByteMetaData& meta, size_t length) {
 }
 
 /**
- * @brief Clear bytes without freeing allocated storage
- * @param meta Metadata whose storage should be zeroed and marked empty
+ * @brief Clear logical byte length without freeing allocated storage
+ * @param meta Metadata whose readable length should be reset to zero
  * @return 无返回值
  */
 inline void clear_bytes(ByteMetaData& meta) noexcept {
-    if (meta.data != nullptr && meta.capacity > 0) {
-        std::memset(meta.data, 0, meta.capacity);
-    }
     meta.size = 0;
 }
 
@@ -350,16 +347,16 @@ public:
     }
 
     /**
-     * @brief Get data as a C string when storage can safely expose one
+     * @brief Get data as a C string when storage is owned; borrowed views are returned as-is without mutation
      * @return Pointer to character data, or nullptr when no data exists
-     * @note Owned byte buffers created from byte ranges keep a hidden spare
-     *       byte for the terminator without changing size() or capacity().
+     * @note Owned byte buffers keep a hidden spare byte for the terminator without changing size() or capacity().
+     *       Non-owning views never write to borrowed or read-only memory.
      */
     [[nodiscard]] const char* c_str() const noexcept {
         if (m_meta.data == nullptr) {
             return nullptr;
         }
-        if (m_owned || m_meta.size < m_meta.capacity) {
+        if (m_owned) {
             m_meta.data[m_meta.size] = '\0';
         }
         return reinterpret_cast<const char*>(m_meta.data);

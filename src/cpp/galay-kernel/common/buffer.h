@@ -71,7 +71,7 @@ namespace galay::kernel
         Buffer clone() const;
 
         /**
-         * @brief 清除缓冲区内容（内存清零，保留分配）
+         * @brief 重置缓冲区有效长度为 0（保留已分配存储，不做整块清零）
          * @return 无返回值
          */
         void clear();

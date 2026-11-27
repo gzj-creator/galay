@@ -34,6 +34,7 @@ std::thread::id scheduler_thread_id(Scheduler* scheduler) noexcept
 
 thread_local Runtime* g_currentRuntime = nullptr;
 thread_local TaskRef* g_resumeKeepalive = nullptr;
+thread_local TaskState* g_currentTaskState = nullptr;
 struct TaskStateFreeNode
 {
     TaskStateFreeNode* next = nullptr;
@@ -412,6 +413,10 @@ TaskState::~TaskState()
         result_storage_kind() != ResultStorageKind::Empty) {
         m_destroy_result(*this);
     }
+    if (m_context != nullptr) {
+        m_context->release();
+        m_context = nullptr;
+    }
 }
 
 void* TaskState::operator new(std::size_t size)
@@ -517,6 +522,18 @@ TaskRef* swap_resume_keepalive(TaskRef* slot) noexcept
 {
     TaskRef* previous = g_resumeKeepalive;
     g_resumeKeepalive = slot;
+    return previous;
+}
+
+TaskState* current_task_state() noexcept
+{
+    return g_currentTaskState;
+}
+
+TaskState* swap_current_task_state(TaskState* state) noexcept
+{
+    TaskState* previous = g_currentTaskState;
+    g_currentTaskState = state;
     return previous;
 }
 
@@ -705,6 +722,7 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
         next_state->m_queued.store(false, std::memory_order_relaxed);
         next_state->m_resume_queue_claimed.store(false, std::memory_order_release);
         *g_resumeKeepalive = std::move(next);
+        swap_current_task_state(next_state);
         return next_handle;
     }
 

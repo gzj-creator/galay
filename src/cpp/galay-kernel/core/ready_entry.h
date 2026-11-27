@@ -411,6 +411,7 @@ inline bool resume_task_state(TaskState* state)
     state->m_queued.store(false, std::memory_order_relaxed);
     state->m_resume_queue_claimed.store(false, std::memory_order_release);
     ResumeKeepaliveScope keepalive_scope;
+    CurrentTaskStateScope task_state_scope(state);
     if (state->m_runtime == nullptr || state->m_runtime == current_runtime()) {
         state->m_handle.resume();
         return true;

@@ -115,7 +115,7 @@ align_ring_buffer_capacity(size_t capacity) noexcept {
         return std::unexpected(RingBufferError::kInvalidCapacity);
     }
 
-    const long page_size = ::sysconf(_SC_PAGESIZE);
+    static const long page_size = ::sysconf(_SC_PAGESIZE);
     if (page_size <= 0) {
         return std::unexpected(RingBufferError::kAddressReserveFail);
     }
@@ -174,12 +174,12 @@ inline void unmap_noexcept(void* address, size_t length) noexcept {
             return -1;
         }
 
-        int flags = O_RDWR | O_CREAT | O_EXCL;
-#ifdef O_CLOEXEC
-        flags |= O_CLOEXEC;
-#endif
-        const int fd = ::shm_open(name, flags, S_IRUSR | S_IWUSR);
+        // macOS 的 shm_open 不接受 O_CLOEXEC（传入会返回 EINVAL），需打开后通过 fcntl 设置 FD_CLOEXEC。
+        const int fd = ::shm_open(name, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
         if (fd >= 0) {
+#ifdef FD_CLOEXEC
+            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+#endif
             const int unlink_result = ::shm_unlink(name);
             if (unlink_result != 0) {
                 close_descriptor_noexcept(fd);
@@ -572,13 +572,15 @@ public:
         void* second = ::mmap(static_cast<std::byte*>(reserved) + *aligned_capacity,
                               *aligned_capacity, PROT_READ | PROT_WRITE,
                               MAP_SHARED | MAP_FIXED, fd, 0);
+        // POSIX 保证双映射建立后即可关闭底层匿名共享内存 fd，映射页会持续存活直到 munmap，
+        // 避免每个 mmap RingBuffer 长期占用一个进程文件描述符。
+        close_descriptor_noexcept(fd);
         if (first == MAP_FAILED || second == MAP_FAILED) {
             unmap_noexcept(reserved, virtual_size);
-            close_descriptor_noexcept(fd);
             return std::unexpected(RingBufferError::kMappingFail);
         }
 
-        return MmapRingBufferImpl(static_cast<std::byte*>(reserved), *aligned_capacity, fd);
+        return MmapRingBufferImpl(static_cast<std::byte*>(reserved), *aligned_capacity);
     }
 
     MmapRingBufferImpl(const MmapRingBufferImpl&) = delete;
@@ -589,8 +591,7 @@ public:
         , m_capacity(std::exchange(other.m_capacity, 0))
         , m_readIndex(std::exchange(other.m_readIndex, 0))
         , m_writeIndex(std::exchange(other.m_writeIndex, 0))
-        , m_size(std::exchange(other.m_size, 0))
-        , m_fd(std::exchange(other.m_fd, -1)) {}
+        , m_size(std::exchange(other.m_size, 0)) {}
 
     MmapRingBufferImpl& operator=(MmapRingBufferImpl&& other) noexcept {
         if (this != &other) {
@@ -600,7 +601,6 @@ public:
             m_readIndex = std::exchange(other.m_readIndex, 0);
             m_writeIndex = std::exchange(other.m_writeIndex, 0);
             m_size = std::exchange(other.m_size, 0);
-            m_fd = std::exchange(other.m_fd, -1);
         }
         return *this;
     }
@@ -736,22 +736,19 @@ public:
     }
 
 private:
-    MmapRingBufferImpl(std::byte* base, size_t capacity, int fd) noexcept
+    MmapRingBufferImpl(std::byte* base, size_t capacity) noexcept
         : m_base(base)
-        , m_capacity(capacity)
-        , m_fd(fd) {}
+        , m_capacity(capacity) {}
 
     void reset() noexcept {
         if (m_base != nullptr && m_capacity > 0) {
             unmap_noexcept(m_base, m_capacity * 2);
         }
-        close_descriptor_noexcept(m_fd);
         m_base = nullptr;
         m_capacity = 0;
         m_readIndex = 0;
         m_writeIndex = 0;
         m_size = 0;
-        m_fd = -1;
     }
 
     std::byte* m_base = nullptr;
@@ -759,7 +756,6 @@ private:
     size_t m_readIndex = 0;
     size_t m_writeIndex = 0;
     size_t m_size = 0;
-    int m_fd = -1;
 };
 
 #endif // GALAY_UTILS_RING_BUFFER_HAS_MMAP
@@ -787,10 +783,10 @@ decltype(auto) visit_ring_buffer_impl(Impl&& impl, Visitor&& visitor) {
  *          Mmap 返回单段连续视图，Vector 保留物理环绕双段视图，
  *          Auto 按容量阈值运行时选择。非线程安全。
  *
- * @tparam Strategy 后端策略；默认 Mmap。
+ * @tparam Strategy 后端策略；默认 Vector（零 mmap/TLB 开销，无 std::variant 分派）。
  * @warning 本类不提供线程安全保证。并发访问时调用方必须在外部同步。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap,
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector,
          size_t Capacity = 4096>
     requires ValidRingBufferCapacity<Strategy, Capacity>
 class RingBuffer {
@@ -1088,7 +1084,7 @@ private:
 };
 
 RingBuffer() -> RingBuffer<>;
-RingBuffer(size_t) -> RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>;
+RingBuffer(size_t) -> RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
 } // namespace galay::utils
 
