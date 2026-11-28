@@ -7,8 +7,8 @@
  * @details 实现受时钟机制启发的五层时间轮（时/分/秒类比）。
  * 插入和取消操作为 O(1)。单线程：所有公共方法必须从同一线程调用。
  *
- * 默认 tick 粒度为 50 毫秒，覆盖范围约 6.8 年。
- * tick 时长可在构造时配置。
+ * 默认 tick 粒度为 1 毫秒，tick 时长可在构造时配置。超出最高层跨度的定时器
+ * 在最高层循环挂载，不会被拒绝或丢弃。
  *
  * @note 多线程场景请使用 ThreadSafeTimerManager（timer_manager_mt.hpp）。
  */
@@ -33,8 +33,8 @@ namespace galay::kernel
      * 单线程：所有公共方法必须从同一 owner 线程调用；owner 线程调用 Timer::cancel()
      * 会立即 O(1) 从对应槽位摘链并释放共享引用。
      *
-     * 默认 tick 粒度为 1 毫秒，覆盖约 48 天。
-     * tick 时长可在构造时配置。
+     * 默认 tick 粒度为 1 毫秒，tick 时长可在构造时配置。定时器只会在其截止时刻
+     * 之后的第一个 tick 边界或更晚触发，不会提前。
      *
      * @note 多线程场景请使用 ThreadSafeTimerManager（timer_manager_mt.hpp）。
      */
@@ -63,7 +63,7 @@ namespace galay::kernel
         /**
          * @brief 以可配置的 tick 间隔构造时间轮管理器
          *
-         * @param tickDuration 每 tick 的纳秒数；控制定时器精度和最大范围
+         * @param tickDuration 每 tick 的纳秒数；决定定时器精度与 tick() 推进开销
          */
         explicit TimingWheelTimerManager(uint64_t tickDuration = 1000000ULL)
             : m_tickDuration(tickDuration)
@@ -152,7 +152,7 @@ namespace galay::kernel
         /**
          * @brief 向时间轮添加定时器
          * @param timer Timer 的共享指针
-         * @return 若已添加（或已过期并执行）则返回 true，若超出范围或为空则返回 false
+         * @return 若已添加（或已过期并执行）则返回 true；空指针、已完成或已取消时返回 false
          *
          * @details 若定时器已过期，立即调用 handle_timeout() 并返回 true。
          * 若时间轮为空，重置起始时间以避免过期的 tick 推进。
@@ -171,7 +171,9 @@ namespace galay::kernel
             const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
 
             // 空闲时间轮重新以当前时刻作为基准，避免首个新定时器被历史 tick 立即冲刷。
-            if (m_size == 0) {
+            // tick() 推进期间（到期回调里重新提交）不能重置：外层循环仍按旧纪元的
+            // targetTick 推进，重置后会把新定时器立即扫出。
+            if (m_size == 0 && !m_advancing) {
                 m_startTime = now;
                 m_currentTick = 0;
             }
@@ -183,34 +185,15 @@ namespace galay::kernel
                 return true;
             }
 
-            const uint64_t remainingNs = expireTimeNs - nowNs;
-
-            // 向上取整到下一个 tick，避免边界定时器因少量调度开销被立即触发。
-            const uint64_t delayTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
-
-            // 检查是否超出最大范围
-            if (delayTicks >= WHEEL5_SPAN) {
-                return false;  // 超出范围
-            }
-
-            // 计算绝对到期 tick（使用与 tick() 相同的计算方式）
-            const uint64_t elapsed = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now - m_startTime).count());
-            const uint64_t currentTickFromStart = elapsed / m_tickDuration;
-            const uint64_t absoluteTick = Wheel::expiry_tick(currentTickFromStart, delayTicks);
-
-            insert_timer(Wheel::layer_for_delay(delayTicks), absoluteTick, std::move(timer));
-
+            insert_timer(placement_for(expireTimeNs), std::move(timer));
             ++m_size;
-
             return true;
         }
 
         /**
          * @brief 向时间轮添加非拥有裸指针定时器（仅限 owner 线程、帧内联生命周期）
          * @param timer 非空裸定时器指针；到期或取消摘链前必须保持存活
-         * @return 若已添加（或已过期并立即执行）则返回 true，超出范围或无效返回 false
+         * @return 若已添加（或已过期并立即执行）则返回 true；空指针、已完成或已取消时返回 false
          */
         bool push_raw(Timer* timer)
         {
@@ -224,7 +207,7 @@ namespace galay::kernel
                     now.time_since_epoch()).count());
             const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
 
-            if (m_size == 0) {
+            if (m_size == 0 && !m_advancing) {
                 m_startTime = now;
                 m_currentTick = 0;
             }
@@ -234,19 +217,7 @@ namespace galay::kernel
                 return true;
             }
 
-            const uint64_t remainingNs = expireTimeNs - nowNs;
-            const uint64_t delayTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
-            if (delayTicks >= WHEEL5_SPAN) {
-                return false;
-            }
-
-            const uint64_t elapsed = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now - m_startTime).count());
-            const uint64_t currentTickFromStart = elapsed / m_tickDuration;
-            const uint64_t absoluteTick = Wheel::expiry_tick(currentTickFromStart, delayTicks);
-
-            insert_raw_timer(Wheel::layer_for_delay(delayTicks), absoluteTick, timer);
+            insert_raw_timer(placement_for(expireTimeNs), timer);
             ++m_size;
             return true;
         }
@@ -314,32 +285,34 @@ namespace galay::kernel
                     now.time_since_epoch()).count());
             const uint64_t targetTick = elapsed / m_tickDuration;
 
-            // 快速路径：如果还没到下一个 tick，直接返回
-            if (targetTick <= m_currentTick) {
+            // tick T 的边界不早于其槽位中所有定时器的截止时刻，真实时间到达该
+            // 边界（targetTick >= T）即可处理；游标已越过 targetTick 时无事可做。
+            if (targetTick < m_currentTick) {
                 return;
             }
 
             // 处理所有应该执行的 tick
+            m_advancing = true;
             while (m_currentTick <= targetTick && m_size > 0) {
+                const uint64_t tick = m_currentTick;
                 // 级联必须在处理当前槽之前执行
-                if (Wheel::is_cascade_tick(0, m_currentTick)) {
+                if (Wheel::is_cascade_tick(0, tick)) {
                     cascade_wheel2(nowNs);
                 }
-                if (Wheel::is_cascade_tick(1, m_currentTick)) {
+                if (Wheel::is_cascade_tick(1, tick)) {
                     cascade_wheel3(nowNs);
                 }
-                if (Wheel::is_cascade_tick(2, m_currentTick)) {
+                if (Wheel::is_cascade_tick(2, tick)) {
                     cascade_wheel4(nowNs);
                 }
-                if (Wheel::is_cascade_tick(3, m_currentTick)) {
+                if (Wheel::is_cascade_tick(3, tick)) {
                     cascade_wheel5(nowNs);
                 }
 
-                // 处理第1层当前槽
-                process_wheel1();
-
-                ++m_currentTick;
+                // 处理第1层当前槽，并把游标推进到 tick + 1
+                process_wheel1(tick);
             }
+            m_advancing = false;
 
             // 当所有定时器都处理完时自动重置，防止 tick 溢出
             if (m_size == 0) {
@@ -393,13 +366,16 @@ namespace galay::kernel
         }
 
         /**
-         * @brief 触发第1层当前槽中的所有定时器
+         * @brief 触发第1层指定 tick 槽中的所有定时器，并把游标推进到 tick + 1
+         * @param tick 当前处理的 tick，必须等于游标
          * @return 无返回值
          */
-        void process_wheel1()
+        void process_wheel1(uint64_t tick)
         {
-            const size_t idx = Wheel::slot_index(0, m_currentTick);
-            TimerList ready = std::move(m_wheel1[idx]);
+            TimerList ready = std::move(m_wheel1[Wheel::slot_index(0, tick)]);
+            // 先推进游标再触发：回调中新插入的定时器以下一个待处理 tick 为基准
+            // 放置，不会落进刚取走的槽位而晚一整圈。
+            m_currentTick = tick + 1;
 
             while (Timer* node = ready.pop_front()) {
                 node->m_wheel_owner_tag.store(0, std::memory_order_release);
@@ -456,57 +432,53 @@ namespace galay::kernel
                     continue;
                 }
 
-                const uint64_t expireTimeNs = node->get_expire_time(nowNs);
-                if (expireTimeNs <= nowNs) {
-                    --m_size;
-                    node->handle_timeout();
-                    continue;
-                }
-
-                const uint64_t remainingNs = expireTimeNs - nowNs;
-                const uint64_t remainingTicks = Wheel::floor_ticks(remainingNs, m_tickDuration);
-
-                if (remainingTicks == 0) {
-                    --m_size;
-                    node->handle_timeout();
-                    continue;
-                }
-
-                const uint64_t absoluteTick = Wheel::expiry_tick(m_currentTick, remainingTicks);
-
-                if (remainingTicks < WHEEL5_SPAN) {
-                    if (timer) {
-                        insert_timer(Wheel::layer_for_delay(remainingTicks), absoluteTick, std::move(timer));
-                    } else {
-                        insert_raw_timer(Wheel::layer_for_delay(remainingTicks), absoluteTick, node);
-                    }
+                // 按真实到期 tick 相对游标重新放置。到期的定时器落入游标所在槽位，
+                // 由本轮推进按顺序触发；不以“当前时间 + 剩余时长”估算，避免游标
+                // 落后真实时间时提前触发。
+                const Wheel::Placement target = placement_for(node->get_expire_time(nowNs));
+                if (timer) {
+                    insert_timer(target, std::move(timer));
                 } else {
-                    --m_size;
+                    insert_raw_timer(target, node);
                 }
             }
         }
 
-        TimerList* target_slot_for(size_t layer, uint64_t absoluteTick) noexcept
+        /**
+         * @brief 计算绝对截止时刻在当前游标下的落点
+         * @param expireTimeNs 绝对截止时刻（steady-clock 纳秒）
+         * @return 定时器落点
+         */
+        Wheel::Placement placement_for(uint64_t expireTimeNs) const noexcept
         {
-            const size_t slot_idx = Wheel::slot_index(layer, absoluteTick);
-            if (layer == 0) {
-                return &m_wheel1[slot_idx];
-            }
-            if (layer == 1) {
-                return &m_wheel2[slot_idx];
-            }
-            if (layer == 2) {
-                return &m_wheel3[slot_idx];
-            }
-            if (layer == 3) {
-                return &m_wheel4[slot_idx];
-            }
-            return &m_wheel5[slot_idx];
+            const uint64_t epochNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    m_startTime.time_since_epoch()).count());
+            return Wheel::placement(
+                Wheel::deadline_tick(expireTimeNs, epochNs, m_tickDuration),
+                m_currentTick);
         }
 
-        void insert_timer(size_t layer, uint64_t absoluteTick, Timer::ptr timer) noexcept
+        TimerList* target_slot_for(Wheel::Placement placement) noexcept
         {
-            TimerList* target = target_slot_for(layer, absoluteTick);
+            if (placement.layer == 0) {
+                return &m_wheel1[placement.slot];
+            }
+            if (placement.layer == 1) {
+                return &m_wheel2[placement.slot];
+            }
+            if (placement.layer == 2) {
+                return &m_wheel3[placement.slot];
+            }
+            if (placement.layer == 3) {
+                return &m_wheel4[placement.slot];
+            }
+            return &m_wheel5[placement.slot];
+        }
+
+        void insert_timer(Wheel::Placement placement, Timer::ptr timer) noexcept
+        {
+            TimerList* target = target_slot_for(placement);
             Timer* raw = timer.get();
             raw->m_wheel_self = std::move(timer);
             target->push_back(raw);
@@ -515,9 +487,9 @@ namespace galay::kernel
             raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
         }
 
-        void insert_raw_timer(size_t layer, uint64_t absoluteTick, Timer* raw) noexcept
+        void insert_raw_timer(Wheel::Placement placement, Timer* raw) noexcept
         {
-            TimerList* target = target_slot_for(layer, absoluteTick);
+            TimerList* target = target_slot_for(placement);
             raw->m_wheel_self.reset();
             target->push_back(raw);
             raw->m_wheel_owner = this;
@@ -541,6 +513,7 @@ namespace galay::kernel
         std::vector<TimerList> m_wheel5;                       ///< 第5层时间轮
 
         size_t m_size;                                         ///< 活跃定时器总数
+        bool m_advancing = false;                              ///< tick() 正在推进游标
         uint64_t m_owner_tag;                                  ///< owner 线程唯一标签
         std::chrono::steady_clock::time_point m_startTime;     ///< 时间轮纪元时间点
     };

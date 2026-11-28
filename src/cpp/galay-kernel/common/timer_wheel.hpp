@@ -34,30 +34,12 @@ struct TimerWheelGeometry
 
     static constexpr size_t kLastWheelIndex = 4;  ///< 最后一层的零基索引
 
-    /** @brief 根据相对 tick 延迟返回时间轮层号；超出范围返回 `kLastWheelIndex`。 */
-    static constexpr size_t layer_for_delay(uint64_t delay_ticks) noexcept
+    /** 定时器在时间轮中的落点。 */
+    struct Placement
     {
-        if (delay_ticks < kWheel1Span) {
-            return 0;
-        }
-        if (delay_ticks < kWheel2Span) {
-            return 1;
-        }
-        if (delay_ticks < kWheel3Span) {
-            return 2;
-        }
-        if (delay_ticks < kWheel4Span) {
-            return 3;
-        }
-        return kLastWheelIndex;
-    }
-
-    /** @brief 根据相对 tick 延迟返回绝对到期 tick。 */
-    static constexpr uint64_t expiry_tick(uint64_t current_tick,
-                                          uint64_t delay_ticks) noexcept
-    {
-        return current_tick + delay_ticks;
-    }
+        size_t layer;  ///< 零基层号
+        size_t slot;   ///< 层内槽位
+    };
 
     /** @brief 返回指定层在当前 tick 对应的槽位。 */
     static constexpr size_t slot_index(size_t layer,
@@ -102,11 +84,59 @@ struct TimerWheelGeometry
                (remaining_ns % tick_duration_ns != 0);
     }
 
-    /** @brief 将纳秒剩余时长向下取整为 tick。 */
-    static constexpr uint64_t floor_ticks(uint64_t remaining_ns,
-                                          uint64_t tick_duration_ns) noexcept
+    /**
+     * @brief 返回不早于截止时刻的第一个 tick 边界。
+     * @param deadline_ns 绝对截止时刻（steady-clock 纳秒）
+     * @param epoch_ns 时间轮纪元（steady-clock 纳秒），tick 0 的起点
+     * @param tick_duration_ns 每 tick 的纳秒数
+     * @return 绝对到期 tick；tick 边界 `epoch + tick * tick_duration` 不早于截止时刻
+     *
+     * @details 到期 tick 只由截止时刻和纪元决定，与插入或级联发生的时刻无关，
+     *          因此游标落后真实时间时也不会让定时器提前触发。
+     */
+    static constexpr uint64_t deadline_tick(uint64_t deadline_ns,
+                                            uint64_t epoch_ns,
+                                            uint64_t tick_duration_ns) noexcept
     {
-        return remaining_ns / tick_duration_ns;
+        return deadline_ns <= epoch_ns
+            ? 0
+            : ceil_ticks(deadline_ns - epoch_ns, tick_duration_ns);
+    }
+
+    /**
+     * @brief 按到期 tick 与处理游标的距离选择层和槽位。
+     * @param expiry_tick 绝对到期 tick
+     * @param cursor 下一个待处理的 tick；小于它的 tick 均已处理
+     * @return 定时器落点
+     *
+     * @details 层号必须按“到期 tick − 游标”选择：第 k 层的槽位每 span(k) 个 tick
+     *          才会被再次扫到，只有距离小于 span(k) 时槽位才不会回绕到更早的时刻。
+     *          已过期的 tick 放入游标所在的第 1 层槽位，下一次推进即处理；
+     *          超出最高层跨度的定时器按最远可表示的位置挂入最高层，级联时用真实
+     *          到期 tick 重新放置，因此不会提前触发也不会被丢弃。
+     */
+    static constexpr Placement placement(uint64_t expiry_tick,
+                                         uint64_t cursor) noexcept
+    {
+        if (expiry_tick < cursor) {
+            return {0, slot_index(0, cursor)};
+        }
+        const uint64_t distance = expiry_tick - cursor;
+        if (distance < kWheel1Span) {
+            return {0, slot_index(0, expiry_tick)};
+        }
+        if (distance < kWheel2Span) {
+            return {1, slot_index(1, expiry_tick)};
+        }
+        if (distance < kWheel3Span) {
+            return {2, slot_index(2, expiry_tick)};
+        }
+        if (distance < kWheel4Span) {
+            return {3, slot_index(3, expiry_tick)};
+        }
+        const uint64_t placed_tick =
+            distance < kWheel5Span ? expiry_tick : cursor + (kWheel5Span - 1);
+        return {kLastWheelIndex, slot_index(kLastWheelIndex, placed_tick)};
     }
 };
 

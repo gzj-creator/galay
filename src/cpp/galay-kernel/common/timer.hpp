@@ -233,12 +233,15 @@ struct IntrusiveTimerList
     IntrusiveTimerList(const IntrusiveTimerList&) = delete;
     IntrusiveTimerList& operator=(const IntrusiveTimerList&) = delete;
 
+    // 节点记录所属链表以便 O(1) 摘链，移动后必须把节点改指向新链表；
+    // 否则逐个触发期间回调摘除尚未弹出的节点时，会修改已经被搬空的旧链表。
     IntrusiveTimerList(IntrusiveTimerList&& other) noexcept
         : head(other.head)
         , tail(other.tail)
     {
         other.head = nullptr;
         other.tail = nullptr;
+        rebind_nodes();
     }
 
     IntrusiveTimerList& operator=(IntrusiveTimerList&& other) noexcept
@@ -248,6 +251,7 @@ struct IntrusiveTimerList
             tail = other.tail;
             other.head = nullptr;
             other.tail = nullptr;
+            rebind_nodes();
         }
         return *this;
     }
@@ -300,6 +304,14 @@ struct IntrusiveTimerList
         node->m_wheel_next = nullptr;
         node->m_wheel_slot = nullptr;
         return node;
+    }
+
+private:
+    void rebind_nodes() noexcept
+    {
+        for (Timer* node = head; node != nullptr; node = node->m_wheel_next) {
+            node->m_wheel_slot = this;
+        }
     }
 };
 

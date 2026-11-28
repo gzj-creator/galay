@@ -278,14 +278,21 @@ void test_out_of_range_timer() {
     std::cout << "\n[Test 9] Testing out-of-range timer..." << std::endl;
     g_totalTests++;
 
-    TimingWheelTimerManager manager(1000000ULL); // 1ms精度，最大约48天
+    TimingWheelTimerManager manager(1000000ULL); // 1ms精度，五层跨度约 49.7 天
 
-    // 测试超出第5层范围的定时器（50天）
-    auto timer = std::make_shared<CBTimer>(std::chrono::hours(24 * 50), []() {});
+    // 超出第5层跨度的定时器（50天）在最高层循环挂载：接受、不丢弃、不提前触发
+    int far_count = 0;
+    auto timer = std::make_shared<CBTimer>(std::chrono::hours(24 * 50),
+                                           [&far_count]() { far_count++; });
 
     bool pushed = manager.push(timer);
-    assert(!pushed && "Out-of-range timer should not be pushed");
-    assert(manager.empty() && "Manager should be empty");
+    assert(pushed && "Timer beyond the top wheel span should be accepted");
+    assert(manager.size() == 1 && "Timer beyond the top wheel span should stay in the wheel");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3));
+    manager.tick();
+    assert(far_count == 0 && "Timer beyond the top wheel span must not fire early");
+    timer->cancel();
+    assert(manager.empty() && "Owner-thread cancel should unlink the far timer");
 
     // 测试在范围内的长期定时器（1小时，在第4层范围内）
     int count = 0;

@@ -66,7 +66,7 @@
  * @brief IOScheduler 时间轮默认 tick 粒度（纳秒）
  *
  * 决定 IO 超时（.timeout()）与本地 sleep() 的触发精度上界：定时器在到期后的
- * 下一个 tick 边界触发，延迟不超过一个 tick（默认 1ms，覆盖 48 天）。
+ * 下一个 tick 边界触发，不会提前，晚到不超过一个 tick 加事件循环唤醒延迟（默认 1ms）。
  */
 #ifndef GALAY_KERNEL_TIMER_WHEEL_TICK_NS
 #define GALAY_KERNEL_TIMER_WHEEL_TICK_NS 1000000ULL

@@ -229,33 +229,33 @@ public:
             now - m_startTime).count();
         uint64_t targetTick = elapsed / m_tickDuration;
 
-        // 快速路径：如果还没到下一个 tick，直接返回
-        if (targetTick <= m_currentTick) {
+        // tick T 的边界不早于其槽位中所有定时器的截止时刻，真实时间到达该
+        // 边界（targetTick >= T）即可处理；游标已越过 targetTick 时无事可做。
+        if (targetTick < m_currentTick) {
             return;
         }
 
         // 4. 处理所有应该执行的 tick
-        while (m_currentTick < targetTick &&
+        while (m_currentTick <= targetTick &&
                m_wheelSize.load(std::memory_order_relaxed) > 0) {
+            const uint64_t tick = m_currentTick;
 
             // 级联处理
-            if (Wheel::is_cascade_tick(0, m_currentTick)) {
+            if (Wheel::is_cascade_tick(0, tick)) {
                 cascade_wheel2();
             }
-            if (Wheel::is_cascade_tick(1, m_currentTick)) {
+            if (Wheel::is_cascade_tick(1, tick)) {
                 cascade_wheel3();
             }
-            if (Wheel::is_cascade_tick(2, m_currentTick)) {
+            if (Wheel::is_cascade_tick(2, tick)) {
                 cascade_wheel4();
             }
-            if (Wheel::is_cascade_tick(3, m_currentTick)) {
+            if (Wheel::is_cascade_tick(3, tick)) {
                 cascade_wheel5();
             }
 
-            // 处理第1层当前槽
-            process_wheel1();
-
-            ++m_currentTick;
+            // 处理第1层当前槽，并把游标推进到 tick + 1
+            process_wheel1(tick);
         }
 
         // 5. 当所有定时器都处理完时自动重置
@@ -283,15 +283,12 @@ private:
         while ((count = m_pendingQueue.try_dequeue_bulk(timers, BATCH_SIZE)) > 0) {
             m_pendingSize.fetch_sub(count, std::memory_order_relaxed);
 
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                now.time_since_epoch()).count();
-            const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                now - m_startTime).count();
-            const uint64_t currentTickFromStart = elapsed / m_tickDuration;
+            const uint64_t nowNs = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
 
             for (size_t i = 0; i < count; ++i) {
-                add_timer_to_wheel(std::move(timers[i]), nowNs, currentTickFromStart);
+                add_timer_to_wheel(std::move(timers[i]), nowNs);
             }
         }
     }
@@ -300,10 +297,9 @@ private:
      * @brief 将定时器添加到时间轮的合适位置
      * @param timer 定时器
      * @param nowNs 当前时间，单位为纳秒
-     * @param currentTickFromStart 从起点累计的 tick 数
      * @return 无返回值
      */
-    void add_timer_to_wheel(Timer::ptr timer, uint64_t nowNs, uint64_t currentTickFromStart)
+    void add_timer_to_wheel(Timer::ptr timer, uint64_t nowNs)
     {
         if (!timer || timer->done() || timer->cancelled()) {
             return;
@@ -319,34 +315,22 @@ private:
             return;
         }
 
-        uint64_t remainingNs = expireTimeNs - nowNs;
-        // Round up so a timer is never placed in a slot before its deadline.
-        uint64_t delayTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
-
-        // 检查是否超出最大范围
-        if (delayTicks >= WHEEL5_SPAN) {
-            // 超出范围，丢弃
-            return;
-        }
-
-        // 计算绝对到期 tick
-        uint64_t absoluteTick = Wheel::expiry_tick(currentTickFromStart, delayTicks);
-
-        insert_timer(Wheel::layer_for_delay(delayTicks),
-                     absoluteTick,
-                     std::move(timer));
-
+        // push() 已向调用方返回成功，这里必须入轮；超出最高层跨度的定时器由
+        // placement() 在最高层循环挂载，不能丢弃。
+        insert_timer(placement_for(expireTimeNs), std::move(timer));
         m_wheelSize.fetch_add(1, std::memory_order_relaxed);
     }
 
     /**
-     * @brief 处理第1层当前槽的定时器
+     * @brief 触发第1层指定 tick 槽中的定时器，并把游标推进到 tick + 1
+     * @param tick 当前处理的 tick，必须等于游标
      * @return 无返回值
      */
-    void process_wheel1()
+    void process_wheel1(uint64_t tick)
     {
-        size_t idx = Wheel::slot_index(0, m_currentTick);
-        TimerList ready = std::move(m_wheel1[idx]);
+        TimerList ready = std::move(m_wheel1[Wheel::slot_index(0, tick)]);
+        // 先推进游标再触发：回调中新插入的定时器以下一个待处理 tick 为基准放置。
+        m_currentTick = tick + 1;
 
         while (Timer* node = ready.pop_front()) {
             Timer::ptr timer = std::move(node->m_wheel_self);
@@ -394,11 +378,6 @@ private:
     {
         TimerList temp = std::move(slot);
 
-        const auto now = std::chrono::steady_clock::now();
-        const uint64_t nowNs = static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(
-                now.time_since_epoch()).count());
-
         while (Timer* node = temp.pop_front()) {
             Timer::ptr timer = std::move(node->m_wheel_self);
 
@@ -407,53 +386,49 @@ private:
                 continue;
             }
 
-            const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
-
-            if (expireTimeNs <= nowNs) {
-                m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
-                timer->handle_timeout();
-                continue;
-            }
-
-            const uint64_t remainingNs = expireTimeNs - nowNs;
-            // Preserve the deadline when cascading between wheel levels.
-            const uint64_t remainingTicks = Wheel::ceil_ticks(remainingNs, m_tickDuration);
-
-            const uint64_t absoluteTick = Wheel::expiry_tick(m_currentTick, remainingTicks);
-
-            // 重新分配到合适的层（不增加 wheel_size，因为已经在轮中）
-            if (remainingTicks < WHEEL5_SPAN) {
-                insert_timer(Wheel::layer_for_delay(remainingTicks),
-                             absoluteTick,
-                             std::move(timer));
-            } else {
-                // 超出范围，丢弃
-                m_wheelSize.fetch_sub(1, std::memory_order_relaxed);
-            }
+            // 按真实到期 tick 相对游标重新放置（不增加 wheel_size，因为已经在轮中）。
+            // 到期的定时器落入游标所在槽位，由本轮推进按顺序触发；不以“当前时间 +
+            // 剩余时长”估算，避免游标落后真实时间时提前触发。
+            // 落点必须先算好：实参求值顺序未指定，按值形参可能先从 timer 移动构造。
+            const Wheel::Placement target = placement_for(timer->get_expire_time());
+            insert_timer(target, std::move(timer));
         }
     }
 
     /**
-     * @brief 把定时器写入指定层的槽位
-     * @param layer 零基层号
-     * @param absolute_tick 绝对到期 tick
+     * @brief 计算绝对截止时刻在当前游标下的落点
+     * @param expireTimeNs 绝对截止时刻（steady-clock 纳秒）
+     * @return 定时器落点
+     */
+    Wheel::Placement placement_for(uint64_t expireTimeNs) const noexcept
+    {
+        const uint64_t epochNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                m_startTime.time_since_epoch()).count());
+        return Wheel::placement(
+            Wheel::deadline_tick(expireTimeNs, epochNs, m_tickDuration),
+            m_currentTick);
+    }
+
+    /**
+     * @brief 把定时器写入指定落点
+     * @param placement 层号与槽位
      * @param timer 要写入的定时器
      * @return 无返回值
      */
-    void insert_timer(size_t layer, uint64_t absolute_tick, Timer::ptr timer) noexcept
+    void insert_timer(Wheel::Placement placement, Timer::ptr timer) noexcept
     {
-        const size_t slot = Wheel::slot_index(layer, absolute_tick);
         TimerList* target = nullptr;
-        if (layer == 0) {
-            target = &m_wheel1[slot];
-        } else if (layer == 1) {
-            target = &m_wheel2[slot];
-        } else if (layer == 2) {
-            target = &m_wheel3[slot];
-        } else if (layer == 3) {
-            target = &m_wheel4[slot];
+        if (placement.layer == 0) {
+            target = &m_wheel1[placement.slot];
+        } else if (placement.layer == 1) {
+            target = &m_wheel2[placement.slot];
+        } else if (placement.layer == 2) {
+            target = &m_wheel3[placement.slot];
+        } else if (placement.layer == 3) {
+            target = &m_wheel4[placement.slot];
         } else {
-            target = &m_wheel5[slot];
+            target = &m_wheel5[placement.slot];
         }
         Timer* raw = timer.get();
         raw->m_wheel_self = std::move(timer);
