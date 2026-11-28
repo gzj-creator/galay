@@ -1177,7 +1177,6 @@ public:
     }
 
 private:
-    static constexpr uint64_t kLowLatencyIoTimerTickNs = 1000000ULL;
 
     /**
      * @brief 将 TLS server 拥有的 root task 绑定到当前 Runtime 后提交。
@@ -1196,15 +1195,6 @@ private:
         return scheduler->schedule(std::move(task_ref));
     }
 
-    void configure_low_latency_io_timers() {
-        for (size_t i = 0; i < m_runtime.get_io_scheduler_count(); ++i) {
-            auto* scheduler = m_runtime.get_io_scheduler(i);
-            if (scheduler) {
-                scheduler->replace_timer_manager(
-                    galay::kernel::TimingWheelTimerManager(kLowLatencyIoTimerTickNs));
-            }
-        }
-    }
 
     bool start_internal() {
         if (m_running.load()) {
@@ -1229,7 +1219,6 @@ private:
             return false;
         }
         m_connections.start(m_runtime);
-        configure_low_latency_io_timers();
         if (!start_plugins()) {
             m_start_error = "accept plugin failed to start";
             m_connections.stop(m_runtime);
