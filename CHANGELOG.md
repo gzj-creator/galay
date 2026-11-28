@@ -13,6 +13,7 @@
 
 ### Changed
 
+- kernel 两个时间轮管理器改用共用引擎 `detail::TimerWheelCore`：到期 tick 存在 `Timer` 上，占用位图让推进只访问到期槽位和非空级联点，开销与经过的 tick 数无关。
 - 多队列 RSS 使用标准 Toeplitz 和按设备生成的对称密钥；默认启用受容量约束的每核 mbuf 缓存。
 - TCP 端点绑定队列，IPv4 分发器支持纯 TCP 装配；拆分 TCP 收发和定时实现，统一报文写入返回值并区分 DPDK 错误原因。
 

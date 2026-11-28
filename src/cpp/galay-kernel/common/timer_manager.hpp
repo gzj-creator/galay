@@ -18,9 +18,9 @@
 
 #include "timer.hpp"
 #include "timer_wheel.hpp"
+#include "timer_wheel_core.hpp"
 #include <cstddef>
 #include <cstdint>
-#include <vector>
 #include <chrono>
 
 namespace galay::kernel
@@ -43,7 +43,6 @@ namespace galay::kernel
     {
     public:
         using ptr = std::shared_ptr<TimingWheelTimerManager>;
-        using TimerList = detail::IntrusiveTimerList;
         using Wheel = detail::TimerWheelGeometry;
 
         // 时间轮配置
@@ -67,12 +66,6 @@ namespace galay::kernel
          */
         explicit TimingWheelTimerManager(uint64_t tickDuration = 1000000ULL)
             : m_tickDuration(tickDuration)
-            , m_currentTick(0)
-            , m_wheel1(WHEEL1_SIZE)
-            , m_wheel2(WHEEL2_SIZE)
-            , m_wheel3(WHEEL3_SIZE)
-            , m_wheel4(WHEEL4_SIZE)
-            , m_wheel5(WHEEL5_SIZE)
             , m_size(0)
             , m_owner_tag(detail::current_thread_timer_tag())
             , m_startTime(std::chrono::steady_clock::now())
@@ -80,13 +73,8 @@ namespace galay::kernel
         }
 
         TimingWheelTimerManager(TimingWheelTimerManager&& other) noexcept
-            : m_tickDuration(other.m_tickDuration)
-            , m_currentTick(other.m_currentTick)
-            , m_wheel1(std::move(other.m_wheel1))
-            , m_wheel2(std::move(other.m_wheel2))
-            , m_wheel3(std::move(other.m_wheel3))
-            , m_wheel4(std::move(other.m_wheel4))
-            , m_wheel5(std::move(other.m_wheel5))
+            : m_core(std::move(other.m_core))
+            , m_tickDuration(other.m_tickDuration)
             , m_size(other.m_size)
             , m_owner_tag(other.m_owner_tag)
             , m_startTime(other.m_startTime)
@@ -99,13 +87,8 @@ namespace galay::kernel
         {
             if (this != &other) {
                 clear();
+                m_core = std::move(other.m_core);
                 m_tickDuration = other.m_tickDuration;
-                m_currentTick = other.m_currentTick;
-                m_wheel1 = std::move(other.m_wheel1);
-                m_wheel2 = std::move(other.m_wheel2);
-                m_wheel3 = std::move(other.m_wheel3);
-                m_wheel4 = std::move(other.m_wheel4);
-                m_wheel5 = std::move(other.m_wheel5);
                 m_size = other.m_size;
                 m_owner_tag = other.m_owner_tag;
                 m_startTime = other.m_startTime;
@@ -135,17 +118,11 @@ namespace galay::kernel
             if (m_size == 0) {
                 return;
             }
-            for (auto* wheel : {&m_wheel1, &m_wheel2, &m_wheel3, &m_wheel4, &m_wheel5}) {
-                for (auto& slot : *wheel) {
-                    while (Timer* node = slot.pop_front()) {
-                        node->m_wheel_owner_tag.store(0, std::memory_order_release);
-                        node->m_wheel_owner = nullptr;
-                        node->m_wheel_unlink = nullptr;
-                        Timer::ptr self = std::move(node->m_wheel_self);
-                        (void)self;
-                    }
-                }
-            }
+            m_core.drain([](Timer* node) {
+                release_owner(node);
+                Timer::ptr self = std::move(node->m_wheel_self);
+                (void)self;
+            });
             m_size = 0;
         }
 
@@ -175,7 +152,7 @@ namespace galay::kernel
             // targetTick 推进，重置后会把新定时器立即扫出。
             if (m_size == 0 && !m_advancing) {
                 m_startTime = now;
-                m_currentTick = 0;
+                m_core.reset(0);
             }
 
             // 计算剩余时间（纳秒）
@@ -185,7 +162,8 @@ namespace galay::kernel
                 return true;
             }
 
-            insert_timer(placement_for(expireTimeNs), std::move(timer));
+            const uint64_t expiryTick = expiry_tick_for(expireTimeNs);
+            insert_timer(std::move(timer), expiryTick);
             ++m_size;
             return true;
         }
@@ -209,7 +187,7 @@ namespace galay::kernel
 
             if (m_size == 0 && !m_advancing) {
                 m_startTime = now;
-                m_currentTick = 0;
+                m_core.reset(0);
             }
 
             if (expireTimeNs <= nowNs) {
@@ -217,7 +195,7 @@ namespace galay::kernel
                 return true;
             }
 
-            insert_raw_timer(placement_for(expireTimeNs), timer);
+            insert_raw_timer(timer, expiry_tick_for(expireTimeNs));
             ++m_size;
             return true;
         }
@@ -280,38 +258,20 @@ namespace galay::kernel
             const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now - m_startTime).count());
-            const uint64_t nowNs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now.time_since_epoch()).count());
             const uint64_t targetTick = elapsed / m_tickDuration;
 
             // tick T 的边界不早于其槽位中所有定时器的截止时刻，真实时间到达该
             // 边界（targetTick >= T）即可处理；游标已越过 targetTick 时无事可做。
-            if (targetTick < m_currentTick) {
+            if (targetTick < m_core.cursor()) {
                 return;
             }
 
-            // 处理所有应该执行的 tick
             m_advancing = true;
-            while (m_currentTick <= targetTick && m_size > 0) {
-                const uint64_t tick = m_currentTick;
-                // 级联必须在处理当前槽之前执行
-                if (Wheel::is_cascade_tick(0, tick)) {
-                    cascade_wheel2(nowNs);
-                }
-                if (Wheel::is_cascade_tick(1, tick)) {
-                    cascade_wheel3(nowNs);
-                }
-                if (Wheel::is_cascade_tick(2, tick)) {
-                    cascade_wheel4(nowNs);
-                }
-                if (Wheel::is_cascade_tick(3, tick)) {
-                    cascade_wheel5(nowNs);
-                }
-
-                // 处理第1层当前槽，并把游标推进到 tick + 1
-                process_wheel1(tick);
-            }
+            m_core.advance(
+                targetTick,
+                [this](Timer* node) { expire_timer(node); },
+                [](const Timer* node) { return node->done() || node->cancelled(); },
+                [this](Timer* node) { drop_timer(node); });
             m_advancing = false;
 
             // 当所有定时器都处理完时自动重置，防止 tick 溢出
@@ -335,15 +295,20 @@ namespace galay::kernel
             self->unlink_timer(timer);
         }
 
+        static void release_owner(Timer* node) noexcept
+        {
+            node->m_wheel_owner_tag.store(0, std::memory_order_release);
+            node->m_wheel_owner = nullptr;
+            node->m_wheel_unlink = nullptr;
+        }
+
         void unlink_timer(Timer* timer) noexcept
         {
             if (timer == nullptr || timer->m_wheel_slot == nullptr) {
                 return;
             }
-            timer->m_wheel_slot->unlink(timer);
-            timer->m_wheel_owner_tag.store(0, std::memory_order_release);
-            timer->m_wheel_owner = nullptr;
-            timer->m_wheel_unlink = nullptr;
+            m_core.unlink(timer);
+            release_owner(timer);
             --m_size;
             Timer::ptr keep_alive = std::move(timer->m_wheel_self);
             (void)keep_alive;
@@ -354,144 +319,72 @@ namespace galay::kernel
             if (m_size == 0) {
                 return;
             }
-            for (auto* wheel : {&m_wheel1, &m_wheel2, &m_wheel3, &m_wheel4, &m_wheel5}) {
-                for (auto& slot : *wheel) {
-                    for (Timer* node = slot.head; node != nullptr; node = node->m_wheel_next) {
-                        node->m_wheel_owner = this;
-                        node->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
-                        node->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
-                    }
-                }
-            }
+            m_core.for_each([this](Timer* node) {
+                node->m_wheel_owner = this;
+                node->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
+                node->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
+            });
         }
 
         /**
-         * @brief 触发第1层指定 tick 槽中的所有定时器，并把游标推进到 tick + 1
-         * @param tick 当前处理的 tick，必须等于游标
+         * @brief 触发一个从到期槽位取出的定时器
+         * @param node 已摘链的定时器
          * @return 无返回值
          */
-        void process_wheel1(uint64_t tick)
+        void expire_timer(Timer* node)
         {
-            TimerList ready = std::move(m_wheel1[Wheel::slot_index(0, tick)]);
-            // 先推进游标再触发：回调中新插入的定时器以下一个待处理 tick 为基准
-            // 放置，不会落进刚取走的槽位而晚一整圈。
-            m_currentTick = tick + 1;
+            release_owner(node);
+            Timer::ptr timer = std::move(node->m_wheel_self);
+            --m_size;
 
-            while (Timer* node = ready.pop_front()) {
-                node->m_wheel_owner_tag.store(0, std::memory_order_release);
-                node->m_wheel_owner = nullptr;
-                node->m_wheel_unlink = nullptr;
-                Timer::ptr timer = std::move(node->m_wheel_self);
-                --m_size;
-
-                // 取消/已完成的 timer 仍可能由跨线程 cancel 留在槽中；
-                // 直接丢弃，避免再次进入虚调用和超时裁决热路径。
-                if (!node->done() && !node->cancelled()) {
-                    node->handle_timeout();
-                }
-                (void)timer;
+            // 取消/已完成的 timer 仍可能由跨线程 cancel 留在槽中；
+            // 直接丢弃，避免再次进入虚调用和超时裁决热路径。
+            if (!node->done() && !node->cancelled()) {
+                node->handle_timeout();
             }
-        }
-
-        void cascade_wheel2(uint64_t nowNs)
-        {
-            const size_t idx = Wheel::slot_index(1, m_currentTick);
-            cascade_slot(m_wheel2[idx], nowNs);
-        }
-
-        void cascade_wheel3(uint64_t nowNs)
-        {
-            const size_t idx = Wheel::slot_index(2, m_currentTick);
-            cascade_slot(m_wheel3[idx], nowNs);
-        }
-
-        void cascade_wheel4(uint64_t nowNs)
-        {
-            const size_t idx = Wheel::slot_index(3, m_currentTick);
-            cascade_slot(m_wheel4[idx], nowNs);
-        }
-
-        void cascade_wheel5(uint64_t nowNs)
-        {
-            const size_t idx = Wheel::slot_index(4, m_currentTick);
-            cascade_slot(m_wheel5[idx], nowNs);
-        }
-
-        void cascade_slot(TimerList& slot, uint64_t nowNs)
-        {
-            TimerList temp = std::move(slot);
-
-            while (Timer* node = temp.pop_front()) {
-                node->m_wheel_owner_tag.store(0, std::memory_order_release);
-                node->m_wheel_owner = nullptr;
-                node->m_wheel_unlink = nullptr;
-                Timer::ptr timer = std::move(node->m_wheel_self);
-
-                if (node->done() || node->cancelled()) {
-                    --m_size;
-                    continue;
-                }
-
-                // 按真实到期 tick 相对游标重新放置。到期的定时器落入游标所在槽位，
-                // 由本轮推进按顺序触发；不以“当前时间 + 剩余时长”估算，避免游标
-                // 落后真实时间时提前触发。
-                const Wheel::Placement target = placement_for(node->get_expire_time(nowNs));
-                if (timer) {
-                    insert_timer(target, std::move(timer));
-                } else {
-                    insert_raw_timer(target, node);
-                }
-            }
+            (void)timer;
         }
 
         /**
-         * @brief 计算绝对截止时刻在当前游标下的落点
-         * @param expireTimeNs 绝对截止时刻（steady-clock 纳秒）
-         * @return 定时器落点
+         * @brief 丢弃级联时发现的已取消或已完成定时器
+         * @param node 已摘链的定时器
+         * @return 无返回值
          */
-        Wheel::Placement placement_for(uint64_t expireTimeNs) const noexcept
+        void drop_timer(Timer* node) noexcept
+        {
+            release_owner(node);
+            Timer::ptr timer = std::move(node->m_wheel_self);
+            --m_size;
+            (void)timer;
+        }
+
+        /**
+         * @brief 计算绝对截止时刻在当前纪元下的到期 tick
+         * @param expireTimeNs 绝对截止时刻（steady-clock 纳秒）
+         * @return 不早于截止时刻的第一个 tick 边界
+         */
+        uint64_t expiry_tick_for(uint64_t expireTimeNs) const noexcept
         {
             const uint64_t epochNs = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     m_startTime.time_since_epoch()).count());
-            return Wheel::placement(
-                Wheel::deadline_tick(expireTimeNs, epochNs, m_tickDuration),
-                m_currentTick);
+            return Wheel::deadline_tick(expireTimeNs, epochNs, m_tickDuration);
         }
 
-        TimerList* target_slot_for(Wheel::Placement placement) noexcept
+        void insert_timer(Timer::ptr timer, uint64_t expiryTick) noexcept
         {
-            if (placement.layer == 0) {
-                return &m_wheel1[placement.slot];
-            }
-            if (placement.layer == 1) {
-                return &m_wheel2[placement.slot];
-            }
-            if (placement.layer == 2) {
-                return &m_wheel3[placement.slot];
-            }
-            if (placement.layer == 3) {
-                return &m_wheel4[placement.slot];
-            }
-            return &m_wheel5[placement.slot];
-        }
-
-        void insert_timer(Wheel::Placement placement, Timer::ptr timer) noexcept
-        {
-            TimerList* target = target_slot_for(placement);
             Timer* raw = timer.get();
             raw->m_wheel_self = std::move(timer);
-            target->push_back(raw);
+            m_core.insert(raw, expiryTick);
             raw->m_wheel_owner = this;
             raw->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
             raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
         }
 
-        void insert_raw_timer(Wheel::Placement placement, Timer* raw) noexcept
+        void insert_raw_timer(Timer* raw, uint64_t expiryTick) noexcept
         {
-            TimerList* target = target_slot_for(placement);
             raw->m_wheel_self.reset();
-            target->push_back(raw);
+            m_core.insert(raw, expiryTick);
             raw->m_wheel_owner = this;
             raw->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
             raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_relaxed);
@@ -500,18 +393,11 @@ namespace galay::kernel
         void reset()
         {
             m_startTime = std::chrono::steady_clock::now();
-            m_currentTick = 0;
+            m_core.reset(0);
         }
 
+        detail::TimerWheelCore m_core;                         ///< 分层时间轮引擎
         uint64_t m_tickDuration;                               ///< 每 tick 的纳秒数
-        uint64_t m_currentTick;                                ///< 当前 tick 位置
-
-        std::vector<TimerList> m_wheel1;                       ///< 第1层时间轮
-        std::vector<TimerList> m_wheel2;                       ///< 第2层时间轮
-        std::vector<TimerList> m_wheel3;                       ///< 第3层时间轮
-        std::vector<TimerList> m_wheel4;                       ///< 第4层时间轮
-        std::vector<TimerList> m_wheel5;                       ///< 第5层时间轮
-
         size_t m_size;                                         ///< 活跃定时器总数
         bool m_advancing = false;                              ///< tick() 正在推进游标
         uint64_t m_owner_tag;                                  ///< owner 线程唯一标签

@@ -162,6 +162,9 @@
 #if __has_include("../../galay-kernel/common/timer_wheel.hpp")
 #include "../../galay-kernel/common/timer_wheel.hpp"
 #endif
+#if __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
+#include "../../galay-kernel/common/timer_wheel_core.hpp"
+#endif
 #if __has_include("../../galay-kernel/concurrency/detail/channel_cpu_pause.h")
 #include "../../galay-kernel/concurrency/detail/channel_cpu_pause.h"
 #endif

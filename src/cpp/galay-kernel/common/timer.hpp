@@ -37,6 +37,7 @@ inline uint64_t current_thread_timer_tag() noexcept {
 }
 
 struct IntrusiveTimerList;
+class TimerWheelCore;
 using TimerUnlinkFn = void (*)(void* owner, ::galay::kernel::Timer* timer) noexcept;
 
 }  // namespace detail
@@ -209,10 +210,12 @@ private:
     friend class TimingWheelTimerManager;
     friend class ThreadSafeTimerManager;
     friend struct detail::IntrusiveTimerList;
+    friend class detail::TimerWheelCore;
 
     Timer* m_wheel_prev = nullptr;
     Timer* m_wheel_next = nullptr;
     detail::IntrusiveTimerList* m_wheel_slot = nullptr;
+    uint64_t m_wheel_expiry_tick = 0;  ///< 时间轮纪元下的绝对到期 tick，级联时直接复用
     void* m_wheel_owner = nullptr;
     detail::TimerUnlinkFn m_wheel_unlink = nullptr;
     std::atomic<uint64_t> m_wheel_owner_tag{0};

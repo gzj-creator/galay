@@ -111,6 +111,9 @@
 #if __has_include("../../galay-kernel/common/timer_wheel.hpp")
 #include "../../galay-kernel/common/timer_wheel.hpp"
 #endif
+#if __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
+#include "../../galay-kernel/common/timer_wheel_core.hpp"
+#endif
 #if __has_include("../../galay-kernel/core/accept_operation.hpp")
 #include "../../galay-kernel/core/accept_operation.hpp"
 #endif
