@@ -109,9 +109,10 @@ int main() {
         reactor,
         "const auto complete_one_shot",
         "if (ev.filter == EVFILT_READ)");
-    if (!contains(completion, "event_type == RECV || event_type == READV") ||
-        !contains(completion, "update_simple_interest(controller, slot, false)")) {
-        std::cerr << "[T147] completion path does not preserve READ and disarm WRITE\n";
+    if (!contains(completion, "event_type == ACCEPT || event_type == RECV || event_type == READV") ||
+        !contains(completion, "event_type == SEND || event_type == WRITEV") ||
+        !contains(completion, "delete_one_shot_registration(controller->m_handle.fd, filter)")) {
+        std::cerr << "[T147] completion path does not keep persistent interest and delete one-shot registrations\n";
         passed = false;
     }
 

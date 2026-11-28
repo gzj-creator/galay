@@ -122,8 +122,8 @@ bool bench_timer_awaitable_construction(std::size_t iterations)
 
         SleepAwaitable sleep_awaitable(1ms);
         SleepAwaitable moved_sleep(std::move(sleep_awaitable));
-        if (!moved_sleep.m_timer) {
-            std::cerr << "[B21] moved SleepAwaitable lost timer state\n";
+        if (moved_sleep.m_delay_ns != 1'000'000ULL) {
+            std::cerr << "[B21] moved SleepAwaitable lost delay state\n";
             return false;
         }
 

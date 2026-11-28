@@ -8,6 +8,9 @@
 #include <charconv>
 #include <string_view>
 #include <vector>
+#include <cerrno>
+#include <cstring>
+#include <sys/resource.h>
 
 using namespace galay::async;
 using namespace galay::kernel;
@@ -59,6 +62,26 @@ int main(int argc, char** argv)
         const auto parsed = std::from_chars(argument.data(), argument.data() + argument.size(), count);
         if (argc != 2 || parsed.ec != std::errc{} || parsed.ptr != argument.data() + argument.size() ||
             count == 0 || count > 10000) { return 2; }
+    }
+    // 每个 listener 占用一个 fd；stress 规模可能超过常见的 1024 软上限，
+    // 在硬上限内先抬高软上限，硬上限不足时明确失败。
+    const rlim_t required_fds = static_cast<rlim_t>(count) + 64;
+    rlimit fd_limit{};
+    if (::getrlimit(RLIMIT_NOFILE, &fd_limit) != 0) {
+        std::cerr << "getrlimit(RLIMIT_NOFILE) failed: " << std::strerror(errno) << '\n';
+        return 1;
+    }
+    if (fd_limit.rlim_cur < required_fds) {
+        if (fd_limit.rlim_max != RLIM_INFINITY && fd_limit.rlim_max < required_fds) {
+            std::cerr << "RLIMIT_NOFILE hard limit " << fd_limit.rlim_max
+                      << " is below the required " << required_fds << '\n';
+            return 1;
+        }
+        fd_limit.rlim_cur = required_fds;
+        if (::setrlimit(RLIMIT_NOFILE, &fd_limit) != 0) {
+            std::cerr << "setrlimit(RLIMIT_NOFILE) failed: " << std::strerror(errno) << '\n';
+            return 1;
+        }
     }
     std::vector<AsyncTcpSocket> listeners;
     listeners.reserve(count);

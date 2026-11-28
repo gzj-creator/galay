@@ -165,8 +165,10 @@ endforeach()
 
 set_tests_properties(kernel.child_await_affinity
     PROPERTIES TIMEOUT 10)
+# 跨线程恢复延迟阈值（中位数 400us）只在没有其他测试抢占 CPU 时有意义；
+# ctest -j 并行时其他测试会把唤醒延迟推到毫秒级，因此串行执行。
 set_tests_properties(kernel.parallel_resume_delay
-    PROPERTIES TIMEOUT 10)
+    PROPERTIES TIMEOUT 10 RUN_SERIAL TRUE)
 
 # Keep the accept-only stop pressure check distinct from the future Runtime
 # six-counter shutdown gate. Other backends still require their own migration.

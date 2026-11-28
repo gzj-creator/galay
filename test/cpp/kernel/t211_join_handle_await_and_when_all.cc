@@ -3,9 +3,9 @@
  * @brief 验证非阻塞 co_await JoinHandle<T>（spawn_io/spawn_cpu/spawn_blocking）以及结构化并发 when_all / when_any。
  */
 
-#include "galay-kernel/core/runtime.h"
-#include "galay-kernel/core/when_all.hpp"
-#include "galay-kernel/common/sleep.hpp"
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/core/when_all.hpp>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <atomic>
 #include <chrono>
 #include <iostream>

@@ -3,10 +3,10 @@
  * @brief 验证 AsyncWaiter<T> / AsyncWaiter<void> 单原子状态机、.timeout() 支持、跨线程竞态与独立 ParallelScheduler 定时支持。
  */
 
-#include "galay-kernel/async/async_waiter.h"
-#include "galay-kernel/common/sleep.hpp"
-#include "galay-kernel/core/runtime.h"
-#include "galay-kernel/parallel/parallel_scheduler.h"
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/parallel/parallel_scheduler.h>
 #include <atomic>
 #include <chrono>
 #include <iostream>

@@ -74,7 +74,10 @@ struct McpHttpServerTestAccess {
                     else if (result.error().code() != McpErrorCode::ConnectionClosed) {
                         failed.store(true, std::memory_order_release);
                     }
-                    std::this_thread::sleep_for(50us);
+                    // 生产者只需在停机期间保持并发提交。每 50us 一次时，4 核机器上
+                    // owner 线程处理不过来，注册命令排在通知之后约 11ms，2000 次注册
+                    // 超过 8s 期限；500us 在额外两个忙循环下仍稳定，且每轮仍有数百次提交。
+                    std::this_thread::sleep_for(500us);
                 }
             };
             std::thread first_producer(produce);

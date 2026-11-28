@@ -21,8 +21,20 @@ struct EpollReactorTestAccess {
     static size_t pending_count(const EpollReactor& reactor) {
         return reactor.m_pending_changes.size();
     }
+    // pending 下标侵入式存放在每个 fd 的稳定注册入口上；统计仍挂着下标的入口数。
     static size_t pending_index_count(const EpollReactor& reactor) {
-        return reactor.m_pending_change_index.size();
+        size_t count = 0;
+        for (const auto& chunk : reactor.m_fd_chunks) {
+            if (!chunk) {
+                continue;
+            }
+            for (const auto& entry : *chunk) {
+                if (entry.pending_index != EpollReactor::kNoPendingChange) {
+                    ++count;
+                }
+            }
+        }
+        return count;
     }
 };
 }

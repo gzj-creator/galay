@@ -32,9 +32,10 @@ bool run_scenario() {
     worker.schedule_local_deferred(make_tagged_task(1));
     worker.schedule_local_deferred(make_tagged_task(2));
 
+    // deferred 任务直接进入本地 FIFO，不经过跨线程注入队列。
     const size_t drained = worker.drain_injected();
-    if (drained != 3) {
-        std::cerr << "[T102] expected deferred staging to drain 3 tasks, actual="
+    if (drained != 0 || !worker.has_local_work()) {
+        std::cerr << "[T102] expected deferred tasks to bypass injection and stay local, drained="
                   << drained << "\n";
         return false;
     }

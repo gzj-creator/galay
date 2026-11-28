@@ -73,8 +73,8 @@ int main() {
         std::cerr << "[T93] failed to isolate KqueueReactor::add_accept implementation\n";
         return 1;
     }
-    if (!contains_text(add_accept, "return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);")) {
-        std::cerr << "[T93] expected add_accept to register immediately via kevent\n";
+    if (!contains_text(add_accept, "return update_simple_interest(controller, IOController::READ, true);")) {
+        std::cerr << "[T93] expected add_accept to arm persistent READ interest\n";
         return 1;
     }
     if (contains_text(add_accept, "m_pending_changes.push_back(ev);")) {

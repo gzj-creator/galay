@@ -24,7 +24,7 @@ struct BoundedChannelTestAccess
         BoundedChannel<T>& channel,
         const std::shared_ptr<BoundedChannelWaiter<T>>& waiter)
     {
-        return channel.enqueue_waiter(channel.m_recvWaiters, waiter);
+        return channel.enqueue_waiter(channel.m_recvWaiters, channel.m_recvWaiterCount, waiter);
     }
 
     template <BoundedValue T>

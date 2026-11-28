@@ -3,10 +3,10 @@
  * @brief 验证零分配侵入式 AsyncMutex：严格 FIFO 公平性、高并发防丢唤醒死锁、热路径零分配及超时不泄锁。
  */
 
-#include "galay-kernel/async/async_mutex.h"
-#include "galay-kernel/common/sleep.hpp"
-#include "galay-kernel/core/runtime.h"
-#include "galay-kernel/core/when_all.hpp"
+#include <galay/cpp/galay-kernel/async/async_mutex.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/core/when_all.hpp>
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -196,6 +196,19 @@ void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+// nothrow 版本也必须替换：协程帧分配器使用 nothrow 对齐 new，未替换时 sanitizer
+// 运行时会接管它，而释放走上面的 free()，形成分配/释放不匹配。替换版失败即 abort，
+// 不会抛出，可直接转发。
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
+{
+    return ::operator new(size);
+}
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    return ::operator new(size, alignment);
+}
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
 
 int main()
 {
