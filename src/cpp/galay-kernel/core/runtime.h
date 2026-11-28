@@ -61,6 +61,8 @@ struct RuntimeConfig {
     size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;  ///< IO scheduler 数；AUTO 表示按 CPU 自动推导
     size_t parallel_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;  ///< parallel scheduler 数；AUTO 表示按 CPU 自动推导
     RuntimeAffinityConfig affinity;  ///< Runtime 的绑核策略
+    /// 全局 TimerScheduler 的配置；为空时沿用正在运行的配置，未运行时使用默认阻塞模式
+    std::optional<TimerSchedulerConfig> timer_scheduler;
 };
 
 /**
@@ -77,7 +79,8 @@ enum class RuntimeErrorCode : uint8_t {
     kTaskException,         ///< 根任务执行或取结果阶段产生异常
     kBlockingSubmitFailed,  ///< 阻塞线程池提交 callable 失败
     kSchedulerStartFailed,  ///< scheduler 或底层 reactor 启动失败
-    kResumeFailed           ///< 根任务等待的 owner scheduler 无法恢复
+    kResumeFailed,          ///< 根任务等待的 owner scheduler 无法恢复
+    kTimerSchedulerStartFailed  ///< 全局 TimerScheduler 启动失败，原因见 RuntimeError::timer_error()
 };
 
 /**
@@ -95,13 +98,31 @@ public:
     }
 
     /**
+     * @brief 构造 TimerScheduler 启动失败的错误
+     * @param error_code 错误类别，通常为 kTimerSchedulerStartFailed
+     * @param timer_error TimerScheduler 返回的原因
+     */
+    RuntimeError(RuntimeErrorCode error_code, TimerSchedulerError timer_error) noexcept
+        : m_code(error_code)
+        , m_timer_error(timer_error)
+    {
+    }
+
+    /**
      * @brief 返回 Runtime 错误类别
      * @return 当前对象的类型、状态或错误码
      */
     RuntimeErrorCode code() const noexcept { return m_code; }
+
+    /**
+     * @brief TimerScheduler 启动失败的详细原因
+     * @return code() 为 kTimerSchedulerStartFailed 时返回原因，否则为空
+     */
+    std::optional<TimerSchedulerError> timer_error() const noexcept { return m_timer_error; }
+
     std::string_view message() const noexcept
     {
-        static constexpr std::array<std::string_view, static_cast<size_t>(RuntimeErrorCode::kResumeFailed) + 1> kMessages = {{
+        static constexpr std::array<std::string_view, static_cast<size_t>(RuntimeErrorCode::kTimerSchedulerStartFailed) + 1> kMessages = {{
             "runtime has no scheduler available for task execution",
             "runtime failed to submit the task to its scheduler",
             "current thread is not running inside a runtime context",
@@ -109,7 +130,8 @@ public:
             "root task completed with an unhandled exception",
             "runtime failed to submit the blocking task",
             "runtime failed to start a scheduler",
-            "runtime could not resume a task on its owner scheduler"
+            "runtime could not resume a task on its owner scheduler",
+            "runtime failed to start the timer scheduler"
         }};
 
         const auto index = static_cast<size_t>(m_code);
@@ -121,6 +143,7 @@ public:
 
 private:
     RuntimeErrorCode m_code;
+    std::optional<TimerSchedulerError> m_timer_error;
 };
 
 class RuntimeHandle;
@@ -349,6 +372,11 @@ private:
      */
     void apply_affinity_config();
     /**
+     * @brief 本 Runtime 的调度器配置了的绑核目标
+     * @return 去重前的核列表；未绑核的调度器不计入
+     */
+    std::vector<unsigned> scheduler_affinity_cpus() const;
+    /**
      * @brief 若 Runtime 尚未启动则触发一次启动
      * @return 成功时返回空值，失败时返回 RuntimeError 错误
      */
@@ -390,6 +418,7 @@ private:
     BlockingExecutor m_blockingExecutor;  ///< 阻塞任务线程池
     RuntimeConfig m_config;  ///< Runtime 启动和绑核配置
     std::atomic<bool> m_running{false};  ///< Runtime 是否已经启动
+    bool m_timer_scheduler_acquired = false;  ///< 是否持有 TimerScheduler 使用权；只在 start/stop 中访问
 };
 
 /**
@@ -542,6 +571,21 @@ public:
     RuntimeBuilder& apply_affinity(const RuntimeAffinityConfig& affinity)
     {
         m_config.affinity = affinity;
+        return *this;
+    }
+
+    /**
+     * @brief 设置全局 TimerScheduler 的启动配置
+     * @param config 定时器配置
+     * @return 当前对象引用
+     * @note 进程内只有一个 TimerScheduler，第一次启动的配置生效；之后以不同配置启动的
+     *       Runtime 在 start() 时返回 kTimerSchedulerStartFailed（原因 kConfigConflict）。
+     *       未设置时沿用正在运行的配置，未运行时使用默认阻塞模式。忙轮询自动选核会避开
+     *       本 Runtime 的调度器绑定的核。
+     */
+    RuntimeBuilder& timer_scheduler(const TimerSchedulerConfig& config)
+    {
+        m_config.timer_scheduler = config;
         return *this;
     }
 

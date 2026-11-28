@@ -9,8 +9,12 @@
  * - cpu：协程在 ParallelScheduler 上 sleep，经 TimerScheduler 唤醒。
  * - callback：CBTimer 直接提交到 TimerScheduler，在定时器线程上测回调时刻，
  *   不含唤醒消费者线程的开销。
+ * - *_busy_poll：TimerScheduler 忙轮询模式。callback 同上；spin_consumer 由忙等原子变量的
+ *   消费者线程计时；cpu 为阻塞在 ParallelScheduler 上的消费者，含跨线程唤醒。
+ *   未指定 --timer-cpu 时自动选择隔离核，没有可用核时跳过并输出原因。
  *
- * 用法：benchmark_kernel_timer_precision [--samples N]
+ * 用法：benchmark_kernel_timer_precision [--samples N] [--timer-cpu CPU]
+ *       [--timer-clock steady|counter]
  */
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/common/timer_manager.hpp>
@@ -25,6 +29,8 @@
 #include <cstdio>
 #include <sys/resource.h>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
@@ -237,10 +243,27 @@ bool run_cpu_path(std::chrono::nanoseconds delay, size_t samples, bool busy_whee
     return true;
 }
 
-bool run_callback_path(std::chrono::nanoseconds delay, size_t samples)
+/** @brief 消费端如何等待定时器回调发出的通知。 */
+enum class Consumer {
+    kCallback,  ///< 在回调里计时，不含通知消费者的开销
+    kSpin,      ///< 消费者线程忙等原子变量
+};
+
+/**
+ * @brief CBTimer 直接交给 TimerScheduler
+ * @param label 输出里的路径名
+ * @param config TimerScheduler 配置
+ * @param consumer 计时位置
+ */
+bool run_timer_path(const char* label, const TimerSchedulerConfig& config, Consumer consumer,
+                    std::chrono::nanoseconds delay, size_t samples)
 {
     TimerScheduler* timers = TimerScheduler::get_instance();
-    timers->start();
+    if (const auto started = timers->start(config); !started) {
+        std::printf("[B44] path=%s skipped: %s (system_code=%d)\n", label,
+                    std::string(started.error().message()).c_str(), started.error().system_code());
+        return config.mode == TimerSchedulerMode::kBusyPoll;
+    }
     std::vector<int64_t> lateness;
     lateness.reserve(samples);
     for (size_t i = 0; i < samples; ++i) {
@@ -255,32 +278,99 @@ bool run_callback_path(std::chrono::nanoseconds delay, size_t samples)
             timers->stop();
             return false;
         }
-        while (fired_ns.load(std::memory_order_acquire) == 0) {
-            std::this_thread::yield();
+        if (consumer == Consumer::kSpin) {
+            while (fired_ns.load(std::memory_order_acquire) == 0) {
+            }
+            const auto waited = Clock::now() - submitted;
+            lateness.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(waited - delay).count());
+        } else {
+            while (fired_ns.load(std::memory_order_acquire) == 0) {
+                std::this_thread::yield();
+            }
+            lateness.push_back(fired_ns.load(std::memory_order_relaxed) - 1);
         }
-        lateness.push_back(fired_ns.load(std::memory_order_relaxed) - 1);
     }
-    print_lateness("callback", timers->tick_duration(), delay, summarize(std::move(lateness)));
+    print_lateness(label, timers->tick_duration(), delay, summarize(std::move(lateness)));
 
-    if (!timers->add_timer(std::make_shared<CBTimer>(kIdleTimer, []() {}))) {
-        timers->stop();
-        return false;
+    if (consumer == Consumer::kCallback) {
+        if (!timers->add_timer(std::make_shared<CBTimer>(kIdleTimer, []() {}))) {
+            timers->stop();
+            return false;
+        }
+        print_idle(config.mode == TimerSchedulerMode::kBusyPoll ? "timer_scheduler_busy_poll"
+                                                                 : "timer_scheduler",
+                   timers->tick_duration(), measure_idle_cost());
     }
-    print_idle("timer_scheduler", timers->tick_duration(), measure_idle_cost());
     timers->stop();
     return true;
 }
 
-bool parse_samples(int argc, char** argv, size_t& samples)
+/** @brief ParallelScheduler 上 sleep，TimerScheduler 忙轮询：消费者阻塞，需要跨线程唤醒。 */
+bool run_cpu_path_busy_poll(const TimerSchedulerConfig& config, std::chrono::nanoseconds delay,
+                            size_t samples)
+{
+    Runtime runtime = RuntimeBuilder()
+        .io_scheduler_count(0)
+        .parallel_scheduler_count(1)
+        .timer_scheduler(config)
+        .build();
+    if (const auto started = runtime.start(); !started) {
+        const auto timer_error = started.error().timer_error();
+        std::printf("[B44] path=cpu_busy_poll skipped: %s\n",
+                    timer_error ? std::string(timer_error->message()).c_str()
+                                : std::string(started.error().message()).c_str());
+        return true;
+    }
+    auto lateness = runtime.block_on_cpu(sleep_lateness(samples, delay));
+    const uint64_t tick_ns = TimerScheduler::get_instance()->tick_duration();
+    runtime.stop();
+    if (!lateness) {
+        return false;
+    }
+    print_lateness("cpu_busy_poll", tick_ns, delay, summarize(std::move(*lateness)));
+    return true;
+}
+
+struct Options {
+    size_t samples = 500;
+    std::optional<unsigned> timer_cpu;  ///< 忙轮询绑定的核；为空时自动选择隔离核
+    TimerClockSource clock_source = TimerClockSource::kSteady;
+};
+
+template <typename Value>
+bool parse_number(std::string_view text, Value& value)
+{
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
+}
+
+bool parse_options(int argc, char** argv, Options& options)
 {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
-        if (arg != "--samples" || i + 1 == argc) {
+        if (i + 1 == argc) {
             return false;
         }
         const std::string_view value(argv[++i]);
-        const auto parsed = std::from_chars(value.data(), value.data() + value.size(), samples);
-        if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size() || samples == 0) {
+        if (arg == "--samples") {
+            if (!parse_number(value, options.samples) || options.samples == 0) {
+                return false;
+            }
+        } else if (arg == "--timer-cpu") {
+            unsigned cpu = 0;
+            if (!parse_number(value, cpu)) {
+                return false;
+            }
+            options.timer_cpu = cpu;
+        } else if (arg == "--timer-clock") {
+            if (value == "steady") {
+                options.clock_source = TimerClockSource::kSteady;
+            } else if (value == "counter") {
+                options.clock_source = TimerClockSource::kCpuCounter;
+            } else {
+                return false;
+            }
+        } else {
             return false;
         }
     }
@@ -291,11 +381,13 @@ bool parse_samples(int argc, char** argv, size_t& samples)
 
 int main(int argc, char** argv)
 {
-    size_t samples = 500;
-    if (!parse_samples(argc, argv, samples)) {
-        std::fprintf(stderr, "usage: %s [--samples N]\n", argv[0]);
+    Options options;
+    if (!parse_options(argc, argv, options)) {
+        std::fprintf(stderr, "usage: %s [--samples N] [--timer-cpu CPU] [--timer-clock steady|counter]\n",
+                     argv[0]);
         return 2;
     }
+    const size_t samples = options.samples;
     bool ok = true;
     for (const uint64_t tick_ns : {1'000'000ULL, 10'000ULL, 1'000ULL}) {
         ok = run_io_path(tick_ns, 20us, samples) && ok;
@@ -303,7 +395,18 @@ int main(int argc, char** argv)
     }
     ok = run_cpu_path(1ms, samples, false) && ok;
     ok = run_cpu_path(1ms, samples, true) && ok;
-    ok = run_callback_path(1ms, samples) && ok;
+    ok = run_timer_path("callback", TimerSchedulerConfig{}, Consumer::kCallback, 1ms, samples) && ok;
+
+    // 指定 --timer-cpu 时不要求隔离核，便于在没有 isolcpus 的机器上测量。
+    const TimerSchedulerConfig busy{
+        .mode = TimerSchedulerMode::kBusyPoll,
+        .clock_source = options.clock_source,
+        .cpu = options.timer_cpu,
+        .require_isolated_cpu = !options.timer_cpu.has_value(),
+    };
+    ok = run_timer_path("callback_busy_poll", busy, Consumer::kCallback, 1ms, samples) && ok;
+    ok = run_timer_path("spin_consumer_busy_poll", busy, Consumer::kSpin, 1ms, samples) && ok;
+    ok = run_cpu_path_busy_poll(busy, 1ms, samples) && ok;
     if (!ok) {
         std::fprintf(stderr, "[B44] FAILED\n");
         return 1;

@@ -167,6 +167,19 @@ public:
     }
 
     /**
+     * @brief 修改 tick 间隔并重置纪元
+     * @param tickDuration 每个 tick 的时间间隔（纳秒），必须大于 0
+     * @return 无返回值
+     * @note 只能在时间轮与待处理队列都为空、且没有并发 tick()/push() 时调用，
+     *       典型场景是定时器线程启动前。
+     */
+    void set_tick_duration(uint64_t tickDuration) noexcept
+    {
+        m_tickDuration = tickDuration;
+        reset();
+    }
+
+    /**
      * @brief 清空所有待处理和已入轮的定时器
      * @return 无返回值
      * @details 应在没有 tick()/push() 并发访问时调用，典型场景是调度器线程停止后重置全局定时器。

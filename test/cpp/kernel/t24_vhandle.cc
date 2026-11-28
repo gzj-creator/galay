@@ -238,7 +238,11 @@ int main()
     LogInfo("Server listening on loopback port {}", port);
 
     auto* timer_scheduler = TimerScheduler::get_instance();
-    timer_scheduler->start();
+    if (const auto timer_started = timer_scheduler->start(); !timer_started) {
+        LogError("TimerScheduler start failed: {}", timer_started.error().message());
+        close(listen_fd);
+        return 1;
+    }
     TestScheduler scheduler;
     scheduler.start();
 

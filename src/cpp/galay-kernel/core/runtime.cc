@@ -50,7 +50,15 @@ std::expected<void, RuntimeError> Runtime::start()
     }
 
     apply_affinity_config();
-    TimerScheduler::get_instance()->start();
+    const std::vector<unsigned> scheduler_cpus = scheduler_affinity_cpus();
+    auto timer_started =
+        TimerScheduler::get_instance()->start(m_config.timer_scheduler, scheduler_cpus);
+    if (!timer_started) {
+        m_running.store(false, std::memory_order_release);
+        return std::unexpected(
+            RuntimeError(RuntimeErrorCode::kTimerSchedulerStartFailed, timer_started.error()));
+    }
+    m_timer_scheduler_acquired = true;
     for (auto& scheduler : m_io_schedulers) {
         auto started = scheduler->start();
         if (!started.has_value()) {
@@ -84,7 +92,26 @@ void Runtime::stop()
     for (auto it = m_io_schedulers.rbegin(); it != m_io_schedulers.rend(); ++it) {
         (*it)->stop();
     }
-    TimerScheduler::get_instance()->stop();
+    if (m_timer_scheduler_acquired) {
+        m_timer_scheduler_acquired = false;
+        TimerScheduler::get_instance()->stop();
+    }
+}
+
+std::vector<unsigned> Runtime::scheduler_affinity_cpus() const
+{
+    std::vector<unsigned> cpus;
+    for (const auto& scheduler : m_io_schedulers) {
+        if (const auto cpu = scheduler->affinity()) {
+            cpus.push_back(*cpu);
+        }
+    }
+    for (const auto& scheduler : m_parallel_schedulers) {
+        if (const auto cpu = scheduler->affinity()) {
+            cpus.push_back(*cpu);
+        }
+    }
+    return cpus;
 }
 
 RuntimeHandle Runtime::handle() noexcept

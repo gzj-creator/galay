@@ -284,6 +284,9 @@
 #if __has_include(<sys/uio.h>)
 #include <sys/uio.h>
 #endif
+#if __has_include(<system_error>)
+#include <system_error>
+#endif
 #if __has_include(<thread>)
 #include <thread>
 #endif

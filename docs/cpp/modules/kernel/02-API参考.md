@@ -362,6 +362,7 @@
 - `RuntimeBuilder& sequential_affinity(size_t io_count, size_t parallel_count)`
 - `bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus)`
 - `RuntimeBuilder& apply_affinity(const RuntimeAffinityConfig& aff)`
+- `RuntimeBuilder& timer_scheduler(const TimerSchedulerConfig& config)`
 - `Runtime build() const`
 - `RuntimeConfig build_config() const`
 
@@ -372,7 +373,8 @@
 - `RuntimeHandle::current()` 在 runtime 上下文外会抛异常；更稳妥的探测入口是 `try_current()`
 - `Runtime::start()` 按 `RuntimeConfig` 创建内置调度器；通过 `io_scheduler_count(...)` / `parallel_scheduler_count(...)` 配置数量，不再支持自定义调度器注入
 - Scheduler 实现细节：`SchedulerBase<Derived, Type>` 以 CRTP 静态分派；三个 IO 后端复用 `IOSchedulerBase<Derived, Reactor>`；`IOReadyQueue` 管理本地队列、注入队列和 owner-only 恢复接纳。调度器在 Runtime 生命周期内保持稳定地址，Task/Waker 中的基类指针为借用指针，不可用于删除
-- `Runtime::start()` 会先启动全局 `TimerScheduler`，再启动 IO / 计算调度器
+- `Runtime::start()` 会先按 `RuntimeConfig::timer_scheduler` 启动全局 `TimerScheduler`，再启动 IO / 计算调度器；`TimerScheduler` 启动失败时返回 `RuntimeErrorCode::kTimerSchedulerStartFailed`，原因由 `RuntimeError::timer_error()` 给出，例如另一个 Runtime 已按不同配置启动时为 `kConfigConflict`
+- 未调用 `timer_scheduler(...)` 的 Runtime 沿用正在运行的定时器配置，未运行时使用默认阻塞模式；忙轮询自动选核会避开本 Runtime 调度器配置的绑核目标（`Scheduler::affinity()`）
 - `Runtime::stop()` 会按相反顺序停止并回收
 - 文档与示例应使用 `get_io_scheduler(size_t)`、`get_parallel_scheduler(size_t)`、`get_next_io_scheduler()` 或 `get_next_parallel_scheduler()`；当前没有 `getIOSchedulers()` / `getParallelSchedulers()`
 - `GALAY_RUNTIME_SCHEDULER_COUNT_AUTO` 表示自动数量；默认规则是 `io=2*CPU`、`parallel=CPU`；`0` 表示禁用对应默认调度器
@@ -589,13 +591,38 @@ builder iovec 公开面：
 - `uint64_t get_expire_time() const`
 - `template<concepts::ChronoDuration Duration> CBTimer(Duration duration, std::function<void()>&& callback)`
 - `static TimerScheduler* get_instance()`
-- `void start()`
+- `std::expected<void, TimerSchedulerError> start(const std::optional<TimerSchedulerConfig>& config = std::nullopt, std::span<const unsigned> avoid_cpus = {})`
 - `void stop()`
 - `bool add_timer(Timer::ptr timer)`
 - `size_t add_timer_batch(const std::vector<Timer::ptr>& timers)`
 - `bool is_running() const`
 - `uint64_t tick_duration() const`
 - `size_t size() const`
+- `std::optional<unsigned> bound_cpu() const`：忙轮询线程绑定的核
+
+`TimerSchedulerConfig` 字段（`galay-kernel/core/timer_scheduler.h`）：
+
+| 字段 | 默认值 | 说明 |
+|---|---|---|
+| `mode` | `TimerSchedulerMode::kBlocking` | `kBusyPoll` 独占一个核忙轮询 |
+| `clock_source` | `TimerClockSource::kSteady` | 只用于忙轮询；`kCpuCounter` 读 x86 TSC 或 AArch64 CNTVCT_EL0 |
+| `tick_ns` | `GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS`（1µs） | 必须大于 0 |
+| `cpu` | 空 | 忙轮询独占的核；为空时自动选择 |
+| `require_isolated_cpu` | `true` | 忙轮询的核必须在 isolcpus 列表中 |
+
+`TimerSchedulerErrorCode`：
+
+| 值 | 含义 |
+|---|---|
+| `kConfigConflict` | 已按另一份配置运行 |
+| `kInvalidConfig` | tick 为 0，或阻塞模式下设置了 `kCpuCounter` / `cpu` |
+| `kClockUnavailable` | CPU 计数器不可用：平台不支持、无用户态读取权限，或 x86 不具备 invariant TSC |
+| `kCpuNotIsolated` | 指定的核不在 isolcpus 列表中 |
+| `kCpuBusy` | 指定的核已被进程内其他组件认领（`utils::CPU::try_claim`），或在 `avoid_cpus` 中 |
+| `kNoCpuAvailable` | 自动选择时没有可认领的候选核 |
+| `kCpuBindFailed` | 读取 CPU 拓扑或绑核失败；macOS 不支持绑核，忙轮询在 macOS 上总是返回这个错误 |
+
+`TimerSchedulerError::system_code()` 给出触发错误的 errno，没有时为 0。
 
 注意：
 
@@ -606,6 +633,8 @@ builder iovec 公开面：
 - `tick_duration()` 是只读观测接口；当前没有公开 setter 来修改时间轮 tick，默认值由编译期宏 `GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS`（1µs）决定
 - `add_timer(...)` / `add_timer_batch(...)` 只在新定时器早于定时器线程的计划唤醒时刻时才唤醒它；定时器线程等到下一事件，时间轮非空时单次等待不超过 `GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS`
 - `TimerScheduler` 是单例；`add_timer_batch(...)` 返回本次成功入队的定时器数量
+- 第一次 `start(...)` 的配置生效；运行期间以不同配置调用返回 `kConfigConflict`，不传配置则沿用。启动失败时调用方不持有使用权，不需要调用 `stop()`
+- `CBTimer` 回调直接在定时器线程上执行，忙轮询时就在独占的核上执行；回调必须很短，否则推迟后续定时器
 
 ## HandleOption / 网络 IO
 

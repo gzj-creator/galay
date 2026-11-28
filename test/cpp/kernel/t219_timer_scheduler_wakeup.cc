@@ -116,7 +116,10 @@ bool check_cancelled_long_timers_reclaimed(TimerScheduler& timers)
 int main()
 {
     TimerScheduler& timers = *TimerScheduler::get_instance();
-    timers.start();
+    if (const auto started = timers.start(); !started) {
+        std::cerr << "[T219] TimerScheduler start failed: " << started.error().message() << '\n';
+        return 1;
+    }
     const bool woke = check_earlier_submission_wakes(timers);
     const bool reclaimed = check_cancelled_long_timers_reclaimed(timers);
     timers.stop();

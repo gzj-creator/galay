@@ -36,7 +36,13 @@ std::expected<void, IOError> ParallelScheduler::start_impl()
         return std::unexpected(IOError(kNotReady, 0));
     }
 
-    TimerScheduler::get_instance()->start();
+    // 不指定配置：沿用正在运行的 TimerScheduler，未运行时以默认阻塞模式启动。
+    if (const auto timer_started = TimerScheduler::get_instance()->start(); !timer_started) {
+        m_resumeQueue.close();
+        m_running.store(false, std::memory_order_release);
+        return std::unexpected(
+            IOError(kNotReady, static_cast<uint32_t>(timer_started.error().system_code())));
+    }
 
     std::promise<void> thread_ready;
     auto ready = thread_ready.get_future();

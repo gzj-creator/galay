@@ -12,6 +12,7 @@
 #include <cassert>
 #include <vector>
 #include <random>
+#include <cstdlib>
 #include <galay/cpp/galay-kernel/core/timer_scheduler.h>
 #include "result_writer.h"
 
@@ -21,13 +22,21 @@ using namespace std::chrono_literals;
 std::atomic<int> g_totalTests{0};
 std::atomic<int> g_passedTests{0};
 
+// 启动失败时终止：后续用例都依赖定时器线程。
+void start_or_abort(TimerScheduler* scheduler) {
+    if (const auto started = scheduler->start(); !started) {
+        std::cerr << "TimerScheduler start failed: " << started.error().message() << std::endl;
+        std::abort();
+    }
+}
+
 // 测试1：基本功能测试
 void test_basic_functionality() {
     std::cout << "\n[Test 1] Testing basic functionality..." << std::endl;
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     std::atomic<int> count{0};
     auto timer = std::make_shared<CBTimer>(100ms, [&count]() {
@@ -54,7 +63,7 @@ void test_concurrent_add() {
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     const int numThreads = 8;
     const int timersPerThread = 100;
@@ -101,7 +110,7 @@ void test_high_concurrency() {
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     const int numThreads = 16;
     const int timersPerThread = 1000;
@@ -169,7 +178,7 @@ void test_timer_cancellation() {
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     std::atomic<int> firedCount{0};
     std::atomic<int> cancelledCount{0};
@@ -212,7 +221,7 @@ void test_batch_add() {
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     std::atomic<int> totalFired{0};
     const int batchSize = 1000;
@@ -258,7 +267,7 @@ void test_start_stop() {
     auto* scheduler = TimerScheduler::get_instance();
 
     for (int cycle = 0; cycle < 3; cycle++) {
-        scheduler->start();
+        start_or_abort(scheduler);
         assert(scheduler->is_running() && "Scheduler should be running");
 
         std::atomic<int> count{0};
@@ -292,7 +301,7 @@ void test_edge_cases() {
     assert(!added && "Should not add timer when not running");
 
     // 测试空指针
-    scheduler->start();
+    start_or_abort(scheduler);
     added = scheduler->add_timer(nullptr);
     assert(!added && "Should not add nullptr");
 
@@ -316,7 +325,7 @@ void test_concurrent_add_and_cancel() {
     g_totalTests++;
 
     auto* scheduler = TimerScheduler::get_instance();
-    scheduler->start();
+    start_or_abort(scheduler);
 
     const int numTimers = 1000;
     std::atomic<int> firedCount{0};

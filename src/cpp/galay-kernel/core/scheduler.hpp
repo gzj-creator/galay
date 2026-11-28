@@ -164,6 +164,16 @@ public:
     bool set_affinity(std::optional<uint32_t> cpu_id);
 
     /**
+     * @brief 查询 set_affinity() 配置的绑核目标
+     * @return 已配置时返回目标核，否则为空
+     */
+    std::optional<uint32_t> affinity() const noexcept
+    {
+        const int32_t cpu = m_affinity_cpu.load(std::memory_order_acquire);
+        return cpu < 0 ? std::nullopt : std::optional<uint32_t>(static_cast<uint32_t>(cpu));
+    }
+
+    /**
      * @brief 获取调度器所属线程ID
      * @return 线程ID
      */
