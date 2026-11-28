@@ -264,7 +264,7 @@ public:
         };
 
 #if defined(__linux__)
-        const size_t io_count = m_runtime.io_scheduler_count();
+        const size_t io_count = m_runtime.get_io_scheduler_count();
         if (m_config.port != 0 && io_count > 1) {
             std::vector<AsyncTcpSocket> listeners;
             listeners.reserve(io_count);

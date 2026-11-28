@@ -59,6 +59,12 @@ function(galay_configure_io_backend out_backend out_platform_libs)
             list(APPEND _platform_libs "${GALAY_LIBURING_LIBRARY}")
         else()
             set(_backend "epoll")
+            find_path(GALAY_LIBAIO_INCLUDE_DIR
+                NAMES libaio.h
+                HINTS
+                    /usr/local/include
+                    /usr/include
+            )
             find_library(GALAY_LIBAIO_LIBRARY
                 NAMES aio
                 HINTS
@@ -67,9 +73,13 @@ function(galay_configure_io_backend out_backend out_platform_libs)
                     /usr/lib
                     /usr/lib64
             )
-            if(GALAY_LIBAIO_LIBRARY)
-                list(APPEND _platform_libs "${GALAY_LIBAIO_LIBRARY}")
+            # epoll 后端的文件 IO 无条件依赖 <libaio.h>，缺失时在配置期报错。
+            if(NOT GALAY_LIBAIO_INCLUDE_DIR OR NOT GALAY_LIBAIO_LIBRARY)
+                message(FATAL_ERROR
+                    "Galay epoll backend requires libaio (libaio.h and libaio); "
+                    "install libaio-dev (Debian/Ubuntu) or libaio-devel (RHEL/Fedora)")
             endif()
+            list(APPEND _platform_libs "${GALAY_LIBAIO_LIBRARY}")
         endif()
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
         set(_backend "kqueue")

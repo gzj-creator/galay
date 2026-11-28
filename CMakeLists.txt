@@ -116,6 +116,16 @@ if(GALAY_SERDE_CPP23_MODULES_EFFECTIVE AND GALAY_INSTALL_CPP23_MODULE_INTERFACES
 endif()
 
 if(GALAY_INSTALL_TARGETS)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # 已安装的 Galay 共享库位于同一 libdir 且互相依赖；DT_RUNPATH 不沿依赖链
+        # 传递，每个共享库都需要自带 $ORIGIN 才能找到同目录的依赖。
+        foreach(_galay_target IN LISTS GALAY_INSTALL_TARGETS)
+            get_target_property(_galay_target_type ${_galay_target} TYPE)
+            if(_galay_target_type STREQUAL "SHARED_LIBRARY")
+                set_property(TARGET ${_galay_target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+            endif()
+        endforeach()
+    endif()
     install(TARGETS ${GALAY_INSTALL_TARGETS}
         EXPORT galayTargets
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
