@@ -1688,6 +1688,19 @@ void IOUringReactor::process_recv_completion(IOController* controller,
 
     controller->m_recv_multishot_handle = nullptr;
     controller->m_recv_multishot_armed = false;
+    // multishot recv 终止（上一个 recv 超时后取消、缓冲区耗尽或内核结束请求）时，
+    // 若当前仍有 recv 在等待，必须立即重挂：add_recv() 看到已挂载就不再提交，
+    // 终止后不会再有 CQE，等待方会一直挂起直到超时，无超时则永远挂起。
+    if (awaitable != nullptr && !controller->m_recv_result_assigned &&
+        controller->m_handle != GHandle::invalid()) {
+        const int ret = submit_multishot_recv(controller);
+        if (ret < 0) {
+            awaitable->m_result =
+                std::unexpected(IOError(kRecvFailed, negative_ret_or_errno(ret)));
+            controller->m_recv_result_assigned = true;
+            complete_and_wake(awaitable);
+        }
+    }
 }
 
 void IOUringReactor::process_recv_from_completion(IOController* controller,
