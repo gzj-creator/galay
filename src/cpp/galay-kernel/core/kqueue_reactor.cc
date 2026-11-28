@@ -358,6 +358,7 @@ int KqueueReactor::add_close(IOController* controller) {
         if (auto* awaitable = controller->get_awaitable<AcceptAwaitable>(); awaitable != nullptr) {
             awaitable->m_result = std::unexpected(IOError(kClosed, 0));
             awaitable->cancel_bound_timeout_timer();
+            awaitable->m_controller = nullptr;
             accept_waker = std::move(awaitable->m_waker);
         }
     }

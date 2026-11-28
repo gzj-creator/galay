@@ -60,7 +60,6 @@ private:
         galay::kernel::Host host;
         protocol::ScramSha256 scram;
         std::string outgoing;
-        std::string parse_scratch;
         std::string client_nonce;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
@@ -78,7 +77,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
         galay::kernel::MachineAction<result_type> advance();
         void on_connect(std::expected<void, galay::kernel::IOError> result);
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
@@ -91,11 +91,10 @@ private:
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
         void complete_success() noexcept;
 
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
-    std::shared_ptr<SharedState> m_state;
 
 private:
     InnerAwaitable m_inner;
@@ -129,7 +128,6 @@ private:
         std::string encoded_cmd;
         PostgresResultSet result_set;
         std::optional<PostgresError> pending_error;
-        std::string parse_scratch;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
         size_t sent = 0;
@@ -143,7 +141,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -154,11 +153,10 @@ private:
         void set_error(PostgresError error) noexcept;
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
-    std::shared_ptr<SharedState> m_state;
 
 private:
     InnerAwaitable m_inner;
@@ -214,7 +212,6 @@ private:
         std::string encoded_cmd;
         PrepareResult prepare_result;
         std::optional<PostgresError> pending_error;
-        std::string parse_scratch;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
         size_t sent = 0;
@@ -228,7 +225,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -239,11 +237,10 @@ private:
         void set_error(PostgresError error) noexcept;
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
-    std::shared_ptr<SharedState> m_state;
 
 private:
     InnerAwaitable m_inner;
@@ -281,7 +278,6 @@ private:
         std::string encoded_cmd;
         PostgresResultSet result_set;
         std::optional<PostgresError> pending_error;
-        std::string parse_scratch;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
         size_t sent = 0;
@@ -295,7 +291,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -306,11 +303,10 @@ private:
         void set_error(PostgresError error) noexcept;
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
-    std::shared_ptr<SharedState> m_state;
 
 private:
     InnerAwaitable m_inner;
@@ -347,7 +343,6 @@ private:
         std::vector<PostgresResultSet> results;
         PostgresResultSet current_result;
         std::optional<PostgresError> first_error;
-        std::string parse_scratch;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
         size_t expected_ready = 0;
@@ -363,7 +358,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -374,11 +370,10 @@ private:
         void set_error(PostgresError error) noexcept;
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
-    std::shared_ptr<SharedState> m_state;
 
 private:
     InnerAwaitable m_inner;

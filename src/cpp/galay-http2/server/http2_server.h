@@ -263,7 +263,8 @@ inline bool looks_like_http_method(const char* buf) {
  * @param n 数量
  * @return 无返回值
  */
-inline void peek_ring_buffer(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& rb, char* buf, size_t n) {
+template<RingBufferBackendStrategy Strategy>
+inline void peek_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& rb, char* buf, size_t n) {
     auto iovecs = borrow_read_iovecs(rb);
     size_t copied = 0;
     for (const auto& iov : iovecs) {
@@ -279,7 +280,8 @@ inline void peek_ring_buffer(RingBuffer<galay::utils::RingBufferBackendStrategy:
  * @param rb 环形缓冲区
  * @return 处理后的 std::string 结果
  */
-inline std::string drain_ring_buffer(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& rb) {
+template<RingBufferBackendStrategy Strategy>
+inline std::string drain_ring_buffer(RingBuffer<Strategy, std::dynamic_extent>& rb) {
     std::string data;
     data.reserve(rb.readable());
     auto iovecs = borrow_read_iovecs(rb);

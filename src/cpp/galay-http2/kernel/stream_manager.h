@@ -115,6 +115,10 @@ inline StartDetachedTaskAwaitable start_detached_task(Task<void> task) {
 
 class Http2ActiveStreamBatch {
 public:
+    Http2ActiveStreamBatch() {
+        m_ready.reserve(16);
+    }
+
     void mark(const Http2Stream::ptr& stream, Http2StreamEvent events) {
         if (!stream || events == Http2StreamEvent::None) {
             return;
@@ -131,6 +135,25 @@ public:
         std::vector<Http2Stream::ptr> ready;
         ready.swap(m_ready);
         return ready;
+    }
+
+    void take_ready_into(std::vector<Http2Stream::ptr>& dst) {
+        if (dst.empty()) {
+            dst.swap(m_ready);
+            return;
+        }
+        dst.reserve(dst.size() + m_ready.size());
+        for (auto& stream : m_ready) {
+            dst.push_back(std::move(stream));
+        }
+        m_ready.clear();
+    }
+
+    void recycle_spare(std::vector<Http2Stream::ptr>&& spare) noexcept {
+        if (spare.capacity() > m_ready.capacity()) {
+            spare.clear();
+            m_ready = std::move(spare);
+        }
     }
 
     bool empty() const {
@@ -155,12 +178,12 @@ public:
         }
 
         bool await_ready() const noexcept {
-            return m_mailbox->m_closed || !m_mailbox->m_batches.empty();
+            return m_mailbox->m_closed || m_mailbox->has_pending();
         }
 
         template<typename Handle>
         bool await_suspend(Handle handle) noexcept {
-            if (m_mailbox->m_closed || !m_mailbox->m_batches.empty()) {
+            if (m_mailbox->m_closed || m_mailbox->has_pending()) {
                 return false;
             }
             m_mailbox->m_waiter = Waker(handle);
@@ -181,7 +204,33 @@ public:
         if (m_closed || batch.empty()) {
             return;
         }
-        m_batches.push_back(std::move(batch));
+        if (!has_pending()) {
+            m_pending.clear();
+            m_head = 0;
+            m_pending.swap(batch);
+        } else {
+            compact_if_needed();
+            m_pending.reserve(m_pending.size() + batch.size());
+            for (auto& stream : batch) {
+                m_pending.push_back(std::move(stream));
+            }
+            batch.clear();
+        }
+        wake_waiter();
+    }
+
+    void send_from(Http2ActiveStreamBatch& batch) {
+        if (m_closed || batch.empty()) {
+            return;
+        }
+        if (!has_pending()) {
+            m_pending.clear();
+            m_head = 0;
+            batch.take_ready_into(m_pending);
+        } else {
+            compact_if_needed();
+            batch.take_ready_into(m_pending);
+        }
         wake_waiter();
     }
 
@@ -199,7 +248,8 @@ public:
     }
 
     void reset() {
-        m_batches.clear();
+        m_pending.clear();
+        m_head = 0;
         m_closed = false;
         m_hasWaiter = false;
         m_waiter = {};
@@ -208,26 +258,54 @@ public:
 private:
     friend class RecvBatchAwaitable;
 
+    bool has_pending() const noexcept {
+        return m_head < m_pending.size();
+    }
+
+    void compact_if_needed() {
+        if (m_head == 0) {
+            return;
+        }
+        if (m_head >= m_pending.size()) {
+            m_pending.clear();
+            m_head = 0;
+            return;
+        }
+        const size_t remaining = m_pending.size() - m_head;
+        for (size_t i = 0; i < remaining; ++i) {
+            m_pending[i] = std::move(m_pending[m_head + i]);
+        }
+        m_pending.resize(remaining);
+        m_head = 0;
+    }
+
     BatchResult pop_batch(size_t max_count) {
-        if (m_batches.empty()) {
+        if (!has_pending()) {
             if (m_closed) {
                 return std::nullopt;
             }
             return Batch{};
         }
 
-        auto& front = m_batches.front();
-        if (front.size() <= max_count) {
-            Batch batch = std::move(front);
-            m_batches.pop_front();
+        const size_t available = m_pending.size() - m_head;
+        if (m_head == 0 && available <= max_count) {
+            Batch batch = std::move(m_pending);
+            m_pending.clear();
+            m_head = 0;
             return batch;
         }
 
+        const size_t take = std::min(available, max_count);
         Batch batch;
-        batch.reserve(max_count);
-        auto split = front.begin() + static_cast<std::ptrdiff_t>(max_count);
-        std::move(front.begin(), split, std::back_inserter(batch));
-        front.erase(front.begin(), split);
+        batch.reserve(take);
+        for (size_t i = 0; i < take; ++i) {
+            batch.push_back(std::move(m_pending[m_head + i]));
+        }
+        m_head += take;
+        if (m_head >= m_pending.size()) {
+            m_pending.clear();
+            m_head = 0;
+        }
         return batch;
     }
 
@@ -241,7 +319,8 @@ private:
         waiter.wake_up();
     }
 
-    std::deque<Batch> m_batches;
+    Batch m_pending;
+    size_t m_head = 0;
     bool m_closed = false;
     bool m_hasWaiter = false;
     Waker m_waiter;
@@ -3051,8 +3130,7 @@ private:
             return;
         }
 
-        auto ready = m_active_batch.take_ready();
-        m_active_stream_mailbox.send_batch(std::move(ready));
+        m_active_stream_mailbox.send_from(m_active_batch);
     }
 
     void try_retire_client_stream(const Http2Stream::ptr& stream) {

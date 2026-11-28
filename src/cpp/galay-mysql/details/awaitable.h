@@ -12,7 +12,7 @@ namespace galay::mysql::details
  * @brief MySQL连接等待体
  * @details 通过最新 state-machine awaitable 内核执行 CONNECT -> READV -> SEND -> READV
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlConnectAwaitable
     : public galay::kernel::ForwardingAwaitable<MysqlConnectAwaitable<Strategy>>
     , public galay::kernel::TimeoutSupport<MysqlConnectAwaitable<Strategy>>
@@ -74,7 +74,6 @@ private:
         std::string auth_plugin_name;                           ///< 当前认证插件名
         std::string auth_plugin_data;                           ///< 当前认证插件salt
         std::string auth_packet;                                ///< 认证数据包
-        std::string parse_scratch;                              ///< 解析临时缓冲区
         std::array<struct iovec, 2> read_iovecs{};              ///< 读取iovec数组
         std::optional<Result> result;                           ///< 最终结果
         size_t sent = 0;                                        ///< 已发送字节数
@@ -92,7 +91,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
 
         /**
          * @brief 推进状态机执行
@@ -165,12 +165,10 @@ private:
          */
         void complete_success() noexcept;
 
-        std::shared_ptr<SharedState> m_state; ///< 共享状态
+        SharedState m_state; ///< 内联状态
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
-
-    std::shared_ptr<SharedState> m_state; ///< 共享状态
 
 private:
     InnerAwaitable m_inner;                ///< 内部等待体
@@ -183,7 +181,7 @@ private:
  * @details 基于 sequence awaitable 链式执行 SEND -> READV，
  *          在“查询包发送完毕”和“结果集解析完毕”两个语义点唤醒。
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlQueryAwaitable
     : public galay::kernel::ForwardingAwaitable<MysqlQueryAwaitable<Strategy>>
     , public galay::kernel::TimeoutSupport<MysqlQueryAwaitable<Strategy>>
@@ -232,7 +230,6 @@ private:
         AsyncMysqlClient<Strategy>* client = nullptr;   ///< 客户端指针
         std::string encoded_cmd;                         ///< 编码后的命令
         MysqlResultSet result_set;                       ///< 结果集
-        std::string parse_scratch;                       ///< 解析临时缓冲区
         std::array<struct iovec, 2> read_iovecs{};       ///< 读取iovec数组
         std::optional<Result> result;                    ///< 最终结果
         uint64_t column_count = 0;                       ///< 列数
@@ -250,7 +247,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
 
         /**
          * @brief 推进状态机
@@ -300,12 +298,10 @@ private:
          */
         void set_recv_error(const IOError& io_error) noexcept;
 
-        std::shared_ptr<SharedState> m_state; ///< 共享状态
+        SharedState m_state; ///< 内联状态
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
-
-    std::shared_ptr<SharedState> m_state; ///< 共享状态
 
 private:
     InnerAwaitable m_inner;                ///< 内部等待体
@@ -317,7 +313,7 @@ private:
  * @brief MySQL预处理语句准备等待体
  * @details 发送COM_STMT_PREPARE并接收响应
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlPrepareAwaitable
     : public galay::kernel::ForwardingAwaitable<MysqlPrepareAwaitable<Strategy>>
     , public galay::kernel::TimeoutSupport<MysqlPrepareAwaitable<Strategy>>
@@ -414,7 +410,6 @@ private:
         AsyncMysqlClient<Strategy>* client = nullptr;   ///< 客户端指针
         std::string encoded_cmd;                         ///< 编码后的命令
         PrepareResult prepare_result;                    ///< 准备结果
-        std::string parse_scratch;                       ///< 解析临时缓冲区
         std::array<struct iovec, 2> read_iovecs{};       ///< 读取iovec数组
         std::optional<Result> result;                    ///< 最终结果
         size_t sent = 0;                                 ///< 已发送字节数
@@ -432,7 +427,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
 
         /**
          * @brief 推进状态机
@@ -482,12 +478,10 @@ private:
          */
         void set_recv_error(const IOError& io_error) noexcept;
 
-        std::shared_ptr<SharedState> m_state; ///< 共享状态
+        SharedState m_state; ///< 内联状态
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
-
-    std::shared_ptr<SharedState> m_state; ///< 共享状态
 
 private:
     InnerAwaitable m_inner;                ///< 内部等待体
@@ -499,7 +493,7 @@ private:
  * @brief MySQL预处理语句执行等待体
  * @details 发送COM_STMT_EXECUTE并接收结果集
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlStmtExecuteAwaitable
     : public galay::kernel::ForwardingAwaitable<MysqlStmtExecuteAwaitable<Strategy>>
     , public galay::kernel::TimeoutSupport<MysqlStmtExecuteAwaitable<Strategy>>
@@ -548,7 +542,6 @@ private:
         AsyncMysqlClient<Strategy>* client = nullptr;   ///< 客户端指针
         std::string encoded_cmd;                         ///< 已编码的命令
         MysqlResultSet result_set;                       ///< 结果集
-        std::string parse_scratch;                       ///< 解析临时缓冲区
         std::array<struct iovec, 2> read_iovecs{};       ///< 读取iovec数组
         std::optional<Result> result;                    ///< 最终结果
         uint64_t column_count = 0;                       ///< 列数
@@ -566,7 +559,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
 
         /**
          * @brief 推进状态机
@@ -616,12 +610,10 @@ private:
          */
         void set_recv_error(const IOError& io_error) noexcept;
 
-        std::shared_ptr<SharedState> m_state; ///< 共享状态
+        SharedState m_state; ///< 内联状态
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
-
-    std::shared_ptr<SharedState> m_state; ///< 共享状态
 
 private:
     InnerAwaitable m_inner;                ///< 内部等待体
@@ -633,7 +625,7 @@ private:
  * @brief MySQL Pipeline等待体
  * @details 批量发送编码后的COM_QUERY包并统一接收/解析响应
  */
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class MysqlPipelineAwaitable
     : public galay::kernel::ForwardingAwaitable<MysqlPipelineAwaitable<Strategy>>
     , public galay::kernel::TimeoutSupport<MysqlPipelineAwaitable<Strategy>>
@@ -698,7 +690,6 @@ private:
         size_t next_command_index = 0;                          ///< 下一个待处理命令索引
         std::vector<MysqlResultSet> results;                    ///< 结果集合
         MysqlResultSet current_result;                          ///< 当前正在构建的结果集
-        std::string parse_scratch;                              ///< 解析临时缓冲区
         std::array<struct iovec, 2> read_iovecs{};              ///< 读取iovec数组
         std::optional<Result> result;                           ///< 最终结果
         uint64_t column_count = 0;                              ///< 当前列数
@@ -715,7 +706,8 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
+        [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
 
         /**
          * @brief 推进状态机
@@ -791,12 +783,10 @@ private:
          */
         void set_recv_error(const IOError& io_error) noexcept;
 
-        std::shared_ptr<SharedState> m_state; ///< 共享状态
+        SharedState m_state; ///< 内联状态
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
-
-    std::shared_ptr<SharedState> m_state; ///< 共享状态
 
 private:
     InnerAwaitable m_inner;                ///< 内部等待体

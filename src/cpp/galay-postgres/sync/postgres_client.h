@@ -111,7 +111,7 @@ private:
     PostgresResult receive_result_until_ready();
     PostgresVoidResult run_simple_statement(std::string_view sql);
 
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap,
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector,
                              std::dynamic_extent> m_recv_ring_buffer;
     std::unordered_map<std::string, std::string> m_server_parameters;
     std::string m_parse_scratch;

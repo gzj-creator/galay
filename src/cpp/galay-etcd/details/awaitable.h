@@ -86,7 +86,7 @@ public:
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_inner->await_suspend(handle);
+        return m_inner.await_suspend(handle);
     }
     Result await_resume();
 
@@ -110,7 +110,7 @@ private:
         static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
             galay::kernel::SequenceOwnerDomain::Write;
 
-        explicit Machine(std::shared_ptr<SharedState> state);
+        explicit Machine(SharedState state);
 
         galay::kernel::MachineAction<result_type> advance();
         void on_connect(std::expected<void, galay::kernel::IOError> result);
@@ -118,13 +118,14 @@ private:
         void on_write(std::expected<size_t, galay::kernel::IOError>);
 
     private:
-        std::shared_ptr<SharedState> m_state;
+        SharedState m_state;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
 
-    std::shared_ptr<SharedState> m_state;
-    std::unique_ptr<InnerAwaitable> m_inner;
+    static InnerAwaitable build_inner(AsyncEtcdClient& client);
+
+    InnerAwaitable m_inner;
 };
 
 /**

@@ -276,6 +276,7 @@ private:
     EtcdClientStats m_stats{};                                             ///< 统计快照占位
     std::mutex m_watch_mutex;                                              ///< Watch 工作列表互斥锁
     std::vector<std::shared_ptr<WatchWorkerState>> m_watch_workers;        ///< Watch 工作线程状态列表
+    std::atomic<bool> m_has_watch_workers{false};                          ///< 无锁快速路径标记（无 watch 时避免协程路径加锁）
     galay::kernel::IPType m_ip_type = galay::kernel::IPType::IPV4;        ///< IP 协议类型
     bool m_endpoint_valid = false;                                         ///< 端点地址是否有效
     bool m_connected = false;                                              ///< 是否已连接

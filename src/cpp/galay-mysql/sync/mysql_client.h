@@ -255,7 +255,7 @@ private:
      */
     MysqlVoidResult run_simple_statement(const std::string& sql);
 
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> m_recv_ring_buffer; ///< 接收环形缓冲区
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_recv_ring_buffer; ///< 接收环形缓冲区
     std::string m_parse_scratch;                 ///< 解析临时缓冲区
 
     uint32_t m_server_capabilities = 0;          ///< 服务器能力标志

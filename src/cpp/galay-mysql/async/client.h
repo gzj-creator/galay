@@ -59,7 +59,7 @@ using MysqlResult = std::expected<MysqlResultSet, MysqlError>;     ///< 查询�
 using MysqlVoidResult = std::expected<void, MysqlError>;           ///< 无返回值操作结果类型
 
 // 前向声明
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class AsyncMysqlClient;
 
 namespace details
@@ -71,15 +71,15 @@ template<RingBufferBackendStrategy Strategy> class MysqlStmtExecuteAwaitable;
 template<RingBufferBackendStrategy Strategy> class MysqlPipelineAwaitable;
 } // namespace details
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using MysqlConnectAwaitable = details::MysqlConnectAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using MysqlQueryAwaitable = details::MysqlQueryAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using MysqlPrepareAwaitable = details::MysqlPrepareAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using MysqlStmtExecuteAwaitable = details::MysqlStmtExecuteAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using MysqlPipelineAwaitable = details::MysqlPipelineAwaitable<Strategy>;
 
 /**
@@ -395,6 +395,11 @@ public:
      */
     protocol::MysqlEncoder& encoder() { return m_encoder; }
     /**
+     * @brief 获取可复用的解析临时缓冲区
+     * @return std::string& 引用
+     */
+    std::string& parse_scratch() noexcept { return m_parse_scratch; }
+    /**
      * @brief 获取异步配置
      * @return const AsyncMysqlConfig& 引用
      */
@@ -421,6 +426,7 @@ private:
     IOScheduler* m_scheduler;                       ///< IO调度器指针
     AsyncMysqlConfig m_config;                      ///< 异步配置
     RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;             ///< 接收环形缓冲区
+    std::string m_parse_scratch;                    ///< 可复用的跨边界拼接缓冲
     uint32_t m_server_capabilities = 0;             ///< 服务器能力标志
     protocol::MysqlParser m_parser;                 ///< 协议解析器
     protocol::MysqlEncoder m_encoder;               ///< 协议编码器

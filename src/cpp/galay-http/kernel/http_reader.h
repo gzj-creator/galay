@@ -204,7 +204,7 @@ struct HttpRequestReadState {
      * @param setting 读取器配置
      * @param request 待填充的 HTTP 请求对象
      */
-    HttpRequestReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    HttpRequestReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                          const HttpReaderSetting& setting,
                          HttpRequest& request)
         : m_ring_buffer(&ring_buffer)
@@ -395,7 +395,7 @@ struct HttpRequestReadState {
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
     const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     HttpRequest* m_request;                             ///< HTTP 请求对象指针
     size_t m_total_received = 0;                        ///< 已接收总字节数
@@ -419,7 +419,7 @@ struct HttpResponseReadState {
      * @param setting 读取器配置
      * @param response 待填充的 HTTP 响应对象
      */
-    HttpResponseReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    HttpResponseReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                           const HttpReaderSetting& setting,
                           HttpResponse& response)
         : m_ring_buffer(&ring_buffer)
@@ -605,7 +605,7 @@ struct HttpResponseReadState {
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
     const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     HttpResponse* m_response;                           ///< HTTP 响应对象指针
     size_t m_total_received = 0;                        ///< 已接收总字节数
@@ -623,7 +623,7 @@ struct HttpResponseHeaderReadState {
     using ResultType = std::expected<bool, HttpError>;
 
     HttpResponseHeaderReadState(
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
         const HttpReaderSetting& setting,
         HttpResponseHeader& header)
         : m_ring_buffer(&ring_buffer), m_setting(&setting), m_header(&header) {}
@@ -691,7 +691,7 @@ struct HttpResponseHeaderReadState {
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
     const HttpReaderSetting* m_setting;
     HttpResponseHeader* m_header;
     size_t m_total_received = 0;
@@ -715,7 +715,7 @@ struct HttpChunkReadState {
      * @param parser 解析器
      * @param emitAvailable 是否输出当前可用的 chunk 数据
      */
-    HttpChunkReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    HttpChunkReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                        const HttpReaderSetting& setting,
                        std::string& chunk_data,
                        ChunkParser* parser = nullptr,
@@ -869,7 +869,7 @@ struct HttpChunkReadState {
         return m_is_last;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
     const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     std::string* m_chunk_data;                          ///< chunk 数据输出
     ChunkParser m_chunk_parser;                         ///< chunked body 增量解析状态
@@ -926,6 +926,9 @@ public:
     class ReadOperation {
     public:
         using ResultType = typename StateT::ResultType;
+        static constexpr bool kUsesSharedState =
+            std::is_same_v<StateT, detail::HttpRequestReadState>;
+        using StateStorage = std::conditional_t<kUsesSharedState, std::shared_ptr<StateT>, StateT>;
 
         class Awaiter {
         public:
@@ -959,7 +962,7 @@ public:
         };
 
         ReadOperation(HttpReaderImpl& reader,
-                      std::shared_ptr<StateT> state,
+                      StateStorage state,
                       uint64_t generation = 0)
             : m_reader(&reader)
             , m_state(std::move(state))
@@ -986,18 +989,23 @@ public:
         }
 
         auto operator co_await() & {
-            return Awaiter(m_reader->read_from_socket(
-                m_state, m_generation, m_timeout, m_body_timeout));
+            if constexpr (kUsesSharedState) {
+                return Awaiter(m_reader->read_from_socket<StateT>(
+                    m_state, m_generation, m_timeout, m_body_timeout));
+            } else {
+                return Awaiter(m_reader->read_from_socket<StateT>(
+                    std::move(m_state), m_generation, m_timeout, m_body_timeout));
+            }
         }
 
         auto operator co_await() && {
-            return Awaiter(m_reader->read_from_socket(
+            return Awaiter(m_reader->read_from_socket<StateT>(
                 std::move(m_state), m_generation, m_timeout, m_body_timeout));
         }
 
     private:
         HttpReaderImpl* m_reader;
-        std::shared_ptr<StateT> m_state;
+        StateStorage m_state;
         uint64_t m_generation;
         std::optional<std::chrono::milliseconds> m_timeout;
         std::optional<std::chrono::milliseconds> m_body_timeout;
@@ -1009,7 +1017,7 @@ public:
      * @param setting 读取器配置
      * @param socket Socket 引用
      */
-    HttpReaderImpl(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer, const HttpReaderSetting& setting, SocketType& socket)
+    HttpReaderImpl(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer, const HttpReaderSetting& setting, SocketType& socket)
         : m_ring_buffer(&ring_buffer)
         , m_setting(setting)
         , m_socket(&socket) {}
@@ -1035,7 +1043,7 @@ public:
     ReadOperation<detail::HttpResponseReadState> get_response(HttpResponse& response) {
         return ReadOperation<detail::HttpResponseReadState>(
             *this,
-            std::make_shared<detail::HttpResponseReadState>(*m_ring_buffer, m_setting, response));
+            detail::HttpResponseReadState(*m_ring_buffer, m_setting, response));
     }
 
     /**
@@ -1047,8 +1055,7 @@ public:
         HttpResponseHeader& header) {
         return ReadOperation<detail::HttpResponseHeaderReadState>(
             *this,
-            std::make_shared<detail::HttpResponseHeaderReadState>(
-                *m_ring_buffer, m_setting, header));
+            detail::HttpResponseHeaderReadState(*m_ring_buffer, m_setting, header));
     }
 
     /**
@@ -1061,7 +1068,7 @@ public:
     ReadOperation<detail::HttpChunkReadState> get_chunk(std::string& chunk_data) {
         return ReadOperation<detail::HttpChunkReadState>(
             *this,
-            std::make_shared<detail::HttpChunkReadState>(*m_ring_buffer, m_setting, chunk_data));
+            detail::HttpChunkReadState(*m_ring_buffer, m_setting, chunk_data));
     }
 
     /**
@@ -1074,8 +1081,7 @@ public:
         std::string& chunk_data, ChunkParser& parser) {
         return ReadOperation<detail::HttpChunkReadState>(
             *this,
-            std::make_shared<detail::HttpChunkReadState>(
-                *m_ring_buffer, m_setting, chunk_data, &parser, true));
+            detail::HttpChunkReadState(*m_ring_buffer, m_setting, chunk_data, &parser, true));
     }
 
 private:
@@ -1119,10 +1125,11 @@ private:
      *          下一轮再继续解析或读取，因此合法消息可以跨任意多次 I/O 推进。
      */
     template<typename StateT>
-    Task<typename StateT::ResultType> read_from_socket(std::shared_ptr<StateT> state,
-                                                     uint64_t generation = 0,
-                                                     std::optional<std::chrono::milliseconds> timeout = std::nullopt,
-                                                     std::optional<std::chrono::milliseconds> body_timeout = std::nullopt) {
+    Task<typename StateT::ResultType> read_from_socket(
+        typename ReadOperation<StateT>::StateStorage state,
+        uint64_t generation = 0,
+        std::optional<std::chrono::milliseconds> timeout = std::nullopt,
+        std::optional<std::chrono::milliseconds> body_timeout = std::nullopt) {
         RequestReadActiveGuard active_guard;
         std::optional<SteadyClock::time_point> deadline;
         bool body_timeout_armed = false;
@@ -1130,27 +1137,35 @@ private:
             deadline = SteadyClock::now() + *timeout;
         }
 
+        StateT& state_ref = [&]() -> StateT& {
+            if constexpr (ReadOperation<StateT>::kUsesSharedState) {
+                return *state;
+            } else {
+                return state;
+            }
+        }();
+
         if constexpr (std::is_same_v<StateT, detail::HttpRequestReadState>) {
-            if (state->m_generation != generation) {
+            if (state_ref.m_generation != generation) {
                 co_return std::unexpected(HttpError(kInternalError, "stale request read operation"));
             }
-            if (state->m_read_active) {
+            if (state_ref.m_read_active) {
                 co_return std::unexpected(HttpError(kInternalError, "request read operation already active"));
             }
-            state->m_read_active = true;
-            active_guard.state = state.get();
+            state_ref.m_read_active = true;
+            active_guard.state = &state_ref;
         }
 
         while (true) {
-            if (state->parse_from_ring_buffer()) {
-                co_return state->take_result();
+            if (state_ref.parse_from_ring_buffer()) {
+                co_return state_ref.take_result();
             }
 
             if constexpr (std::is_same_v<StateT, detail::HttpRequestReadState>) {
                 if (!body_timeout_armed &&
                     body_timeout.has_value() &&
-                    state->m_request->header().is_header_complete() &&
-                    !state->m_request->is_complete()) {
+                    state_ref.m_request->header().is_header_complete() &&
+                    !state_ref.m_request->is_complete()) {
                     deadline = SteadyClock::now() + *body_timeout;
                     body_timeout_armed = true;
                 }
@@ -1160,8 +1175,8 @@ private:
 #ifdef GALAY_SSL_FEATURE_ENABLED
                 char* recv_buffer = nullptr;
                 size_t recv_length = 0;
-                if (!state->prepare_recv_window(recv_buffer, recv_length)) {
-                    co_return state->take_result();
+                if (!state_ref.prepare_recv_window(recv_buffer, recv_length)) {
+                    co_return state_ref.take_result();
                 }
 
                 auto remaining = remaining_timeout(deadline);
@@ -1174,27 +1189,27 @@ private:
                     ? co_await std::move(recv_operation).timeout(*remaining)
                     : co_await std::move(recv_operation);
                 if (!recv_result) {
-                    state->set_ssl_recv_error(recv_result.error());
-                    co_return state->take_result();
+                    state_ref.set_ssl_recv_error(recv_result.error());
+                    co_return state_ref.take_result();
                 }
 
                 const size_t recv_bytes = recv_result.value();
                 if (recv_bytes == 0) {
-                    state->on_peer_closed();
-                    co_return state->take_result();
+                    state_ref.on_peer_closed();
+                    co_return state_ref.take_result();
                 }
-                state->on_bytes_received(recv_bytes);
+                state_ref.on_bytes_received(recv_bytes);
 #else
                 static_assert(!sizeof(SocketType), "SSL support is disabled");
 #endif
             } else {
-                if (!state->prepare_recv_window()) {
-                    co_return state->take_result();
+                if (!state_ref.prepare_recv_window()) {
+                    co_return state_ref.take_result();
                 }
 
                 std::span<const struct iovec> recv_iovecs(
-                    state->recv_iovecs_data(),
-                    state->recv_iovecs_count());
+                    state_ref.recv_iovecs_data(),
+                    state_ref.recv_iovecs_count());
                 auto remaining = remaining_timeout(deadline);
                 if (remaining.has_value() && *remaining == std::chrono::milliseconds(0)) {
                     co_return std::unexpected(HttpError(kRecvTimeOut, "HTTP read timeout"));
@@ -1205,15 +1220,15 @@ private:
                     ? co_await std::move(recv_operation).timeout(*remaining)
                     : co_await std::move(recv_operation);
                 if (!recv_result) {
-                    state->set_recv_error(recv_result.error());
-                    co_return state->take_result();
+                    state_ref.set_recv_error(recv_result.error());
+                    co_return state_ref.take_result();
                 }
 
                 if (recv_result.value() == 0) {
-                    state->on_peer_closed();
-                    co_return state->take_result();
+                    state_ref.on_peer_closed();
+                    co_return state_ref.take_result();
                 }
-                state->on_bytes_received(recv_result.value());
+                state_ref.on_bytes_received(recv_result.value());
             }
         }
     }
@@ -1236,7 +1251,7 @@ private:
         return m_request_read_state;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;                                        ///< 环形缓冲区指针
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                                        ///< 环形缓冲区指针
     HttpReaderSetting m_setting;                                        ///< 读取器配置
     SocketType* m_socket;                                               ///< Socket 指针
     std::shared_ptr<detail::HttpRequestReadState> m_request_read_state; ///< 可复用的请求读取状态

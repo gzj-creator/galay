@@ -52,7 +52,7 @@ using ::galay::utils::RingBuffer;
 using ::galay::utils::RingBufferBackendStrategy;
 
 // 前向声明 StreamManager
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class Http2StreamManagerImpl;
 
 // 类型特征：检测是否是 SslSocket
@@ -281,7 +281,7 @@ struct Http2RuntimeConfig
 };
 
 // 前向声明
-template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class Http2ConnImpl;
 
 namespace detail {
@@ -626,7 +626,7 @@ struct Http2ReadStateBase {
             compact_iovecs(m_write_iovecs.storage(), m_write_iovecs.size());
         m_write_iovecs.set_count(compact_count);
         if (m_write_iovecs.empty()) {
-            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> is full");
+            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer is full");
             return false;
         }
         return true;
@@ -639,7 +639,7 @@ struct Http2ReadStateBase {
             return false;
         }
         if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> is full");
+            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer is full");
             return false;
         }
         return true;

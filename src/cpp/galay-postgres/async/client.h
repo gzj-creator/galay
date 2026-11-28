@@ -36,7 +36,7 @@ using PostgresBatchResult = std::expected<std::vector<PostgresResultSet>, Postgr
 using galay::utils::RingBuffer;
 using galay::utils::RingBufferBackendStrategy;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class AsyncPostgresClient;
 
 namespace details
@@ -48,15 +48,15 @@ template<RingBufferBackendStrategy Strategy> class PostgresExecuteAwaitable;
 template<RingBufferBackendStrategy Strategy> class PostgresPipelineAwaitable;
 } // namespace details
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using PostgresConnectAwaitable = details::PostgresConnectAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using PostgresQueryAwaitable = details::PostgresQueryAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using PostgresPrepareAwaitable = details::PostgresPrepareAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using PostgresExecuteAwaitable = details::PostgresExecuteAwaitable<Strategy>;
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 using PostgresPipelineAwaitable = details::PostgresPipelineAwaitable<Strategy>;
 
 class AsyncPostgresClientBuilder
@@ -143,6 +143,7 @@ public:
     const RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const noexcept { return m_ring_buffer; }
     protocol::PostgresParser& parser() noexcept { return m_parser; }
     protocol::PostgresEncoder& encoder() noexcept { return m_encoder; }
+    std::string& parse_scratch() noexcept { return m_parse_scratch; }
     const AsyncPostgresConfig& async_config() const noexcept { return m_config; }
 
     void set_transaction_status(char status) noexcept { m_transaction_status = status; }
@@ -159,6 +160,7 @@ private:
 
     galay::async::AsyncTcpSocket m_socket;
     RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
+    std::string m_parse_scratch;
     std::unordered_map<std::string, std::string> m_server_parameters;
     AsyncPostgresConfig m_config;
     std::optional<protocol::BackendKeyDataInfo> m_backend_key_data;

@@ -33,8 +33,8 @@ std::string encode_masked_frame(galay::websocket::WsOpcode opcode, std::string p
     return encoded;
 }
 
-galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> make_wrapped_frame_buffer(std::string_view encoded, size_t capacity = 64, size_t prefix = 40) {
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> ring(capacity);
+galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> make_wrapped_frame_buffer(std::string_view encoded, size_t capacity = 64, size_t prefix = 40) {
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(capacity);
     std::string head(prefix, 'x');
     if (ring.try_write_batch(head.data(), head.size()) != head.size()) {
         throw std::runtime_error("failed to seed ring prefix");
@@ -81,7 +81,7 @@ int main() {
 
     {
         galay::ssl::SslSocket socket(nullptr);
-        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> ring(256);
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(256);
         const auto text1 = encode_masked_frame(WsOpcode::Text, "loop-one");
         const auto text2 = encode_masked_frame(WsOpcode::Text, "loop-two");
         const auto close = encode_masked_frame(WsOpcode::Close, "");

@@ -52,7 +52,7 @@ std::string flatten_iovecs(const struct iovec* iovecs, size_t count) {
     return result;
 }
 
-RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> make_wrapped_frame_buffer(std::string_view encoded, size_t capacity = 64, size_t prefix = 40) {
+RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> make_wrapped_frame_buffer(std::string_view encoded, size_t capacity = 64, size_t prefix = 40) {
     RingBuffer ring(capacity);
     std::string head(prefix, 'x');
     if (ring.try_write_batch(head.data(), head.size()) != head.size()) {

@@ -1151,6 +1151,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     {
         std::lock_guard<std::mutex> lock(m_watch_mutex);
         m_watch_workers.push_back(worker);
+        m_has_watch_workers.store(true, std::memory_order_release);
     }
 
     return true;
@@ -1158,6 +1159,10 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
 
 void AsyncEtcdClient::stop_watch_workers()
 {
+    if (!m_has_watch_workers.load(std::memory_order_acquire)) {
+        return;
+    }
+
     std::vector<std::shared_ptr<WatchWorkerState>> workers;
     {
         std::lock_guard<std::mutex> lock(m_watch_mutex);
@@ -1175,10 +1180,15 @@ void AsyncEtcdClient::stop_watch_workers()
 
 void AsyncEtcdClient::join_watch_workers()
 {
+    if (!m_has_watch_workers.load(std::memory_order_acquire)) {
+        return;
+    }
+
     std::vector<std::shared_ptr<WatchWorkerState>> workers;
     {
         std::lock_guard<std::mutex> lock(m_watch_mutex);
         workers.swap(m_watch_workers);
+        m_has_watch_workers.store(false, std::memory_order_release);
     }
 
     for (auto& worker : workers) {

@@ -299,14 +299,14 @@ public:
     AsyncTcpSocket& socket() { return m_socket; }
     /**
      * @brief 获取接收环形缓冲区
-     * @return galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& 引用
+     * @return galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& 引用
      */
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
     /**
      * @brief 获取接收环形缓冲区
-     * @return const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& 引用
+     * @return const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& 引用
      */
-    const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
+    const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
 
     /**
      * @brief 分配下一个请求 ID（线程不安全）
@@ -325,7 +325,7 @@ private:
 
     AsyncMongoConfig m_config = AsyncMongoConfig::no_timeout();       ///< 异步客户端配置
     AsyncTcpSocket m_socket;                                              ///< 底层 TCP socket
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> m_ring_buffer;                        ///< 接收环形缓冲区
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;                        ///< 接收环形缓冲区
     std::string m_decode_scratch;                                    ///< 解码用的临时缓冲区
     std::string m_ping_template_db;                                  ///< ping 命令模板数据库名
     std::string m_ping_encoded_template;                             ///< 预编码的 ping 命令模板

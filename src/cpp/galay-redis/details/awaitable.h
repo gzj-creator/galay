@@ -64,12 +64,16 @@
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::span<const RedisCommandView> commands);
 
+            [[nodiscard]] std::string_view active_encoded_view() const noexcept
+            {
+                return encoded_cmd.empty() ? encoded_view : std::string_view(encoded_cmd);
+            }
+
             std::string encoded_cmd;                    ///< 已编码的命令字符串
-            std::string parse_buffer;                   ///< 解析缓冲区
             std::vector<RedisValue> values;             ///< 解析得到的值
             std::array<struct iovec, 2> read_iovecs{};  ///< 读取 iovec 数组
             std::optional<RedisExchangeResult> result;  ///< 交换结果
-            std::string_view encoded_view;              ///< 已编码的命令视图
+            std::string_view encoded_view;              ///< 借用模式下的已编码命令视图
             RedisClient<Strategy>* client = nullptr;    ///< 关联的客户端
             size_t expected_replies = 0;                ///< 期望的回复数量
             size_t sent = 0;                            ///< 已发送字节数
@@ -91,9 +95,9 @@
 
             /**
              * @brief 构造交换状态机
-             * @param state 共享状态指针
+             * @param state 内联状态对象
              */
-            explicit RedisExchangeMachine(std::shared_ptr<RedisExchangeSharedState<Strategy>> state);
+            explicit RedisExchangeMachine(RedisExchangeSharedState<Strategy> state);
 
             /**
              * @brief 推进状态机
@@ -145,7 +149,7 @@
              */
             void set_recv_error(const IOError& io_error) noexcept;
 
-            std::shared_ptr<RedisExchangeSharedState<Strategy>> m_state; ///< 共享状态
+            RedisExchangeSharedState<Strategy> m_state; ///< 内联状态
         };
 
         /**
@@ -198,7 +202,6 @@
             std::string username;                       ///< 用户名
             std::string password;                       ///< 密码
             std::string encoded_cmd;                    ///< 已编码命令
-            std::string parse_buffer;                   ///< 解析缓冲区
             std::vector<RedisValue> values;             ///< 解析得到的值
             std::array<struct iovec, 2> read_iovecs{};  ///< 读取 iovec 数组
             std::optional<RedisVoidResult> result;      ///< 连接结果
@@ -227,9 +230,9 @@
 
             /**
              * @brief 构造连接状态机
-             * @param state 共享状态指针
+             * @param state 内联状态对象
              */
-            explicit RedisConnectMachine(std::shared_ptr<RedisConnectSharedState<Strategy>> state);
+            explicit RedisConnectMachine(RedisConnectSharedState<Strategy> state);
 
             /**
              * @brief 推进状态机
@@ -299,7 +302,7 @@
              */
             void set_recv_error(const IOError& io_error) noexcept;
 
-            std::shared_ptr<RedisConnectSharedState<Strategy>> m_state; ///< 共享状态
+            RedisConnectSharedState<Strategy> m_state; ///< 内联状态
         };
 
         template<galay::utils::RingBufferBackendStrategy Strategy>
@@ -310,9 +313,9 @@
             galay::kernel::StateMachineAwaitable<RedisConnectMachine<Strategy>>;
     } // namespace detail
 
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Mmap>
+    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
     using RedisExchangeOperationFor = detail::RedisExchangeOperation<Strategy>;
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Mmap>
+    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
     using RedisConnectOperationFor = detail::RedisConnectOperation<Strategy>;
     using RedisExchangeOperation = RedisExchangeOperationFor<>;
     using RedisConnectOperation = RedisConnectOperationFor<>;
@@ -339,7 +342,6 @@
                                       bool recv_only);
 
             std::string encoded_cmd;
-            std::string parse_buffer;
             std::vector<RedisValue> values;
             std::array<struct iovec, 2> read_iovecs{};
             std::optional<RedissCommandResult> result;
@@ -357,7 +359,7 @@
         {
             using result_type = RedissCommandResult;
 
-            explicit RedissExchangeMachine(std::shared_ptr<RedissExchangeSharedState> state);
+            explicit RedissExchangeMachine(RedissExchangeSharedState state);
 
             galay::ssl::SslMachineAction<result_type> advance();
             void on_handshake(std::expected<void, galay::ssl::SslError> result);
@@ -372,7 +374,7 @@
             void set_send_error(const galay::ssl::SslError& ssl_error) noexcept;
             void set_recv_error(const galay::ssl::SslError& ssl_error) noexcept;
 
-            std::shared_ptr<RedissExchangeSharedState> m_state;
+            RedissExchangeSharedState m_state;
         };
 
         struct RedissConnectSharedState
@@ -401,7 +403,6 @@
             RedisConnectOptions options;
             std::string ip;
             std::string encoded_cmd;
-            std::string parse_buffer;
             std::vector<RedisValue> values;
             std::array<struct iovec, 2> read_iovecs{};
             std::optional<RedisVoidResult> result;
@@ -423,7 +424,7 @@
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            explicit RedissConnectMachine(std::shared_ptr<RedissConnectSharedState> state);
+            explicit RedissConnectMachine(RedissConnectSharedState state);
 
             galay::kernel::MachineAction<result_type> advance();
             void on_connect(std::expected<void, IOError> result);
@@ -443,7 +444,7 @@
             void handle_send_result(std::expected<size_t, galay::ssl::SslError> result);
             void handle_recv_result(std::expected<size_t, galay::ssl::SslError> result);
 
-            std::shared_ptr<RedissConnectSharedState> m_state;
+            RedissConnectSharedState m_state;
             galay::ssl::SslOperationDriver m_driver;
             bool m_ssl_active = false;
         };

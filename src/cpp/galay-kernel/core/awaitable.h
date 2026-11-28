@@ -2282,6 +2282,10 @@ private:
         , m_machine(std::move(machine)) {}
 
 public:
+    [[nodiscard]] const MachineT& machine() const noexcept {
+        return m_machine;
+    }
+
     bool await_ready() {
         return m_result_set || m_error.has_value();
     }

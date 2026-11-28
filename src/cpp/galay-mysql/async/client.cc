@@ -21,6 +21,7 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other)
     , m_scheduler(other.m_scheduler)
     , m_config(std::move(other.m_config))
     , m_ring_buffer(std::move(other.m_ring_buffer))
+    , m_parse_scratch(std::move(other.m_parse_scratch))
     , m_server_capabilities(other.m_server_capabilities)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
@@ -37,6 +38,7 @@ AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClie
         m_scheduler = other.m_scheduler;
         m_config = std::move(other.m_config);
         m_ring_buffer = std::move(other.m_ring_buffer);
+        m_parse_scratch = std::move(other.m_parse_scratch);
         m_server_capabilities = other.m_server_capabilities;
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);

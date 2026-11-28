@@ -12,7 +12,7 @@ using namespace galay::websocket;
 
 namespace {
 
-bool write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring, std::string_view bytes) {
+bool write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring, std::string_view bytes) {
     return ring.try_write_batch(bytes.data(), bytes.size()) == bytes.size();
 }
 
@@ -30,7 +30,7 @@ int main() {
     WsReaderSetting setting;
 
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> ring(8);
+        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8);
         if (!check(write_all(ring, "abcdef"), "failed to seed wrapped frame buffer")) {
             return 1;
         }
@@ -43,10 +43,13 @@ int main() {
         if (!check(state.prepare_recv_window(buffer, length), "frame state should expose recv window")) {
             return 1;
         }
-        if (!check(state.recv_iovecs_count() == 1, "frame state should expose one contiguous mmap segment")) {
+        if (!check(state.recv_iovecs_count() == 2, "frame state should expose wrapped vector write segments")) {
             return 1;
         }
-        if (!check(length == ring.writable(), "frame state should expose the full contiguous writable window")) {
+        const auto* iovs = state.recv_iovecs_data();
+        if (!check(length == iovs[0].iov_len &&
+                   iovs[0].iov_len + iovs[1].iov_len == ring.writable(),
+                   "frame state should bind first segment without losing writable capacity")) {
             return 1;
         }
         if (!check(!state.m_recv_staged, "frame state should avoid SSL staging scratch on wrapped window")) {
@@ -58,7 +61,7 @@ int main() {
     }
 
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> ring(8);
+        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8);
         if (!check(write_all(ring, "abcdef"), "failed to seed wrapped message buffer")) {
             return 1;
         }
@@ -73,10 +76,13 @@ int main() {
         if (!check(state.prepare_recv_window(buffer, length), "message state should expose recv window")) {
             return 1;
         }
-        if (!check(state.recv_iovecs_count() == 1, "message state should expose one contiguous mmap segment")) {
+        if (!check(state.recv_iovecs_count() == 2, "message state should expose wrapped vector write segments")) {
             return 1;
         }
-        if (!check(length == ring.writable(), "message state should expose the full contiguous writable window")) {
+        const auto* iovs = state.recv_iovecs_data();
+        if (!check(length == iovs[0].iov_len &&
+                   iovs[0].iov_len + iovs[1].iov_len == ring.writable(),
+                   "message state should bind first segment without losing writable capacity")) {
             return 1;
         }
         if (!check(!state.m_recv_staged, "message state should avoid SSL staging scratch on wrapped window")) {

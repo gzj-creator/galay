@@ -123,7 +123,7 @@ namespace galay::redis
 #endif
 
     // 前向声明
-    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Mmap>
+    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
     class RedisClient;
 #ifdef GALAY_SSL_FEATURE_ENABLED
     class RedissClient;
@@ -511,12 +511,17 @@ namespace galay::redis
          * @brief 获取接收环形缓冲区
          * @return galay::utils::RingBuffer<Strategy, std::dynamic_extent>& 引用
          */
-        galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return *m_ring_buffer; }
+        galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
         /**
          * @brief 获取接收环形缓冲区
          * @return const galay::utils::RingBuffer<Strategy, std::dynamic_extent>& 引用
          */
-        const galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const { return *m_ring_buffer; }
+        const galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
+        /**
+         * @brief 获取可复用的跨边界拼接解析缓冲
+         * @return std::string& 引用
+         */
+        std::string& parse_buffer() noexcept { return m_parse_buffer; }
         /**
          * @brief 获取异步配置
          * @return const AsyncRedisConfig& 引用
@@ -549,7 +554,8 @@ namespace galay::redis
         // 成员变量
         AsyncTcpSocket m_socket;                                   ///< TCP 套接字
         AsyncRedisConfig m_config;                            ///< 异步配置
-        std::shared_ptr<galay::utils::RingBuffer<Strategy, std::dynamic_extent>> m_ring_buffer; ///< 接收环形缓冲区
+        galay::utils::RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer; ///< 接收环形缓冲区
+        std::string m_parse_buffer;                           ///< 可复用的解析拼接缓冲区
         IOScheduler* m_scheduler;                             ///< IO 调度器
         bool m_is_closed = false;                             ///< 连接关闭标志
         protocol::RespParser m_parser;                        ///< RESP 协议解析器

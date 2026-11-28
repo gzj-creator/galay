@@ -59,7 +59,7 @@ struct H2cClientConfig
     Http2FlowControlStrategy flow_control_strategy;
 };
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2cClient;
 
 class H2cClientBuilder {
@@ -89,10 +89,10 @@ private:
 };
 
 // Forward declarations
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2cUpgradeAwaitable;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct H2cUpgradeMachine;
 
 /**
@@ -213,7 +213,7 @@ struct H2cUpgradeMachine {
                     m_phase = Phase::kSendPrefaceSettings;
                     continue;
                 }
-                if (!prepare_recv_window("RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> full while waiting 101")) {
+                if (!prepare_recv_window("RingBuffer full while waiting 101")) {
                     return MachineAction<result_type>::complete(std::move(*m_result));
                 }
                 return MachineAction<result_type>::wait_readv(m_read_iov_storage.data(), m_read_iov_count);
@@ -230,7 +230,7 @@ struct H2cUpgradeMachine {
                     m_phase = Phase::kSendAck;
                     continue;
                 }
-                if (!prepare_recv_window("RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> full while waiting SETTINGS")) {
+                if (!prepare_recv_window("RingBuffer full while waiting SETTINGS")) {
                     return MachineAction<result_type>::complete(std::move(*m_result));
                 }
                 return MachineAction<result_type>::wait_readv(m_read_iov_storage.data(), m_read_iov_count);

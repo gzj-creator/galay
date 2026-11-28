@@ -197,10 +197,9 @@ namespace details
 
 template<RingBufferBackendStrategy Strategy>
 MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy>& client, MysqlConfig config)
-    : m_state(std::make_shared<SharedState>(client, std::move(config)))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, std::move(config))))
                   .build())
 {
 }
@@ -208,7 +207,7 @@ MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(AsyncMysqlClient<Strategy
 template<RingBufferBackendStrategy Strategy>
 bool MysqlConnectAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -240,7 +239,7 @@ MysqlConnectAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strat
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlConnectAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+MysqlConnectAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -248,8 +247,8 @@ MysqlConnectAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> s
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
 {
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -273,22 +272,22 @@ void MysqlConnectAwaitable<Strategy>::Machine::set_recv_error(const std::string&
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::Machine::complete_success() noexcept
 {
-    m_state->connected = true;
-    m_state->phase = Phase::Done;
-    m_state->result = std::optional<bool>(true);
+    m_state.connected = true;
+    m_state.phase = Phase::Done;
+    m_state.result = std::optional<bool>(true);
     MYSQL_LOG_INFO("[client]", "MySQL connected successfully to {}:{}",
-                 m_state->config.host,
-                 m_state->config.port);
+                 m_state.config.host,
+                 m_state.config.port);
 }
 
 template<RingBufferBackendStrategy Strategy>
 bool MysqlConnectAwaitable<Strategy>::Machine::prepare_read_window()
 {
-    m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-        m_state->read_iovecs.data(),
-        m_state->read_iovecs.size());
-    if (m_state->read_iov_count == 0) {
-        const char* phase_name = m_state->phase == Phase::HandshakeRead ? "handshake" : "auth";
+    m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+        m_state.read_iovecs.data(),
+        m_state.read_iovecs.size());
+    if (m_state.read_iov_count == 0) {
+        const char* phase_name = m_state.phase == Phase::HandshakeRead ? "handshake" : "auth";
         set_error(MysqlError(MYSQL_ERROR_RECV,
                             std::string("No writable ring buffer space while waiting ") + phase_name));
         return false;
@@ -300,72 +299,72 @@ template<RingBufferBackendStrategy Strategy>
 galay::kernel::MachineAction<typename MysqlConnectAwaitable<Strategy>::Result>
 MysqlConnectAwaitable<Strategy>::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Connect machine entered invalid state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::Connect:
-        return galay::kernel::MachineAction<result_type>::wait_connect(m_state->host);
+        return galay::kernel::MachineAction<result_type>::wait_connect(m_state.host);
     case Phase::HandshakeRead: {
         auto parsed = parse_handshake_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::AuthWrite:
-        if (m_state->sent >= m_state->auth_packet.size()) {
-            m_state->sent = 0;
-            m_state->phase = Phase::AuthResultRead;
+        if (m_state.sent >= m_state.auth_packet.size()) {
+            m_state.sent = 0;
+            m_state.phase = Phase::AuthResultRead;
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         return galay::kernel::MachineAction<result_type>::wait_write(
-            m_state->auth_packet.data() + m_state->sent,
-            m_state->auth_packet.size() - m_state->sent);
+            m_state.auth_packet.data() + m_state.sent,
+            m_state.auth_packet.size() - m_state.sent);
     case Phase::AuthResultRead: {
         auto parsed = parse_auth_result_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
+        if (!m_state.result.has_value()) {
             complete_success();
         }
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Unknown connect machine state"));
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::Machine::on_connect(std::expected<void, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -373,7 +372,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_connect(std::expected<void, IO
         return;
     }
 
-    auto nonblock_result = m_state->client->socket().option().handle_non_block();
+    auto nonblock_result = m_state.client->socket().option().handle_non_block();
     if (!nonblock_result) {
         set_error(MysqlError(MYSQL_ERROR_CONNECTION,
                             "Failed to keep non-blocking after connect: " +
@@ -381,17 +380,17 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_connect(std::expected<void, IO
         return;
     }
 
-    m_state->phase = Phase::HandshakeRead;
+    m_state.phase = Phase::HandshakeRead;
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
 
-    const char* phase_name = m_state->phase == Phase::HandshakeRead ? "handshake" : "auth";
+    const char* phase_name = m_state.phase == Phase::HandshakeRead ? "handshake" : "auth";
     if (!result.has_value()) {
         set_recv_error(phase_name, result.error());
         return;
@@ -404,9 +403,9 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOE
         return;
     }
 
-    m_state->client->ring_buffer().produce(n);
+    m_state.client->ring_buffer().produce(n);
 
-    auto parsed = m_state->phase == Phase::HandshakeRead
+    auto parsed = m_state.phase == Phase::HandshakeRead
         ? parse_handshake_from_ring_buffer()
         : parse_auth_result_from_ring_buffer();
     if (!parsed.has_value()) {
@@ -417,7 +416,7 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOE
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -431,10 +430,10 @@ void MysqlConnectAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IO
         return;
     }
 
-    m_state->sent += sent_once;
-    if (m_state->sent >= m_state->auth_packet.size()) {
-        m_state->sent = 0;
-        m_state->phase = Phase::AuthResultRead;
+    m_state.sent += sent_once;
+    if (m_state.sent >= m_state.auth_packet.size()) {
+        m_state.sent = 0;
+        m_state.phase = Phase::AuthResultRead;
     }
 }
 
@@ -442,19 +441,19 @@ template<RingBufferBackendStrategy Strategy>
 std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_handshake_from_ring_buffer()
 {
     struct iovec read_iovecs[2];
-    const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+    const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
     if (read_iovecs_count == 0) {
         return false;
     }
 
     auto linear = detail::linearize_read_iovecs(
         std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-        m_state->parse_scratch);
+        m_state.client->parse_scratch());
     const char* data = linear.data();
     size_t len = linear.size();
 
     size_t consumed = 0;
-    auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+    auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
     if (!pkt) {
         if (pkt.error() == protocol::ParseError::Incomplete) {
             return false;
@@ -463,25 +462,25 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
     }
 
     if (static_cast<uint8_t>(pkt->payload[0]) == 0xFF) {
-        auto err = m_state->client->parser().parse_err(
+        auto err = m_state.client->parser().parse_err(
             pkt->payload,
             pkt->payload_len,
             protocol::CLIENT_PROTOCOL_41);
-        m_state->client->ring_buffer().consume(consumed);
+        m_state.client->ring_buffer().consume(consumed);
         if (err) {
             return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
         }
         return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse handshake ERR packet"));
     }
 
-    auto hs = m_state->client->parser().parse_handshake(pkt->payload, pkt->payload_len);
-    m_state->client->ring_buffer().consume(consumed);
+    auto hs = m_state.client->parser().parse_handshake(pkt->payload, pkt->payload_len);
+    m_state.client->ring_buffer().consume(consumed);
     if (!hs) {
         return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse handshake packet body"));
     }
-    m_state->handshake = std::move(hs.value());
-    m_state->auth_plugin_name = m_state->handshake.auth_plugin_name;
-    m_state->auth_plugin_data = m_state->handshake.auth_plugin_data;
+    m_state.handshake = std::move(hs.value());
+    m_state.auth_plugin_name = m_state.handshake.auth_plugin_name;
+    m_state.auth_plugin_data = m_state.handshake.auth_plugin_data;
 
     protocol::HandshakeResponse41 resp;
     resp.capability_flags = protocol::CLIENT_PROTOCOL_41
@@ -492,35 +491,35 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
         | protocol::CLIENT_MULTI_RESULTS
         | protocol::CLIENT_PS_MULTI_RESULTS
         | protocol::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
-    if (!m_state->config.database.empty()) {
+    if (!m_state.config.database.empty()) {
         resp.capability_flags |= protocol::CLIENT_CONNECT_WITH_DB;
     }
-    resp.capability_flags &= m_state->handshake.capability_flags;
-    m_state->client->set_server_capabilities(resp.capability_flags);
+    resp.capability_flags &= m_state.handshake.capability_flags;
+    m_state.client->set_server_capabilities(resp.capability_flags);
     resp.character_set = protocol::CHARSET_UTF8MB4_GENERAL_CI;
-    resp.username = m_state->config.username;
-    resp.database = m_state->config.database;
-    resp.auth_plugin_name = m_state->auth_plugin_name;
+    resp.username = m_state.config.username;
+    resp.database = m_state.config.database;
+    resp.auth_plugin_name = m_state.auth_plugin_name;
 
     auto initial_auth = protocol::AuthPlugin::auth_response_for_plugin(
-        m_state->auth_plugin_name,
-        m_state->config.password,
-        m_state->auth_plugin_data);
+        m_state.auth_plugin_name,
+        m_state.config.password,
+        m_state.auth_plugin_data);
     if (initial_auth) {
         resp.auth_response = std::move(initial_auth.value());
     } else {
         resp.auth_response = protocol::AuthPlugin::native_password_auth(
-            m_state->config.password,
-            m_state->handshake.auth_plugin_data);
+            m_state.config.password,
+            m_state.handshake.auth_plugin_data);
         resp.auth_plugin_name = "mysql_native_password";
-        m_state->auth_plugin_name = resp.auth_plugin_name;
+        m_state.auth_plugin_name = resp.auth_plugin_name;
     }
 
-    m_state->auth_stage = AuthStage::InitialResponse;
-    m_state->auth_packet =
-        m_state->client->encoder().encode_handshake_response(resp, pkt->sequence_id + 1);
-    m_state->sent = 0;
-    m_state->phase = Phase::AuthWrite;
+    m_state.auth_stage = AuthStage::InitialResponse;
+    m_state.auth_packet =
+        m_state.client->encoder().encode_handshake_response(resp, pkt->sequence_id + 1);
+    m_state.sent = 0;
+    m_state.phase = Phase::AuthWrite;
     return true;
 }
 
@@ -529,19 +528,19 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
 {
     while (true) {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         auto linear = detail::linearize_read_iovecs(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            m_state->parse_scratch);
+            m_state.client->parse_scratch());
         const char* data = linear.data();
         size_t len = linear.size();
 
         size_t consumed = 0;
-        auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+        auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
             if (pkt.error() == protocol::ParseError::Incomplete) {
                 return false;
@@ -550,14 +549,14 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(pkt->payload[0]);
-        m_state->client->ring_buffer().consume(consumed);
+        m_state.client->ring_buffer().consume(consumed);
 
-        if (m_state->auth_stage == AuthStage::AwaitPublicKey) {
+        if (m_state.auth_stage == AuthStage::AwaitPublicKey) {
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(
+                auto err = m_state.client->parser().parse_err(
                     pkt->payload,
                     pkt->payload_len,
-                    m_state->client->server_capabilities());
+                    m_state.client->server_capabilities());
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, err->error_code, err->error_message));
                 }
@@ -570,17 +569,17 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
             }
 
             auto encrypted = protocol::AuthPlugin::caching_sha2_full_auth(
-                m_state->config.password,
-                m_state->auth_plugin_data,
+                m_state.config.password,
+                m_state.auth_plugin_data,
                 public_key);
             if (!encrypted) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, encrypted.error()));
             }
 
-            m_state->auth_packet = detail::encode_raw_packet(*encrypted, pkt->sequence_id + 1);
-            m_state->sent = 0;
-            m_state->auth_stage = AuthStage::AwaitFinalResult;
-            m_state->phase = Phase::AuthWrite;
+            m_state.auth_packet = detail::encode_raw_packet(*encrypted, pkt->sequence_id + 1);
+            m_state.sent = 0;
+            m_state.auth_stage = AuthStage::AwaitFinalResult;
+            m_state.phase = Phase::AuthWrite;
             return true;
         }
 
@@ -590,10 +589,10 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
         }
 
         if (first_byte == 0xFF) {
-            auto err = m_state->client->parser().parse_err(
+            auto err = m_state.client->parser().parse_err(
                 pkt->payload,
                 pkt->payload_len,
-                m_state->client->server_capabilities());
+                m_state.client->server_capabilities());
             if (err) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, err->error_code, err->error_message));
             }
@@ -602,17 +601,17 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
 
         if (first_byte == 0x01) {
             if (pkt->payload_len == 2 && static_cast<uint8_t>(pkt->payload[1]) == 0x03) {
-                m_state->auth_stage = AuthStage::AwaitFastAuthResult;
+                m_state.auth_stage = AuthStage::AwaitFastAuthResult;
                 continue;
             }
             if (pkt->payload_len == 2 &&
                 static_cast<uint8_t>(pkt->payload[1]) == 0x04 &&
-                m_state->auth_plugin_name == "caching_sha2_password") {
+                m_state.auth_plugin_name == "caching_sha2_password") {
                 static const std::string kPublicKeyRequest(1, '\x02');
-                m_state->auth_packet = detail::encode_raw_packet(kPublicKeyRequest, pkt->sequence_id + 1);
-                m_state->sent = 0;
-                m_state->auth_stage = AuthStage::AwaitPublicKey;
-                m_state->phase = Phase::AuthWrite;
+                m_state.auth_packet = detail::encode_raw_packet(kPublicKeyRequest, pkt->sequence_id + 1);
+                m_state.sent = 0;
+                m_state.auth_stage = AuthStage::AwaitPublicKey;
+                m_state.phase = Phase::AuthWrite;
                 return true;
             }
             return std::unexpected(MysqlError(
@@ -621,27 +620,27 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
         }
 
         if (first_byte == 0xFE) {
-            auto auth_switch = m_state->client->parser().parse_auth_switch_request(
+            auto auth_switch = m_state.client->parser().parse_auth_switch_request(
                 pkt->payload,
                 pkt->payload_len);
             if (!auth_switch) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Failed to parse auth switch request"));
             }
 
-            m_state->auth_plugin_name = std::move(auth_switch->auth_plugin_name);
-            m_state->auth_plugin_data = std::move(auth_switch->auth_plugin_data);
+            m_state.auth_plugin_name = std::move(auth_switch->auth_plugin_name);
+            m_state.auth_plugin_data = std::move(auth_switch->auth_plugin_data);
             auto switched_auth = protocol::AuthPlugin::auth_response_for_plugin(
-                m_state->auth_plugin_name,
-                m_state->config.password,
-                m_state->auth_plugin_data);
+                m_state.auth_plugin_name,
+                m_state.config.password,
+                m_state.auth_plugin_data);
             if (!switched_auth) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, switched_auth.error()));
             }
 
-            m_state->auth_packet = detail::encode_raw_packet(*switched_auth, pkt->sequence_id + 1);
-            m_state->sent = 0;
-            m_state->auth_stage = AuthStage::AwaitFinalResult;
-            m_state->phase = Phase::AuthWrite;
+            m_state.auth_packet = detail::encode_raw_packet(*switched_auth, pkt->sequence_id + 1);
+            m_state.sent = 0;
+            m_state.auth_stage = AuthStage::AwaitFinalResult;
+            m_state.phase = Phase::AuthWrite;
             return true;
         }
 
@@ -653,10 +652,9 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
 
 template<RingBufferBackendStrategy Strategy>
 MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql)
-    : m_state(std::make_shared<SharedState>(client, sql))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, sql)))
                   .build())
 {
 }
@@ -664,7 +662,7 @@ MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& c
 template<RingBufferBackendStrategy Strategy>
 bool MysqlQueryAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -687,7 +685,7 @@ MysqlQueryAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strateg
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+MysqlQueryAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -695,8 +693,8 @@ MysqlQueryAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> sta
 template<RingBufferBackendStrategy Strategy>
 void MysqlQueryAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
 {
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -716,10 +714,10 @@ void MysqlQueryAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_er
 template<RingBufferBackendStrategy Strategy>
 bool MysqlQueryAwaitable<Strategy>::Machine::prepare_read_window()
 {
-    m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-        m_state->read_iovecs.data(),
-        m_state->read_iovecs.size());
-    if (m_state->read_iov_count == 0) {
+    m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+        m_state.read_iovecs.data(),
+        m_state.read_iovecs.size());
+    if (m_state.read_iov_count == 0) {
         set_error(MysqlError(MYSQL_ERROR_RECV, "No writable ring buffer space"));
         return false;
     }
@@ -730,23 +728,23 @@ template<RingBufferBackendStrategy Strategy>
 galay::kernel::MachineAction<typename MysqlQueryAwaitable<Strategy>::Result>
 MysqlQueryAwaitable<Strategy>::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Query machine entered invalid state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->client->ring_buffer().clear();
-            m_state->phase = Phase::ReceivingHeader;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.client->ring_buffer().clear();
+            m_state.phase = Phase::ReceivingHeader;
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         return galay::kernel::MachineAction<result_type>::wait_write(
-            m_state->encoded_cmd.data() + m_state->sent,
-            m_state->encoded_cmd.size() - m_state->sent);
+            m_state.encoded_cmd.data() + m_state.sent,
+            m_state.encoded_cmd.size() - m_state.sent);
     case Phase::ReceivingHeader:
     case Phase::ReceivingColumns:
     case Phase::ReceivingColumnEof:
@@ -754,33 +752,33 @@ MysqlQueryAwaitable<Strategy>::Machine::advance()
         auto parsed = try_parse_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
-            m_state->result = std::optional<MysqlResultSet>(std::move(m_state->result_set));
+        if (!m_state.result.has_value()) {
+            m_state.result = std::optional<MysqlResultSet>(std::move(m_state.result_set));
         }
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Unknown query machine state"));
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlQueryAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -791,13 +789,13 @@ void MysqlQueryAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOErr
         set_error(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Connection closed"));
         return;
     }
-    m_state->client->ring_buffer().produce(result.value());
+    m_state.client->ring_buffer().produce(result.value());
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlQueryAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -808,10 +806,10 @@ void MysqlQueryAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOEr
         set_error(MysqlError(MYSQL_ERROR_SEND, "Send returned 0 bytes"));
         return;
     }
-    m_state->sent += result.value();
-    if (m_state->sent >= m_state->encoded_cmd.size()) {
-        m_state->client->ring_buffer().clear();
-        m_state->phase = Phase::ReceivingHeader;
+    m_state.sent += result.value();
+    if (m_state.sent >= m_state.encoded_cmd.size()) {
+        m_state.client->ring_buffer().clear();
+        m_state.phase = Phase::ReceivingHeader;
     }
 }
 
@@ -820,19 +818,19 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
 {
     while (true) {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         auto linear = detail::linearize_read_iovecs(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            m_state->parse_scratch);
+            m_state.client->parse_scratch());
         const char* data = linear.data();
         size_t len = linear.size();
 
         size_t consumed = 0;
-        auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+        auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
             if (pkt.error() == protocol::ParseError::Incomplete) {
                 return false;
@@ -841,12 +839,12 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(pkt->payload[0]);
-        const uint32_t caps = m_state->client->server_capabilities();
+        const uint32_t caps = m_state.client->server_capabilities();
 
-        if (m_state->phase == Phase::ReceivingHeader) {
+        if (m_state.phase == Phase::ReceivingHeader) {
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
@@ -854,38 +852,38 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
             }
 
             if (first_byte == 0x00) {
-                auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (!ok) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse OK packet"));
                 }
-                m_state->result_set.set_affected_rows(ok->affected_rows);
-                m_state->result_set.set_last_insert_id(ok->last_insert_id);
-                m_state->result_set.set_warnings(ok->warnings);
-                m_state->result_set.set_status_flags(ok->status_flags);
-                m_state->result_set.set_info(ok->info);
-                m_state->phase = Phase::Done;
+                m_state.result_set.set_affected_rows(ok->affected_rows);
+                m_state.result_set.set_last_insert_id(ok->last_insert_id);
+                m_state.result_set.set_warnings(ok->warnings);
+                m_state.result_set.set_status_flags(ok->status_flags);
+                m_state.result_set.set_info(ok->info);
+                m_state.phase = Phase::Done;
                 return true;
             }
 
             size_t int_consumed = 0;
             auto col_count = protocol::read_len_enc_int(pkt->payload, pkt->payload_len, int_consumed);
             if (!col_count) {
-                m_state->client->ring_buffer().consume(consumed);
+                m_state.client->ring_buffer().consume(consumed);
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column count"));
             }
 
-            m_state->column_count = col_count.value();
-            m_state->columns_received = 0;
-            m_state->result_set.reserve_fields(static_cast<size_t>(m_state->column_count));
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingColumns;
+            m_state.column_count = col_count.value();
+            m_state.columns_received = 0;
+            m_state.result_set.reserve_fields(static_cast<size_t>(m_state.column_count));
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingColumns;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumns) {
-            auto col = m_state->client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+        if (m_state.phase == Phase::ReceivingColumns) {
+            auto col = m_state.client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!col) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column definition"));
             }
@@ -901,61 +899,61 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
             field.set_org_table(col->org_table);
             field.set_org_name(col->org_name);
             field.set_character_set(col->character_set);
-            m_state->result_set.add_field(std::move(field));
+            m_state.result_set.add_field(std::move(field));
 
-            ++m_state->columns_received;
-            if (m_state->columns_received >= m_state->column_count) {
-                m_state->phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
+            ++m_state.columns_received;
+            if (m_state.columns_received >= m_state.column_count) {
+                m_state.phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
                     ? Phase::ReceivingRows
                     : Phase::ReceivingColumnEof;
             }
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumnEof) {
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingRows;
+        if (m_state.phase == Phase::ReceivingColumnEof) {
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingRows;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingRows) {
+        if (m_state.phase == Phase::ReceivingRows) {
             if (first_byte == 0xFE && pkt->payload_len < 0xFFFFFF) {
                 if (caps & protocol::CLIENT_DEPRECATE_EOF) {
-                    auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                    auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
                     if (ok) {
-                        m_state->result_set.set_warnings(ok->warnings);
-                        m_state->result_set.set_status_flags(ok->status_flags);
+                        m_state.result_set.set_warnings(ok->warnings);
+                        m_state.result_set.set_status_flags(ok->status_flags);
                     }
                 } else {
-                    auto eof = m_state->client->parser().parse_eof(pkt->payload, pkt->payload_len);
+                    auto eof = m_state.client->parser().parse_eof(pkt->payload, pkt->payload_len);
                     if (eof) {
-                        m_state->result_set.set_warnings(eof->warnings);
-                        m_state->result_set.set_status_flags(eof->status_flags);
+                        m_state.result_set.set_warnings(eof->warnings);
+                        m_state.result_set.set_status_flags(eof->status_flags);
                     }
                 }
-                m_state->client->ring_buffer().consume(consumed);
-                m_state->phase = Phase::Done;
+                m_state.client->ring_buffer().consume(consumed);
+                m_state.phase = Phase::Done;
                 return true;
             }
 
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
                 return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
             }
 
-            auto row = m_state->client->parser().parse_text_row(
+            auto row = m_state.client->parser().parse_text_row(
                 pkt->payload,
                 pkt->payload_len,
-                m_state->column_count);
-            m_state->client->ring_buffer().consume(consumed);
+                m_state.column_count);
+            m_state.client->ring_buffer().consume(consumed);
             if (!row) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse text row"));
             }
-            m_state->result_set.add_row(MysqlRow(std::move(row.value())));
+            m_state.result_set.add_row(MysqlRow(std::move(row.value())));
             continue;
         }
 
@@ -967,10 +965,9 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
 
 template<RingBufferBackendStrategy Strategy>
 MysqlPrepareAwaitable<Strategy>::MysqlPrepareAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql)
-    : m_state(std::make_shared<SharedState>(client, sql))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, sql)))
                   .build())
 {
 }
@@ -978,7 +975,7 @@ MysqlPrepareAwaitable<Strategy>::MysqlPrepareAwaitable(AsyncMysqlClient<Strategy
 template<RingBufferBackendStrategy Strategy>
 bool MysqlPrepareAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -996,7 +993,7 @@ MysqlPrepareAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strat
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlPrepareAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+MysqlPrepareAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -1004,8 +1001,8 @@ MysqlPrepareAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> s
 template<RingBufferBackendStrategy Strategy>
 void MysqlPrepareAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
 {
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1023,10 +1020,10 @@ void MysqlPrepareAwaitable<Strategy>::Machine::set_recv_error(const IOError& io_
 template<RingBufferBackendStrategy Strategy>
 bool MysqlPrepareAwaitable<Strategy>::Machine::prepare_read_window()
 {
-    m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-        m_state->read_iovecs.data(),
-        m_state->read_iovecs.size());
-    if (m_state->read_iov_count == 0) {
+    m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+        m_state.read_iovecs.data(),
+        m_state.read_iovecs.size());
+    if (m_state.read_iov_count == 0) {
         set_error(MysqlError(MYSQL_ERROR_RECV, "No writable ring buffer space"));
         return false;
     }
@@ -1037,23 +1034,23 @@ template<RingBufferBackendStrategy Strategy>
 galay::kernel::MachineAction<typename MysqlPrepareAwaitable<Strategy>::Result>
 MysqlPrepareAwaitable<Strategy>::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Prepare machine entered invalid state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->client->ring_buffer().clear();
-            m_state->phase = Phase::ReceivingPrepareOk;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.client->ring_buffer().clear();
+            m_state.phase = Phase::ReceivingPrepareOk;
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         return galay::kernel::MachineAction<result_type>::wait_write(
-            m_state->encoded_cmd.data() + m_state->sent,
-            m_state->encoded_cmd.size() - m_state->sent);
+            m_state.encoded_cmd.data() + m_state.sent,
+            m_state.encoded_cmd.size() - m_state.sent);
     case Phase::ReceivingPrepareOk:
     case Phase::ReceivingParamDefs:
     case Phase::ReceivingParamEof:
@@ -1062,33 +1059,33 @@ MysqlPrepareAwaitable<Strategy>::Machine::advance()
         auto parsed = try_parse_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
-            m_state->result = std::optional<PrepareResult>(std::move(m_state->prepare_result));
+        if (!m_state.result.has_value()) {
+            m_state.result = std::optional<PrepareResult>(std::move(m_state.prepare_result));
         }
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Unknown prepare machine state"));
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPrepareAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -1099,13 +1096,13 @@ void MysqlPrepareAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOE
         set_error(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Connection closed"));
         return;
     }
-    m_state->client->ring_buffer().produce(result.value());
+    m_state.client->ring_buffer().produce(result.value());
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPrepareAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -1116,10 +1113,10 @@ void MysqlPrepareAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IO
         set_error(MysqlError(MYSQL_ERROR_SEND, "Send returned 0 bytes"));
         return;
     }
-    m_state->sent += result.value();
-    if (m_state->sent >= m_state->encoded_cmd.size()) {
-        m_state->client->ring_buffer().clear();
-        m_state->phase = Phase::ReceivingPrepareOk;
+    m_state.sent += result.value();
+    if (m_state.sent >= m_state.encoded_cmd.size()) {
+        m_state.client->ring_buffer().clear();
+        m_state.phase = Phase::ReceivingPrepareOk;
     }
 }
 
@@ -1128,19 +1125,19 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
 {
     while (true) {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         auto linear = detail::linearize_read_iovecs(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            m_state->parse_scratch);
+            m_state.client->parse_scratch());
         const char* data = linear.data();
         size_t len = linear.size();
 
         size_t consumed = 0;
-        auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+        auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
             if (pkt.error() == protocol::ParseError::Incomplete) {
                 return false;
@@ -1149,47 +1146,47 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(pkt->payload[0]);
-        const uint32_t caps = m_state->client->server_capabilities();
+        const uint32_t caps = m_state.client->server_capabilities();
 
-        if (m_state->phase == Phase::ReceivingPrepareOk) {
+        if (m_state.phase == Phase::ReceivingPrepareOk) {
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_PREPARED_STMT, err->error_code, err->error_message));
                 }
                 return std::unexpected(MysqlError(MYSQL_ERROR_PREPARED_STMT, "Prepare failed"));
             }
 
-            auto ok = m_state->client->parser().parse_stmt_prepare_ok(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+            auto ok = m_state.client->parser().parse_stmt_prepare_ok(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!ok) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse COM_STMT_PREPARE OK"));
             }
 
-            m_state->prepare_result.statement_id = ok->statement_id;
-            m_state->prepare_result.num_params = ok->num_params;
-            m_state->prepare_result.num_columns = ok->num_columns;
-            m_state->prepare_result.param_fields.reserve(m_state->prepare_result.num_params);
-            m_state->prepare_result.column_fields.reserve(m_state->prepare_result.num_columns);
-            m_state->params_received = 0;
-            m_state->columns_received = 0;
+            m_state.prepare_result.statement_id = ok->statement_id;
+            m_state.prepare_result.num_params = ok->num_params;
+            m_state.prepare_result.num_columns = ok->num_columns;
+            m_state.prepare_result.param_fields.reserve(m_state.prepare_result.num_params);
+            m_state.prepare_result.column_fields.reserve(m_state.prepare_result.num_columns);
+            m_state.params_received = 0;
+            m_state.columns_received = 0;
 
             if (ok->num_params > 0) {
-                m_state->phase = Phase::ReceivingParamDefs;
+                m_state.phase = Phase::ReceivingParamDefs;
                 continue;
             }
             if (ok->num_columns > 0) {
-                m_state->phase = Phase::ReceivingColumnDefs;
+                m_state.phase = Phase::ReceivingColumnDefs;
                 continue;
             }
-            m_state->phase = Phase::Done;
+            m_state.phase = Phase::Done;
             return true;
         }
 
-        if (m_state->phase == Phase::ReceivingParamDefs) {
-            auto col = m_state->client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+        if (m_state.phase == Phase::ReceivingParamDefs) {
+            auto col = m_state.client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!col) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse parameter definition failed"));
             }
@@ -1199,27 +1196,27 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
                              col->flags,
                              col->column_length,
                              col->decimals);
-            m_state->prepare_result.param_fields.push_back(std::move(field));
-            ++m_state->params_received;
-            if (m_state->params_received >= m_state->prepare_result.num_params) {
-                m_state->phase = Phase::ReceivingParamEof;
+            m_state.prepare_result.param_fields.push_back(std::move(field));
+            ++m_state.params_received;
+            if (m_state.params_received >= m_state.prepare_result.num_params) {
+                m_state.phase = Phase::ReceivingParamEof;
             }
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingParamEof) {
-            m_state->client->ring_buffer().consume(consumed);
-            if (m_state->prepare_result.num_columns > 0) {
-                m_state->phase = Phase::ReceivingColumnDefs;
+        if (m_state.phase == Phase::ReceivingParamEof) {
+            m_state.client->ring_buffer().consume(consumed);
+            if (m_state.prepare_result.num_columns > 0) {
+                m_state.phase = Phase::ReceivingColumnDefs;
                 continue;
             }
-            m_state->phase = Phase::Done;
+            m_state.phase = Phase::Done;
             return true;
         }
 
-        if (m_state->phase == Phase::ReceivingColumnDefs) {
-            auto col = m_state->client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+        if (m_state.phase == Phase::ReceivingColumnDefs) {
+            auto col = m_state.client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!col) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse column definition failed"));
             }
@@ -1229,17 +1226,17 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
                              col->flags,
                              col->column_length,
                              col->decimals);
-            m_state->prepare_result.column_fields.push_back(std::move(field));
-            ++m_state->columns_received;
-            if (m_state->columns_received >= m_state->prepare_result.num_columns) {
-                m_state->phase = Phase::ReceivingColumnEof;
+            m_state.prepare_result.column_fields.push_back(std::move(field));
+            ++m_state.columns_received;
+            if (m_state.columns_received >= m_state.prepare_result.num_columns) {
+                m_state.phase = Phase::ReceivingColumnEof;
             }
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumnEof) {
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::Done;
+        if (m_state.phase == Phase::ReceivingColumnEof) {
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::Done;
             return true;
         }
 
@@ -1251,10 +1248,9 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
 
 template<RingBufferBackendStrategy Strategy>
 MysqlStmtExecuteAwaitable<Strategy>::MysqlStmtExecuteAwaitable(AsyncMysqlClient<Strategy>& client, std::string encoded_cmd)
-    : m_state(std::make_shared<SharedState>(client, std::move(encoded_cmd)))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, std::move(encoded_cmd))))
                   .build())
 {
 }
@@ -1262,7 +1258,7 @@ MysqlStmtExecuteAwaitable<Strategy>::MysqlStmtExecuteAwaitable(AsyncMysqlClient<
 template<RingBufferBackendStrategy Strategy>
 bool MysqlStmtExecuteAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1283,7 +1279,7 @@ MysqlStmtExecuteAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<S
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlStmtExecuteAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+MysqlStmtExecuteAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -1291,8 +1287,8 @@ MysqlStmtExecuteAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedStat
 template<RingBufferBackendStrategy Strategy>
 void MysqlStmtExecuteAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
 {
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1310,10 +1306,10 @@ void MysqlStmtExecuteAwaitable<Strategy>::Machine::set_recv_error(const IOError&
 template<RingBufferBackendStrategy Strategy>
 bool MysqlStmtExecuteAwaitable<Strategy>::Machine::prepare_read_window()
 {
-    m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-        m_state->read_iovecs.data(),
-        m_state->read_iovecs.size());
-    if (m_state->read_iov_count == 0) {
+    m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+        m_state.read_iovecs.data(),
+        m_state.read_iovecs.size());
+    if (m_state.read_iov_count == 0) {
         set_error(MysqlError(MYSQL_ERROR_RECV, "No writable ring buffer space"));
         return false;
     }
@@ -1324,23 +1320,23 @@ template<RingBufferBackendStrategy Strategy>
 galay::kernel::MachineAction<typename MysqlStmtExecuteAwaitable<Strategy>::Result>
 MysqlStmtExecuteAwaitable<Strategy>::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(MysqlError(MYSQL_ERROR_INTERNAL, "StmtExecute machine entered invalid state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->client->ring_buffer().clear();
-            m_state->phase = Phase::ReceivingHeader;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.client->ring_buffer().clear();
+            m_state.phase = Phase::ReceivingHeader;
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         return galay::kernel::MachineAction<result_type>::wait_write(
-            m_state->encoded_cmd.data() + m_state->sent,
-            m_state->encoded_cmd.size() - m_state->sent);
+            m_state.encoded_cmd.data() + m_state.sent,
+            m_state.encoded_cmd.size() - m_state.sent);
     case Phase::ReceivingHeader:
     case Phase::ReceivingColumns:
     case Phase::ReceivingColumnEof:
@@ -1348,33 +1344,33 @@ MysqlStmtExecuteAwaitable<Strategy>::Machine::advance()
         auto parsed = try_parse_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
-            m_state->result = std::optional<MysqlResultSet>(std::move(m_state->result_set));
+        if (!m_state.result.has_value()) {
+            m_state.result = std::optional<MysqlResultSet>(std::move(m_state.result_set));
         }
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Unknown stmt-execute machine state"));
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -1385,13 +1381,13 @@ void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_read(std::expected<size_t,
         set_error(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Connection closed"));
         return;
     }
-    m_state->client->ring_buffer().produce(result.value());
+    m_state.client->ring_buffer().produce(result.value());
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -1402,10 +1398,10 @@ void MysqlStmtExecuteAwaitable<Strategy>::Machine::on_write(std::expected<size_t
         set_error(MysqlError(MYSQL_ERROR_SEND, "Send returned 0 bytes"));
         return;
     }
-    m_state->sent += result.value();
-    if (m_state->sent >= m_state->encoded_cmd.size()) {
-        m_state->client->ring_buffer().clear();
-        m_state->phase = Phase::ReceivingHeader;
+    m_state.sent += result.value();
+    if (m_state.sent >= m_state.encoded_cmd.size()) {
+        m_state.client->ring_buffer().clear();
+        m_state.phase = Phase::ReceivingHeader;
     }
 }
 
@@ -1414,19 +1410,19 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
 {
     while (true) {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         auto linear = detail::linearize_read_iovecs(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            m_state->parse_scratch);
+            m_state.client->parse_scratch());
         const char* data = linear.data();
         size_t len = linear.size();
 
         size_t consumed = 0;
-        auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+        auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
             if (pkt.error() == protocol::ParseError::Incomplete) {
                 return false;
@@ -1435,12 +1431,12 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(pkt->payload[0]);
-        const uint32_t caps = m_state->client->server_capabilities();
+        const uint32_t caps = m_state.client->server_capabilities();
 
-        if (m_state->phase == Phase::ReceivingHeader) {
+        if (m_state.phase == Phase::ReceivingHeader) {
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
@@ -1448,36 +1444,36 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
             }
 
             if (first_byte == 0x00) {
-                auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (!ok) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse OK packet"));
                 }
-                m_state->result_set.set_affected_rows(ok->affected_rows);
-                m_state->result_set.set_last_insert_id(ok->last_insert_id);
-                m_state->result_set.set_warnings(ok->warnings);
-                m_state->result_set.set_status_flags(ok->status_flags);
-                m_state->phase = Phase::Done;
+                m_state.result_set.set_affected_rows(ok->affected_rows);
+                m_state.result_set.set_last_insert_id(ok->last_insert_id);
+                m_state.result_set.set_warnings(ok->warnings);
+                m_state.result_set.set_status_flags(ok->status_flags);
+                m_state.phase = Phase::Done;
                 return true;
             }
 
             size_t int_consumed = 0;
             auto col_count = protocol::read_len_enc_int(pkt->payload, pkt->payload_len, int_consumed);
             if (!col_count) {
-                m_state->client->ring_buffer().consume(consumed);
+                m_state.client->ring_buffer().consume(consumed);
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column count"));
             }
-            m_state->column_count = col_count.value();
-            m_state->columns_received = 0;
-            m_state->result_set.reserve_fields(static_cast<size_t>(m_state->column_count));
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingColumns;
+            m_state.column_count = col_count.value();
+            m_state.columns_received = 0;
+            m_state.result_set.reserve_fields(static_cast<size_t>(m_state.column_count));
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingColumns;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumns) {
-            auto col = m_state->client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+        if (m_state.phase == Phase::ReceivingColumns) {
+            auto col = m_state.client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!col) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse column definition failed"));
             }
@@ -1493,61 +1489,61 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
             field.set_org_table(col->org_table);
             field.set_org_name(col->org_name);
             field.set_character_set(col->character_set);
-            m_state->result_set.add_field(std::move(field));
+            m_state.result_set.add_field(std::move(field));
 
-            ++m_state->columns_received;
-            if (m_state->columns_received >= m_state->column_count) {
-                m_state->phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
+            ++m_state.columns_received;
+            if (m_state.columns_received >= m_state.column_count) {
+                m_state.phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
                     ? Phase::ReceivingRows
                     : Phase::ReceivingColumnEof;
             }
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumnEof) {
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingRows;
+        if (m_state.phase == Phase::ReceivingColumnEof) {
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingRows;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingRows) {
+        if (m_state.phase == Phase::ReceivingRows) {
             if (first_byte == 0xFE && pkt->payload_len < 0xFFFFFF) {
                 if (caps & protocol::CLIENT_DEPRECATE_EOF) {
-                    auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                    auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
                     if (ok) {
-                        m_state->result_set.set_warnings(ok->warnings);
-                        m_state->result_set.set_status_flags(ok->status_flags);
+                        m_state.result_set.set_warnings(ok->warnings);
+                        m_state.result_set.set_status_flags(ok->status_flags);
                     }
                 } else {
-                    auto eof = m_state->client->parser().parse_eof(pkt->payload, pkt->payload_len);
+                    auto eof = m_state.client->parser().parse_eof(pkt->payload, pkt->payload_len);
                     if (eof) {
-                        m_state->result_set.set_warnings(eof->warnings);
-                        m_state->result_set.set_status_flags(eof->status_flags);
+                        m_state.result_set.set_warnings(eof->warnings);
+                        m_state.result_set.set_status_flags(eof->status_flags);
                     }
                 }
-                m_state->client->ring_buffer().consume(consumed);
-                m_state->phase = Phase::Done;
+                m_state.client->ring_buffer().consume(consumed);
+                m_state.phase = Phase::Done;
                 return true;
             }
 
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
                 return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
             }
 
-            auto row = m_state->client->parser().parse_text_row(
+            auto row = m_state.client->parser().parse_text_row(
                 pkt->payload,
                 pkt->payload_len,
-                m_state->column_count);
-            m_state->client->ring_buffer().consume(consumed);
+                m_state.column_count);
+            m_state.client->ring_buffer().consume(consumed);
             if (!row) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse row failed"));
             }
-            m_state->result_set.add_row(MysqlRow(std::move(row.value())));
+            m_state.result_set.add_row(MysqlRow(std::move(row.value())));
             continue;
         }
 
@@ -1560,10 +1556,9 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
 template<RingBufferBackendStrategy Strategy>
 MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(AsyncMysqlClient<Strategy>& client,
                                                std::span<const protocol::MysqlCommandView> commands)
-    : m_state(std::make_shared<SharedState>(client, commands))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, commands)))
                   .build())
 {
 }
@@ -1571,7 +1566,7 @@ MysqlPipelineAwaitable<Strategy>::MysqlPipelineAwaitable(AsyncMysqlClient<Strate
 template<RingBufferBackendStrategy Strategy>
 bool MysqlPipelineAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1619,7 +1614,7 @@ MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlPipelineAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+MysqlPipelineAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -1627,8 +1622,8 @@ MysqlPipelineAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::set_error(MysqlError error) noexcept
 {
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1646,59 +1641,59 @@ void MysqlPipelineAwaitable<Strategy>::Machine::set_recv_error(const IOError& io
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::refill_write_iov_window()
 {
-    if (m_state->write_iov_cursor > 0) {
-        m_state->write_iovecs.erase(
-            m_state->write_iovecs.begin(),
-            m_state->write_iovecs.begin() +
-                static_cast<std::vector<struct iovec>::difference_type>(m_state->write_iov_cursor));
-        m_state->write_iov_cursor = 0;
+    if (m_state.write_iov_cursor > 0) {
+        m_state.write_iovecs.erase(
+            m_state.write_iovecs.begin(),
+            m_state.write_iovecs.begin() +
+                static_cast<std::vector<struct iovec>::difference_type>(m_state.write_iov_cursor));
+        m_state.write_iov_cursor = 0;
     }
 
-    while (m_state->write_iovecs.size() < static_cast<size_t>(detail::kPipelineWritevMaxIov) &&
-           m_state->next_command_index < m_state->encoded_slices.size()) {
-        const auto encoded_slice = m_state->encoded_slices[m_state->next_command_index++];
+    while (m_state.write_iovecs.size() < static_cast<size_t>(detail::kPipelineWritevMaxIov) &&
+           m_state.next_command_index < m_state.encoded_slices.size()) {
+        const auto encoded_slice = m_state.encoded_slices[m_state.next_command_index++];
         if (encoded_slice.length == 0) {
             continue;
         }
 
         struct iovec iov{};
-        iov.iov_base = const_cast<char*>(m_state->encoded_buffer.data() + encoded_slice.offset);
+        iov.iov_base = const_cast<char*>(m_state.encoded_buffer.data() + encoded_slice.offset);
         iov.iov_len = encoded_slice.length;
-        m_state->write_iovecs.push_back(iov);
+        m_state.write_iovecs.push_back(iov);
     }
 }
 
 template<RingBufferBackendStrategy Strategy>
 size_t MysqlPipelineAwaitable<Strategy>::Machine::pending_write_iov_count()
 {
-    while (m_state->write_iov_cursor < m_state->write_iovecs.size() &&
-           m_state->write_iovecs[m_state->write_iov_cursor].iov_len == 0) {
-        ++m_state->write_iov_cursor;
+    while (m_state.write_iov_cursor < m_state.write_iovecs.size() &&
+           m_state.write_iovecs[m_state.write_iov_cursor].iov_len == 0) {
+        ++m_state.write_iov_cursor;
     }
 
-    if (m_state->write_iov_cursor >= m_state->write_iovecs.size()) {
+    if (m_state.write_iov_cursor >= m_state.write_iovecs.size()) {
         refill_write_iov_window();
-        while (m_state->write_iov_cursor < m_state->write_iovecs.size() &&
-               m_state->write_iovecs[m_state->write_iov_cursor].iov_len == 0) {
-            ++m_state->write_iov_cursor;
+        while (m_state.write_iov_cursor < m_state.write_iovecs.size() &&
+               m_state.write_iovecs[m_state.write_iov_cursor].iov_len == 0) {
+            ++m_state.write_iov_cursor;
         }
     }
 
-    if (m_state->write_iov_cursor >= m_state->write_iovecs.size()) {
+    if (m_state.write_iov_cursor >= m_state.write_iovecs.size()) {
         return 0;
     }
 
-    return m_state->write_iovecs.size() - m_state->write_iov_cursor;
+    return m_state.write_iovecs.size() - m_state.write_iov_cursor;
 }
 
 template<RingBufferBackendStrategy Strategy>
 bool MysqlPipelineAwaitable<Strategy>::Machine::advance_after_write(size_t sent_bytes)
 {
     size_t remaining = sent_bytes;
-    while (remaining > 0 && m_state->write_iov_cursor < m_state->write_iovecs.size()) {
-        auto& iov = m_state->write_iovecs[m_state->write_iov_cursor];
+    while (remaining > 0 && m_state.write_iov_cursor < m_state.write_iovecs.size()) {
+        auto& iov = m_state.write_iovecs[m_state.write_iov_cursor];
         if (iov.iov_len == 0) {
-            ++m_state->write_iov_cursor;
+            ++m_state.write_iov_cursor;
             continue;
         }
 
@@ -1710,14 +1705,14 @@ bool MysqlPipelineAwaitable<Strategy>::Machine::advance_after_write(size_t sent_
 
         remaining -= iov.iov_len;
         iov.iov_len = 0;
-        ++m_state->write_iov_cursor;
+        ++m_state.write_iov_cursor;
     }
 
     if (remaining != 0) {
         return false;
     }
 
-    if (m_state->write_iov_cursor >= m_state->write_iovecs.size()) {
+    if (m_state.write_iov_cursor >= m_state.write_iovecs.size()) {
         refill_write_iov_window();
     }
 
@@ -1727,10 +1722,10 @@ bool MysqlPipelineAwaitable<Strategy>::Machine::advance_after_write(size_t sent_
 template<RingBufferBackendStrategy Strategy>
 bool MysqlPipelineAwaitable<Strategy>::Machine::prepare_read_window()
 {
-    m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-        m_state->read_iovecs.data(),
-        m_state->read_iovecs.size());
-    if (m_state->read_iov_count == 0) {
+    m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+        m_state.read_iovecs.data(),
+        m_state.read_iovecs.size());
+    if (m_state.read_iov_count == 0) {
         set_error(MysqlError(
             MYSQL_ERROR_RECV,
             "No writable ring buffer space while receiving pipeline response"));
@@ -1742,21 +1737,21 @@ bool MysqlPipelineAwaitable<Strategy>::Machine::prepare_read_window()
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::reset_current_result()
 {
-    m_state->phase = Phase::ReceivingHeader;
-    m_state->current_result = MysqlResultSet{};
-    if (m_state->client->async_config().result_row_reserve_hint > 0) {
-        m_state->current_result.reserve_rows(m_state->client->async_config().result_row_reserve_hint);
+    m_state.phase = Phase::ReceivingHeader;
+    m_state.current_result = MysqlResultSet{};
+    if (m_state.client->async_config().result_row_reserve_hint > 0) {
+        m_state.current_result.reserve_rows(m_state.client->async_config().result_row_reserve_hint);
     }
-    m_state->column_count = 0;
-    m_state->columns_received = 0;
+    m_state.column_count = 0;
+    m_state.columns_received = 0;
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::finalize_current_result()
 {
-    m_state->results.push_back(std::move(m_state->current_result));
-    if (m_state->results.size() >= m_state->expected_results) {
-        m_state->phase = Phase::Done;
+    m_state.results.push_back(std::move(m_state.current_result));
+    if (m_state.results.size() >= m_state.expected_results) {
+        m_state.phase = Phase::Done;
     } else {
         reset_current_result();
     }
@@ -1766,23 +1761,23 @@ template<RingBufferBackendStrategy Strategy>
 galay::kernel::MachineAction<typename MysqlPipelineAwaitable<Strategy>::Result>
 MysqlPipelineAwaitable<Strategy>::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Pipeline machine entered invalid state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::SendCommands: {
         const size_t pending = pending_write_iov_count();
         if (pending == 0) {
-            m_state->client->ring_buffer().clear();
-            m_state->phase = Phase::ReceivingHeader;
+            m_state.client->ring_buffer().clear();
+            m_state.phase = Phase::ReceivingHeader;
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         return galay::kernel::MachineAction<result_type>::wait_writev(
-            m_state->write_iovecs.data() + m_state->write_iov_cursor,
+            m_state.write_iovecs.data() + m_state.write_iov_cursor,
             pending);
     }
     case Phase::ReceivingHeader:
@@ -1792,34 +1787,34 @@ MysqlPipelineAwaitable<Strategy>::Machine::advance()
         auto parsed = try_parse_from_ring_buffer();
         if (!parsed.has_value()) {
             set_error(std::move(parsed.error()));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         if (parsed.value()) {
             return galay::kernel::MachineAction<result_type>::continue_();
         }
         if (!prepare_read_window()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
         return galay::kernel::MachineAction<result_type>::wait_readv(
-            m_state->read_iovecs.data(),
-            m_state->read_iov_count);
+            m_state.read_iovecs.data(),
+            m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
-            m_state->result =
-                std::optional<std::vector<MysqlResultSet>>(std::move(m_state->results));
+        if (!m_state.result.has_value()) {
+            m_state.result =
+                std::optional<std::vector<MysqlResultSet>>(std::move(m_state.results));
         }
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     set_error(MysqlError(MYSQL_ERROR_INTERNAL, "Unknown pipeline machine state"));
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result.has_value()) {
@@ -1830,13 +1825,13 @@ void MysqlPipelineAwaitable<Strategy>::Machine::on_read(std::expected<size_t, IO
         set_error(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Connection closed"));
         return;
     }
-    m_state->client->ring_buffer().produce(result.value());
+    m_state.client->ring_buffer().produce(result.value());
 }
 
 template<RingBufferBackendStrategy Strategy>
 void MysqlPipelineAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
@@ -1856,28 +1851,28 @@ void MysqlPipelineAwaitable<Strategy>::Machine::on_write(std::expected<size_t, I
     }
 
     if (pending_write_iov_count() == 0) {
-        m_state->client->ring_buffer().clear();
-        m_state->phase = Phase::ReceivingHeader;
+        m_state.client->ring_buffer().clear();
+        m_state.phase = Phase::ReceivingHeader;
     }
 }
 template<RingBufferBackendStrategy Strategy>
 std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_parse_from_ring_buffer()
 {
-    while (m_state->results.size() < m_state->expected_results) {
+    while (m_state.results.size() < m_state.expected_results) {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = m_state->client->ring_buffer().get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = m_state.client->ring_buffer().get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         auto linear = detail::linearize_read_iovecs(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            m_state->parse_scratch);
+            m_state.client->parse_scratch());
         const char* data = linear.data();
         size_t len = linear.size();
 
         size_t consumed = 0;
-        auto pkt = m_state->client->parser().extract_packet(data, len, consumed);
+        auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
             if (pkt.error() == protocol::ParseError::Incomplete) {
                 return false;
@@ -1886,12 +1881,12 @@ std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_p
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(pkt->payload[0]);
-        const uint32_t caps = m_state->client->server_capabilities();
+        const uint32_t caps = m_state.client->server_capabilities();
 
-        if (m_state->phase == Phase::ReceivingHeader) {
+        if (m_state.phase == Phase::ReceivingHeader) {
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
@@ -1899,17 +1894,17 @@ std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_p
             }
 
             if (first_byte == 0x00) {
-                auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (!ok) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse OK packet"));
                 }
 
-                m_state->current_result.set_affected_rows(ok->affected_rows);
-                m_state->current_result.set_last_insert_id(ok->last_insert_id);
-                m_state->current_result.set_warnings(ok->warnings);
-                m_state->current_result.set_status_flags(ok->status_flags);
-                m_state->current_result.set_info(ok->info);
+                m_state.current_result.set_affected_rows(ok->affected_rows);
+                m_state.current_result.set_last_insert_id(ok->last_insert_id);
+                m_state.current_result.set_warnings(ok->warnings);
+                m_state.current_result.set_status_flags(ok->status_flags);
+                m_state.current_result.set_info(ok->info);
                 finalize_current_result();
                 continue;
             }
@@ -1917,21 +1912,21 @@ std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_p
             size_t int_consumed = 0;
             auto col_count = protocol::read_len_enc_int(pkt->payload, pkt->payload_len, int_consumed);
             if (!col_count) {
-                m_state->client->ring_buffer().consume(consumed);
+                m_state.client->ring_buffer().consume(consumed);
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column count"));
             }
 
-            m_state->column_count = col_count.value();
-            m_state->columns_received = 0;
-            m_state->current_result.reserve_fields(static_cast<size_t>(m_state->column_count));
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingColumns;
+            m_state.column_count = col_count.value();
+            m_state.columns_received = 0;
+            m_state.current_result.reserve_fields(static_cast<size_t>(m_state.column_count));
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingColumns;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumns) {
-            auto col = m_state->client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
-            m_state->client->ring_buffer().consume(consumed);
+        if (m_state.phase == Phase::ReceivingColumns) {
+            auto col = m_state.client->parser().parse_column_definition(pkt->payload, pkt->payload_len);
+            m_state.client->ring_buffer().consume(consumed);
             if (!col) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column definition"));
             }
@@ -1947,69 +1942,69 @@ std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_p
             field.set_org_table(col->org_table);
             field.set_org_name(col->org_name);
             field.set_character_set(col->character_set);
-            m_state->current_result.add_field(std::move(field));
+            m_state.current_result.add_field(std::move(field));
 
-            ++m_state->columns_received;
-            if (m_state->columns_received >= m_state->column_count) {
-                m_state->phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
+            ++m_state.columns_received;
+            if (m_state.columns_received >= m_state.column_count) {
+                m_state.phase = (caps & protocol::CLIENT_DEPRECATE_EOF)
                     ? Phase::ReceivingRows
                     : Phase::ReceivingColumnEof;
             }
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingColumnEof) {
-            m_state->client->ring_buffer().consume(consumed);
-            m_state->phase = Phase::ReceivingRows;
+        if (m_state.phase == Phase::ReceivingColumnEof) {
+            m_state.client->ring_buffer().consume(consumed);
+            m_state.phase = Phase::ReceivingRows;
             continue;
         }
 
-        if (m_state->phase == Phase::ReceivingRows) {
+        if (m_state.phase == Phase::ReceivingRows) {
             if (first_byte == 0xFE && pkt->payload_len < 0xFFFFFF) {
                 if (caps & protocol::CLIENT_DEPRECATE_EOF) {
-                    auto ok = m_state->client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
+                    auto ok = m_state.client->parser().parse_ok(pkt->payload, pkt->payload_len, caps);
                     if (ok) {
-                        m_state->current_result.set_warnings(ok->warnings);
-                        m_state->current_result.set_status_flags(ok->status_flags);
+                        m_state.current_result.set_warnings(ok->warnings);
+                        m_state.current_result.set_status_flags(ok->status_flags);
                     }
                 } else {
-                    auto eof = m_state->client->parser().parse_eof(pkt->payload, pkt->payload_len);
+                    auto eof = m_state.client->parser().parse_eof(pkt->payload, pkt->payload_len);
                     if (eof) {
-                        m_state->current_result.set_warnings(eof->warnings);
-                        m_state->current_result.set_status_flags(eof->status_flags);
+                        m_state.current_result.set_warnings(eof->warnings);
+                        m_state.current_result.set_status_flags(eof->status_flags);
                     }
                 }
 
-                m_state->client->ring_buffer().consume(consumed);
+                m_state.client->ring_buffer().consume(consumed);
                 finalize_current_result();
                 continue;
             }
 
             if (first_byte == 0xFF) {
-                auto err = m_state->client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
-                m_state->client->ring_buffer().consume(consumed);
+                auto err = m_state.client->parser().parse_err(pkt->payload, pkt->payload_len, caps);
+                m_state.client->ring_buffer().consume(consumed);
                 if (err) {
                     return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
                 }
                 return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Pipeline row fetch failed"));
             }
 
-            auto row = m_state->client->parser().parse_text_row(
+            auto row = m_state.client->parser().parse_text_row(
                 pkt->payload,
                 pkt->payload_len,
-                m_state->column_count);
-            m_state->client->ring_buffer().consume(consumed);
+                m_state.column_count);
+            m_state.client->ring_buffer().consume(consumed);
             if (!row) {
                 return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse text row"));
             }
-            m_state->current_result.add_row(MysqlRow(std::move(row.value())));
+            m_state.current_result.add_row(MysqlRow(std::move(row.value())));
             continue;
         }
 
         return std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "Invalid pipeline parser state"));
     }
 
-    m_state->phase = Phase::Done;
+    m_state.phase = Phase::Done;
     return true;
 }
 

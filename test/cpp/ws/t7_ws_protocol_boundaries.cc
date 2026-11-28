@@ -68,7 +68,7 @@ std::string encode_masked_frame(WsOpcode opcode, std::string payload, bool fin =
     return encoded;
 }
 
-void write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring, std::string_view bytes)
+void write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring, std::string_view bytes)
 {
     const size_t written = ring.try_write_batch(bytes.data(), bytes.size());
     check(written == bytes.size(), "ring buffer write truncated");

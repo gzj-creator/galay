@@ -414,7 +414,7 @@ struct WsRingBufferTcpReadMachine {
     using result_type = typename StateT::ResultType;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Read;
 
-    explicit WsRingBufferTcpReadMachine(std::shared_ptr<StateT> state)
+    explicit WsRingBufferTcpReadMachine(StateT state)
         : m_state(std::move(state)) {}
 
 private:
@@ -429,40 +429,40 @@ public:
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (m_state->parse_from_buffer()) {
-            m_result = m_state->take_result();
+        if (m_state.parse_from_buffer()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->prepare_recv_window()) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_recv_window()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         return MachineAction<result_type>::wait_readv(
-            m_state->recv_iovecs_data(),
-            m_state->recv_iovecs_count());
+            m_state.recv_iovecs_data(),
+            m_state.recv_iovecs_count());
     }
 
     void on_read(std::expected<size_t, IOError> result) {
         if (!result) {
-            m_state->set_recv_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_recv_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         if (result.value() == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
+            m_state.on_peer_closed();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_received(result.value());
+        m_state.on_bytes_received(result.value());
     }
 
     void on_write(std::expected<size_t, IOError>) {}
 
-    std::shared_ptr<StateT> m_state;
+    StateT m_state;
     std::optional<result_type> m_result;
 };
 
@@ -472,7 +472,7 @@ struct WsRingBufferSslReadMachine {
     using result_type = typename StateT::ResultType;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Read;
 
-    explicit WsRingBufferSslReadMachine(std::shared_ptr<StateT> state)
+    explicit WsRingBufferSslReadMachine(StateT state)
         : m_state(std::move(state)) {}
 
 private:
@@ -487,15 +487,15 @@ public:
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (m_state->parse_from_buffer()) {
-            m_result = m_state->take_result();
+        if (m_state.parse_from_buffer()) {
+            m_result = m_state.take_result();
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
         char* recv_buffer = nullptr;
         size_t recv_length = 0;
-        if (!m_state->prepare_recv_window(recv_buffer, recv_length)) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_recv_window(recv_buffer, recv_length)) {
+            m_result = m_state.take_result();
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
@@ -506,26 +506,26 @@ public:
 
     void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_state->set_ssl_recv_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_ssl_recv_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         const size_t recv_bytes = result.value();
         if (recv_bytes == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
+            m_state.on_peer_closed();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_received(recv_bytes);
+        m_state.on_bytes_received(recv_bytes);
     }
 
     void on_send(std::expected<size_t, galay::ssl::SslError>) {}
 
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
-    std::shared_ptr<StateT> m_state;
+    StateT m_state;
     std::optional<result_type> m_result;
 };
 #endif
@@ -533,7 +533,7 @@ public:
 struct WsFrameReadState {
     using ResultType = std::expected<bool, WsError>;
 
-    WsFrameReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    WsFrameReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                      const WsReaderSetting& setting,
                      WsFrame& frame,
                      bool is_server)
@@ -654,7 +654,7 @@ public:
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
     WsReaderSetting m_setting;
     WsFrame* m_frame;
     bool m_is_server;
@@ -668,7 +668,7 @@ public:
 struct WsMessageReadState {
     using ResultType = std::expected<bool, WsError>;
 
-    WsMessageReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    WsMessageReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                        const WsReaderSetting& setting,
                        std::string& message,
                        WsOpcode& opcode,
@@ -985,7 +985,7 @@ public:
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
     WsReaderSetting m_setting;
     std::string* m_message;
     WsOpcode* m_opcode;
@@ -1003,7 +1003,7 @@ public:
 };
 
 template<typename SocketType, typename StateT>
-auto build_read_operation(SocketType& socket, std::shared_ptr<StateT> state) {
+auto build_read_operation(SocketType& socket, StateT state) {
     using ResultType = typename StateT::ResultType;
     if constexpr (is_ssl_socket_v<SocketType>) {
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -1047,7 +1047,7 @@ public:
      * @param is_server 是否为服务器端
      * @param use_mask 是否使用掩码
      */
-    WsReaderImpl(RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& ring_buffer,
+    WsReaderImpl(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                  const WsReaderSetting& setting,
                  SocketType& socket,
                  bool is_server = true,
@@ -1074,7 +1074,7 @@ public:
         ++m_operation_counters.frame_awaitables_started;
         return detail::build_read_operation(
             *m_socket,
-            std::make_shared<detail::WsFrameReadState>(*m_ring_buffer, m_setting, frame, m_is_server));
+            detail::WsFrameReadState(*m_ring_buffer, m_setting, frame, m_is_server));
     }
 
     /**
@@ -1087,7 +1087,7 @@ public:
         ++m_operation_counters.message_awaitables_started;
         return detail::build_read_operation(
             *m_socket,
-            std::make_shared<detail::WsMessageReadState>(
+            detail::WsMessageReadState(
                 *m_ring_buffer,
                 m_setting,
                 message,
@@ -1103,7 +1103,7 @@ private:
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>* m_ring_buffer;
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
     WsReaderSetting m_setting;
     SocketType* m_socket;
     bool m_is_server;

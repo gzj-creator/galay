@@ -232,62 +232,63 @@ template<typename SocketType>
 struct HttpSessionTcpMachine {
     using result_type = typename HttpSessionState<SocketType>::ResultType;
 
-    explicit HttpSessionTcpMachine(std::shared_ptr<HttpSessionState<SocketType>> state)
-        : m_state(std::move(state)) {}
+    template<typename... Args>
+    explicit HttpSessionTcpMachine(Args&&... args)
+        : m_state(std::forward<Args>(args)...) {}
 
     MachineAction<result_type> advance() {
         if (m_result.has_value()) {
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->send_completed()) {
+        if (!m_state.send_completed()) {
             return MachineAction<result_type>::wait_write(
-                m_state->send_buffer(),
-                m_state->send_remaining());
+                m_state.send_buffer(),
+                m_state.send_remaining());
         }
 
-        if (m_state->parse_from_ring_buffer()) {
-            m_result = m_state->take_result();
+        if (m_state.parse_from_ring_buffer()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->prepare_recv_window()) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_recv_window()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         return MachineAction<result_type>::wait_readv(
-            m_state->recv_iovecs_data(),
-            m_state->recv_iovecs_count());
+            m_state.recv_iovecs_data(),
+            m_state.recv_iovecs_count());
     }
 
     void on_read(std::expected<size_t, IOError> result) {
         if (!result) {
-            m_state->set_recv_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_recv_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         if (result.value() == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
+            m_state.on_peer_closed();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_received(result.value());
+        m_state.on_bytes_received(result.value());
     }
 
     void on_write(std::expected<size_t, IOError> result) {
         if (!result) {
-            m_state->set_send_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_send_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_sent(result.value());
+        m_state.on_bytes_sent(result.value());
     }
 
-    std::shared_ptr<HttpSessionState<SocketType>> m_state;
+    HttpSessionState<SocketType> m_state;
     std::optional<result_type> m_result;
 };
 
@@ -300,29 +301,30 @@ template<typename SocketType>
 struct HttpSessionSslMachine {
     using result_type = typename HttpSessionState<SocketType>::ResultType;
 
-    explicit HttpSessionSslMachine(std::shared_ptr<HttpSessionState<SocketType>> state)
-        : m_state(std::move(state)) {}
+    template<typename... Args>
+    explicit HttpSessionSslMachine(Args&&... args)
+        : m_state(std::forward<Args>(args)...) {}
 
     galay::ssl::SslMachineAction<result_type> advance() {
         if (m_result.has_value()) {
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->send_completed()) {
+        if (!m_state.send_completed()) {
             return galay::ssl::SslMachineAction<result_type>::send(
-                m_state->send_buffer(),
-                m_state->send_remaining());
+                m_state.send_buffer(),
+                m_state.send_remaining());
         }
 
-        if (m_state->parse_from_ring_buffer()) {
-            m_result = m_state->take_result();
+        if (m_state.parse_from_ring_buffer()) {
+            m_result = m_state.take_result();
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
         char* recv_buffer = nullptr;
         size_t recv_length = 0;
-        if (!m_state->prepare_recv_window(recv_buffer, recv_length)) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_recv_window(recv_buffer, recv_length)) {
+            m_result = m_state.take_result();
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
@@ -333,34 +335,34 @@ struct HttpSessionSslMachine {
 
     void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_state->set_ssl_recv_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_ssl_recv_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         const size_t recv_bytes = result.value();
         if (recv_bytes == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
+            m_state.on_peer_closed();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_received(recv_bytes);
+        m_state.on_bytes_received(recv_bytes);
     }
 
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
-            m_state->set_ssl_send_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_ssl_send_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_sent(result.value());
+        m_state.on_bytes_sent(result.value());
     }
 
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
-    std::shared_ptr<HttpSessionState<SocketType>> m_state;
+    HttpSessionState<SocketType> m_state;
     std::optional<result_type> m_result;
 };
 #endif
@@ -376,19 +378,18 @@ template<typename SocketType>
 auto build_session_operation(HttpSessionImpl<SocketType>& session, HttpRequest&& request) {
     using State = HttpSessionState<SocketType>;
     using ResultType = typename State::ResultType;
-    auto state = std::make_shared<State>(session, std::move(request));
 
     if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
         return AwaitableBuilder<ResultType>::from_state_machine(
                    session.get_socket().controller(),
-                   HttpSessionTcpMachine<SocketType>(std::move(state)))
+                   HttpSessionTcpMachine<SocketType>(session, std::move(request)))
             .build();
     } else {
 #ifdef GALAY_SSL_FEATURE_ENABLED
         return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                    session.get_socket().controller(),
                    &session.get_socket(),
-                   HttpSessionSslMachine<SocketType>(std::move(state)))
+                   HttpSessionSslMachine<SocketType>(session, std::move(request)))
             .build();
 #else
         static_assert(!sizeof(SocketType), "SSL support is disabled");
@@ -407,19 +408,18 @@ template<typename SocketType>
 auto build_session_operation(HttpSessionImpl<SocketType>& session, std::string&& serialized_request) {
     using State = HttpSessionState<SocketType>;
     using ResultType = typename State::ResultType;
-    auto state = std::make_shared<State>(session, std::move(serialized_request));
 
     if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
         return AwaitableBuilder<ResultType>::from_state_machine(
                    session.get_socket().controller(),
-                   HttpSessionTcpMachine<SocketType>(std::move(state)))
+                   HttpSessionTcpMachine<SocketType>(session, std::move(serialized_request)))
             .build();
     } else {
 #ifdef GALAY_SSL_FEATURE_ENABLED
         return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                    session.get_socket().controller(),
                    &session.get_socket(),
-                   HttpSessionSslMachine<SocketType>(std::move(state)))
+                   HttpSessionSslMachine<SocketType>(session, std::move(serialized_request)))
             .build();
 #else
         static_assert(!sizeof(SocketType), "SSL support is disabled");
@@ -473,9 +473,9 @@ public:
     SocketType& get_socket() { return m_socket; }
     /**
      * @brief 获取 RingBuffer 引用
-     * @return RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& 引用
+     * @return RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& 引用
      */
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& get_ring_buffer() { return m_ring_buffer; }
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& get_ring_buffer() { return m_ring_buffer; }
     /**
      * @brief 获取读取器配置
      * @return const HttpReaderSetting& 引用
@@ -708,7 +708,7 @@ private:
     }
 
     SocketType& m_socket;                                    ///< Socket 引用
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> m_ring_buffer;                              ///< 环形缓冲区
+    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;                              ///< 环形缓冲区
     HttpReaderSetting m_reader_setting;                      ///< 读取器配置
     HttpWriterSetting m_writer_setting;                      ///< 写入器配置
     HttpReaderImpl<SocketType> m_reader;                     ///< 读取器

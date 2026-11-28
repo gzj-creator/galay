@@ -52,7 +52,7 @@ static int g_failed = 0;
                     "RingBuffer input should fit"); \
     } while(0)
 
-static std::vector<struct iovec> read_iovecs(const RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>& buffer)
+static std::vector<struct iovec> read_iovecs(const RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& buffer)
 {
     auto borrowed = borrow_read_iovecs(buffer);
     std::vector<struct iovec> iovecs;

@@ -19,8 +19,6 @@
     {
         if (recv_only) {
             encoded_cmd.clear();
-        } else {
-            encoded_view = encoded_cmd;
         }
         values.reserve(expected_replies);
         if (expected_replies == 0) {
@@ -76,12 +74,11 @@
                 encoder.append_command_fast(encoded_cmd, cmd_view.command, cmd_view.args);
             }
         }
-        encoded_view = encoded_cmd;
     }
 
     template<RingBufferBackendStrategy Strategy>
     detail::RedisExchangeMachine<Strategy>::RedisExchangeMachine(
-        std::shared_ptr<RedisExchangeSharedState<Strategy>> state)
+        RedisExchangeSharedState<Strategy> state)
         : m_state(std::move(state))
     {
     }
@@ -89,8 +86,8 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::set_error(RedisError error) noexcept
     {
-        m_state->result = std::unexpected(std::move(error));
-        m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Invalid;
+        m_state.result = std::unexpected(std::move(error));
+        m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Invalid;
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -112,10 +109,10 @@
     template<RingBufferBackendStrategy Strategy>
     bool detail::RedisExchangeMachine<Strategy>::prepare_read_window()
     {
-        m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-            m_state->read_iovecs.data(),
-            m_state->read_iovecs.size());
-        if (m_state->read_iov_count == 0) {
+        m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+            m_state.read_iovecs.data(),
+            m_state.read_iovecs.size());
+        if (m_state.read_iov_count == 0) {
             set_error(RedisError(
                 RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
                 "Ring buffer exhausted before parsing complete response"));
@@ -129,11 +126,11 @@
     {
         bool parse_error = false;
         const bool done = detail::parse_replies_from_ring_buffer(
-            m_state->client->ring_buffer(),
-            m_state->client->parser(),
-            m_state->parse_buffer,
-            m_state->expected_replies,
-            m_state->values,
+            m_state.client->ring_buffer(),
+            m_state.client->parser(),
+            m_state.client->parse_buffer(),
+            m_state.expected_replies,
+            m_state.values,
             parse_error);
         if (parse_error) {
             return std::unexpected(RedisError(
@@ -147,67 +144,68 @@
     galay::kernel::MachineAction<typename detail::RedisExchangeMachine<Strategy>::result_type>
     detail::RedisExchangeMachine<Strategy>::advance()
     {
-        if (m_state->result.has_value()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        if (m_state.result.has_value()) {
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
 
-        switch (m_state->phase) {
+        const std::string_view encoded_view = m_state.active_encoded_view();
+        switch (m_state.phase) {
         case RedisExchangeSharedState<Strategy>::Phase::Invalid:
             set_error(RedisError(
                 RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
                 "Redis exchange machine in invalid state"));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         case RedisExchangeSharedState<Strategy>::Phase::Start:
-            if (m_state->expected_replies == 0) {
-                m_state->result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+            if (m_state.expected_replies == 0) {
+                m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
-            m_state->phase = (m_state->recv_only || m_state->encoded_view.empty())
+            m_state.phase = (m_state.recv_only || encoded_view.empty())
                 ? RedisExchangeSharedState<Strategy>::Phase::Parse
                 : RedisExchangeSharedState<Strategy>::Phase::Send;
             return galay::kernel::MachineAction<result_type>::continue_();
         case RedisExchangeSharedState<Strategy>::Phase::Send:
-            if (m_state->sent >= m_state->encoded_view.size()) {
-                m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+            if (m_state.sent >= encoded_view.size()) {
+                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             return galay::kernel::MachineAction<result_type>::wait_write(
-                m_state->encoded_view.data() + m_state->sent,
-                m_state->encoded_view.size() - m_state->sent);
+                encoded_view.data() + m_state.sent,
+                encoded_view.size() - m_state.sent);
         case RedisExchangeSharedState<Strategy>::Phase::Parse: {
             auto parsed = try_parse_replies();
             if (!parsed.has_value()) {
                 set_error(std::move(parsed.error()));
-                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             }
             if (parsed.value()) {
-                auto values = std::move(m_state->values);
-                m_state->result = std::optional<std::vector<RedisValue>>(std::move(values));
-                m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+                auto values = std::move(m_state.values);
+                m_state.result = std::optional<std::vector<RedisValue>>(std::move(values));
+                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             if (!prepare_read_window()) {
-                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             }
             return galay::kernel::MachineAction<result_type>::wait_readv(
-                m_state->read_iovecs.data(),
-                m_state->read_iov_count);
+                m_state.read_iovecs.data(),
+                m_state.read_iov_count);
         }
         case RedisExchangeSharedState<Strategy>::Phase::Done:
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
 
         set_error(RedisError(
             RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
             "Unknown redis exchange machine state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::on_read(std::expected<size_t, IOError> result)
     {
-        if (m_state->result.has_value()) {
+        if (m_state.result.has_value()) {
             return;
         }
         if (!result.has_value()) {
@@ -221,14 +219,14 @@
             return;
         }
 
-        m_state->client->ring_buffer().produce(result.value());
-        m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+        m_state.client->ring_buffer().produce(result.value());
+        m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
     }
 
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::on_write(std::expected<size_t, IOError> result)
     {
-        if (m_state->result.has_value()) {
+        if (m_state.result.has_value()) {
             return;
         }
         if (!result.has_value()) {
@@ -242,10 +240,10 @@
             return;
         }
 
-        m_state->sent += result.value();
-        if (m_state->sent >= m_state->encoded_view.size()) {
-            m_state->phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
-    }
+        m_state.sent += result.value();
+        if (m_state.sent >= m_state.active_encoded_view().size()) {
+            m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+        }
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -271,7 +269,7 @@
 
     template<RingBufferBackendStrategy Strategy>
     detail::RedisConnectMachine<Strategy>::RedisConnectMachine(
-        std::shared_ptr<RedisConnectSharedState<Strategy>> state)
+        RedisConnectSharedState<Strategy> state)
         : m_state(std::move(state))
     {
     }
@@ -279,8 +277,8 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisConnectMachine<Strategy>::set_error(RedisError error) noexcept
     {
-        m_state->result = std::unexpected(std::move(error));
-        m_state->phase = RedisConnectSharedState<Strategy>::Phase::Invalid;
+        m_state.result = std::unexpected(std::move(error));
+        m_state.phase = RedisConnectSharedState<Strategy>::Phase::Invalid;
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -310,10 +308,10 @@
     template<RingBufferBackendStrategy Strategy>
     bool detail::RedisConnectMachine<Strategy>::prepare_read_window()
     {
-        m_state->read_iov_count = m_state->client->ring_buffer().get_write_iovecs(
-            m_state->read_iovecs.data(),
-            m_state->read_iovecs.size());
-        if (m_state->read_iov_count == 0) {
+        m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
+            m_state.read_iovecs.data(),
+            m_state.read_iovecs.size());
+        if (m_state.read_iov_count == 0) {
             set_error(RedisError(
                 RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
                 "No writable iovec for response"));
@@ -326,26 +324,26 @@
     bool detail::RedisConnectMachine<Strategy>::prepare_next_command()
     {
         RedisCommandBuilder builder;
-        if (!m_state->auth_sent && (!m_state->username.empty() || !m_state->password.empty())) {
-            m_state->pending_command = RedisConnectSharedState<Strategy>::PendingCommand::Auth;
-            m_state->auth_sent = true;
-            m_state->encoded_cmd = m_state->username.empty()
-                ? builder.auth(m_state->password).encoded
-                : builder.auth(m_state->username, m_state->password).encoded;
-            m_state->sent = 0;
+        if (!m_state.auth_sent && (!m_state.username.empty() || !m_state.password.empty())) {
+            m_state.pending_command = RedisConnectSharedState<Strategy>::PendingCommand::Auth;
+            m_state.auth_sent = true;
+            m_state.encoded_cmd = m_state.username.empty()
+                ? builder.auth(m_state.password).encoded
+                : builder.auth(m_state.username, m_state.password).encoded;
+            m_state.sent = 0;
             return true;
         }
 
-        if (!m_state->select_sent && m_state->db_index != 0) {
-            m_state->pending_command = RedisConnectSharedState<Strategy>::PendingCommand::Select;
-            m_state->select_sent = true;
-            m_state->encoded_cmd = builder.select(m_state->db_index).encoded;
-            m_state->sent = 0;
+        if (!m_state.select_sent && m_state.db_index != 0) {
+            m_state.pending_command = RedisConnectSharedState<Strategy>::PendingCommand::Select;
+            m_state.select_sent = true;
+            m_state.encoded_cmd = builder.select(m_state.db_index).encoded;
+            m_state.sent = 0;
             return true;
         }
 
-        m_state->pending_command = RedisConnectSharedState<Strategy>::PendingCommand::None;
-        m_state->encoded_cmd.clear();
+        m_state.pending_command = RedisConnectSharedState<Strategy>::PendingCommand::None;
+        m_state.encoded_cmd.clear();
         return false;
     }
 
@@ -354,11 +352,11 @@
     {
         bool parse_error = false;
         const bool done = detail::parse_replies_from_ring_buffer(
-            m_state->client->ring_buffer(),
-            m_state->client->parser(),
-            m_state->parse_buffer,
+            m_state.client->ring_buffer(),
+            m_state.client->parser(),
+            m_state.client->parse_buffer(),
             1,
-            m_state->values,
+            m_state.values,
             parse_error);
 
         if (parse_error) {
@@ -369,26 +367,26 @@
         if (!done) {
             return false;
         }
-        if (m_state->values.empty()) {
+        if (m_state.values.empty()) {
             return std::unexpected(RedisError(
                 RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
                 "Empty response"));
         }
 
-        RedisValue reply = std::move(m_state->values.front());
-        m_state->values.clear();
+        RedisValue reply = std::move(m_state.values.front());
+        m_state.values.clear();
         if (reply.is_error()) {
-            const auto error_type = m_state->pending_command == RedisConnectSharedState<Strategy>::PendingCommand::Auth
+            const auto error_type = m_state.pending_command == RedisConnectSharedState<Strategy>::PendingCommand::Auth
                 ? RedisErrorType::REDIS_ERROR_TYPE_AUTH_ERROR
                 : RedisErrorType::REDIS_ERROR_TYPE_INVALID_ERROR;
             return std::unexpected(RedisError(error_type, reply.to_error()));
         }
 
         if (prepare_next_command()) {
-            m_state->phase = RedisConnectSharedState<Strategy>::Phase::Send;
+            m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
-            m_state->phase = RedisConnectSharedState<Strategy>::Phase::Done;
-            m_state->result = RedisVoidResult{};
+            m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
+            m_state.result = RedisVoidResult{};
         }
         return true;
     }
@@ -397,59 +395,59 @@
     galay::kernel::MachineAction<typename detail::RedisConnectMachine<Strategy>::result_type>
     detail::RedisConnectMachine<Strategy>::advance()
     {
-        if (m_state->result.has_value()) {
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        if (m_state.result.has_value()) {
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
 
-        switch (m_state->phase) {
+        switch (m_state.phase) {
         case RedisConnectSharedState<Strategy>::Phase::Invalid:
             set_error(RedisError(
                 RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
                 "Redis connect machine in invalid state"));
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         case RedisConnectSharedState<Strategy>::Phase::Connect:
-            return galay::kernel::MachineAction<result_type>::wait_connect(m_state->host);
+            return galay::kernel::MachineAction<result_type>::wait_connect(m_state.host);
         case RedisConnectSharedState<Strategy>::Phase::Send:
-            if (m_state->sent >= m_state->encoded_cmd.size()) {
-                m_state->phase = RedisConnectSharedState<Strategy>::Phase::Parse;
+            if (m_state.sent >= m_state.encoded_cmd.size()) {
+                m_state.phase = RedisConnectSharedState<Strategy>::Phase::Parse;
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             return galay::kernel::MachineAction<result_type>::wait_write(
-                m_state->encoded_cmd.data() + m_state->sent,
-                m_state->encoded_cmd.size() - m_state->sent);
+                m_state.encoded_cmd.data() + m_state.sent,
+                m_state.encoded_cmd.size() - m_state.sent);
         case RedisConnectSharedState<Strategy>::Phase::Parse: {
             auto parsed = try_parse_reply();
             if (!parsed.has_value()) {
                 set_error(std::move(parsed.error()));
-                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             }
             if (parsed.value()) {
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             if (!prepare_read_window()) {
-                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             }
             return galay::kernel::MachineAction<result_type>::wait_readv(
-                m_state->read_iovecs.data(),
-                m_state->read_iov_count);
+                m_state.read_iovecs.data(),
+                m_state.read_iov_count);
         }
         case RedisConnectSharedState<Strategy>::Phase::Done:
-            if (!m_state->result.has_value()) {
-                m_state->result = RedisVoidResult{};
+            if (!m_state.result.has_value()) {
+                m_state.result = RedisVoidResult{};
             }
-            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+            return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
 
         set_error(RedisError(
             RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
             "Unknown redis connect machine state"));
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisConnectMachine<Strategy>::on_connect(std::expected<void, IOError> result)
     {
-        if (m_state->result.has_value()) {
+        if (m_state.result.has_value()) {
             return;
         }
         if (!result.has_value()) {
@@ -457,19 +455,19 @@
             return;
         }
 
-        m_state->client->set_closed(false);
+        m_state.client->set_closed(false);
         if (prepare_next_command()) {
-            m_state->phase = RedisConnectSharedState<Strategy>::Phase::Send;
+            m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
-            m_state->phase = RedisConnectSharedState<Strategy>::Phase::Done;
-            m_state->result = RedisVoidResult{};
+            m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
+            m_state.result = RedisVoidResult{};
         }
     }
 
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisConnectMachine<Strategy>::on_read(std::expected<size_t, IOError> result)
     {
-        if (m_state->result.has_value()) {
+        if (m_state.result.has_value()) {
             return;
         }
         if (!result.has_value()) {
@@ -483,14 +481,14 @@
             return;
         }
 
-        m_state->client->ring_buffer().produce(result.value());
-        m_state->phase = RedisConnectSharedState<Strategy>::Phase::Parse;
+        m_state.client->ring_buffer().produce(result.value());
+        m_state.phase = RedisConnectSharedState<Strategy>::Phase::Parse;
     }
 
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisConnectMachine<Strategy>::on_write(std::expected<size_t, IOError> result)
     {
-        if (m_state->result.has_value()) {
+        if (m_state.result.has_value()) {
             return;
         }
         if (!result.has_value()) {
@@ -504,9 +502,9 @@
             return;
         }
 
-        m_state->sent += result.value();
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->phase = RedisConnectSharedState<Strategy>::Phase::Parse;
+        m_state.sent += result.value();
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.phase = RedisConnectSharedState<Strategy>::Phase::Parse;
         }
     }
 

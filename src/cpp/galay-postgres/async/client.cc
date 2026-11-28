@@ -71,6 +71,7 @@ template<RingBufferBackendStrategy Strategy>
 AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
+    , m_parse_scratch(std::move(other.m_parse_scratch))
     , m_server_parameters(std::move(other.m_server_parameters))
     , m_config(std::move(other.m_config))
     , m_backend_key_data(std::move(other.m_backend_key_data))
@@ -95,6 +96,7 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
 
     m_socket = std::move(other.m_socket);
     m_ring_buffer = std::move(other.m_ring_buffer);
+    m_parse_scratch = std::move(other.m_parse_scratch);
     m_server_parameters = std::move(other.m_server_parameters);
     m_config = std::move(other.m_config);
     m_backend_key_data = std::move(other.m_backend_key_data);

@@ -229,7 +229,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
     }
 }
 
-details::ConnectAwaitable::Machine::Machine(std::shared_ptr<SharedState> state)
+details::ConnectAwaitable::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -237,16 +237,16 @@ details::ConnectAwaitable::Machine::Machine(std::shared_ptr<SharedState> state)
 galay::kernel::MachineAction<details::ConnectAwaitable::Result>
 details::ConnectAwaitable::Machine::advance()
 {
-    if (m_state->result.has_value()) {
-        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    if (m_state->phase == Phase::Connect) {
-        return galay::kernel::MachineAction<result_type>::wait_connect(m_state->host);
+    if (m_state.phase == Phase::Connect) {
+        return galay::kernel::MachineAction<result_type>::wait_connect(m_state.host);
     }
 
-    m_state->result = m_state->client->current_bool_result();
-    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
+    m_state.result = m_state.client->current_bool_result();
+    return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
 }
 
 void details::ConnectAwaitable::Machine::on_connect(
@@ -254,40 +254,40 @@ void details::ConnectAwaitable::Machine::on_connect(
 {
     if (!result.has_value()) {
         EtcdError error = map_kernel_io_error(result.error());
-        m_state->client->set_error(error);
+        m_state.client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "connect failed endpoint={} error={}",
-                       m_state->client->m_config.endpoint,
+                       m_state.client->m_config.endpoint,
                        error.message());
-        m_state->client->m_http_session.reset();
-        m_state->client->m_socket.reset();
-        m_state->client->m_connected = false;
-        m_state->result = std::unexpected(error);
-        m_state->phase = Phase::Done;
+        m_state.client->m_http_session.reset();
+        m_state.client->m_socket.reset();
+        m_state.client->m_connected = false;
+        m_state.result = std::unexpected(error);
+        m_state.phase = Phase::Done;
         return;
     }
 
     try {
-        m_state->client->m_http_session = std::make_unique<galay::http::HttpSession>(
-            *m_state->client->m_socket,
-            m_state->client->m_network_config.buffer_size);
-        m_state->client->m_connected = true;
-        m_state->result = true;
+        m_state.client->m_http_session = std::make_unique<galay::http::HttpSession>(
+            *m_state.client->m_socket,
+            m_state.client->m_network_config.buffer_size);
+        m_state.client->m_connected = true;
+        m_state.result = true;
         ETCD_LOG_INFO("[async] [connect]", "connected endpoint={}",
-                      m_state->client->m_config.endpoint);
+                      m_state.client->m_config.endpoint);
     } catch (const std::exception& ex) {
         EtcdError error(EtcdErrorType::Internal,
                         std::string("create http session failed: ") + ex.what());
-        m_state->client->set_error(error);
+        m_state.client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "create http session failed endpoint={} error={}",
-                       m_state->client->m_config.endpoint,
+                       m_state.client->m_config.endpoint,
                        error.message());
-        m_state->client->m_http_session.reset();
-        m_state->client->m_socket.reset();
-        m_state->client->m_connected = false;
-        m_state->result = std::unexpected(error);
+        m_state.client->m_http_session.reset();
+        m_state.client->m_socket.reset();
+        m_state.client->m_connected = false;
+        m_state.result = std::unexpected(error);
     }
 
-    m_state->phase = Phase::Done;
+    m_state.phase = Phase::Done;
 }
 
 void details::ConnectAwaitable::Machine::on_read(
@@ -300,26 +300,31 @@ void details::ConnectAwaitable::Machine::on_write(
 {
 }
 
-details::ConnectAwaitable::ConnectAwaitable(AsyncEtcdClient& client)
-    : m_state(std::make_shared<SharedState>(client))
+details::ConnectAwaitable::InnerAwaitable
+details::ConnectAwaitable::build_inner(AsyncEtcdClient& client)
 {
+    SharedState state(client);
     auto* controller =
         client.m_socket != nullptr ? client.m_socket->controller() : &invalid_controller();
-    m_inner = std::make_unique<InnerAwaitable>(
-        galay::kernel::AwaitableBuilder<Result>::from_state_machine(
-            controller,
-            Machine(m_state))
-            .build());
+    return galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+               controller,
+               Machine(std::move(state)))
+        .build();
+}
+
+details::ConnectAwaitable::ConnectAwaitable(AsyncEtcdClient& client)
+    : m_inner(build_inner(client))
+{
 }
 
 bool details::ConnectAwaitable::await_ready() noexcept
 {
-    return m_inner->await_ready();
+    return m_inner.await_ready();
 }
 
 EtcdBoolResult details::ConnectAwaitable::await_resume()
 {
-    return m_inner->await_resume();
+    return m_inner.await_resume();
 }
 
 details::CloseAwaitable::CloseAwaitable(AsyncEtcdClient& client)

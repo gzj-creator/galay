@@ -189,10 +189,9 @@ template<RingBufferBackendStrategy Strategy>
 PostgresConnectAwaitable<Strategy>::PostgresConnectAwaitable(
     AsyncPostgresClient<Strategy>& client,
     PostgresConfig config)
-    : m_state(std::make_shared<SharedState>(client, std::move(config)))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, std::move(config))))
                   .build())
 {
 }
@@ -200,7 +199,7 @@ PostgresConnectAwaitable<Strategy>::PostgresConnectAwaitable(
 template<RingBufferBackendStrategy Strategy>
 bool PostgresConnectAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -229,7 +228,7 @@ PostgresConnectAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-PostgresConnectAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+PostgresConnectAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -237,9 +236,9 @@ PostgresConnectAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState
 template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::Machine::set_error(PostgresError error) noexcept
 {
-    m_state->client->set_closed(true);
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.client->set_closed(true);
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -252,25 +251,25 @@ void PostgresConnectAwaitable<Strategy>::Machine::set_io_error(
         set_error(std::move(mapped));
         return;
     }
-    m_state->result = std::unexpected(std::move(mapped));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(mapped));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::Machine::complete_success() noexcept
 {
-    m_state->client->set_closed(false);
-    m_state->phase = Phase::Done;
-    m_state->result = std::optional<bool>(true);
+    m_state.client->set_closed(false);
+    m_state.phase = Phase::Done;
+    m_state.result = std::optional<bool>(true);
 }
 
 template<RingBufferBackendStrategy Strategy>
 bool PostgresConnectAwaitable<Strategy>::Machine::prepare_read_window()
 {
     PostgresError error(POSTGRES_ERROR_INTERNAL);
-    if (!detail::prepare_read_window(*m_state->client,
-                                   m_state->read_iovecs,
-                                   m_state->read_iov_count,
+    if (!detail::prepare_read_window(*m_state.client,
+                                   m_state.read_iovecs,
+                                   m_state.read_iov_count,
                                    error)) {
         set_error(std::move(error));
         return false;
@@ -283,7 +282,7 @@ std::expected<bool, PostgresError>
 PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 {
     while (true) {
-        auto message_result = detail::peek_message(*m_state->client, m_state->parse_scratch);
+        auto message_result = detail::peek_message(*m_state.client, m_state.client->parse_scratch());
         if (!message_result) {
             return std::unexpected(message_result.error());
         }
@@ -293,21 +292,21 @@ PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 
         const protocol::MessageView message = **message_result;
         if (message.type == protocol::kMsgAuthentication) {
-            auto authentication = m_state->client->parser().parse_authentication_request(
+            auto authentication = m_state.client->parser().parse_authentication_request(
                 message.payload, message.payload_len);
             if (!authentication) {
                 return std::unexpected(detail::protocol_error(
                     "Malformed PostgreSQL AuthenticationRequest"));
             }
-            m_state->client->ring_buffer().consume(message.consumed);
+            m_state.client->ring_buffer().consume(message.consumed);
 
             switch (authentication->kind) {
             case protocol::AuthRequestKind::Ok:
-                m_state->authentication_ok = true;
-                m_state->auth_stage = AuthStage::AwaitReadyForQuery;
+                m_state.authentication_ok = true;
+                m_state.auth_stage = AuthStage::AwaitReadyForQuery;
                 continue;
             case protocol::AuthRequestKind::Sasl: {
-                if (m_state->auth_stage != AuthStage::AwaitAuthRequest ||
+                if (m_state.auth_stage != AuthStage::AwaitAuthRequest ||
                     std::find(authentication->mechanisms.begin(),
                               authentication->mechanisms.end(),
                               "SCRAM-SHA-256") == authentication->mechanisms.end()) {
@@ -319,61 +318,61 @@ PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
                 if (!nonce) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH, nonce.error()));
                 }
-                m_state->client_nonce = std::move(*nonce);
-                auto first = m_state->scram.client_first_message({}, m_state->client_nonce);
+                m_state.client_nonce = std::move(*nonce);
+                auto first = m_state.scram.client_first_message({}, m_state.client_nonce);
                 if (!first) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH, first.error()));
                 }
-                m_state->outgoing = m_state->client->encoder().encode_sasl_initial_response(
+                m_state.outgoing = m_state.client->encoder().encode_sasl_initial_response(
                     "SCRAM-SHA-256", *first);
-                if (m_state->outgoing.empty()) {
+                if (m_state.outgoing.empty()) {
                     return std::unexpected(PostgresError(
                         POSTGRES_ERROR_AUTH,
                         "Failed to encode PostgreSQL SCRAM initial response"));
                 }
-                m_state->sent = 0;
-                m_state->auth_stage = AuthStage::SendSASLInitial;
-                m_state->phase = Phase::AuthWrite;
+                m_state.sent = 0;
+                m_state.auth_stage = AuthStage::SendSASLInitial;
+                m_state.phase = Phase::AuthWrite;
                 return true;
             }
             case protocol::AuthRequestKind::SaslContinue: {
-                if (m_state->auth_stage != AuthStage::AwaitSASLContinue) {
+                if (m_state.auth_stage != AuthStage::AwaitSASLContinue) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
                                                          "Unexpected SCRAM continuation"));
                 }
-                auto parsed = m_state->scram.parse_server_first(authentication->data);
+                auto parsed = m_state.scram.parse_server_first(authentication->data);
                 if (!parsed) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH, parsed.error()));
                 }
-                auto final_message = m_state->scram.client_final_message(m_state->config.password);
+                auto final_message = m_state.scram.client_final_message(m_state.config.password);
                 if (!final_message) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
                                                          final_message.error()));
                 }
-                m_state->outgoing =
-                    m_state->client->encoder().encode_sasl_response(*final_message);
-                if (m_state->outgoing.empty()) {
+                m_state.outgoing =
+                    m_state.client->encoder().encode_sasl_response(*final_message);
+                if (m_state.outgoing.empty()) {
                     return std::unexpected(PostgresError(
                         POSTGRES_ERROR_AUTH,
                         "Failed to encode PostgreSQL SCRAM final response"));
                 }
-                m_state->sent = 0;
-                m_state->auth_stage = AuthStage::SendSASLFinal;
-                m_state->phase = Phase::AuthWrite;
+                m_state.sent = 0;
+                m_state.auth_stage = AuthStage::SendSASLFinal;
+                m_state.phase = Phase::AuthWrite;
                 return true;
             }
             case protocol::AuthRequestKind::SaslFinal: {
-                if (m_state->auth_stage != AuthStage::AwaitSASLFinal) {
+                if (m_state.auth_stage != AuthStage::AwaitSASLFinal) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
                                                          "Unexpected SCRAM final response"));
                 }
-                auto verified = m_state->scram.verify_server_final(authentication->data);
+                auto verified = m_state.scram.verify_server_final(authentication->data);
                 if (!verified) {
                     return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
                                                          verified.error()));
                 }
-                m_state->server_signature_verified = true;
-                m_state->auth_stage = AuthStage::AwaitAuthRequest;
+                m_state.server_signature_verified = true;
+                m_state.auth_stage = AuthStage::AwaitAuthRequest;
                 continue;
             }
             case protocol::AuthRequestKind::Md5Password: {
@@ -383,21 +382,21 @@ PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
                 }
                 std::array<uint8_t, 4> salt{};
                 std::memcpy(salt.data(), authentication->data.data(), salt.size());
-                m_state->outgoing = m_state->client->encoder().encode_password_message(
-                    protocol::md5_password(m_state->config.username,
-                                          m_state->config.password,
+                m_state.outgoing = m_state.client->encoder().encode_password_message(
+                    protocol::md5_password(m_state.config.username,
+                                          m_state.config.password,
                                           salt));
-                m_state->sent = 0;
-                m_state->phase = Phase::AuthWrite;
-                m_state->auth_stage = AuthStage::AwaitAuthRequest;
+                m_state.sent = 0;
+                m_state.phase = Phase::AuthWrite;
+                m_state.auth_stage = AuthStage::AwaitAuthRequest;
                 return true;
             }
             case protocol::AuthRequestKind::CleartextPassword:
-                m_state->outgoing = m_state->client->encoder().encode_password_message(
-                    m_state->config.password);
-                m_state->sent = 0;
-                m_state->phase = Phase::AuthWrite;
-                m_state->auth_stage = AuthStage::AwaitAuthRequest;
+                m_state.outgoing = m_state.client->encoder().encode_password_message(
+                    m_state.config.password);
+                m_state.sent = 0;
+                m_state.phase = Phase::AuthWrite;
+                m_state.auth_stage = AuthStage::AwaitAuthRequest;
                 return true;
             default:
                 return std::unexpected(PostgresError(
@@ -408,21 +407,21 @@ PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 
         if (message.type == protocol::kMsgParameterStatus ||
             message.type == protocol::kMsgBackendKeyData) {
-            auto common = detail::consume_common_message(*m_state->client, message);
+            auto common = detail::consume_common_message(*m_state.client, message);
             if (!common) {
                 return std::unexpected(common.error());
             }
-            m_state->client->ring_buffer().consume(message.consumed);
+            m_state.client->ring_buffer().consume(message.consumed);
             continue;
         }
         if (message.type == protocol::kMsgNoticeResponse) {
-            m_state->client->ring_buffer().consume(message.consumed);
+            m_state.client->ring_buffer().consume(message.consumed);
             continue;
         }
         if (message.type == protocol::kMsgErrorResponse) {
-            auto fields = m_state->client->parser().parse_error_response(message.payload,
+            auto fields = m_state.client->parser().parse_error_response(message.payload,
                                                                       message.payload_len);
-            m_state->client->ring_buffer().consume(message.consumed);
+            m_state.client->ring_buffer().consume(message.consumed);
             if (!fields) {
                 return std::unexpected(detail::protocol_error("Malformed ErrorResponse"));
             }
@@ -430,20 +429,20 @@ PostgresConnectAwaitable<Strategy>::Machine::parse_from_ring_buffer()
                                                        POSTGRES_ERROR_AUTH));
         }
         if (message.type == protocol::kMsgReadyForQuery) {
-            auto ready = m_state->client->parser().parse_ready_for_query(message.payload,
+            auto ready = m_state.client->parser().parse_ready_for_query(message.payload,
                                                                      message.payload_len);
-            m_state->client->ring_buffer().consume(message.consumed);
+            m_state.client->ring_buffer().consume(message.consumed);
             if (!ready) {
                 return std::unexpected(detail::protocol_error("Malformed ReadyForQuery"));
             }
-            if (!m_state->authentication_ok ||
-                (!m_state->client_nonce.empty() && !m_state->server_signature_verified)) {
+            if (!m_state.authentication_ok ||
+                (!m_state.client_nonce.empty() && !m_state.server_signature_verified)) {
                 return std::unexpected(PostgresError(
                     POSTGRES_ERROR_AUTH,
                     "Authentication did not complete before ReadyForQuery"));
             }
-            m_state->client->set_transaction_status(ready->transaction_status);
-            m_state->phase = Phase::StartupComplete;
+            m_state.client->set_transaction_status(ready->transaction_status);
+            m_state.phase = Phase::StartupComplete;
             return true;
         }
         return std::unexpected(detail::protocol_error(
@@ -456,102 +455,102 @@ galay::kernel::MachineAction<typename PostgresConnectAwaitable<Strategy>::Result
 PostgresConnectAwaitable<Strategy>::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
-    if (m_state->result.has_value()) {
-        return Action::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return Action::complete(std::move(*m_state.result));
     }
 
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                                "PostgreSQL connect machine entered invalid state"));
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     case Phase::Connect: {
-        m_state->client->ring_buffer().clear();
-        m_state->client->m_server_parameters.clear();
-        m_state->client->m_backend_key_data.reset();
-        m_state->client->set_transaction_status('I');
-        m_state->client->set_closed(true);
+        m_state.client->ring_buffer().clear();
+        m_state.client->m_server_parameters.clear();
+        m_state.client->m_backend_key_data.reset();
+        m_state.client->set_transaction_status('I');
+        m_state.client->set_closed(true);
 
-        auto nonblocking = m_state->client->socket().option().handle_non_block();
+        auto nonblocking = m_state.client->socket().option().handle_non_block();
         if (!nonblocking) {
             set_error(PostgresError(POSTGRES_ERROR_CONNECTION,
                                    nonblocking.error().message()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
-        if (m_state->config.tcp_no_delay) {
-            auto no_delay = m_state->client->socket().option().handle_tcp_no_delay();
+        if (m_state.config.tcp_no_delay) {
+            auto no_delay = m_state.client->socket().option().handle_tcp_no_delay();
             if (!no_delay) {
                 set_error(PostgresError(POSTGRES_ERROR_CONNECTION,
                                        no_delay.error().message()));
-                return Action::complete(std::move(*m_state->result));
+                return Action::complete(std::move(*m_state.result));
             }
         }
-        return Action::wait_connect(m_state->host);
+        return Action::wait_connect(m_state.host);
     }
     case Phase::StartupWrite:
     case Phase::AuthWrite:
-        if (m_state->sent >= m_state->outgoing.size()) {
-            m_state->sent = 0;
-            if (m_state->phase == Phase::StartupWrite) {
-                m_state->auth_stage = AuthStage::AwaitAuthRequest;
-            } else if (m_state->auth_stage == AuthStage::SendSASLInitial) {
-                m_state->auth_stage = AuthStage::AwaitSASLContinue;
-            } else if (m_state->auth_stage == AuthStage::SendSASLFinal) {
-                m_state->auth_stage = AuthStage::AwaitSASLFinal;
+        if (m_state.sent >= m_state.outgoing.size()) {
+            m_state.sent = 0;
+            if (m_state.phase == Phase::StartupWrite) {
+                m_state.auth_stage = AuthStage::AwaitAuthRequest;
+            } else if (m_state.auth_stage == AuthStage::SendSASLInitial) {
+                m_state.auth_stage = AuthStage::AwaitSASLContinue;
+            } else if (m_state.auth_stage == AuthStage::SendSASLFinal) {
+                m_state.auth_stage = AuthStage::AwaitSASLFinal;
             }
-            m_state->phase = Phase::AuthRead;
+            m_state.phase = Phase::AuthRead;
             return Action::continue_();
         }
-        return Action::wait_write(m_state->outgoing.data() + m_state->sent,
-                                 m_state->outgoing.size() - m_state->sent);
+        return Action::wait_write(m_state.outgoing.data() + m_state.sent,
+                                 m_state.outgoing.size() - m_state.sent);
     case Phase::AuthRead: {
         auto parsed = parse_from_ring_buffer();
         if (!parsed) {
             set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
         if (*parsed) {
             return Action::continue_();
         }
         if (!prepare_read_window()) {
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
-        return Action::wait_readv(m_state->read_iovecs.data(), m_state->read_iov_count);
+        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
     }
     case Phase::StartupComplete:
         complete_success();
         return Action::continue_();
     case Phase::Done:
-        if (!m_state->result.has_value()) {
+        if (!m_state.result.has_value()) {
             complete_success();
         }
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     }
 
     set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                            "Unknown PostgreSQL connect machine state"));
-    return Action::complete(std::move(*m_state->result));
+    return Action::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::Machine::on_connect(
     std::expected<void, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
         set_io_error(result.error(), POSTGRES_ERROR_CONNECTION);
         return;
     }
-    m_state->phase = Phase::StartupWrite;
+    m_state.phase = Phase::StartupWrite;
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
@@ -563,7 +562,7 @@ void PostgresConnectAwaitable<Strategy>::Machine::on_read(
                                "Connection closed during PostgreSQL startup"));
         return;
     }
-    m_state->client->ring_buffer().produce(*result);
+    m_state.client->ring_buffer().produce(*result);
     auto parsed = parse_from_ring_buffer();
     if (!parsed) {
         set_error(std::move(parsed.error()));
@@ -574,7 +573,7 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
@@ -586,17 +585,16 @@ void PostgresConnectAwaitable<Strategy>::Machine::on_write(
                                "PostgreSQL startup send returned zero bytes"));
         return;
     }
-    m_state->sent += *result;
+    m_state.sent += *result;
 }
 
 template<RingBufferBackendStrategy Strategy>
 PostgresQueryAwaitable<Strategy>::PostgresQueryAwaitable(
     AsyncPostgresClient<Strategy>& client,
     std::string_view sql)
-    : m_state(std::make_shared<SharedState>(client, sql))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, sql)))
                   .build())
 {
 }
@@ -604,7 +602,7 @@ PostgresQueryAwaitable<Strategy>::PostgresQueryAwaitable(
 template<RingBufferBackendStrategy Strategy>
 bool PostgresQueryAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -628,7 +626,7 @@ PostgresQueryAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-PostgresQueryAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+PostgresQueryAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -637,10 +635,10 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresQueryAwaitable<Strategy>::Machine::set_error(PostgresError error) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -649,7 +647,7 @@ void PostgresQueryAwaitable<Strategy>::Machine::set_io_error(
     PostgresErrorType fallback) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
     set_error(detail::map_io_error(error, fallback));
 }
@@ -658,9 +656,9 @@ template<RingBufferBackendStrategy Strategy>
 bool PostgresQueryAwaitable<Strategy>::Machine::prepare_read_window()
 {
     PostgresError error(POSTGRES_ERROR_INTERNAL);
-    if (!detail::prepare_read_window(*m_state->client,
-                                   m_state->read_iovecs,
-                                   m_state->read_iov_count,
+    if (!detail::prepare_read_window(*m_state.client,
+                                   m_state.read_iovecs,
+                                   m_state.read_iov_count,
                                    error)) {
         set_error(std::move(error));
         return false;
@@ -673,7 +671,7 @@ std::expected<bool, PostgresError>
 PostgresQueryAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 {
     while (true) {
-        auto message_result = detail::peek_message(*m_state->client, m_state->parse_scratch);
+        auto message_result = detail::peek_message(*m_state.client, m_state.client->parse_scratch());
         if (!message_result) {
             return std::unexpected(message_result.error());
         }
@@ -684,69 +682,69 @@ PostgresQueryAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 
         switch (message.type) {
         case protocol::kMsgRowDescription: {
-            auto fields = m_state->client->parser().parse_row_description(message.payload,
+            auto fields = m_state.client->parser().parse_row_description(message.payload,
                                                                        message.payload_len);
             if (!fields) {
                 return std::unexpected(detail::protocol_error("Malformed RowDescription"));
             }
-            detail::append_fields(m_state->result_set, std::move(*fields));
+            detail::append_fields(m_state.result_set, std::move(*fields));
             break;
         }
         case protocol::kMsgDataRow: {
-            auto row = m_state->client->parser().parse_data_row(message.payload,
+            auto row = m_state.client->parser().parse_data_row(message.payload,
                                                              message.payload_len);
-            if (!row || (m_state->result_set.field_count() != 0 &&
-                         row->size() != m_state->result_set.field_count())) {
+            if (!row || (m_state.result_set.field_count() != 0 &&
+                         row->size() != m_state.result_set.field_count())) {
                 return std::unexpected(detail::protocol_error("Malformed DataRow"));
             }
-            m_state->result_set.add_row(std::move(*row));
+            m_state.result_set.add_row(std::move(*row));
             break;
         }
         case protocol::kMsgCommandComplete: {
-            auto complete = m_state->client->parser().parse_command_complete(message.payload,
+            auto complete = m_state.client->parser().parse_command_complete(message.payload,
                                                                           message.payload_len);
             if (!complete) {
                 return std::unexpected(detail::protocol_error("Malformed CommandComplete"));
             }
-            m_state->result_set.set_command_tag(std::move(complete->tag));
-            m_state->result_set.set_affected_rows(complete->affected_rows);
+            m_state.result_set.set_command_tag(std::move(complete->tag));
+            m_state.result_set.set_affected_rows(complete->affected_rows);
             break;
         }
         case protocol::kMsgEmptyQueryResponse:
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus: {
-            auto common = detail::consume_common_message(*m_state->client, message);
+            auto common = detail::consume_common_message(*m_state.client, message);
             if (!common) {
                 return std::unexpected(common.error());
             }
             break;
         }
         case protocol::kMsgErrorResponse: {
-            auto fields = m_state->client->parser().parse_error_response(message.payload,
+            auto fields = m_state.client->parser().parse_error_response(message.payload,
                                                                       message.payload_len);
             if (!fields) {
                 return std::unexpected(detail::protocol_error("Malformed ErrorResponse"));
             }
-            if (!m_state->pending_error.has_value()) {
-                m_state->pending_error = detail::server_error(std::move(*fields));
+            if (!m_state.pending_error.has_value()) {
+                m_state.pending_error = detail::server_error(std::move(*fields));
             }
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_state->client->parser().parse_ready_for_query(message.payload,
+            auto ready = m_state.client->parser().parse_ready_for_query(message.payload,
                                                                      message.payload_len);
             if (!ready) {
                 return std::unexpected(detail::protocol_error("Malformed ReadyForQuery"));
             }
-            m_state->client->ring_buffer().consume(message.consumed);
-            m_state->client->set_transaction_status(ready->transaction_status);
-            m_state->phase = Phase::Done;
-            if (m_state->pending_error.has_value()) {
-                m_state->result = std::unexpected(std::move(*m_state->pending_error));
+            m_state.client->ring_buffer().consume(message.consumed);
+            m_state.client->set_transaction_status(ready->transaction_status);
+            m_state.phase = Phase::Done;
+            if (m_state.pending_error.has_value()) {
+                m_state.result = std::unexpected(std::move(*m_state.pending_error));
             } else {
-                m_state->result = std::optional<PostgresResultSet>(
-                    std::move(m_state->result_set));
+                m_state.result = std::optional<PostgresResultSet>(
+                    std::move(m_state.result_set));
             }
             return true;
         }
@@ -754,7 +752,7 @@ PostgresQueryAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             return std::unexpected(detail::protocol_error(
                 "Unexpected PostgreSQL simple-query response message"));
         }
-        m_state->client->ring_buffer().consume(message.consumed);
+        m_state.client->ring_buffer().consume(message.consumed);
     }
 }
 
@@ -763,51 +761,51 @@ galay::kernel::MachineAction<typename PostgresQueryAwaitable<Strategy>::Result>
 PostgresQueryAwaitable<Strategy>::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
-    if (m_state->result.has_value()) {
-        return Action::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return Action::complete(std::move(*m_state.result));
     }
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                                "PostgreSQL query machine entered invalid state"));
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->phase = Phase::Receiving;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.phase = Phase::Receiving;
             return Action::continue_();
         }
-        return Action::wait_write(m_state->encoded_cmd.data() + m_state->sent,
-                                 m_state->encoded_cmd.size() - m_state->sent);
+        return Action::wait_write(m_state.encoded_cmd.data() + m_state.sent,
+                                 m_state.encoded_cmd.size() - m_state.sent);
     case Phase::Receiving: {
         auto parsed = parse_from_ring_buffer();
         if (!parsed) {
             set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
         if (*parsed) {
             return Action::continue_();
         }
         if (!prepare_read_window()) {
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
-        return Action::wait_readv(m_state->read_iovecs.data(), m_state->read_iov_count);
+        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
     }
     case Phase::Done:
-        if (!m_state->result.has_value()) {
-            m_state->result = std::optional<PostgresResultSet>(std::move(m_state->result_set));
+        if (!m_state.result.has_value()) {
+            m_state.result = std::optional<PostgresResultSet>(std::move(m_state.result_set));
         }
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     }
     set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                            "Unknown PostgreSQL query machine state"));
-    return Action::complete(std::move(*m_state->result));
+    return Action::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresQueryAwaitable<Strategy>::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
@@ -815,12 +813,12 @@ void PostgresQueryAwaitable<Strategy>::Machine::on_read(
         return;
     }
     if (*result == 0) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
         set_error(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
                                "Connection closed during PostgreSQL query"));
         return;
     }
-    m_state->client->ring_buffer().produce(*result);
+    m_state.client->ring_buffer().produce(*result);
     auto parsed = parse_from_ring_buffer();
     if (!parsed) {
         set_error(std::move(parsed.error()));
@@ -831,7 +829,7 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresQueryAwaitable<Strategy>::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) {
+    if (m_state.result.has_value()) {
         return;
     }
     if (!result) {
@@ -843,7 +841,7 @@ void PostgresQueryAwaitable<Strategy>::Machine::on_write(
                                "PostgreSQL query send returned zero bytes"));
         return;
     }
-    m_state->sent += *result;
+    m_state.sent += *result;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -866,10 +864,9 @@ PostgresPrepareAwaitable<Strategy>::PostgresPrepareAwaitable(
     std::string_view name,
     std::string_view sql,
     std::span<const uint32_t> parameter_types)
-    : m_state(std::make_shared<SharedState>(client, name, sql, parameter_types))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, name, sql, parameter_types)))
                   .build())
 {
 }
@@ -877,7 +874,7 @@ PostgresPrepareAwaitable<Strategy>::PostgresPrepareAwaitable(
 template<RingBufferBackendStrategy Strategy>
 bool PostgresPrepareAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -911,7 +908,7 @@ PostgresPrepareAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-PostgresPrepareAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+PostgresPrepareAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -920,10 +917,10 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresPrepareAwaitable<Strategy>::Machine::set_error(PostgresError error) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -932,7 +929,7 @@ void PostgresPrepareAwaitable<Strategy>::Machine::set_io_error(
     PostgresErrorType fallback) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
     set_error(detail::map_io_error(error, fallback));
 }
@@ -941,9 +938,9 @@ template<RingBufferBackendStrategy Strategy>
 bool PostgresPrepareAwaitable<Strategy>::Machine::prepare_read_window()
 {
     PostgresError error(POSTGRES_ERROR_INTERNAL);
-    if (!detail::prepare_read_window(*m_state->client,
-                                   m_state->read_iovecs,
-                                   m_state->read_iov_count,
+    if (!detail::prepare_read_window(*m_state.client,
+                                   m_state.read_iovecs,
+                                   m_state.read_iov_count,
                                    error)) {
         set_error(std::move(error));
         return false;
@@ -956,7 +953,7 @@ std::expected<bool, PostgresError>
 PostgresPrepareAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 {
     while (true) {
-        auto message_result = detail::peek_message(*m_state->client, m_state->parse_scratch);
+        auto message_result = detail::peek_message(*m_state.client, m_state.client->parse_scratch());
         if (!message_result) {
             return std::unexpected(message_result.error());
         }
@@ -966,67 +963,67 @@ PostgresPrepareAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         const protocol::MessageView message = **message_result;
         switch (message.type) {
         case protocol::kMsgParseComplete:
-            if (!m_state->client->parser().parse_parse_complete(message.payload,
+            if (!m_state.client->parser().parse_parse_complete(message.payload,
                                                               message.payload_len)) {
                 return std::unexpected(detail::protocol_error("Malformed ParseComplete"));
             }
             break;
         case protocol::kMsgParameterDescription: {
-            auto parameters = m_state->client->parser().parse_parameter_description(
+            auto parameters = m_state.client->parser().parse_parameter_description(
                 message.payload, message.payload_len);
             if (!parameters) {
                 return std::unexpected(detail::protocol_error(
                     "Malformed ParameterDescription"));
             }
-            m_state->prepare_result.parameter_types = std::move(*parameters);
+            m_state.prepare_result.parameter_types = std::move(*parameters);
             break;
         }
         case protocol::kMsgRowDescription: {
-            auto fields = m_state->client->parser().parse_row_description(message.payload,
+            auto fields = m_state.client->parser().parse_row_description(message.payload,
                                                                        message.payload_len);
             if (!fields) {
                 return std::unexpected(detail::protocol_error(
                     "Malformed prepared RowDescription"));
             }
-            detail::append_fields(m_state->prepare_result.fields, std::move(*fields));
+            detail::append_fields(m_state.prepare_result.fields, std::move(*fields));
             break;
         }
         case protocol::kMsgNoData:
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus: {
-            auto common = detail::consume_common_message(*m_state->client, message);
+            auto common = detail::consume_common_message(*m_state.client, message);
             if (!common) {
                 return std::unexpected(common.error());
             }
             break;
         }
         case protocol::kMsgErrorResponse: {
-            auto fields = m_state->client->parser().parse_error_response(message.payload,
+            auto fields = m_state.client->parser().parse_error_response(message.payload,
                                                                       message.payload_len);
             if (!fields) {
                 return std::unexpected(detail::protocol_error("Malformed ErrorResponse"));
             }
-            if (!m_state->pending_error.has_value()) {
-                m_state->pending_error = detail::server_error(
+            if (!m_state.pending_error.has_value()) {
+                m_state.pending_error = detail::server_error(
                     std::move(*fields), POSTGRES_ERROR_PREPARED_STMT);
             }
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_state->client->parser().parse_ready_for_query(message.payload,
+            auto ready = m_state.client->parser().parse_ready_for_query(message.payload,
                                                                      message.payload_len);
             if (!ready) {
                 return std::unexpected(detail::protocol_error("Malformed ReadyForQuery"));
             }
-            m_state->client->ring_buffer().consume(message.consumed);
-            m_state->client->set_transaction_status(ready->transaction_status);
-            m_state->phase = Phase::Done;
-            if (m_state->pending_error.has_value()) {
-                m_state->result = std::unexpected(std::move(*m_state->pending_error));
+            m_state.client->ring_buffer().consume(message.consumed);
+            m_state.client->set_transaction_status(ready->transaction_status);
+            m_state.phase = Phase::Done;
+            if (m_state.pending_error.has_value()) {
+                m_state.result = std::unexpected(std::move(*m_state.pending_error));
             } else {
-                m_state->result = std::optional<PrepareResult>(
-                    std::move(m_state->prepare_result));
+                m_state.result = std::optional<PrepareResult>(
+                    std::move(m_state.prepare_result));
             }
             return true;
         }
@@ -1034,7 +1031,7 @@ PostgresPrepareAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             return std::unexpected(detail::protocol_error(
                 "Unexpected PostgreSQL prepare response message"));
         }
-        m_state->client->ring_buffer().consume(message.consumed);
+        m_state.client->ring_buffer().consume(message.consumed);
     }
 }
 
@@ -1043,56 +1040,56 @@ galay::kernel::MachineAction<typename PostgresPrepareAwaitable<Strategy>::Result
 PostgresPrepareAwaitable<Strategy>::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
-    if (m_state->result.has_value()) {
-        return Action::complete(std::move(*m_state->result));
+    if (m_state.result.has_value()) {
+        return Action::complete(std::move(*m_state.result));
     }
-    switch (m_state->phase) {
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                                "PostgreSQL prepare machine entered invalid state"));
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->phase = Phase::Receiving;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.phase = Phase::Receiving;
             return Action::continue_();
         }
-        return Action::wait_write(m_state->encoded_cmd.data() + m_state->sent,
-                                 m_state->encoded_cmd.size() - m_state->sent);
+        return Action::wait_write(m_state.encoded_cmd.data() + m_state.sent,
+                                 m_state.encoded_cmd.size() - m_state.sent);
     case Phase::Receiving: {
         auto parsed = parse_from_ring_buffer();
         if (!parsed) {
             set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
         if (*parsed) {
             return Action::continue_();
         }
         if (!prepare_read_window()) {
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
-        return Action::wait_readv(m_state->read_iovecs.data(), m_state->read_iov_count);
+        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
     }
     case Phase::Done:
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     }
     set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                            "Unknown PostgreSQL prepare machine state"));
-    return Action::complete(std::move(*m_state->result));
+    return Action::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresPrepareAwaitable<Strategy>::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) {
         set_io_error(result.error(), POSTGRES_ERROR_RECV);
     } else if (*result == 0) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
         set_error(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
                                "Connection closed during PostgreSQL prepare"));
     } else {
-        m_state->client->ring_buffer().produce(*result);
+        m_state.client->ring_buffer().produce(*result);
         auto parsed = parse_from_ring_buffer();
         if (!parsed) set_error(std::move(parsed.error()));
     }
@@ -1102,14 +1099,14 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresPrepareAwaitable<Strategy>::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) {
         set_io_error(result.error(), POSTGRES_ERROR_SEND);
     } else if (*result == 0) {
         set_error(PostgresError(POSTGRES_ERROR_SEND,
                                "PostgreSQL prepare send returned zero bytes"));
     } else {
-        m_state->sent += *result;
+        m_state.sent += *result;
     }
 }
 
@@ -1118,10 +1115,9 @@ PostgresExecuteAwaitable<Strategy>::PostgresExecuteAwaitable(
     AsyncPostgresClient<Strategy>& client,
     std::string_view name,
     std::span<const std::optional<std::string_view>> params)
-    : m_state(std::make_shared<SharedState>(client, name, params))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, name, params)))
                   .build())
 {
 }
@@ -1129,7 +1125,7 @@ PostgresExecuteAwaitable<Strategy>::PostgresExecuteAwaitable(
 template<RingBufferBackendStrategy Strategy>
 bool PostgresExecuteAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1166,7 +1162,7 @@ PostgresExecuteAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-PostgresExecuteAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+PostgresExecuteAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -1175,10 +1171,10 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresExecuteAwaitable<Strategy>::Machine::set_error(PostgresError error) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1187,7 +1183,7 @@ void PostgresExecuteAwaitable<Strategy>::Machine::set_io_error(
     PostgresErrorType fallback) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
     set_error(detail::map_io_error(error, fallback));
 }
@@ -1196,9 +1192,9 @@ template<RingBufferBackendStrategy Strategy>
 bool PostgresExecuteAwaitable<Strategy>::Machine::prepare_read_window()
 {
     PostgresError error(POSTGRES_ERROR_INTERNAL);
-    if (!detail::prepare_read_window(*m_state->client,
-                                   m_state->read_iovecs,
-                                   m_state->read_iov_count,
+    if (!detail::prepare_read_window(*m_state.client,
+                                   m_state.read_iovecs,
+                                   m_state.read_iov_count,
                                    error)) {
         set_error(std::move(error));
         return false;
@@ -1211,41 +1207,41 @@ std::expected<bool, PostgresError>
 PostgresExecuteAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 {
     while (true) {
-        auto message_result = detail::peek_message(*m_state->client, m_state->parse_scratch);
+        auto message_result = detail::peek_message(*m_state.client, m_state.client->parse_scratch());
         if (!message_result) return std::unexpected(message_result.error());
         if (!message_result->has_value()) return false;
         const protocol::MessageView message = **message_result;
 
         switch (message.type) {
         case protocol::kMsgBindComplete:
-            if (!m_state->client->parser().parse_bind_complete(message.payload,
+            if (!m_state.client->parser().parse_bind_complete(message.payload,
                                                              message.payload_len)) {
                 return std::unexpected(detail::protocol_error("Malformed BindComplete"));
             }
             break;
         case protocol::kMsgRowDescription: {
-            auto fields = m_state->client->parser().parse_row_description(message.payload,
+            auto fields = m_state.client->parser().parse_row_description(message.payload,
                                                                        message.payload_len);
             if (!fields) return std::unexpected(detail::protocol_error("Malformed RowDescription"));
-            detail::append_fields(m_state->result_set, std::move(*fields));
+            detail::append_fields(m_state.result_set, std::move(*fields));
             break;
         }
         case protocol::kMsgDataRow: {
-            auto row = m_state->client->parser().parse_data_row(message.payload,
+            auto row = m_state.client->parser().parse_data_row(message.payload,
                                                              message.payload_len);
-            if (!row || (m_state->result_set.field_count() != 0 &&
-                         row->size() != m_state->result_set.field_count())) {
+            if (!row || (m_state.result_set.field_count() != 0 &&
+                         row->size() != m_state.result_set.field_count())) {
                 return std::unexpected(detail::protocol_error("Malformed DataRow"));
             }
-            m_state->result_set.add_row(std::move(*row));
+            m_state.result_set.add_row(std::move(*row));
             break;
         }
         case protocol::kMsgCommandComplete: {
-            auto complete = m_state->client->parser().parse_command_complete(message.payload,
+            auto complete = m_state.client->parser().parse_command_complete(message.payload,
                                                                           message.payload_len);
             if (!complete) return std::unexpected(detail::protocol_error("Malformed CommandComplete"));
-            m_state->result_set.set_command_tag(std::move(complete->tag));
-            m_state->result_set.set_affected_rows(complete->affected_rows);
+            m_state.result_set.set_command_tag(std::move(complete->tag));
+            m_state.result_set.set_affected_rows(complete->affected_rows);
             break;
         }
         case protocol::kMsgNoData:
@@ -1253,32 +1249,32 @@ PostgresExecuteAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus: {
-            auto common = detail::consume_common_message(*m_state->client, message);
+            auto common = detail::consume_common_message(*m_state.client, message);
             if (!common) return std::unexpected(common.error());
             break;
         }
         case protocol::kMsgErrorResponse: {
-            auto fields = m_state->client->parser().parse_error_response(message.payload,
+            auto fields = m_state.client->parser().parse_error_response(message.payload,
                                                                       message.payload_len);
             if (!fields) return std::unexpected(detail::protocol_error("Malformed ErrorResponse"));
-            if (!m_state->pending_error.has_value()) {
-                m_state->pending_error = detail::server_error(
+            if (!m_state.pending_error.has_value()) {
+                m_state.pending_error = detail::server_error(
                     std::move(*fields), POSTGRES_ERROR_PREPARED_STMT);
             }
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_state->client->parser().parse_ready_for_query(message.payload,
+            auto ready = m_state.client->parser().parse_ready_for_query(message.payload,
                                                                      message.payload_len);
             if (!ready) return std::unexpected(detail::protocol_error("Malformed ReadyForQuery"));
-            m_state->client->ring_buffer().consume(message.consumed);
-            m_state->client->set_transaction_status(ready->transaction_status);
-            m_state->phase = Phase::Done;
-            if (m_state->pending_error.has_value()) {
-                m_state->result = std::unexpected(std::move(*m_state->pending_error));
+            m_state.client->ring_buffer().consume(message.consumed);
+            m_state.client->set_transaction_status(ready->transaction_status);
+            m_state.phase = Phase::Done;
+            if (m_state.pending_error.has_value()) {
+                m_state.result = std::unexpected(std::move(*m_state.pending_error));
             } else {
-                m_state->result = std::optional<PostgresResultSet>(
-                    std::move(m_state->result_set));
+                m_state.result = std::optional<PostgresResultSet>(
+                    std::move(m_state.result_set));
             }
             return true;
         }
@@ -1286,7 +1282,7 @@ PostgresExecuteAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             return std::unexpected(detail::protocol_error(
                 "Unexpected PostgreSQL execute response message"));
         }
-        m_state->client->ring_buffer().consume(message.consumed);
+        m_state.client->ring_buffer().consume(message.consumed);
     }
 }
 
@@ -1295,49 +1291,49 @@ galay::kernel::MachineAction<typename PostgresExecuteAwaitable<Strategy>::Result
 PostgresExecuteAwaitable<Strategy>::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
-    if (m_state->result.has_value()) return Action::complete(std::move(*m_state->result));
-    switch (m_state->phase) {
+    if (m_state.result.has_value()) return Action::complete(std::move(*m_state.result));
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                                "PostgreSQL execute machine entered invalid state"));
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     case Phase::SendCommand:
-        if (m_state->sent >= m_state->encoded_cmd.size()) {
-            m_state->phase = Phase::Receiving;
+        if (m_state.sent >= m_state.encoded_cmd.size()) {
+            m_state.phase = Phase::Receiving;
             return Action::continue_();
         }
-        return Action::wait_write(m_state->encoded_cmd.data() + m_state->sent,
-                                 m_state->encoded_cmd.size() - m_state->sent);
+        return Action::wait_write(m_state.encoded_cmd.data() + m_state.sent,
+                                 m_state.encoded_cmd.size() - m_state.sent);
     case Phase::Receiving: {
         auto parsed = parse_from_ring_buffer();
         if (!parsed) {
             set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
         if (*parsed) return Action::continue_();
-        if (!prepare_read_window()) return Action::complete(std::move(*m_state->result));
-        return Action::wait_readv(m_state->read_iovecs.data(), m_state->read_iov_count);
+        if (!prepare_read_window()) return Action::complete(std::move(*m_state.result));
+        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
     }
     case Phase::Done:
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     }
     set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                            "Unknown PostgreSQL execute machine state"));
-    return Action::complete(std::move(*m_state->result));
+    return Action::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresExecuteAwaitable<Strategy>::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) set_io_error(result.error(), POSTGRES_ERROR_RECV);
     else if (*result == 0) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
         set_error(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
                                "Connection closed during PostgreSQL execute"));
     } else {
-        m_state->client->ring_buffer().produce(*result);
+        m_state.client->ring_buffer().produce(*result);
         auto parsed = parse_from_ring_buffer();
         if (!parsed) set_error(std::move(parsed.error()));
     }
@@ -1347,22 +1343,21 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresExecuteAwaitable<Strategy>::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) set_io_error(result.error(), POSTGRES_ERROR_SEND);
     else if (*result == 0) {
         set_error(PostgresError(POSTGRES_ERROR_SEND,
                                "PostgreSQL execute send returned zero bytes"));
-    } else m_state->sent += *result;
+    } else m_state.sent += *result;
 }
 
 template<RingBufferBackendStrategy Strategy>
 PostgresPipelineAwaitable<Strategy>::PostgresPipelineAwaitable(
     AsyncPostgresClient<Strategy>& client,
     std::span<const protocol::PostgresCommandView> commands)
-    : m_state(std::make_shared<SharedState>(client, commands))
-    , m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(m_state))
+                  Machine(SharedState(client, commands)))
                   .build())
 {
 }
@@ -1370,7 +1365,7 @@ PostgresPipelineAwaitable<Strategy>::PostgresPipelineAwaitable(
 template<RingBufferBackendStrategy Strategy>
 bool PostgresPipelineAwaitable<Strategy>::is_invalid() const
 {
-    return m_state != nullptr && m_state->phase == Phase::Invalid;
+    return m_inner.machine().is_invalid();
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1423,7 +1418,7 @@ PostgresPipelineAwaitable<Strategy>::SharedState::SharedState(
 }
 
 template<RingBufferBackendStrategy Strategy>
-PostgresPipelineAwaitable<Strategy>::Machine::Machine(std::shared_ptr<SharedState> state)
+PostgresPipelineAwaitable<Strategy>::Machine::Machine(SharedState state)
     : m_state(std::move(state))
 {
 }
@@ -1432,10 +1427,10 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresPipelineAwaitable<Strategy>::Machine::set_error(PostgresError error) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
-    m_state->result = std::unexpected(std::move(error));
-    m_state->phase = Phase::Invalid;
+    m_state.result = std::unexpected(std::move(error));
+    m_state.phase = Phase::Invalid;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1444,7 +1439,7 @@ void PostgresPipelineAwaitable<Strategy>::Machine::set_io_error(
     PostgresErrorType fallback) noexcept
 {
     if (detail::invalidates_connection(error)) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
     }
     set_error(detail::map_io_error(error, fallback));
 }
@@ -1453,9 +1448,9 @@ template<RingBufferBackendStrategy Strategy>
 bool PostgresPipelineAwaitable<Strategy>::Machine::prepare_read_window()
 {
     PostgresError error(POSTGRES_ERROR_INTERNAL);
-    if (!detail::prepare_read_window(*m_state->client,
-                                   m_state->read_iovecs,
-                                   m_state->read_iov_count,
+    if (!detail::prepare_read_window(*m_state.client,
+                                   m_state.read_iovecs,
+                                   m_state.read_iov_count,
                                    error)) {
         set_error(std::move(error));
         return false;
@@ -1467,36 +1462,36 @@ template<RingBufferBackendStrategy Strategy>
 std::expected<bool, PostgresError>
 PostgresPipelineAwaitable<Strategy>::Machine::parse_from_ring_buffer()
 {
-    while (m_state->completed_ready < m_state->expected_ready) {
-        auto message_result = detail::peek_message(*m_state->client, m_state->parse_scratch);
+    while (m_state.completed_ready < m_state.expected_ready) {
+        auto message_result = detail::peek_message(*m_state.client, m_state.client->parse_scratch());
         if (!message_result) return std::unexpected(message_result.error());
         if (!message_result->has_value()) return false;
         const protocol::MessageView message = **message_result;
 
         switch (message.type) {
         case protocol::kMsgRowDescription: {
-            auto fields = m_state->client->parser().parse_row_description(message.payload,
+            auto fields = m_state.client->parser().parse_row_description(message.payload,
                                                                        message.payload_len);
             if (!fields) return std::unexpected(detail::protocol_error("Malformed RowDescription"));
-            detail::append_fields(m_state->current_result, std::move(*fields));
+            detail::append_fields(m_state.current_result, std::move(*fields));
             break;
         }
         case protocol::kMsgDataRow: {
-            auto row = m_state->client->parser().parse_data_row(message.payload,
+            auto row = m_state.client->parser().parse_data_row(message.payload,
                                                              message.payload_len);
-            if (!row || (m_state->current_result.field_count() != 0 &&
-                         row->size() != m_state->current_result.field_count())) {
+            if (!row || (m_state.current_result.field_count() != 0 &&
+                         row->size() != m_state.current_result.field_count())) {
                 return std::unexpected(detail::protocol_error("Malformed DataRow"));
             }
-            m_state->current_result.add_row(std::move(*row));
+            m_state.current_result.add_row(std::move(*row));
             break;
         }
         case protocol::kMsgCommandComplete: {
-            auto complete = m_state->client->parser().parse_command_complete(message.payload,
+            auto complete = m_state.client->parser().parse_command_complete(message.payload,
                                                                           message.payload_len);
             if (!complete) return std::unexpected(detail::protocol_error("Malformed CommandComplete"));
-            m_state->current_result.set_command_tag(std::move(complete->tag));
-            m_state->current_result.set_affected_rows(complete->affected_rows);
+            m_state.current_result.set_command_tag(std::move(complete->tag));
+            m_state.current_result.set_affected_rows(complete->affected_rows);
             break;
         }
         case protocol::kMsgParseComplete:
@@ -1508,41 +1503,41 @@ PostgresPipelineAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         case protocol::kMsgNoticeResponse:
             break;
         case protocol::kMsgParameterStatus: {
-            auto common = detail::consume_common_message(*m_state->client, message);
+            auto common = detail::consume_common_message(*m_state.client, message);
             if (!common) return std::unexpected(common.error());
             break;
         }
         case protocol::kMsgErrorResponse: {
-            auto fields = m_state->client->parser().parse_error_response(message.payload,
+            auto fields = m_state.client->parser().parse_error_response(message.payload,
                                                                       message.payload_len);
             if (!fields) return std::unexpected(detail::protocol_error("Malformed ErrorResponse"));
-            if (!m_state->first_error.has_value()) {
-                m_state->first_error = detail::server_error(std::move(*fields));
+            if (!m_state.first_error.has_value()) {
+                m_state.first_error = detail::server_error(std::move(*fields));
             }
             break;
         }
         case protocol::kMsgReadyForQuery: {
-            auto ready = m_state->client->parser().parse_ready_for_query(message.payload,
+            auto ready = m_state.client->parser().parse_ready_for_query(message.payload,
                                                                      message.payload_len);
             if (!ready) return std::unexpected(detail::protocol_error("Malformed ReadyForQuery"));
-            m_state->client->set_transaction_status(ready->transaction_status);
-            m_state->client->ring_buffer().consume(message.consumed);
-            m_state->results.push_back(std::move(m_state->current_result));
-            ++m_state->completed_ready;
-            if (m_state->completed_ready >= m_state->expected_ready) {
-                m_state->phase = Phase::Done;
-                if (m_state->first_error.has_value()) {
-                    m_state->result = std::unexpected(std::move(*m_state->first_error));
+            m_state.client->set_transaction_status(ready->transaction_status);
+            m_state.client->ring_buffer().consume(message.consumed);
+            m_state.results.push_back(std::move(m_state.current_result));
+            ++m_state.completed_ready;
+            if (m_state.completed_ready >= m_state.expected_ready) {
+                m_state.phase = Phase::Done;
+                if (m_state.first_error.has_value()) {
+                    m_state.result = std::unexpected(std::move(*m_state.first_error));
                 } else {
-                    m_state->result = std::optional<std::vector<PostgresResultSet>>(
-                        std::move(m_state->results));
+                    m_state.result = std::optional<std::vector<PostgresResultSet>>(
+                        std::move(m_state.results));
                 }
                 return true;
             }
-            m_state->current_result = PostgresResultSet{};
-            if (m_state->client->async_config().result_row_reserve_hint != 0) {
-                m_state->current_result.reserve_rows(
-                    m_state->client->async_config().result_row_reserve_hint);
+            m_state.current_result = PostgresResultSet{};
+            if (m_state.client->async_config().result_row_reserve_hint != 0) {
+                m_state.current_result.reserve_rows(
+                    m_state.client->async_config().result_row_reserve_hint);
             }
             continue;
         }
@@ -1550,7 +1545,7 @@ PostgresPipelineAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             return std::unexpected(detail::protocol_error(
                 "Unexpected PostgreSQL pipeline response message"));
         }
-        m_state->client->ring_buffer().consume(message.consumed);
+        m_state.client->ring_buffer().consume(message.consumed);
     }
     return true;
 }
@@ -1560,49 +1555,49 @@ galay::kernel::MachineAction<typename PostgresPipelineAwaitable<Strategy>::Resul
 PostgresPipelineAwaitable<Strategy>::Machine::advance()
 {
     using Action = galay::kernel::MachineAction<result_type>;
-    if (m_state->result.has_value()) return Action::complete(std::move(*m_state->result));
-    switch (m_state->phase) {
+    if (m_state.result.has_value()) return Action::complete(std::move(*m_state.result));
+    switch (m_state.phase) {
     case Phase::Invalid:
         set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                                "PostgreSQL pipeline machine entered invalid state"));
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     case Phase::SendCommands:
-        if (m_state->sent >= m_state->encoded_commands.size()) {
-            m_state->phase = Phase::Receiving;
+        if (m_state.sent >= m_state.encoded_commands.size()) {
+            m_state.phase = Phase::Receiving;
             return Action::continue_();
         }
-        return Action::wait_write(m_state->encoded_commands.data() + m_state->sent,
-                                 m_state->encoded_commands.size() - m_state->sent);
+        return Action::wait_write(m_state.encoded_commands.data() + m_state.sent,
+                                 m_state.encoded_commands.size() - m_state.sent);
     case Phase::Receiving: {
         auto parsed = parse_from_ring_buffer();
         if (!parsed) {
             set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state->result));
+            return Action::complete(std::move(*m_state.result));
         }
         if (*parsed) return Action::continue_();
-        if (!prepare_read_window()) return Action::complete(std::move(*m_state->result));
-        return Action::wait_readv(m_state->read_iovecs.data(), m_state->read_iov_count);
+        if (!prepare_read_window()) return Action::complete(std::move(*m_state.result));
+        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
     }
     case Phase::Done:
-        return Action::complete(std::move(*m_state->result));
+        return Action::complete(std::move(*m_state.result));
     }
     set_error(PostgresError(POSTGRES_ERROR_INTERNAL,
                            "Unknown PostgreSQL pipeline machine state"));
-    return Action::complete(std::move(*m_state->result));
+    return Action::complete(std::move(*m_state.result));
 }
 
 template<RingBufferBackendStrategy Strategy>
 void PostgresPipelineAwaitable<Strategy>::Machine::on_read(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) set_io_error(result.error(), POSTGRES_ERROR_RECV);
     else if (*result == 0) {
-        m_state->client->set_closed(true);
+        m_state.client->set_closed(true);
         set_error(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
                                "Connection closed during PostgreSQL pipeline"));
     } else {
-        m_state->client->ring_buffer().produce(*result);
+        m_state.client->ring_buffer().produce(*result);
         auto parsed = parse_from_ring_buffer();
         if (!parsed) set_error(std::move(parsed.error()));
     }
@@ -1612,12 +1607,12 @@ template<RingBufferBackendStrategy Strategy>
 void PostgresPipelineAwaitable<Strategy>::Machine::on_write(
     std::expected<size_t, galay::kernel::IOError> result)
 {
-    if (m_state->result.has_value()) return;
+    if (m_state.result.has_value()) return;
     if (!result) set_io_error(result.error(), POSTGRES_ERROR_SEND);
     else if (*result == 0) {
         set_error(PostgresError(POSTGRES_ERROR_SEND,
                                "PostgreSQL pipeline send returned zero bytes"));
-    } else m_state->sent += *result;
+    } else m_state.sent += *result;
 }
 
 } // namespace galay::postgres::details

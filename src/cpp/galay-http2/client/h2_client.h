@@ -53,7 +53,7 @@ struct H2ClientConfig
     std::string ca_path;
 };
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2Client;
 
 namespace detail
@@ -65,13 +65,13 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
                                      std::vector<uint8_t>& scratch,
                                      Http2Frame::uptr& frame);
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct H2ClientConnectMachine;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2ClientConnectSequence;
 
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Mmap>
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct H2RequestMachine;
 
 template<RingBufferBackendStrategy Strategy>

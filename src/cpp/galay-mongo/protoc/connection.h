@@ -163,7 +163,7 @@ private:
      */
     std::string consume_to_string(size_t len);
 
-    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent> m_recv_ring;         ///< 接收环形缓冲区
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_recv_ring;         ///< 接收环形缓冲区
     std::string m_decode_buffer;                    ///< 解码用的临时缓冲区
     int m_socket_fd;                                ///< 底层 socket 文件描述符
     bool m_connected;                               ///< 连接状态标志
