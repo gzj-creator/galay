@@ -642,6 +642,39 @@ void schedule_continuation_queued(TaskRef& continuation) noexcept
     }
 }
 
+// 发布 kDone 并取走 continuation。
+// JoinHandleAwaiter 只能从 kPending 抢占到 kAttachingAwaiter；因此 kPending 时必须用 CAS 抢占终态，
+// 否则“读到 kPending → 取空 m_next → exchange(kDone)”之间晚到的 awaiter 会挂接 continuation 后永久挂起。
+// kWaiting / kAwaiterAttached 状态不会再被其他线程改写，可安全地先摘取 m_next 再发布 kDone。
+TaskRef publish_done_and_take_next(TaskState* state) noexcept
+{
+    auto status = state->m_completion_status.load(std::memory_order_acquire);
+    for (;;) {
+        if (status == TaskCompletionStatus::kAttachingAwaiter) {
+            status = state->m_completion_status.load(std::memory_order_acquire);
+            continue;
+        }
+        if (status != TaskCompletionStatus::kPending) {
+            break;
+        }
+        if (state->m_completion_status.compare_exchange_weak(status,
+                                                             TaskCompletionStatus::kDone,
+                                                             std::memory_order_acq_rel,
+                                                             std::memory_order_acquire)) {
+            // 抢到终态后不会再有 awaiter 写 m_next；此处只可能是 owner 先前挂接的 continuation。
+            return std::move(state->m_next);
+        }
+    }
+
+    TaskRef next = std::move(state->m_next);
+    if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
+                                            std::memory_order_acq_rel) ==
+        TaskCompletionStatus::kWaiting) {
+        state->m_completion_status.notify_all();
+    }
+    return next;
+}
+
 } // namespace
 
 void complete_task_state(TaskState* state) noexcept
@@ -650,20 +683,10 @@ void complete_task_state(TaskState* state) noexcept
         return;
     }
 
-    while (state->m_completion_status.load(std::memory_order_acquire) ==
-           TaskCompletionStatus::kAttachingAwaiter) {
-    }
-
     state->set_caller_result_slot(nullptr);
     state->m_symmetric_continuation = false;
     auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
-    TaskRef next = std::move(state->m_next);
-
-    if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
-                                            std::memory_order_acq_rel) ==
-        TaskCompletionStatus::kWaiting) {
-        state->m_completion_status.notify_all();
-    }
+    TaskRef next = publish_done_and_take_next(state);
 
     if (waiter != nullptr && waiter->on_complete != nullptr) {
         const auto resumed = waiter->on_complete(waiter);
@@ -682,22 +705,12 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
         return std::noop_coroutine();
     }
 
-    while (state->m_completion_status.load(std::memory_order_acquire) ==
-           TaskCompletionStatus::kAttachingAwaiter) {
-    }
-
-    // 在发布 kDone 前摘出 continuation 状态，避免并发 waiter 醒来后访问已完成的 TaskState。
+    // 在发布 kDone 前摘出 owner 侧 continuation 状态，避免并发 waiter 醒来后访问已完成的 TaskState。
     state->set_caller_result_slot(nullptr);
     auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
-    TaskRef next = std::move(state->m_next);
     const bool allow_symmetric = state->m_symmetric_continuation;
     state->m_symmetric_continuation = false;
-
-    if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
-                                            std::memory_order_acq_rel) ==
-        TaskCompletionStatus::kWaiting) {
-        state->m_completion_status.notify_all();
-    }
+    TaskRef next = publish_done_and_take_next(state);
 
     if (waiter != nullptr && waiter->on_complete != nullptr) {
         return waiter->on_complete(waiter);

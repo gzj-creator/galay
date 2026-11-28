@@ -286,13 +286,21 @@ struct TaskCompletionState
 private:
     void finish_publish() noexcept
     {
-        auto status = m_completion_status.load(std::memory_order_acquire);
-        while (status == detail::TaskCompletionStatus::kAttachingAwaiter) {
-            status = m_completion_status.load(std::memory_order_acquire);
+        // 必须以 CAS 抢占终态：若“检查 kAttachingAwaiter”与 exchange(kDone) 分离，
+        // 窗口内晚到的 attach_awaiter 会挂接后永久挂起，且其 kAwaiterAttached 写入会覆盖 kDone。
+        auto prev = m_completion_status.load(std::memory_order_acquire);
+        for (;;) {
+            if (prev == detail::TaskCompletionStatus::kAttachingAwaiter) {
+                prev = m_completion_status.load(std::memory_order_acquire);
+                continue;
+            }
+            if (m_completion_status.compare_exchange_weak(prev,
+                                                          detail::TaskCompletionStatus::kDone,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                break;
+            }
         }
-        const auto prev = m_completion_status.exchange(
-            detail::TaskCompletionStatus::kDone,
-            std::memory_order_acq_rel);
         if (prev == detail::TaskCompletionStatus::kWaiting) {
             m_completion_status.notify_all();
         } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
@@ -393,13 +401,21 @@ struct TaskCompletionState<void>
 private:
     void finish_publish() noexcept
     {
-        auto status = m_completion_status.load(std::memory_order_acquire);
-        while (status == detail::TaskCompletionStatus::kAttachingAwaiter) {
-            status = m_completion_status.load(std::memory_order_acquire);
+        // 必须以 CAS 抢占终态：若“检查 kAttachingAwaiter”与 exchange(kDone) 分离，
+        // 窗口内晚到的 attach_awaiter 会挂接后永久挂起，且其 kAwaiterAttached 写入会覆盖 kDone。
+        auto prev = m_completion_status.load(std::memory_order_acquire);
+        for (;;) {
+            if (prev == detail::TaskCompletionStatus::kAttachingAwaiter) {
+                prev = m_completion_status.load(std::memory_order_acquire);
+                continue;
+            }
+            if (m_completion_status.compare_exchange_weak(prev,
+                                                          detail::TaskCompletionStatus::kDone,
+                                                          std::memory_order_acq_rel,
+                                                          std::memory_order_acquire)) {
+                break;
+            }
         }
-        const auto prev = m_completion_status.exchange(
-            detail::TaskCompletionStatus::kDone,
-            std::memory_order_acq_rel);
         if (prev == detail::TaskCompletionStatus::kWaiting) {
             m_completion_status.notify_all();
         } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
