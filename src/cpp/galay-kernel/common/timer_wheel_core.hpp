@@ -31,6 +31,21 @@ namespace galay::kernel::detail
 {
 
 /**
+ * @brief 第 tick 个边界相对纪元的纳秒数，溢出时饱和为 UINT64_MAX
+ * @param tick 绝对 tick
+ * @param tick_duration_ns 每 tick 的纳秒数
+ * @return `tick * tick_duration_ns`，结果超出 64 位时为 UINT64_MAX
+ * @details 超出最高层跨度的定时器循环挂载，级联点可能远在数十亿 tick 之后，乘积可能溢出。
+ */
+constexpr uint64_t saturating_tick_offset(uint64_t tick, uint64_t tick_duration_ns) noexcept
+{
+    if (tick_duration_ns != 0 && tick > UINT64_MAX / tick_duration_ns) {
+        return UINT64_MAX;
+    }
+    return tick * tick_duration_ns;
+}
+
+/**
  * @brief 带占用位图的五层侵入式时间轮引擎
  *
  * @details 不变量（`10e6b401` 修复后必须保持）：

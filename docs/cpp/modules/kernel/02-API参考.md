@@ -603,7 +603,8 @@ builder iovec 公开面：
 - `CBTimer::handle_timeout()` 只会在未取消且尚未完成时执行回调，随后再把自身标记为完成
 - `sleep(...)` 最终调用 `TimerScheduler::get_instance()->add_timer(...)`
 - 若全局 `TimerScheduler` 未启动，`sleep(...)` 所依赖的 `add_timer(...)` 会返回 `false`
-- `tick_duration()` 是只读观测接口；当前没有公开 setter 来修改时间轮 tick
+- `tick_duration()` 是只读观测接口；当前没有公开 setter 来修改时间轮 tick，默认值由编译期宏 `GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS`（1µs）决定
+- `add_timer(...)` / `add_timer_batch(...)` 只在新定时器早于定时器线程的计划唤醒时刻时才唤醒它；定时器线程等到下一事件，时间轮非空时单次等待不超过 `GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS`
 - `TimerScheduler` 是单例；`add_timer_batch(...)` 返回本次成功入队的定时器数量
 
 ## HandleOption / 网络 IO

@@ -112,6 +112,31 @@
 #endif
 
 /**
+ * @def GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS
+ * @brief 全局 TimerScheduler 时间轮的 tick 粒度（纳秒）
+ *
+ * 定时器线程按下一事件阻塞，空 tick 不唤醒，细 tick 不增加空闲开销。截止时刻
+ * 向上取整到 tick 边界：粗 tick 下周期性 sleep 会锁相到边界上，每次晚约一个 tick。
+ * 1µs 时第 2 层级联点距到期不足 256µs，最后一次阻塞等待很短，受内核定时器
+ * 合并（leeway/timer slack）的影响也小。
+ */
+#ifndef GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS
+#define GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS 1000ULL
+#endif
+
+/**
+ * @def GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS
+ * @brief 时间轮非空时 TimerScheduler 线程单次阻塞等待的上限（毫秒）
+ *
+ * 定时器线程等到下一个到期槽位或非空级联点；提交更早的定时器会提前唤醒它。
+ * 该上限保证待处理队列定期排空、已取消的长定时器被渐进扫描回收；时间轮为空时
+ * 不设上限，空闲不唤醒。
+ */
+#ifndef GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS
+#define GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS 50
+#endif
+
+/**
  * @def GALAY_SCHEDULER_MAX_EVENTS
  * @brief 调度器单次 poll 处理的最大事件数
  */

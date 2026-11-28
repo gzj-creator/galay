@@ -206,7 +206,8 @@ public:
         }
         // 1. 处理待添加的定时器
         process_pending_timers();
-        sweep_cancelled_higher_wheel_slots();
+        const auto now = std::chrono::steady_clock::now();
+        sweep_cancelled_higher_wheel_slots(now);
 
         // 2. 快速路径：如果没有定时器，直接返回
         if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
@@ -214,7 +215,6 @@ public:
         }
 
         // 3. 计算目标 tick
-        auto now = std::chrono::steady_clock::now();
         uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
             now - m_startTime).count();
         uint64_t targetTick = elapsed / m_tickDuration;
@@ -236,6 +236,24 @@ public:
         if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
             reset();
         }
+    }
+
+    /**
+     * @brief 下一个需要处理的 tick 边界（steady-clock 纳秒）
+     * @return 到期槽位或非空级联点所在 tick 的边界时刻；时间轮为空时为 UINT64_MAX
+     * @note 只能由定时器线程调用；不含待处理队列中尚未入轮的定时器。
+     */
+    uint64_t next_event_time_ns() const noexcept
+    {
+        const std::optional<uint64_t> next = m_core.next_event_tick();
+        if (!next) {
+            return UINT64_MAX;
+        }
+        const uint64_t epochNs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                m_startTime.time_since_epoch()).count());
+        const uint64_t offset = detail::saturating_tick_offset(*next, m_tickDuration);
+        return offset > UINT64_MAX - epochNs ? UINT64_MAX : epochNs + offset;
     }
 
     ~ThreadSafeTimerManager()
@@ -359,18 +377,39 @@ private:
     }
 
     /**
-     * @brief 每次 tick 渐进扫描 4 个高层时间轮槽位，及时摘除已取消的长周期定时器，避免长期钉住内存。
+     * @brief 渐进扫描高层时间轮槽位，及时摘除已取消的长周期定时器，避免长期钉住内存。
+     * @param now 本次 tick 的时钟采样
+     * @return 无返回值
+     * @details 按真实时间每毫秒扫描 4 个槽位，与调用频率无关：定时器线程按下一事件
+     *          休眠、调用间隔变长时一次补足，全部 256 个高层槽位仍约 64ms 扫完一轮。
      */
-    void sweep_cancelled_higher_wheel_slots() noexcept
+    void sweep_cancelled_higher_wheel_slots(std::chrono::steady_clock::time_point now) noexcept
     {
-        if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
-            return;
-        }
         static constexpr size_t kTotalHigherSlots =
             WHEEL2_SIZE + WHEEL3_SIZE + WHEEL4_SIZE + WHEEL5_SIZE;
-        static constexpr size_t kSlotsPerTick = 4;
+        static constexpr size_t kSlotsPerMillisecond = 4;
+        static constexpr int64_t kFullCycleMs =
+            static_cast<int64_t>(kTotalHigherSlots / kSlotsPerMillisecond);
 
-        for (size_t step = 0; step < kSlotsPerTick; ++step) {
+        if (m_wheelSize.load(std::memory_order_relaxed) == 0) {
+            m_lastSweep = now;
+            return;
+        }
+        const int64_t elapsed_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now - m_lastSweep).count();
+        if (elapsed_ms <= 0) {
+            return;
+        }
+        size_t budget = kTotalHigherSlots;
+        if (elapsed_ms >= kFullCycleMs) {
+            m_lastSweep = now;
+        } else {
+            // 只消耗整毫秒，不足 1ms 的部分留到下次。
+            budget = static_cast<size_t>(elapsed_ms) * kSlotsPerMillisecond;
+            m_lastSweep += std::chrono::milliseconds(elapsed_ms);
+        }
+
+        for (size_t step = 0; step < budget; ++step) {
             const size_t cursor = (m_sweepCursor + step) % kTotalHigherSlots;
             // 高层每层 64 个槽位，按层依次扫描。
             const size_t layer = 1 + cursor / WHEEL2_SIZE;
@@ -381,7 +420,7 @@ private:
                 [](const Timer* node) { return node->done() || node->cancelled(); },
                 [this](Timer* node) { drop_timer(node); });
         }
-        m_sweepCursor = (m_sweepCursor + kSlotsPerTick) % kTotalHigherSlots;
+        m_sweepCursor = (m_sweepCursor + budget) % kTotalHigherSlots;
     }
 
 private:
@@ -395,6 +434,7 @@ private:
 
     uint64_t m_tickDuration;
     size_t m_sweepCursor = 0;
+    std::chrono::steady_clock::time_point m_lastSweep{};  ///< 上次渐进扫描的时钟采样
 
     // 时间轮（只由定时器线程访问，无需加锁）
     detail::TimerWheelCore m_core;

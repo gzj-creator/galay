@@ -274,8 +274,9 @@ protected:
     /**
      * @brief kqueue 等纳秒 poll 接口的等待超时
      *
-     * 空轮使用 idle 上限，非空轮对齐下一个 tick 边界；统一在纳秒域
-     * 应用通用毫秒上限，避免 kqueue 发生 ms->ns 往返精度损失。
+     * 空轮使用 idle 上限，非空轮等到下一个到期槽位或非空级联点的 tick 边界，
+     * 空 tick 不唤醒；统一在纳秒域应用通用毫秒上限，避免 kqueue 发生 ms->ns
+     * 往返精度损失。
      * @return 轮询等待上限，单位为纳秒
      */
     uint64_t scheduler_poll_timeout_nanoseconds() const noexcept {
@@ -284,7 +285,7 @@ protected:
             static_cast<uint64_t>(GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS) * kNsPerMs;
         uint64_t ns = m_timer_manager.empty()
             ? static_cast<uint64_t>(GALAY_KERNEL_IO_POLL_IDLE_TIMEOUT_MS) * kNsPerMs
-            : m_timer_manager.ns_to_next_tick_boundary();
+            : m_timer_manager.ns_to_next_event();
         return std::min(max_ns, ns);
     }
 

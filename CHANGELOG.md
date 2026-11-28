@@ -14,6 +14,7 @@
 ### Changed
 
 - kernel 两个时间轮管理器改用共用引擎 `detail::TimerWheelCore`：到期 tick 存在 `Timer` 上，占用位图让推进只访问到期槽位和非空级联点，开销与经过的 tick 数无关。
+- kernel IO 事件循环的 poll 超时与 `TimerScheduler` 线程都等到下一个需要处理的 tick 边界，不再逐 tick 唤醒；`TimerScheduler` 去掉 1ms 下限、默认 tick 改为 1µs，提交更早的定时器时才唤醒定时器线程。1µs tick 下空等一个 30s 定时器，IO 线程的 CPU 在 macOS 由约 310ms/s 降到 0.03ms/s、Linux io_uring 由 999ms/s 降到 2.7ms/s、epoll 由 17ms/s 降到 0.03ms/s；CPU 路径 `sleep(1ms)` 晚触发 p50 在 macOS 由约 270µs 降到 16µs、Linux 由约 107µs 降到 86µs。
 - 多队列 RSS 使用标准 Toeplitz 和按设备生成的对称密钥；默认启用受容量约束的每核 mbuf 缓存。
 - TCP 端点绑定队列，IPv4 分发器支持纯 TCP 装配；拆分 TCP 收发和定时实现，统一报文写入返回值并区分 DPDK 错误原因。
 

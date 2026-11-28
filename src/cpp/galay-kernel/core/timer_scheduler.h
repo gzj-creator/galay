@@ -26,10 +26,12 @@
 #ifndef GALAY_KERNEL_TIMER_SCHEDULER_H
 #define GALAY_KERNEL_TIMER_SCHEDULER_H
 
+#include "../common/kernel_config.h"
 #include "../common/timer_manager_mt.hpp"
 #include <thread>
 #include <atomic>
 #include <condition_variable>
+#include <cstdint>
 #include <mutex>
 
 namespace galay::kernel
@@ -41,8 +43,9 @@ namespace galay::kernel
  * @details 独立线程运行定时轮，用于处理非 IO 相关的定时任务。
  * 特点：
  * - 单例模式，全局唯一
- * - 独立线程驱动定时轮
- * - 线程安全的定时器添加接口
+ * - 独立线程驱动定时轮，阻塞等到下一个到期槽位或非空级联点的 tick 边界；
+ *   时间轮非空时单次等待不超过 GALAY_KERNEL_TIMER_SCHEDULER_WAIT_MAX_MS，为空时不唤醒
+ * - 线程安全的定时器添加接口；新定时器早于计划唤醒时刻时才唤醒定时器线程
  */
 class TimerScheduler
 {
@@ -125,16 +128,28 @@ private:
     void timer_loop();
 
 private:
-    void wake_if_idle() noexcept;
+    /**
+     * @brief 截止时刻早于定时器线程的计划唤醒时刻时唤醒它
+     * @param deadline_ns 新定时器的截止时刻（steady-clock 纳秒）
+     * @return 无返回值
+     * @note 必须在定时器入队之后调用。
+     */
+    void wake_if_earlier(uint64_t deadline_ns) noexcept;
+
+    /** 定时器线程正在处理、不需要提交方唤醒时的计划唤醒时刻。 */
+    static constexpr uint64_t kAwake = 0;
+    /** 时间轮为空、无限期等待时的计划唤醒时刻。 */
+    static constexpr uint64_t kNoDeadline = UINT64_MAX;
 
     // Runtime lifecycle calls already join worker threads; serialize only that path.
     std::mutex m_lifecycle_mutex;
     size_t m_users = 0;
     std::thread m_thread;                           ///< 定时轮线程
-    ThreadSafeTimerManager m_timerManager;          ///< 线程安全定时轮管理器
+    ThreadSafeTimerManager m_timerManager{GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS};  ///< 线程安全定时轮管理器
     std::mutex m_wake_mutex;
     std::condition_variable m_wake_cv;
-    std::atomic<bool> m_idle_sleeping{false};
+    bool m_wake_requested = false;                  ///< 提交方请求提前唤醒；受 m_wake_mutex 保护
+    std::atomic<uint64_t> m_planned_wake_ns{kAwake}; ///< 定时器线程计划醒来的 steady-clock 纳秒
     std::atomic<bool> m_running{false};             ///< 运行状态
     std::atomic<bool> m_stopFlag{false};            ///< 停止标志
 };

@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <chrono>
+#include <optional>
 
 namespace galay::kernel
 {
@@ -219,18 +220,22 @@ namespace galay::kernel
         }
 
         /**
-         * @brief 距下一个时间轮 tick 边界的纳秒数
-         * @return 下一次 tick 处理的到期时刻与当前时刻的差值
+         * @brief 距下一个需要处理的 tick 边界的纳秒数
+         * @return 真实时间到达下一个到期槽位或非空级联点的剩余纳秒；已到达时为 0，
+         *         没有定时器时为 UINT64_MAX
+         * @details 空 tick 不会唤醒事件循环，细 tick 在空闲时也不空转。
          */
-        uint64_t ns_to_next_tick_boundary() const noexcept
+        uint64_t ns_to_next_event() const noexcept
         {
-            auto now = std::chrono::steady_clock::now();
+            const std::optional<uint64_t> next = m_core.next_event_tick();
+            if (!next) {
+                return UINT64_MAX;
+            }
+            const uint64_t boundary = detail::saturating_tick_offset(*next, m_tickDuration);
             const uint64_t elapsed = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now - m_startTime).count());
-            const uint64_t next_boundary =
-                (elapsed / m_tickDuration + 1) * m_tickDuration;
-            return next_boundary > elapsed ? next_boundary - elapsed : m_tickDuration;
+                    std::chrono::steady_clock::now() - m_startTime).count());
+            return boundary > elapsed ? boundary - elapsed : 0;
         }
 
         /**
