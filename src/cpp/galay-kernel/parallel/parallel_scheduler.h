@@ -123,7 +123,7 @@ struct ParallelWorkItem {
  * @details 基于单线程实现，适用于 CPU 密集型计算任务。
  * 特点：
  * - 单线程执行协程
- * - BlockingConcurrentQueue 实现高效阻塞等待
+ * - 无锁队列配合原子唤醒代数（m_wake_seq）实现空闲阻塞等待
  * - 计算完成后自动 spawn 回原调度器
  *
  * @note 不支持 IO 操作，仅用于纯计算任务

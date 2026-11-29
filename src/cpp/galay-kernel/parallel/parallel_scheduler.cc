@@ -136,7 +136,9 @@ void ParallelScheduler::worker_loop()
             continue;
         }
 
-        m_wake_seq.wait(observed_seq, std::memory_order_relaxed);
+        // seq_cst 保证等待时的读取在全序上晚于上方的 m_sleeping.store(true, seq_cst)，
+        // 与 notify_worker() 的 fetch_add(seq_cst) + m_sleeping.load(seq_cst) 构成完整 Dekker 握手。
+        m_wake_seq.wait(observed_seq, std::memory_order_seq_cst);
         m_sleeping.store(false, std::memory_order_relaxed);
     }
 
