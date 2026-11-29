@@ -72,6 +72,18 @@ std::expected<void, IOError> EpollReactor::start()
         return std::unexpected(IOError(kOpenFailed, static_cast<uint32_t>(errno)));
     }
 
+    // epoll_pwait2 需要 Linux 5.11：趁兴趣列表还空着探测一次，旧内核以 ENOSYS 明确失败，
+    // 不改用毫秒精度的 epoll_wait。
+    struct epoll_event probe_event;
+    const timespec no_wait{};
+    if (epoll_pwait2(m_epoll_fd, &probe_event, 1, &no_wait, nullptr) == -1 && errno != EINTR) {
+        const auto error = static_cast<uint32_t>(errno);
+        close(m_epoll_fd);
+        m_epoll_fd = -1;
+        detail::store_backend_error(m_last_error_code, kOpenFailed, error);
+        return std::unexpected(IOError(kOpenFailed, error));
+    }
+
     m_event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (m_event_fd == -1) {
         close(m_epoll_fd);
@@ -748,12 +760,12 @@ void EpollReactor::sync_events(IOController* controller) {
     }
 }
 
-void EpollReactor::poll(int timeout_ms, WakeCoordinator& wake_coordinator) {
+void EpollReactor::poll(const timespec& timeout, WakeCoordinator& wake_coordinator) {
     if (flush_pending_changes() < 0) {
         return;
     }
 
-    const int nev = epoll_wait(m_epoll_fd, m_events.data(), m_max_events, timeout_ms);
+    const int nev = epoll_pwait2(m_epoll_fd, m_events.data(), m_max_events, &timeout, nullptr);
     if (nev < 0) {
         if (errno == EINTR) {
             return;

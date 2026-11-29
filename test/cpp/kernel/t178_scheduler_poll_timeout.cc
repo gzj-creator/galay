@@ -30,7 +30,6 @@ using TestScheduler = EpollScheduler;
 struct SchedulerProbe final : TestScheduler {
     using IOScheduler::add_timer;
     using IOScheduler::replace_timer_manager;
-    using IOScheduler::scheduler_poll_timeout_milliseconds;
     using IOScheduler::scheduler_poll_timeout_nanoseconds;
     using IOScheduler::scheduler_poll_timeout_io_uring_nanoseconds;
 };
@@ -42,7 +41,6 @@ void check_tick(uint64_t tick_ns)
     assert(scheduler.scheduler_poll_timeout_nanoseconds() <=
            static_cast<uint64_t>(GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS) * 1'000'000ULL);
     assert(scheduler.scheduler_poll_timeout_io_uring_nanoseconds() <= GALAY_KERNEL_IO_POLL_WAIT_MAX_NS);
-    assert(scheduler.scheduler_poll_timeout_milliseconds() <= GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS);
 
     auto timer = TimeoutTimer::create(std::chrono::seconds(1));
     assert(scheduler.add_timer(timer));
@@ -55,11 +53,10 @@ void check_sub_millisecond_boundary()
 {
     SchedulerProbe scheduler;
     scheduler.replace_timer_manager(TimingWheelTimerManager(500'000ULL));
-    // 700µs 向上取整到 tick 2，下一事件在纪元后 1ms，等待不足 1ms。
+    // 700µs 向上取整到 tick 2，下一事件在纪元后 1ms；纳秒超时原样交给 epoll/kqueue，不再取整到 1ms。
     auto timer = std::make_shared<CBTimer>(std::chrono::microseconds(700), []() {});
     assert(scheduler.add_timer(timer));
     assert(scheduler.scheduler_poll_timeout_nanoseconds() < 1'000'000ULL);
-    assert(scheduler.scheduler_poll_timeout_milliseconds() == 1);
 }
 
 /** 1µs tick 下挂一个 30s 定时器：poll 等到下一事件（受上限约束），不在每个 tick 醒来。 */
@@ -71,7 +68,6 @@ void check_waits_for_next_event()
     assert(scheduler.add_timer(timer));
     assert(scheduler.scheduler_poll_timeout_nanoseconds() ==
            static_cast<uint64_t>(GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS) * 1'000'000ULL);
-    assert(scheduler.scheduler_poll_timeout_milliseconds() == GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS);
     assert(scheduler.scheduler_poll_timeout_io_uring_nanoseconds() == GALAY_KERNEL_IO_POLL_WAIT_MAX_NS);
 }
 
@@ -93,7 +89,8 @@ void check_backend_specific_upper_bound()
     scheduler.replace_timer_manager(TimingWheelTimerManager(100'000'000'000ULL));
     auto timer = TimeoutTimer::create(std::chrono::seconds(1));
     assert(scheduler.add_timer(timer));
-    assert(scheduler.scheduler_poll_timeout_milliseconds() <= GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS);
+    assert(scheduler.scheduler_poll_timeout_nanoseconds() <=
+           static_cast<uint64_t>(GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS) * 1'000'000ULL);
     assert(scheduler.scheduler_poll_timeout_io_uring_nanoseconds() <= GALAY_KERNEL_IO_POLL_WAIT_MAX_NS);
 }
 

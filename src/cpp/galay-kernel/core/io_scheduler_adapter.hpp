@@ -52,7 +52,6 @@ protected:
     using Base::m_reactor;
     using Base::m_wake_coordinator;
     using Base::scheduler_poll_timeout_io_uring_nanoseconds;
-    using Base::scheduler_poll_timeout_milliseconds;
     using Base::scheduler_poll_timeout_nanoseconds;
 
 private:
@@ -60,18 +59,17 @@ private:
 
     void poll_backend()
     {
-        if constexpr (Kind == IOSchedulerBackendKind::kEpoll) {
-            m_reactor.poll(scheduler_poll_timeout_milliseconds(), m_wake_coordinator);
-        } else if constexpr (Kind == IOSchedulerBackendKind::kKqueue) {
+        if constexpr (Kind == IOSchedulerBackendKind::kIOUring) {
+            m_reactor.poll(
+                scheduler_poll_timeout_io_uring_nanoseconds(), m_wake_coordinator);
+        } else {
+            // epoll（epoll_pwait2）与 kqueue 都接受纳秒精度的 timespec。
             const uint64_t ns = scheduler_poll_timeout_nanoseconds();
             const timespec timeout{
                 .tv_sec = static_cast<::time_t>(ns / 1'000'000'000ULL),
                 .tv_nsec = static_cast<long>(ns % 1'000'000'000ULL),
             };
             m_reactor.poll(timeout, m_wake_coordinator);
-        } else {
-            m_reactor.poll(
-                scheduler_poll_timeout_io_uring_nanoseconds(), m_wake_coordinator);
         }
     }
 

@@ -45,7 +45,11 @@ public:
 #endif
     }
     bool poll() {
+#ifdef USE_EPOLL
+        m_reactor.poll(timespec{}, m_wake_coordinator);
+#else
         m_reactor.poll(0, m_wake_coordinator);
+#endif
         return !last_error();
     }
     bool registered(const IOController& controller) const {

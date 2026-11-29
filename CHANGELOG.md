@@ -13,6 +13,7 @@
 
 ### Changed
 
+- kernel epoll 后端改用 `epoll_pwait2` 以纳秒精度等待，删除 `GALAY_KERNEL_IO_POLL_TIMEOUT_MIN_MS` 的 1ms 下限；epoll 后端要求 glibc ≥ 2.35（配置期检查）与 Linux ≥ 5.11（调度器启动时以 ENOSYS 失败）。
 - kernel `TimerScheduler::start()` 改为接收可选配置并返回 `std::expected<void, TimerSchedulerError>`：进程内第一次启动的配置生效，不同配置返回 `kConfigConflict`，启动失败不持有使用权；`Runtime::start()` 以 `RuntimeErrorCode::kTimerSchedulerStartFailed` 返回失败，原因见 `RuntimeError::timer_error()`。
 - kernel 两个时间轮管理器改用共用引擎 `detail::TimerWheelCore`：到期 tick 存在 `Timer` 上，占用位图让推进只访问到期槽位和非空级联点，开销与经过的 tick 数无关。
 - kernel IO 事件循环的 poll 超时与 `TimerScheduler` 线程都等到下一个需要处理的 tick 边界，不再逐 tick 唤醒；`TimerScheduler` 去掉 1ms 下限、默认 tick 改为 1µs，提交更早的定时器时才唤醒定时器线程。1µs tick 下空等一个 30s 定时器，IO 线程的 CPU 在 macOS 由约 310ms/s 降到 0.03ms/s、Linux io_uring 由 999ms/s 降到 2.7ms/s、epoll 由 17ms/s 降到 0.03ms/s；CPU 路径 `sleep(1ms)` 晚触发 p50 在 macOS 由约 270µs 降到 16µs、Linux 由约 107µs 降到 86µs。

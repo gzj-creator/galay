@@ -23,6 +23,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <ctime>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -191,11 +192,11 @@ public:
 
     /**
      * @brief 轮询事件并通过 wake coordinator 分发唤醒
-     * @param timeout_ms 超时时间，单位为毫秒
+     * @param timeout 等待上限，纳秒精度（epoll_pwait2）
      * @param wake_coordinator 唤醒协调器
      * @return 无返回值
      */
-    void poll(int timeout_ms, WakeCoordinator& wake_coordinator);
+    void poll(const timespec& timeout, WakeCoordinator& wake_coordinator);
 
 private:
     friend struct EpollReactorTestAccess; // 无布局/分支成本；测试只注入已拷贝 ready event。

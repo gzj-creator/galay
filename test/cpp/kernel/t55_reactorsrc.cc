@@ -132,6 +132,7 @@ int main() {
             },
             {
                 "epoll_wait(",
+                "epoll_pwait2(",
                 "epoll_ctl(",
                 "eventfd(",
                 "process_event(",

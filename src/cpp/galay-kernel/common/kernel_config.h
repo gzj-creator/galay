@@ -84,14 +84,6 @@
 #endif
 
 /**
- * @def GALAY_KERNEL_IO_POLL_TIMEOUT_MIN_MS
- * @brief 非空轮 poll 超时下限（毫秒）
- */
-#ifndef GALAY_KERNEL_IO_POLL_TIMEOUT_MIN_MS
-#define GALAY_KERNEL_IO_POLL_TIMEOUT_MIN_MS 1
-#endif
-
-/**
  * @def GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS
  * @brief 非空轮 poll 超时上限（毫秒）
  */
@@ -103,9 +95,8 @@
  * @def GALAY_KERNEL_IO_POLL_WAIT_MAX_NS
  * @brief io_uring 完成等待的绝对上限（纳秒）。
  *
- * 它独立于毫秒后端的 idle/timeout 配置；io_uring 最终等待时间取时间轮
- * 推导值与本上限的较小者。毫秒后端使用 GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS，
- * 并在边界处向上取整。
+ * io_uring 最终等待时间取时间轮推导值、GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS 与本上限
+ * 三者中的最小值；epoll 与 kqueue 只受 GALAY_KERNEL_IO_POLL_TIMEOUT_MAX_MS 约束。
  */
 #ifndef GALAY_KERNEL_IO_POLL_WAIT_MAX_NS
 #define GALAY_KERNEL_IO_POLL_WAIT_MAX_NS 10000000ULL

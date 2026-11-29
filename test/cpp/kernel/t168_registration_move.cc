@@ -230,12 +230,8 @@ int main() {
         std::atomic<bool> sleeping{false};
         std::atomic<bool> wakeup_pending{false};
         WakeCoordinator wake_coordinator(sleeping, wakeup_pending);
-#ifdef USE_EPOLL
-        reactor.poll(0, wake_coordinator);
-#else
         const timespec timeout{0, 0};
         reactor.poll(timeout, wake_coordinator);
-#endif
         if (*owner_slot != moved.get() || !recv_awaitable.m_result ||
             recv_awaitable.m_result.value() != 1 || recv_buffer != 'x' ||
             moved->m_awaitable[IOController::READ] != nullptr) {

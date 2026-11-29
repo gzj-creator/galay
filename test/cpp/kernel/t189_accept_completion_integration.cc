@@ -70,7 +70,7 @@ public:
     bool flush() { return m_reactor.flush_pending_changes() == 0; }
 
     bool poll_once() {
-        m_reactor.poll(0, m_wake_coordinator);
+        m_reactor.poll(timespec{}, m_wake_coordinator);
         return !last_error();
     }
     GHandle poll_handle() const { return m_reactor.get_poll_handle(); }

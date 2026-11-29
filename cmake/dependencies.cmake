@@ -80,6 +80,13 @@ function(galay_configure_io_backend out_backend out_platform_libs)
                     "install libaio-dev (Debian/Ubuntu) or libaio-devel (RHEL/Fedora)")
             endif()
             list(APPEND _platform_libs "${GALAY_LIBAIO_LIBRARY}")
+            # epoll 后端用 epoll_pwait2 做纳秒级超时（glibc ≥ 2.35；运行时还要求 Linux ≥ 5.11）。
+            include(CheckSymbolExists)
+            check_symbol_exists(epoll_pwait2 "sys/epoll.h" GALAY_HAVE_EPOLL_PWAIT2)
+            if(NOT GALAY_HAVE_EPOLL_PWAIT2)
+                message(FATAL_ERROR
+                    "Galay epoll backend requires epoll_pwait2 (glibc 2.35 or newer)")
+            endif()
         endif()
     elseif(CMAKE_SYSTEM_NAME STREQUAL "Darwin" OR CMAKE_SYSTEM_NAME MATCHES ".*BSD")
         set(_backend "kqueue")

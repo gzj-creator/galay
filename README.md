@@ -39,6 +39,7 @@ galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提�
 - 支持 C++23 的编译器（GCC 14+ / Clang 18+ / MSVC 2022 17.10+）
 - CMake ≥ 3.28
 - OpenSSL（`galay-ssl`、`galay-http2`、`galay-redis` 等 TLS 相关模块需要）
+- Linux 的 epoll 后端使用 `epoll_pwait2` 做纳秒级超时：构建要求 glibc ≥ 2.35，运行要求 Linux ≥ 5.11（旧内核上调度器启动返回 ENOSYS）
 - `galay-dpdk` 通过 `-DGALAY_BUILD_DPDK=ON` 开启；收发需要 DPDK ≥ 23.11，仅构建协议和 TCP 核心可用 `-DGALAY_DPDK_ENABLE_IO=OFF`。见 [DPDK 快速开始](docs/cpp/modules/dpdk/00-快速开始.md)。
 
 Galay 自带所需的 `concurrentqueue` 头文件。该副本位于

@@ -39,7 +39,7 @@ public:
         if (!m_worker.reopen_resume_admission()) {
             return false;
         }
-        m_reactor.poll(0, m_wake_coordinator);
+        m_reactor.poll(timespec{}, m_wake_coordinator);
         return true;
     }
 
@@ -52,7 +52,7 @@ public:
                         m_wake_coordinator.on_remote_collected(drained);
                     });
             }
-            m_reactor.poll(0, m_wake_coordinator);
+            m_reactor.poll(timespec{}, m_wake_coordinator);
         }
     }
 };
