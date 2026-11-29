@@ -13,8 +13,8 @@
  *   消费者线程计时；cpu 为阻塞在 ParallelScheduler 上的消费者，含跨线程唤醒。
  *   未指定 --timer-cpu 时自动选择隔离核，没有可用核时跳过并输出原因。
  *
- * 用法：benchmark_kernel_timer_precision [--samples N] [--timer-cpu CPU]
- *       [--timer-clock steady|counter]
+ * 用法：benchmark_kernel_timer_precision [--samples N] [--timer-cpu CPU | --timer-unbound]
+ *       [--timer-clock steady|counter] [--timer-slack-ns NS]
  */
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/common/timer_manager.hpp>
