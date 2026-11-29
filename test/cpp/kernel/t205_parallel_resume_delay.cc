@@ -1,11 +1,14 @@
 /**
  * @file t205_parallel_resume_delay.cc
- * @brief 复现 ParallelScheduler 空闲时跨线程恢复的延迟缺陷。
+ * @brief 测量空闲 ParallelScheduler 的跨线程恢复延迟。
  *
- * @details worker 空闲后阻塞在 1 ms 的 `wait_dequeue_timed`；恢复请求只写入
- * `m_resumeQueue`，不会唤醒该等待。测试取 12 次中位数并要求不超过 400 us。
- * 当前实现预计每次等待接近 1 ms，因此本测试当前失败。生产修复后移除 CMake
- * 中的 DISABLED 属性，使该用例进入常规回归。
+ * @details 工作线程发现各队列为空后读取 m_wake_seq、置 m_sleeping、再复查一次队列，
+ * 然后在 m_wake_seq 上不限时等待；跨线程的 schedule/schedule_work/schedule_resume
+ * 入队后递增 m_wake_seq，工作线程在睡眠时再 notify。本测试让工作线程空闲 2ms 以上后
+ * 从外部线程发出恢复请求，取 12 个样本的中位数并要求不超过 400us，防护“恢复请求不唤醒
+ * 空闲工作线程、要等限时等待超时”一类回归（3434b562 修复的约 1ms 延迟）。
+ * 延迟包含操作系统唤醒与调度时间，CPU 占满时可达毫秒级，因此 CTest 中串行执行；
+ * 不依赖负载的唤醒正确性由 kernel.parallel_idle_wakeup 覆盖。
  */
 
 #include <galay/cpp/galay-kernel/core/task.h>
@@ -130,8 +133,8 @@ bool run_resume_delay_scenario()
             break;
         }
 
-        // 超过两轮超时确保 worker 已进入空闲等待；样本错开请求相位，
-        // 避免每次都在 1 ms 定时边界前发出请求而掩盖等待延迟。
+        // 2ms 远长于标准库进入阻塞前的自旋，保证请求发给已阻塞的工作线程；
+        // 样本错开请求相位，若重新引入固定周期限时等待，中位数会接近等待时长的一半以上。
         const auto phase_offset = std::chrono::microseconds((sample * 173U) % 900U);
         std::this_thread::sleep_for(2ms + phase_offset);
         state.request_nanoseconds.store(steady_now_nanoseconds(),
@@ -167,10 +170,16 @@ bool run_resume_delay_scenario()
     std::cout << "[T205] idle cross-thread resume median="
               << median_delay / 1'000 << "us max="
               << sorted_delays.back() / 1'000 << "us\n";
+    std::cout << "[T205] samples_ns=";
+    for (size_t i = 0; i < kSampleCount; ++i) {
+        if (i != 0) std::cout << ',';
+        std::cout << state.delays[i];
+    }
+    std::cout << '\n';
 
     if (median_delay > kMaximumMedianDelayNanoseconds) {
-        std::cerr << "[T205] median resume delay exceeds 400us; the idle "
-                     "wait_dequeue_timed path is the likely cause\n";
+        std::cerr << "[T205] median resume delay exceeds 400us; check CPU contention "
+                     "first, then verify kernel.parallel_idle_wakeup for lost wakeups\n";
         return false;
     }
     return true;
