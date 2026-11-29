@@ -37,6 +37,16 @@ struct IOUringReactorTestAccess {
         cqe.flags = flags;
         reactor.process_completion(&cqe);
     }
+    static bool leave_one_submission_slot(IOUringReactor& reactor) {
+        while (io_uring_sq_space_left(&reactor.m_ring) > 1) {
+            auto* sqe = io_uring_get_sqe(&reactor.m_ring);
+            if (sqe == nullptr) { return false; }
+            io_uring_prep_nop(sqe);
+            sqe->flags |= IOSQE_CQE_SKIP_SUCCESS;
+            io_uring_sqe_set_data(sqe, nullptr);
+        }
+        return io_uring_sq_space_left(&reactor.m_ring) == 1;
+    }
     // Bounded synchronous test driver only; no coroutine/executor waits here.
     static std::expected<Completion, int> take_kernel_completion(IOUringReactor& reactor) {
         io_uring_cqe* cqe = nullptr;
@@ -345,7 +355,8 @@ void real_kernel_close(bool acknowledgements_first) {
         std::atomic<uint64_t> error{0};
         TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
         TestFd client(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
-        IOUringReactor reactor(32, error);
+        // Even the minimum configured SQ depth must hold the cancel/close pair.
+        IOUringReactor reactor(acknowledgements_first ? 1 : 32, error);
         if (!check(listener.get() >= 0 && client.get() >= 0 && reactor.start().has_value(),
                    "real kernel setup")) { return; }
         sockaddr_in address{};
@@ -373,8 +384,12 @@ void real_kernel_close(bool acknowledgements_first) {
             return;
         }
         TestFd accepted(ready->result);
+        if (!acknowledgements_first &&
+            !check(IOUringReactorTestAccess::leave_one_submission_slot(reactor),
+                   "real close with one SQE left")) { return; }
         check(reactor.add_close(controller.get()) == 0, "real owner close");
         const int listener_fd = listener.release(); // Ownership now belongs to the prepared CLOSE SQE.
+        check(controller->m_handle == GHandle::invalid(), "real close clears descriptor ownership");
         const auto result = awaitable->await_resume();
         check(probe.wakes == 1 && !result &&
               IOError::contains(result.error().code(), kClosed), "real close selects result once");
@@ -392,12 +407,18 @@ void real_kernel_close(bool acknowledgements_first) {
                            (cqe->flags & IORING_CQE_F_MORE) == 0, "real original terminal")) { return; }
                 terminal = *cqe;
                 original_done = true;
-            } else if (check(cqe->handle == nullptr && cqe->result == 0,
-                             "real cancel/close acknowledgement")) {
+            } else {
+                if (!check(cqe->handle == nullptr && (cqe->result == 1 || cqe->result == 0),
+                           "real cancel/close acknowledgement")) {
+                    std::cerr << "[T190] unexpected cancel/close result " << cqe->result << '\n';
+                    return;
+                }
                 acknowledgements.push_back(*cqe);
             }
         }
-        if (!check(original_done && acknowledgements.size() == 2, "real three-CQE drain")) { return; }
+        if (!check(original_done && acknowledgements.size() == 2 &&
+                   acknowledgements[0].result != acknowledgements[1].result,
+                   "real drain has one canceled request and a successful close")) { return; }
         const auto deliver_acks = [&] {
             for (const auto& cqe : acknowledgements) {
                 IOUringReactorTestAccess::deliver(reactor, cqe.handle, cqe.result, cqe.flags);

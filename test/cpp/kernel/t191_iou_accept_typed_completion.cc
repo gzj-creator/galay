@@ -71,6 +71,7 @@ public:
     }
     IOUringReactor& reactor() { return m_reactor; }
     void tick() { m_timer_manager.tick(); }
+    void poll_once() { m_reactor.poll(1'000'000, m_wake_coordinator); }
     size_t dispatch() {
         size_t count = 0;
         for (unsigned pass = 0; pass != 8 && m_core.has_pending_work(); ++pass) {
@@ -219,7 +220,11 @@ void submission_boundaries() {
     drained(rejected, controller);
     rejected.m_timer->handle_timeout();
     check(owner.add_close(&controller) == 0, "close after failed submission");
-    const int closed_listener = listener.release(); // Full SQ: add_close owns synchronous close.
+    const int closed_listener = listener.release();
+    const auto close_deadline = std::chrono::steady_clock::now() + 1s;
+    while (!closed(closed_listener) && std::chrono::steady_clock::now() < close_deadline) {
+        owner.poll_once();
+    }
     check(closed(closed_listener), "submission failure close ownership");
     const auto rejected_result = rejected.await_resume();
     check(!rejected_result && IOError::contains(rejected_result.error().code(), kAcceptFailed) &&

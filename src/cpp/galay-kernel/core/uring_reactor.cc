@@ -338,6 +338,8 @@ std::expected<void, IOError> IOUringReactor::start()
     // 零 IPI、任务工作延迟到 poll 时批量执行）；旧内核按能力优雅降级。
     struct io_uring_params params;
     int init_result = -EINVAL;
+    // 关闭文件描述符时需要同时预留撤销和关闭两个 SQE。
+    const int queue_depth = m_queue_depth == 1 ? 2 : m_queue_depth;
     const unsigned flag_candidates[] = {
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
         IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN,
@@ -351,7 +353,7 @@ std::expected<void, IOError> IOUringReactor::start()
     for (unsigned flags : flag_candidates) {
         std::memset(&params, 0, sizeof(params));
         params.flags = flags;
-        init_result = io_uring_queue_init_params(m_queue_depth, &m_ring, &params);
+        init_result = io_uring_queue_init_params(queue_depth, &m_ring, &params);
         if (init_result >= 0) {
             break;
         }
@@ -833,35 +835,39 @@ int IOUringReactor::add_close(IOController* controller) {
         }
     }
 
+    // 同时预留两个 SQE，否则排队的撤销可能在同步关闭或 fd 复用之后才提交。
+    constexpr unsigned kCloseSqeCount = 2;
     int result = 0;
-    struct io_uring_sqe* cancel_sqe = acquire_sqe();
-    if (cancel_sqe) {
+    if (m_ring_initialized && io_uring_sq_space_left(&m_ring) < kCloseSqeCount) {
+        const int submitted = io_uring_submit(&m_ring);
+        if (submitted < 0) { result = submitted; }
+    }
+    if (result == 0 && m_ring_initialized && io_uring_sq_space_left(&m_ring) >= kCloseSqeCount) {
+        // 单生产者已检查空位，内核只会推进 SQ head 并释放更多空位。
+        auto* cancel_sqe = io_uring_get_sqe(&m_ring);
+        auto* close_sqe = io_uring_get_sqe(&m_ring);
         io_uring_prep_cancel_fd(cancel_sqe, fd, IORING_ASYNC_CANCEL_ALL);
         io_uring_sqe_set_data(cancel_sqe, nullptr);
-    } else {
-        detail::store_backend_error(m_last_error_code, kDisconnectError, EAGAIN);
-        result = -EAGAIN;
-    }
-
-    struct io_uring_sqe* close_sqe = io_uring_get_sqe(&m_ring);
-    if (!close_sqe) {
-        if (::close(fd) != 0) { result = -errno; }
-    } else {
         io_uring_prep_close(close_sqe, fd);
         io_uring_sqe_set_data(close_sqe, nullptr);
+    } else {
+        if (m_ring_initialized && result == 0) { result = -EAGAIN; }
+        if (::close(fd) != 0) { result = -errno; }
+        if (result < 0) {
+            detail::store_backend_error(m_last_error_code, kDisconnectError,
+                                        static_cast<uint32_t>(-result));
+        }
     }
 
     controller->m_type = IOEventType::INVALID;
     controller->m_awaitable[IOController::READ] = nullptr;
     controller->m_awaitable[IOController::WRITE] = nullptr;
     controller->invalidate_sqe_requests();
+    controller->m_handle = GHandle::invalid();
 
     if (accept_resume) {
         std::move(*accept_resume).resume();
-        return result; // 恢复回调之后不得访问 controller/awaiter。
     }
-
-    controller->m_handle = GHandle::invalid();
     return result;
 }
 
