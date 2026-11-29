@@ -4,11 +4,14 @@
 #include <galay/cpp/galay-dpdk/tcp/endpoint.h>
 #include "ring_fixture.h"
 
+#include <cerrno>
 #include <cinttypes>
 #include <csignal>
+#include <cstring>
 #include <optional>
 #include <poll.h>
 #include <string_view>
+#include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
@@ -242,6 +245,15 @@ int main(int argc, char** argv) {
     struct sigaction action{};
     action.sa_handler = stop;
     CHECK(sigemptyset(&action.sa_mask) == 0 && sigaction(SIGTERM, &action, nullptr) == 0);
+    const pid_t initial_parent = getppid();
+    if (prctl(PR_SET_PDEATHSIG, SIGTERM) != 0) {
+        const int err = errno;
+        CHECK(std::fprintf(stderr, "prctl(PR_SET_PDEATHSIG) failed: %s\n", std::strerror(err)) >= 0);
+        return 1;
+    }
+    if (getppid() != initial_parent) {
+        stopping = 1;
+    }
     auto config = dpdk::example::ring_eal_config();
     config.arguments.emplace_back("--vdev=net_tap0,iface=galay_tap");
     if (argc == 2) {

@@ -2,14 +2,35 @@
 """Run DPDK/Linux TCP interop and a bounded echo soak in a private network namespace."""
 
 import argparse
+import ctypes
 import filecmp
 import os
 from pathlib import Path
+import signal
 import socket
 import struct
 import subprocess
 import tempfile
 import time
+
+PR_SET_PDEATHSIG = 1
+_LIBC = ctypes.CDLL(None, use_errno=True)
+_PRCTL = getattr(_LIBC, "prctl", None)
+if _PRCTL is not None:
+    _PRCTL.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+    _PRCTL.restype = ctypes.c_int
+
+
+def set_parent_death_signal(parent):
+    if _PRCTL is None:
+        os.write(2, b"prctl(PR_SET_PDEATHSIG) unavailable\n")
+        os._exit(1)
+    if _PRCTL(PR_SET_PDEATHSIG, signal.SIGTERM, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        os.write(2, f"prctl(PR_SET_PDEATHSIG) failed: {os.strerror(err)}\n".encode())
+        os._exit(1)
+    if os.getppid() != parent:
+        os._exit(1)
 
 
 def wait_ready(server, ready):
@@ -82,7 +103,13 @@ def with_tap(args, folder, server_cpu, callback):
     command = ["taskset", "-c", str(server_cpu), args.server]
     if args.pmd:
         command.append(args.pmd)
-    with log_path.open("w") as log, subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT) as server:
+    parent = os.getpid()
+    with log_path.open("w") as log, subprocess.Popen(
+        command,
+        stdout=log,
+        stderr=subprocess.STDOUT,
+        preexec_fn=lambda: set_parent_death_signal(parent),
+    ) as server:
         try:
             wait_ready(server, lambda: "dpdk_tap_ready" in log_path.read_text())
             subprocess.run(["ip", "addr", "add", "192.0.2.20/24", "dev", "galay_tap"], check=True)
@@ -92,7 +119,11 @@ def with_tap(args, folder, server_cpu, callback):
         finally:
             if server.poll() is None:
                 server.terminate()
-            status = server.wait(timeout=5)
+            try:
+                status = server.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                server.kill()
+                status = server.wait(timeout=5)
             print(log_path.read_text().strip(), flush=True)
         if status:
             raise RuntimeError(f"TAP server returned {status}")
