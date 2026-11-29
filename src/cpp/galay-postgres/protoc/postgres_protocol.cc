@@ -326,8 +326,12 @@ PostgresParser::parse_row_description(const char* data, size_t length) const
     return fields;
 }
 
-std::expected<std::vector<std::optional<std::string_view>>, ParseError>
-PostgresParser::parse_data_row_view(const char* data, size_t length) const
+namespace
+{
+
+template <typename Value>
+std::expected<std::vector<std::optional<Value>>, ParseError>
+parse_data_row_values(const char* data, size_t length)
 {
     if (length < 2) {
         return std::unexpected(ParseError::Incomplete);
@@ -341,8 +345,7 @@ PostgresParser::parse_data_row_view(const char* data, size_t length) const
         return std::unexpected(ParseError::Incomplete);
     }
 
-    std::vector<std::optional<std::string_view>> values;
-    values.reserve(count);
+    std::vector<std::optional<Value>> values(count);
     size_t position = 2;
     for (size_t index = 0; index < count; ++index) {
         if (length - position < 4) {
@@ -351,7 +354,6 @@ PostgresParser::parse_data_row_view(const char* data, size_t length) const
         const int32_t value_length = read_signed_int32(data + position);
         position += 4;
         if (value_length == -1) {
-            values.push_back(std::nullopt);
             continue;
         }
         if (value_length < -1) {
@@ -361,7 +363,7 @@ PostgresParser::parse_data_row_view(const char* data, size_t length) const
         if (value_size > length - position) {
             return std::unexpected(ParseError::Incomplete);
         }
-        values.emplace_back(std::string_view(data + position, value_size));
+        values[index].emplace(data + position, value_size);
         position += value_size;
     }
     if (position != length) {
@@ -370,23 +372,22 @@ PostgresParser::parse_data_row_view(const char* data, size_t length) const
     return values;
 }
 
+} // namespace
+
+std::expected<std::vector<std::optional<std::string_view>>, ParseError>
+PostgresParser::parse_data_row_view(const char* data, size_t length) const
+{
+    return parse_data_row_values<std::string_view>(data, length);
+}
+
 std::expected<PostgresRow, ParseError>
 PostgresParser::parse_data_row(const char* data, size_t length) const
 {
-    auto views = parse_data_row_view(data, length);
-    if (!views) {
-        return std::unexpected(views.error());
+    auto values = parse_data_row_values<std::string>(data, length);
+    if (!values) {
+        return std::unexpected(values.error());
     }
-    std::vector<std::optional<std::string>> values;
-    values.reserve(views->size());
-    for (const auto& view : *views) {
-        if (view.has_value()) {
-            values.emplace_back(std::string(view->data(), view->size()));
-        } else {
-            values.push_back(std::nullopt);
-        }
-    }
-    return PostgresRow(std::move(values));
+    return PostgresRow(std::move(*values));
 }
 
 std::expected<CommandCompleteInfo, ParseError>

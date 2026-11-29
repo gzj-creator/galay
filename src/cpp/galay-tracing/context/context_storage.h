@@ -34,6 +34,9 @@ struct CurrentContextState {
  */
 [[nodiscard]] CurrentContextState current_context_state();
 
+/** @brief 获取当前追踪标识作为日志上下文，避免构造含字符串的 TraceContext。 */
+[[nodiscard]] std::optional<LogContext> current_log_context() noexcept;
+
 /**
  * @brief 设置当前线程的上下文状态
  * @param state 要设置的上下文状态

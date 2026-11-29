@@ -253,37 +253,61 @@ void test_rows_and_metadata_parsing()
     require(!columns && columns.error() == ParseError::InvalidLength,
             "RowDescription trailing bytes must fail");
 
+    constexpr std::string_view binary_value("before\0after", 12);
     std::string data_row;
-    write_int16(data_row, 3);
+    write_int16(data_row, 4);
     write_int32(data_row, 5); data_row.append("alpha");
     write_int32(data_row, std::numeric_limits<uint32_t>::max());
     write_int32(data_row, 0);
+    write_int32(data_row, static_cast<uint32_t>(binary_value.size()));
+    data_row.append(binary_value);
     auto row_view = parser.parse_data_row_view(data_row.data(), data_row.size());
-    require(row_view && row_view->size() == 3, "DataRow view parse failed");
+    require(row_view && row_view->size() == 4, "DataRow view parse failed");
     require((*row_view)[0] && *(*row_view)[0] == "alpha", "DataRow value mismatch");
     require((*row_view)[0]->data() == data_row.data() + 6,
             "DataRow view must borrow its packet buffer");
     require(!(*row_view)[1] && (*row_view)[2] && (*row_view)[2]->empty(),
             "DataRow NULL/empty distinction mismatch");
+    require((*row_view)[3] == binary_value, "DataRow view binary value mismatch");
 
     auto row = parser.parse_data_row(data_row.data(), data_row.size());
-    require(row && row->size() == 3 && row->get_string(0) == "alpha",
+    require(row && row->size() == 4 && row->get_string(0) == "alpha",
             "owned DataRow parse mismatch");
+    require(row->is_null(1) && (*row)[2] && (*row)[2]->empty() && (*row)[3] == binary_value,
+            "owned DataRow must preserve NULL, empty and binary values");
     data_row[6] = 'A';
     require((*row_view)[0]->front() == 'A', "DataRow view must remain borrowed");
     require(row->get_string(0) == "alpha", "owned DataRow must not borrow packet storage");
 
+    const auto require_data_row_error = [&parser](std::string_view payload,
+                                                 ParseError error,
+                                                 std::string_view message) {
+        const auto view = parser.parse_data_row_view(payload.data(), payload.size());
+        const auto owned = parser.parse_data_row(payload.data(), payload.size());
+        require(!view && view.error() == error && !owned && owned.error() == error, message);
+    };
     for (size_t length = 0; length < data_row.size(); ++length) {
-        auto partial = parser.parse_data_row_view(data_row.data(), length);
-        require(!partial, "truncated DataRow unexpectedly parsed");
+        require_data_row_error(std::string_view(data_row.data(), length), ParseError::Incomplete,
+                               "truncated DataRow must be incomplete");
     }
 
     std::string invalid_length;
     write_int16(invalid_length, 1);
     write_int32(invalid_length, std::bit_cast<uint32_t>(int32_t{-2}));
-    auto invalid = parser.parse_data_row_view(invalid_length.data(), invalid_length.size());
-    require(!invalid && invalid.error() == ParseError::InvalidLength,
-            "negative DataRow lengths other than -1 must fail");
+    require_data_row_error(invalid_length, ParseError::InvalidLength,
+                           "negative DataRow lengths other than -1 must fail");
+
+    data_row.push_back('\0');
+    require_data_row_error(data_row, ParseError::InvalidLength, "DataRow trailing bytes must fail");
+
+    const std::string empty_row(2, '\0');
+    row_view = parser.parse_data_row_view(empty_row.data(), empty_row.size());
+    row = parser.parse_data_row(empty_row.data(), empty_row.size());
+    require(row_view && row_view->empty() && row && row->empty(), "zero-column DataRow must parse");
+
+    const std::string negative_count(2, '\xff');
+    require_data_row_error(negative_count, ParseError::InvalidLength,
+                           "negative DataRow column count must fail");
 }
 
 void test_completion_and_session_metadata()

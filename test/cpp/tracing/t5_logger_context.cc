@@ -140,6 +140,8 @@ void no_context_logs_still_emit() {
 
 void context_logs_include_trace_and_span_ids() {
     auto context = make_test_context();
+    context.set_trace_flags(0x81);
+    context.set_tracestate("vendor=opaque-tracestate-for-context-logs");
     galay::tracing::set_current_context(context);
 
     galay::tracing::Logger logger;
@@ -153,6 +155,8 @@ void context_logs_include_trace_and_span_ids() {
     assert(sink->records[0].context.has_value());
     assert(sink->records[0].context->trace_id() == context.trace_id());
     assert(sink->records[0].context->span_id() == context.span_id());
+    assert(sink->records[0].context->trace_flags() == context.trace_flags());
+    assert(galay::tracing::current_context() == context);
 
     galay::tracing::clear_current_context();
 }

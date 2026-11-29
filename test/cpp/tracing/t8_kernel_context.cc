@@ -26,6 +26,9 @@ public:
 galay::kernel::Task<void> log_inside_kernel_task(std::optional<galay::tracing::TraceContext> context) {
     assert(!galay::tracing::current_context().has_value());
     galay::tracing::log(context).info("inside kernel task");
+    galay::tracing::set_current_context(std::move(context));
+    co_yield true;
+    GALAY_LOG_INFO("inside active context");
     co_return;
 }
 
@@ -61,7 +64,8 @@ galay::tracing::TraceContext make_test_context() {
     return galay::tracing::TraceContext(
         galay::tracing::TraceId::from_hex("4bf92f3577b34da6a3ce929d0e0e4736"),
         galay::tracing::SpanId::from_hex("00f067aa0ba902b7"),
-        0x01);
+        0x81,
+        "vendor=opaque-tracestate-for-coroutine-context");
 }
 
 void explicit_context_reaches_kernel_task() {
@@ -81,7 +85,8 @@ void explicit_context_reaches_kernel_task() {
         .io_scheduler_count(1)
         .parallel_scheduler_count(1)
         .build();
-    runtime.block_on_io(std::move(task));
+    const auto result = runtime.block_on_io(std::move(task));
+    assert(result.has_value());
 
     galay::tracing::set_default_logger(nullptr);
 
@@ -90,6 +95,11 @@ void explicit_context_reaches_kernel_task() {
     assert(record->context.has_value());
     assert(record->context->trace_id() == context.trace_id());
     assert(record->context->span_id() == context.span_id());
+
+    const auto* active_record = find_record(*sink, "inside active context");
+    assert(active_record != nullptr);
+    assert(active_record->context == record->context);
+    assert(active_record->context->trace_flags() == context.trace_flags());
 }
 
 void explicit_context_survives_yield_without_leaking_to_other_tasks() {

@@ -440,7 +440,7 @@ public:
             level,
             std::format(fmt, std::forward<Args>(args)...),
             source,
-            make_log_context(current_context())));
+            detail::current_log_context()));
     }
 
     /**
@@ -843,7 +843,7 @@ void log_at(SourceLocation source, std::format_string<Args...> fmt, Args&&... ar
         kLevel,
         std::format(fmt, std::forward<Args>(args)...),
         source,
-        make_log_context(current_context())));
+        detail::current_log_context()));
 }
 
 /**

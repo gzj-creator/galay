@@ -55,6 +55,26 @@ CurrentContextState current_context_state() {
     return t_currentContext;
 }
 
+std::optional<LogContext> current_log_context() noexcept {
+    if (galay::kernel::detail::current_task_state() != nullptr) {
+        const auto* state = active_coroutine_state();
+        if (state == nullptr || !state->spanContext.has_value()) {
+            return std::nullopt;
+        }
+        return LogContext(
+            state->spanContext->trace_id(),
+            state->spanContext->span_id(),
+            state->spanContext->trace_flags());
+    }
+    if (!t_currentContext.spanContext.has_value()) {
+        return std::nullopt;
+    }
+    return LogContext(
+        t_currentContext.spanContext->trace_id(),
+        t_currentContext.spanContext->span_id(),
+        t_currentContext.spanContext->trace_flags());
+}
+
 void set_current_context_state(CurrentContextState state) {
     if (!state.spanContext.has_value()) {
         state.tracestate.clear();
