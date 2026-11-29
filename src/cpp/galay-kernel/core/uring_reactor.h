@@ -28,6 +28,7 @@
 
 namespace galay::kernel {
 
+struct AwaitableBase;
 struct IOContextBase;
 
 /**
@@ -270,7 +271,7 @@ private:
     /**
      * @brief 处理 multishot recv CQE 并交付/缓存 ready recv 数据
      * @param controller IO 控制器
-     * @param awaitable 等待体
+     * @param base 等待体
      * @param cqe io_uring 完成队列条目
      * @return 无返回值
      */
