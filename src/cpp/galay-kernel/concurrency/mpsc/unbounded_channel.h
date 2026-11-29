@@ -1680,24 +1680,33 @@ private:
 
     std::optional<T> try_pop_next_value() noexcept
     {
-        if (m_readyHead == nullptr || m_consumerQuotaUsed == 0) {
+        // Mid-quota calls skip the ready stack; before reporting empty, take in
+        // streams activated since the last append and scan once more.
+        bool appended = m_readyHead == nullptr || m_consumerQuotaUsed == 0;
+        if (appended) {
             append_ready_streams();
         }
-        size_t remaining = m_activeStreamCount;
-        while (m_readyHead != nullptr && remaining != 0) {
-            ProducerStream* current = m_readyHead;
-            auto value = try_pop_stream(*current);
-            if (value.has_value()) {
-                ++m_consumerQuotaUsed;
-                if (m_consumerQuotaUsed >= kConsumerQuota) {
-                    rotate_ready_head();
+        while (true) {
+            size_t remaining = m_activeStreamCount;
+            while (m_readyHead != nullptr && remaining != 0) {
+                ProducerStream* current = m_readyHead;
+                auto value = try_pop_stream(*current);
+                if (value.has_value()) {
+                    ++m_consumerQuotaUsed;
+                    if (m_consumerQuotaUsed >= kConsumerQuota) {
+                        rotate_ready_head();
+                    }
+                    return value;
                 }
-                return value;
+                rotate_ready_head();
+                --remaining;
             }
-            rotate_ready_head();
-            --remaining;
+            if (appended || m_readyStack.load(std::memory_order_seq_cst) == nullptr) {
+                return std::nullopt;
+            }
+            append_ready_streams();
+            appended = true;
         }
-        return std::nullopt;
     }
 
     size_t prefetched_count() const noexcept
