@@ -87,7 +87,7 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
         m_pendingTasks.fetch_add(1, std::memory_order_release);
         m_tasks.enqueue(std::move(task));
         m_activeSubmits.fetch_sub(1, std::memory_order_release);
-        m_taskCv.notify_one();
+        notify_parked_worker();
         return {};
     }
 
@@ -112,9 +112,18 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     const bool any_idle = m_idleWorkers.load(std::memory_order_seq_cst) > 0;
     m_activeSubmits.fetch_sub(1, std::memory_order_release);
     if (any_idle) {
-        m_taskCv.notify_one();
+        notify_parked_worker();
     }
     return {};
+}
+
+void BlockingExecutor::notify_parked_worker()
+{
+    // A parking worker checks m_pendingTasks under m_parkMutex and then waits.
+    // Passing through the mutex orders this notify after that check or before
+    // it, so the increment above is either seen or the worker is waiting.
+    { std::lock_guard<std::mutex> lock(m_parkMutex); }
+    m_taskCv.notify_one();
 }
 
 void BlockingExecutor::worker_loop(BlockingTask initial_task)

@@ -214,6 +214,7 @@ public:
 
 private:
     void worker_loop(BlockingTask initial_task);
+    void notify_parked_worker();
     void retire_worker();
     static size_t default_max_workers();
 
