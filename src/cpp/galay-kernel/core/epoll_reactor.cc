@@ -733,12 +733,14 @@ int EpollReactor::add_sequence(IOController* controller) {
     return apply_events(controller, build_events(controller));
 }
 
-int EpollReactor::remove(IOController* controller) {
+int EpollReactor::remove(IOController* controller, IOController::Index slot) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return 0;
     }
-    controller->m_persistent_events = 0;
-    return apply_events(controller, EPOLLET);
+    const uint32_t direction = (slot == IOController::READ) ? EPOLLIN : EPOLLOUT;
+    controller->m_persistent_events &= ~direction;
+    // 超时 awaitable 此时仍在 m_type 中（remove_awaitable 在其后执行），显式清掉该方向位。
+    return apply_events(controller, build_events(controller) & ~direction);
 }
 
 int EpollReactor::process_sequence(IOEventType type, IOController* controller) {

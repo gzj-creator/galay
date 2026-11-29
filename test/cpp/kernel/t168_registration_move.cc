@@ -93,7 +93,7 @@ bool pending_registration_move_can_be_cancelled() {
         passed = false;
     }
     moved->remove_awaitable(RECV);
-    const int remove_result = reactor.remove(moved.get());
+    const int remove_result = reactor.remove(moved.get(), IOController::READ);
     const int flush_result = reactor.flush_pending_changes();
     if (remove_result != 0 || flush_result != 0) {
         std::cerr << "[T168] failed to cancel moved pending registration\n";
@@ -242,7 +242,7 @@ int main() {
 
     IOController* registered_controller = moved ? moved.get() : source.get();
     if (registration_added && registered_controller != nullptr) {
-        if (reactor.remove(registered_controller) != 0) {
+        if (reactor.remove(registered_controller, IOController::READ) != 0) {
             std::cerr << "[T168] reactor remove failed\n";
             passed = false;
         }

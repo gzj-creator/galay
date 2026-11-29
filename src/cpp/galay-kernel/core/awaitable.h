@@ -141,10 +141,26 @@ public:
 
     template <typename D = Derived>
     requires requires(D& value) {
-        { value.m_inner.owns_io_registration() } -> std::convertible_to<bool>;
+        { detail::awaitable_still_owns_io_registration(value.m_inner) } -> std::convertible_to<bool>;
     }
-    bool owns_io_registration() noexcept(noexcept(inner().owns_io_registration())) {
-        return static_cast<bool>(inner().owns_io_registration());
+    bool owns_io_registration() noexcept {
+        return detail::awaitable_still_owns_io_registration(inner());
+    }
+
+    template <typename D = Derived>
+    requires requires(D& value) {
+        { detail::io_registration_controller(value.m_inner) } -> std::convertible_to<IOController*>;
+    }
+    IOController* io_registration_controller() noexcept {
+        return detail::io_registration_controller(inner());
+    }
+
+    template <typename D = Derived>
+    requires requires(D& value) {
+        { detail::owned_io_slot_mask(value.m_inner) } -> std::convertible_to<uint8_t>;
+    }
+    uint8_t owned_io_slot_mask() noexcept {
+        return detail::owned_io_slot_mask(inner());
     }
 
     template <typename TimerT, typename D = Derived>
@@ -220,10 +236,26 @@ public:
 
     template <typename T = InnerT>
     requires requires(T& value) {
-        { value.owns_io_registration() } -> std::convertible_to<bool>;
+        { detail::awaitable_still_owns_io_registration(value) } -> std::convertible_to<bool>;
     }
-    bool owns_io_registration() noexcept(noexcept(m_inner.owns_io_registration())) {
-        return static_cast<bool>(m_inner.owns_io_registration());
+    bool owns_io_registration() noexcept {
+        return detail::awaitable_still_owns_io_registration(m_inner);
+    }
+
+    template <typename T = InnerT>
+    requires requires(T& value) {
+        { detail::io_registration_controller(value) } -> std::convertible_to<IOController*>;
+    }
+    IOController* io_registration_controller() noexcept {
+        return detail::io_registration_controller(m_inner);
+    }
+
+    template <typename T = InnerT>
+    requires requires(T& value) {
+        { detail::owned_io_slot_mask(value) } -> std::convertible_to<uint8_t>;
+    }
+    uint8_t owned_io_slot_mask() noexcept {
+        return detail::owned_io_slot_mask(m_inner);
     }
 
     template <typename TimerT, typename T = InnerT>
@@ -1725,7 +1757,9 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         for (const auto slot : {IOController::READ, IOController::WRITE}) {
             if (m_controller->m_awaitable[slot] == this) {
                 m_controller->m_awaitable[slot] = nullptr;
-                m_controller->advance_sqe_generation(slot);
+                if (slot != IOController::READ || !m_controller->m_recv_multishot_armed) {
+                    m_controller->advance_sqe_generation(slot);
+                }
             }
         }
 #endif
@@ -1749,6 +1783,22 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         // 兜底调用直接返回。
         cancel_bound_timeout_timer();
         release_registered_domain();
+    }
+
+    IOController* io_registration_controller() const noexcept { return m_controller; }
+
+    uint8_t owned_io_slot_mask() const noexcept {
+        if (!m_registered || m_controller == nullptr) {
+            return 0;
+        }
+        uint8_t mask = 0;
+        if (m_controller->m_sequence_owner[IOController::READ] == this) {
+            mask |= static_cast<uint8_t>(1u << IOController::READ);
+        }
+        if (m_controller->m_sequence_owner[IOController::WRITE] == this) {
+            mask |= static_cast<uint8_t>(1u << IOController::WRITE);
+        }
+        return mask;
     }
 
     template <typename Promise>

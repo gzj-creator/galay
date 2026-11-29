@@ -84,7 +84,7 @@ int main() {
     const std::string add_sequence = extract_section(
         reactor,
         "int EpollReactor::add_sequence(IOController* controller)",
-        "int EpollReactor::remove(IOController* controller)");
+        "int EpollReactor::remove(IOController* controller, IOController::Index slot)");
     passed = expect_token(add_sequence,
                          "return arm_persistent_read(controller);",
                          "add_sequence") && passed;
@@ -103,11 +103,15 @@ int main() {
 
     const std::string remove = extract_section(
         reactor,
-        "int EpollReactor::remove(IOController* controller)",
+        "int EpollReactor::remove(IOController* controller, IOController::Index slot)",
         "int EpollReactor::process_sequence");
     passed = expect_token(remove,
-                         "controller->m_persistent_events = 0;",
+                         "controller->m_persistent_events &= ~direction;",
                          "remove") && passed;
+    if (contains(remove, "controller->m_persistent_events = 0;")) {
+        std::cerr << "[T149] remove path must not clear both directions\n";
+        passed = false;
+    }
 
     const std::string close = extract_section(
         reactor,

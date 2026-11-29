@@ -417,7 +417,7 @@
 - 文件 / UDP / 监控 / 零拷贝：`add_file_read(...)`、`add_file_write(...)`、`add_recv_from(...)`、`add_send_to(...)`、`add_file_watch(...)`、`add_send_file(...)`、`add_sequence(...)`
 - 调度：`schedule(...)`、`schedule_deferred(...)`、`schedule_immediately(...)`
 - 任务辅助：`schedule_task(...)`、`schedule_task_deferred(...)`、`schedule_task_immediately(...)`
-- 诊断：`int remove(IOController* controller)`、`std::optional<IOError> last_error() const`
+- 诊断：`int remove(IOController* controller, IOController::Index slot)`（撤销指定槽位的注册）、`std::optional<IOError> last_error() const`
 
 平台边界：
 

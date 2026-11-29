@@ -150,11 +150,12 @@ public:
      */
     int add_sequence(IOController* controller);
     /**
-     * @brief 删除控制器相关的所有 kqueue 注册事件
+     * @brief 撤销指定槽位的 kqueue 注册事件
      * @param controller IO 控制器
+     * @param slot 要撤销的读写槽位
      * @return int 操作结果
      */
-    int remove(IOController* controller);
+    int remove(IOController* controller, IOController::Index slot);
 
     /**
      * @brief 轮询事件并通过 wake coordinator 分发唤醒
@@ -196,6 +197,7 @@ private:
                                bool desired);
     void delete_one_shot_registration(int fd, int16_t filter);
     void discard_pending_changes(IOController* controller);
+    void discard_pending_changes(IOController* controller, int16_t filter);
     int sync_sequence_registration(IOController* controller);
     int apply_sequence_interest(IOController* controller, uint8_t desired_mask);
     RegistrationEntry* registration_entry_for_controller(IOController* controller);

@@ -162,11 +162,12 @@ public:
      */
     int add_sequence(IOController* controller);
     /**
-     * @brief 使控制器关联的未完成请求失效或移除
+     * @brief 撤销指定槽位在内核中的挂起请求
      * @param controller IO 控制器
+     * @param slot 要撤销的读写槽位
      * @return int 操作结果
      */
-    int remove(IOController* controller);
+    int remove(IOController* controller, IOController::Index slot);
     /**
      * @brief owner 停机入口：完成已登记 accept 的逻辑等待；物理 CQE drain 仍由后续门禁负责
      * @return 无返回值
@@ -274,7 +275,7 @@ private:
      * @return 无返回值
      */
     void process_recv_completion(IOController* controller,
-                               RecvAwaitable* awaitable,
+                               AwaitableBase* base,
                                struct io_uring_cqe* cqe);
     /**
      * @brief 解析 multishot recvmsg CQE 并按数据报交付 payload/源地址

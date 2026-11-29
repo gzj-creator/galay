@@ -166,11 +166,14 @@ public:
      */
     int add_sequence(IOController* controller) { return m_reactor.add_sequence(controller); }
     /**
-     * @brief 移除注册；返回后端结果。
+     * @brief 撤销指定槽位的注册；返回后端结果。
      * @param controller IO 控制器
+     * @param slot 要撤销的读写槽位
      * @return int 操作结果
      */
-    int remove(IOController* controller) { return m_reactor.remove(controller); }
+    int remove(IOController* controller, IOController::Index slot) {
+        return m_reactor.remove(controller, slot);
+    }
 
     /**
      * @brief 内部后端最近一次错误；无错误时为空。

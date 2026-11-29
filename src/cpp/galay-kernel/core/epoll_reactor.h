@@ -179,11 +179,12 @@ public:
      */
     int add_sequence(IOController* controller);
     /**
-     * @brief 删除控制器相关的所有 epoll 注册事件
+     * @brief 撤销指定槽位的 epoll 注册事件
      * @param controller IO 控制器
+     * @param slot 要撤销的读写槽位
      * @return int 操作结果
      */
-    int remove(IOController* controller);
+    int remove(IOController* controller, IOController::Index slot);
     /**
      * @brief 把本地 pending 注册/反注册请求批量提交到内核
      * @return int 操作结果

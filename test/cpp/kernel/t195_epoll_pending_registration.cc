@@ -90,7 +90,7 @@ void retired_registration_can_be_queued_again(EpollReactor& reactor)
 
     require(reactor.add_file_write(&first) == 0 && reactor.flush_pending_changes() == 0,
             "register initial write interest");
-    require(reactor.remove(&first) == 0 && reactor.flush_pending_changes() == 0,
+    require(reactor.remove(&first, IOController::WRITE) == 0 && reactor.flush_pending_changes() == 0,
             "retire initial registration");
     require(first.m_registration_owner_slot == nullptr && first.m_registered_events == 0,
             "initial registration is retired");
@@ -101,7 +101,8 @@ void retired_registration_can_be_queued_again(EpollReactor& reactor)
     require(reactor.flush_pending_changes() == 0, "flush both read interests");
     check_read_registration(reactor, first, first_pair);
     check_read_registration(reactor, second, second_pair);
-    require(reactor.remove(&first) == 0 && reactor.remove(&second) == 0 &&
+    require(reactor.remove(&first, IOController::READ) == 0 &&
+                reactor.remove(&second, IOController::READ) == 0 &&
                 reactor.flush_pending_changes() == 0, "remove read interests");
 }
 
@@ -123,7 +124,8 @@ void destroyed_pending_controller_leaves_no_index(EpollReactor& reactor)
                 reactor.flush_pending_changes() == 0, "register after controller address reuse");
     check_read_registration(reactor, *first, first_pair);
     check_read_registration(reactor, second, second_pair);
-    require(reactor.remove(&*first) == 0 && reactor.remove(&second) == 0 &&
+    require(reactor.remove(&*first, IOController::READ) == 0 &&
+                reactor.remove(&second, IOController::READ) == 0 &&
                 reactor.flush_pending_changes() == 0, "remove recreated read interests");
 }
 
@@ -135,13 +137,14 @@ void cancelled_middle_change_keeps_swapped_index(EpollReactor& reactor)
     IOController last(GHandle{.fd = pairs[2].fds[0]});
     require(reactor.add_file_read(&first) == 0 && reactor.add_file_read(&middle) == 0 &&
                 reactor.add_file_read(&last) == 0, "queue three changes");
-    require(reactor.remove(&middle) == 0 && reactor.remove(&last) == 0,
+    require(reactor.remove(&middle, IOController::READ) == 0 &&
+                reactor.remove(&last, IOController::READ) == 0,
             "cancel middle and swapped changes");
     require(reactor.flush_pending_changes() == 0, "flush surviving change");
     require(middle.m_registered_events == 0 && last.m_registered_events == 0,
             "cancelled changes stay unregistered");
     check_read_registration(reactor, first, pairs[0]);
-    require(reactor.remove(&first) == 0 && reactor.flush_pending_changes() == 0,
+    require(reactor.remove(&first, IOController::READ) == 0 && reactor.flush_pending_changes() == 0,
             "remove surviving read interest");
 }
 
@@ -178,7 +181,7 @@ void existing_entry_survives_merged_and_cancelled_changes(EpollReactor& reactor)
                 *owner_slot == &controller,
             "requeued registration uses the same owner slot");
     check_read_registration(reactor, controller, pair);
-    require(reactor.remove(&controller) == 0 && reactor.flush_pending_changes() == 0,
+    require(reactor.remove(&controller, IOController::READ) == 0 && reactor.flush_pending_changes() == 0,
             "remove reused registration");
     require(controller.m_registration_owner_slot == nullptr &&
                 EpollReactorTestAccess::pending_count(reactor) == 0 &&

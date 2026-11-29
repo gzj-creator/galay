@@ -244,6 +244,23 @@ void KqueueReactor::discard_pending_changes(IOController* controller) {
     }
 }
 
+void KqueueReactor::discard_pending_changes(IOController* controller, int16_t filter) {
+    if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
+        return;
+    }
+
+    const uintptr_t fd = static_cast<uintptr_t>(controller->m_handle.fd);
+    size_t index = 0;
+    while (index < m_pending_changes.size()) {
+        if (m_pending_changes[index].ident == fd && m_pending_changes[index].filter == filter) {
+            const auto next = m_pending_changes.erase(m_pending_changes.begin() + index);
+            index = static_cast<size_t>(next - m_pending_changes.begin());
+            continue;
+        }
+        ++index;
+    }
+}
+
 int KqueueReactor::add_accept(IOController* controller) {
     auto* awaitable = controller->get_awaitable<AcceptAwaitable>();
     if (awaitable == nullptr) return -1;
@@ -502,30 +519,30 @@ int KqueueReactor::add_sequence(IOController* controller) {
     return sync_sequence_registration(controller);
 }
 
-int KqueueReactor::remove(IOController* controller) {
+int KqueueReactor::remove(IOController* controller, IOController::Index slot) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return 0;
     }
     const int fd = controller->m_handle.fd;
-    discard_pending_changes(controller);
-    retire_registration_entry(controller);
+    const int16_t filter = (slot == IOController::READ) ? EVFILT_READ : EVFILT_WRITE;
+    discard_pending_changes(controller, filter);
+    const uint8_t slot_bit = detail::sequence_slot_mask(slot);
     const uint8_t armed_mask = static_cast<uint8_t>(
         controller->m_simple_armed_mask |
         controller->m_sequence_armed_mask |
         simple_event_mask(controller->m_type));
-    struct kevent evs[3];
+    struct kevent evs[2];
     int ev_count = 0;
-    if (sequence_mask_uses_slot(armed_mask, IOController::READ)) {
-        EV_SET(&evs[ev_count++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    if ((armed_mask & slot_bit) != 0) {
+        EV_SET(&evs[ev_count++], fd, filter, EV_DELETE, 0, 0, nullptr);
     }
-    if (sequence_mask_uses_slot(armed_mask, IOController::WRITE)) {
-        EV_SET(&evs[ev_count++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-    }
-    if ((static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0) {
+    if (slot == IOController::READ &&
+        (static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0) {
+        discard_pending_changes(controller, EVFILT_VNODE);
         EV_SET(&evs[ev_count++], fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
     }
-    controller->m_simple_armed_mask = 0;
-    controller->m_sequence_armed_mask = 0;
+    controller->m_simple_armed_mask &= static_cast<uint8_t>(~slot_bit);
+    controller->m_sequence_armed_mask &= static_cast<uint8_t>(~slot_bit);
     if (ev_count == 0) {
         return 0;
     }

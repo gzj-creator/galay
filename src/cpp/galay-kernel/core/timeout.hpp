@@ -148,7 +148,60 @@ private:
     std::atomic<State> m_state{State::kArming};
 };
 
-int remove_timed_out_io_registration(Scheduler* scheduler, IOController* controller) noexcept;
+std::expected<void, IOError> remove_timed_out_io_registration(
+    Scheduler* scheduler, IOController* controller, uint8_t slot_mask) noexcept;
+
+template <typename Awaitable>
+IOController* io_registration_controller(Awaitable& awaitable) noexcept
+{
+    if constexpr (requires(Awaitable& value) {
+        { value.io_registration_controller() } -> std::convertible_to<IOController*>;
+    }) {
+        return awaitable.io_registration_controller();
+    } else if constexpr (requires(Awaitable& value) {
+        { value.m_controller } -> std::convertible_to<IOController*>;
+    }) {
+        return awaitable.m_controller;
+    } else {
+        return nullptr;
+    }
+}
+
+template <typename Awaitable>
+uint8_t owned_io_slot_mask(Awaitable& awaitable) noexcept
+{
+    if constexpr (requires(Awaitable& value) {
+        { value.owned_io_slot_mask() } -> std::convertible_to<uint8_t>;
+    }) {
+        return static_cast<uint8_t>(awaitable.owned_io_slot_mask());
+    } else if constexpr (requires(Awaitable& value) {
+        { value.m_controller } -> std::convertible_to<IOController*>;
+    }) {
+        auto* controller = awaitable.m_controller;
+        if (controller == nullptr) {
+            return 0;
+        }
+        uint8_t mask = 0;
+        const void* self = static_cast<const void*>(&awaitable);
+        if constexpr (requires(Awaitable& value) { value.m_registered; }) {
+            if (controller->m_sequence_owner[IOController::READ] == self) {
+                mask |= static_cast<uint8_t>(1u << IOController::READ);
+            }
+            if (controller->m_sequence_owner[IOController::WRITE] == self) {
+                mask |= static_cast<uint8_t>(1u << IOController::WRITE);
+            }
+        }
+        if (controller->m_awaitable[IOController::READ] == self) {
+            mask |= static_cast<uint8_t>(1u << IOController::READ);
+        }
+        if (controller->m_awaitable[IOController::WRITE] == self) {
+            mask |= static_cast<uint8_t>(1u << IOController::WRITE);
+        }
+        return mask;
+    } else {
+        return 0;
+    }
+}
 
 template <typename Awaitable>
 bool awaitable_still_owns_io_registration(Awaitable& awaitable) noexcept
@@ -917,13 +970,7 @@ struct WithTimeout {
                 if (!check_owns_io_registration()) {
                     return m_inner.await_resume();
                 }
-                if constexpr (requires(Awaitable& awaitable) {
-                    awaitable.m_controller;
-                }) {
-                    const int removed_registration =
-                        detail::remove_timed_out_io_registration(m_scheduler, m_inner.m_controller);
-                    (void)removed_registration;
-                }
+                remove_timed_out_registration(m_scheduler);
                 inject_timeout_result();
             }
             return m_inner.await_resume();
@@ -941,13 +988,7 @@ struct WithTimeout {
                 timer->cancel();
                 return m_inner.await_resume();
             }
-            if constexpr (requires(Awaitable& awaitable) {
-                awaitable.m_controller;
-            }) {
-                const bool removed_registration =
-                    detail::remove_timed_out_io_registration(m_scheduler, m_inner.m_controller);
-                (void)removed_registration;
-            }
+            remove_timed_out_registration(m_scheduler);
             inject_timeout_result();
             timer->cancel();
         } else {
@@ -974,7 +1015,32 @@ struct WithTimeout {
      */
     void mark_timeout() { inject_timeout_result(); }
 
+    bool owns_io_registration() noexcept { return check_owns_io_registration(); }
+    IOController* io_registration_controller() noexcept {
+        return detail::io_registration_controller(m_inner);
+    }
+    uint8_t owned_io_slot_mask() noexcept {
+        return detail::owned_io_slot_mask(m_inner);
+    }
+
 private:
+    void remove_timed_out_registration(Scheduler* scheduler) noexcept
+    {
+        auto* controller = detail::io_registration_controller(m_inner);
+        if (controller == nullptr) {
+            return;
+        }
+        const uint8_t slot_mask = detail::owned_io_slot_mask(m_inner);
+        if (slot_mask == 0) {
+            return;
+        }
+        const auto removed =
+            detail::remove_timed_out_io_registration(scheduler, controller, slot_mask);
+        if (!removed) {
+            // 后端已把失败原因写入 last_error()；操作确实已超时，结果仍为 kTimeout。
+        }
+    }
+
     bool check_owns_io_registration() noexcept
     {
         if constexpr (requires(Awaitable& awaitable) {
@@ -1011,9 +1077,7 @@ private:
                 m_inner.cancel_bound_timeout_timer();
                 m_inline_timer.cancel_on_owner();
                 if (check_owns_io_registration()) {
-                    if constexpr (requires(Awaitable& awaitable) { awaitable.m_controller; }) {
-                        (void)detail::remove_timed_out_io_registration(scheduler, m_inner.m_controller);
-                    }
+                    remove_timed_out_registration(scheduler);
                     inject_timeout_result();
                 }
                 return false;

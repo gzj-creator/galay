@@ -79,12 +79,26 @@ int register_io_scheduler_close(Scheduler* scheduler,
     return static_cast<IOSchedulerBackend*>(scheduler)->add_close(controller);
 }
 
-int remove_timed_out_io_registration(Scheduler* scheduler, IOController* controller) noexcept
+std::expected<void, IOError> remove_timed_out_io_registration(
+    Scheduler* scheduler, IOController* controller, uint8_t slot_mask) noexcept
 {
-    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
-        return 0;
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler ||
+        controller == nullptr || slot_mask == 0) {
+        return {};
     }
-    return static_cast<IOSchedulerBackend*>(scheduler)->remove(controller);
+    auto* io_scheduler = static_cast<IOSchedulerBackend*>(scheduler);
+    std::expected<void, IOError> first_result{};
+    for (const auto slot : {IOController::READ, IOController::WRITE}) {
+        if ((slot_mask & static_cast<uint8_t>(1u << static_cast<uint8_t>(slot))) == 0) {
+            continue;
+        }
+        const int rc = io_scheduler->remove(controller, slot);
+        if (rc < 0 && first_result.has_value()) {
+            first_result = std::unexpected(
+                IOError(kNotReady, static_cast<uint32_t>(-rc)));
+        }
+    }
+    return first_result;
 }
 
 } // namespace detail

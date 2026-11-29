@@ -28,6 +28,7 @@
 #include <memory>
 #include <new>
 #include <optional>
+#include <sys/uio.h>
 #include <utility>
 #include <vector>
 #endif
@@ -293,6 +294,8 @@ private:
 
 } // namespace detail
 
+struct SqeRequestHandle;
+
 /**
  * @brief SQE 标签，生命周期与 IOController 绑定
  * @details 用作 io_uring sqe 的 user_data，避免超时销毁 awaitable 后 CQE 解引用野指针
@@ -310,6 +313,7 @@ struct SqeState {
     std::atomic<IOController*> owner;  ///< 当前拥有该 SQE 槽位的 IOController
     const uint8_t slot;  ///< READ/WRITE 槽位编号
     std::atomic<uint64_t> generation{1};  ///< 每次重绑或失效时递增，用于过滤过期 CQE
+    SqeRequestHandle* in_flight_request = nullptr;  ///< 槽位当前在内核中的一次性请求（仅 owner 线程访问）
 };
 
 /**
@@ -406,6 +410,9 @@ struct SqeHandleArena {
     void recycle(SqeRequestHandle* handle) noexcept {
         if (handle == nullptr) {
             return;
+        }
+        if (m_state.in_flight_request == handle) {
+            m_state.in_flight_request = nullptr;
         }
         handle->state = nullptr;
         handle->arena.reset();
@@ -892,6 +899,87 @@ struct IOController {
     }
 
     /**
+     * @brief 尝试把 ready recv queue 中的字节按 iovec 顺序交付给 readv / 状态机读
+     * @param iovecs 目标 iovec 数组
+     * @param iov_count iovec 数量
+     * @param result 输出读取字节数、kDisconnectError（EOF）或 IOError
+     * @return true 表示已消费数据/EOF/错误；false 表示队列为空
+     */
+    bool try_consume_ready_readv(const struct iovec* iovecs,
+                                 size_t iov_count,
+                                 std::expected<size_t, IOError>& result) {
+        if (m_ready_recvs.empty()) {
+            return false;
+        }
+
+        size_t total_capacity = 0;
+        for (size_t i = 0; i < iov_count; ++i) {
+            total_capacity += iovecs[i].iov_len;
+        }
+
+        size_t total_bytes = 0;
+        size_t iov_index = 0;
+        size_t iov_offset = 0;
+        while (!m_ready_recvs.empty()) {
+            auto& chunk = m_ready_recvs.front();
+            if (chunk.kind == ReadyRecvChunk::Kind::Error ||
+                chunk.kind == ReadyRecvChunk::Kind::Eof) {
+                if (total_bytes == 0) {
+                    result = chunk.kind == ReadyRecvChunk::Kind::Eof
+                        ? std::unexpected(IOError(kDisconnectError, 0))
+                        : chunk.result;
+                    chunk.release();
+                    m_ready_recvs.pop_front();
+                } else {
+                    result = total_bytes;
+                }
+                return true;
+            }
+
+            if (total_bytes >= total_capacity) {
+                break;
+            }
+
+            while (chunk.length > 0 && iov_index < iov_count) {
+                const size_t iov_rem = iovecs[iov_index].iov_len - iov_offset;
+                if (iov_rem == 0) {
+                    ++iov_index;
+                    iov_offset = 0;
+                    continue;
+                }
+                const size_t bytes = std::min(chunk.length, iov_rem);
+                std::memcpy(static_cast<char*>(iovecs[iov_index].iov_base) + iov_offset,
+                            chunk.data + chunk.offset,
+                            bytes);
+                chunk.offset += bytes;
+                chunk.length -= bytes;
+                iov_offset += bytes;
+                total_bytes += bytes;
+                if (iov_offset == iovecs[iov_index].iov_len) {
+                    ++iov_index;
+                    iov_offset = 0;
+                }
+            }
+
+            if (chunk.length == 0) {
+                chunk.release();
+                m_ready_recvs.pop_front();
+                if (total_bytes >= total_capacity) {
+                    break;
+                }
+                continue;
+            }
+
+            if (total_bytes >= total_capacity) {
+                break;
+            }
+        }
+
+        result = total_bytes;
+        return true;
+    }
+
+    /**
      * @brief 清理 controller 内缓存但尚未交付的 recv 片段
      * @return 无返回值
      */
@@ -1160,6 +1248,17 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
 #endif
         break;
     case IOEventType::READV:
+        m_type = static_cast<IOEventType>(
+            (static_cast<uint32_t>(m_type) & ~kReadSlotMask) |
+            static_cast<uint32_t>(type));
+        m_awaitable[READ] = awaitable;
+#ifdef USE_IOURING
+        if (!m_recv_multishot_armed) {
+            advance_sqe_generation(READ);
+        }
+        m_recv_result_assigned = false;
+#endif
+        break;
     case IOEventType::FILEREAD:
     case IOEventType::FILEWATCH:
         m_type = static_cast<IOEventType>(
@@ -1192,7 +1291,9 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
         m_type |= type;
 #ifdef USE_IOURING
         m_awaitable[READ] = awaitable;
-        advance_sqe_generation(READ);
+        if (!m_recv_multishot_armed) {
+            advance_sqe_generation(READ);
+        }
 #endif
         break;
     case IOEventType::SEND:
@@ -1225,6 +1326,14 @@ inline void IOController::remove_awaitable(IOEventType type) {
 #endif
         break;
     case IOEventType::READV:
+        m_awaitable[READ] = nullptr;
+#ifdef USE_IOURING
+        if (!m_recv_multishot_armed) {
+            advance_sqe_generation(READ);
+        }
+        m_recv_result_assigned = false;
+#endif
+        break;
     case IOEventType::FILEREAD:
     case IOEventType::FILEWATCH:
         m_awaitable[READ] = nullptr;
@@ -1247,7 +1356,9 @@ inline void IOController::remove_awaitable(IOEventType type) {
     case IOEventType::SEQUENCE:
 #ifdef USE_IOURING
         m_awaitable[READ] = nullptr;
-        advance_sqe_generation(READ);
+        if (!m_recv_multishot_armed) {
+            advance_sqe_generation(READ);
+        }
 #endif
         break;
     case IOEventType::SEND:
