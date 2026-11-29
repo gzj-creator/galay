@@ -9,7 +9,7 @@
  */
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/common/timer_manager.hpp>
-#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-kernel/core/io_scheduler.hpp>
 
 #include <algorithm>
 #include <atomic>

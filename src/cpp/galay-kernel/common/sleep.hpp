@@ -26,7 +26,7 @@
 #include <utility>
 #include <vector>
 #include "concepts.h"
-#include "../core/scheduler.hpp"
+#include "../core/scheduler_dispatch.hpp"
 #include "../core/waker.h"
 #include "../core/timer_scheduler.h"
 
