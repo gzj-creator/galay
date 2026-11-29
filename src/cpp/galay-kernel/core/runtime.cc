@@ -45,6 +45,11 @@ std::expected<void, RuntimeError> Runtime::start()
         return {};
     }
 
+    if (m_config.io_timer_tick_ns == 0) {
+        m_running.store(false, std::memory_order_release);
+        return std::unexpected(RuntimeError(RuntimeErrorCode::kInvalidConfig));
+    }
+
     if (m_io_schedulers.empty() && m_parallel_schedulers.empty()) {
         create_default_schedulers();
     }
@@ -222,7 +227,10 @@ void Runtime::create_default_schedulers()
         : m_config.parallel_scheduler_count;
 
     for (size_t i = 0; i < ioCount; ++i) {
-        m_io_schedulers.push_back(std::make_unique<DefaultIOScheduler>());
+        auto scheduler = std::make_unique<DefaultIOScheduler>();
+        // 替换只能在启动前进行；调度器创建后、首次 start 前完成。
+        scheduler->replace_timer_manager(TimingWheelTimerManager(m_config.io_timer_tick_ns));
+        m_io_schedulers.push_back(std::move(scheduler));
     }
     for (size_t i = 0; i < parallelCount; ++i) {
         m_parallel_schedulers.push_back(std::make_unique<ParallelScheduler>());

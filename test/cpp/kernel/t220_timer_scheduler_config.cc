@@ -62,7 +62,7 @@ void check_cpu_candidates()
     const Cpus avoid_three{3};
     const Cpus avoid_low{0, 1};
 
-    TimerSchedulerConfig fixed{.mode = TimerSchedulerMode::kBusyPoll, .cpu = 3};
+    TimerSchedulerConfig fixed{.mode = TimerSchedulerMode::kBusyPoll, .cpu_policy = TimerSchedulerCpuPolicy::kBind, .cpu = 3};
     auto result = detail::timer_cpu_candidates(fixed, isolated, unreadable, none);
     check(result && *result == Cpus{3}, "fixed isolated cpu is the only candidate");
     check(failed_with(detail::timer_cpu_candidates(fixed, isolated, unreadable, avoid_three),
@@ -147,6 +147,21 @@ void check_invalid_configs(TimerScheduler& timers)
     check(failed_with(timers.start(TimerSchedulerConfig{.clock_source = TimerClockSource::kCpuCounter}),
                       TimerSchedulerErrorCode::kInvalidConfig),
           "blocking mode with the cpu counter is invalid");
+    check(failed_with(timers.start(TimerSchedulerConfig{.mode = TimerSchedulerMode::kBusyPoll,
+                                                        .cpu_policy = TimerSchedulerCpuPolicy::kUnbound,
+                                                        .cpu = 0}),
+                      TimerSchedulerErrorCode::kInvalidConfig),
+          "unbound busy poll with a cpu is invalid");
+    check(failed_with(timers.start(TimerSchedulerConfig{.mode = TimerSchedulerMode::kBusyPoll,
+                                                        .cpu_policy = TimerSchedulerCpuPolicy::kBind}),
+                      TimerSchedulerErrorCode::kInvalidConfig),
+          "bind policy without a cpu is invalid");
+    check(failed_with(timers.start(TimerSchedulerConfig{.timer_slack_ns = 0}),
+                      TimerSchedulerErrorCode::kInvalidConfig),
+          "zero timer slack is invalid");
+    check(failed_with(timers.start(TimerSchedulerConfig{.timer_slack_ns = 2'000'000'000ULL}),
+                      TimerSchedulerErrorCode::kInvalidConfig),
+          "timer slack above one second is invalid");
     check(failed_with(timers.start(TimerSchedulerConfig{.cpu = 0}), TimerSchedulerErrorCode::kInvalidConfig),
           "blocking mode with a cpu is invalid");
     check(!timers.is_running(), "a failed start does not leave the scheduler running");
@@ -216,8 +231,9 @@ void check_busy_poll(TimerScheduler& timers)
         return;
     }
     const unsigned cpu = allowed->back();
-    const TimerSchedulerConfig fixed{
-        .mode = TimerSchedulerMode::kBusyPoll, .cpu = cpu, .require_isolated_cpu = false};
+    const TimerSchedulerConfig fixed{.mode = TimerSchedulerMode::kBusyPoll,
+                                     .cpu_policy = TimerSchedulerCpuPolicy::kBind,
+                                     .cpu = cpu, .require_isolated_cpu = false};
 
     check(failed_with(timers.start(fixed, std::span<const unsigned>(&cpu, 1)), TimerSchedulerErrorCode::kCpuBusy),
           "fixed cpu used by the caller's schedulers is busy");
@@ -264,7 +280,8 @@ void check_busy_poll(TimerScheduler& timers)
                       TimerSchedulerErrorCode::kCpuBindFailed),
           "busy poll auto selection needs cpu binding");
     check(failed_with(timers.start(TimerSchedulerConfig{
-                          .mode = TimerSchedulerMode::kBusyPoll, .cpu = 0, .require_isolated_cpu = false}),
+                          .mode = TimerSchedulerMode::kBusyPoll, .cpu_policy = TimerSchedulerCpuPolicy::kBind,
+                          .cpu = 0, .require_isolated_cpu = false}),
                       TimerSchedulerErrorCode::kCpuBindFailed),
           "busy poll on a fixed cpu needs cpu binding");
 #endif
@@ -275,6 +292,24 @@ Task<bool> sleep_briefly()
 {
     co_await sleep(2ms);
     co_return true;
+}
+
+/** IO 时间轮 tick 由 RuntimeBuilder::io_timer_tick 设置：0 被拒绝，1µs 能正常启动并 sleep。 */
+void check_io_timer_tick()
+{
+    Runtime zero = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0)
+                       .io_timer_tick(0ns).build();
+    const auto rejected = zero.start();
+    check(!rejected && rejected.error().code() == RuntimeErrorCode::kInvalidConfig,
+          "zero io timer tick is rejected");
+    zero.stop();
+
+    Runtime fine = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0)
+                       .io_timer_tick(1us).build();
+    check(fine.start().has_value(), "1us io timer tick starts");
+    const auto slept = fine.block_on_io(sleep_briefly());
+    check(slept && *slept, "io sleep works with a 1us tick");
+    fine.stop();
 }
 
 void check_runtime_plumbing()
@@ -314,6 +349,50 @@ void check_runtime_plumbing()
 
 } // namespace
 
+/** timer slack 是可调接口：Linux 接受并启动，其他平台返回 kTimerSlackUnavailable。 */
+void check_timer_slack(TimerScheduler& timers)
+{
+    const auto started = timers.start(TimerSchedulerConfig{.timer_slack_ns = 1});
+#if defined(__linux__)
+    check(started.has_value(), "linux accepts a timer slack");
+    if (started) {
+        fires_on_time(timers, "callback timer fires on time with a custom slack");
+        timers.stop();
+    }
+#else
+    check(failed_with(started, TimerSchedulerErrorCode::kTimerSlackUnavailable),
+          "timer slack is unavailable on this platform");
+#endif
+    check(!timers.is_running(), "timer slack check leaves the scheduler stopped");
+}
+
+/** 不绑核的忙轮询在所有平台都能启动（macOS 上也是），不认领核，线程由内核调度。 */
+void check_unbound_busy_poll(TimerScheduler& timers)
+{
+    const TimerSchedulerConfig unbound{
+        .mode = TimerSchedulerMode::kBusyPoll, .cpu_policy = TimerSchedulerCpuPolicy::kUnbound};
+    const auto started = timers.start(unbound);
+    check(started.has_value(), "unbound busy poll starts on every platform");
+    if (!started) {
+        return;
+    }
+    check(!timers.bound_cpu(), "unbound busy poll reports no bound cpu");
+    fires_on_time(timers, "unbound busy poll fires a callback timer on time");
+    timers.stop();
+    check(!timers.is_running(), "unbound busy poll stops");
+
+    TimerSchedulerConfig counter = unbound;
+    counter.clock_source = TimerClockSource::kCpuCounter;
+    const auto counted = timers.start(counter);
+    if (counted) {
+        fires_on_time(timers, "unbound busy poll with the cpu counter fires on time");
+        timers.stop();
+    } else {
+        check(failed_with(counted, TimerSchedulerErrorCode::kClockUnavailable),
+              "unbound cpu counter failure is kClockUnavailable");
+    }
+}
+
 int main()
 {
     TimerScheduler& timers = *TimerScheduler::get_instance();
@@ -323,6 +402,9 @@ int main()
     check_invalid_configs(timers);
     check_config_conflict(timers);
     check_busy_poll(timers);
+    check_unbound_busy_poll(timers);
+    check_timer_slack(timers);
+    check_io_timer_tick();
     check_runtime_plumbing();
     if (!g_ok) {
         return 1;

@@ -363,6 +363,7 @@
 - `bool custom_affinity(std::vector<uint32_t> io_cpus, std::vector<uint32_t> parallel_cpus)`
 - `RuntimeBuilder& apply_affinity(const RuntimeAffinityConfig& aff)`
 - `RuntimeBuilder& timer_scheduler(const TimerSchedulerConfig& config)`
+- `RuntimeBuilder& io_timer_tick(std::chrono::nanoseconds tick)`：IO 调度器本地时间轮的 tick，纳秒或微秒，如 `1us`；默认 `GALAY_KERNEL_TIMER_WHEEL_TICK_NS`（1µs）
 - `Runtime build() const`
 - `RuntimeConfig build_config() const`
 
@@ -607,20 +608,24 @@ builder iovec 公开面：
 | `mode` | `TimerSchedulerMode::kBlocking` | `kBusyPoll` 独占一个核忙轮询 |
 | `clock_source` | `TimerClockSource::kSteady` | 只用于忙轮询；`kCpuCounter` 读 x86 TSC 或 AArch64 CNTVCT_EL0 |
 | `tick_ns` | `GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS`（1µs） | 必须大于 0 |
+| `cpu_policy` | `TimerSchedulerCpuPolicy::kAuto` | 忙轮询的绑核方式：`kBind` 绑定 `cpu` 指定的核；`kAuto` 自动绑核；`kUnbound` 不绑核。阻塞模式下不生效 |
+| `cpu` | 空 | `kBind` 必填，其他方式必须为空 |
 | `cpu` | 空 | 忙轮询独占的核；为空时自动选择 |
-| `require_isolated_cpu` | `true` | 忙轮询的核必须在 isolcpus 列表中 |
+| `require_isolated_cpu` | `true` | `kBind` 与 `kAuto` 时候选核必须在 isolcpus 列表中；`kUnbound` 忽略 |
+| `timer_slack_ns` | 空 | 定时器线程的 timer slack（纳秒，1 到 1e9），仅 Linux；空为内核默认（50µs） |
 
 `TimerSchedulerErrorCode`：
 
 | 值 | 含义 |
 |---|---|
 | `kConfigConflict` | 已按另一份配置运行 |
-| `kInvalidConfig` | tick 为 0，或阻塞模式下设置了 `kCpuCounter` / `cpu` |
+| `kInvalidConfig` | tick 为 0；`kBind` 没有给出 `cpu`，或 `kAuto` / `kUnbound` 给出了 `cpu`；阻塞模式下设置了 `kCpuCounter` 或 `kBind`；timer slack 超出范围 |
 | `kClockUnavailable` | CPU 计数器不可用：平台不支持、无用户态读取权限，或 x86 不具备 invariant TSC |
 | `kCpuNotIsolated` | 指定的核不在 isolcpus 列表中 |
 | `kCpuBusy` | 指定的核已被进程内其他组件认领（`utils::CPU::try_claim`），或在 `avoid_cpus` 中 |
 | `kNoCpuAvailable` | 自动选择时没有可认领的候选核 |
-| `kCpuBindFailed` | 读取 CPU 拓扑或绑核失败；macOS 不支持绑核，忙轮询在 macOS 上总是返回这个错误 |
+| `kCpuBindFailed` | 读取 CPU 拓扑或绑核失败；macOS 不支持绑核，`kBind` / `kAuto` 在 macOS 上返回这个错误，`kUnbound` 可用 |
+| `kTimerSlackUnavailable` | 无法设置定时器线程的 timer slack：非 Linux 平台，或内核拒绝 |
 
 `TimerSchedulerError::system_code()` 给出触发错误的 errno，没有时为 0。
 

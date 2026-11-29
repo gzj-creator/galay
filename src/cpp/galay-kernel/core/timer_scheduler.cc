@@ -18,6 +18,13 @@
 #include <limits>
 #include <utility>
 
+#include <cerrno>
+#include <optional>
+
+#if defined(__linux__)
+#include <sys/prctl.h>
+#endif
+
 namespace galay::kernel
 {
 
@@ -32,11 +39,17 @@ timer_cpu_candidates(const TimerSchedulerConfig& config,
     const auto avoided = [avoid](unsigned cpu) {
         return std::find(avoid.begin(), avoid.end(), cpu) != avoid.end();
     };
+    if (config.cpu_policy == TimerSchedulerCpuPolicy::kUnbound) {
+        return std::vector<unsigned>{};  // 不绑核：没有候选核。
+    }
     if (config.require_isolated_cpu && !isolated) {
         return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBindFailed,
                                                    isolated.error().value()));
     }
-    if (config.cpu) {
+    if (config.cpu_policy == TimerSchedulerCpuPolicy::kBind) {
+        if (!config.cpu) {
+            return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kInvalidConfig));
+        }
         const unsigned cpu = *config.cpu;
         if (avoided(cpu)) {
             return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBusy));
@@ -70,8 +83,33 @@ timer_cpu_candidates(const TimerSchedulerConfig& config,
 
 namespace {
 
+/** timer slack 的上限（1 秒）；超过它的值没有调优意义，按配置错误拒绝。 */
+constexpr uint64_t kMaxTimerSlackNs = 1'000'000'000ULL;
+
 /**
- * @brief 为忙轮询线程认领并绑定一个核
+ * @brief 按配置设置调用线程的 timer slack
+ * @param slack_ns 配置值；为空时不做任何修改，保持内核默认
+ * @return 设置成功或无需设置时返回空；平台不支持或内核拒绝时返回 kTimerSlackUnavailable
+ * @details timer slack 只影响超时等待（nanosleep、futex 超时，即 condition_variable::wait_until）
+ *          的唤醒时刻，是线程属性，只作用于调用线程。
+ */
+std::expected<void, TimerSchedulerError> apply_timer_slack(std::optional<uint64_t> slack_ns)
+{
+    if (!slack_ns) {
+        return {};
+    }
+#if defined(__linux__)
+    if (prctl(PR_SET_TIMERSLACK, static_cast<unsigned long>(*slack_ns), 0UL, 0UL, 0UL) != 0) {
+        return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kTimerSlackUnavailable, errno));
+    }
+    return {};
+#else
+    return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kTimerSlackUnavailable, ENOTSUP));
+#endif
+}
+
+/**
+ * @brief 为忙轮询线程按绑核方式认领并绑定一个核（kBind 或 kAuto）
  * @param config 忙轮询配置
  * @param avoid 调用方自己的调度器绑定的核
  * @return 绑定守卫；析构时在本线程恢复原亲和性并释放认领
@@ -80,10 +118,11 @@ std::expected<utils::CpuAffinityGuard, TimerSchedulerError>
 bind_timer_cpu(const TimerSchedulerConfig& config, std::span<const unsigned> avoid)
 {
     using Topology = std::expected<std::vector<unsigned>, std::error_code>;
+    const bool fixed = config.cpu_policy == TimerSchedulerCpuPolicy::kBind;
     // 只读取本次选择真正用到的拓扑。
     const Topology isolated = config.require_isolated_cpu ? utils::CPU::isolated_cpus()
                                                           : Topology(std::vector<unsigned>{});
-    const Topology allowed = !config.cpu && !config.require_isolated_cpu
+    const Topology allowed = !fixed && !config.require_isolated_cpu
         ? utils::CPU::cpu_affinity()
         : Topology(std::vector<unsigned>{});
     const auto candidates = detail::timer_cpu_candidates(config, isolated, allowed, avoid);
@@ -91,18 +130,18 @@ bind_timer_cpu(const TimerSchedulerConfig& config, std::span<const unsigned> avo
         return std::unexpected(candidates.error());
     }
 
-    auto claimed = config.cpu ? utils::CPU::claim_and_bind(*config.cpu)
-                              : utils::CPU::claim_first_available(*candidates, true);
+    auto claimed = fixed ? utils::CPU::claim_and_bind(*config.cpu)
+                         : utils::CPU::claim_first_available(*candidates, true);
     if (claimed) {
         return std::move(*claimed);
     }
     const std::error_code error = claimed.error();
     if (error == std::errc::device_or_resource_busy) {
         return std::unexpected(TimerSchedulerError(
-            config.cpu ? TimerSchedulerErrorCode::kCpuBusy : TimerSchedulerErrorCode::kNoCpuAvailable,
+            fixed ? TimerSchedulerErrorCode::kCpuBusy : TimerSchedulerErrorCode::kNoCpuAvailable,
             error.value()));
     }
-    if (!config.cpu && error == std::errc::invalid_argument) {
+    if (!fixed && error == std::errc::invalid_argument) {
         // 候选核都不在进程允许运行的核里。
         return std::unexpected(
             TimerSchedulerError(TimerSchedulerErrorCode::kNoCpuAvailable, error.value()));
@@ -110,14 +149,26 @@ bind_timer_cpu(const TimerSchedulerConfig& config, std::span<const unsigned> avo
     return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kCpuBindFailed, error.value()));
 }
 
+/**
+ * @brief 配置是否自相矛盾或超出范围
+ * @details 阻塞模式只按 steady_clock 等待、不绑核，因此计数器时钟与 kBind（必须带 cpu）按配置错误
+ *          拒绝；阻塞模式下的其他绑核方式不生效，不做拒绝。
+ */
 bool invalid_config(const TimerSchedulerConfig& config) noexcept
 {
     if (config.tick_ns == 0) {
         return true;
     }
-    // 阻塞模式不绑核，也只按 steady_clock 等待；设置这些选项不会生效，按配置错误拒绝。
+    if (config.timer_slack_ns && (*config.timer_slack_ns == 0 || *config.timer_slack_ns > kMaxTimerSlackNs)) {
+        return true;
+    }
+    // 绑核必须给出核；其他方式不能给出核。
+    const bool fixed = config.cpu_policy == TimerSchedulerCpuPolicy::kBind;
+    if (fixed != config.cpu.has_value()) {
+        return true;
+    }
     return config.mode == TimerSchedulerMode::kBlocking &&
-           (config.clock_source != TimerClockSource::kSteady || config.cpu.has_value());
+           (config.clock_source != TimerClockSource::kSteady || fixed);
 }
 
 } // namespace
@@ -185,21 +236,23 @@ TimerScheduler::start(const std::optional<TimerSchedulerConfig>& config,
 
     std::promise<std::expected<void, TimerSchedulerError>> thread_ready;
     auto ready = thread_ready.get_future();
-    if (effective.mode == TimerSchedulerMode::kBlocking) {
-        m_thread = std::thread([this, thread_ready = std::move(thread_ready)]() mutable {
+    m_thread = std::thread([this, effective,
+                            avoid = std::vector<unsigned>(avoid_cpus.begin(), avoid_cpus.end()),
+                            thread_ready = std::move(thread_ready)]() mutable {
+        if (const auto slack = apply_timer_slack(effective.timer_slack_ns); !slack) {
+            thread_ready.set_value(std::unexpected(slack.error()));
+            return;
+        }
+        if (effective.mode == TimerSchedulerMode::kBlocking) {
             thread_ready.set_value({});
             timer_loop();
-        });
-    } else {
-        m_thread = std::thread([this, effective,
-                                avoid = std::vector<unsigned>(avoid_cpus.begin(), avoid_cpus.end()),
-                                thread_ready = std::move(thread_ready)]() mutable {
+        } else {
             run_busy_poll(effective, std::move(avoid),
                           [&thread_ready](std::expected<void, TimerSchedulerError> result) {
                               thread_ready.set_value(result);
                           });
-        });
-    }
+        }
+    });
     const auto started = ready.get();
     if (!started) {
         m_thread.join();
@@ -366,13 +419,17 @@ template <typename Report>
 void TimerScheduler::run_busy_poll(const TimerSchedulerConfig& config,
                                    std::vector<unsigned> avoid_cpus, Report&& report)
 {
-    // 守卫在本线程析构，恢复原亲和性并释放认领。
-    auto guard = bind_timer_cpu(config, avoid_cpus);
-    if (!guard) {
-        report(std::unexpected(guard.error()));
-        return;
+    // 守卫在本线程析构，恢复原亲和性并释放认领；不绑核时没有守卫，线程由内核调度。
+    std::optional<utils::CpuAffinityGuard> guard;
+    if (config.cpu_policy != TimerSchedulerCpuPolicy::kUnbound) {
+        auto bound = bind_timer_cpu(config, avoid_cpus);
+        if (!bound) {
+            report(std::unexpected(bound.error()));
+            return;
+        }
+        guard.emplace(std::move(*bound));
     }
-    const std::optional<unsigned> cpu = guard->claimed_cpu();
+    const std::optional<unsigned> cpu = guard ? guard->claimed_cpu() : std::nullopt;
     m_bound_cpu.store(cpu ? static_cast<int32_t>(*cpu) : -1, std::memory_order_release);
     if (config.clock_source == TimerClockSource::kCpuCounter) {
         auto clock = detail::CounterPollClock::create();

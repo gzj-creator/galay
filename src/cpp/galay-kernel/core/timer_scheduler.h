@@ -58,24 +58,43 @@ enum class TimerClockSource : uint8_t {
     kCpuCounter,  ///< x86 TSC 或 AArch64 CNTVCT_EL0；x86 要求 invariant TSC，不满足时启动失败
 };
 
+/** @brief 忙轮询线程的绑核方式。 */
+enum class TimerSchedulerCpuPolicy : uint8_t {
+    kBind,     ///< 绑核：独占 TimerSchedulerConfig::cpu 指定的核
+    kAuto,     ///< 自动绑核：在候选核中认领第一个可用的物理核（默认）
+    kUnbound,  ///< 不绑核：不认领核、不修改亲和性，线程由内核调度到任意核上运行
+};
+
 /**
  * @brief TimerScheduler 的启动配置
  * @details 进程内只有一个 TimerScheduler：第一次启动的配置生效，之后以不同配置启动返回
- *          TimerSchedulerErrorCode::kConfigConflict。是否到期始终按 steady_clock 裁决，
- *          CPU 计数器只决定忙轮询何时去检查，因此不会提前触发。
+ *          TimerSchedulerErrorCode::kConfigConflict，不传配置则沿用。是否到期始终按 steady_clock
+ *          裁决，CPU 计数器只决定忙轮询何时去检查，因此不会提前触发。
  */
 struct TimerSchedulerConfig {
     TimerSchedulerMode mode = TimerSchedulerMode::kBlocking;  ///< 等待方式
     TimerClockSource clock_source = TimerClockSource::kSteady;  ///< 只用于忙轮询
     uint64_t tick_ns = GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS;  ///< 时间轮 tick（纳秒），必须大于 0
     /**
-     * @brief 忙轮询线程独占的核；为空时自动选择
-     * @details 自动选择在候选核中按升序认领第一个未被进程内其他组件认领的物理核（同一物理核
-     *          只取最小的逻辑 CPU），并避开调用方自己的调度器绑定的核。候选核在
-     *          require_isolated_cpu 为 true 时是 isolcpus 列表，否则是进程允许运行的全部核。
+     * @brief 忙轮询的绑核方式，阻塞模式下不生效
+     * @details kBind 必须同时给出 cpu；kAuto 与 kUnbound 不能给出 cpu。
+     */
+    TimerSchedulerCpuPolicy cpu_policy = TimerSchedulerCpuPolicy::kAuto;
+    /**
+     * @brief kBind 指定的核
+     * @details kAuto 下候选核在 require_isolated_cpu 为 true 时是 isolcpus 列表，否则是进程允许运行的全部核；
+     *          自动选择时同一物理核只取最小的逻辑 CPU，并避开调用方自己的调度器绑定的核。
      */
     std::optional<unsigned> cpu;
-    bool require_isolated_cpu = true;  ///< 忙轮询的核必须在 isolcpus 列表中；容器内看不到 isolcpus 时关闭
+    /// kBind 与 kAuto 有效：候选核必须在 isolcpus 列表中；容器内看不到 isolcpus 时关闭。kUnbound 忽略。
+    bool require_isolated_cpu = true;
+    /**
+     * @brief 定时器线程的 timer slack（纳秒，仅 Linux）
+     * @details 内核对普通线程的超时等待默认允许晚 50µs 才醒，以便合并唤醒；设置后改为指定值，
+     *          较小的值降低晚触发、增加唤醒次数。为空保持内核默认。非 Linux 设置则启动失败。
+     *          有效范围为 1 到 1e9 纳秒。
+     */
+    std::optional<uint64_t> timer_slack_ns;
 
     bool operator==(const TimerSchedulerConfig&) const = default;
 };
@@ -83,12 +102,13 @@ struct TimerSchedulerConfig {
 /** @brief TimerScheduler 启动失败的原因。 */
 enum class TimerSchedulerErrorCode : uint8_t {
     kConfigConflict,    ///< 已按另一份配置运行
-    kInvalidConfig,     ///< tick 为 0，或阻塞模式下设置了只对忙轮询有效的 CPU 计数器、绑核选项
+    kInvalidConfig,     ///< tick 为 0；绑核方式与 cpu 不匹配；阻塞模式下设置了 CPU 计数器或绑核方式；timer slack 超出范围
     kClockUnavailable,  ///< CPU 计数器不可用：平台不支持、无用户态读取权限，或 x86 不具备 invariant TSC
     kCpuNotIsolated,    ///< 指定的核不在 isolcpus 列表中
     kCpuBusy,           ///< 指定的核已被进程内其他组件认领，或已绑定调用方自己的调度器
     kNoCpuAvailable,    ///< 自动选择时没有可认领的候选核
     kCpuBindFailed,     ///< 读取 CPU 拓扑或绑核失败，含平台不支持绑核（macOS）
+    kTimerSlackUnavailable,  ///< 无法设置定时器线程的 timer slack：非 Linux 平台，或内核拒绝
 };
 
 /**
@@ -122,7 +142,7 @@ public:
     std::string_view message() const noexcept
     {
         static constexpr std::array<std::string_view,
-                                    static_cast<size_t>(TimerSchedulerErrorCode::kCpuBindFailed) + 1>
+                                    static_cast<size_t>(TimerSchedulerErrorCode::kTimerSlackUnavailable) + 1>
             kMessages = {{
                 "timer scheduler is already running with a different configuration",
                 "invalid timer scheduler configuration",
@@ -131,6 +151,7 @@ public:
                 "timer cpu is already claimed or used by the caller's schedulers",
                 "no cpu is available for the busy-poll timer thread",
                 "failed to query cpu topology or bind the timer thread",
+                "timer slack cannot be set on this platform or thread",
             }};
         const auto index = static_cast<size_t>(m_code);
         return index < kMessages.size() ? kMessages[index] : "unknown timer scheduler error";

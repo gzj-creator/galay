@@ -21,6 +21,7 @@
 #include "io_scheduler.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <functional>
@@ -63,6 +64,8 @@ struct RuntimeConfig {
     RuntimeAffinityConfig affinity;  ///< Runtime 的绑核策略
     /// 全局 TimerScheduler 的配置；为空时沿用正在运行的配置，未运行时使用默认阻塞模式
     std::optional<TimerSchedulerConfig> timer_scheduler;
+    /// IO scheduler 本地时间轮的 tick（纳秒）；默认 GALAY_KERNEL_TIMER_WHEEL_TICK_NS（1µs）。必须大于 0
+    uint64_t io_timer_tick_ns = GALAY_KERNEL_TIMER_WHEEL_TICK_NS;
 };
 
 /**
@@ -80,7 +83,8 @@ enum class RuntimeErrorCode : uint8_t {
     kBlockingSubmitFailed,  ///< 阻塞线程池提交 callable 失败
     kSchedulerStartFailed,  ///< scheduler 或底层 reactor 启动失败
     kResumeFailed,          ///< 根任务等待的 owner scheduler 无法恢复
-    kTimerSchedulerStartFailed  ///< 全局 TimerScheduler 启动失败，原因见 RuntimeError::timer_error()
+    kTimerSchedulerStartFailed,  ///< 全局 TimerScheduler 启动失败，原因见 RuntimeError::timer_error()
+    kInvalidConfig               ///< RuntimeConfig 参数无效，例如 IO 时间轮 tick 为 0
 };
 
 /**
@@ -122,7 +126,7 @@ public:
 
     std::string_view message() const noexcept
     {
-        static constexpr std::array<std::string_view, static_cast<size_t>(RuntimeErrorCode::kTimerSchedulerStartFailed) + 1> kMessages = {{
+        static constexpr std::array<std::string_view, static_cast<size_t>(RuntimeErrorCode::kInvalidConfig) + 1> kMessages = {{
             "runtime has no scheduler available for task execution",
             "runtime failed to submit the task to its scheduler",
             "current thread is not running inside a runtime context",
@@ -131,7 +135,8 @@ public:
             "runtime failed to submit the blocking task",
             "runtime failed to start a scheduler",
             "runtime could not resume a task on its owner scheduler",
-            "runtime failed to start the timer scheduler"
+            "runtime failed to start the timer scheduler",
+            "runtime configuration is invalid"
         }};
 
         const auto index = static_cast<size_t>(m_code);
@@ -586,6 +591,19 @@ public:
     RuntimeBuilder& timer_scheduler(const TimerSchedulerConfig& config)
     {
         m_config.timer_scheduler = config;
+        return *this;
+    }
+
+    /**
+     * @brief 设置 IO scheduler 本地时间轮的 tick
+     * @param tick tick 时长，纳秒或微秒（如 `1us`、`500ns`）；必须大于 0，否则 Runtime::start() 返回 kInvalidConfig
+     * @return 当前对象引用
+     * @note 决定 IO 超时与 sleep() 的精度上界：定时器在到期后的下一个 tick 边界触发。空 tick 不唤醒，
+     *       细 tick 不增加空闲开销。只在 Runtime 创建调度器时生效，之后 start/stop 不会重建。
+     */
+    RuntimeBuilder& io_timer_tick(std::chrono::nanoseconds tick)
+    {
+        m_config.io_timer_tick_ns = tick.count() > 0 ? static_cast<uint64_t>(tick.count()) : 0;
         return *this;
     }
 

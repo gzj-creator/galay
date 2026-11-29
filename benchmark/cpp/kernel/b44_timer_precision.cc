@@ -181,10 +181,13 @@ Task<void> arm_idle_timer(IoProbe* probe)
  * @details 不经 Runtime 的 start → stop → start；io_uring 环以 SINGLE_ISSUER 创建，
  *          重启后由新线程提交会失败，事件循环空转，测得的空闲开销不再反映定时器。
  */
-bool run_io_path(uint64_t tick_ns, std::chrono::nanoseconds delay, size_t samples)
+bool run_io_path(std::optional<uint64_t> tick_opt, std::chrono::nanoseconds delay, size_t samples)
 {
+    const uint64_t tick_ns = tick_opt.value_or(GALAY_KERNEL_TIMER_WHEEL_TICK_NS);
     IOScheduler scheduler;
-    scheduler.replace_timer_manager(TimingWheelTimerManager(tick_ns));
+    if (tick_opt) {
+        scheduler.replace_timer_manager(TimingWheelTimerManager(*tick_opt));
+    }
     if (!scheduler.start()) {
         std::fprintf(stderr, "[B44] io scheduler start failed\n");
         return false;
@@ -333,7 +336,9 @@ bool run_cpu_path_busy_poll(const TimerSchedulerConfig& config, std::chrono::nan
 
 struct Options {
     size_t samples = 500;
-    std::optional<unsigned> timer_cpu;  ///< 忙轮询绑定的核；为空时自动选择隔离核
+    std::optional<unsigned> timer_cpu;  ///< 指定核时为绑核（kBind）
+    bool timer_unbound = false;         ///< --timer-unbound：不绑核（kUnbound）；与 --timer-cpu 互斥
+    std::optional<uint64_t> timer_slack_ns;  ///< 定时器线程 timer slack（Linux）
     TimerClockSource clock_source = TimerClockSource::kSteady;
 };
 
@@ -348,6 +353,10 @@ bool parse_options(int argc, char** argv, Options& options)
 {
     for (int i = 1; i < argc; ++i) {
         const std::string_view arg(argv[i]);
+        if (arg == "--timer-unbound") {
+            options.timer_unbound = true;
+            continue;
+        }
         if (i + 1 == argc) {
             return false;
         }
@@ -362,6 +371,12 @@ bool parse_options(int argc, char** argv, Options& options)
                 return false;
             }
             options.timer_cpu = cpu;
+        } else if (arg == "--timer-slack-ns") {
+            uint64_t slack = 0;
+            if (!parse_number(value, slack)) {
+                return false;
+            }
+            options.timer_slack_ns = slack;
         } else if (arg == "--timer-clock") {
             if (value == "steady") {
                 options.clock_source = TimerClockSource::kSteady;
@@ -374,7 +389,7 @@ bool parse_options(int argc, char** argv, Options& options)
             return false;
         }
     }
-    return true;
+    return !(options.timer_unbound && options.timer_cpu);
 }
 
 } // namespace
@@ -383,26 +398,36 @@ int main(int argc, char** argv)
 {
     Options options;
     if (!parse_options(argc, argv, options)) {
-        std::fprintf(stderr, "usage: %s [--samples N] [--timer-cpu CPU] [--timer-clock steady|counter]\n",
+        std::fprintf(stderr, "usage: %s [--samples N] [--timer-cpu CPU | --timer-unbound] [--timer-clock steady|counter] [--timer-slack-ns NS]\n",
                      argv[0]);
         return 2;
     }
     const size_t samples = options.samples;
     bool ok = true;
+    // IO 调度器默认时间轮（GALAY_KERNEL_TIMER_WHEEL_TICK_NS），用于检查默认 tick 的空闲开销与精度。
+    ok = run_io_path(std::nullopt, 20us, samples) && ok;
+    ok = run_io_path(std::nullopt, 1ms, samples) && ok;
     for (const uint64_t tick_ns : {1'000'000ULL, 10'000ULL, 1'000ULL}) {
         ok = run_io_path(tick_ns, 20us, samples) && ok;
         ok = run_io_path(tick_ns, 1ms, samples) && ok;
     }
     ok = run_cpu_path(1ms, samples, false) && ok;
     ok = run_cpu_path(1ms, samples, true) && ok;
-    ok = run_timer_path("callback", TimerSchedulerConfig{}, Consumer::kCallback, 1ms, samples) && ok;
+    const TimerSchedulerConfig blocking{.timer_slack_ns = options.timer_slack_ns};
+    ok = run_timer_path("callback", blocking, Consumer::kCallback, 1ms, samples) && ok;
 
     // 指定 --timer-cpu 时不要求隔离核，便于在没有 isolcpus 的机器上测量。
+    // 绑核方式：指定核为 kBind；--timer-unbound 为 kUnbound；否则 kAuto 自动选择隔离核。
+    const auto policy = options.timer_unbound ? TimerSchedulerCpuPolicy::kUnbound
+                        : options.timer_cpu   ? TimerSchedulerCpuPolicy::kBind
+                                              : TimerSchedulerCpuPolicy::kAuto;
     const TimerSchedulerConfig busy{
         .mode = TimerSchedulerMode::kBusyPoll,
         .clock_source = options.clock_source,
+        .cpu_policy = policy,
         .cpu = options.timer_cpu,
-        .require_isolated_cpu = !options.timer_cpu.has_value(),
+        .require_isolated_cpu = policy == TimerSchedulerCpuPolicy::kAuto,
+        .timer_slack_ns = options.timer_slack_ns,
     };
     ok = run_timer_path("callback_busy_poll", busy, Consumer::kCallback, 1ms, samples) && ok;
     ok = run_timer_path("spin_consumer_busy_poll", busy, Consumer::kSpin, 1ms, samples) && ok;

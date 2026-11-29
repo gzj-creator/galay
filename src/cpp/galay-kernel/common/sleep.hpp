@@ -190,7 +190,7 @@ private:
 /**
  * @brief sleep() 返回的 Awaitable；将调用者挂起一段时长
  *
- * @details 在 IOScheduler owner 线程上直接挂入当前调度器的本地 1ms 时间轮，
+ * @details 在 IOScheduler owner 线程上直接挂入当前调度器的本地时间轮（默认 1µs tick），
  * 零跨线程唤醒开销；其他线程或 ParallelScheduler 上回退到全局 TimerScheduler。
  */
 struct SleepAwaitable
