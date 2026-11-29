@@ -160,16 +160,14 @@ private:
         std::unique_ptr<Subscription> next; // Owned only by the start() thread.
         std::atomic<bool> finished{false};
     };
-    enum class CommandKind { Register, Tools, Resources, Prompts, Resource };
+    enum class CommandKind { Tools, Resources, Prompts, Resource };
     struct Command {
     public:
-        explicit Command(CommandKind value, std::string resource = {},
-                         std::unique_ptr<Subscription> state = {})
-            : uri(std::move(resource)), subscription(std::move(state)), kind(value) {}
+        explicit Command(CommandKind value, std::string resource = {})
+            : uri(std::move(resource)), kind(value) {}
         Command(Command&&) noexcept = default;
         Command& operator=(Command&&) noexcept = default;
         std::string uri;
-        std::unique_ptr<Subscription> subscription;
         CommandKind kind;
     private:
         Command(const Command&) = delete;
@@ -193,6 +191,7 @@ private:
                                                     const ParsedRequest& parsed) const;
     SubscriptionFilter accepted_filter(const SubscriptionFilter& requested) const;
     std::expected<void, McpError> submit(Command command);
+    std::expected<void, McpError> submit_registration(std::unique_ptr<Subscription> subscription);
     void wake_owner() noexcept;
     bool process_commands();
     void publish(CommandKind notification, const std::string& uri);
@@ -200,6 +199,7 @@ private:
     void close_subscriptions();
 
     mpsc::UnboundedChannel<Command> m_commands;
+    mpsc::UnboundedChannel<std::unique_ptr<Subscription>> m_registrations;
     http::HttpServer m_httpServer; // Constructed once; start() alone starts/stops it.
     McpProductionPolicy m_policy;
     std::map<std::string, ToolEntry> m_tools;
@@ -208,6 +208,7 @@ private:
     std::string m_serverName{"galay-mcp-v2-http"};
     std::string m_serverVersion{"2.0.0"};
     std::unique_ptr<Subscription> m_subscriptions; // start() reclaims finished nodes.
+    std::optional<Command> m_pendingNotification; // Owned only by the start() thread.
     std::atomic<std::size_t> m_admission{kAdmissionClosed};
     std::atomic<std::size_t> m_activeSubscriptions{kAdmissionClosed};
     std::atomic<std::uint64_t> m_wakeSequence{0};

@@ -22,8 +22,7 @@ struct McpHttpServerTestAccess {
             filter.toolsListChanged = true;
             auto state = std::make_unique<McpHttpServer::Subscription>(i, std::move(filter));
             auto& subscription = *state;
-            auto submitted = server->submit(McpHttpServer::Command(
-                McpHttpServer::CommandKind::Register, {}, std::move(state)));
+            auto submitted = server->submit_registration(std::move(state));
             if (!submitted) {
                 failed->store(true, std::memory_order_release);
                 break;
@@ -74,10 +73,9 @@ struct McpHttpServerTestAccess {
                     else if (result.error().code() != McpErrorCode::ConnectionClosed) {
                         failed.store(true, std::memory_order_release);
                     }
-                    // 生产者只需在停机期间保持并发提交。每 50us 一次时，4 核机器上
-                    // owner 线程处理不过来，注册命令排在通知之后约 11ms，2000 次注册
-                    // 超过 8s 期限；500us 在额外两个忙循环下仍稳定，且每轮仍有数百次提交。
-                    std::this_thread::sleep_for(500us);
+                    // 生产者每 50us 提交一次，制造持续的通知积压，并在停机期间保持并发提交。
+                    // 注册走单独的队列，owner 发布每条通知前先处理已到达的注册，积压不会拖慢注册。
+                    std::this_thread::sleep_for(50us);
                 }
             };
             std::thread first_producer(produce);

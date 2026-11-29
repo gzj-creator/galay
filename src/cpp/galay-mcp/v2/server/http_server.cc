@@ -184,6 +184,17 @@ std::expected<void, McpError> McpHttpServer::submit(Command command)
     return {};
 }
 
+std::expected<void, McpError> McpHttpServer::submit_registration(std::unique_ptr<Subscription> subscription)
+{
+    auto operation = Operation::acquire(m_admission);
+    if (!operation) return std::unexpected(McpError::connection_closed("HTTP server is not accepting commands"));
+    if (!m_registrations.send(std::move(subscription))) {
+        return std::unexpected(McpError::overload("HTTP owner registration queue allocation failed"));
+    }
+    wake_owner();
+    return {};
+}
+
 void McpHttpServer::wake_owner() noexcept
 {
     m_wakeSequence.fetch_add(1, std::memory_order_release);
@@ -195,19 +206,28 @@ bool McpHttpServer::process_commands()
     // Bound each pass so a busy producer cannot starve shutdown or release.
     std::size_t processed = 0;
     while (processed != 256) {
-        auto command = m_commands.try_recv();
-        if (!command) break;
-        ++processed;
-        if (command->kind == CommandKind::Register) {
-            auto* subscription = command->subscription.get();
+        // Queued registrations go before the next notification publish.
+        if (auto state = m_registrations.try_recv()) {
+            ++processed;
+            auto* subscription = state->get();
             subscription->next = std::move(m_subscriptions);
-            m_subscriptions = std::move(command->subscription);
+            m_subscriptions = std::move(*state);
             if (!subscription->registered.notify(true)) {
                 subscription->events.close();
             }
-        } else {
-            publish(command->kind, command->uri);
+            continue;
         }
+        if (!m_pendingNotification) {
+            // Take a notification only right after the registration queue
+            // reported empty, then loop back: the next check sees every
+            // registration queued before this notification.
+            m_pendingNotification = m_commands.try_recv();
+            if (!m_pendingNotification) break;
+            continue;
+        }
+        ++processed;
+        publish(m_pendingNotification->kind, m_pendingNotification->uri);
+        m_pendingNotification.reset();
     }
     return processed != 0;
 }
@@ -219,8 +239,6 @@ void McpHttpServer::publish(CommandKind notification, const std::string& uri)
         const auto& filter = subscription->filter;
         std::string_view method;
         switch (notification) {
-        case CommandKind::Register:
-            return;
         case CommandKind::Tools:
             if (!filter.toolsListChanged) continue;
             method = NotificationMethods::TOOLS_LIST_CHANGED;
@@ -526,7 +544,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
         co_return;
     }
     auto* subscription = state.get();
-    auto submitted = submit(Command{CommandKind::Register, {}, std::move(state)});
+    auto submitted = submit_registration(std::move(state));
     if (!submitted) {
         co_await send_response(conn, error(request.request.id, submitted.error()));
         co_return;

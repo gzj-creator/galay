@@ -573,6 +573,8 @@ std::expected<void, McpError> notify_resource_updated(std::string uri);
 这些函数可从任意线程提交拥有值的命令，不阻塞，也不创建协程。成功仅代表
 命令已进入 owner 队列，不代表订阅者已收到通知；订阅者事件队列仍有界，满时
 丢弃该事件。入口关闭返回 ConnectionClosed，队列提交失败返回 Overload。
+监听协程的订阅注册使用单独的队列，owner 在发布每条通知之前先处理已到达的
+注册，新订阅可能收到注册前已提交、尚未发布的通知。
 start() 所在线程独占订阅链表并处理命令；stop() 是供外部线程调用的阻塞生命周期
 操作，销毁对象前必须 join start() 线程。注册表及 server 配置只允许在 start()
 前由单线程设置。
@@ -586,7 +588,8 @@ std::expected<CloseAwaitable, McpError>，只做 owner/并发检查，不包装�
 
 边界测试：`test/cpp/mcp/t19_v2_owner_boundaries.cc`、
 `test/cpp/mcp/t20_v2_owner_commands.cc`、
-`test/cpp/mcp/t21_v2_owner_lifecycle.cc`。
+`test/cpp/mcp/t21_v2_owner_lifecycle.cc`、
+`test/cpp/mcp/t22_v2_register_priority.cc`。
 
 ## 10. `McpClient` HTTP 模式
 

@@ -14,8 +14,7 @@ struct McpHttpServerTestAccess {
         filter.resourceSubscriptions.emplace_back("mem://owned");
         auto state = std::make_unique<McpHttpServer::Subscription>(42, std::move(filter));
         auto& subscription = *state;
-        auto registered = server.submit(McpHttpServer::Command(
-            McpHttpServer::CommandKind::Register, {}, std::move(state)));
+        auto registered = server.submit_registration(std::move(state));
         if (!registered || !server.process_commands() || !subscription.registered.is_ready()) return false;
 
         // These paths must work even when no new coroutine can be allocated.

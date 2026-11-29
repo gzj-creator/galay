@@ -178,7 +178,11 @@ void McpHttpServer::start() {
                         MCP_LOG_DEBUG("[http_server]", "connection closed or read failed error={}",
                                       result.error().message());
                         // 连接关闭或出错
-                        co_await conn.close();
+                        auto closeResult = co_await conn.close();
+                        if (!closeResult) {
+                            MCP_LOG_DEBUG("[http_server]", "connection close failed error={}",
+                                          closeResult.error().message());
+                        }
                         co_return;
                     }
                     if (result.value()) {
