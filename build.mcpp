@@ -51,9 +51,6 @@ int main() {
     if (std::string_view{mcpp::target_os()} != "linux") {
         return std::fputs("galay-dpdk requires a Linux target.\n", stderr) < 0 ? 2 : 1;
     }
-    if (!mcpp::has_feature("dpdk-io")) {
-        return 0;
-    }
 
     for (const auto* variable : {"PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"}) {
         mcpp::rerun_if_env_changed(variable);
@@ -62,8 +59,8 @@ int main() {
     const auto ldflags = cxxflags.empty() ? std::string{} : query_pkg_config("--libs libdpdk");
     const auto lib_dir = ldflags.empty() ? std::string{} : query_pkg_config("--variable=libdir libdpdk");
     if (lib_dir.empty()) {
-        return std::fputs("galay-dpdk IO requires libdpdk >= 23.11 via pkg-config. "
-                          "Install libdpdk-dev, set PKG_CONFIG_PATH, or use --features dpdk.\n", stderr) < 0 ? 2 : 1;
+        return std::fputs("galay-dpdk requires libdpdk >= 23.11 via pkg-config. "
+                          "Install libdpdk-dev or set PKG_CONFIG_PATH.\n", stderr) < 0 ? 2 : 1;
     }
     for (const auto* package : {"libdpdk", "libdpdk-libs"}) {
         const auto pc_dir = query_pkg_config((std::string{"--variable=pcfiledir "} + package).c_str());
@@ -78,7 +75,7 @@ int main() {
     mcpp::runtime_search_dir(lib_dir.c_str());
     const bool build_examples = *mcpp::graph_file() != '\0';
     if (build_examples) {
-        mcpp::link_flag("-lrte_net_ring -Wl,--push-state,--no-as-needed -lrte_mempool_ring -Wl,--pop-state");
+        mcpp::link_flag("-Wl,--push-state,--no-as-needed -lrte_net_ring -lrte_mempool_ring -Wl,--pop-state");
     }
     return 0;
 }

@@ -18,13 +18,14 @@
 #include <unistd.h>
 #include <vector>
 
+namespace net = galay::net;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
-namespace tcp = dpdk::tcp;
+namespace tcp = galay::tcp;
 
 namespace {
 
-constexpr dpdk::Ipv4Address kAddress{192, 0, 2, 10};
+constexpr net::Ipv4Address kAddress{192, 0, 2, 10};
 constexpr uint16_t kEcho = 8080;
 constexpr uint16_t kHttp = 8081;
 constexpr uint16_t kProxy = 5201;
@@ -281,8 +282,9 @@ int main(int argc, char** argv) {
     CHECK(socket && socket->listen({.port = kEcho}) && socket->listen({.port = kHttp}) && socket->listen({.port = kProxy}));
     Application app{socket->slot_capacity()};
     const auto hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint endpoint{*context, *socket, *mac, app, hz, 0, &*port};
-    stack::Ipv4Router router{endpoint};
+    auto endpoint = dpdk::tcp::TcpEndpoint<Application>::create(*context, *socket, *mac, app, hz, 0, &*port);
+    if (!endpoint) { return dpdk::example::example_error(endpoint.error()); }
+    stack::Ipv4Router router{*endpoint};
     dpdk::PollLoop loop{router, *context, {.rx_burst = 64}};
     CHECK(std::puts("dpdk_tap_ready") >= 0 && std::fflush(stdout) == 0);
     while (!stopping) {
@@ -292,13 +294,13 @@ int main(int argc, char** argv) {
     }
     const auto stats = context->stats();
     CHECK(socket->connection_count() == 0 && app.active_sessions == 0 && app.errors == 0 && port->close());
-    const auto& tx_error = endpoint.stats().last_tx_error;
+    const auto& tx_error = endpoint->stats().last_tx_error;
     CHECK(std::printf("echo_bytes=%" PRIu64 " rx_packets=%" PRIu64 " tx_packets=%" PRIu64
                       " tx_rejected=%" PRIu64 " endpoint_errors=%" PRIu64
                       " tx_backpressured=%" PRIu64 " last_tx_errno=%d connections=%zu pool_available=%u "
                       "tx_hdr_available=%u app_errors=%" PRIu64 " resets=%" PRIu64 " upstream_resets=%" PRIu64 "\n",
-                      app.echo_bytes, stats.rx_packets, stats.tx_packets, stats.tx_rejected, endpoint.stats().tx_errors,
-                      endpoint.stats().tx_backpressured, tx_error ? tx_error->rte_errno_value() : 0,
+                      app.echo_bytes, stats.rx_packets, stats.tx_packets, stats.tx_rejected, endpoint->stats().tx_errors,
+                      endpoint->stats().tx_backpressured, tx_error ? tx_error->rte_errno_value() : 0,
                       socket->connection_count(), pool->available(), tx_hdr_pool->available(),
                       app.errors, app.resets, app.upstream_resets) >= 0);
     CHECK(pool->available() == 8191 && tx_hdr_pool->available() == 4095 &&

@@ -1,10 +1,13 @@
 #include "check.h"
-#include <galay/cpp/galay-dpdk/common/binary.h>
+#include <galay/cpp/galay-net/common/binary.h>
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_loop.h>
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
 #include "udp_server.h"
 
+namespace net = galay::net;
+namespace udp = galay::udp;
+namespace arp = galay::arp;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
 namespace fixture = dpdk::example;
@@ -47,20 +50,20 @@ int main() {
     }
     CHECK(router.stats().udp_delivered == 256 && handler.errors == 0);
 
-    const dpdk::MacAddress broadcast{255, 255, 255, 255, 255, 255};
+    const net::MacAddress broadcast{255, 255, 255, 255, 255, 255};
     auto arp = peer->allocate(0, 60);
     CHECK(arp);
-    CHECK(dpdk::write_ethernet(arp->data(), broadcast, fixture::kPeerMac, dpdk::kEtherTypeArp) == 14);
-    CHECK(stack::write_arp(arp->data().subspan(14), {stack::ArpOperation::kRequest, fixture::kPeerMac,
+    CHECK(net::write_ethernet(arp->data(), broadcast, fixture::kPeerMac, net::kEtherTypeArp) == 14);
+    CHECK(arp::write_arp(arp->data().subspan(14), {arp::ArpOperation::kRequest, fixture::kPeerMac,
                                                   fixture::kPeerIp, {}, fixture::kLocalIp}));
     CHECK(peer->send(std::move(*arp)) && peer->flush().sent == 1 && loop.poll_once().tx.sent == 1);
     {
         std::array<dpdk::Mbuf, 1> response;
         CHECK(peer->receive(response) == 1);
-        const auto frame = dpdk::parse_ethernet(response[0].data());
-        CHECK(frame && frame->destination() == fixture::kPeerMac && frame->ether_type() == dpdk::kEtherTypeArp);
-        const auto reply = stack::parse_arp(frame->payload());
-        CHECK(reply && reply->operation == stack::ArpOperation::kReply && reply->sender_ip == fixture::kLocalIp &&
+        const auto frame = net::parse_ethernet(response[0].data());
+        CHECK(frame && frame->destination() == fixture::kPeerMac && frame->ether_type() == net::kEtherTypeArp);
+        const auto reply = arp::parse_arp(frame->payload());
+        CHECK(reply && reply->operation == arp::ArpOperation::kReply && reply->sender_ip == fixture::kLocalIp &&
               reply->target_mac == fixture::kPeerMac && reply->target_ip == fixture::kPeerIp);
     }
     CHECK(router.arp().lookup(fixture::kPeerIp, local->now_tsc()) == fixture::kPeerMac);
@@ -70,18 +73,18 @@ int main() {
     CHECK(echo);
     auto bytes = echo->data();
     bytes[42] = std::byte{0x19};
-    CHECK(stack::write_icmp_echo(bytes.subspan(34, 9), stack::IcmpEchoType::kRequest, 99, 7));
-    CHECK(dpdk::write_ipv4(bytes.subspan(14, 29), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
-                                                .protocol = dpdk::kIpProtocolIcmp}, false));
-    CHECK(dpdk::write_ethernet(bytes, fixture::kLocalMac, fixture::kPeerMac, dpdk::kEtherTypeIpv4) == 14);
+    CHECK(net::write_icmp_echo(bytes.subspan(34, 9), net::IcmpEchoType::kRequest, 99, 7));
+    CHECK(net::write_ipv4(bytes.subspan(14, 29), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                .protocol = net::kIpProtocolIcmp}, false));
+    CHECK(net::write_ethernet(bytes, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
     CHECK(peer->send(std::move(*echo)) && peer->flush().sent == 1 && loop.poll_once().tx.sent == 1);
     {
         std::array<dpdk::Mbuf, 1> response;
         CHECK(peer->receive(response) == 1);
-        const auto answer = dpdk::parse_ipv4(response[0].data().subspan(14), false);
+        const auto answer = net::parse_ipv4(response[0].data().subspan(14), false);
         CHECK(answer && answer->source() == fixture::kLocalIp && answer->destination() == fixture::kPeerIp);
-        const auto icmp = stack::parse_icmp_echo(answer->payload());
-        CHECK(icmp && icmp->identifier == 99 && icmp->sequence == 7 && icmp->type == stack::IcmpEchoType::kReply);
+        const auto icmp = net::parse_icmp_echo(answer->payload());
+        CHECK(icmp && icmp->identifier == 99 && icmp->sequence == 7 && icmp->type == net::IcmpEchoType::kReply);
         CHECK(icmp->payload.size() == 1 && icmp->payload.front() == std::byte{0x19});
     }
 
@@ -90,14 +93,14 @@ int main() {
         CHECK(malformed);
         auto frame = malformed->data();
         frame[42] = std::byte{0};
-        CHECK(dpdk::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
+        CHECK(udp::write_udp(frame.subspan(34), {fixture::kPeerPort, fixture::kEchoPort},
                               fixture::kPeerIp, fixture::kLocalIp, false));
-        CHECK(dpdk::write_ipv4(frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
-                                                 .protocol = dpdk::kIpProtocolUdp, .more_fragments = variant == 1}, false));
-        CHECK(dpdk::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, dpdk::kEtherTypeIpv4) == 14);
-        if (variant == 0) { dpdk::write_be16(frame, 16, 60); }
+        CHECK(net::write_ipv4(frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                 .protocol = net::kIpProtocolUdp, .more_fragments = variant == 1}, false));
+        CHECK(net::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        if (variant == 0) { net::write_be16(frame, 16, 60); }
         if (variant == 2) { frame[42] = std::byte{1}; }
-        if (variant == 3) { dpdk::write_be16(frame, 38, 8); }
+        if (variant == 3) { net::write_be16(frame, 38, 8); }
         if (variant == 4) { frame[0] = std::byte{0xff}; }
         CHECK(peer->send(std::move(*malformed)));
     }
@@ -120,15 +123,15 @@ int main() {
     {
         std::array<dpdk::Mbuf, 1> request;
         CHECK(peer->receive(request) == 1);
-        const auto parsed = stack::parse_arp(request[0].data().subspan(14));
-        CHECK(parsed && parsed->operation == stack::ArpOperation::kRequest && parsed->target_ip == fixture::kPeerIp);
+        const auto parsed = arp::parse_arp(request[0].data().subspan(14));
+        CHECK(parsed && parsed->operation == arp::ArpOperation::kRequest && parsed->target_ip == fixture::kPeerIp);
     }
     CHECK(fanout->publish(1, {fixture::kPeerIp, fixture::kPeerMac}) == 0);
     resolver.on_tick(*local);
     CHECK(local->flush().sent == 1);
     {
         std::array<dpdk::Mbuf, 1> released;
-        CHECK(peer->receive(released) == 1 && dpdk::read_octets<6>(released[0].data(), 0) == fixture::kPeerMac);
+        CHECK(peer->receive(released) == 1 && net::read_octets<6>(released[0].data(), 0) == fixture::kPeerMac);
     }
     CHECK(resolver.pending_drops() == 0 && pool->available() == 255);
     return 0;

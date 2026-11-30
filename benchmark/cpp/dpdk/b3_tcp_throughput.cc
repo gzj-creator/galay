@@ -8,16 +8,17 @@
 #include <cstdio>
 #include <vector>
 
+namespace net = galay::net;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
-namespace tcp = dpdk::tcp;
+namespace tcp = galay::tcp;
 
 namespace {
 
-constexpr dpdk::MacAddress kClientMac{2, 0, 0, 0, 0, 1};
-constexpr dpdk::MacAddress kServerMac{2, 0, 0, 0, 0, 2};
-constexpr dpdk::Ipv4Address kClientIp{192, 0, 2, 11};
-constexpr dpdk::Ipv4Address kServerIp{192, 0, 2, 12};
+constexpr net::MacAddress kClientMac{2, 0, 0, 0, 0, 1};
+constexpr net::MacAddress kServerMac{2, 0, 0, 0, 0, 2};
+constexpr net::Ipv4Address kClientIp{192, 0, 2, 11};
+constexpr net::Ipv4Address kServerIp{192, 0, 2, 12};
 constexpr uint16_t kServerPort = 9000;
 
 struct BenchApp {
@@ -65,14 +66,15 @@ int main() {
     BenchApp capp;
     BenchApp sapp;
     const uint64_t hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint cep{*cctx, *cstack, kClientMac, capp, hz, 0, &*cport};
-    tcp::TcpEndpoint sep{*sctx, *sstack, kServerMac, sapp, hz, 0, &*sport};
-    stack::Ipv4Router crouter{cep};
-    stack::Ipv4Router srouter{sep};
+    auto cep = dpdk::tcp::TcpEndpoint<BenchApp>::create(*cctx, *cstack, kClientMac, capp, hz, 0, &*cport);
+    auto sep = dpdk::tcp::TcpEndpoint<BenchApp>::create(*sctx, *sstack, kServerMac, sapp, hz, 0, &*sport);
+    if (!cep || !sep) { return dpdk::example::example_error(!cep ? cep.error() : sep.error()); }
+    stack::Ipv4Router crouter{*cep};
+    stack::Ipv4Router srouter{*sep};
     dpdk::PollLoop cloop{crouter, *cctx, {.rx_burst = 64}};
     dpdk::PollLoop sloop{srouter, *sctx, {.rx_burst = 64}};
 
-    const auto cid = cep.connect(kServerIp, kServerPort, 1);
+    const auto cid = cep->connect(kServerIp, kServerPort, 1);
     if (!cid) { return 1; }
     while (!capp.id || !sapp.id) {
         static_cast<void>(cloop.poll_once());
@@ -98,9 +100,9 @@ int main() {
     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const double mib_s = static_cast<double>(total_bytes) / (1024.0 * 1024.0) / elapsed;
     const double gbps = static_cast<double>(total_bytes) * 8.0 / 1e9 / elapsed;
-    if (capp.errors || sapp.errors || cep.stats().tx_errors || sep.stats().tx_errors) {
+    if (capp.errors || sapp.errors || cep->stats().tx_errors || sep->stats().tx_errors) {
         return 1;
     }
     return std::printf("bytes=%zu seconds=%.3f mib_s=%.2f gbps=%.2f tx_backpressured=%" PRIu64 "\n",
-                       total_bytes, elapsed, mib_s, gbps, cep.stats().tx_backpressured) < 0 ? 1 : 0;
+                       total_bytes, elapsed, mib_s, gbps, cep->stats().tx_backpressured) < 0 ? 1 : 0;
 }

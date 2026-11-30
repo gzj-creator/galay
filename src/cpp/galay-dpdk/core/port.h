@@ -9,7 +9,7 @@
 
 #include "mempool.h"
 #include "stats.h"
-#include "../protocol/ethernet.h"
+#include <galay/cpp/galay-net/protocol/ethernet.h>
 
 namespace galay::dpdk {
 
@@ -61,11 +61,13 @@ public:
     /// @brief 借用从设备读回的 RSS 重定向表（表项为队列编号）；未启用时为空。
     std::span<const uint16_t> rss_reta() const noexcept { return m_rss_reta; }
     /// @brief 从设备查询端口的 MAC 地址，查询失败时保留底层错误号。
-    std::expected<MacAddress, DpdkError> mac_address() const noexcept;
+    std::expected<net::MacAddress, DpdkError> mac_address() const noexcept;
     /// @brief 非阻塞查询当前链路状态（Link Up、速率与双工模式）。
     std::expected<PortLinkStatus, DpdkError> link_status() const noexcept;
     /// @brief 查询 PMD 硬件收发与丢包统计（含 imissed 与 rx_nombuf）。
     std::expected<PortHardwareStats, DpdkError> hardware_stats() const noexcept;
+    /// @brief 在控制阶段替换端口的完整组播 MAC 过滤表，传入空列表清除该表。
+    std::expected<void, DpdkError> set_multicast_macs(std::span<const net::MacAddress> addresses) noexcept;
     /// @brief 结束所有队列轮询后调用；依次停止和关闭端口，返回失败的步骤及错误号。
     std::expected<void, DpdkError> close() noexcept;
 

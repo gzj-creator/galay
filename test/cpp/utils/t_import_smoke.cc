@@ -4,6 +4,7 @@ import galay.utils;
 #include <chrono>
 #include <cstddef>
 #include <iostream>
+#include <memory>
 #include <new>
 #include <span>
 #include <string>

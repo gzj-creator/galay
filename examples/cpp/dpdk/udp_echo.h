@@ -5,10 +5,10 @@
 
 namespace galay::dpdk::example {
 
-inline constexpr MacAddress kLocalMac{2, 0, 0, 0, 0, 1};
-inline constexpr MacAddress kPeerMac{2, 0, 0, 0, 0, 2};
-inline constexpr Ipv4Address kLocalIp{192, 0, 2, 1};
-inline constexpr Ipv4Address kPeerIp{192, 0, 2, 2};
+inline constexpr net::MacAddress kLocalMac{2, 0, 0, 0, 0, 1};
+inline constexpr net::MacAddress kPeerMac{2, 0, 0, 0, 0, 2};
+inline constexpr net::Ipv4Address kLocalIp{192, 0, 2, 1};
+inline constexpr net::Ipv4Address kPeerIp{192, 0, 2, 2};
 inline constexpr uint16_t kEchoPort = 9000;
 inline constexpr uint16_t kPeerPort = 8000;
 
@@ -22,24 +22,24 @@ inline std::expected<void, DpdkError> inject_udp(QueueContext& peer, std::span<c
     for (size_t index = 0; index < payload.size(); ++index) {
         dest[index] = payload[index];
     }
-    if (!write_udp(frame.subspan(14 + 20), {kPeerPort, kEchoPort}, kPeerIp, kLocalIp, false) ||
-        !write_ipv4(frame.subspan(14), {.source = kPeerIp, .destination = kLocalIp, .protocol = 17}, false) ||
-        !write_ethernet(frame, kLocalMac, kPeerMac, kEtherTypeIpv4)) {
+    if (!udp::write_udp(frame.subspan(14 + 20), {kPeerPort, kEchoPort}, kPeerIp, kLocalIp, false) ||
+        !net::write_ipv4(frame.subspan(14), {.source = kPeerIp, .destination = kLocalIp, .protocol = 17}, false) ||
+        !net::write_ethernet(frame, kLocalMac, kPeerMac, net::kEtherTypeIpv4)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return peer.send(std::move(*outgoing));
 }
 
 inline bool verify_echo(const Mbuf& packet, std::span<const std::byte> expected) {
-    const auto frame = parse_ethernet(packet.data());
+    const auto frame = net::parse_ethernet(packet.data());
     if (!frame || frame->destination() != kPeerMac || frame->source() != kLocalMac) {
         return false;
     }
-    const auto ip = parse_ipv4(frame->payload(), false);
-    if (!ip || ip->source() != kLocalIp || ip->destination() != kPeerIp || ip->protocol() != kIpProtocolUdp) {
+    const auto ip = net::parse_ipv4(frame->payload(), false);
+    if (!ip || ip->source() != kLocalIp || ip->destination() != kPeerIp || ip->protocol() != net::kIpProtocolUdp) {
         return false;
     }
-    const auto udp = parse_udp(ip->payload(), kLocalIp, kPeerIp, false);
+    const auto udp = udp::parse_udp(ip->payload(), kLocalIp, kPeerIp, false);
     if (!udp || udp->source_port() != kEchoPort || udp->destination_port() != kPeerPort ||
         udp->payload().size() != expected.size()) {
         return false;
@@ -55,12 +55,12 @@ inline bool verify_echo(const Mbuf& packet, std::span<const std::byte> expected)
 struct ManualEcho {
     void on_packets(QueueContext& context, std::span<Mbuf> packets) {
         for (auto& packet : packets) {
-            const auto ethernet = parse_ethernet(packet.data());
-            if (!ethernet || ethernet->ether_type() != kEtherTypeIpv4) {
+            const auto ethernet = net::parse_ethernet(packet.data());
+            if (!ethernet || ethernet->ether_type() != net::kEtherTypeIpv4) {
                 continue;
             }
-            const auto ip = parse_ipv4(ethernet->payload(), false);
-            if (!ip || ip->protocol() != kIpProtocolUdp || ip->header_length() != 20 ||
+            const auto ip = net::parse_ipv4(ethernet->payload(), false);
+            if (!ip || ip->protocol() != net::kIpProtocolUdp || ip->header_length() != 20 ||
                 ip->more_fragments() || ip->fragment_offset() != 0) {
                 continue;
             }
@@ -68,14 +68,14 @@ struct ManualEcho {
             const auto destination = ip->source();
             const auto source_mac = ethernet->destination();
             const auto destination_mac = ethernet->source();
-            const auto udp = parse_udp(ip->payload(), destination, source, false);
+            const auto udp = udp::parse_udp(ip->payload(), destination, source, false);
             if (!udp || !packet.trim(packet.data().size() - 14 - ip->total_length())) {
                 continue;
             }
             auto frame = packet.data();
-            if (!write_udp(frame.subspan(34), {udp->destination_port(), udp->source_port()}, source, destination, false) ||
-                !write_ipv4(frame.subspan(14), {.source = source, .destination = destination, .protocol = 17}, false) ||
-                !write_ethernet(frame, destination_mac, source_mac, kEtherTypeIpv4)) {
+            if (!udp::write_udp(frame.subspan(34), {udp->destination_port(), udp->source_port()}, source, destination, false) ||
+                !net::write_ipv4(frame.subspan(14), {.source = source, .destination = destination, .protocol = 17}, false) ||
+                !net::write_ethernet(frame, destination_mac, source_mac, net::kEtherTypeIpv4)) {
                 continue;
             }
             if (!context.send(std::move(packet))) {

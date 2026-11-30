@@ -7,8 +7,8 @@
 #ifndef GALAY_DPDK_STACK_ARP_RESOLVER_H
 #define GALAY_DPDK_STACK_ARP_RESOLVER_H
 
-#include "arp.h"
 #include "../core/queue_context.h"
+#include <galay/cpp/galay-arp/protocol/arp.h>
 
 #include <memory>
 #include <string>
@@ -19,14 +19,14 @@ namespace galay::dpdk::stack {
 
 /// @brief IPv4 子网掩码与默认网关配置；gateway 为全零时仅支持同网段直连 ARP。
 struct Ipv4RouteConfig {
-    Ipv4Address netmask{255, 255, 255, 0};
-    Ipv4Address gateway{};
+    net::Ipv4Address netmask{255, 255, 255, 0};
+    net::Ipv4Address gateway{};
 };
 
 /// @brief 跨队列复制的邻居映射，只含地址，不持有 mbuf 或邻居表引用。
 struct ArpUpdate {
-    Ipv4Address address;
-    MacAddress mac;
+    net::Ipv4Address address;
+    net::MacAddress mac;
     /// @brief 将环消息大小补齐为 4 字节的倍数。
     std::array<uint8_t, 2> padding{};
 };
@@ -68,30 +68,32 @@ private:
 class ArpResolver {
 public:
     /// @brief 指定本地地址、MAC、TSC 频率、可选跨队列广播器及子网/网关路由配置。
-    ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout = nullptr,
+    ArpResolver(net::Ipv4Address ip, net::MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout = nullptr,
                 Ipv4RouteConfig route = {});
 
     /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址。
-    Ipv4Address resolve_next_hop(Ipv4Address destination) const noexcept;
+    net::Ipv4Address resolve_next_hop(net::Ipv4Address destination) const noexcept;
     /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功。
-    bool learn(QueueContext& context, Ipv4Address ip, MacAddress mac);
+    bool learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
     /// @brief 上层双向确认（例如收到合法 TCP ACK）后刷新对应下一跳邻居的可达时间戳。
-    void confirm_reachable(Ipv4Address destination, uint64_t now) noexcept;
+    void confirm_reachable(net::Ipv4Address destination, uint64_t now) noexcept;
     /// @brief 以 TSC 周期为时间戳查找本队列中的有效邻居；不发出请求。
-    std::optional<MacAddress> lookup(Ipv4Address ip, uint64_t now) noexcept { return m_table.lookup(ip, now); }
+    std::optional<net::MacAddress> lookup(net::Ipv4Address ip, uint64_t now) noexcept {
+        return m_table.lookup(ip, now);
+    }
     /// @brief 借用底层邻居表（供连接缓存校验 epoch）。
-    const ArpTable& table() const noexcept { return m_table; }
+    const arp::ArpTable& table() const noexcept { return m_table; }
 
     /** @brief 解析目的 IP 的下一跳 MAC；若命中且接近到期，自动触发一次后台单播预刷新。
-     *  @return 命中返回 MAC 与当前表 epoch；未命中返回空。
+     *  @return 命中返回 MAC、当前表 epoch 和进入预刷新期的时间；未命中返回空。
      */
-    ArpLookupResult resolve_for_tx(QueueContext& context, Ipv4Address destination);
+    arp::ArpLookupResult resolve_for_tx(QueueContext& context, net::Ipv4Address destination);
 
     /** @brief 将已有 Ethernet 头的连续或多段报文发往目的 IP，由解析器选路并填写目的 MAC。
      *  @details 命中邻居表时直接提交 TX 批次；未命中时发起 ARP 请求并暂存于有界待发队列。
      *  @return 成功接管 packet（可能尚待解析）；失败仍归调用者，但目的 MAC 可能已被改写。
      */
-    std::expected<void, DpdkError> transmit(QueueContext& context, Ipv4Address destination, Mbuf&& packet);
+    std::expected<void, DpdkError> transmit(QueueContext& context, net::Ipv4Address destination, Mbuf&& packet);
     /// @brief 收取跨队列 ARP 更新、按 250ms 重试丢失的 ARP 请求并释放超过 1 秒的超时报文。
     void on_tick(QueueContext& context);
 
@@ -102,28 +104,28 @@ public:
 
 private:
     struct Pending {
-        Ipv4Address address;
+        net::Ipv4Address address;
         Mbuf packet;
         uint64_t queued_at;
     };
     struct SolicitTracker {
-        Ipv4Address address;
+        net::Ipv4Address address;
         uint64_t last_solicited;
         uint8_t attempts;
     };
 
     /// @brief 使用 TX 头池分配并排入广播或单播 ARP 请求。
-    std::expected<void, DpdkError> solicit(QueueContext& context, Ipv4Address ip,
-                                           std::optional<MacAddress> unicast_target = std::nullopt);
+    std::expected<void, DpdkError> solicit(QueueContext& context, net::Ipv4Address ip,
+                                          std::optional<net::MacAddress> unicast_target = std::nullopt);
     /// @brief 填写二层目的 MAC 并提交给队列；仅成功入队才转移报文所有权。
-    std::expected<void, DpdkError> send_resolved(QueueContext& context, MacAddress mac, Mbuf&& packet);
+    std::expected<void, DpdkError> send_resolved(QueueContext& context, net::MacAddress mac, Mbuf&& packet);
 
-    Ipv4Address m_ip;
-    MacAddress m_mac;
+    net::Ipv4Address m_ip;
+    net::MacAddress m_mac;
     Ipv4RouteConfig m_route;
     uint64_t m_second;
     uint64_t m_retry_interval;
-    ArpTable m_table;
+    arp::ArpTable m_table;
     std::shared_ptr<detail::ArpFanoutState> m_fanout;
     std::vector<Pending> m_pending;
     std::vector<SolicitTracker> m_solicitations;

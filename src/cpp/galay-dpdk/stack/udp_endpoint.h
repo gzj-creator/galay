@@ -8,7 +8,7 @@
 #define GALAY_DPDK_STACK_UDP_ENDPOINT_H
 
 #include "../core/queue_context.h"
-#include "../protocol/udp.h"
+#include <galay/cpp/galay-udp/protocol/udp.h>
 
 #include <algorithm>
 #include <bit>
@@ -20,15 +20,15 @@ namespace galay::dpdk::stack {
 
 /// @brief 入口帧的链路地址及借用原始 RX 数据的 IPv4 视图。
 struct Ipv4Ingress {
-    MacAddress source_mac;
-    MacAddress destination_mac;
-    Ipv4View ip;
+    net::MacAddress source_mac;
+    net::MacAddress destination_mac;
+    net::Ipv4View ip;
 };
 
 /// @brief 本地 UDP 回调的入站信息；IPv4 和 UDP 视图均借用同一报文。
 struct UdpDatagram {
     Ipv4Ingress ingress;
-    UdpView udp;
+    udp::UdpView udp;
 };
 
 /// @brief UDP 处理器契约：在队列线程内处理借用视图，可移动 packet 接管报文。

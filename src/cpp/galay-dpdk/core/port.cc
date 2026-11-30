@@ -6,6 +6,9 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <limits>
+#include <memory>
+#include <new>
 #include <string_view>
 #include <utility>
 #include <rte_cycles.h>
@@ -103,7 +106,7 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     if (!rx_scatter &&
         (data_room <= RTE_PKTMBUF_HEADROOM ||
          static_cast<size_t>(data_room - RTE_PKTMBUF_HEADROOM) <
-             static_cast<size_t>(config.mtu) + EthernetView::kHeaderLength)) {
+             static_cast<size_t>(config.mtu) + net::EthernetView::kHeaderLength)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, ENOSPC});
     }
 
@@ -269,7 +272,7 @@ std::expected<void, DpdkError> Port::configure_and_read_rss(uint16_t reta_size,
     return {};
 }
 
-std::expected<MacAddress, DpdkError> Port::mac_address() const noexcept {
+std::expected<net::MacAddress, DpdkError> Port::mac_address() const noexcept {
     rte_ether_addr address{};
     if (const auto status = rte_eth_macaddr_get(m_id, &address); status < 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPortNotFound, -status});
@@ -304,6 +307,34 @@ std::expected<PortHardwareStats, DpdkError> Port::hardware_stats() const noexcep
         .rx_errors = stats.ierrors,
         .tx_errors = stats.oerrors,
     };
+}
+
+std::expected<void, DpdkError> Port::set_multicast_macs(std::span<const net::MacAddress> addresses) noexcept {
+    if (!m_started) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kPortNotFound, ENODEV});
+    }
+    if (addresses.size() > std::numeric_limits<uint32_t>::max()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const std::unique_ptr<rte_ether_addr[]> native{
+        addresses.empty() ? nullptr : new (std::nothrow) rte_ether_addr[addresses.size()]};
+    if (!addresses.empty() && !native) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
+    }
+    for (size_t index = 0; index < addresses.size(); ++index) {
+        constexpr net::MacAddress broadcast{255, 255, 255, 255, 255, 255};
+        const auto& mac = addresses[index];
+        if ((mac[0] & 1) == 0 || mac == broadcast) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        }
+        // 目标为固定长度 rte_ether_addr，拷贝算法的返回迭代器无需后续使用。
+        static_cast<void>(std::copy(mac.begin(), mac.end(), native[index].addr_bytes));
+    }
+    if (const auto status = rte_eth_dev_set_mc_addr_list(m_id, native.get(), static_cast<uint32_t>(addresses.size()));
+        status != 0) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMulticastFilterFailed, -status});
+    }
+    return {};
 }
 
 std::expected<void, DpdkError> Port::close() noexcept {

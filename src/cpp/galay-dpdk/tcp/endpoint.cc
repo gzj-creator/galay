@@ -9,12 +9,12 @@
 
 namespace galay::dpdk::tcp::detail {
 
-TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept {
+galay::tcp::TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept {
     if (payload.empty()) {
         return {};
     }
     const uint32_t truesize = packet.buffer_length();
-    return TcpPayload::adopt(payload, packet.release(), [](void* raw) noexcept {
+    return galay::tcp::TcpPayload::adopt(payload, packet.release(), [](void* raw) noexcept {
         rte_pktmbuf_refcnt_update(static_cast<rte_mbuf*>(raw), 1);
     }, [](void* raw) noexcept {
         rte_pktmbuf_free(static_cast<rte_mbuf*>(raw));
@@ -22,11 +22,11 @@ TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexce
 }
 
 std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::ArpResolver& arp,
-                                                TcpStack& stack, MacAddress mac,
-                                                const TcpSegment& segment) {
-    constexpr size_t l2_length = EthernetView::kHeaderLength;
-    constexpr size_t l3_length = Ipv4View::kMinHeaderLength;
-    const size_t l4_length = segment_header_length(segment);
+                                               net::MacAddress mac, const galay::tcp::TcpSegment& segment,
+                                               TcpNeighborCacheEntry* cache) {
+    constexpr size_t l2_length = net::EthernetView::kHeaderLength;
+    constexpr size_t l3_length = net::Ipv4View::kMinHeaderLength;
+    const size_t l4_length = galay::tcp::segment_header_length(segment);
     const size_t headers_length = l2_length + l3_length + l4_length;
     const size_t payload_length = segment.payload.size();
     const size_t total_length = headers_length + payload_length;
@@ -34,31 +34,28 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_tcp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) != 0;
     const bool use_tso = segment.gso_mss > 0 && context.has_tso();
-    const auto cksum_mode = use_tso ? TcpChecksumMode::kHardwareTso
-                                    : (offload_tcp ? TcpChecksumMode::kHardwareChecksum : TcpChecksumMode::kSoftware);
-
-    // 1. 优先命中连接内 MAC 缓存，零哈希查找直通；未命中时解析并回填缓存。
-    MacAddress dst_mac{};
+    // 1. 优先命中连接槽位的 MAC 缓存；未命中时解析并回填缓存。
+    net::MacAddress dst_mac{};
     bool mac_resolved = false;
-    const uint64_t current_epoch = arp.table().epoch();
-    if (segment.connection_slot != kNoConnectionSlot &&
-        stack.cached_neighbor(segment.connection_slot, current_epoch, dst_mac)) {
+    if (cache && cache->generation == segment.connection.generation &&
+        cache->arp_epoch == arp.table().epoch() && context.now_tsc() < cache->refresh_at) {
+        dst_mac = cache->mac;
         mac_resolved = true;
     } else {
         const auto resolved = arp.resolve_for_tx(context, segment.flow.remote_address);
         if (resolved.mac) {
             dst_mac = *resolved.mac;
             mac_resolved = true;
-            if (segment.connection_slot != kNoConnectionSlot) {
-                stack.update_cached_neighbor(segment.connection_slot, dst_mac, resolved.epoch);
+            if (cache) {
+                *cache = {resolved.epoch, resolved.refresh_at, segment.connection.generation, dst_mac};
             }
         }
     }
 
-    const Ipv4Spec ip{
+    const net::Ipv4Spec ip{
         .source = segment.flow.local_address,
         .destination = segment.flow.remote_address,
-        .protocol = kIpProtocolTcp,
+        .protocol = net::kIpProtocolTcp,
         .dont_fragment = true,
     };
 
@@ -75,9 +72,9 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
             return std::unexpected(packet.error());
         }
         auto frame = packet->data();
-        if (!encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
-            !write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
-            !write_ethernet(frame, dst_mac, mac, kEtherTypeIpv4)) {
+        if (!galay::tcp::encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
+            !net::write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
+            !net::write_ethernet(frame, dst_mac, mac, net::kEtherTypeIpv4)) {
             return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
         }
         packet->set_tx_offload(offload_flags, static_cast<uint16_t>(l2_length),
@@ -94,9 +91,10 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
         }
         auto hdr_span = head->data();
         const uint16_t ip_total = static_cast<uint16_t>(l3_length + l4_length + payload_length);
-        if (!encode_segment_header(hdr_span.subspan(l2_length + l3_length), segment, cksum_mode) ||
-            !write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, true) ||
-            !write_ethernet(hdr_span, dst_mac, mac, kEtherTypeIpv4)) {
+        if (!galay::tcp::encode_segment_header(hdr_span.subspan(l2_length + l3_length), segment,
+                                              galay::tcp::TcpChecksumMode::kHardwareTso) ||
+            !net::write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, true) ||
+            !net::write_ethernet(hdr_span, dst_mac, mac, net::kEtherTypeIpv4)) {
             return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
         }
         const auto payload_bytes = segment.payload.bytes();
@@ -128,9 +126,9 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
         return std::unexpected(packet.error());
     }
     auto frame = packet->data();
-    if (!encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
-        !write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
-        !write_ethernet(frame, dst_mac, mac, kEtherTypeIpv4)) {
+    if (!galay::tcp::encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
+        !net::write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
+        !net::write_ethernet(frame, dst_mac, mac, net::kEtherTypeIpv4)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     packet->set_tx_offload(offload_flags, static_cast<uint16_t>(l2_length),

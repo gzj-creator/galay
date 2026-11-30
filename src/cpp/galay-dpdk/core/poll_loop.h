@@ -11,6 +11,7 @@
 #include "queue_context.h"
 
 #include <atomic>
+#include <cerrno>
 #include <concepts>
 #include <rte_cycles.h>
 #include <rte_pause.h>
@@ -65,28 +66,30 @@ public:
         if (!thread) {
             return std::unexpected(thread.error());
         }
-        uint32_t idle = 0;
-        uint32_t idle_reclaim = 0;
-        while (!is_stopping()) {
-            const auto iter = poll_once();
-            if (iter.received || iter.tx.sent) {
-                idle = 0;
-                idle_reclaim = 0;
-            } else {
-                if (m_config.idle_tx_reclaim_every && ++idle_reclaim == m_config.idle_tx_reclaim_every) {
-                    static_cast<void>(m_context.reclaim_tx_done());
-                    idle_reclaim = 0;
-                }
-                if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
-                    rte_pause();
-                    idle = 0;
-                }
-            }
-        }
+        run_iterations(m_stopping);
+        // PMD 不支持回收时由 QueueContext 返回 0；关闭时无需读取回收数量。
         static_cast<void>(m_context.reclaim_tx_done(0));
         return thread->close();
     }
 
+    /// @brief 在已绑定的线程上轮询，直到外部停止标志生效，再提交一次积压的 TX 报文。
+    std::expected<void, DpdkError> run_bound(const std::atomic<bool>& stopping) {
+        if (m_config.rx_burst == 0 || m_config.rx_burst > kMaxBurst) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        }
+        run_iterations(stopping);
+        // 先回收已完成的描述符，再尝试提交最后剩余的包。
+        static_cast<void>(m_context.reclaim_tx_done(0));
+        const auto tx = m_context.flush();
+        if (tx.sent != 0) {
+            // PMD 不支持回收时由 QueueContext 返回 0。
+            static_cast<void>(m_context.reclaim_tx_done(0));
+        }
+        if (tx.pending != 0) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kTxPendingOnStop, ENOBUFS});
+        }
+        return {};
+    }
     /** @brief 执行一轮 RX、回调、批量回收未移走 mbuf 和 TX 提交；不绑定线程，也不检查停止标志。
      *  @return 本轮交付的 RX 数及 TX 提交统计（包括回调内提前 flush 的结果）。
      */
@@ -124,6 +127,28 @@ public:
     bool is_stopping() const noexcept { return m_stopping.load(std::memory_order_relaxed); }
 
 private:
+    void run_iterations(const std::atomic<bool>& stopping) {
+        uint32_t idle = 0;
+        uint32_t idle_reclaim = 0;
+        while (!stopping.load(std::memory_order_relaxed)) {
+            const auto iter = poll_once();
+            if (iter.received || iter.tx.sent) {
+                idle = 0;
+                idle_reclaim = 0;
+            } else {
+                if (m_config.idle_tx_reclaim_every && ++idle_reclaim == m_config.idle_tx_reclaim_every) {
+                    // 空闲清理只用于回收资源，无需记录 PMD 完成数。
+                    static_cast<void>(m_context.reclaim_tx_done());
+                    idle_reclaim = 0;
+                }
+                if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
+                    rte_pause();
+                    idle = 0;
+                }
+            }
+        }
+    }
+
     Handler& m_handler;
     QueueContext& m_context;
     Config m_config;

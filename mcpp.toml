@@ -50,6 +50,26 @@ main = "test/cpp/config/t2_mcpp_full_import.cc"
 required_features = ["full"]
 cxxflags = ["-UNDEBUG"]
 
+[targets.test_net_import]
+kind = "bin"
+main = "test/cpp/dpdk/import/net.cc"
+required_features = ["net"]
+
+[targets.test_tcp_import]
+kind = "bin"
+main = "test/cpp/dpdk/import/tcp.cc"
+required_features = ["tcp"]
+
+[targets.test_udp_import]
+kind = "bin"
+main = "test/cpp/dpdk/import/udp.cc"
+required_features = ["udp"]
+
+[targets.test_arp_import]
+kind = "bin"
+main = "test/cpp/dpdk/import/arp.cc"
+required_features = ["arp"]
+
 [targets.test_dpdk_import]
 kind = "bin"
 main = "test/cpp/dpdk/t20_import_smoke.cc"
@@ -58,12 +78,17 @@ required_features = ["dpdk"]
 [targets.example_dpdk_udp_echo_import]
 kind = "bin"
 main = "examples/cpp/dpdk/mcpp/e1_udp_echo.cc"
-required_features = ["dpdk-io"]
+required_features = ["dpdk"]
 
 [targets.example_dpdk_udp_server_import]
 kind = "bin"
 main = "examples/cpp/dpdk/mcpp/e2_udp_server.cc"
-required_features = ["dpdk-io"]
+required_features = ["dpdk"]
+
+[targets.example_dpdk_udp_receive_import]
+kind = "bin"
+main = "examples/cpp/dpdk/mcpp/e3_udp_receive.cc"
+required_features = ["dpdk"]
 
 [targets.test_redis_pool_initialize_move]
 kind = "bin"
@@ -315,23 +340,38 @@ full = [
     "tracing",
 ]
 
-[features.dpdk]
+[features.net]
 sources = [
-    "src/cpp/galay-dpdk/module/galay_dpdk.cppm",
-    "src/cpp/galay-dpdk/protocol/*.cc",
-    "src/cpp/galay-dpdk/stack/arp.cc",
-    "src/cpp/galay-dpdk/stack/icmp.cc",
-    "src/cpp/galay-dpdk/tcp/segment.cc",
-    "src/cpp/galay-dpdk/tcp/stack.cc",
-    "src/cpp/galay-dpdk/tcp/stack_receive.cc",
-    "src/cpp/galay-dpdk/tcp/stack_timers.cc",
-    "src/cpp/galay-dpdk/tcp/timer_wheel.cc",
+    "src/cpp/galay-net/module/galay_net.cppm",
+    "src/cpp/galay-net/protocol/*.cc",
 ]
 
-[features.dpdk-io]
-implies = ["dpdk"]
-defines = ["GALAY_DPDK_HAS_IO=1"]
+[features.tcp]
+implies = ["net"]
 sources = [
+    "src/cpp/galay-tcp/module/galay_tcp.cppm",
+    "src/cpp/galay-tcp/protocol/*.cc",
+    "src/cpp/galay-tcp/stack/*.cc",
+]
+
+[features.udp]
+implies = ["net"]
+sources = [
+    "src/cpp/galay-udp/module/galay_udp.cppm",
+    "src/cpp/galay-udp/protocol/*.cc",
+]
+
+[features.arp]
+implies = ["net"]
+sources = [
+    "src/cpp/galay-arp/module/galay_arp.cppm",
+    "src/cpp/galay-arp/protocol/*.cc",
+]
+
+[features.dpdk]
+implies = ["tcp", "udp", "arp"]
+sources = [
+    "src/cpp/galay-dpdk/module/galay_dpdk.cppm",
     "src/cpp/galay-dpdk/common/error.cc",
     "src/cpp/galay-dpdk/core/*.cc",
     "src/cpp/galay-dpdk/stack/arp_resolver.cc",

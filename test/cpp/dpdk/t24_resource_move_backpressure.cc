@@ -9,10 +9,12 @@
 #include <chrono>
 #include <vector>
 
+namespace net = galay::net;
+namespace arp = galay::arp;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
-namespace tcp = dpdk::tcp;
-namespace fixture = dpdk::test;
+namespace tcp = galay::tcp;
+namespace fixture = tcp::test;
 
 namespace {
 
@@ -101,16 +103,16 @@ int main() {
     CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
 
     // 3. 验证跨网段默认网关选路与 ARP 250ms 重传机制。
-    constexpr dpdk::MacAddress local_mac{2, 0, 0, 0, 0, 11};
-    constexpr dpdk::MacAddress peer_mac{2, 0, 0, 0, 0, 22};
-    constexpr dpdk::Ipv4Address local_ip{192, 0, 2, 10};
-    constexpr dpdk::Ipv4Address gw_ip{192, 0, 2, 1};
-    constexpr dpdk::Ipv4Address remote_ip{198, 51, 100, 99};
+    constexpr net::MacAddress local_mac{2, 0, 0, 0, 0, 11};
+    constexpr net::MacAddress peer_mac{2, 0, 0, 0, 0, 22};
+    constexpr net::Ipv4Address local_ip{192, 0, 2, 10};
+    constexpr net::Ipv4Address gw_ip{192, 0, 2, 1};
+    constexpr net::Ipv4Address remote_ip{198, 51, 100, 99};
     const uint64_t hz = 1000; // 模拟 1000 ticks/sec，便于确定性推进 250ms
     stack::ArpResolver resolver{local_ip, local_mac, hz, nullptr,
                                 {.netmask = {255, 255, 255, 0}, .gateway = gw_ip}};
     CHECK(resolver.resolve_next_hop(remote_ip) == gw_ip);
-    CHECK(resolver.resolve_next_hop({192, 0, 2, 55}) == dpdk::Ipv4Address{192, 0, 2, 55});
+    CHECK(resolver.resolve_next_hop({192, 0, 2, 55}) == net::Ipv4Address{192, 0, 2, 55});
     bundle->local_ctx.set_now_tsc(1000);
     auto frame = bundle->local_ctx.allocate(0, 60);
     CHECK(frame && resolver.transmit(bundle->local_ctx, remote_ip, std::move(*frame)));
@@ -118,7 +120,7 @@ int main() {
     {
         std::array<dpdk::Mbuf, 1> req{};
         CHECK(bundle->peer_ctx.receive(req) == 1);
-        const auto parsed = stack::parse_arp(req[0].data().subspan(14));
+        const auto parsed = arp::parse_arp(req[0].data().subspan(14));
         CHECK(parsed && parsed->target_ip == gw_ip);
     }
     // 丢弃首个 ARP 请求后，前进 250ms 应自动重传 ARP 请求！
@@ -128,7 +130,7 @@ int main() {
     {
         std::array<dpdk::Mbuf, 1> retry{};
         CHECK(bundle->peer_ctx.receive(retry) == 1);
-        const auto parsed = stack::parse_arp(retry[0].data().subspan(14));
+        const auto parsed = arp::parse_arp(retry[0].data().subspan(14));
         CHECK(parsed && parsed->target_ip == gw_ip);
     }
     // 学习网关 MAC 后，原待发报文应成功发往 gw_mac。
@@ -138,7 +140,7 @@ int main() {
     {
         std::array<dpdk::Mbuf, 1> delivered{};
         CHECK(bundle->peer_ctx.receive(delivered) == 1);
-        CHECK(dpdk::read_octets<6>(delivered[0].data(), 0) == peer_mac);
+        CHECK(net::read_octets<6>(delivered[0].data(), 0) == peer_mac);
     }
 
     // 4. 验证 SourcePortPool O(1) 分配与拉模式大流零 ENOBUFS 丢段。
@@ -147,21 +149,22 @@ int main() {
     auto client_stack = tcp::TcpStack::create(client_cfg);
     auto server_stack = tcp::TcpStack::create(server_cfg);
     CHECK(client_stack && server_stack && server_stack->listen({.port = fixture::kServerPort}));
-    auto port_pool = tcp::SourcePortPool::create(bundle->local_port, 0, fixture::kClientIp,
+    auto port_pool = dpdk::tcp::SourcePortPool::create(bundle->local_port, 0, fixture::kClientIp,
                                                  fixture::kServerIp, fixture::kServerPort, {50000, 50015});
     CHECK(port_pool && port_pool->capacity() == 16);
 
     EchoApp client_app;
     EchoApp server_app;
     const uint64_t real_hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint client_ep{bundle->local_ctx, *client_stack, local_mac, client_app, real_hz, 0, &bundle->local_port};
-    tcp::TcpEndpoint server_ep{bundle->peer_ctx, *server_stack, peer_mac, server_app, real_hz, 0, &bundle->peer_port};
-    stack::Ipv4Router client_router{client_ep};
-    stack::Ipv4Router server_router{server_ep};
+    auto client_ep = dpdk::tcp::TcpEndpoint<EchoApp>::create(bundle->local_ctx, *client_stack, local_mac, client_app, real_hz, 0, &bundle->local_port);
+    auto server_ep = dpdk::tcp::TcpEndpoint<EchoApp>::create(bundle->peer_ctx, *server_stack, peer_mac, server_app, real_hz, 0, &bundle->peer_port);
+    CHECK(client_ep && server_ep);
+    stack::Ipv4Router client_router{*client_ep};
+    stack::Ipv4Router server_router{*server_ep};
     dpdk::PollLoop client_loop{client_router, bundle->local_ctx};
     dpdk::PollLoop server_loop{server_router, bundle->peer_ctx};
 
-    const auto cid = client_ep.connect_with_pool(fixture::kServerIp, fixture::kServerPort, *port_pool);
+    const auto cid = client_ep->connect_with_pool(fixture::kServerIp, fixture::kServerPort, *port_pool);
     CHECK(cid);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((!client_app.id || !server_app.id) && std::chrono::steady_clock::now() < deadline) {
@@ -177,7 +180,7 @@ int main() {
         static_cast<void>(server_loop.poll_once());
     }
     CHECK(server_app.received == bulk.size());
-    CHECK(client_ep.stats().tx_errors == 0 && server_ep.stats().tx_errors == 0);
+    CHECK(client_ep->stats().tx_errors == 0 && server_ep->stats().tx_errors == 0);
     CHECK(client_app.errors == 0 && server_app.errors == 0);
     return 0;
 }

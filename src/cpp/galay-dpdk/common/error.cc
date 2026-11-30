@@ -37,6 +37,9 @@ const char* error_name(DpdkErrorCode code) noexcept {
     case DpdkErrorCode::kMtuInvalid: return "invalid port MTU or mempool data room";
     case DpdkErrorCode::kLinkDown: return "port link did not come up";
     case DpdkErrorCode::kCpuBusy: return "CPU core already bound by another poll thread";
+    case DpdkErrorCode::kResourceAllocFailed: return "resource allocation failed";
+    case DpdkErrorCode::kMulticastFilterFailed: return "multicast MAC filter configuration failed";
+    case DpdkErrorCode::kTxPendingOnStop: return "TX packets still pending at shutdown";
     }
     return "unknown DPDK error";
 }

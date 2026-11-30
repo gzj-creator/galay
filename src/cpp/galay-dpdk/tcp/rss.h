@@ -7,7 +7,7 @@
 #ifndef GALAY_DPDK_TCP_RSS_H
 #define GALAY_DPDK_TCP_RSS_H
 
-#include "stack.h"
+#include <galay/cpp/galay-tcp/stack/stack.h>
 #include "../core/port.h"
 
 #include <vector>
@@ -28,7 +28,7 @@ struct EphemeralPorts {
  *  @return 命中的队列编号；密钥或表长度不合法时返回 RSS 配置错误。
  */
 std::expected<uint16_t, DpdkError>
-rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
+rss_queue(const galay::tcp::TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
           RssHashMode mode = RssHashMode::kSymmetricKeyToeplitz) noexcept;
 
 /** @brief 从 entropy 指定的起点循环扫描 range，选择未占用且回复会落到本队列的源端口。
@@ -36,8 +36,8 @@ rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uin
  *  @return 成功返回选中的端口（不占用它）；参数错误或找不到匹配端口时返回 DpdkError。
  */
 std::expected<uint16_t, DpdkError>
-select_source_port(const TcpStack& stack, const Port& port, uint16_t queue,
-                   Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
+select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t queue,
+                   net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
                    EphemeralPorts range = {}) noexcept;
 
 /** @brief 面向固定上游（remote_ip, remote_port）的每队列预分桶 O(1) 源端口分配器。
@@ -47,20 +47,20 @@ class SourcePortPool {
 public:
     /// @brief 为指定端口队列和远端目标预筛选所有归属本队列的本地源端口。
     static std::expected<SourcePortPool, DpdkError>
-    create(const Port& port, uint16_t queue, Ipv4Address local_ip,
-           Ipv4Address remote_ip, uint16_t remote_port, EphemeralPorts range = {});
+    create(const Port& port, uint16_t queue, net::Ipv4Address local_ip,
+           net::Ipv4Address remote_ip, uint16_t remote_port, EphemeralPorts range = {});
 
     /// @brief O(1) 均摊获取一个当前未被 stack 占用的归属本队列源端口。
-    std::expected<uint16_t, DpdkError> acquire(const TcpStack& stack) noexcept;
+    std::expected<uint16_t, DpdkError> acquire(const galay::tcp::TcpStack& stack) noexcept;
 
     /// @brief 返回预筛选后归属本队列的候选源端口总数。
     size_t capacity() const noexcept { return m_ports.size(); }
 
 private:
-    SourcePortPool(Ipv4Address remote_ip, uint16_t remote_port, std::vector<uint16_t> ports) noexcept
+    SourcePortPool(net::Ipv4Address remote_ip, uint16_t remote_port, std::vector<uint16_t> ports) noexcept
         : m_remote_ip(remote_ip), m_remote_port(remote_port), m_ports(std::move(ports)) {}
 
-    Ipv4Address m_remote_ip{};
+    net::Ipv4Address m_remote_ip{};
     uint16_t m_remote_port = 0;
     std::vector<uint16_t> m_ports;
     size_t m_cursor = 0;

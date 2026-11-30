@@ -1,5 +1,5 @@
 /** @file ipv4_router.h
- *  @brief 本地单播 IPv4 两阶段批处理分发及 ARP/ICMP 应答。
+ *  @brief 本地 IPv4 两阶段批处理分发及 ARP/ICMP 应答。
  *  @author galay-dpdk
  *  @version 2.0
  *  @details RX Burst 内先批量入栈 TCP，批次末尾统一触发一次 on_rx_burst_complete 合并交付与出站。
@@ -8,8 +8,9 @@
 #define GALAY_DPDK_STACK_IPV4_ROUTER_H
 
 #include "arp_resolver.h"
-#include "icmp.h"
 #include "udp_endpoint.h"
+
+#include <galay/cpp/galay-net/protocol/icmp.h>
 
 namespace galay::dpdk::stack {
 
@@ -39,18 +40,18 @@ struct Ipv4RouterStats {
 /** @brief 复用入站 packet 生成 UDP 回显，交换地址和端口，保留 UDP 载荷。
  *  @param datagram 由 packet 解析出的入口视图，调用时仍须有效。
  *  @return 成功将原 mbuf 交给 TX 批次；失败保留所有权，但缓冲区可能已改写。
- *  @note 调用后不应再访问原入口视图；校验和由软件计算或按端口配置卸载。
+ *  @note 只处理单播。调用后不应再访问原入口视图；校验和由软件计算或按端口配置卸载。
  */
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram);
 
 namespace detail {
 /// @brief 将 ARP 请求所在的 mbuf 原地改写为应答并提交到 TX 批次。
-std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
-                                         Ipv4Address address, MacAddress mac);
+std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,
+                                         net::Ipv4Address address, net::MacAddress mac);
 /// @brief 复用入站 mbuf 构造 ICMPv4 回显应答，保留标识、序号和载荷。
 std::expected<void, DpdkError> reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
-                                          const IcmpEcho& echo);
+                                          const net::IcmpEcho& echo);
 } // namespace detail
 
 /// @brief 两阶段批处理 TCP 处理器契约：单帧仅入栈，批次末尾统一合并交付事件与按配额发包。
@@ -60,12 +61,13 @@ concept TcpPacketHandler = requires(Handler& handler, QueueContext& context, Mbu
     { handler.on_tcp_packet(context, packet, ingress, arp) } -> std::same_as<void>;
     { handler.on_rx_burst_complete(context, arp) } -> std::same_as<void>;
     { handler.on_tick(context, arp) } -> std::same_as<void>;
-    { handler.address() } -> std::same_as<Ipv4Address>;
-    { handler.mac() } -> std::same_as<MacAddress>;
+    { handler.address() } -> std::same_as<net::Ipv4Address>;
+    { handler.mac() } -> std::same_as<net::MacAddress>;
     { handler.tsc_hz() } -> std::same_as<uint64_t>;
 };
 
 /// @brief 队列线程的本地 IPv4 入口；处理 ARP 和 ICMP echo，分发 UDP 和可选的两阶段批处理 TCP。
+/// @details 提供 accepts_multicast(address, mac) 的 UDP 端点可接收选择加入的 IPv4 组播。
 template <typename Udp = void, typename TcpHandler = void>
     requires (std::same_as<TcpHandler, void> || TcpPacketHandler<TcpHandler>)
 class Ipv4Router {
@@ -73,7 +75,7 @@ public:
     /** @brief 为本队列的本地 IP 和 MAC 初始化分发器、邻居表与可选默认网关路由。
      *  @note udp、非空 fanout 和非空 tcp 均由调用方持有且须比本对象活得更久。
      */
-    Ipv4Router(Ipv4Address address, MacAddress mac, uint64_t tsc_hz, Udp* udp,
+    Ipv4Router(net::Ipv4Address address, net::MacAddress mac, uint64_t tsc_hz, Udp* udp,
                ArpFanout* fanout = nullptr, Ipv4RouteConfig route = {})
         requires std::same_as<TcpHandler, void>
         : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout, route) {}
@@ -112,27 +114,31 @@ public:
     ArpResolver& arp() noexcept { return m_arp; }
 
 private:
-    void handle_arp(QueueContext& context, Mbuf& packet, const EthernetView& ethernet) {
-        constexpr MacAddress broadcast{255, 255, 255, 255, 255, 255};
+    static constexpr bool kAcceptsMulticast = requires(Udp& udp, net::Ipv4Address address, net::MacAddress mac) {
+        { udp.accepts_multicast(address, mac) } -> std::same_as<bool>;
+    };
+
+    void handle_arp(QueueContext& context, Mbuf& packet, const net::EthernetView& ethernet) {
+        constexpr net::MacAddress broadcast{255, 255, 255, 255, 255, 255};
         if (ethernet.destination() != m_mac && ethernet.destination() != broadcast) {
             ++m_stats.filtered;
             return;
         }
-        const auto message = parse_arp(ethernet.payload());
+        const auto message = arp::parse_arp(ethernet.payload());
         if (!message || message->sender_mac != ethernet.source() || (message->sender_mac[0] & 1) ||
-            message->sender_mac == MacAddress{}) {
+            message->sender_mac == net::MacAddress{}) {
             ++m_stats.invalid_arp;
             return;
         }
         if (message->target_ip != m_address ||
-            (message->operation == ArpOperation::kReply && message->target_mac != m_mac)) {
+            (message->operation == arp::ArpOperation::kReply && message->target_mac != m_mac)) {
             ++m_stats.filtered;
             return;
         }
         if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
             ++m_stats.arp_learned;
         }
-        if (message->operation == ArpOperation::kRequest) {
+        if (message->operation == arp::ArpOperation::kRequest) {
             if (detail::reply_arp(context, packet, *message, m_address, m_mac)) {
                 ++m_stats.arp_replied;
             } else {
@@ -143,16 +149,24 @@ private:
 
     /// @brief 分类单帧并更新统计；若成功交付 TCP 处理器则返回 true。
     bool dispatch(QueueContext& context, Mbuf& packet) {
-        const auto ethernet = parse_ethernet(packet.data());
+        const auto ethernet = net::parse_ethernet(packet.data());
         if (!ethernet) {
             ++m_stats.invalid_ethernet;
             return false;
         }
-        if (ethernet->ether_type() == kEtherTypeArp) {
+        if (ethernet->ether_type() == net::kEtherTypeArp) {
             handle_arp(context, packet, *ethernet);
             return false;
         }
-        if (ethernet->destination() != m_mac) {
+        const auto destination_mac = ethernet->destination();
+        const bool local_mac = destination_mac == m_mac;
+        bool matching_mac = local_mac;
+        if constexpr (kAcceptsMulticast) {
+            matching_mac = local_mac ||
+                           (m_udp && destination_mac[0] == 0x01 && destination_mac[1] == 0x00 &&
+                            destination_mac[2] == 0x5e && (destination_mac[3] & 0x80) == 0);
+        }
+        if (!matching_mac) {
             ++m_stats.filtered;
             return false;
         }
@@ -161,16 +175,25 @@ private:
             ++m_stats.bad_checksum;
             return false;
         }
-        const auto ip = parse_ipv4(ethernet->payload(), ip_status == ChecksumStatus::kGood);
+        const auto ip = net::parse_ipv4(ethernet->payload(), ip_status == ChecksumStatus::kGood);
         if (!ip) {
-            if (ip.error().code() == ParseErrorCode::kBadChecksum) {
+            if (ip.error().code() == net::ParseErrorCode::kBadChecksum) {
                 ++m_stats.bad_checksum;
             } else {
                 ++m_stats.invalid_ipv4;
             }
             return false;
         }
-        if (ip->destination() != m_address || ip->ttl() == 0 || ip->source()[0] == 0 || ip->source()[0] >= 224) {
+        const auto destination = ip->destination();
+        bool accepted = local_mac && destination == m_address;
+        if constexpr (kAcceptsMulticast) {
+            if (!local_mac) {
+                accepted = ip->protocol() == net::kIpProtocolUdp && (destination[0] & 0xf0) == 0xe0 &&
+                           m_udp->accepts_multicast(destination, destination_mac);
+            }
+        }
+        const auto source = ip->source();
+        if (!accepted || ip->ttl() == 0 || source[0] == 0 || source[0] >= 224) {
             ++m_stats.filtered;
             return false;
         }
@@ -178,16 +201,16 @@ private:
             ++m_stats.fragments;
             return false;
         }
-        const Ipv4Ingress ingress{ethernet->source(), m_mac, *ip};
-        if (ip->protocol() == kIpProtocolIcmp) {
-            const auto echo = parse_icmp_echo(ip->payload());
+        const Ipv4Ingress ingress{ethernet->source(), destination_mac, *ip};
+        if (ip->protocol() == net::kIpProtocolIcmp) {
+            const auto echo = net::parse_icmp_echo(ip->payload());
             if (!echo) {
-                if (echo.error().code() == ParseErrorCode::kBadChecksum) {
+                if (echo.error().code() == net::ParseErrorCode::kBadChecksum) {
                     ++m_stats.bad_checksum;
                 } else {
                     ++m_stats.invalid_icmp;
                 }
-            } else if (echo->type == IcmpEchoType::kRequest) {
+            } else if (echo->type == net::IcmpEchoType::kRequest) {
                 if (detail::reply_icmp(context, packet, ingress, *echo)) {
                     ++m_stats.icmp_replied;
                 } else {
@@ -196,9 +219,9 @@ private:
             }
             return false;
         }
-        if (ip->protocol() != kIpProtocolUdp) {
+        if (ip->protocol() != net::kIpProtocolUdp) {
             if constexpr (!std::same_as<TcpHandler, void>) {
-                if (ip->protocol() == kIpProtocolTcp) {
+                if (ip->protocol() == net::kIpProtocolTcp) {
                     m_tcp->on_tcp_packet(context, packet, ingress, m_arp);
                     ++m_stats.tcp_delivered;
                     return true;
@@ -224,23 +247,23 @@ private:
             ++m_stats.bad_checksum;
             return;
         }
-        const auto udp = parse_udp(ingress.ip.payload(), ingress.ip.source(), m_address,
-                                   transport_status == ChecksumStatus::kGood);
-        if (!udp) {
-            if (udp.error().code() == ParseErrorCode::kBadChecksum) {
+        const auto datagram = udp::parse_udp(ingress.ip.payload(), ingress.ip.source(), ingress.ip.destination(),
+                                              transport_status == ChecksumStatus::kGood);
+        if (!datagram) {
+            if (datagram.error().code() == net::ParseErrorCode::kBadChecksum) {
                 ++m_stats.bad_checksum;
             } else {
                 ++m_stats.invalid_udp;
             }
-        } else if (m_udp->dispatch(context, packet, UdpDatagram{ingress, *udp})) {
+        } else if (m_udp->dispatch(context, packet, UdpDatagram{ingress, *datagram})) {
             ++m_stats.udp_delivered;
         } else {
             ++m_stats.udp_unbound;
         }
     }
 
-    Ipv4Address m_address;
-    MacAddress m_mac;
+    net::Ipv4Address m_address;
+    net::MacAddress m_mac;
     Udp* m_udp;
     ArpResolver m_arp;
     TcpHandler* m_tcp = nullptr;

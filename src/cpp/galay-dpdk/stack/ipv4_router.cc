@@ -15,11 +15,11 @@ namespace {
  */
 std::expected<std::span<std::byte>, DpdkError>
 prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
-    constexpr size_t ethernet_size = EthernetView::kHeaderLength;
-    constexpr size_t header_size = Ipv4View::kMinHeaderLength;
+    constexpr size_t ethernet_size = net::EthernetView::kHeaderLength;
+    constexpr size_t header_size = net::Ipv4View::kMinHeaderLength;
     constexpr size_t prefix = ethernet_size + header_size;
     const auto payload = ingress.ip.payload();
-    const Ipv4Spec spec{.source = ingress.ip.destination(), .destination = ingress.ip.source(),
+    const net::Ipv4Spec spec{.source = ingress.ip.destination(), .destination = ingress.ip.source(),
                         .protocol = ingress.ip.protocol(), .dont_fragment = true};
     auto frame = packet.data();
     const size_t input_prefix = ethernet_size + ingress.ip.header_length();
@@ -38,8 +38,8 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
         return std::unexpected(trimmed.error());
     }
     frame = packet.data();
-    if (!write_ethernet(frame, ingress.source_mac, ingress.destination_mac, kEtherTypeIpv4) ||
-        !write_ipv4(frame.subspan(ethernet_size), spec, offload_ip)) {
+    if (!net::write_ethernet(frame, ingress.source_mac, ingress.destination_mac, net::kEtherTypeIpv4) ||
+        !net::write_ipv4(frame.subspan(ethernet_size), spec, offload_ip)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return frame.subspan(prefix);
@@ -50,15 +50,18 @@ prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     const auto source = datagram.ingress.ip.destination();
+    if (source[0] >= 224 || (datagram.ingress.destination_mac[0] & 1) != 0) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
     const auto destination = datagram.ingress.ip.source();
-    const UdpSpec spec{datagram.udp.destination_port(), datagram.udp.source_port()};
+    const udp::UdpSpec spec{datagram.udp.destination_port(), datagram.udp.source_port()};
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_udp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) != 0;
     auto transport = prepare_reply(packet, datagram.ingress, offload_ip);
     if (!transport) {
         return std::unexpected(transport.error());
     }
-    if (!write_udp(*transport, spec, source, destination, offload_udp)) {
+    if (!udp::write_udp(*transport, spec, source, destination, offload_udp)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     const uint64_t flags = (offload_ip || offload_udp ? RTE_MBUF_F_TX_IPV4 : 0) |
@@ -68,12 +71,12 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     return context.send(std::move(packet));
 }
 
-std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const ArpMessage& request,
-                                                Ipv4Address address, MacAddress mac) {
+std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,
+                                               net::Ipv4Address address, net::MacAddress mac) {
     auto frame = packet.data();
-    if (!write_ethernet(frame, request.sender_mac, mac, kEtherTypeArp) ||
-        !write_arp(frame.subspan(EthernetView::kHeaderLength),
-                   {ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
+    if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
+        !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
+                        {arp::ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     packet.set_tx_offload(0, 0, 0);
@@ -81,12 +84,12 @@ std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& pa
 }
 
 std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
-                                                 const IcmpEcho& echo) {
+                                                 const net::IcmpEcho& echo) {
     auto transport = prepare_reply(packet, ingress, false);
     if (!transport) {
         return std::unexpected(transport.error());
     }
-    if (!write_icmp_echo(*transport, IcmpEchoType::kReply, echo.identifier, echo.sequence)) {
+    if (!net::write_icmp_echo(*transport, net::IcmpEchoType::kReply, echo.identifier, echo.sequence)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     packet.set_tx_offload(0, 0, 0);

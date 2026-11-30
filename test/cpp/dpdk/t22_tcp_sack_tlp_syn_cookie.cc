@@ -1,16 +1,16 @@
 #include "check.h"
 #include "tcp_fixture.h"
-#include <galay/cpp/galay-dpdk/common/checksum.h>
-#include <galay/cpp/galay-dpdk/protocol/ipv4.h>
-#include <galay/cpp/galay-dpdk/protocol/tcp.h>
+#include <galay/cpp/galay-net/common/checksum.h>
+#include <galay/cpp/galay-net/protocol/ipv4.h>
+#include <galay/cpp/galay-tcp/protocol/tcp.h>
 
 #include <algorithm>
 #include <atomic>
 #include <vector>
 
-namespace dpdk = galay::dpdk;
-namespace tcp = dpdk::tcp;
-namespace fixture = dpdk::test;
+namespace net = galay::net;
+namespace tcp = galay::tcp;
+namespace fixture = tcp::test;
 
 namespace {
 
@@ -19,8 +19,8 @@ int test_checksum_and_split_headers() {
     for (size_t i = 0; i < payload.size(); ++i) {
         payload[i] = static_cast<std::byte>((i * 37 + 11) & 0xff);
     }
-    const uint16_t whole = dpdk::internet_checksum(payload);
-    dpdk::ChecksumAccumulator acc;
+    const uint16_t whole = net::internet_checksum(payload);
+    net::ChecksumAccumulator acc;
     // 故意在奇数偏移切分（1, 3, 17, 76）验证跨段奇偶对齐累加器。
     acc.add(std::span{payload}.subspan(0, 1));
     acc.add(std::span{payload}.subspan(1, 3));
@@ -28,30 +28,30 @@ int test_checksum_and_split_headers() {
     acc.add(std::span{payload}.subspan(21));
     CHECK(acc.finish() == whole);
 
-    constexpr dpdk::Ipv4Address src{10, 1, 2, 3};
-    constexpr dpdk::Ipv4Address dst{10, 4, 5, 6};
+    constexpr net::Ipv4Address src{10, 1, 2, 3};
+    constexpr net::Ipv4Address dst{10, 4, 5, 6};
     std::array<std::byte, 20> ip_hdr{};
-    CHECK(dpdk::write_ipv4_header(ip_hdr, static_cast<uint16_t>(20 + 20 + payload.size()),
-                                  {.source = src, .destination = dst, .protocol = dpdk::kIpProtocolTcp, .dont_fragment = true},
+    CHECK(net::write_ipv4_header(ip_hdr, static_cast<uint16_t>(20 + 20 + payload.size()),
+                                  {.source = src, .destination = dst, .protocol = net::kIpProtocolTcp, .dont_fragment = true},
                                   false) == 20);
-    CHECK(dpdk::internet_checksum(ip_hdr) == 0);
+    CHECK(net::internet_checksum(ip_hdr) == 0);
 
     std::array<std::byte, 20 + 97> contiguous{};
     std::ranges::copy(payload, contiguous.begin() + 20);
-    const dpdk::TcpSpec spec{.source_port = 12345, .destination_port = 80, .sequence = 1000,
+    const tcp::TcpSpec spec{.source_port = 12345, .destination_port = 80, .sequence = 1000,
                              .acknowledgement = 2000, .flags = {.psh = true, .ack = true}, .window = 4096};
-    CHECK(dpdk::write_tcp(contiguous, spec, src, dst, false) == contiguous.size());
+    CHECK(tcp::write_tcp(contiguous, spec, src, dst, false) == contiguous.size());
     std::array<std::byte, 20> split_tcp_hdr{};
-    const uint32_t payload_sum = dpdk::internet_checksum_sum(payload);
-    CHECK(dpdk::write_tcp_header(split_tcp_hdr, spec, payload.size(), payload_sum, src, dst,
-                                 dpdk::TcpChecksumMode::kSoftware) == 20);
+    const uint32_t payload_sum = net::internet_checksum_sum(payload);
+    CHECK(tcp::write_tcp_header(split_tcp_hdr, spec, payload.size(), payload_sum, src, dst,
+                                 tcp::TcpChecksumMode::kSoftware) == 20);
     CHECK(std::ranges::equal(split_tcp_hdr, std::span{contiguous}.first(20)));
 
     std::array<std::byte, 20> tso_hdr{};
-    CHECK(dpdk::write_tcp_header(tso_hdr, spec, 4096, 0, src, dst, dpdk::TcpChecksumMode::kHardwareTso) == 20);
-    const uint16_t expected_tso_cksum = dpdk::internet_checksum_fold(
-        dpdk::tso_pseudo_header_sum(std::as_bytes(std::span{src}), std::as_bytes(std::span{dst}), dpdk::kIpProtocolTcp));
-    CHECK(dpdk::read_be16(tso_hdr, 16) == expected_tso_cksum);
+    CHECK(tcp::write_tcp_header(tso_hdr, spec, 4096, 0, src, dst, tcp::TcpChecksumMode::kHardwareTso) == 20);
+    const uint16_t expected_tso_cksum = net::internet_checksum_fold(
+        net::tso_pseudo_header_sum(std::as_bytes(std::span{src}), std::as_bytes(std::span{dst}), net::kIpProtocolTcp));
+    CHECK(net::read_be16(tso_hdr, 16) == expected_tso_cksum);
     return 0;
 }
 

@@ -55,7 +55,7 @@ endif()
 if(GALAY_BUILD_TRACING)
     add_subdirectory(cpp/tracing)
 endif()
-if(GALAY_BUILD_DPDK)
+if(TARGET galay-net)
     add_subdirectory(cpp/dpdk)
 endif()
 

@@ -1,20 +1,20 @@
 #include "check.h"
-#include <galay/cpp/galay-dpdk/stack/arp.h>
+#include <galay/cpp/galay-arp/protocol/arp.h>
 
-namespace dpdk = galay::dpdk;
-namespace stack = dpdk::stack;
+namespace net = galay::net;
+namespace arp = galay::arp;
 
 int main() {
-    constexpr dpdk::Ipv4Address gw_ip{192, 0, 2, 1};
-    constexpr dpdk::Ipv4Address host_a{192, 0, 2, 10};
-    constexpr dpdk::Ipv4Address host_b{192, 0, 2, 11};
-    constexpr dpdk::MacAddress gw_mac{2, 0, 0, 0, 0, 1};
-    constexpr dpdk::MacAddress mac_a{2, 0, 0, 0, 0, 10};
-    constexpr dpdk::MacAddress mac_b{2, 0, 0, 0, 0, 11};
-    constexpr dpdk::MacAddress gw_mac2{2, 0, 0, 0, 0, 99};
+    constexpr net::Ipv4Address gw_ip{192, 0, 2, 1};
+    constexpr net::Ipv4Address host_a{192, 0, 2, 10};
+    constexpr net::Ipv4Address host_b{192, 0, 2, 11};
+    constexpr net::MacAddress gw_mac{2, 0, 0, 0, 0, 1};
+    constexpr net::MacAddress mac_a{2, 0, 0, 0, 0, 10};
+    constexpr net::MacAddress mac_b{2, 0, 0, 0, 0, 11};
+    constexpr net::MacAddress gw_mac2{2, 0, 0, 0, 0, 99};
 
     // 1. 验证 LRU 淘汰保护活跃网关，淘汰最久未访问表项。
-    stack::ArpTable table{60, 2};
+    arp::ArpTable table{60, 2};
     const uint64_t initial_epoch = table.epoch();
     CHECK(table.learn(gw_ip, gw_mac, 10));
     CHECK(table.learn(host_a, mac_a, 11));

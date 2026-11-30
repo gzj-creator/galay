@@ -3,9 +3,8 @@
 
 #include <algorithm>
 
-namespace dpdk = galay::dpdk;
-namespace tcp = dpdk::tcp;
-namespace fixture = dpdk::test;
+namespace tcp = galay::tcp;
+namespace fixture = tcp::test;
 
 int recovery() {
     auto server_config = fixture::tcp_config();

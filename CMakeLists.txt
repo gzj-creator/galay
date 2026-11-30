@@ -84,6 +84,12 @@ endif()
 if(GALAY_BUILD_TRACING)
     add_subdirectory(src/cpp/galay-tracing)
 endif()
+foreach(_galay_protocol IN ITEMS net tcp udp arp)
+    string(TOUPPER "${_galay_protocol}" _galay_protocol_upper)
+    if(GALAY_BUILD_${_galay_protocol_upper})
+        add_subdirectory(src/cpp/galay-${_galay_protocol})
+    endif()
+endforeach()
 if(GALAY_BUILD_DPDK)
     add_subdirectory(src/cpp/galay-dpdk)
 endif()
@@ -92,7 +98,7 @@ set(GALAY_INSTALL_TARGETS)
 foreach(_galay_target IN ITEMS
     galay-utils galay-serde galay-kernel galay-ssl galay-http galay-doc galay-ws galay-http2
     galay-redis galay-rpc galay-mysql galay-postgres galay-mongo galay-etcd galay-mcp
-    galay-tracing galay-dpdk
+    galay-tracing galay-net galay-tcp galay-udp galay-arp
     galay-tracing-spdlog galay-tracing-kernel
 )
     if(TARGET ${_galay_target})
@@ -131,6 +137,23 @@ if(GALAY_INSTALL_TARGETS)
         ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
         LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
         RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+endif()
+
+if(TARGET galay-dpdk)
+    if(GALAY_BUILD_SHARED_LIBS)
+        set_property(TARGET galay-dpdk APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+    endif()
+    install(TARGETS galay-dpdk
+        EXPORT galayDpdkTargets
+        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    )
+    install(EXPORT galayDpdkTargets
+        NAMESPACE galay::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
+        FILE galayDpdkTargets.cmake
     )
 endif()
 
@@ -222,6 +245,14 @@ if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
     galay_install_cpp23_module_interface(
         GALAY_BUILD_TRACING galay-tracing galay_tracing.cppm OFF)
     galay_install_cpp23_module_interface(
+        GALAY_BUILD_NET galay-net galay_net.cppm OFF)
+    galay_install_cpp23_module_interface(
+        GALAY_BUILD_TCP galay-tcp galay_tcp.cppm OFF)
+    galay_install_cpp23_module_interface(
+        GALAY_BUILD_UDP galay-udp galay_udp.cppm OFF)
+    galay_install_cpp23_module_interface(
+        GALAY_BUILD_ARP galay-arp galay_arp.cppm OFF)
+    galay_install_cpp23_module_interface(
         GALAY_BUILD_DPDK galay-dpdk galay_dpdk.cppm OFF)
     if(GALAY_BUILD_RPC AND GALAY_RPC_ENABLE_ETCD AND NOT GALAY_RPC_CPP23_MODULES_EFFECTIVE)
         install(FILES
@@ -231,20 +262,29 @@ if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
     endif()
 endif()
 
-# 目录安装是合并语义，从不删除：源码里已删除的头、以及被禁用模块（如非
-# SSL 构建的 galay-ssl）的 .cppm/module_prelude.hpp 会残留在安装树里，继续
-# 被 consumer 拾取。安装清理在 galay-utils 子目录的 install 脚本中执行，
-# 因为子目录脚本先于本文件的模块接口安装脚本运行；这样清理后仍会保留
-# 本次安装的 .cppm 和 module_prelude.hpp。仅清理本工程独占的目录。
+# 目录安装是合并语义。utils 子目录先清理旧头和模块接口，随后本文件安装新文件。
+# DPDK 和独立协议的公共头只随相应目标安装。
 install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/cpp/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp
     FILES_MATCHING
         PATTERN "module" EXCLUDE
         PATTERN "galay-dpdk" EXCLUDE
+        PATTERN "galay-net" EXCLUDE
+        PATTERN "galay-tcp" EXCLUDE
+        PATTERN "galay-udp" EXCLUDE
+        PATTERN "galay-arp" EXCLUDE
         PATTERN "*.h"
         PATTERN "*.hpp"
         PATTERN "*.inl"
 )
+foreach(_galay_protocol IN ITEMS net tcp udp arp)
+    if(TARGET galay-${_galay_protocol})
+        install(DIRECTORY ${PROJECT_SOURCE_DIR}/src/cpp/galay-${_galay_protocol}/
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-${_galay_protocol}
+            FILES_MATCHING PATTERN "module" EXCLUDE PATTERN "*.h"
+        )
+    endif()
+endforeach()
 install(DIRECTORY ${GALAY_CONCURRENTQUEUE_SOURCE_DIR}/
     DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/thirdparty/concurrentqueue
     FILES_MATCHING
@@ -285,10 +325,7 @@ set(GALAY_CONFIG_NEEDS_SPDLOG OFF)
 if(TARGET galay-tracing-spdlog)
     set(GALAY_CONFIG_NEEDS_SPDLOG ON)
 endif()
-set(GALAY_CONFIG_NEEDS_DPDK OFF)
-if(TARGET galay-dpdk AND GALAY_DPDK_ENABLE_IO)
-    set(GALAY_CONFIG_NEEDS_DPDK ON)
-endif()
+set(GALAY_CONFIG_HAS_DPDK ${GALAY_BUILD_DPDK})
 
 configure_package_config_file(
     ${PROJECT_SOURCE_DIR}/cmake/galayConfig.cmake.in

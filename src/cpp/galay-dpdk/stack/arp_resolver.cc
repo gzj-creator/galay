@@ -10,7 +10,7 @@ extern "C" {
 }
 
 #include "arp_resolver.h"
-#include "../common/binary.h"
+#include <galay/cpp/galay-net/common/binary.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -22,9 +22,9 @@ namespace {
 
 constexpr size_t kMaxPending = 128;
 constexpr uint8_t kMaxSolicitAttempts = 4;
-constexpr MacAddress kBroadcast{255, 255, 255, 255, 255, 255};
+constexpr net::MacAddress kBroadcast{255, 255, 255, 255, 255, 255};
 
-bool same_subnet(Ipv4Address a, Ipv4Address b, Ipv4Address mask) noexcept {
+bool same_subnet(net::Ipv4Address a, net::Ipv4Address b, net::Ipv4Address mask) noexcept {
     for (size_t i = 0; i < 4; ++i) {
         if ((a[i] & mask[i]) != (b[i] & mask[i])) {
             return false;
@@ -83,7 +83,7 @@ std::optional<ArpUpdate> ArpFanout::receive(size_t worker) noexcept {
     return update;
 }
 
-ArpResolver::ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout,
+ArpResolver::ArpResolver(net::Ipv4Address ip, net::MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout,
                          Ipv4RouteConfig route)
     : m_ip(ip), m_mac(mac), m_route(route), m_second(std::max<uint64_t>(tsc_hz, 1)),
       m_retry_interval(std::max<uint64_t>(m_second / 4, 1)), m_table(m_second * 60),
@@ -92,14 +92,14 @@ ArpResolver::ArpResolver(Ipv4Address ip, MacAddress mac, uint64_t tsc_hz, ArpFan
     m_solicitations.reserve(16);
 }
 
-Ipv4Address ArpResolver::resolve_next_hop(Ipv4Address destination) const noexcept {
-    if (m_route.gateway != Ipv4Address{} && !same_subnet(destination, m_ip, m_route.netmask)) {
+net::Ipv4Address ArpResolver::resolve_next_hop(net::Ipv4Address destination) const noexcept {
+    if (m_route.gateway != net::Ipv4Address{} && !same_subnet(destination, m_ip, m_route.netmask)) {
         return m_route.gateway;
     }
     return destination;
 }
 
-bool ArpResolver::learn(QueueContext& context, Ipv4Address ip, MacAddress mac) {
+bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
     if (ip == m_ip || !m_table.learn(ip, mac, context.now_tsc())) {
         return false;
     }
@@ -117,35 +117,35 @@ bool ArpResolver::learn(QueueContext& context, Ipv4Address ip, MacAddress mac) {
     return true;
 }
 
-void ArpResolver::confirm_reachable(Ipv4Address destination, uint64_t now) noexcept {
+void ArpResolver::confirm_reachable(net::Ipv4Address destination, uint64_t now) noexcept {
     static_cast<void>(m_table.confirm_reachable(resolve_next_hop(destination), now));
 }
 
 std::expected<void, DpdkError>
-ArpResolver::send_resolved(QueueContext& context, MacAddress mac, Mbuf&& packet) {
-    write_octets(packet.data(), 0, mac);
+ArpResolver::send_resolved(QueueContext& context, net::MacAddress mac, Mbuf&& packet) {
+    net::write_octets(packet.data(), 0, mac);
     return context.send(std::move(packet));
 }
 
-std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, Ipv4Address ip,
-                                                    std::optional<MacAddress> unicast_target) {
-    auto request = context.allocate_header(0, EthernetView::kHeaderLength + ArpMessage::kWireSize);
+std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, net::Ipv4Address ip,
+                                                  std::optional<net::MacAddress> unicast_target) {
+    auto request = context.allocate_header(0, net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize);
     if (!request) {
         return std::unexpected(request.error());
     }
     auto frame = request->data();
-    const MacAddress dst_mac = unicast_target.value_or(kBroadcast);
-    const MacAddress arp_target_mac = unicast_target.value_or(MacAddress{});
-    if (!write_ethernet(frame, dst_mac, m_mac, kEtherTypeArp) ||
-        !write_arp(frame.subspan(EthernetView::kHeaderLength),
-                   {ArpOperation::kRequest, m_mac, m_ip, arp_target_mac, ip})) {
+    const net::MacAddress dst_mac = unicast_target.value_or(kBroadcast);
+    const net::MacAddress arp_target_mac = unicast_target.value_or(net::MacAddress{});
+    if (!net::write_ethernet(frame, dst_mac, m_mac, net::kEtherTypeArp) ||
+        !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
+                        {arp::ArpOperation::kRequest, m_mac, m_ip, arp_target_mac, ip})) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }
     return context.send(std::move(*request));
 }
 
-ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, Ipv4Address destination) {
-    const Ipv4Address next_hop = resolve_next_hop(destination);
+arp::ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, net::Ipv4Address destination) {
+    const net::Ipv4Address next_hop = resolve_next_hop(destination);
     const auto status = m_table.lookup_status(next_hop, context.now_tsc());
     if (status.mac && status.should_refresh && !context.tx_is_full()) {
         // 后台单播预刷新失败不影响当前数据包发送，到期前仍会再次尝试。
@@ -154,12 +154,12 @@ ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, Ipv4Address d
     return status;
 }
 
-std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, Ipv4Address destination, Mbuf&& packet) {
-    if (!packet || packet.data().size() < EthernetView::kHeaderLength ||
+std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, net::Ipv4Address destination, Mbuf&& packet) {
+    if (!packet || packet.data().size() < net::EthernetView::kHeaderLength ||
         destination[0] == 0 || destination[0] >= 224 || destination == m_ip) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    const Ipv4Address next_hop = resolve_next_hop(destination);
+    const net::Ipv4Address next_hop = resolve_next_hop(destination);
     if (next_hop[0] == 0 || next_hop[0] >= 224 || next_hop == m_ip) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }

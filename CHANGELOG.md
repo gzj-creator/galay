@@ -20,6 +20,7 @@
 - kernel IO 事件循环的 poll 超时与 `TimerScheduler` 线程都等到下一个需要处理的 tick 边界，不再逐 tick 唤醒；`TimerScheduler` 去掉 1ms 下限、默认 tick 改为 1µs，提交更早的定时器时才唤醒定时器线程。1µs tick 下空等一个 30s 定时器，IO 线程的 CPU 在 macOS 由约 310ms/s 降到 0.03ms/s、Linux io_uring 由 999ms/s 降到 2.7ms/s、epoll 由 17ms/s 降到 0.03ms/s；CPU 路径 `sleep(1ms)` 晚触发 p50 在 macOS 由约 270µs 降到 16µs、Linux 由约 107µs 降到 86µs。
 - 多队列 RSS 使用标准 Toeplitz 和按设备生成的对称密钥；默认启用受容量约束的每核 mbuf 缓存。
 - TCP 端点绑定队列，IPv4 分发器支持纯 TCP 装配；拆分 TCP 收发和定时实现，统一报文写入返回值并区分 DPDK 错误原因。
+- Ethernet、IPv4、TCP、UDP 和 ARP 迁入独立的 `net`、`tcp`、`udp`、`arp` 模块。DPDK 的 mcpp `dpdk` feature 和 CMake `GALAY_BUILD_DPDK` 直接启用网卡收发。安装后通过 `find_package(galay CONFIG REQUIRED COMPONENTS dpdk)` 加载收发目标。
 
 ### Fixed
 
@@ -29,6 +30,7 @@
 ### Removed
 
 - 删除未落地的协程接入方案、形态和验收文档；删除 65536 槽 UDP handler 表、冗余 RSS 配置项及 endpoint 连接调用中的端口/队列参数。
+- 删除 `dpdk-io` feature 和 `GALAY_DPDK_ENABLE_IO` 开关。独立协议按模块启用。
 
 ### Added
 
@@ -38,7 +40,8 @@
 - 接入 DPDK EAL、端口与对称 RSS、mempool/mbuf 所有权和每核模板轮询；新增 `net_ring` 测试、UDP echo 示例、收发微基准及 C++23 模块接口。
 - 新增每队列 ARP 表与跨队列学习广播、ICMP echo、IPv4 单播过滤和 UDP 端口分发，支持不复制载荷的原地 UDP 应答。
 - 新增独立于 DPDK 的 IPv4 TCP 核心与每队列轮询端点，支持 NewReno、重传与乱序重组、窗口探测、半关闭、RX mbuf 引用和 RSS 源端口选择；增加虚拟链路故障注入及 Linux TAP 互通、长稳验证。
-- mcpp 新增 Linux `dpdk` 与 `dpdk-io` feature，分别启用无 DPDK 依赖的协议和 TCP 核心、以及通过 `pkg-config` 接入 DPDK 23.11 及以上版本的轮询收发；新增模块导入测试和 UDP ring 示例构建目标，默认及 `full` 构建仍不启用 DPDK。
+- mcpp 支持 `import galay.dpdk;`、模块导入测试和 UDP ring 示例。默认及 `full` 构建仍需显式选择 DPDK。
+- 新增单队列 `run_app` 入口、IPv4 UDP 单播和组播接收器及 UDP 往返延迟对照基准。
 - 公开 `PollThread::bind()`，支持调用方自管 DPDK 轮询线程的 CPU 亲和性和 lcore 注册，由绑定线程负责恢复亲和性并清理自身注册；不接入 Galay 协程或 fd 后端。
 
 ### Docs

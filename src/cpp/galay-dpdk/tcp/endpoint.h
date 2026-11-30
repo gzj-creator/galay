@@ -10,9 +10,16 @@
 #include "rss.h"
 #include "../stack/ipv4_router.h"
 
+#include <galay/cpp/galay-tcp/protocol/tcp.h>
+
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <new>
 #include <optional>
+#include <utility>
 #include <variant>
 #include <rte_cycles.h>
 
@@ -32,20 +39,28 @@ struct TcpEndpointStats {
 };
 
 /// @brief 主动连接失败原因：TCP 核心错误，或 DPDK/RSS 源端口选择错误。
-using TcpConnectError = std::variant<TcpErrorCode, DpdkError>;
+using TcpConnectError = std::variant<galay::tcp::TcpErrorCode, DpdkError>;
 
 namespace detail {
+/// @brief 每个连接槽位的 MAC 缓存；连接代次、ARP epoch 与预刷新时间共同约束命中。
+struct TcpNeighborCacheEntry {
+    uint64_t arp_epoch = 0;
+    uint64_t refresh_at = 0;
+    uint32_t generation = 0;
+    net::MacAddress mac{};
+};
+
 /// @brief 载荷非空时将原始 RX mbuf 引用与底层 buf_len(truesize) 转入 TcpPayload；空载荷不移动 packet。
-TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept;
+galay::tcp::TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept;
 /// @brief 利用连接 MAC 缓存、隔离头池及可选硬件 Checksum/TSO 序列化并提交出站 TCP 帧。
 std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::ArpResolver& arp,
-                                                TcpStack& stack, MacAddress mac,
-                                                const TcpSegment& segment);
+                                               net::MacAddress mac, const galay::tcp::TcpSegment& segment,
+                                               TcpNeighborCacheEntry* cache);
 } // namespace detail
 
 /// @brief 应用回调契约：在队列线程接收事件，可通过传入的核心操作对应连接。
 template <typename App>
-concept TcpApplication = requires(App& app, TcpStack& stack, TcpEvent event) {
+concept TcpApplication = requires(App& app, galay::tcp::TcpStack& stack, galay::tcp::TcpEvent event) {
     { app.on_tcp_event(stack, std::move(event)) } -> std::same_as<void>;
 };
 
@@ -55,28 +70,36 @@ concept TcpApplication = requires(App& app, TcpStack& stack, TcpEvent event) {
 template <TcpApplication App>
 class TcpEndpoint {
 public:
-    /** @brief 借用 context、stack 与 app，初始化无除法 TSC 毫秒推进器并自动协商 TSO。
-     *  @note context、stack 与 app 必须比本端点活得更久；port 用于主动建连 RSS 选端口（可选）。
+    /** @brief 预分配邻居缓存，初始化无除法 TSC 毫秒时钟并自动协商 TSO。
+     *  @note 借用 context、stack、app 及非空 port，端点由一个 IPv4 路由器驱动。
      */
-    TcpEndpoint(QueueContext& context, TcpStack& stack, MacAddress mac, App& app,
-                uint64_t tsc_hz, uint64_t now_ms = 0, const Port* port = nullptr) noexcept
-        : m_context(context), m_stack(stack), m_port(port), m_mac(mac), m_app(app),
-          m_tsc_hz(tsc_hz), m_base(rte_get_tsc_cycles()),
-          m_ticks_per_ms(std::max<uint64_t>(1, tsc_hz / 1000)),
-          m_next_ms_tsc(m_base + m_ticks_per_ms), m_start_ms(now_ms), m_current_ms(now_ms) {
-        if (m_context.has_tso() && m_context.has_multi_seg_tx() && m_stack.config().max_tso_size == 0) {
-            m_stack.set_max_tso_size(65535u - 60u);
+    static std::expected<TcpEndpoint, DpdkError> create(
+        QueueContext& context, galay::tcp::TcpStack& stack, net::MacAddress mac, App& app,
+        uint64_t tsc_hz, uint64_t now_ms = 0, const Port* port = nullptr) noexcept {
+        const size_t slots = stack.slot_capacity();
+        if (slots > static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max()) /
+                        sizeof(detail::TcpNeighborCacheEntry)) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, EOVERFLOW});
         }
+        auto cache = std::unique_ptr<detail::TcpNeighborCacheEntry[]>{
+            new (std::nothrow) detail::TcpNeighborCacheEntry[slots]};
+        if (!cache) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
+        }
+        return TcpEndpoint{context, stack, mac, app, tsc_hz, now_ms, port, std::move(cache)};
     }
 
-    Ipv4Address address() const noexcept { return m_stack.config().address; }
-    MacAddress mac() const noexcept { return m_mac; }
+    TcpEndpoint(TcpEndpoint&&) noexcept = default;
+    TcpEndpoint& operator=(TcpEndpoint&&) = delete;
+
+    net::Ipv4Address address() const noexcept { return m_stack.config().address; }
+    net::MacAddress mac() const noexcept { return m_mac; }
     uint64_t tsc_hz() const noexcept { return m_tsc_hz; }
 
     /** @brief 为当前队列选择源端口并启动主动握手；多队列时须在构造时传入 Port 或使用 connect_with_pool。
      */
-    std::expected<ConnectionId, TcpConnectError> connect(Ipv4Address remote, uint16_t remote_port,
-                                                         uint32_t entropy, EphemeralPorts range = {}) {
+    std::expected<galay::tcp::ConnectionId, TcpConnectError>
+    connect(net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy, EphemeralPorts range = {}) {
         if (m_port) {
             const auto local = select_source_port(m_stack, *m_port, m_context.queue_id(),
                                                   remote, remote_port, entropy, range);
@@ -109,8 +132,8 @@ public:
     }
 
     /// @brief 使用预分桶 O(1) SourcePortPool 启动主动连接。
-    std::expected<ConnectionId, TcpConnectError> connect_with_pool(Ipv4Address remote, uint16_t remote_port,
-                                                                   SourcePortPool& pool) {
+    std::expected<galay::tcp::ConnectionId, TcpConnectError>
+    connect_with_pool(net::Ipv4Address remote, uint16_t remote_port, SourcePortPool& pool) {
         const auto local = pool.acquire(m_stack);
         if (!local) {
             return std::unexpected(TcpConnectError{local.error()});
@@ -133,10 +156,10 @@ public:
             ++m_stats.bad_checksum;
             return;
         }
-        const auto wire = parse_tcp(ingress.ip.payload(), ingress.ip.source(), ingress.ip.destination(),
-                                    status == ChecksumStatus::kGood);
+        const auto wire = galay::tcp::parse_tcp(ingress.ip.payload(), ingress.ip.source(), ingress.ip.destination(),
+                                               status == ChecksumStatus::kGood);
         if (!wire) {
-            if (wire.error().code() == ParseErrorCode::kBadChecksum) {
+            if (wire.error().code() == net::ParseErrorCode::kBadChecksum) {
                 ++m_stats.bad_checksum;
             } else {
                 ++m_stats.malformed;
@@ -148,7 +171,7 @@ public:
             m_stack.begin_rx_burst();
             m_in_burst = true;
         }
-        m_stack.input(decode_segment(ingress.ip, *wire, detail::retain_input(packet, wire->payload())));
+        m_stack.input(galay::tcp::decode_segment(ingress.ip, *wire, detail::retain_input(packet, wire->payload())));
     }
 
     /// @brief 第二阶段（RX Burst 末尾）：合并提交本批 ACK 与邻居可达续期，再统一交付事件与按配额拉取发包。
@@ -158,7 +181,7 @@ public:
         }
         if (m_in_burst) {
             const uint64_t now = m_context.now_tsc();
-            m_stack.finish_rx_burst([&](Ipv4Address peer_ip) noexcept {
+            m_stack.finish_rx_burst([&](net::Ipv4Address peer_ip) noexcept {
                 arp.confirm_reachable(peer_ip, now);
             });
             m_in_burst = false;
@@ -178,27 +201,41 @@ public:
     const TcpEndpointStats& stats() const noexcept { return m_stats; }
 
 private:
+    TcpEndpoint(QueueContext& context, galay::tcp::TcpStack& stack, net::MacAddress mac, App& app,
+                uint64_t tsc_hz, uint64_t now_ms, const Port* port,
+                std::unique_ptr<detail::TcpNeighborCacheEntry[]> cache) noexcept
+        : m_context(context), m_stack(stack), m_port(port), m_mac(mac), m_app(app),
+          m_neighbor_cache(std::move(cache)), m_tsc_hz(tsc_hz), m_base(rte_get_tsc_cycles()),
+          m_ticks_per_ms(std::max<uint64_t>(1, tsc_hz / 1000)),
+          m_next_ms_tsc(m_base + m_ticks_per_ms), m_start_ms(now_ms), m_current_ms(now_ms) {
+        if (m_context.has_tso() && m_context.has_multi_seg_tx() && m_stack.config().max_tso_size == 0) {
+            m_stack.set_max_tso_size(65535u - 60u);
+        }
+    }
+
     struct EventDriver {
         TcpEndpoint& endpoint;
-        void on_event(TcpEvent event) { endpoint.m_app.on_tcp_event(endpoint.m_stack, std::move(event)); }
+        void on_event(galay::tcp::TcpEvent event) { endpoint.m_app.on_tcp_event(endpoint.m_stack, std::move(event)); }
     };
 
     struct SegmentDriver {
         TcpEndpoint& endpoint;
         stack::ArpResolver& arp;
 
-        bool on_segment(const TcpSegment& segment) {
+        bool on_segment(const galay::tcp::TcpSegment& segment) {
             return endpoint.transmit(arp, segment);
         }
     };
 
     /// @brief 瞬态资源满返回 false 触发拉模式背压（不丢段）；永久性编码错误记入 tx_errors 并跳过。
-    bool transmit(stack::ArpResolver& arp, const TcpSegment& segment) {
+    bool transmit(stack::ArpResolver& arp, const galay::tcp::TcpSegment& segment) {
         if (m_context.tx_is_full() && m_context.flush().sent == 0) {
             ++m_stats.tx_backpressured;
             return false;
         }
-        const auto sent = detail::transmit_segment(m_context, arp, m_stack, m_mac, segment);
+        const auto id = segment.connection;
+        auto* cache = id.valid() && id.slot < m_stack.slot_capacity() ? &m_neighbor_cache[id.slot] : nullptr;
+        const auto sent = detail::transmit_segment(m_context, arp, m_mac, segment, cache);
         if (!sent) {
             const auto code = sent.error().code();
             if (code == DpdkErrorCode::kMbufAllocFailed || code == DpdkErrorCode::kTxQueueFull ||
@@ -257,10 +294,11 @@ private:
     }
 
     QueueContext& m_context;
-    TcpStack& m_stack;
+    galay::tcp::TcpStack& m_stack;
     const Port* m_port = nullptr;
-    MacAddress m_mac;
+    net::MacAddress m_mac;
     App& m_app;
+    std::unique_ptr<detail::TcpNeighborCacheEntry[]> m_neighbor_cache;
     uint64_t m_tsc_hz;
     uint64_t m_base;
     uint64_t m_ticks_per_ms;

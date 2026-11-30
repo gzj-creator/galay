@@ -183,8 +183,8 @@ function(galay_ensure_dpdk)
     pkg_check_modules(GALAY_LIBDPDK QUIET IMPORTED_TARGET GLOBAL "libdpdk>=23.11")
     if(NOT TARGET PkgConfig::GALAY_LIBDPDK)
         message(FATAL_ERROR
-            "galay-dpdk IO requires DPDK >= 23.11 (pkg-config libdpdk). "
-            "Install libdpdk-dev, set PKG_CONFIG_PATH, or use -DGALAY_DPDK_ENABLE_IO=OFF for protocol-only builds.")
+            "galay-dpdk requires DPDK >= 23.11 (pkg-config libdpdk). "
+            "Install libdpdk-dev or set PKG_CONFIG_PATH.")
     endif()
 endfunction()
 

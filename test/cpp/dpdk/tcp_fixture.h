@@ -1,16 +1,16 @@
-#ifndef GALAY_DPDK_TEST_TCP_FIXTURE_H
-#define GALAY_DPDK_TEST_TCP_FIXTURE_H
+#ifndef GALAY_TCP_TEST_TCP_FIXTURE_H
+#define GALAY_TCP_TEST_TCP_FIXTURE_H
 
-#include <galay/cpp/galay-dpdk/tcp/stack.h>
+#include <galay/cpp/galay-tcp/stack/stack.h>
 
-namespace galay::dpdk::test {
+namespace galay::tcp::test {
 
-inline constexpr Ipv4Address kClientIp{192, 0, 2, 31};
-inline constexpr Ipv4Address kServerIp{192, 0, 2, 32};
+inline constexpr net::Ipv4Address kClientIp{192, 0, 2, 31};
+inline constexpr net::Ipv4Address kServerIp{192, 0, 2, 32};
 inline constexpr uint16_t kClientPort = 60221;
 inline constexpr uint16_t kServerPort = 8080;
 
-inline tcp::TcpConfig tcp_config(Ipv4Address ip = kServerIp) {
+inline tcp::TcpConfig tcp_config(net::Ipv4Address ip = kServerIp) {
     return {.address = ip, .isn_secret = {0x750053d17083640c, 0x6699ca6bd373acd4},
             .mtu = 576, .initial_rto_ms = 20, .min_rto_ms = 20, .delayed_ack_ms = 4,
             .time_wait_ms = 40, .fin_wait_ms = 100, .tlp = false, .nagle = false};
@@ -105,6 +105,6 @@ public:
     uint32_t server_next = 0;
 };
 
-} // namespace galay::dpdk::test
+} // namespace galay::tcp::test
 
 #endif

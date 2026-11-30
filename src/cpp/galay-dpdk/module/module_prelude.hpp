@@ -27,6 +27,9 @@
 #if __has_include(<cerrno>)
 #include <cerrno>
 #endif
+#if __has_include(<compare>)
+#include <compare>
+#endif
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
@@ -36,20 +39,35 @@
 #if __has_include(<cstdint>)
 #include <cstdint>
 #endif
-#if __has_include(<cstring>)
-#include <cstring>
-#endif
-#if __has_include(<deque>)
-#include <deque>
-#endif
 #if __has_include(<expected>)
 #include <expected>
+#endif
+#if __has_include(<galay/cpp/galay-arp/protocol/arp.h>)
+#include <galay/cpp/galay-arp/protocol/arp.h>
+#endif
+#if __has_include(<galay/cpp/galay-net/protocol/ethernet.h>)
+#include <galay/cpp/galay-net/protocol/ethernet.h>
+#endif
+#if __has_include(<galay/cpp/galay-net/protocol/icmp.h>)
+#include <galay/cpp/galay-net/protocol/icmp.h>
+#endif
+#if __has_include(<galay/cpp/galay-tcp/protocol/tcp.h>)
+#include <galay/cpp/galay-tcp/protocol/tcp.h>
+#endif
+#if __has_include(<galay/cpp/galay-tcp/stack/stack.h>)
+#include <galay/cpp/galay-tcp/stack/stack.h>
+#endif
+#if __has_include(<galay/cpp/galay-udp/protocol/udp.h>)
+#include <galay/cpp/galay-udp/protocol/udp.h>
 #endif
 #if __has_include(<limits>)
 #include <limits>
 #endif
 #if __has_include(<memory>)
 #include <memory>
+#endif
+#if __has_include(<new>)
+#include <new>
 #endif
 #if __has_include(<optional>)
 #include <optional>
@@ -69,14 +87,11 @@
 #if __has_include(<span>)
 #include <span>
 #endif
+#if __has_include(<stop_token>)
+#include <stop_token>
+#endif
 #if __has_include(<string>)
 #include <string>
-#endif
-#if __has_include(<string_view>)
-#include <string_view>
-#endif
-#if __has_include(<unordered_map>)
-#include <unordered_map>
 #endif
 #if __has_include(<utility>)
 #include <utility>

@@ -6,16 +6,17 @@
 #include <chrono>
 #include <cstdio>
 
+namespace net = galay::net;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
-namespace tcp = dpdk::tcp;
+namespace tcp = galay::tcp;
 
 namespace {
 
-constexpr dpdk::MacAddress kClientMac{2, 0, 0, 0, 0, 1};
-constexpr dpdk::MacAddress kServerMac{2, 0, 0, 0, 0, 2};
-constexpr dpdk::Ipv4Address kClientIp{192, 0, 2, 21};
-constexpr dpdk::Ipv4Address kServerIp{192, 0, 2, 22};
+constexpr net::MacAddress kClientMac{2, 0, 0, 0, 0, 1};
+constexpr net::MacAddress kServerMac{2, 0, 0, 0, 0, 2};
+constexpr net::Ipv4Address kClientIp{192, 0, 2, 21};
+constexpr net::Ipv4Address kServerIp{192, 0, 2, 22};
 constexpr uint16_t kServerPort = 9001;
 
 struct CpsApp {
@@ -65,16 +66,17 @@ int main() {
     auto sstack = tcp::TcpStack::create(scfg);
     if (!cstack || !sstack || !sstack->listen({.port = kServerPort, .backlog = 1024})) { return 1; }
 
-    auto port_pool = tcp::SourcePortPool::create(*cport, 0, kClientIp, kServerIp, kServerPort, {16384, 65535});
+    auto port_pool = dpdk::tcp::SourcePortPool::create(*cport, 0, kClientIp, kServerIp, kServerPort, {16384, 65535});
     if (!port_pool) { return dpdk::example::example_error(port_pool.error()); }
 
     CpsApp capp{.initiate_close = true};
     CpsApp sapp{.initiate_close = false};
     const uint64_t hz = rte_get_tsc_hz();
-    tcp::TcpEndpoint cep{*cctx, *cstack, kClientMac, capp, hz, 0, &*cport};
-    tcp::TcpEndpoint sep{*sctx, *sstack, kServerMac, sapp, hz, 0, &*sport};
-    stack::Ipv4Router crouter{cep};
-    stack::Ipv4Router srouter{sep};
+    auto cep = dpdk::tcp::TcpEndpoint<CpsApp>::create(*cctx, *cstack, kClientMac, capp, hz, 0, &*cport);
+    auto sep = dpdk::tcp::TcpEndpoint<CpsApp>::create(*sctx, *sstack, kServerMac, sapp, hz, 0, &*sport);
+    if (!cep || !sep) { return dpdk::example::example_error(!cep ? cep.error() : sep.error()); }
+    stack::Ipv4Router crouter{*cep};
+    stack::Ipv4Router srouter{*sep};
     dpdk::PollLoop cloop{crouter, *cctx, {.rx_burst = 64}};
     dpdk::PollLoop sloop{srouter, *sctx, {.rx_burst = 64}};
 
@@ -85,7 +87,7 @@ int main() {
     const auto start = std::chrono::steady_clock::now();
     while (sapp.closed < target_connections) {
         while (started < target_connections && (started - capp.connected) < max_inflight) {
-            if (!cep.connect_with_pool(kServerIp, kServerPort, *port_pool)) {
+            if (!cep->connect_with_pool(kServerIp, kServerPort, *port_pool)) {
                 break;
             }
             ++started;

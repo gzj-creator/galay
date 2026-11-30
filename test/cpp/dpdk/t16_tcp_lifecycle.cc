@@ -3,9 +3,8 @@
 
 #include <algorithm>
 
-namespace dpdk = galay::dpdk;
-namespace tcp = dpdk::tcp;
-namespace fixture = dpdk::test;
+namespace tcp = galay::tcp;
+namespace fixture = tcp::test;
 
 int main() {
     auto server = tcp::TcpStack::create(fixture::tcp_config(), 100);
@@ -38,7 +37,7 @@ int main() {
     std::array<std::byte, 64> wire_bytes{};
     auto wire = std::span{wire_bytes}.first(tcp::segment_header_length(segment) + segment.payload.size());
     CHECK(tcp::encode_segment(wire, segment, false) == wire.size());
-    const auto parsed = dpdk::parse_tcp(wire, fixture::kClientIp, fixture::kServerIp, false);
+    const auto parsed = tcp::parse_tcp(wire, fixture::kClientIp, fixture::kServerIp, false);
     CHECK(parsed && parsed->timestamp() == segment.timestamp && std::ranges::equal(parsed->payload(), bytes));
     fixture::transfer(link.from_client, *server);
     server->drain(link.from_server);

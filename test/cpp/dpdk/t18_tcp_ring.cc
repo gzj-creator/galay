@@ -8,10 +8,11 @@
 #include <algorithm>
 #include <chrono>
 
+namespace net = galay::net;
 namespace dpdk = galay::dpdk;
 namespace stack = dpdk::stack;
-namespace tcp = dpdk::tcp;
-namespace fixture = dpdk::test;
+namespace tcp = galay::tcp;
+namespace fixture = tcp::test;
 
 struct Application {
     std::optional<tcp::ConnectionId> id;
@@ -49,11 +50,11 @@ struct LinkFaults {
 
     void on_packets(dpdk::QueueContext& context, std::span<dpdk::Mbuf> packets) {
         for (auto& packet : packets) {
-            const auto ethernet = dpdk::parse_ethernet(packet.data());
-            if (ethernet && ethernet->ether_type() == dpdk::kEtherTypeIpv4) {
-                const auto ip = dpdk::parse_ipv4(ethernet->payload(), false);
-                if (ip && ip->protocol() == dpdk::kIpProtocolTcp) {
-                    const auto segment = dpdk::parse_tcp(ip->payload(), ip->source(), ip->destination(), false);
+            const auto ethernet = net::parse_ethernet(packet.data());
+            if (ethernet && ethernet->ether_type() == net::kEtherTypeIpv4) {
+                const auto ip = net::parse_ipv4(ethernet->payload(), false);
+                if (ip && ip->protocol() == net::kIpProtocolTcp) {
+                    const auto segment = tcp::parse_tcp(ip->payload(), ip->source(), ip->destination(), false);
                     if (segment && !segment->payload().empty()) {
                         ++payloads;
                         if (payloads == 1) {
@@ -84,8 +85,8 @@ struct LinkFaults {
 };
 
 int main() {
-    constexpr dpdk::MacAddress client_mac{2, 0, 0, 0, 0, 31};
-    constexpr dpdk::MacAddress server_mac{2, 0, 0, 0, 0, 32};
+    constexpr net::MacAddress client_mac{2, 0, 0, 0, 0, 31};
+    constexpr net::MacAddress server_mac{2, 0, 0, 0, 0, 32};
     const auto config = dpdk::example::ring_eal_config();
     auto eal = dpdk::Eal::init(config);
     CHECK(eal);
@@ -100,24 +101,24 @@ int main() {
     auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp));
     auto server = tcp::TcpStack::create(fixture::tcp_config());
     CHECK(client && server && server->listen({.port = fixture::kServerPort}));
-    const auto port = tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 1);
-    CHECK(port && *port == 49153 && !tcp::select_source_port(*client, *client_port, 1, fixture::kServerIp, fixture::kServerPort, 0));
+    const auto port = dpdk::tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort, 1);
+    CHECK(port && *port == 49153 && !dpdk::tcp::select_source_port(*client, *client_port, 1, fixture::kServerIp, fixture::kServerPort, 0));
     const std::array<uint8_t, 16> reference_key{
         0x6d, 0x5a, 0x56, 0xda, 0x25, 0x5b, 0x0e, 0xc2, 0x41, 0x67, 0x25, 0x3d, 0x43, 0xa3, 0x8f, 0xb0};
     std::array<uint16_t, 512> reference_reta;
     for (uint16_t index = 0; index < reference_reta.size(); ++index) {
         reference_reta[index] = index;
     }
-    CHECK(tcp::rss_queue({{66, 9, 149, 187}, {161, 142, 100, 80}, 2794, 1766},
+    CHECK(dpdk::tcp::rss_queue({{66, 9, 149, 187}, {161, 142, 100, 80}, 2794, 1766},
                          reference_key, reference_reta) == (0x51ccc178 & 511));
     auto key = reference_key;
     for (size_t index = 0; index < key.size(); ++index) {
         key[index] = reference_key[index % 2];
     }
     const std::array<uint16_t, 8> reta{0, 1, 2, 3, 0, 1, 2, 3};
-    const auto forward = tcp::rss_queue({fixture::kClientIp, fixture::kServerIp, *port, fixture::kServerPort}, key, reta);
-    const auto reverse = tcp::rss_queue({fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, *port}, key, reta);
-    CHECK(forward && reverse && *forward == *reverse && !tcp::rss_queue({}, std::span{key}.first(8), reta));
+    const auto forward = dpdk::tcp::rss_queue({fixture::kClientIp, fixture::kServerIp, *port, fixture::kServerPort}, key, reta);
+    const auto reverse = dpdk::tcp::rss_queue({fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, *port}, key, reta);
+    CHECK(forward && reverse && *forward == *reverse && !dpdk::tcp::rss_queue({}, std::span{key}.first(8), reta));
 
     auto client_context = dpdk::QueueContext::create(*client_port, 0);
     auto server_context = dpdk::QueueContext::create(*server_port, 0);
@@ -125,10 +126,11 @@ int main() {
     const auto hz = rte_get_tsc_hz();
     Application client_app;
     Application server_app;
-    tcp::TcpEndpoint client_endpoint{*client_context, *client, client_mac, client_app, hz, 0, &*client_port};
-    tcp::TcpEndpoint server_endpoint{*server_context, *server, server_mac, server_app, hz, 0, &*server_port};
-    stack::Ipv4Router client_router{client_endpoint};
-    stack::Ipv4Router server_router{server_endpoint};
+    auto client_endpoint = dpdk::tcp::TcpEndpoint<Application>::create(*client_context, *client, client_mac, client_app, hz, 0, &*client_port);
+    auto server_endpoint = dpdk::tcp::TcpEndpoint<Application>::create(*server_context, *server, server_mac, server_app, hz, 0, &*server_port);
+    CHECK(client_endpoint && server_endpoint);
+    stack::Ipv4Router client_router{*client_endpoint};
+    stack::Ipv4Router server_router{*server_endpoint};
     LinkFaults faults{server_router, server_app};
     dpdk::PollLoop client_loop{client_router, *client_context};
     dpdk::PollLoop server_loop{faults, *server_context};
@@ -139,9 +141,9 @@ int main() {
         }
         return finished();
     };
-    const auto connection = client_endpoint.connect(fixture::kServerIp, fixture::kServerPort, 1);
+    const auto connection = client_endpoint->connect(fixture::kServerIp, fixture::kServerPort, 1);
     CHECK(connection && progress([&] { return client_app.id && server_app.id; }));
-    const auto used = tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort,
+    const auto used = dpdk::tcp::select_source_port(*client, *client_port, 0, fixture::kServerIp, fixture::kServerPort,
                                               0, {*port, *port});
     CHECK(!used && used.error().code() == dpdk::DpdkErrorCode::kSourcePortUnavailable);
     constexpr size_t mss = 524;
@@ -163,7 +165,7 @@ int main() {
     CHECK(faults.payloads == 5 && faults.retransmissions == 1 && faults.ticks_elapsed == 2);
     CHECK(client->shutdown_write(*connection));
     CHECK(progress([&] { return client->connection_count() == 0 && server->connection_count() == 0; }));
-    CHECK(!client_app.errors && !server_app.errors && client_endpoint.stats().tx_errors == 0 && server_endpoint.stats().tx_errors == 0);
+    CHECK(!client_app.errors && !server_app.errors && client_endpoint->stats().tx_errors == 0 && server_endpoint->stats().tx_errors == 0);
     CHECK(pool->available() == 255);
     return 0;
 }

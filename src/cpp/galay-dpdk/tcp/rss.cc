@@ -2,7 +2,7 @@
  *  @brief 对称 RSS 队列预测（含 SYMMETRIC_TOEPLITZ_SORT）与预分桶 O(1) 源端口池实现。
  */
 #include "rss.h"
-#include "../common/binary.h"
+#include <galay/cpp/galay-net/common/binary.h>
 
 #include <algorithm>
 #include <array>
@@ -13,7 +13,7 @@
 namespace galay::dpdk::tcp {
 
 std::expected<uint16_t, DpdkError>
-rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
+rss_queue(const galay::tcp::TcpFlow& flow, std::span<const uint8_t> key, std::span<const uint16_t> reta,
           RssHashMode mode) noexcept {
     if (key.size() < 16 || reta.empty()) {
         return std::unexpected(DpdkError{DpdkErrorCode::kRssConfigFailed, EINVAL});
@@ -23,8 +23,8 @@ rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uin
     for (size_t index = 0; index < key_bytes.size(); ++index) {
         key_bytes[index] = static_cast<std::byte>(key[index]);
     }
-    uint32_t ip0 = read_be32(std::as_bytes(std::span{flow.local_address}), 0);
-    uint32_t ip1 = read_be32(std::as_bytes(std::span{flow.remote_address}), 0);
+    uint32_t ip0 = net::read_be32(std::as_bytes(std::span{flow.local_address}), 0);
+    uint32_t ip1 = net::read_be32(std::as_bytes(std::span{flow.remote_address}), 0);
     uint16_t p0 = flow.local_port;
     uint16_t p1 = flow.remote_port;
     if (mode == RssHashMode::kSymmetricToeplitzSort) {
@@ -42,8 +42,8 @@ rss_queue(const TcpFlow& flow, std::span<const uint8_t> key, std::span<const uin
 }
 
 std::expected<uint16_t, DpdkError>
-select_source_port(const TcpStack& stack, const Port& port, uint16_t queue,
-                   Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
+select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t queue,
+                   net::Ipv4Address remote, uint16_t remote_port, uint32_t entropy,
                    EphemeralPorts range) noexcept {
     if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
@@ -59,7 +59,7 @@ select_source_port(const TcpStack& stack, const Port& port, uint16_t queue,
         if (port.queue_count() == 1) {
             return candidate;
         }
-        const auto target = rss_queue(TcpFlow{stack.config().address, remote, candidate, remote_port},
+        const auto target = rss_queue(galay::tcp::TcpFlow{stack.config().address, remote, candidate, remote_port},
                                       port.rss_key(), port.rss_reta(), mode);
         if (!target) {
             return std::unexpected(target.error());
@@ -72,8 +72,8 @@ select_source_port(const TcpStack& stack, const Port& port, uint16_t queue,
 }
 
 std::expected<SourcePortPool, DpdkError>
-SourcePortPool::create(const Port& port, uint16_t queue, Ipv4Address local_ip,
-                       Ipv4Address remote_ip, uint16_t remote_port, EphemeralPorts range) {
+SourcePortPool::create(const Port& port, uint16_t queue, net::Ipv4Address local_ip,
+                       net::Ipv4Address remote_ip, uint16_t remote_port, EphemeralPorts range) {
     if (queue >= port.queue_count() || !range.first || range.first > range.last || !remote_port) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
@@ -87,7 +87,7 @@ SourcePortPool::create(const Port& port, uint16_t queue, Ipv4Address local_ip,
             ports.push_back(candidate);
             continue;
         }
-        const auto target = rss_queue(TcpFlow{local_ip, remote_ip, candidate, remote_port},
+        const auto target = rss_queue(galay::tcp::TcpFlow{local_ip, remote_ip, candidate, remote_port},
                                       port.rss_key(), port.rss_reta(), mode);
         if (!target) {
             return std::unexpected(target.error());
@@ -102,7 +102,7 @@ SourcePortPool::create(const Port& port, uint16_t queue, Ipv4Address local_ip,
     return SourcePortPool{remote_ip, remote_port, std::move(ports)};
 }
 
-std::expected<uint16_t, DpdkError> SourcePortPool::acquire(const TcpStack& stack) noexcept {
+std::expected<uint16_t, DpdkError> SourcePortPool::acquire(const galay::tcp::TcpStack& stack) noexcept {
     const size_t n = m_ports.size();
     for (size_t probed = 0; probed < n; ++probed) {
         const uint16_t candidate = m_ports[m_cursor];

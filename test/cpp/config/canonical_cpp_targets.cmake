@@ -26,6 +26,11 @@ set(canonical_modules
     etcd
     mcp
     tracing
+    net
+    tcp
+    udp
+    arp
+    dpdk
 )
 
 foreach(module IN LISTS canonical_modules)
