@@ -133,6 +133,36 @@ int main() {
         std::array<dpdk::Mbuf, 1> released;
         CHECK(peer->receive(released) == 1 && net::read_octets<6>(released[0].data(), 0) == fixture::kPeerMac);
     }
+    {
+        const std::array unicast_data{std::byte{'h'}, std::byte{'i'}};
+        CHECK(stack::send_udp(*local, resolver, 7000, fixture::kPeerIp, 7001, unicast_data));
+        constexpr net::Ipv4Address group{239, 1, 2, 3};
+        constexpr net::MacAddress group_mac{0x01, 0x00, 0x5e, 1, 2, 3};
+        const std::array mcast_data{std::byte{'m'}, std::byte{'c'}, std::byte{'!'}};
+        CHECK(stack::send_udp(*local, resolver, 7002, group, 7003, mcast_data));
+        const auto bad_port = stack::send_udp(*local, resolver, 0, fixture::kPeerIp, 7001, unicast_data);
+        CHECK(!bad_port && bad_port.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
+        std::array<std::byte, 1500> too_large{};
+        const auto oversized = stack::send_udp(*local, resolver, 7000, fixture::kPeerIp, 7001, too_large);
+        CHECK(!oversized && oversized.error().code() == dpdk::DpdkErrorCode::kMtuInvalid);
+        CHECK(local->flush().sent == 2);
+        std::array<dpdk::Mbuf, 2> sent_udp;
+        CHECK(peer->receive(sent_udp) == 2);
+        const auto eth0 = net::parse_ethernet(sent_udp[0].data());
+        const auto ip0 = eth0 ? net::parse_ipv4(eth0->payload(), false) : std::unexpected(eth0.error());
+        const auto udp0 = ip0 ? galay::udp::parse_udp(ip0->payload(), ip0->source(), ip0->destination(), false)
+                              : std::unexpected(ip0.error());
+        CHECK(eth0 && eth0->destination() == fixture::kPeerMac && ip0 && ip0->destination() == fixture::kPeerIp &&
+              udp0 && udp0->source_port() == 7000 && udp0->destination_port() == 7001 &&
+              udp0->payload().size() == unicast_data.size() && udp0->payload()[0] == std::byte{'h'});
+        const auto eth1 = net::parse_ethernet(sent_udp[1].data());
+        const auto ip1 = eth1 ? net::parse_ipv4(eth1->payload(), false) : std::unexpected(eth1.error());
+        const auto udp1 = ip1 ? galay::udp::parse_udp(ip1->payload(), ip1->source(), ip1->destination(), false)
+                              : std::unexpected(ip1.error());
+        CHECK(eth1 && eth1->destination() == group_mac && ip1 && ip1->destination() == group &&
+              udp1 && udp1->source_port() == 7002 && udp1->destination_port() == 7003 &&
+              udp1->payload().size() == mcast_data.size() && udp1->payload()[2] == std::byte{'!'});
+    }
     CHECK(resolver.pending_drops() == 0 && pool->available() == 255);
     return 0;
 }

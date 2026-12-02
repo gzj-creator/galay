@@ -83,9 +83,9 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
                             : arp.transmit(context, segment.flow.remote_address, std::move(*packet));
     }
 
-    // 3. 大段（TSO 超大段）通过头 mbuf + 多段数据链封装；常规段走单连续 mbuf 快速路径。
+    // 3. 大段（TSO 超大段）通过头池 + 数据池批量分配多段链封装；常规段走单连续 mbuf 快速路径。
     if (use_tso && context.has_multi_seg_tx()) {
-        auto head = context.allocate_header(0, headers_length);
+        auto head = context.allocate_chain(headers_length, segment.payload.bytes());
         if (!head) {
             return std::unexpected(head.error());
         }
@@ -96,23 +96,6 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
             !net::write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, true) ||
             !net::write_ethernet(hdr_span, dst_mac, mac, net::kEtherTypeIpv4)) {
             return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
-        }
-        const auto payload_bytes = segment.payload.bytes();
-        constexpr size_t kChunkMax = 1920;
-        size_t offset = 0;
-        while (offset < payload_bytes.size()) {
-            const size_t chunk = std::min(kChunkMax, payload_bytes.size() - offset);
-            auto seg_mbuf = context.allocate(0, chunk);
-            if (!seg_mbuf) {
-                return std::unexpected(seg_mbuf.error());
-            }
-            // memcpy 返回目标地址，不报告错误。
-            static_cast<void>(std::memcpy(seg_mbuf->data().data(), payload_bytes.data() + offset, chunk));
-            const auto chained = head->chain(std::move(*seg_mbuf));
-            if (!chained) {
-                return std::unexpected(chained.error());
-            }
-            offset += chunk;
         }
         head->set_tx_offload(offload_flags, static_cast<uint16_t>(l2_length),
                              static_cast<uint16_t>(l3_length), static_cast<uint16_t>(l4_length),

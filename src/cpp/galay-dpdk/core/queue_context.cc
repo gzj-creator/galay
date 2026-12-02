@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <utility>
 #include <rte_ethdev.h>
 #include <rte_prefetch.h>
@@ -61,6 +62,10 @@ bool QueueContext::has_tso() const noexcept {
     return (m_tx_offloads & RTE_ETH_TX_OFFLOAD_TCP_TSO) != 0;
 }
 
+uint16_t QueueContext::data_room_size() const noexcept {
+    return m_rx_pool ? rte_pktmbuf_data_room_size(m_rx_pool) : 0;
+}
+
 std::expected<Mbuf, DpdkError> QueueContext::allocate(size_t headroom, size_t length) noexcept {
     if (!m_rx_pool) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
@@ -81,6 +86,64 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_header(size_t headroom, si
         ++m_stats.allocation_failures;
     }
     return packet;
+}
+
+std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length,
+                                                            std::span<const std::byte> payload) noexcept {
+    if (!m_rx_pool || !m_tx_pool) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    auto head = allocate_header(0, header_length);
+    if (!head) {
+        return std::unexpected(head.error());
+    }
+    if (payload.empty()) {
+        return head;
+    }
+    const uint16_t data_room = rte_pktmbuf_data_room_size(m_rx_pool);
+    const size_t usable_room =
+        data_room > RTE_PKTMBUF_HEADROOM ? static_cast<size_t>(data_room - RTE_PKTMBUF_HEADROOM) : 0;
+    if (usable_room == 0) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
+    }
+    const size_t chunk_max = std::min<size_t>(1920, usable_room);
+    const size_t total_segments = (payload.size() + chunk_max - 1) / chunk_max;
+    if (total_segments >= std::numeric_limits<uint16_t>::max() ||
+        payload.size() > std::numeric_limits<uint32_t>::max() - header_length) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
+    }
+
+    rte_mbuf* const head_raw = head->raw();
+    rte_mbuf* tail_raw = head_raw;
+    std::array<rte_mbuf*, kMaxBurst> batch{};
+    size_t offset = 0;
+    size_t remaining_segments = total_segments;
+    while (remaining_segments > 0) {
+        const size_t batch_count = std::min<size_t>(remaining_segments, kMaxBurst);
+        if (rte_pktmbuf_alloc_bulk(m_rx_pool, batch.data(), static_cast<unsigned>(batch_count)) != 0) {
+            ++m_stats.allocation_failures;
+            return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
+        }
+        for (size_t index = 0; index < batch_count; ++index) {
+            rte_mbuf* seg = batch[index];
+            const size_t chunk = std::min(chunk_max, payload.size() - offset);
+            seg->port = m_port_id;
+            char* dst = rte_pktmbuf_append(seg, static_cast<uint16_t>(chunk));
+            if (!dst) {
+                Mempool::free_bulk(std::span{batch}.subspan(index, batch_count - index));
+                return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
+            }
+            // memcpy 返回目标地址，不报告错误。
+            static_cast<void>(std::memcpy(dst, payload.data() + offset, chunk));
+            tail_raw->next = seg;
+            tail_raw = seg;
+            ++head_raw->nb_segs;
+            head_raw->pkt_len += static_cast<uint32_t>(chunk);
+            offset += chunk;
+        }
+        remaining_segments -= batch_count;
+    }
+    return head;
 }
 
 std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {

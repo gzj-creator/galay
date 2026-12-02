@@ -45,6 +45,15 @@ struct Ipv4RouterStats {
 std::expected<void, DpdkError>
 reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram);
 
+/** @brief 构造并发送一个 IPv4 UDP 单播或组播报文，自动处理组播 MAC、ARP 解析与校验和卸载。
+ *  @param context 本队列上下文；载荷加协议头不得超过端口 MTU。
+ *  @param arp 本队列邻居解析器，提供本地 IPv4/MAC 并负责单播下一跳 ARP 解析。
+ */
+std::expected<void, DpdkError>
+send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
+         net::Ipv4Address destination, uint16_t destination_port,
+         std::span<const std::byte> payload);
+
 namespace detail {
 /// @brief 将 ARP 请求所在的 mbuf 原地改写为应答并提交到 TX 批次。
 std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,

@@ -46,6 +46,10 @@ struct EchoHandler {
     Results& results;
 
     void on_udp(dpdk::QueueContext& context, dpdk::Mbuf& packet, const stack::UdpDatagram& datagram) {
+        if (context.tx_is_full()) {
+            // 同一 RX burst 混有 ARP/ICMP 应答时先腾出 TX 批次槽位，结果由 reply_udp 检查。
+            static_cast<void>(context.flush());
+        }
         const auto sent = stack::reply_udp(context, packet, datagram);
         if (sent) {
             ++results.echo_queued;

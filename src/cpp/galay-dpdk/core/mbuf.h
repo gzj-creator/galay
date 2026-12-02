@@ -11,6 +11,7 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <optional>
 #include <span>
 #include <utility>
 #include <rte_mbuf.h>
@@ -161,6 +162,9 @@ public:
         }
         return flags == RTE_MBUF_F_RX_L4_CKSUM_BAD ? ChecksumStatus::kBad : ChecksumStatus::kUnverified;
     }
+
+    /// @brief 读取 PMD 写入的硬件 RX 时间戳；未启用硬件时间戳卸载或本包无时间戳时返回空。
+    std::optional<uint64_t> rx_timestamp() const noexcept;
 
     /** @brief 设置 mbuf 的 TX 卸载标志及各层头长，不修改报文字段或端口配置。
      *  @param flags RTE_MBUF_F_TX_* 标志，替换原有 TX 标志并保留其他元数据标志。

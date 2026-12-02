@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <limits>
 #include <memory>
@@ -12,7 +13,9 @@
 #include <string_view>
 #include <utility>
 #include <rte_cycles.h>
+#include <rte_errno.h>
 #include <rte_ethdev.h>
+#include <rte_mbuf_dyn.h>
 
 namespace galay::dpdk {
 namespace {
@@ -33,7 +36,22 @@ constexpr uint64_t kAutoTxOffloads =
     RTE_ETH_TX_OFFLOAD_IPV4_CKSUM | RTE_ETH_TX_OFFLOAD_UDP_CKSUM | RTE_ETH_TX_OFFLOAD_TCP_CKSUM |
     RTE_ETH_TX_OFFLOAD_MULTI_SEGS | RTE_ETH_TX_OFFLOAD_TCP_TSO;
 
+std::atomic<int> g_rx_timestamp_offset{-1};
+std::atomic<uint64_t> g_rx_timestamp_flag{0};
+
 } // namespace
+
+std::optional<uint64_t> Mbuf::rx_timestamp() const noexcept {
+    const int offset = g_rx_timestamp_offset.load(std::memory_order_acquire);
+    if (!m_raw || offset < 0) {
+        return std::nullopt;
+    }
+    const uint64_t flag = g_rx_timestamp_flag.load(std::memory_order_relaxed);
+    if ((m_raw->ol_flags & flag) == 0) {
+        return std::nullopt;
+    }
+    return *RTE_MBUF_DYNFIELD(m_raw, offset, const rte_mbuf_timestamp_t*);
+}
 
 Port::Port(uint16_t id, int socket_id, uint16_t mtu, uint16_t queues,
            uint64_t rx_offloads, uint64_t tx_offloads, rte_mempool* rx_pool) noexcept
@@ -99,6 +117,17 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
             auto_tx &= ~RTE_ETH_TX_OFFLOAD_TCP_TSO;
         }
         effective_tx_offloads |= auto_tx;
+    }
+
+    if ((effective_rx_offloads & RTE_ETH_RX_OFFLOAD_TIMESTAMP) != 0 &&
+        g_rx_timestamp_offset.load(std::memory_order_acquire) < 0) {
+        int offset = -1;
+        uint64_t flag = 0;
+        if (rte_mbuf_dyn_rx_timestamp_register(&offset, &flag) != 0 || offset < 0 || flag == 0) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kUnsupportedOffload, rte_errno != 0 ? rte_errno : ENOTSUP});
+        }
+        g_rx_timestamp_flag.store(flag, std::memory_order_relaxed);
+        g_rx_timestamp_offset.store(offset, std::memory_order_release);
     }
 
     const uint16_t data_room = rte_pktmbuf_data_room_size(raw_pool);

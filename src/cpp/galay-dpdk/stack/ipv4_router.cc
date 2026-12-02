@@ -71,6 +71,58 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     return context.send(std::move(packet));
 }
 
+std::expected<void, DpdkError>
+send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
+         net::Ipv4Address destination, uint16_t destination_port,
+         std::span<const std::byte> payload) {
+    constexpr size_t l2_length = net::EthernetView::kHeaderLength;
+    constexpr size_t l3_length = net::Ipv4View::kMinHeaderLength;
+    constexpr size_t l4_length = udp::UdpView::kHeaderLength;
+    const auto source = arp.address();
+    if (source_port == 0 || destination_port == 0 ||
+        destination[0] == 0 || destination[0] >= 240 || destination == source) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (context.mtu() < l3_length + l4_length || payload.size() > static_cast<size_t>(context.mtu()) - l3_length - l4_length) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
+    }
+    auto packet = context.allocate(0, l2_length + l3_length + l4_length + payload.size());
+    if (!packet) {
+        return std::unexpected(packet.error());
+    }
+    auto frame = packet->data();
+    if (!payload.empty()) {
+        // memcpy 返回目标地址，不报告错误。
+        static_cast<void>(std::memcpy(frame.data() + l2_length + l3_length + l4_length, payload.data(), payload.size()));
+    }
+    const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
+    const bool offload_udp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) != 0;
+    const bool multicast = destination[0] >= 224 && destination[0] < 240;
+    const net::MacAddress dst_mac =
+        multicast ? net::MacAddress{0x01, 0x00, 0x5e, static_cast<uint8_t>(destination[1] & 0x7f),
+                                    destination[2], destination[3]}
+                  : net::MacAddress{};
+    const net::Ipv4Spec ip_spec{
+        .source = source,
+        .destination = destination,
+        .protocol = net::kIpProtocolUdp,
+        .dont_fragment = true,
+    };
+    if (!udp::write_udp(frame.subspan(l2_length + l3_length), {source_port, destination_port},
+                        source, destination, offload_udp) ||
+        !net::write_ipv4(frame.subspan(l2_length), ip_spec, offload_ip) ||
+        !net::write_ethernet(frame, dst_mac, arp.mac(), net::kEtherTypeIpv4)) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
+    }
+    const uint64_t flags = (offload_ip || offload_udp ? RTE_MBUF_F_TX_IPV4 : 0) |
+                           (offload_ip ? RTE_MBUF_F_TX_IP_CKSUM : 0) |
+                           (offload_udp ? RTE_MBUF_F_TX_UDP_CKSUM : 0);
+    packet->set_tx_offload(flags, static_cast<uint16_t>(l2_length),
+                           static_cast<uint16_t>(l3_length), static_cast<uint16_t>(l4_length));
+    return multicast ? context.send(std::move(*packet))
+                     : arp.transmit(context, destination, std::move(*packet));
+}
+
 std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,
                                                net::Ipv4Address address, net::MacAddress mac) {
     auto frame = packet.data();

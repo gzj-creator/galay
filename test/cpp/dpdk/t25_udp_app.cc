@@ -28,6 +28,7 @@ constexpr uint16_t kPort = 9999;
 constexpr uint16_t kOtherPort = 10000;
 constexpr std::array kSubscriptions{
     stack::UdpSubscription{.destination = kGroup, .port = kPort, .source = kPeer},
+    stack::UdpSubscription{.destination = kGroup, .port = kPort, .source = kPeer},
     stack::UdpSubscription{.destination = kLocal, .port = kPort, .source = std::nullopt},
 };
 
@@ -224,6 +225,14 @@ int main(int argc, char** argv) {
     CHECK(dpdk::run_app<Application>({}, pre_stopped.get_token(), state));
     CHECK(!state.constructed_on_cpu && !state.started);
     CHECK(!dpdk::run_app<Application>({}, state.stop.get_token(), state));
+    {
+        dpdk::AppConfig bad_mtu{.port = {.mtu = 500}, .cpu = cpu};
+        const auto bad = dpdk::run_app<Application>(bad_mtu, state.stop.get_token(), state);
+        CHECK(!bad && bad.error().code() == dpdk::DpdkErrorCode::kMtuInvalid);
+        dpdk::AppConfig bad_pool{.pool = {.name = "", .capacity = 127}, .cpu = cpu};
+        const auto empty_name = dpdk::run_app<Application>(bad_pool, state.stop.get_token(), state);
+        CHECK(!empty_name && empty_name.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
+    }
     const dpdk::AppConfig config{
         .eal = {{"--no-huge", "--no-pci", "--no-shconf", "--iova-mode=va", "--no-telemetry", "--log-level=warning",
                  "--vdev=net_ring0"}},

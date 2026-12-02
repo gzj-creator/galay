@@ -91,14 +91,39 @@ int main() {
     }
     CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
 
-    // 2. 验证多段 Mbuf::chain 与 Mbuf::retain 引用计数无泄漏。
+    // 2. 验证多段 Mbuf::chain、QueueContext::allocate_chain 批量分配与 Mbuf::retain 引用计数无泄漏。
     {
         auto head = bundle->local_ctx.allocate_header(0, 54);
         auto tail = bundle->local_ctx.allocate(0, 100);
-        CHECK(head && tail && head->chain(std::move(*tail)));
+        CHECK(head && tail && !head->rx_timestamp().has_value() && head->chain(std::move(*tail)));
         CHECK(head->segment_count() == 2 && head->packet_length() == 154);
         auto clone = head->retain();
         CHECK(clone.packet_length() == 154);
+
+        std::vector<std::byte> payload(4000);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<std::byte>(i & 0xff);
+        }
+        auto chain = bundle->local_ctx.allocate_chain(54, payload);
+        CHECK(chain && chain->segment_count() == 4 && chain->packet_length() == 54 + payload.size());
+        size_t verified = 0;
+        bool first_seg = true;
+        bool content_ok = true;
+        chain->for_each_segment([&](std::span<const std::byte> seg) {
+            if (first_seg) {
+                first_seg = false;
+                content_ok &= seg.size() == 54;
+                return;
+            }
+            for (const auto b : seg) {
+                if (verified >= payload.size() || b != payload[verified]) {
+                    content_ok = false;
+                    return;
+                }
+                ++verified;
+            }
+        });
+        CHECK(content_ok && verified == payload.size());
     }
     CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
 

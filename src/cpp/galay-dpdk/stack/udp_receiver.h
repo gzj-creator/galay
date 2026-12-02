@@ -81,9 +81,11 @@ public:
         if (!subscriptions) {
             return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
         }
-        // 拷贝和排序返回末尾迭代器，表长已知。
-        static_cast<void>(std::ranges::copy(configured, subscriptions.get()));
-        static_cast<void>(std::ranges::sort(std::span{subscriptions.get(), configured.size()}));
+        const std::span table{subscriptions.get(), configured.size()};
+        // 拷贝和排序返回末尾迭代器，去重后按唯一项数记录表长。
+        static_cast<void>(std::ranges::copy(configured, table.begin()));
+        static_cast<void>(std::ranges::sort(table));
+        const auto duplicates = std::ranges::unique(table);
 
         if (group_count != 0 && m_config.multicast_mode == UdpMulticastMode::kExactMacFilter) {
             auto programmed = program_multicast_macs(port, configured, group_count);
@@ -91,7 +93,7 @@ public:
                 return std::unexpected(programmed.error());
             }
         }
-        m_subscription_count = configured.size();
+        m_subscription_count = static_cast<size_t>(duplicates.begin() - table.begin());
         m_subscriptions = std::move(subscriptions);
         m_config.subscriptions = {};
         // emplace 返回对已构造分发器的引用，后续通过 m_router 使用。

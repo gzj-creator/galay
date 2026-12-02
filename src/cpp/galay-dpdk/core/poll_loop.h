@@ -58,7 +58,7 @@ public:
      */
     std::expected<void, DpdkError> run() {
         if (m_config.rx_burst == 0 || m_config.rx_burst > kMaxBurst) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid});
+            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
         }
         auto thread = (m_config.cpu < 0 && (m_config.socket_id >= 0 || m_config.physical_only))
                           ? PollThread::bind_on_socket(m_config.socket_id, m_config.physical_only)
@@ -67,25 +67,18 @@ public:
             return std::unexpected(thread.error());
         }
         run_iterations(m_stopping);
-        // PMD 不支持回收时由 QueueContext 返回 0；关闭时无需读取回收数量。
-        static_cast<void>(m_context.reclaim_tx_done(0));
+        // 尽力排空并回收 TX 描述符，避免停机前遗留可发送报文。
+        static_cast<void>(drain_tx_on_stop());
         return thread->close();
     }
 
-    /// @brief 在已绑定的线程上轮询，直到外部停止标志生效，再提交一次积压的 TX 报文。
+    /// @brief 在已绑定的线程上轮询，直到外部停止标志生效，再有界排空积压的 TX 报文。
     std::expected<void, DpdkError> run_bound(const std::atomic<bool>& stopping) {
         if (m_config.rx_burst == 0 || m_config.rx_burst > kMaxBurst) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
         }
         run_iterations(stopping);
-        // 先回收已完成的描述符，再尝试提交最后剩余的包。
-        static_cast<void>(m_context.reclaim_tx_done(0));
-        const auto tx = m_context.flush();
-        if (tx.sent != 0) {
-            // PMD 不支持回收时由 QueueContext 返回 0。
-            static_cast<void>(m_context.reclaim_tx_done(0));
-        }
-        if (tx.pending != 0) {
+        if (drain_tx_on_stop().pending != 0) {
             return std::unexpected(DpdkError{DpdkErrorCode::kTxPendingOnStop, ENOBUFS});
         }
         return {};
@@ -127,6 +120,24 @@ public:
     bool is_stopping() const noexcept { return m_stopping.load(std::memory_order_relaxed); }
 
 private:
+    TxBurst drain_tx_on_stop() noexcept {
+        constexpr uint32_t kMaxDrainAttempts = 64;
+        TxBurst tx{0, m_context.tx_pending()};
+        for (uint32_t attempt = 0; attempt < kMaxDrainAttempts; ++attempt) {
+            // PMD 不支持回收时由 QueueContext 返回 0。
+            static_cast<void>(m_context.reclaim_tx_done(0));
+            tx = m_context.flush();
+            if (tx.sent != 0) {
+                static_cast<void>(m_context.reclaim_tx_done(0));
+            }
+            if (tx.pending == 0) {
+                break;
+            }
+            rte_pause();
+        }
+        return tx;
+    }
+
     void run_iterations(const std::atomic<bool>& stopping) {
         uint32_t idle = 0;
         uint32_t idle_reclaim = 0;

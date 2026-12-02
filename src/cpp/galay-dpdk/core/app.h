@@ -21,6 +21,8 @@ struct AppConfig {
     uint16_t rx_burst = 32;
     uint16_t tx_burst = 32;
     uint16_t rx_prefetch = 4;
+    /// @brief 连续空轮达到该数量时执行 rte_pause；0 禁用暂停提示。
+    uint32_t idle_pause_every = 1;
 };
 
 namespace detail {
@@ -51,7 +53,10 @@ std::expected<void, DpdkError> run_app(const AppConfig& config, std::stop_token 
                 return std::unexpected(started.error());
             }
         }
-        PollLoop loop{app, context, {.rx_burst = config.rx_burst, .rx_prefetch = config.rx_prefetch}};
+        PollLoop loop{app, context,
+                      {.rx_burst = config.rx_burst,
+                       .rx_prefetch = config.rx_prefetch,
+                       .idle_pause_every = config.idle_pause_every}};
         return loop.run_bound(stopping);
     };
     return detail::run_app_resources(config, std::move(stop), &run,

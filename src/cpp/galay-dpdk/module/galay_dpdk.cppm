@@ -57,6 +57,7 @@ using ::galay::dpdk::stack::UdpReceiver;
 using ::galay::dpdk::stack::UdpReceiverConfig;
 using ::galay::dpdk::stack::UdpSubscription;
 using ::galay::dpdk::stack::reply_udp;
+using ::galay::dpdk::stack::send_udp;
 }
 
 export namespace galay::dpdk::tcp {

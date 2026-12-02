@@ -46,6 +46,9 @@ public:
     std::expected<Mbuf, DpdkError> allocate(size_t headroom, size_t length) noexcept;
     /// @brief 从 TX 协议头/控制池分配 mbuf（未单独指定时等同于默认池）。
     std::expected<Mbuf, DpdkError> allocate_header(size_t headroom, size_t length) noexcept;
+    /// @brief 从 TX 头池分配头部 mbuf 并从数据池批量分配多段载荷链，适用于 TSO 等大段发送。
+    std::expected<Mbuf, DpdkError> allocate_chain(size_t header_length,
+                                                  std::span<const std::byte> payload) noexcept;
     /** @brief 将报文排入本地 TX 批次，不会立即提交给 PMD。
      *  @return 成功时接管 packet；失败仍由调用者持有，例如批次满时返回 kTxQueueFull。
      */
@@ -72,6 +75,8 @@ public:
     uint16_t queue_id() const noexcept { return m_queue_id; }
     /// @brief 返回所属端口生效的 MTU。
     uint16_t mtu() const noexcept { return m_mtu; }
+    /// @brief 返回数据池每个 mbuf 的数据室容量（字节），已移走时返回 0。
+    uint16_t data_room_size() const noexcept;
     /// @brief 返回所属端口已配置的 RX 卸载位掩码。
     uint64_t rx_offloads() const noexcept { return m_rx_offloads; }
     /// @brief 返回所属端口已配置的 TX 卸载位掩码。

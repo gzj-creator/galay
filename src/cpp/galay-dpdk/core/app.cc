@@ -4,6 +4,8 @@
 #include "app.h"
 #include "eal.h"
 
+#include <galay/cpp/galay-utils/system/cpu.hpp>
+
 #include <atomic>
 #include <cerrno>
 #include <memory>
@@ -14,6 +16,7 @@
 #include <rte_errno.h>
 #include <rte_ethdev.h>
 #include <rte_lcore.h>
+#include <rte_mbuf.h>
 
 namespace galay::dpdk::detail {
 namespace {
@@ -33,8 +36,10 @@ EalConfig app_eal_config(const AppConfig& config) {
         if (argument == "--") {
             break;
         }
-        if (argument.starts_with("-l") || argument.starts_with("-c") ||
-            argument == "--lcores" || argument.starts_with("--lcores=")) {
+        if (argument.starts_with("-l") || argument.starts_with("-c") || argument.starts_with("-S") ||
+            argument == "--lcores" || argument.starts_with("--lcores=") ||
+            argument == "--main-lcore" || argument.starts_with("--main-lcore=") ||
+            argument == "--service-lcores" || argument.starts_with("--service-lcores=")) {
             return eal;
         }
     }
@@ -147,11 +152,18 @@ std::expected<void, DpdkError> run_app_resources(const AppConfig& config, std::s
     if (stop.stop_requested()) {
         return {};
     }
-    if (config.cpu < 0 || config.cpu >= CPU_SETSIZE || config.port.queue_count != 1 ||
+    if (config.cpu < 0 || config.cpu >= CPU_SETSIZE ||
+        static_cast<unsigned>(config.cpu) >= utils::CPU::kMaxClaimableCpus ||
+        config.port.queue_count != 1 || config.port.rx_descriptors == 0 || config.port.tx_descriptors == 0 ||
+        config.pool.name.empty() || config.pool.capacity == 0 ||
+        (config.pool.data_room_size != 0 && config.pool.data_room_size <= RTE_PKTMBUF_HEADROOM) ||
         config.rx_burst == 0 || config.rx_burst > kMaxBurst ||
         config.tx_burst == 0 || config.tx_burst > kMaxBurst || config.rx_prefetch > kMaxBurst ||
         config.pool.socket_id < -1) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (config.port.mtu < 576) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EINVAL});
     }
 
     const auto owner = rte_thread_self();

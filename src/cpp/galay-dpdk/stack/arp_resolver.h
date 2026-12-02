@@ -71,6 +71,10 @@ public:
     ArpResolver(net::Ipv4Address ip, net::MacAddress mac, uint64_t tsc_hz, ArpFanout* fanout = nullptr,
                 Ipv4RouteConfig route = {});
 
+    /// @brief 返回本解析器绑定的本地 IPv4 地址与 MAC 地址。
+    net::Ipv4Address address() const noexcept { return m_ip; }
+    net::MacAddress mac() const noexcept { return m_mac; }
+
     /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址。
     net::Ipv4Address resolve_next_hop(net::Ipv4Address destination) const noexcept;
     /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功。
