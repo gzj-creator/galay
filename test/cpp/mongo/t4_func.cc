@@ -62,8 +62,8 @@ int main()
     if (invalid_result) {
         return fail("invalid command should fail but succeeded");
     }
-    if (invalid_result.error().type() != MONGO_ERROR_SERVER) {
-        return fail("invalid command failed, but error type is not MONGO_ERROR_SERVER");
+    if (invalid_result.error().type() != MongoErrorType::kServer) {
+        return fail("invalid command failed, but error type is not MongoErrorType::kServer");
     }
 
     MongoDocument doc;

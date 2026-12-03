@@ -41,15 +41,15 @@
 
 常见错误类型：
 
-- `MONGO_ERROR_CONNECTION`
-- `MONGO_ERROR_AUTH`
-- `MONGO_ERROR_PROTOCOL`
-- `MONGO_ERROR_TIMEOUT`
-- `MONGO_ERROR_SEND`
-- `MONGO_ERROR_RECV`
-- `MONGO_ERROR_CONNECTION_CLOSED`
-- `MONGO_ERROR_SERVER`
-- `MONGO_ERROR_INVALID_PARAM`
+- `MongoErrorType::kConnection`
+- `MongoErrorType::kAuth`
+- `MongoErrorType::kProtocol`
+- `MongoErrorType::kTimeout`
+- `MongoErrorType::kSend`
+- `MongoErrorType::kRecv`
+- `MongoErrorType::kConnectionClosed`
+- `MongoErrorType::kServer`
+- `MongoErrorType::kInvalidParam`
 
 方法：
 
@@ -98,7 +98,7 @@
 
 - `connect(config)` 内部自动触发认证。
 - `username/password` 同时为空：跳过认证。
-- 二者仅填其一：返回 `MONGO_ERROR_INVALID_PARAM`。
+- 二者仅填其一：返回 `MongoErrorType::kInvalidParam`。
 - 当前机制：`SCRAM-SHA-256`。
 
 ## 4. 异步 API（AsyncMongoClient）

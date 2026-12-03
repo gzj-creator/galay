@@ -16,7 +16,7 @@ template <typename T>
 std::expected<T, galay::mongo::MongoError>
 unwrap_mongo_task_result(std::expected<std::expected<T, galay::mongo::MongoError>,
                                     galay::kernel::detail::TaskResultError>&& task_result,
-                      galay::mongo::MongoErrorType fallback = galay::mongo::MONGO_ERROR_INTERNAL)
+                      galay::mongo::MongoErrorType fallback = galay::mongo::MongoErrorType::kInternal)
 {
     if (!task_result) {
         return std::unexpected(galay::mongo::MongoError(

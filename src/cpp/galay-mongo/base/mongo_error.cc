@@ -35,20 +35,20 @@ std::string MongoError::message() const
 {
     std::string base;
     switch (m_type) {
-    case MONGO_ERROR_SUCCESS:           base = "Success"; break;
-    case MONGO_ERROR_CONNECTION:        base = "Connection error"; break;
-    case MONGO_ERROR_AUTH:              base = "Authentication error"; break;
-    case MONGO_ERROR_COMMAND:           base = "Command error"; break;
-    case MONGO_ERROR_PROTOCOL:          base = "Protocol error"; break;
-    case MONGO_ERROR_TIMEOUT:           base = "Timeout"; break;
-    case MONGO_ERROR_SEND:              base = "Send error"; break;
-    case MONGO_ERROR_RECV:              base = "Receive error"; break;
-    case MONGO_ERROR_CONNECTION_CLOSED: base = "Connection closed"; break;
-    case MONGO_ERROR_SERVER:            base = "Server error"; break;
-    case MONGO_ERROR_INTERNAL:          base = "Internal error"; break;
-    case MONGO_ERROR_BUFFER_OVERFLOW:   base = "Buffer overflow"; break;
-    case MONGO_ERROR_INVALID_PARAM:     base = "Invalid parameter"; break;
-    case MONGO_ERROR_UNSUPPORTED:       base = "Unsupported feature"; break;
+    case MongoErrorType::kSuccess:           base = "Success"; break;
+    case MongoErrorType::kConnection:        base = "Connection error"; break;
+    case MongoErrorType::kAuth:              base = "Authentication error"; break;
+    case MongoErrorType::kCommand:           base = "Command error"; break;
+    case MongoErrorType::kProtocol:          base = "Protocol error"; break;
+    case MongoErrorType::kTimeout:           base = "Timeout"; break;
+    case MongoErrorType::kSend:              base = "Send error"; break;
+    case MongoErrorType::kRecv:              base = "Receive error"; break;
+    case MongoErrorType::kConnectionClosed: base = "Connection closed"; break;
+    case MongoErrorType::kServer:            base = "Server error"; break;
+    case MongoErrorType::kInternal:          base = "Internal error"; break;
+    case MongoErrorType::kBufferOverflow:   base = "Buffer overflow"; break;
+    case MongoErrorType::kInvalidParam:     base = "Invalid parameter"; break;
+    case MongoErrorType::kUnsupported:       base = "Unsupported feature"; break;
     default:                            base = "Unknown error"; break;
     }
 

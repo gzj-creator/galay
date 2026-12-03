@@ -109,17 +109,17 @@ public:
     Task<std::expected<MongoConnectionLease, MongoError>> acquire()
     {
         if (m_closed.load(std::memory_order_acquire)) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED,
+            co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                                  "MongoConnectionPool is closed"));
         }
         if (m_scheduler == nullptr) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "MongoConnectionPool requires a valid IOScheduler"));
         }
 
         auto permit = co_await m_semaphore.acquire_guard();
         if (m_closed.load(std::memory_order_acquire)) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED,
+            co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                                  "MongoConnectionPool is closed"));
         }
 
@@ -135,7 +135,7 @@ public:
         auto fresh = std::make_shared<AsyncMongoClient>(m_scheduler, m_config.async_config);
         auto conn_res = co_await fresh->connect(m_config.mongo);
         if (!conn_res) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  std::string(conn_res.error().message())));
         }
         if (!conn_res.value()) {

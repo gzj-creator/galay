@@ -119,7 +119,7 @@ std::expected<void, std::string> MongoProtocol::append_op_msg_with_database(std:
 std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char* data, size_t len)
 {
     if (data == nullptr || len < 16) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Mongo message too short"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Mongo message too short"));
     }
 
     MongoMessage message;
@@ -129,20 +129,20 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
     message.header.op_code = read_int32_le(data + 12);
 
     if (message.header.message_length < 21) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Invalid Mongo message length"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Invalid Mongo message length"));
     }
 
     if (static_cast<size_t>(message.header.message_length) > len) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Incomplete Mongo message"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Incomplete Mongo message"));
     }
 
     if (message.header.op_code == kMongoOpCompressed) {
-        return std::unexpected(MongoError(MONGO_ERROR_UNSUPPORTED,
+        return std::unexpected(MongoError(MongoErrorType::kUnsupported,
                                           "OP_COMPRESSED is not supported"));
     }
 
     if (message.header.op_code != kMongoOpMsg) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Unsupported Mongo opCode: " +
                                           std::to_string(message.header.op_code)));
     }
@@ -155,14 +155,14 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
     const size_t message_size = static_cast<size_t>(message.header.message_length);
     if (message.flags & kChecksumPresentFlag) {
         if (message_size < 25) {
-            return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                               "OP_MSG checksum missing"));
         }
 
         const uint32_t expected_checksum = read_uint32_le(data + message_size - 4);
         const uint32_t actual_checksum = detail::crc32c(data, message_size - 4);
         if (actual_checksum != expected_checksum) {
-            return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                               "OP_MSG checksum mismatch"));
         }
     }
@@ -183,7 +183,7 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
                 parseable_end - pos,
                 consumed);
             if (!document_or_err) {
-                return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+                return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                   "Failed to decode OP_MSG body: " +
                                                   document_or_err.error()));
             }
@@ -195,18 +195,18 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
 
         if (section_kind == 1) {
             if (pos + 4 > parseable_end) {
-                return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+                return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                   "Invalid OP_MSG section(1) header"));
             }
 
             const int32_t section_size = read_int32_le(data + pos);
             if (section_size <= 4) {
-                return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+                return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                   "Invalid OP_MSG section(1) size"));
             }
 
             if (pos + static_cast<size_t>(section_size) > parseable_end) {
-                return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+                return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                   "Incomplete OP_MSG section(1)"));
             }
 
@@ -214,13 +214,13 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
             continue;
         }
 
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Unknown OP_MSG section kind: " +
                                           std::to_string(section_kind)));
     }
 
     if (!body_found) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "OP_MSG body(section 0) missing"));
     }
 
@@ -231,16 +231,16 @@ std::expected<MongoMessage, MongoError>
 MongoProtocol::extract_message(const char* data, size_t len, size_t& consumed)
 {
     if (data == nullptr || len < 4) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Mongo message header incomplete"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Mongo message header incomplete"));
     }
 
     const int32_t message_length = read_int32_le(data);
     if (message_length < 16) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Invalid Mongo message length"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Invalid Mongo message length"));
     }
 
     if (static_cast<size_t>(message_length) > len) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL, "Incomplete Mongo message"));
+        return std::unexpected(MongoError(MongoErrorType::kProtocol, "Incomplete Mongo message"));
     }
 
     consumed = static_cast<size_t>(message_length);

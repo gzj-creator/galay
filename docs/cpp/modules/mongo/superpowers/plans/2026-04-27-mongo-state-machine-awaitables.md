@@ -236,13 +236,13 @@ bool prepareWriteWindow(std::array<struct iovec, kMongoMaxWriteIovecs>& write_io
 {
     fillSendIovecsFromSegments(scratch, segments, sent);
     if (scratch.empty()) {
-        result_error = MongoError(MONGO_ERROR_INTERNAL,
+        result_error = MongoError(MongoErrorType::kInternal,
                                   "sendSegments produced empty iovecs");
         write_iov_count = 0;
         return false;
     }
     if (scratch.size() > write_iovecs.size()) {
-        result_error = MongoError(MONGO_ERROR_INTERNAL,
+        result_error = MongoError(MongoErrorType::kInternal,
                                   "Mongo write iovec count exceeds supported window");
         write_iov_count = 0;
         return false;
@@ -263,7 +263,7 @@ bool prepareReadWindow(AsyncMongoClient& client,
 {
     read_iov_count = client.m_ring_buffer.getWriteIovecs(read_iovecs.data(), read_iovecs.size());
     if (read_iov_count == 0) {
-        result_error = MongoError(MONGO_ERROR_RECV, std::string(no_space_message));
+        result_error = MongoError(MongoErrorType::kRecv, std::string(no_space_message));
         return false;
     }
     return true;
@@ -280,7 +280,7 @@ void applyReadResult(AsyncMongoClient& client,
         return;
     }
     if (result.value() == 0) {
-        result_error = MongoError(MONGO_ERROR_CONNECTION_CLOSED, std::string(closed_message));
+        result_error = MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message));
         return;
     }
     client.m_ring_buffer.produce(result.value());
@@ -297,7 +297,7 @@ void applyWriteResult(std::expected<size_t, IOError> result,
         return;
     }
     if (result.value() == 0) {
-        result_error = MongoError(MONGO_ERROR_CONNECTION_CLOSED, std::string(closed_message));
+        result_error = MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message));
         return;
     }
     sent += result.value();
@@ -344,7 +344,7 @@ struct MongoConnectAwaitable::SharedState {
         auto nonblock_result = client->m_socket.option().handleNonBlock();
         if (!nonblock_result) {
             result = std::unexpected(MongoError(
-                MONGO_ERROR_CONNECTION,
+                MongoErrorType::kConnection,
                 "Failed to set non-blocking before Mongo connect: " +
                     nonblock_result.error().message()));
             phase = Phase::Invalid;
@@ -390,7 +390,7 @@ struct MongoConnectAwaitable::Machine {
 
         switch (m_state->phase) {
         case Phase::Invalid:
-            setError(MongoError(MONGO_ERROR_INTERNAL, "Mongo connect machine entered invalid state"));
+            setError(MongoError(MongoErrorType::kInternal, "Mongo connect machine entered invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         case Phase::Connect:
             return galay::kernel::MachineAction<result_type>::waitConnect(m_state->host);
@@ -452,7 +452,7 @@ struct MongoConnectAwaitable::Machine {
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         }
 
-        setError(MongoError(MONGO_ERROR_INTERNAL, "Unknown Mongo connect machine state"));
+        setError(MongoError(MongoErrorType::kInternal, "Unknown Mongo connect machine state"));
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
     }
 
@@ -462,7 +462,7 @@ struct MongoConnectAwaitable::Machine {
             return;
         }
         if (!result.has_value()) {
-            setError(mapIoError(result.error(), MONGO_ERROR_CONNECTION));
+            setError(mapIoError(result.error(), MongoErrorType::kConnection));
             return;
         }
         trySetTcpNoDelay(m_state->client->m_socket.handle().fd, m_state->flow.config.tcp_nodelay);
@@ -476,7 +476,7 @@ struct MongoConnectAwaitable::Machine {
         }
         applyReadResult(*m_state->client,
                         result,
-                        MONGO_ERROR_RECV,
+                        MongoErrorType::kRecv,
                         "Connection closed while receiving connect/auth reply",
                         m_state->pending_error);
     }
@@ -488,7 +488,7 @@ struct MongoConnectAwaitable::Machine {
         }
         applyWriteResult(result,
                          m_state->sent,
-                         MONGO_ERROR_SEND,
+                         MongoErrorType::kSend,
                          "Connection closed during connect/auth request send",
                          m_state->pending_error);
         if (!m_state->pending_error.has_value() &&
@@ -605,7 +605,7 @@ struct MongoCommandAwaitable::SharedState {
         , command(std::move(cmd))
     {
         if (client->m_is_closed) {
-            result = std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            result = std::unexpected(MongoError(MongoErrorType::kConnection,
                                                 "Mongo client is not connected"));
             phase = Phase::Invalid;
             return;
@@ -625,7 +625,7 @@ struct MongoCommandAwaitable::SharedState {
                     database);
             }
             if (client->m_ping_encoded_template.size() < 8) {
-                result = std::unexpected(MongoError(MONGO_ERROR_INTERNAL,
+                result = std::unexpected(MongoError(MongoErrorType::kInternal,
                                                     "Invalid cached ping template"));
                 phase = Phase::Invalid;
                 return;
@@ -693,7 +693,7 @@ struct MongoCommandAwaitable::Machine {
 
         switch (m_state->phase) {
         case Phase::Invalid:
-            setError(MongoError(MONGO_ERROR_INTERNAL, "Mongo command machine entered invalid state"));
+            setError(MongoError(MongoErrorType::kInternal, "Mongo command machine entered invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         case Phase::SendCommand:
             if (m_state->sent >= m_state->total_len) {
@@ -742,7 +742,7 @@ struct MongoCommandAwaitable::Machine {
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         }
 
-        setError(MongoError(MONGO_ERROR_INTERNAL, "Unknown Mongo command machine state"));
+        setError(MongoError(MongoErrorType::kInternal, "Unknown Mongo command machine state"));
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
     }
 
@@ -753,7 +753,7 @@ struct MongoCommandAwaitable::Machine {
         }
         applyReadResult(*m_state->client,
                         result,
-                        MONGO_ERROR_RECV,
+                        MongoErrorType::kRecv,
                         "Connection closed while receiving command reply",
                         m_state->pending_error);
     }
@@ -765,7 +765,7 @@ struct MongoCommandAwaitable::Machine {
         }
         applyWriteResult(result,
                          m_state->sent,
-                         MONGO_ERROR_SEND,
+                         MongoErrorType::kSend,
                          "Connection closed during command send",
                          m_state->pending_error);
         if (!m_state->pending_error.has_value() && m_state->sent >= m_state->total_len) {
@@ -778,7 +778,7 @@ private:
     void finishWithMessage(protocol::MongoMessage message)
     {
         if (message.header.response_to != m_state->request_id) {
-            setError(MongoError(MONGO_ERROR_PROTOCOL,
+            setError(MongoError(MongoErrorType::kProtocol,
                                 "Response responseTo does not match sent requestId"));
             return;
         }
@@ -849,19 +849,19 @@ struct MongoPipelineAwaitable::SharedState {
         , database(std::move(db))
     {
         if (client->m_is_closed) {
-            result = std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            result = std::unexpected(MongoError(MongoErrorType::kConnection,
                                                 "Mongo client is not connected"));
             phase = Phase::Invalid;
             return;
         }
         if (commands.empty()) {
-            result = std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+            result = std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                 "Pipeline commands must not be empty"));
             phase = Phase::Invalid;
             return;
         }
         if (commands.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            result = std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+            result = std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                 "Pipeline commands exceed supported size"));
             phase = Phase::Invalid;
             return;
@@ -927,7 +927,7 @@ struct MongoPipelineAwaitable::Machine {
 
         switch (m_state->phase) {
         case Phase::Invalid:
-            setError(MongoError(MONGO_ERROR_INTERNAL, "Mongo pipeline machine entered invalid state"));
+            setError(MongoError(MongoErrorType::kInternal, "Mongo pipeline machine entered invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         case Phase::SendCommands:
             if (m_state->sent >= m_state->total_len) {
@@ -955,7 +955,7 @@ struct MongoPipelineAwaitable::Machine {
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
         }
 
-        setError(MongoError(MONGO_ERROR_INTERNAL, "Unknown Mongo pipeline machine state"));
+        setError(MongoError(MongoErrorType::kInternal, "Unknown Mongo pipeline machine state"));
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state->result));
     }
 
@@ -966,7 +966,7 @@ struct MongoPipelineAwaitable::Machine {
         }
         applyReadResult(*m_state->client,
                         result,
-                        MONGO_ERROR_RECV,
+                        MongoErrorType::kRecv,
                         "Connection closed while receiving pipeline replies",
                         m_state->pending_error);
     }
@@ -978,7 +978,7 @@ struct MongoPipelineAwaitable::Machine {
         }
         applyWriteResult(result,
                          m_state->sent,
-                         MONGO_ERROR_SEND,
+                         MongoErrorType::kSend,
                          "Connection closed during pipeline send",
                          m_state->pending_error);
         if (!m_state->pending_error.has_value() && m_state->sent >= m_state->total_len) {
@@ -1026,7 +1026,7 @@ private:
     {
         const int32_t response_to = message.header.response_to;
         if (response_to <= 0) {
-            setError(MongoError(MONGO_ERROR_PROTOCOL,
+            setError(MongoError(MongoErrorType::kProtocol,
                                 "Pipeline response has invalid responseTo"));
             return false;
         }
@@ -1034,19 +1034,19 @@ private:
         const int64_t index_i64 =
             static_cast<int64_t>(response_to) - static_cast<int64_t>(m_state->first_request_id);
         if (index_i64 < 0 || index_i64 >= static_cast<int64_t>(m_state->responses.size())) {
-            setError(MongoError(MONGO_ERROR_PROTOCOL,
+            setError(MongoError(MongoErrorType::kProtocol,
                                 "Pipeline responseTo does not match any in-flight requestId"));
             return false;
         }
 
         auto& slot = m_state->responses[static_cast<size_t>(index_i64)];
         if (slot.request_id != response_to) {
-            setError(MongoError(MONGO_ERROR_PROTOCOL,
+            setError(MongoError(MongoErrorType::kProtocol,
                                 "Pipeline responseTo does not map to expected requestId"));
             return false;
         }
         if (slot.reply.has_value() || slot.error.has_value()) {
-            setError(MongoError(MONGO_ERROR_PROTOCOL,
+            setError(MongoError(MongoErrorType::kProtocol,
                                 "Pipeline received duplicate response for the same requestId"));
             return false;
         }
@@ -1224,12 +1224,12 @@ Add include if missing:
 Do not add a new timeout error path. Existing I/O errors must still pass through:
 
 ```cpp
-mapIoError(result.error(), MONGO_ERROR_RECV)
-mapIoError(result.error(), MONGO_ERROR_SEND)
-mapIoError(result.error(), MONGO_ERROR_CONNECTION)
+mapIoError(result.error(), MongoErrorType::kRecv)
+mapIoError(result.error(), MongoErrorType::kSend)
+mapIoError(result.error(), MongoErrorType::kConnection)
 ```
 
-Expected: `IOError::contains(..., kTimeout)` still maps to `MONGO_ERROR_TIMEOUT`.
+Expected: `IOError::contains(..., kTimeout)` still maps to `MongoErrorType::kTimeout`.
 
 ---
 

@@ -100,7 +100,7 @@ Connection::connect(const ConnectOptions& options)
 
     m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (m_socket_fd < 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to create socket: " + std::string(std::strerror(errno))));
     }
 
@@ -108,14 +108,14 @@ Connection::connect(const ConnectOptions& options)
     if (flags < 0) {
         ::close(m_socket_fd);
         m_socket_fd = -1;
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to get socket flags: " + std::string(std::strerror(errno))));
     }
 
     if (::fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK) < 0) {
         ::close(m_socket_fd);
         m_socket_fd = -1;
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to set non-blocking socket: " +
                                           std::string(std::strerror(errno))));
     }
@@ -133,7 +133,7 @@ Connection::connect(const ConnectOptions& options)
         if (ret != 0 || result == nullptr) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
                                               "Failed to resolve host: " + options.host));
         }
         addr.sin_addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr)->sin_addr;
@@ -144,7 +144,7 @@ Connection::connect(const ConnectOptions& options)
     if (ret < 0 && errno != EINPROGRESS) {
         ::close(m_socket_fd);
         m_socket_fd = -1;
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Connect failed: " + std::string(std::strerror(errno))));
     }
 
@@ -157,7 +157,7 @@ Connection::connect(const ConnectOptions& options)
         if (poll_ret <= 0) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(MongoError(MONGO_ERROR_TIMEOUT, "Connection timeout"));
+            return std::unexpected(MongoError(MongoErrorType::kTimeout, "Connection timeout"));
         }
 
         int error = 0;
@@ -166,7 +166,7 @@ Connection::connect(const ConnectOptions& options)
         if (error != 0) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
                                               "Connect failed: " + std::string(std::strerror(error))));
         }
     }
@@ -174,7 +174,7 @@ Connection::connect(const ConnectOptions& options)
     if (::fcntl(m_socket_fd, F_SETFL, flags) < 0) {
         ::close(m_socket_fd);
         m_socket_fd = -1;
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to restore blocking mode: " +
                                           std::string(std::strerror(errno))));
     }
@@ -185,7 +185,7 @@ Connection::connect(const ConnectOptions& options)
         if (!nodelay_result.has_value()) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
                                               "Failed to set TCP_NODELAY: " +
                                               nodelay_result.error().message()));
         }
@@ -215,7 +215,7 @@ void Connection::disconnect()
 std::expected<void, MongoError> Connection::send(const std::string& data)
 {
     if (!m_connected || m_socket_fd < 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED, "Not connected"));
+        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
     }
 
     size_t sent_total = 0;
@@ -229,13 +229,13 @@ std::expected<void, MongoError> Connection::send(const std::string& data)
                 continue;
             }
             m_connected = false;
-            return std::unexpected(MongoError(MONGO_ERROR_SEND,
+            return std::unexpected(MongoError(MongoErrorType::kSend,
                                               "Send failed: " + std::string(std::strerror(errno))));
         }
 
         if (n == 0) {
             m_connected = false;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during send"));
         }
 
@@ -248,20 +248,20 @@ std::expected<void, MongoError> Connection::send(const std::string& data)
 std::expected<void, MongoError> Connection::ensure_data(size_t n)
 {
     if (n > m_recv_ring.capacity()) {
-        return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                           "Requested bytes exceed receive ring buffer capacity"));
     }
 
     while (m_recv_ring.readable() < n) {
         if (m_recv_ring.writable() == 0) {
-            return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                               "Receive ring buffer is full before enough data"));
         }
 
         std::array<struct iovec, 2> write_iovecs{};
         const size_t write_iovecs_count = m_recv_ring.get_write_iovecs(write_iovecs);
         if (write_iovecs_count == 0) {
-            return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                               "Receive ring buffer has no writable regions"));
         }
 
@@ -275,15 +275,15 @@ std::expected<void, MongoError> Connection::ensure_data(size_t n)
 
             m_connected = false;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return std::unexpected(MongoError(MONGO_ERROR_TIMEOUT, "Recv timeout"));
+                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
             }
-            return std::unexpected(MongoError(MONGO_ERROR_RECV,
+            return std::unexpected(MongoError(MongoErrorType::kRecv,
                                               "Recv failed: " + std::string(std::strerror(errno))));
         }
 
         if (received == 0) {
             m_connected = false;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during recv"));
         }
 
@@ -307,14 +307,14 @@ std::expected<void, MongoError> Connection::recv_exact(char* buffer, size_t n)
             }
             m_connected = false;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return std::unexpected(MongoError(MONGO_ERROR_TIMEOUT, "Recv timeout"));
+                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
             }
-            return std::unexpected(MongoError(MONGO_ERROR_RECV,
+            return std::unexpected(MongoError(MongoErrorType::kRecv,
                                               "Recv failed: " + std::string(std::strerror(errno))));
         }
         if (received == 0) {
             m_connected = false;
-            return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                               "Connection closed during recv"));
         }
         received_total += static_cast<size_t>(received);
@@ -401,7 +401,7 @@ std::expected<std::string, MongoError> Connection::recv_message_raw()
     copy_readable(0, len_bytes, sizeof(len_bytes));
     const int32_t message_len = read_int32_le(len_bytes);
     if (message_len < 16 || static_cast<size_t>(message_len) > kMaxMessageSize) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Invalid Mongo message length: " +
                                           std::to_string(message_len)));
     }
@@ -444,7 +444,7 @@ std::expected<MongoMessage, MongoError> Connection::recv_message()
     copy_readable(0, len_bytes, sizeof(len_bytes));
     const int32_t message_len = read_int32_le(len_bytes);
     if (message_len < 16 || static_cast<size_t>(message_len) > kMaxMessageSize) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Invalid Mongo message length: " +
                                           std::to_string(message_len)));
     }
@@ -459,7 +459,7 @@ std::expected<MongoMessage, MongoError> Connection::recv_message()
         std::array<struct iovec, 2> read_iovecs{};
         const size_t read_iovecs_count = m_recv_ring.get_read_iovecs(read_iovecs);
         if (read_iovecs_count == 0) {
-            return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+            return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                               "Receive ring buffer has no readable regions"));
         }
 

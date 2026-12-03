@@ -33,7 +33,7 @@ Task<void> run(IOScheduler* scheduler,
 
     const std::expected<bool, MongoError> conn_result =
         mongo_example::unwrap_mongo_task_result(co_await client.connect(cfg.mongo),
-                                             MONGO_ERROR_CONNECTION);
+                                             MongoErrorType::kConnection);
     if (!conn_result) {
         state->ok.store(false, std::memory_order_relaxed);
         state->error = conn_result.error().message();
@@ -43,7 +43,7 @@ Task<void> run(IOScheduler* scheduler,
 
     const std::expected<MongoReply, MongoError> ping_result =
         mongo_example::unwrap_mongo_task_result(co_await client.ping(cfg.mongo.database),
-                                             MONGO_ERROR_COMMAND);
+                                             MongoErrorType::kCommand);
     if (!ping_result) {
         state->ok.store(false, std::memory_order_relaxed);
         state->error = ping_result.error().message();

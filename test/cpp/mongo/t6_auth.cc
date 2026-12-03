@@ -45,7 +45,7 @@ Task<void> run_async_credential_case(IOScheduler* scheduler,
 
     const std::expected<bool, MongoError> connected =
         mongo_test::unwrap_mongo_task_result(co_await client.connect(cfg.mongo),
-                                          MONGO_ERROR_CONNECTION);
+                                          MongoErrorType::kConnection);
     if (!connected) {
         set_failure(state, "async connect failed: " + connected.error().message());
         co_return;
@@ -53,7 +53,7 @@ Task<void> run_async_credential_case(IOScheduler* scheduler,
 
     const std::expected<MongoReply, MongoError> ping =
         mongo_test::unwrap_mongo_task_result(co_await client.ping(cfg.mongo.database),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (!ping) {
         set_failure(state, "async ping failed: " + ping.error().message());
         co_return;

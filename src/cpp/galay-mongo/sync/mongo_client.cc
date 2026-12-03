@@ -303,7 +303,7 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
             if (!config.topology.replica_set_name.empty() &&
                 set_name != config.topology.replica_set_name) {
                 last_error = MongoError(
-                    MONGO_ERROR_SERVER,
+                    MongoErrorType::kServer,
                     "Replica set mismatch for " + candidate_config.host + ":" +
                         std::to_string(candidate_config.port));
                 close();
@@ -351,7 +351,7 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
                     return {};
                 }
 
-                last_error = MongoError(MONGO_ERROR_SERVER,
+                last_error = MongoError(MongoErrorType::kServer,
                                         "Selected MongoDB server changed role or replica set");
             } else {
                 last_error = hello_result.error();
@@ -369,7 +369,7 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
     if (last_error) {
         message += ": " + last_error->message();
     }
-    return std::unexpected(MongoError(MONGO_ERROR_TIMEOUT, std::move(message)));
+    return std::unexpected(MongoError(MongoErrorType::kTimeout, std::move(message)));
 }
 
 MongoVoidResult MongoClient::connect(const std::string& host,
@@ -471,7 +471,7 @@ MongoResult MongoClient::run_command_request(const std::string& database,
                                            bool check_ok)
 {
     if (!m_connection.is_connected()) {
-        return std::unexpected(MongoError(MONGO_ERROR_CONNECTION_CLOSED, "Not connected"));
+        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
     }
 
     MongoDocument request = command.clone();
@@ -491,7 +491,7 @@ MongoResult MongoClient::run_command_request(const std::string& database,
     m_encoded_request_buffer.clear();
     auto encoded = protocol::MongoProtocol::append_op_msg(m_encoded_request_buffer, request_id, request);
     if (!encoded) {
-        return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
     }
 
     auto sent = m_connection.send(m_encoded_request_buffer);
@@ -505,7 +505,7 @@ MongoResult MongoClient::run_command_request(const std::string& database,
     }
 
     if (message->header.response_to != 0 && message->header.response_to != request_id) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Unexpected responseTo: " +
                                           std::to_string(message->header.response_to) +
                                           ", expected " + std::to_string(request_id)));
@@ -513,7 +513,7 @@ MongoResult MongoClient::run_command_request(const std::string& database,
 
     MongoReply reply(std::move(message->body));
     if (check_ok && !reply.ok()) {
-        return std::unexpected(MongoError(MONGO_ERROR_SERVER,
+        return std::unexpected(MongoError(MongoErrorType::kServer,
                                           reply.error_code(),
                                           reply.error_message().empty()
                                               ? "Mongo command failed"
@@ -530,7 +530,7 @@ MongoVoidResult MongoClient::authenticate_if_needed(const MongoConfig& config)
     }
 
     if (config.username.empty() || config.password.empty()) {
-        return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                           "Both username and password are required for authentication"));
     }
 
@@ -563,7 +563,7 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
 
     auto start_reply = run_command_request(auth_db, sasl_start, true);
     if (!start_reply) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, start_reply.error().message()));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, start_reply.error().message()));
     }
 
     const auto& start_doc = start_reply->document();
@@ -572,13 +572,13 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
         conversation_id = static_cast<int32_t>(start_doc.get_int64("conversationId", 0));
     }
     if (conversation_id == 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing conversationId in saslStart response"));
     }
 
     const auto* start_payload_field = start_doc.find("payload");
     if (!start_payload_field || !start_payload_field->is_binary()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing payload in saslStart response"));
     }
 
@@ -592,13 +592,13 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
     const auto iter_it = start_kv.find("i");
 
     if (nonce_it == start_kv.end() || salt_it == start_kv.end() || iter_it == start_kv.end()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Invalid SCRAM server-first-message"));
     }
 
     const std::string& server_nonce = nonce_it->second;
     if (server_nonce.rfind(client_nonce, 0) != 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SCRAM server nonce does not include client nonce"));
     }
 
@@ -607,13 +607,13 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
                                                    iter_it->second.data() + iter_it->second.size(),
                                                    iterations);
     if (parse_iter_result.ec != std::errc{} || iterations <= 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Invalid SCRAM iteration count"));
     }
 
     auto salt_or_err = base64_decode(salt_it->second);
     if (!salt_or_err) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Invalid SCRAM salt: " + salt_or_err.error().message()));
     }
 
@@ -624,38 +624,38 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
 
     auto salted_password = pbkdf2_hmac_sha256(config.password, salt_or_err.value(), iterations);
     if (!salted_password) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "PBKDF2 failed: " + salted_password.error().message()));
     }
 
     auto client_key = hmac_sha256(salted_password.value(), "Client Key");
     if (!client_key) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(client key) failed: " + client_key.error().message()));
     }
 
     auto stored_key = sha256(client_key.value());
     if (!stored_key) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SHA256(stored key) failed: " + stored_key.error().message()));
     }
 
     auto client_signature = hmac_sha256(stored_key.value(), auth_message);
     if (!client_signature) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(client signature) failed: " +
                                           client_signature.error().message()));
     }
 
     auto server_key = hmac_sha256(salted_password.value(), "Server Key");
     if (!server_key) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(server key) failed: " + server_key.error().message()));
     }
 
     auto server_signature = hmac_sha256(server_key.value(), auth_message);
     if (!server_signature) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(server signature) failed: " +
                                           server_signature.error().message()));
     }
@@ -675,13 +675,13 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
 
     auto continue_reply = run_command_request(auth_db, sasl_continue, true);
     if (!continue_reply) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, continue_reply.error().message()));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, continue_reply.error().message()));
     }
 
     const auto& continue_doc = continue_reply->document();
     const auto* continue_payload_field = continue_doc.find("payload");
     if (!continue_payload_field || !continue_payload_field->is_binary()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing payload in saslContinue response"));
     }
 
@@ -692,18 +692,18 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
     const auto final_kv = parse_scram_payload(server_final_message);
     const auto error_it = final_kv.find("e");
     if (error_it != final_kv.end()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SCRAM server-final-message error: " + error_it->second));
     }
 
     const auto verifier_it = final_kv.find("v");
     if (verifier_it == final_kv.end()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SCRAM server-final-message missing verifier"));
     }
 
     if (verifier_it->second != expected_server_signature) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SCRAM server signature mismatch"));
     }
 
@@ -716,11 +716,11 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
 
         auto final_reply = run_command_request(auth_db, final_continue, true);
         if (!final_reply) {
-            return std::unexpected(MongoError(MONGO_ERROR_AUTH, final_reply.error().message()));
+            return std::unexpected(MongoError(MongoErrorType::kAuth, final_reply.error().message()));
         }
 
         if (!final_reply->document().get_bool("done", false)) {
-            return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+            return std::unexpected(MongoError(MongoErrorType::kAuth,
                                               "SCRAM authentication not finished"));
         }
     }
@@ -786,7 +786,7 @@ MongoClient::base64_decode(const std::string& text)
     }
 
     if (!galay::utils::Base64Util::base64_can_decode(text)) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, "base64 decode failed"));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "base64 decode failed"));
     }
 
     std::string decoded = galay::utils::Base64Util::base64_decode(text);
@@ -799,7 +799,7 @@ MongoClient::pbkdf2_hmac_sha256(const std::string& password,
                                int iterations)
 {
     if (iterations <= 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, "PKCS5_PBKDF2_HMAC failed"));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "PKCS5_PBKDF2_HMAC failed"));
     }
     return galay::utils::PBKDF2::hmac_sha256(password, salt, static_cast<uint32_t>(iterations), 32);
 }

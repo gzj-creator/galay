@@ -167,7 +167,7 @@ int main()
     mismatch_config.topology.server_selection_timeout = std::chrono::milliseconds(200);
     galay::mongo::MongoClient mismatch_client;
     auto mismatch_result = mismatch_client.connect(mismatch_config);
-    if (mismatch_result || mismatch_result.error().type() != galay::mongo::MONGO_ERROR_TIMEOUT) {
+    if (mismatch_result || mismatch_result.error().type() != galay::mongo::MongoErrorType::kTimeout) {
         std::cerr << "FAIL: replica set mismatch did not return server selection timeout"
                   << std::endl;
         return 1;

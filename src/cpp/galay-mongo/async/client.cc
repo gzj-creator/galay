@@ -48,10 +48,10 @@ void write_int32_le(char* p, int32_t value)
 MongoError map_io_error(const IOError& io_error, MongoErrorType fallback)
 {
     if (IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
-        return MongoError(MONGO_ERROR_TIMEOUT, io_error.message());
+        return MongoError(MongoErrorType::kTimeout, io_error.message());
     }
     if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
-        return MongoError(MONGO_ERROR_CONNECTION_CLOSED, io_error.message());
+        return MongoError(MongoErrorType::kConnectionClosed, io_error.message());
     }
     return MongoError(fallback, io_error.message());
 }
@@ -146,7 +146,7 @@ std::expected<std::vector<uint8_t>, MongoError> base64_decode(const std::string&
     }
 
     if (!galay::utils::Base64Util::base64_can_decode(text)) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, "base64 decode failed"));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "base64 decode failed"));
     }
 
     std::string decoded = galay::utils::Base64Util::base64_decode(text);
@@ -159,7 +159,7 @@ pbkdf2_hmac_sha256(const std::string& password,
                  int iterations)
 {
     if (iterations <= 0) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, "PKCS5_PBKDF2_HMAC failed"));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "PKCS5_PBKDF2_HMAC failed"));
     }
     return galay::utils::PBKDF2::hmac_sha256(password, salt, static_cast<uint32_t>(iterations), 32);
 }
@@ -201,7 +201,7 @@ std::expected<int32_t, MongoError> read_conversation_id(const MongoDocument& doc
 {
     const auto* field = doc.find("conversationId");
     if (field == nullptr) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing conversationId in SCRAM response"));
     }
 
@@ -213,12 +213,12 @@ std::expected<int32_t, MongoError> read_conversation_id(const MongoDocument& doc
     } else if (field->is_double()) {
         value = static_cast<int64_t>(field->to_double());
     } else {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Invalid conversationId type in SCRAM response"));
     }
 
     if (value <= 0 || value > std::numeric_limits<int32_t>::max()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH, "Invalid conversationId value"));
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "Invalid conversationId value"));
     }
 
     return static_cast<int32_t>(value);
@@ -228,7 +228,7 @@ std::expected<std::string, MongoError> read_binary_payload_as_string(const Mongo
 {
     const auto* payload_field = doc.find("payload");
     if (payload_field == nullptr || !payload_field->is_binary()) {
-        return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+        return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "Missing payload in SCRAM response"));
     }
 
@@ -324,11 +324,11 @@ prepare_decode_view(std::span<const struct iovec> read_iovecs, std::string& pars
     }
 
     if (msg_len < 16) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Invalid Mongo message length in response"));
     }
     if (static_cast<size_t>(msg_len) > kAsyncMaxMessageSize) {
-        return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                           "Mongo message exceeds max supported size"));
     }
     if (total_len < static_cast<size_t>(msg_len)) {
@@ -421,7 +421,7 @@ bool is_simple_ping_command(const MongoDocument& command, const std::string& dat
 
 MongoError make_server_error(MongoReply&& reply, std::string_view default_message)
 {
-    return MongoError(MONGO_ERROR_SERVER,
+    return MongoError(MongoErrorType::kServer,
                       reply.error_code(),
                       reply.error_message().empty()
                           ? std::string(default_message)
@@ -467,7 +467,7 @@ struct AsyncMongoClientInternals
             if ((config.username.empty() && !config.password.empty()) ||
                 (!config.username.empty() && config.password.empty())) {
                 return std::unexpected(MongoError(
-                    MONGO_ERROR_INVALID_PARAM,
+                    MongoErrorType::kInvalidParam,
                     "Both username and password are required for SCRAM authentication"));
             }
 
@@ -484,7 +484,7 @@ struct AsyncMongoClientInternals
                 client.next_request_id(),
                 hello);
             if (!encoded) {
-                return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
             }
             return {};
         }
@@ -502,7 +502,7 @@ struct AsyncMongoClientInternals
                 return handle_sasl_final_reply(std::move(reply));
             }
 
-            return std::unexpected(MongoError(MONGO_ERROR_INTERNAL,
+            return std::unexpected(MongoError(MongoErrorType::kInternal,
                                               "Unknown auth phase in connect flow"));
         }
 
@@ -538,7 +538,7 @@ struct AsyncMongoClientInternals
                 client.next_request_id(),
                 sasl_start);
             if (!encoded) {
-                return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
             }
             auth_phase = AuthPhase::SaslStartReply;
             return false;
@@ -565,13 +565,13 @@ struct AsyncMongoClientInternals
             const auto salt_it = kv.find("s");
             const auto iter_it = kv.find("i");
             if (nonce_it == kv.end() || salt_it == kv.end() || iter_it == kv.end()) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "Invalid SCRAM server-first-message"));
             }
 
             const std::string& server_nonce = nonce_it->second;
             if (server_nonce.rfind(auth_client_nonce, 0) != 0) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "SCRAM server nonce does not include client nonce"));
             }
 
@@ -581,13 +581,13 @@ struct AsyncMongoClientInternals
                 iter_it->second.data() + iter_it->second.size(),
                 iterations);
             if (parse_iter_result.ec != std::errc{} || iterations <= 0) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "Invalid SCRAM iteration count"));
             }
 
             auto salt_or_err = base64_decode(salt_it->second);
             if (!salt_or_err) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "Invalid SCRAM salt: " +
                                                       salt_or_err.error().message()));
             }
@@ -631,7 +631,7 @@ struct AsyncMongoClientInternals
             const auto client_proof = xor_bytes(client_key.value(), client_signature.value());
             auth_expected_server_signature = base64_encode(server_signature.value());
             if (auth_expected_server_signature.empty()) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "Failed to encode SCRAM server signature"));
             }
 
@@ -652,7 +652,7 @@ struct AsyncMongoClientInternals
                 client.next_request_id(),
                 sasl_continue);
             if (!encoded) {
-                return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
             }
             auth_phase = AuthPhase::SaslContinueReply;
             return false;
@@ -670,19 +670,19 @@ struct AsyncMongoClientInternals
             const auto kv = parse_scram_payload(server_final_or_err.value());
             const auto error_it = kv.find("e");
             if (error_it != kv.end()) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "SCRAM server-final-message error: " +
                                                       error_it->second));
             }
 
             const auto verifier_it = kv.find("v");
             if (verifier_it == kv.end()) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "SCRAM server-final-message missing verifier"));
             }
 
             if (verifier_it->second != auth_expected_server_signature) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "SCRAM server signature mismatch"));
             }
 
@@ -702,7 +702,7 @@ struct AsyncMongoClientInternals
                 client.next_request_id(),
                 final_continue);
             if (!encoded) {
-                return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
             }
             auth_phase = AuthPhase::SaslFinalReply;
             return false;
@@ -711,7 +711,7 @@ struct AsyncMongoClientInternals
         std::expected<bool, MongoError> handle_sasl_final_reply(MongoReply&& reply)
         {
             if (!reply.document().get_bool("done", false)) {
-                return std::unexpected(MongoError(MONGO_ERROR_AUTH,
+                return std::unexpected(MongoError(MongoErrorType::kAuth,
                                                   "SCRAM authentication not finished"));
             }
             return true;
@@ -745,19 +745,19 @@ struct AsyncMongoClientInternals
     {
         auto non_block_result = client.m_socket.option().handle_non_block();
         if (!non_block_result.has_value()) {
-            co_return std::unexpected(map_io_error(non_block_result.error(), MONGO_ERROR_CONNECTION));
+            co_return std::unexpected(map_io_error(non_block_result.error(), MongoErrorType::kConnection));
         }
 
         galay::kernel::Host host(galay::kernel::IPType::IPV4, config.host, config.port);
         auto connect_result = co_await client.m_socket.connect(host);
         if (!connect_result.has_value()) {
-            co_return std::unexpected(map_io_error(connect_result.error(), MONGO_ERROR_CONNECTION));
+            co_return std::unexpected(map_io_error(connect_result.error(), MongoErrorType::kConnection));
         }
 
         if (config.tcp_nodelay) {
             auto nodelay_result = client.m_socket.option().handle_tcp_no_delay();
             if (!nodelay_result.has_value()) {
-                co_return std::unexpected(map_io_error(nodelay_result.error(), MONGO_ERROR_CONNECTION));
+                co_return std::unexpected(map_io_error(nodelay_result.error(), MongoErrorType::kConnection));
             }
         }
         co_return std::expected<void, MongoError>{};
@@ -812,7 +812,7 @@ struct AsyncMongoClientInternals
             const size_t count = client.m_ring_buffer.get_write_iovecs(read_iovecs, 2);
             if (count == 0) {
                 co_return std::unexpected(
-                    MongoError(MONGO_ERROR_RECV, std::string(no_space_message)));
+                    MongoError(MongoErrorType::kRecv, std::string(no_space_message)));
             }
 
             std::array<struct iovec, 2> borrowed_iovecs{};
@@ -828,7 +828,7 @@ struct AsyncMongoClientInternals
             }
             if (read_result.value() == 0) {
                 co_return std::unexpected(
-                    MongoError(MONGO_ERROR_CONNECTION_CLOSED, std::string(closed_message)));
+                    MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
             client.m_ring_buffer.produce(read_result.value());
         }
@@ -852,7 +852,7 @@ struct AsyncMongoClientInternals
         while (sent < total_len) {
             fill_send_iovecs_from_segments(iovecs, segments, sent);
             if (iovecs.empty()) {
-                co_return std::unexpected(MongoError(MONGO_ERROR_INTERNAL,
+                co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "sendSegments produced empty iovecs"));
             }
 
@@ -869,7 +869,7 @@ struct AsyncMongoClientInternals
             }
             if (write_result.value() == 0) {
                 co_return std::unexpected(
-                    MongoError(MONGO_ERROR_CONNECTION_CLOSED, std::string(closed_message)));
+                    MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
 
             sent += write_result.value();
@@ -884,7 +884,7 @@ struct AsyncMongoClientInternals
             !config.topology.replica_set_name.empty() ||
             config.topology.read_preference != MongoReadPreference::kPrimary) {
             co_return std::unexpected(MongoError(
-                MONGO_ERROR_UNSUPPORTED,
+                MongoErrorType::kUnsupported,
                 "Async MongoDB replica set server selection is not supported"));
         }
         if (!config.seeds.empty()) {
@@ -903,7 +903,7 @@ struct AsyncMongoClientInternals
 
         auto connect_result = flatten_mongo_task_result(
             co_await connect_socket(client, state.config),
-            MONGO_ERROR_CONNECTION);
+            MongoErrorType::kConnection);
         if (!connect_result.has_value()) {
             co_return std::unexpected(std::move(connect_result.error()));
         }
@@ -916,9 +916,9 @@ struct AsyncMongoClientInternals
                 co_await send_segments(
                     client,
                     std::span<const SendSegment>(segments),
-                    MONGO_ERROR_SEND,
+                    MongoErrorType::kSend,
                     "Connection closed during connect/auth request send"),
-                MONGO_ERROR_SEND);
+                MongoErrorType::kSend);
             if (!send_result.has_value()) {
                 co_return std::unexpected(std::move(send_result.error()));
             }
@@ -926,10 +926,10 @@ struct AsyncMongoClientInternals
             auto message_result = flatten_mongo_task_result(
                 co_await recv_message(
                     client,
-                    MONGO_ERROR_RECV,
+                    MongoErrorType::kRecv,
                     "Connection closed while receiving connect/auth reply",
                     "No writable ring buffer space while receiving connect/auth reply"),
-                MONGO_ERROR_RECV);
+                MongoErrorType::kRecv);
             if (!message_result.has_value()) {
                 co_return std::unexpected(std::move(message_result.error()));
             }
@@ -966,7 +966,7 @@ struct AsyncMongoClientInternals
                                          MongoDocument command)
     {
         if (client.m_is_closed) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
 
@@ -988,12 +988,12 @@ struct AsyncMongoClientInternals
                     command,
                     database);
                 if (!encoded) {
-                    co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                    co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
                 }
             }
 
             if (client.m_ping_encoded_template.size() < 8) {
-                co_return std::unexpected(MongoError(MONGO_ERROR_INTERNAL,
+                co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "Invalid cached ping template"));
             }
 
@@ -1011,7 +1011,7 @@ struct AsyncMongoClientInternals
                 command,
                 database);
             if (!encoded) {
-                co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded.error()));
+                co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
             }
             send_segments[0] = SendSegment{encoded_request.data(), encoded_request.size()};
             send_segment_count = 1;
@@ -1021,9 +1021,9 @@ struct AsyncMongoClientInternals
             co_await AsyncMongoClientInternals::send_segments(
                 client,
                 std::span<const SendSegment>(send_segments.data(), send_segment_count),
-                MONGO_ERROR_SEND,
+                MongoErrorType::kSend,
                 "Connection closed during command send"),
-            MONGO_ERROR_SEND);
+            MongoErrorType::kSend);
         if (!send_result.has_value()) {
             co_return std::unexpected(std::move(send_result.error()));
         }
@@ -1031,16 +1031,16 @@ struct AsyncMongoClientInternals
         auto message_result = flatten_mongo_task_result(
             co_await recv_message(
                 client,
-                MONGO_ERROR_RECV,
+                MongoErrorType::kRecv,
                 "Connection closed while receiving command reply",
                 "No writable ring buffer space while receiving command reply"),
-            MONGO_ERROR_RECV);
+            MongoErrorType::kRecv);
         if (!message_result.has_value()) {
             co_return std::unexpected(std::move(message_result.error()));
         }
         if (message_result->header.response_to != request_id) {
             co_return std::unexpected(MongoError(
-                MONGO_ERROR_PROTOCOL,
+                MongoErrorType::kProtocol,
                 "Response responseTo does not match sent requestId"));
         }
 
@@ -1057,15 +1057,15 @@ struct AsyncMongoClientInternals
                                            std::span<const MongoDocument> commands)
     {
         if (client.m_is_closed) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_CONNECTION,
+            co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
         if (commands.empty()) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "Pipeline commands must not be empty"));
         }
         if (commands.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM,
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "Pipeline commands exceed supported size"));
         }
 
@@ -1082,7 +1082,7 @@ struct AsyncMongoClientInternals
             commands,
             client.m_pipeline_reserve_per_command);
         if (!encoded_batch) {
-            co_return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, encoded_batch.error()));
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded_batch.error()));
         }
 
         const std::array<SendSegment, 1> send_segments{{
@@ -1092,9 +1092,9 @@ struct AsyncMongoClientInternals
             co_await AsyncMongoClientInternals::send_segments(
                 client,
                 std::span<const SendSegment>(send_segments),
-                MONGO_ERROR_SEND,
+                MongoErrorType::kSend,
                 "Connection closed during pipeline send"),
-            MONGO_ERROR_SEND);
+            MongoErrorType::kSend);
         if (!send_result.has_value()) {
             co_return std::unexpected(std::move(send_result.error()));
         }
@@ -1104,17 +1104,17 @@ struct AsyncMongoClientInternals
             auto message_result = flatten_mongo_task_result(
                 co_await recv_message(
                     client,
-                    MONGO_ERROR_RECV,
+                    MongoErrorType::kRecv,
                     "Connection closed while receiving pipeline replies",
                     "No writable ring buffer space while receiving pipeline replies"),
-                MONGO_ERROR_RECV);
+                MongoErrorType::kRecv);
             if (!message_result.has_value()) {
                 co_return std::unexpected(std::move(message_result.error()));
             }
 
             const int32_t response_to = message_result->header.response_to;
             if (response_to <= 0) {
-                co_return std::unexpected(MongoError(MONGO_ERROR_PROTOCOL,
+                co_return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                      "Pipeline response has invalid responseTo"));
             }
 
@@ -1122,19 +1122,19 @@ struct AsyncMongoClientInternals
                 static_cast<int64_t>(response_to) - static_cast<int64_t>(first_request_id);
             if (index_i64 < 0 || index_i64 >= static_cast<int64_t>(responses.size())) {
                 co_return std::unexpected(MongoError(
-                    MONGO_ERROR_PROTOCOL,
+                    MongoErrorType::kProtocol,
                     "Pipeline responseTo does not match any in-flight requestId"));
             }
 
             auto& slot = responses[static_cast<size_t>(index_i64)];
             if (slot.request_id != response_to) {
                 co_return std::unexpected(MongoError(
-                    MONGO_ERROR_PROTOCOL,
+                    MongoErrorType::kProtocol,
                     "Pipeline responseTo does not map to expected requestId"));
             }
             if (slot.reply.has_value() || slot.error.has_value()) {
                 co_return std::unexpected(MongoError(
-                    MONGO_ERROR_PROTOCOL,
+                    MongoErrorType::kProtocol,
                     "Pipeline received duplicate response for the same requestId"));
             }
 

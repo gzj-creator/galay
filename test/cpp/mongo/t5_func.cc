@@ -139,7 +139,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
 
     const std::expected<bool, MongoError> connected =
         mongo_test::unwrap_mongo_task_result(co_await client.connect(cfg.mongo),
-                                          MONGO_ERROR_CONNECTION);
+                                          MongoErrorType::kConnection);
     if (!connected) {
         set_failure(state, "connect failed: " + connected.error().message());
         co_return;
@@ -147,7 +147,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
 
     const std::expected<MongoReply, MongoError> ping =
         mongo_test::unwrap_mongo_task_result(co_await client.ping(database),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (!ping) {
         set_failure(state, "ping failed: " + ping.error().message());
         co_return;
@@ -157,7 +157,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     ping_cmd.append("ping", int32_t(1));
     const std::expected<MongoReply, MongoError> ping_by_command =
         mongo_test::unwrap_mongo_task_result(co_await client.command(database, std::move(ping_cmd)),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (!ping_by_command) {
         set_failure(state, "command(ping) failed: " + ping_by_command.error().message());
         co_return;
@@ -167,25 +167,25 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     invalid_cmd.append("galayUnknownCommand", int32_t(1));
     const std::expected<MongoReply, MongoError> invalid_reply =
         mongo_test::unwrap_mongo_task_result(co_await client.command(database, std::move(invalid_cmd)),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (invalid_reply) {
         set_failure(state, "invalid command should fail but succeeded");
         co_return;
     }
-    if (invalid_reply.error().type() != MONGO_ERROR_SERVER) {
-        set_failure(state, "invalid command failed, but error type is not MONGO_ERROR_SERVER");
+    if (invalid_reply.error().type() != MongoErrorType::kServer) {
+        set_failure(state, "invalid command failed, but error type is not MongoErrorType::kServer");
         co_return;
     }
 
     const std::expected<std::vector<MongoPipelineResponse>, MongoError> empty_pipeline =
         mongo_test::unwrap_mongo_task_result(co_await client.pipeline(database, {}),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (empty_pipeline) {
         set_failure(state, "empty pipeline should fail but succeeded");
         co_return;
     }
-    if (empty_pipeline.error().type() != MONGO_ERROR_INVALID_PARAM) {
-        set_failure(state, "empty pipeline failed, but error type is not MONGO_ERROR_INVALID_PARAM");
+    if (empty_pipeline.error().type() != MongoErrorType::kInvalidParam) {
+        set_failure(state, "empty pipeline failed, but error type is not MongoErrorType::kInvalidParam");
         co_return;
     }
 
@@ -206,7 +206,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
 
     const std::expected<std::vector<MongoPipelineResponse>, MongoError> mixed_pipeline =
         mongo_test::unwrap_mongo_task_result(co_await client.pipeline(database, std::move(commands)),
-                                          MONGO_ERROR_COMMAND);
+                                          MongoErrorType::kCommand);
     if (!mixed_pipeline) {
         set_failure(state, "mixed pipeline failed: " + mixed_pipeline.error().message());
         co_return;
@@ -241,7 +241,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> inserted =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_insert_command(collection, doc_id, 1, "created")),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!inserted) {
         set_failure(state, "insert command failed: " + inserted.error().message());
         co_return;
@@ -250,7 +250,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> found1 =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_find_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!found1) {
         set_failure(state, "find command(after insert) failed: " + found1.error().message());
         co_return;
@@ -281,7 +281,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> updated =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_update_command(collection, doc_id, 2, "updated")),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!updated) {
         set_failure(state, "update command failed: " + updated.error().message());
         co_return;
@@ -290,7 +290,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> found2 =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_find_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!found2) {
         set_failure(state, "find command(after update) failed: " + found2.error().message());
         co_return;
@@ -311,7 +311,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> deleted =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_delete_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!deleted) {
         set_failure(state, "delete command failed: " + deleted.error().message());
         co_return;
@@ -320,7 +320,7 @@ Task<void> run_async_functional(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> found3 =
         mongo_test::unwrap_mongo_task_result(
             co_await client.command(database, make_find_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!found3) {
         set_failure(state, "find command(after delete) failed: " + found3.error().message());
         co_return;

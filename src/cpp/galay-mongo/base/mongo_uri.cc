@@ -15,12 +15,12 @@ constexpr std::string_view kMongoScheme = "mongodb://";
 
 std::unexpected<MongoError> invalid_param(std::string message)
 {
-    return std::unexpected(MongoError(MONGO_ERROR_INVALID_PARAM, std::move(message)));
+    return std::unexpected(MongoError(MongoErrorType::kInvalidParam, std::move(message)));
 }
 
 std::unexpected<MongoError> unsupported(std::string message)
 {
-    return std::unexpected(MongoError(MONGO_ERROR_UNSUPPORTED, std::move(message)));
+    return std::unexpected(MongoError(MongoErrorType::kUnsupported, std::move(message)));
 }
 
 bool is_digits(std::string_view text)

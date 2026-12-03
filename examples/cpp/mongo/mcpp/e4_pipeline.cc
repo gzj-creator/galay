@@ -35,7 +35,7 @@ Task<void> run(IOScheduler* scheduler,
 
     const std::expected<bool, MongoError> conn_result =
         mongo_example::unwrap_mongo_task_result(co_await client.connect(cfg.mongo),
-                                             MONGO_ERROR_CONNECTION);
+                                             MongoErrorType::kConnection);
     if (!conn_result) {
         state->ok.store(false, std::memory_order_relaxed);
         state->error = "connect failed: " + conn_result.error().message();
@@ -61,7 +61,7 @@ Task<void> run(IOScheduler* scheduler,
     const std::expected<std::vector<MongoPipelineResponse>, MongoError> pipeline_result =
         mongo_example::unwrap_mongo_task_result(
             co_await client.pipeline(cfg.mongo.database, std::move(commands)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!pipeline_result) {
         state->ok.store(false, std::memory_order_relaxed);
         state->error = "pipeline failed: " + pipeline_result.error().message();

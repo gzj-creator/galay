@@ -23,7 +23,7 @@ namespace galay::mongo
 /**
  * @brief 解析 MongoDB URI
  * @param uri 形如 mongodb://host1,host2/db?replicaSet=rs0 的 URI
- * @return 成功返回 MongoConfig；失败返回 MONGO_ERROR_INVALID_PARAM 或 MONGO_ERROR_UNSUPPORTED
+ * @return 成功返回 MongoConfig；失败返回 MongoErrorType::kInvalidParam 或 MongoErrorType::kUnsupported
  * @note 当前仅支持 mongodb:// scheme。TLS URI 选项在 TLS task 落地前返回不支持。
  */
 std::expected<MongoConfig, MongoError> parse_mongo_uri(std::string_view uri);

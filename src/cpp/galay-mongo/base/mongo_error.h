@@ -21,22 +21,22 @@ namespace galay::mongo
 /**
  * @brief 错误类型枚举，标识错误发生的阶段或原因
  */
-enum MongoErrorType
+enum class MongoErrorType
 {
-    MONGO_ERROR_SUCCESS,            ///< 无错误
-    MONGO_ERROR_CONNECTION,         ///< TCP 连接失败
-    MONGO_ERROR_AUTH,               ///< SCRAM 认证失败
-    MONGO_ERROR_COMMAND,            ///< 命令执行失败
-    MONGO_ERROR_PROTOCOL,           ///< 协议解析错误
-    MONGO_ERROR_TIMEOUT,            ///< 操作超时
-    MONGO_ERROR_SEND,               ///< 数据发送失败
-    MONGO_ERROR_RECV,               ///< 数据接收失败
-    MONGO_ERROR_CONNECTION_CLOSED,  ///< 连接已关闭
-    MONGO_ERROR_SERVER,             ///< 服务端返回错误
-    MONGO_ERROR_INTERNAL,           ///< 内部逻辑错误
-    MONGO_ERROR_BUFFER_OVERFLOW,    ///< 缓冲区溢出
-    MONGO_ERROR_INVALID_PARAM,      ///< 参数无效
-    MONGO_ERROR_UNSUPPORTED,        ///< 不支持的操作
+    kSuccess,            ///< 无错误
+    kConnection,         ///< TCP 连接失败
+    kAuth,               ///< SCRAM 认证失败
+    kCommand,            ///< 命令执行失败
+    kProtocol,           ///< 协议解析错误
+    kTimeout,            ///< 操作超时
+    kSend,               ///< 数据发送失败
+    kRecv,               ///< 数据接收失败
+    kConnectionClosed,  ///< 连接已关闭
+    kServer,             ///< 服务端返回错误
+    kInternal,           ///< 内部逻辑错误
+    kBufferOverflow,    ///< 缓冲区溢出
+    kInvalidParam,      ///< 参数无效
+    kUnsupported,        ///< 不支持的操作
 };
 
 /**

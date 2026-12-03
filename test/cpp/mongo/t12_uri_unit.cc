@@ -76,23 +76,23 @@ bool test_invalid_uri_cases_return_typed_errors()
 {
     std::cout << "Testing invalid URI handling..." << std::endl;
 
-    if (!expect_error("postgresql://host1/test", MONGO_ERROR_INVALID_PARAM)) {
+    if (!expect_error("postgresql://host1/test", MongoErrorType::kInvalidParam)) {
         return false;
     }
-    if (!expect_error("mongodb:///test", MONGO_ERROR_INVALID_PARAM)) {
+    if (!expect_error("mongodb:///test", MongoErrorType::kInvalidParam)) {
         return false;
     }
-    if (!expect_error("mongodb://host1:notaport/test", MONGO_ERROR_INVALID_PARAM)) {
+    if (!expect_error("mongodb://host1:notaport/test", MongoErrorType::kInvalidParam)) {
         return false;
     }
-    if (!expect_error("mongodb://host1:70000/test", MONGO_ERROR_INVALID_PARAM)) {
+    if (!expect_error("mongodb://host1:70000/test", MongoErrorType::kInvalidParam)) {
         return false;
     }
     if (!expect_error("mongodb://host1/test?readPreference=unknown",
-                     MONGO_ERROR_INVALID_PARAM)) {
+                     MongoErrorType::kInvalidParam)) {
         return false;
     }
-    if (!expect_error("mongodb://host1/test?tls=true", MONGO_ERROR_UNSUPPORTED)) {
+    if (!expect_error("mongodb://host1/test?tls=true", MongoErrorType::kUnsupported)) {
         return false;
     }
 

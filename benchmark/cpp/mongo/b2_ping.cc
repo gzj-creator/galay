@@ -161,7 +161,7 @@ Task<void> run_worker(IOScheduler* scheduler,
     const std::expected<bool, MongoError> conn_result =
         mongo_bench::unwrap_mongo_task_result(
             co_await client.connect(mongo_bench::to_mongo_config(cfg)),
-            MONGO_ERROR_CONNECTION);
+            MongoErrorType::kConnection);
     if (!conn_result) {
         state->error.fetch_add(1, std::memory_order_relaxed);
         state->set_first_error("connect failed: " + conn_result.error().message());
@@ -215,7 +215,7 @@ Task<void> run_worker(IOScheduler* scheduler,
             const auto t0 = std::chrono::steady_clock::now();
             const std::expected<MongoReply, MongoError> cmd_result =
                 mongo_bench::unwrap_mongo_task_result(co_await client.ping(cfg.database),
-                                                   MONGO_ERROR_COMMAND);
+                                                   MongoErrorType::kCommand);
             const auto t1 = std::chrono::steady_clock::now();
             const auto alloc_after = cfg.alloc_stats
                 ? alloc_stats::snapshot()
@@ -260,7 +260,7 @@ Task<void> run_worker(IOScheduler* scheduler,
         const std::expected<std::vector<MongoPipelineResponse>, MongoError> pipe_result =
             mongo_bench::unwrap_mongo_task_result(
                 co_await client.pipeline(cfg.database, pipeline_commands),
-                MONGO_ERROR_COMMAND);
+                MongoErrorType::kCommand);
         const auto t1 = std::chrono::steady_clock::now();
         const auto alloc_after = cfg.alloc_stats
             ? alloc_stats::snapshot()

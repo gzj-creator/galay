@@ -122,11 +122,11 @@ Connect path:
 Preserve existing error semantics:
 
 - I/O errors use `mapIoError(...)`.
-- Timeout I/O errors map to `MONGO_ERROR_TIMEOUT`.
-- Disconnect I/O errors map to `MONGO_ERROR_CONNECTION_CLOSED`.
-- Zero-byte read/write maps to `MONGO_ERROR_CONNECTION_CLOSED` with the current operation-specific message.
-- Ring buffer exhaustion while receiving maps to `MONGO_ERROR_RECV` with the existing message.
-- Protocol violations keep current `MONGO_ERROR_PROTOCOL` messages.
+- Timeout I/O errors map to `MongoErrorType::kTimeout`.
+- Disconnect I/O errors map to `MongoErrorType::kConnectionClosed`.
+- Zero-byte read/write maps to `MongoErrorType::kConnectionClosed` with the current operation-specific message.
+- Ring buffer exhaustion while receiving maps to `MongoErrorType::kRecv` with the existing message.
+- Protocol violations keep current `MongoErrorType::kProtocol` messages.
 - Server replies with `ok == false` keep using `makeServerError(...)`.
 
 ## Timeout behavior
@@ -135,7 +135,7 @@ Do not change public timeout configuration.
 
 `AsyncMongoConfig::send_timeout` and `recv_timeout` remain the source of timeout settings. The implementation should follow the existing kernel state-machine timeout pattern used by Redis/MySQL. If the kernel only supports state-machine-level timeout, use that established style instead of introducing a new timeout mechanism.
 
-The required behavior is that send/read timeout failures still surface as `MONGO_ERROR_TIMEOUT`.
+The required behavior is that send/read timeout failures still surface as `MongoErrorType::kTimeout`.
 
 ## Testing
 

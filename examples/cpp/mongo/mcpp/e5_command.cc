@@ -134,7 +134,7 @@ Task<void> run(IOScheduler* scheduler,
 
     const std::expected<bool, MongoError> conn_result =
         mongo_example::unwrap_mongo_task_result(co_await client.connect(cfg.mongo),
-                                             MONGO_ERROR_CONNECTION);
+                                             MongoErrorType::kConnection);
     if (!conn_result) {
         set_failure(state, "connect failed: " + conn_result.error().message());
         co_return;
@@ -143,7 +143,7 @@ Task<void> run(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> inserted =
         mongo_example::unwrap_mongo_task_result(
             co_await client.command(cfg.mongo.database, make_insert_command(collection, doc_id, 1)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!inserted) {
         set_failure(state, "insert failed: " + inserted.error().message());
         co_return;
@@ -152,7 +152,7 @@ Task<void> run(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> found =
         mongo_example::unwrap_mongo_task_result(
             co_await client.command(cfg.mongo.database, make_find_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!found) {
         set_failure(state, "find failed: " + found.error().message());
         co_return;
@@ -161,7 +161,7 @@ Task<void> run(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> updated =
         mongo_example::unwrap_mongo_task_result(
             co_await client.command(cfg.mongo.database, make_update_command(collection, doc_id, 2)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!updated) {
         set_failure(state, "update failed: " + updated.error().message());
         co_return;
@@ -170,7 +170,7 @@ Task<void> run(IOScheduler* scheduler,
     const std::expected<MongoReply, MongoError> deleted =
         mongo_example::unwrap_mongo_task_result(
             co_await client.command(cfg.mongo.database, make_delete_command(collection, doc_id)),
-            MONGO_ERROR_COMMAND);
+            MongoErrorType::kCommand);
     if (!deleted) {
         set_failure(state, "delete failed: " + deleted.error().message());
         co_return;
