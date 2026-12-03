@@ -331,7 +331,7 @@ private:
     Http2RstStreamFrame(const Http2RstStreamFrame&) = delete;
     Http2RstStreamFrame& operator=(const Http2RstStreamFrame&) = delete;
 
-    Http2ErrorCode m_error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode m_error_code = Http2ErrorCode::kNoError;
 };
 
 /**
@@ -517,7 +517,7 @@ private:
 
     uint32_t m_last_stream_id = 0;
     std::string m_debug_data;
-    Http2ErrorCode m_error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode m_error_code = Http2ErrorCode::kNoError;
 };
 
 /**

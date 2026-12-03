@@ -616,7 +616,7 @@ private:
 
         // 配置本地设置
         auto local_settings = Http2Conn::make_settings_frame_from_config(m_config);
-        if (conn.apply_local_settings(local_settings) != Http2ErrorCode::NoError) {
+        if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
             connection_scope.release_handle();
             auto close_result = co_await conn.close();
             if (!close_result) {
@@ -639,7 +639,7 @@ private:
                 auto decoded = Http2Conn::decode_h2c_upgrade_settings_header(
                     upgrade_request.header_pairs().get_value("HTTP2-Settings"));
                 if (!decoded.has_value() ||
-                    conn.apply_peer_settings(*decoded) != Http2ErrorCode::NoError) {
+                    conn.apply_peer_settings(*decoded) != Http2ErrorCode::kNoError) {
                     connection_scope.release_handle();
                     auto close_result = co_await conn.close();
                     if (!close_result) {
@@ -1451,7 +1451,7 @@ private:
         Http2ConnImpl<galay::ssl::SslSocket> conn(std::move(socket));
         auto local_settings =
             Http2ConnImpl<galay::ssl::SslSocket>::make_settings_frame_from_config(m_config);
-        if (conn.apply_local_settings(local_settings) != Http2ErrorCode::NoError) {
+        if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
             connection_scope.release_handle();
             auto close_result = co_await conn.close();
             if (!close_result) {

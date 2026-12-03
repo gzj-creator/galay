@@ -237,7 +237,7 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
 
     const Http2FrameHeader header = Http2FrameHeader::deserialize(header_buf);
     if (header.length > max_frame_size) {
-        error = Http2ErrorCode::FrameSizeError;
+        error = Http2ErrorCode::kFrameSizeError;
         return false;
     }
 
@@ -252,7 +252,7 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
         auto frame_result = Http2FrameParser::parse_frame(frame_data, frame_size);
         ring_buffer.consume(frame_size);
         if (!frame_result.has_value()) {
-            error = Http2ErrorCode::ProtocolError;
+            error = Http2ErrorCode::kProtocolError;
             return false;
         }
         frame = std::move(frame_result.value());
@@ -270,7 +270,7 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
     auto frame_result = Http2FrameParser::parse_frame(scratch.data(), frame_size);
     ring_buffer.consume(frame_size);
     if (!frame_result.has_value()) {
-        error = Http2ErrorCode::ProtocolError;
+        error = Http2ErrorCode::kProtocolError;
         return false;
     }
     frame = std::move(frame_result.value());
@@ -301,7 +301,7 @@ struct H2ClientConnectMachine {
                 return advance_ssl();
             case Phase::kDone:
                 return MachineAction<result_type>::complete(
-                    m_result.value_or(std::unexpected(Http2ErrorCode::ConnectError)));
+                    m_result.value_or(std::unexpected(Http2ErrorCode::kConnectError)));
         }
 
         fail("internal-fail", "invalid connect phase");
@@ -425,13 +425,13 @@ private:
 
     void fail()
     {
-        fail(Http2ErrorCode::ConnectError);
+        fail(Http2ErrorCode::kConnectError);
     }
 
     void fail(const char* phase, const char* detail)
     {
         HTTP_LOG_ERROR("[h2]", "phase={} detail={}", phase, detail);
-        fail(Http2ErrorCode::ConnectError);
+        fail(Http2ErrorCode::kConnectError);
     }
 
     void fail(Http2ErrorCode code)
@@ -499,7 +499,7 @@ struct H2RequestMachine {
         char* recv_buffer = nullptr;
         size_t recv_length = 0;
         if (!prepare_recv_window(recv_buffer, recv_length)) {
-            m_error = Http2ErrorCode::InternalError;
+            m_error = Http2ErrorCode::kInternalError;
             m_result = std::unexpected(*m_error);
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
@@ -518,7 +518,7 @@ struct H2RequestMachine {
 
         const size_t bytes_read = result.value();
         if (bytes_read == 0) {
-            m_error = Http2ErrorCode::ConnectError;
+            m_error = Http2ErrorCode::kConnectError;
             m_result = std::unexpected(*m_error);
             return;
         }
@@ -537,7 +537,7 @@ struct H2RequestMachine {
         }
 
         if (result.value() == 0) {
-            m_error = Http2ErrorCode::InternalError;
+            m_error = Http2ErrorCode::kInternalError;
             m_result = std::unexpected(*m_error);
             return;
         }
@@ -545,7 +545,7 @@ struct H2RequestMachine {
         if (has_pending_control_send()) {
             m_control_send_offset += result.value();
             if (m_control_send_offset > m_control_send_buffer.size()) {
-                m_error = Http2ErrorCode::InternalError;
+                m_error = Http2ErrorCode::kInternalError;
                 m_result = std::unexpected(*m_error);
                 return;
             }
@@ -558,7 +558,7 @@ struct H2RequestMachine {
 
         m_send_offset += result.value();
         if (m_send_offset > m_send_buffer.size()) {
-            m_error = Http2ErrorCode::InternalError;
+            m_error = Http2ErrorCode::kInternalError;
             m_result = std::unexpected(*m_error);
         }
     }
@@ -570,12 +570,12 @@ private:
         m_initialized = true;
 
         if (!m_client->m_connected || !m_client->m_conn) {
-            m_error = Http2ErrorCode::ConnectError;
+            m_error = Http2ErrorCode::kConnectError;
             return;
         }
 
         if (m_client->m_conn->is_draining() || m_client->m_conn->is_goaway_received()) {
-            m_error = Http2ErrorCode::RefusedStream;
+            m_error = Http2ErrorCode::kRefusedStream;
             return;
         }
 
@@ -654,7 +654,7 @@ private:
     bool decode_header_block() {
         auto decode_result = m_client->m_conn->decoder().decode(m_header_block);
         if (!decode_result.has_value()) {
-            m_error = Http2ErrorCode::CompressionError;
+            m_error = Http2ErrorCode::kCompressionError;
             return false;
         }
 
@@ -665,7 +665,7 @@ private:
                 const char* end = begin + field.value.size();
                 auto [ptr, ec] = std::from_chars(begin, end, status);
                 if (ec != std::errc{} || ptr != end) {
-                    m_error = Http2ErrorCode::ProtocolError;
+                    m_error = Http2ErrorCode::kProtocolError;
                     return false;
                 }
                 m_response_data.status = status;
@@ -700,7 +700,7 @@ private:
                         m_client->m_conn->mark_settings_ack_received();
                     } else {
                         auto error = m_client->m_conn->apply_peer_settings(*settings);
-                        if (error != Http2ErrorCode::NoError) {
+                        if (error != Http2ErrorCode::kNoError) {
                             m_error = error;
                             return true;
                         }
@@ -760,15 +760,15 @@ private:
                             goaway->error_code(),
                             goaway->debug_data());
                         m_error = (m_stream_id > goaway->last_stream_id())
-                            ? Http2ErrorCode::RefusedStream
-                            : Http2ErrorCode::ProtocolError;
+                            ? Http2ErrorCode::kRefusedStream
+                            : Http2ErrorCode::kProtocolError;
                     } else {
-                        m_error = Http2ErrorCode::ProtocolError;
+                        m_error = Http2ErrorCode::kProtocolError;
                     }
                     return true;
                 case Http2FrameType::RstStream:
                     if (frame->stream_id() == m_stream_id) {
-                        m_error = Http2ErrorCode::StreamClosed;
+                        m_error = Http2ErrorCode::kStreamClosed;
                         return true;
                     }
                     continue;
@@ -854,7 +854,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
             if (m_conn->socket().handle().fd >= 0) {
                 int close_result = ::close(m_conn->socket().handle().fd);
                 if (close_result != 0) {
-                    m_close_result = std::unexpected(Http2ErrorCode::ConnectError);
+                    m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
                 }
             }
             m_conn.reset();
@@ -875,7 +875,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
         auto local_settings = Http2ConnImpl<galay::ssl::SslSocket, Strategy>::make_settings_frame_from_config(
             m_config,
             0);
-        if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::NoError) {
+        if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
             m_conn.reset();
             return false;
         }
@@ -891,7 +891,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     m_authority = m_host + ":" + std::to_string(m_port);
     m_alpn_protocol.clear();
     m_scheduler = nullptr;
-    m_connect_result = std::unexpected(Http2ErrorCode::ConnectError);
+    m_connect_result = std::unexpected(Http2ErrorCode::kConnectError);
     m_close_result = true;
     m_conn.reset();
     m_socket = std::make_unique<galay::ssl::SslSocket>(&m_ssl_ctx);
@@ -900,7 +900,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     if (m_scheduler == nullptr) {
         HTTP_LOG_ERROR("[h2] [connect]", "scheduler missing");
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     auto nonblock_result = m_socket->option().handle_non_block();
@@ -909,7 +909,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
                        "error={}",
                        nonblock_result.error().message());
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
     if (m_config.tcp_no_delay) {
         auto nodelay_result = m_socket->option().handle_tcp_no_delay();
@@ -918,7 +918,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
                            "error={}",
                            nodelay_result.error().message());
             discard_transport();
-            co_return std::unexpected(Http2ErrorCode::ConnectError);
+            co_return std::unexpected(Http2ErrorCode::kConnectError);
         }
     }
 
@@ -926,7 +926,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     if (!sni_result) {
         HTTP_LOG_ERROR("[h2] [sni-fail]", "error={}", sni_result.error().message());
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     Host server_host(IPType::IPV4, m_host, m_port);
@@ -936,7 +936,7 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
                        "error={}",
                        connect_result.error().message());
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     auto handshake_result = co_await m_socket->handshake();
@@ -945,14 +945,14 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
                        "error={}",
                        handshake_result.error().message());
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     m_alpn_protocol = m_socket->get_alpn_protocol();
     if (m_alpn_protocol != "h2") {
         HTTP_LOG_ERROR("[h2] [alpn-fail]", "got={} expect=h2", m_alpn_protocol);
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     std::string preface(kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
@@ -970,19 +970,19 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
                            "error={}",
                            send_result.error().message());
             discard_transport();
-            co_return std::unexpected(Http2ErrorCode::ConnectError);
+            co_return std::unexpected(Http2ErrorCode::kConnectError);
         }
         if (send_result.value() == 0) {
             HTTP_LOG_ERROR("[h2] [preface-send-fail]", "short-write");
             discard_transport();
-            co_return std::unexpected(Http2ErrorCode::ConnectError);
+            co_return std::unexpected(Http2ErrorCode::kConnectError);
         }
         offset += send_result.value();
     }
 
     if (!finalize_transport()) {
         discard_transport();
-        co_return std::unexpected(Http2ErrorCode::ConnectError);
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
     HTTP_LOG_INFO("[connect] [h2]", "host={} port={}", m_host, m_port);
 
@@ -1077,17 +1077,17 @@ inline Task<std::expected<bool, Http2ErrorCode>> H2Client<Strategy>::close() {
 
     if (m_conn) {
         if (auto* manager = m_conn->stream_manager()) {
-            co_await manager->shutdown(Http2ErrorCode::NoError);
+            co_await manager->shutdown(Http2ErrorCode::kNoError);
         } else {
             auto close_result = co_await m_conn->close();
             if (!close_result) {
-                m_close_result = std::unexpected(Http2ErrorCode::ConnectError);
+                m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
             }
         }
     } else if (m_socket) {
         auto close_result = co_await m_socket->close();
         if (!close_result) {
-            m_close_result = std::unexpected(Http2ErrorCode::ConnectError);
+            m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
         }
     }
 

@@ -242,7 +242,7 @@ struct H2cUpgradeMachine {
                 return wait_send(m_ack_buf);
             case Phase::kDone:
                 return MachineAction<result_type>::complete(
-                    m_result.value_or(std::unexpected(Http2Error(Http2ErrorCode::InternalError, "upgrade incomplete"))));
+                    m_result.value_or(std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "upgrade incomplete"))));
             }
         }
     }
@@ -379,23 +379,23 @@ private:
     }
 
     void set_send_error(const IOError& error) {
-        set_result(Http2Error(Http2ErrorCode::InternalError, error.message()));
+        set_result(Http2Error(Http2ErrorCode::kInternalError, error.message()));
     }
 
     void set_recv_error(const IOError& error) {
         if (IOError::contains(error.code(), kDisconnectError)) {
-            set_result(Http2Error(Http2ErrorCode::ConnectError, "connection closed"));
+            set_result(Http2Error(Http2ErrorCode::kConnectError, "connection closed"));
             return;
         }
-        set_result(Http2Error(Http2ErrorCode::InternalError, error.message()));
+        set_result(Http2Error(Http2ErrorCode::kInternalError, error.message()));
     }
 
     void set_protocol_error(std::string message) {
-        set_result(Http2Error(Http2ErrorCode::ProtocolError, std::move(message)));
+        set_result(Http2Error(Http2ErrorCode::kProtocolError, std::move(message)));
     }
 
     void set_connect_error(std::string message) {
-        set_result(Http2Error(Http2ErrorCode::ConnectError, std::move(message)));
+        set_result(Http2Error(Http2ErrorCode::kConnectError, std::move(message)));
     }
 
     void set_result(Http2Error error) {
@@ -496,16 +496,16 @@ private:
             return true;
         }
         auto* settings = frame_result.value()->as_settings();
-        Http2ErrorCode error = Http2ErrorCode::NoError;
+        Http2ErrorCode error = Http2ErrorCode::kNoError;
         if (m_client->m_conn == nullptr) {
             error = Http2Conn::validate_settings_frame(*settings);
-            if (error == Http2ErrorCode::NoError) {
+            if (error == Http2ErrorCode::kNoError) {
                 m_client->m_pending_peer_settings.emplace(settings->clone());
             }
         } else {
             error = m_client->m_conn->apply_peer_settings(*settings);
         }
-        if (error != Http2ErrorCode::NoError) {
+        if (error != Http2ErrorCode::kNoError) {
             set_protocol_error("invalid peer SETTINGS");
             return true;
         }
@@ -575,12 +575,12 @@ inline Task<std::expected<bool, Http2Error>> H2cClient<Strategy>::shutdown() {
 
 
     if (m_conn && m_conn->stream_manager()) {
-        co_await m_conn->stream_manager()->shutdown(Http2ErrorCode::NoError);
+        co_await m_conn->stream_manager()->shutdown(Http2ErrorCode::kNoError);
     } else if (m_socket) {
         auto close_result = co_await m_socket->close();
         if (!close_result) {
             m_shutdown_result = std::unexpected(
-                Http2Error(Http2ErrorCode::InternalError, close_result.error().message()));
+                Http2Error(Http2ErrorCode::kInternalError, close_result.error().message()));
         }
     }
 

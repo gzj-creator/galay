@@ -43,25 +43,25 @@ bool assert_settings_value_validation() {
     Http2Settings settings;
 
     ok &= check(settings.apply_settings(
-        settings_frame(Http2SettingsId::EnablePush, 2)) == Http2ErrorCode::ProtocolError,
+        settings_frame(Http2SettingsId::EnablePush, 2)) == Http2ErrorCode::kProtocolError,
         "ENABLE_PUSH > 1 must be ProtocolError");
     ok &= check(settings.apply_settings(
         settings_frame(Http2SettingsId::InitialWindowSize, 2147483648u)) ==
-        Http2ErrorCode::FlowControlError,
+        Http2ErrorCode::kFlowControlError,
         "INITIAL_WINDOW_SIZE > 2^31 - 1 must be FlowControlError");
     ok &= check(settings.apply_settings(
         settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize - 1)) ==
-        Http2ErrorCode::ProtocolError,
+        Http2ErrorCode::kProtocolError,
         "MAX_FRAME_SIZE below minimum must be ProtocolError");
     ok &= check(settings.apply_settings(
         settings_frame(Http2SettingsId::MaxFrameSize, kMaxFrameSize + 1)) ==
-        Http2ErrorCode::ProtocolError,
+        Http2ErrorCode::kProtocolError,
         "MAX_FRAME_SIZE above maximum must be ProtocolError");
 
     Http2SettingsFrame duplicate;
     duplicate.add_setting(Http2SettingsId::MaxFrameSize, kMinFrameSize);
     duplicate.add_setting(Http2SettingsId::MaxFrameSize, kMinFrameSize + 4096);
-    ok &= check(settings.apply_settings(duplicate) == Http2ErrorCode::NoError,
+    ok &= check(settings.apply_settings(duplicate) == Http2ErrorCode::kNoError,
                 "duplicate SETTINGS must apply successfully");
     ok &= check(settings.max_frame_size == kMinFrameSize + 4096,
                 "duplicate SETTINGS must keep the last value");
@@ -92,7 +92,7 @@ bool assert_settings_frame_validation() {
                 "invalid ACK SETTINGS response must be GOAWAY");
     ok &= check(invalid_ack_response && invalid_ack_response->frame &&
                 invalid_ack_response->frame->as_go_away()->error_code() ==
-                    Http2ErrorCode::FrameSizeError,
+                    Http2ErrorCode::kFrameSizeError,
                 "ACK SETTINGS with payload must be FrameSizeError");
     ok &= check(conn.is_settings_ack_pending(),
                 "invalid ACK SETTINGS must not clear pending SETTINGS ACK state");
@@ -113,7 +113,7 @@ bool assert_settings_frame_validation() {
                 "nonzero stream SETTINGS response must be GOAWAY");
     ok &= check(invalid_stream_response && invalid_stream_response->frame &&
                 invalid_stream_response->frame->as_go_away()->error_code() ==
-                    Http2ErrorCode::ProtocolError,
+                    Http2ErrorCode::kProtocolError,
                 "SETTINGS on nonzero stream id must be ProtocolError");
     return ok;
 }
@@ -127,7 +127,7 @@ bool assert_hpack_limits_follow_settings() {
     local_limits.add_setting(Http2SettingsId::HeaderTableSize, 128);
     local_limits.add_setting(Http2SettingsId::MaxHeaderListSize, 64);
 
-    ok &= check(conn.apply_local_settings(local_limits) == Http2ErrorCode::NoError,
+    ok &= check(conn.apply_local_settings(local_limits) == Http2ErrorCode::kNoError,
                 "local SETTINGS must apply successfully");
     ok &= check(conn.local_settings().header_table_size == 128,
                 "local HEADER_TABLE_SIZE must update local settings");
@@ -141,7 +141,7 @@ bool assert_hpack_limits_follow_settings() {
     Http2SettingsFrame peer_limits;
     peer_limits.add_setting(Http2SettingsId::HeaderTableSize, 256);
 
-    ok &= check(conn.apply_peer_settings(peer_limits) == Http2ErrorCode::NoError,
+    ok &= check(conn.apply_peer_settings(peer_limits) == Http2ErrorCode::kNoError,
                 "peer SETTINGS must apply successfully");
     ok &= check(conn.peer_settings().header_table_size == 256,
                 "peer HEADER_TABLE_SIZE must update peer settings");
@@ -240,7 +240,7 @@ bool assert_h2c_upgrade_settings_decode() {
     auto invalid = Http2Conn::decode_h2c_upgrade_settings_header("%%%");
     ok &= check(!invalid.has_value(),
                 "invalid HTTP2-Settings header must fail decoding");
-    ok &= check(!invalid.has_value() && invalid.error() == Http2ErrorCode::ProtocolError,
+    ok &= check(!invalid.has_value() && invalid.error() == Http2ErrorCode::kProtocolError,
                 "invalid HTTP2-Settings header must report ProtocolError");
     return ok;
 }

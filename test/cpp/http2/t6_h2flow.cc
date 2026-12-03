@@ -173,7 +173,7 @@ int main() {
     auto ping_ack = std::make_unique<Http2PingFrame>();
     ping_ack->set_ack(true);
     priority_queues.control_frames.push_back(std::move(ping_ack));
-    priority_queues.control_frames.push_back(Http2FrameBuilder::rst_stream(1, Http2ErrorCode::Cancel));
+    priority_queues.control_frames.push_back(Http2FrameBuilder::rst_stream(1, Http2ErrorCode::kCancel));
     priority_queues.control_frames.push_back(std::make_unique<Http2GoAwayFrame>());
     priority_queues.header_frames.push_back(Http2FrameBuilder::headers(3, "headers", false, true));
     priority_queues.data_streams.push_back(H2StreamSendState{

@@ -106,7 +106,7 @@ int main() {
     });
     auto limited_result = limited_decoder.decode(too_large);
     assert(!limited_result.has_value());
-    assert(limited_result.error() == Http2ErrorCode::CompressionError);
+    assert(limited_result.error() == Http2ErrorCode::kCompressionError);
 
     std::cout << "T32-H2Hpack PASS\n";
     return 0;

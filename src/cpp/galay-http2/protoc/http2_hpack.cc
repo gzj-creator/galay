@@ -5008,7 +5008,7 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
         // 高 4 位
         const auto& hi = kHuffmanDecodeTable[state][byte >> 4];
         if (hi.flags & HUFFMAN_FAIL) {
-            return std::unexpected(Http2ErrorCode::CompressionError);
+            return std::unexpected(Http2ErrorCode::kCompressionError);
         }
         if (hi.flags & HUFFMAN_EMIT) {
             output.push_back(static_cast<char>(hi.symbol));
@@ -5018,7 +5018,7 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
         // 低 4 位
         const auto& lo = kHuffmanDecodeTable[state][byte & 0x0F];
         if (lo.flags & HUFFMAN_FAIL) {
-            return std::unexpected(Http2ErrorCode::CompressionError);
+            return std::unexpected(Http2ErrorCode::kCompressionError);
         }
         if (lo.flags & HUFFMAN_EMIT) {
             output.push_back(static_cast<char>(lo.symbol));
@@ -5028,7 +5028,7 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
 
     // 检查是否在合法的结束状态（EOS 填充）
     if (!kHuffmanDecodeAccepting[state]) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
 
     return output;
@@ -5241,7 +5241,7 @@ HpackDecoder::HpackDecoder(size_t max_table_size)
 std::expected<uint32_t, Http2ErrorCode> HpackDecoder::decode_integer(const uint8_t*& data, const uint8_t* end, uint8_t prefix_bits)
 {
     if (data >= end) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
     
     uint8_t max_prefix = (1 << prefix_bits) - 1;
@@ -5256,7 +5256,7 @@ std::expected<uint32_t, Http2ErrorCode> HpackDecoder::decode_integer(const uint8
         uint8_t b = *data++;
         const uint32_t payload = b & 0x7F;
         if (shift >= 32 || payload > (std::numeric_limits<uint32_t>::max() - value) >> shift) {
-            return std::unexpected(Http2ErrorCode::CompressionError);
+            return std::unexpected(Http2ErrorCode::kCompressionError);
         }
         value += payload << shift;
         if ((b & 0x80) == 0) {
@@ -5264,17 +5264,17 @@ std::expected<uint32_t, Http2ErrorCode> HpackDecoder::decode_integer(const uint8
         }
         shift += 7;
         if (shift >= 32) {
-            return std::unexpected(Http2ErrorCode::CompressionError);
+            return std::unexpected(Http2ErrorCode::kCompressionError);
         }
     }
     
-    return std::unexpected(Http2ErrorCode::CompressionError);
+    return std::unexpected(Http2ErrorCode::kCompressionError);
 }
 
 std::expected<std::string, Http2ErrorCode> HpackDecoder::decode_string(const uint8_t*& data, const uint8_t* end)
 {
     if (data >= end) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
     
     bool huffman = (*data & 0x80) != 0;
@@ -5285,7 +5285,7 @@ std::expected<std::string, Http2ErrorCode> HpackDecoder::decode_string(const uin
     
     const uint32_t length = *length_result;
     if (length > static_cast<size_t>(end - data)) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
     
     std::string result;
@@ -5334,7 +5334,7 @@ void HpackDecoder::set_max_header_list_size(size_t size)
 std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decode(const uint8_t* data, size_t length)
 {
     if (data == nullptr && length != 0) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
     static const uint8_t empty_block = 0;
     if (data == nullptr) {
@@ -5358,11 +5358,11 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             
             const Http2HeaderField* field = get_field(*index_result);
             if (!field) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             if (field->size() > m_max_header_list_size ||
                 header_list_size > m_max_header_list_size - field->size()) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             header_list_size += field->size();
             
@@ -5379,7 +5379,7 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             if (*index_result > 0) {
                 const Http2HeaderField* field = get_field(*index_result);
                 if (!field) {
-                    return std::unexpected(Http2ErrorCode::CompressionError);
+                    return std::unexpected(Http2ErrorCode::kCompressionError);
                 }
                 name = field->name;
             } else {
@@ -5398,7 +5398,7 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             Http2HeaderField field{std::move(name), std::move(*value_result)};
             if (field.size() > m_max_header_list_size ||
                 header_list_size > m_max_header_list_size - field.size()) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             header_list_size += field.size();
             m_dynamic_table.add(field);
@@ -5412,7 +5412,7 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             }
             
             if (*size_result > m_max_table_size) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             
             m_dynamic_table.set_max_size(*size_result);
@@ -5431,7 +5431,7 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             if (*index_result > 0) {
                 const Http2HeaderField* field = get_field(*index_result);
                 if (!field) {
-                    return std::unexpected(Http2ErrorCode::CompressionError);
+                    return std::unexpected(Http2ErrorCode::kCompressionError);
                 }
                 name = field->name;
             } else {
@@ -5450,7 +5450,7 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
             Http2HeaderField field{std::move(name), std::move(*value_result)};
             if (field.size() > m_max_header_list_size ||
                 header_list_size > m_max_header_list_size - field.size()) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             header_list_size += field.size();
             headers.push_back(std::move(field));
@@ -5465,7 +5465,7 @@ std::expected<HpackDecoder::RequestTarget, Http2ErrorCode>
 HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
 {
     if (data == nullptr && length != 0) {
-        return std::unexpected(Http2ErrorCode::CompressionError);
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
     static const uint8_t empty_block = 0;
     if (data == nullptr) {
@@ -5478,7 +5478,7 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
     auto record_field = [&](const Http2HeaderField& field) -> std::expected<void, Http2ErrorCode> {
         if (field.size() > m_max_header_list_size ||
             header_list_size > m_max_header_list_size - field.size()) {
-            return std::unexpected(Http2ErrorCode::CompressionError);
+            return std::unexpected(Http2ErrorCode::kCompressionError);
         }
         header_list_size += field.size();
         if (field.name == ":method") {
@@ -5504,7 +5504,7 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
 
             const Http2HeaderField* field = get_field(*index_result);
             if (!field) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             auto recorded = record_field(*field);
             if (!recorded) {
@@ -5521,7 +5521,7 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
             if (*index_result > 0) {
                 const Http2HeaderField* field = get_field(*index_result);
                 if (!field) {
-                    return std::unexpected(Http2ErrorCode::CompressionError);
+                    return std::unexpected(Http2ErrorCode::kCompressionError);
                 }
                 name = field->name;
             } else {
@@ -5551,7 +5551,7 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
             }
 
             if (*size_result > m_max_table_size) {
-                return std::unexpected(Http2ErrorCode::CompressionError);
+                return std::unexpected(Http2ErrorCode::kCompressionError);
             }
 
             m_dynamic_table.set_max_size(*size_result);
@@ -5566,7 +5566,7 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
             if (*index_result > 0) {
                 const Http2HeaderField* field = get_field(*index_result);
                 if (!field) {
-                    return std::unexpected(Http2ErrorCode::CompressionError);
+                    return std::unexpected(Http2ErrorCode::kCompressionError);
                 }
                 name = field->name;
             } else {

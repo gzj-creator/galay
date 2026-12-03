@@ -71,7 +71,7 @@ kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpRespo
                             : co_await stream->reply_headers_and_data(headers, std::move(body));
     if (!sent && !stream->is_frame_queue_closed()) {
         HTTP_LOG_ERROR("[api-h2] [send-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
-        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::InternalError);
+        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kInternalError);
         if (!reset) HTTP_LOG_WARN("[api-h2] [reset-fail]", "stream={} error={}", stream->stream_id(), reset.error().message());
     }
 }
@@ -87,7 +87,7 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
     if (!valid_content_length(stream->request())) {
         HTTP_LOG_WARN("[api-h2] [content-length-mismatch]", "stream={} declared={} received={}",
             stream->stream_id(), stream->request().get_header("content-length"), stream->request().body_size());
-        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::ProtocolError);
+        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kProtocolError);
         if (!reset) HTTP_LOG_WARN("[api-h2] [reset-fail]", "stream={} error={}", stream->stream_id(), reset.error().message());
         co_return;
     }
@@ -125,7 +125,7 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
     if (stream->is_frame_queue_closed()) co_return;
     if (!response) {
         HTTP_LOG_ERROR("[api-h2] [handler-fail]", "stream={} error={}", stream->stream_id(), response.error().message());
-        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::InternalError);
+        const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kInternalError);
         if (!reset) HTTP_LOG_WARN("[api-h2] [reset-fail]", "stream={} error={}", stream->stream_id(), reset.error().message());
         co_return;
     }

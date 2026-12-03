@@ -67,7 +67,7 @@ struct PendingAction {
     };
     Type type;
     uint32_t stream_id = 0;
-    Http2ErrorCode error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode error_code = Http2ErrorCode::kNoError;
     uint32_t increment = 0;
 };
 
@@ -596,12 +596,12 @@ public:
      * @return 执行该操作的协程任务，完成后无结果值
      * @details 替代手动的 send_goaway + conn.close() + wait_stopped() 序列
      */
-    Task<void> shutdown(Http2ErrorCode error = Http2ErrorCode::NoError) {
+    Task<void> shutdown(Http2ErrorCode error = Http2ErrorCode::kNoError) {
         return shutdown_impl(error);
     }
 
 private:
-    Task<void> shutdown_impl(Http2ErrorCode error = Http2ErrorCode::NoError) {
+    Task<void> shutdown_impl(Http2ErrorCode error = Http2ErrorCode::kNoError) {
         if (!m_started) co_return;
 
         if (m_running) {
@@ -644,7 +644,7 @@ private:
             std::vector<Http2OutgoingFrame> rst_frames;
             m_conn.for_each_stream([&](uint32_t stream_id, Http2Stream::ptr& stream) {
                 if (stream && stream->state() != Http2StreamState::Closed) {
-                    auto bytes = Http2FrameBuilder::rst_stream_bytes(stream_id, Http2ErrorCode::NoError);
+                    auto bytes = Http2FrameBuilder::rst_stream_bytes(stream_id, Http2ErrorCode::kNoError);
                     stream->on_rst_stream_sent();
                     rst_frames.push_back(Http2OutgoingFrame{std::move(bytes), nullptr});
                 }
@@ -818,7 +818,7 @@ public:
      * @param last_stream_id 最后处理的流标识符
      * @return waiter，co_await waiter->wait() 等待发送完成
      */
-    Http2OutgoingFrame::WaiterPtr send_goaway(Http2ErrorCode error = Http2ErrorCode::NoError,
+    Http2OutgoingFrame::WaiterPtr send_goaway(Http2ErrorCode error = Http2ErrorCode::kNoError,
                                              const std::string& debug = "",
                                              std::optional<uint32_t> last_stream_id = std::nullopt) {
         auto waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
@@ -1018,10 +1018,10 @@ private:
                         if (m_conn.is_closing() || m_conn.is_peer_closed()) {
                             break;
                         }
-                        if (frame_views_result.error() == Http2ErrorCode::NoError) {
+                        if (frame_views_result.error() == Http2ErrorCode::kNoError) {
                             continue;
                         }
-                        if (frame_views_result.error() == Http2ErrorCode::ProtocolError &&
+                        if (frame_views_result.error() == Http2ErrorCode::kProtocolError &&
                             (m_conn.is_peer_closed() || m_conn.is_closing())) {
                             break;
                         }
@@ -1042,7 +1042,7 @@ private:
                         if (m_conn.is_expecting_continuation()) {
                             if (!frame_view.is_continuation() ||
                                 stream_id != m_conn.continuation_stream_id()) {
-                                enqueue_goaway(Http2ErrorCode::ProtocolError);
+                                enqueue_goaway(Http2ErrorCode::kProtocolError);
                                 exit_loop = true;
                                 break;
                             }
@@ -1103,10 +1103,10 @@ private:
                 if (m_conn.is_closing() || m_conn.is_peer_closed()) {
                     break;
                 }
-                if (frames_result.error() == Http2ErrorCode::NoError) {
+                if (frames_result.error() == Http2ErrorCode::kNoError) {
                     continue;
                 }
-                if (frames_result.error() == Http2ErrorCode::ProtocolError &&
+                if (frames_result.error() == Http2ErrorCode::kProtocolError &&
                     (m_conn.is_peer_closed() || m_conn.is_closing())) {
                     break;
                 }
@@ -1127,7 +1127,7 @@ private:
                 // CONTINUATION 状态检查
                 if (m_conn.is_expecting_continuation()) {
                     if (!frame->is_continuation() || stream_id != m_conn.continuation_stream_id()) {
-                        enqueue_goaway(Http2ErrorCode::ProtocolError);
+                        enqueue_goaway(Http2ErrorCode::kProtocolError);
                         exit_loop = true;
                         break;
                     }
@@ -1216,7 +1216,7 @@ private:
                             exit_loop = true;
                             break;
                         }
-                        if (frame_views_result.error() == Http2ErrorCode::NoError) {
+                        if (frame_views_result.error() == Http2ErrorCode::kNoError) {
                             break;
                         }
                         if (m_conn.last_read_error().empty()) {
@@ -1239,7 +1239,7 @@ private:
                         if (m_conn.is_expecting_continuation()) {
                             if (!frame_view.is_continuation() ||
                                 stream_id != m_conn.continuation_stream_id()) {
-                                enqueue_goaway(Http2ErrorCode::ProtocolError);
+                                enqueue_goaway(Http2ErrorCode::kProtocolError);
                                 exit_loop = true;
                                 break;
                             }
@@ -1289,7 +1289,7 @@ private:
                         exit_loop = true;
                         break;
                     }
-                    if (frames_result.error() == Http2ErrorCode::NoError) {
+                    if (frames_result.error() == Http2ErrorCode::kNoError) {
                         break;
                     }
                     if (m_conn.last_read_error().empty()) {
@@ -1311,7 +1311,7 @@ private:
 
                     if (m_conn.is_expecting_continuation()) {
                         if (!frame->is_continuation() || stream_id != m_conn.continuation_stream_id()) {
-                            enqueue_goaway(Http2ErrorCode::ProtocolError);
+                            enqueue_goaway(Http2ErrorCode::kProtocolError);
                             exit_loop = true;
                             break;
                         }
@@ -1400,7 +1400,7 @@ private:
             const struct iovec* first_write_iov = IoVecWindow::first_non_empty(write_iovecs);
             if (first_write_iov == nullptr) {
                 m_conn.set_last_read_error("RingBuffer is full");
-                enqueue_goaway(Http2ErrorCode::ProtocolError);
+                enqueue_goaway(Http2ErrorCode::kProtocolError);
                 break;
             }
             size_t total_writable = 0;
@@ -1418,7 +1418,7 @@ private:
             }
             if (recv_length == 0) {
                 m_conn.set_last_read_error("RingBuffer is full");
-                enqueue_goaway(Http2ErrorCode::ProtocolError);
+                enqueue_goaway(Http2ErrorCode::kProtocolError);
                 break;
             }
 
@@ -1448,7 +1448,7 @@ private:
                     break;
                 }
                 m_conn.set_last_read_error(error.message());
-                enqueue_goaway(Http2ErrorCode::ProtocolError);
+                enqueue_goaway(Http2ErrorCode::kProtocolError);
                 break;
             }
 
@@ -1507,7 +1507,7 @@ private:
             auto now = std::chrono::steady_clock::now();
 
             if (should_enforce_settings_ack_timeout(now)) {
-                enqueue_goaway(Http2ErrorCode::SettingsTimeout, "SETTINGS ACK timeout");
+                enqueue_goaway(Http2ErrorCode::kSettingsTimeout, "SETTINGS ACK timeout");
                 m_conn.initiate_close();
                 break;
             }
@@ -1534,7 +1534,7 @@ private:
                 }
             } else if (m_conn.runtime_config().ping_timeout.count() > 0 &&
                        now - m_last_ping_sent_at > m_conn.runtime_config().ping_timeout) {
-                enqueue_goaway(Http2ErrorCode::ProtocolError, "PING ACK timeout");
+                enqueue_goaway(Http2ErrorCode::kProtocolError, "PING ACK timeout");
                 m_conn.initiate_close();
                 break;
             }
@@ -1714,7 +1714,7 @@ private:
             case Http2FrameType::Settings: {
                 auto* settings = frame->as_settings();
                 auto err = Http2ConnImpl<SocketType, Strategy>::validate_settings_frame(*settings);
-                if (err != Http2ErrorCode::NoError) {
+                if (err != Http2ErrorCode::kNoError) {
                     enqueue_goaway_action(err);
                     return;
                 }
@@ -1725,7 +1725,7 @@ private:
                     const uint32_t old_initial_window =
                         m_conn.peer_settings().initial_window_size;
                     err = next_settings.apply_settings(*settings);
-                    if (err != Http2ErrorCode::NoError) {
+                    if (err != Http2ErrorCode::kNoError) {
                         enqueue_goaway_action(err);
                         return;
                     }
@@ -1748,12 +1748,12 @@ private:
                         });
                     }
                     if (stream_window_overflow) {
-                        enqueue_goaway_action(Http2ErrorCode::FlowControlError);
+                        enqueue_goaway_action(Http2ErrorCode::kFlowControlError);
                         return;
                     }
 
                     err = m_conn.apply_peer_settings(*settings);
-                    if (err != Http2ErrorCode::NoError) {
+                    if (err != Http2ErrorCode::kNoError) {
                         enqueue_goaway_action(err);
                         return;
                     }
@@ -1781,7 +1781,7 @@ private:
             case Http2FrameType::Ping: {
                 auto* ping = frame->as_ping();
                 if (frame->stream_id() != 0) {
-                    enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+                    enqueue_goaway_action(Http2ErrorCode::kProtocolError);
                     return;
                 }
                 if (!ping->is_ack()) {
@@ -1825,11 +1825,11 @@ private:
                 auto* wu = frame->as_window_update();
                 uint32_t increment = wu->window_size_increment();
                 if (increment == 0) {
-                    enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+                    enqueue_goaway_action(Http2ErrorCode::kProtocolError);
                     return;
                 }
                 if (static_cast<int64_t>(m_conn.conn_send_window()) + increment > kMaxStreamId) {
-                    enqueue_goaway_action(Http2ErrorCode::FlowControlError);
+                    enqueue_goaway_action(Http2ErrorCode::kFlowControlError);
                     return;
                 }
                 m_conn.adjust_conn_send_window(increment);
@@ -1866,7 +1866,7 @@ private:
 
     void enqueue_window_update_action(uint32_t stream_id, uint32_t increment) {
         m_pending_actions.push_back({
-            PendingAction::Type::SendWindowUpdate, stream_id, Http2ErrorCode::NoError, increment});
+            PendingAction::Type::SendWindowUpdate, stream_id, Http2ErrorCode::kNoError, increment});
     }
 
     void enqueue_retire_stream(uint32_t stream_id) {
@@ -1902,21 +1902,21 @@ private:
         }
 
         if (m_conn.is_client()) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return nullptr;
         }
 
         if (m_reject_new_streams ||
             (m_conn.is_goaway_sent() && m_conn.goaway_last_stream_id() != kMaxStreamId)) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::RefusedStream);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
             return nullptr;
         }
         if (stream_id <= m_conn.last_peer_stream_id()) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return nullptr;
         }
         if (m_conn.stream_count() >= m_conn.local_settings().max_concurrent_streams) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::RefusedStream);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
             return nullptr;
         }
 
@@ -2158,7 +2158,7 @@ private:
         }
         auto rst = std::make_unique<Http2RstStreamFrame>();
         rst->header().stream_id = stream_id;
-        rst->set_error_code(Http2ErrorCode::InternalError);
+        rst->set_error_code(Http2ErrorCode::kInternalError);
         std::vector<Http2OutgoingFrame> frames;
         frames.reserve(1);
         frames.push_back(Http2OutgoingFrame{std::move(rst)});
@@ -2610,15 +2610,15 @@ private:
         if (!stream) {
             if (m_reject_new_streams ||
                 (m_conn.is_goaway_sent() && m_conn.goaway_last_stream_id() != kMaxStreamId)) {
-                enqueue_rst_stream_action(stream_id, Http2ErrorCode::RefusedStream);
+                enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
                 return true;
             }
             if (stream_id <= m_conn.last_peer_stream_id()) {
-                enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+                enqueue_goaway_action(Http2ErrorCode::kProtocolError);
                 return true;
             }
             if (m_conn.stream_count() >= m_conn.local_settings().max_concurrent_streams) {
-                enqueue_rst_stream_action(stream_id, Http2ErrorCode::RefusedStream);
+                enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
                 return true;
             }
 
@@ -2676,7 +2676,7 @@ private:
         }
 
         if (!stream->can_receive_headers()) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return true;
         }
 
@@ -2698,7 +2698,7 @@ private:
     bool handle_raw_continuation_frame_view(const Http2RawFrameView& frame_view, uint32_t stream_id) {
         auto stream = find_attached_stream(stream_id);
         if (!stream) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return true;
         }
 
@@ -2717,28 +2717,28 @@ private:
         }
 
         if (stream_id == 0) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return true;
         }
 
         auto stream = find_attached_stream(stream_id);
         if (!stream) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return true;
         }
         if (!stream->can_receive_data()) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return true;
         }
 
         const auto payload = frame_view.payload();
         const size_t data_size = payload.size();
         if (data_size > static_cast<size_t>(std::max<int32_t>(m_conn.conn_recv_window(), 0))) {
-            enqueue_goaway_action(Http2ErrorCode::FlowControlError);
+            enqueue_goaway_action(Http2ErrorCode::kFlowControlError);
             return true;
         }
         if (data_size > static_cast<size_t>(std::max<int32_t>(stream->recv_window(), 0))) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::FlowControlError);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kFlowControlError);
             return true;
         }
 
@@ -2783,7 +2783,7 @@ private:
         }
 
         if (!stream->can_receive_headers()) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return;
         }
 
@@ -2810,7 +2810,7 @@ private:
     void handle_continuation_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         auto stream = find_attached_stream(stream_id);
         if (!stream) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return;
         }
 
@@ -2826,28 +2826,28 @@ private:
 
     void handle_data_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         if (stream_id == 0) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return;
         }
 
         auto stream = find_attached_stream(stream_id);
         if (!stream) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return;
         }
         if (!stream->can_receive_data()) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::StreamClosed);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kStreamClosed);
             return;
         }
 
         auto* data = frame->as_data();
         const size_t data_size = data->data().size();
         if (data_size > static_cast<size_t>(std::max<int32_t>(m_conn.conn_recv_window(), 0))) {
-            enqueue_goaway_action(Http2ErrorCode::FlowControlError);
+            enqueue_goaway_action(Http2ErrorCode::kFlowControlError);
             return;
         }
         if (data_size > static_cast<size_t>(std::max<int32_t>(stream->recv_window(), 0))) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::FlowControlError);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kFlowControlError);
             return;
         }
 
@@ -2875,7 +2875,7 @@ private:
 
     void handle_rst_stream_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         if (stream_id == 0) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return;
         }
 
@@ -2902,11 +2902,11 @@ private:
         auto* wu = frame->as_window_update();
         const uint32_t increment = wu->window_size_increment();
         if (increment == 0) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::ProtocolError);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kProtocolError);
             return;
         }
         if (static_cast<int64_t>(stream->send_window()) + increment > kMaxStreamId) {
-            enqueue_rst_stream_action(stream_id, Http2ErrorCode::FlowControlError);
+            enqueue_rst_stream_action(stream_id, Http2ErrorCode::kFlowControlError);
             return;
         }
 
@@ -2921,7 +2921,7 @@ private:
 
     void handle_push_promise_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         if (!m_conn.is_client()) {
-            enqueue_goaway_action(Http2ErrorCode::ProtocolError);
+            enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return;
         }
 

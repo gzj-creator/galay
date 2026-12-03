@@ -48,13 +48,13 @@ public:
      */
     explicit Http2Error(const galay::kernel::IOError& io_error)
         : m_message(io_error.message())
-        , m_code(Http2ErrorCode::InternalError)
+        , m_code(Http2ErrorCode::kInternalError)
     {
         const uint64_t code = io_error.code();
         if (galay::kernel::IOError::contains(code, galay::kernel::kTimeout) ||
             galay::kernel::IOError::contains(code, galay::kernel::kDisconnectError) ||
             galay::kernel::IOError::contains(code, galay::kernel::kConnectFailed)) {
-            m_code = Http2ErrorCode::ConnectError;
+            m_code = Http2ErrorCode::kConnectError;
         }
     }
 
@@ -66,28 +66,28 @@ public:
      */
     explicit Http2Error(const galay::ssl::SslError& ssl_error)
         : m_message(ssl_error.message())
-        , m_code(Http2ErrorCode::InternalError)
+        , m_code(Http2ErrorCode::kInternalError)
     {
         using galay::ssl::SslErrorCode;
 
         switch (ssl_error.code()) {
         case SslErrorCode::kTimeout:
         case SslErrorCode::kHandshakeTimeout:
-            m_code = Http2ErrorCode::SettingsTimeout;
+            m_code = Http2ErrorCode::kSettingsTimeout;
             return;
         case SslErrorCode::kPeerClosed:
             m_message = "peer closed";
-            m_code = Http2ErrorCode::ProtocolError;
+            m_code = Http2ErrorCode::kProtocolError;
             return;
         case SslErrorCode::kVerificationFailed:
-            m_code = Http2ErrorCode::InadequateSecurity;
+            m_code = Http2ErrorCode::kInadequateSecurity;
             return;
         case SslErrorCode::kHandshakeFailed:
         case SslErrorCode::kSNISetFailed:
-            m_code = Http2ErrorCode::ConnectError;
+            m_code = Http2ErrorCode::kConnectError;
             return;
         default:
-            m_code = Http2ErrorCode::InternalError;
+            m_code = Http2ErrorCode::kInternalError;
             return;
         }
     }
@@ -108,7 +108,7 @@ public:
      * @brief 判断是否存在错误
      * @return 非无错误时返回 true
      */
-    bool is_error() const { return m_code != Http2ErrorCode::NoError; }
+    bool is_error() const { return m_code != Http2ErrorCode::kNoError; }
 
     /**
      * @brief 转换为可读字符串
@@ -122,41 +122,41 @@ public:
      * @brief 创建无错误对象
      * @return Http2Error 操作结果
      */
-    static Http2Error no_error() { return Http2Error(Http2ErrorCode::NoError); }
+    static Http2Error no_error() { return Http2Error(Http2ErrorCode::kNoError); }
     /**
      * @brief 创建协议错误
      * @param msg 消息文本
      * @return Http2Error 操作结果
      */
-    static Http2Error protocol_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::ProtocolError, msg); }
+    static Http2Error protocol_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::kProtocolError, msg); }
     /**
      * @brief 创建内部错误
      * @param msg 消息文本
      * @return Http2Error 操作结果
      */
-    static Http2Error internal_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::InternalError, msg); }
+    static Http2Error internal_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::kInternalError, msg); }
     /**
      * @brief 创建流量控制错误
      * @param msg 消息文本
      * @return Http2Error 操作结果
      */
-    static Http2Error flow_control_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::FlowControlError, msg); }
+    static Http2Error flow_control_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::kFlowControlError, msg); }
     /**
      * @brief 创建帧大小错误
      * @param msg 消息文本
      * @return Http2Error 操作结果
      */
-    static Http2Error frame_size_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::FrameSizeError, msg); }
+    static Http2Error frame_size_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::kFrameSizeError, msg); }
     /**
      * @brief 创建压缩错误
      * @param msg 消息文本
      * @return Http2Error 操作结果
      */
-    static Http2Error compression_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::CompressionError, msg); }
+    static Http2Error compression_error(const std::string& msg = "") { return Http2Error(Http2ErrorCode::kCompressionError, msg); }
 
 private:
     std::string m_message; ///< 附加描述信息
-    Http2ErrorCode m_code = Http2ErrorCode::NoError; ///< 错误码
+    Http2ErrorCode m_code = Http2ErrorCode::kNoError; ///< 错误码
 };
 
 /**
@@ -220,7 +220,7 @@ struct Http2GoAwayError
 {
     uint32_t stream_id = 0;                                ///< 当前流 ID
     uint32_t last_stream_id = 0;                           ///< GOAWAY 中最后处理的流 ID
-    Http2ErrorCode error_code = Http2ErrorCode::NoError;   ///< GOAWAY 错误码
+    Http2ErrorCode error_code = Http2ErrorCode::kNoError;   ///< GOAWAY 错误码
     bool retryable = false;                                ///< 是否可安全重试
     std::string debug;                                     ///< 调试信息
 
@@ -248,7 +248,7 @@ struct H2CoreError
     };
 
     Kind kind = Kind::Protocol;                               ///< 错误分类
-    Http2ErrorCode h2_code = Http2ErrorCode::NoError;         ///< HTTP/2 错误码
+    Http2ErrorCode h2_code = Http2ErrorCode::kNoError;         ///< HTTP/2 错误码
     std::optional<galay::kernel::IOError> io_error;           ///< 可选 I/O 错误
 };
 

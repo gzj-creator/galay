@@ -96,12 +96,12 @@ Http2ErrorCode Http2DataFrame::parse_payload(const uint8_t* data, size_t length)
     // Pad Length
     if (is_padded()) {
         if (length < 1) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
         m_pad_length = data[offset++];
 
         if (m_pad_length >= length) {
-            return Http2ErrorCode::ProtocolError;
+            return Http2ErrorCode::kProtocolError;
         }
     }
 
@@ -109,7 +109,7 @@ Http2ErrorCode Http2DataFrame::parse_payload(const uint8_t* data, size_t length)
     size_t data_length = length - offset - (is_padded() ? m_pad_length : 0);
     m_data.assign(reinterpret_cast<const char*>(data + offset), data_length);
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2HeadersFrame ====================
@@ -172,7 +172,7 @@ Http2ErrorCode Http2HeadersFrame::parse_payload(const uint8_t* data, size_t leng
     // Pad Length
     if (is_padded()) {
         if (length < 1) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
         m_pad_length = data[offset++];
     }
@@ -180,7 +180,7 @@ Http2ErrorCode Http2HeadersFrame::parse_payload(const uint8_t* data, size_t leng
     // Priority
     if (has_priority()) {
         if (length - offset < 5) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
 
         uint32_t dep = (static_cast<uint32_t>(data[offset]) << 24) |
@@ -198,14 +198,14 @@ Http2ErrorCode Http2HeadersFrame::parse_payload(const uint8_t* data, size_t leng
     // 检查 padding
     size_t padding = is_padded() ? m_pad_length : 0;
     if (offset + padding > length) {
-        return Http2ErrorCode::ProtocolError;
+        return Http2ErrorCode::kProtocolError;
     }
 
     // Header Block Fragment
     size_t block_length = length - offset - padding;
     m_header_block.assign(reinterpret_cast<const char*>(data + offset), block_length);
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2PriorityFrame ====================
@@ -238,7 +238,7 @@ std::string Http2PriorityFrame::serialize() const
 Http2ErrorCode Http2PriorityFrame::parse_payload(const uint8_t* data, size_t length)
 {
     if (length != 5) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     uint32_t dep = (static_cast<uint32_t>(data[0]) << 24) |
@@ -250,7 +250,7 @@ Http2ErrorCode Http2PriorityFrame::parse_payload(const uint8_t* data, size_t len
     m_stream_dependency = dep & 0x7FFFFFFF;
     m_weight = data[4];
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2RstStreamFrame ====================
@@ -276,7 +276,7 @@ std::string Http2RstStreamFrame::serialize() const
 Http2ErrorCode Http2RstStreamFrame::parse_payload(const uint8_t* data, size_t length)
 {
     if (length != 4) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     uint32_t code = (static_cast<uint32_t>(data[0]) << 24) |
@@ -286,7 +286,7 @@ Http2ErrorCode Http2RstStreamFrame::parse_payload(const uint8_t* data, size_t le
 
     m_error_code = static_cast<Http2ErrorCode>(code);
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2SettingsFrame ====================
@@ -332,14 +332,14 @@ Http2ErrorCode Http2SettingsFrame::parse_payload(const uint8_t* data, size_t len
     // ACK 帧必须没有负载
     if (is_ack()) {
         if (length != 0) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
-        return Http2ErrorCode::NoError;
+        return Http2ErrorCode::kNoError;
     }
 
     // 设置帧负载必须是 6 字节的倍数
     if (length % 6 != 0) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     m_settings.clear();
@@ -358,7 +358,7 @@ Http2ErrorCode Http2SettingsFrame::parse_payload(const uint8_t* data, size_t len
         });
     }
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2PushPromiseFrame ====================
@@ -411,14 +411,14 @@ Http2ErrorCode Http2PushPromiseFrame::parse_payload(const uint8_t* data, size_t 
     // Pad Length
     if (is_padded()) {
         if (length < 1) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
         m_pad_length = data[offset++];
     }
 
     // Promised Stream ID
     if (length - offset < 4) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     m_promised_stream_id = ((static_cast<uint32_t>(data[offset]) << 24) |
@@ -430,14 +430,14 @@ Http2ErrorCode Http2PushPromiseFrame::parse_payload(const uint8_t* data, size_t 
     // 检查 padding
     size_t padding = is_padded() ? m_pad_length : 0;
     if (offset + padding > length) {
-        return Http2ErrorCode::ProtocolError;
+        return Http2ErrorCode::kProtocolError;
     }
 
     // Header Block Fragment
     size_t block_length = length - offset - padding;
     m_header_block.assign(reinterpret_cast<const char*>(data + offset), block_length);
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2PingFrame ====================
@@ -460,12 +460,12 @@ std::string Http2PingFrame::serialize() const
 Http2ErrorCode Http2PingFrame::parse_payload(const uint8_t* data, size_t length)
 {
     if (length != 8) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     std::memcpy(m_opaque_data, data, 8);
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2GoAwayFrame ====================
@@ -509,7 +509,7 @@ std::string Http2GoAwayFrame::serialize() const
 Http2ErrorCode Http2GoAwayFrame::parse_payload(const uint8_t* data, size_t length)
 {
     if (length < 8) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     // Last-Stream-ID
@@ -530,7 +530,7 @@ Http2ErrorCode Http2GoAwayFrame::parse_payload(const uint8_t* data, size_t lengt
         m_debug_data.assign(reinterpret_cast<const char*>(data + 8), length - 8);
     }
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2WindowUpdateFrame ====================
@@ -557,7 +557,7 @@ std::string Http2WindowUpdateFrame::serialize() const
 Http2ErrorCode Http2WindowUpdateFrame::parse_payload(const uint8_t* data, size_t length)
 {
     if (length != 4) {
-        return Http2ErrorCode::FrameSizeError;
+        return Http2ErrorCode::kFrameSizeError;
     }
 
     m_window_size_increment = ((static_cast<uint32_t>(data[0]) << 24) |
@@ -566,10 +566,10 @@ Http2ErrorCode Http2WindowUpdateFrame::parse_payload(const uint8_t* data, size_t
                                static_cast<uint32_t>(data[3])) & 0x7FFFFFFF;
 
     if (m_window_size_increment == 0) {
-        return Http2ErrorCode::ProtocolError;
+        return Http2ErrorCode::kProtocolError;
     }
 
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2ContinuationFrame ====================
@@ -591,7 +591,7 @@ std::string Http2ContinuationFrame::serialize() const
 Http2ErrorCode Http2ContinuationFrame::parse_payload(const uint8_t* data, size_t length)
 {
     m_header_block.assign(reinterpret_cast<const char*>(data), length);
-    return Http2ErrorCode::NoError;
+    return Http2ErrorCode::kNoError;
 }
 
 // ==================== Http2FrameParser ====================
@@ -632,25 +632,25 @@ Http2Frame::uptr Http2FrameParser::create_frame(Http2FrameType type)
 std::expected<Http2Frame::uptr, Http2ErrorCode> Http2FrameParser::parse_frame(const uint8_t* data, size_t length)
 {
     if (length < kHttp2FrameHeaderLength) {
-        return std::unexpected(Http2ErrorCode::FrameSizeError);
+        return std::unexpected(Http2ErrorCode::kFrameSizeError);
     }
 
     Http2FrameHeader header = parse_header(data);
 
     if (length < kHttp2FrameHeaderLength + header.length) {
-        return std::unexpected(Http2ErrorCode::FrameSizeError);
+        return std::unexpected(Http2ErrorCode::kFrameSizeError);
     }
 
     auto frame = create_frame(header.type);
     if (!frame) {
         // 未知帧类型，忽略
-        return std::unexpected(Http2ErrorCode::ProtocolError);
+        return std::unexpected(Http2ErrorCode::kProtocolError);
     }
 
     frame->header() = header;
 
     Http2ErrorCode error = frame->parse_payload(data + kHttp2FrameHeaderLength, header.length);
-    if (error != Http2ErrorCode::NoError) {
+    if (error != Http2ErrorCode::kNoError) {
         return std::unexpected(error);
     }
 

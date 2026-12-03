@@ -49,7 +49,7 @@ int main() {
         first->set_go_away_error(Http2GoAwayError{
             .stream_id = 1,
             .last_stream_id = 1,
-            .error_code = Http2ErrorCode::ProtocolError,
+            .error_code = Http2ErrorCode::kProtocolError,
             .retryable = false,
             .debug = "boom",
         });

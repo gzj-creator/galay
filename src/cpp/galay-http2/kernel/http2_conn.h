@@ -158,18 +158,18 @@ struct Http2Settings
                     header_table_size = setting.value;
                     break;
                 case Http2SettingsId::EnablePush:
-                    if (setting.value > 1) return Http2ErrorCode::ProtocolError;
+                    if (setting.value > 1) return Http2ErrorCode::kProtocolError;
                     enable_push = setting.value;
                     break;
                 case Http2SettingsId::MaxConcurrentStreams:
                     max_concurrent_streams = setting.value;
                     break;
                 case Http2SettingsId::InitialWindowSize:
-                    if (setting.value > 2147483647u) return Http2ErrorCode::FlowControlError;
+                    if (setting.value > 2147483647u) return Http2ErrorCode::kFlowControlError;
                     initial_window_size = setting.value;
                     break;
                 case Http2SettingsId::MaxFrameSize:
-                    if (setting.value < 16384 || setting.value > 16777215) return Http2ErrorCode::ProtocolError;
+                    if (setting.value < 16384 || setting.value > 16777215) return Http2ErrorCode::kProtocolError;
                     max_frame_size = setting.value;
                     break;
                 case Http2SettingsId::MaxHeaderListSize:
@@ -177,7 +177,7 @@ struct Http2Settings
                     break;
             }
         }
-        return Http2ErrorCode::NoError;
+        return Http2ErrorCode::kNoError;
     }
     
     template<typename Config>
@@ -414,7 +414,7 @@ inline Http2BufferedFrameStatus inspect_buffered_frame(RingBuffer<Strategy, std:
     }
 
     if (status.header.length > max_frame_size) {
-        status.error = Http2ErrorCode::FrameSizeError;
+        status.error = Http2ErrorCode::kFrameSizeError;
         return status;
     }
 
@@ -434,7 +434,7 @@ parse_single_buffered_frame(RingBuffer<Strategy, std::dynamic_extent>& ring_buff
             return std::unexpected(*status.error);
         }
         if (!status.complete) {
-            return std::unexpected(Http2ErrorCode::NoError);
+            return std::unexpected(Http2ErrorCode::kNoError);
         }
         if (!is_known_http2_frame_type(status.header.type)) {
             ring_buffer.consume(status.total_frame_size);
@@ -457,7 +457,7 @@ parse_single_buffered_frame(RingBuffer<Strategy, std::dynamic_extent>& ring_buff
                                        read_iovecs.size(),
                                        scratch.data(),
                                        status.total_frame_size) < status.total_frame_size) {
-                return std::unexpected(Http2ErrorCode::ProtocolError);
+                return std::unexpected(Http2ErrorCode::kProtocolError);
             }
             frame_result = Http2FrameParser::parse_frame(scratch.data(), status.total_frame_size);
         }
@@ -513,7 +513,7 @@ parse_buffered_frame_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_buffe
                                        read_iovecs.size(),
                                        scratch.data(),
                                        status.total_frame_size) < status.total_frame_size) {
-                return std::unexpected(Http2ErrorCode::ProtocolError);
+                return std::unexpected(Http2ErrorCode::kProtocolError);
             }
             frame_result = Http2FrameParser::parse_frame(scratch.data(), status.total_frame_size);
         }
@@ -569,7 +569,7 @@ parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_
                                        read_iovecs.size(),
                                        reinterpret_cast<uint8_t*>(frame_bytes.data()),
                                        status.total_frame_size) < status.total_frame_size) {
-                return std::unexpected(Http2ErrorCode::ProtocolError);
+                return std::unexpected(Http2ErrorCode::kProtocolError);
             }
             frames.emplace_back(status.header,
                                 std::move(frame_bytes),
@@ -616,7 +616,7 @@ struct Http2ReadStateBase {
             return false;
         }
 
-        set_protocol_error(Http2ErrorCode::ProtocolError, "Connection closing");
+        set_protocol_error(Http2ErrorCode::kProtocolError, "Connection closing");
         return true;
     }
 
@@ -626,7 +626,7 @@ struct Http2ReadStateBase {
             compact_iovecs(m_write_iovecs.storage(), m_write_iovecs.size());
         m_write_iovecs.set_count(compact_count);
         if (m_write_iovecs.empty()) {
-            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer is full");
+            set_protocol_error(Http2ErrorCode::kProtocolError, "RingBuffer is full");
             return false;
         }
         return true;
@@ -639,7 +639,7 @@ struct Http2ReadStateBase {
             return false;
         }
         if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_protocol_error(Http2ErrorCode::ProtocolError, "RingBuffer is full");
+            set_protocol_error(Http2ErrorCode::kProtocolError, "RingBuffer is full");
             return false;
         }
         return true;
@@ -658,7 +658,7 @@ struct Http2ReadStateBase {
             *m_peer_closed = true;
         }
         assign_last_read_error(io_error.message());
-        m_result.emplace(std::unexpected(Http2ErrorCode::ProtocolError));
+        m_result.emplace(std::unexpected(Http2ErrorCode::kProtocolError));
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -669,7 +669,7 @@ struct Http2ReadStateBase {
 #endif
 
     void set_protocol_error(Http2ErrorCode code, std::string_view msg) {
-        if (code == Http2ErrorCode::ProtocolError && msg == "peer closed" && m_peer_closed) {
+        if (code == Http2ErrorCode::kProtocolError && msg == "peer closed" && m_peer_closed) {
             *m_peer_closed = true;
         }
         assign_last_read_error(msg);
@@ -714,7 +714,7 @@ struct Http2SingleFrameReadState : Http2ReadStateBase<Http2Frame::uptr, Strategy
             this->m_peer_settings->max_frame_size,
             this->m_scratch);
         if (!frame_result.has_value()) {
-            if (frame_result.error() == Http2ErrorCode::NoError) {
+            if (frame_result.error() == Http2ErrorCode::kNoError) {
                 return false;
             }
             this->complete(std::unexpected(frame_result.error()));
@@ -826,7 +826,7 @@ struct Http2TcpReadMachine {
             return;
         }
         if (result.value() == 0) {
-            m_state.set_protocol_error(Http2ErrorCode::ProtocolError, "peer closed");
+            m_state.set_protocol_error(Http2ErrorCode::kProtocolError, "peer closed");
             return;
         }
 
@@ -882,7 +882,7 @@ struct Http2SslReadMachine {
 
         const size_t recv_bytes = result.value();
         if (recv_bytes == 0) {
-            m_state.set_protocol_error(Http2ErrorCode::ProtocolError, "peer closed");
+            m_state.set_protocol_error(Http2ErrorCode::kProtocolError, "peer closed");
             return;
         }
 
@@ -1025,7 +1025,7 @@ struct Http2WriteState {
     void on_bytes_sent(size_t sent) {
         const size_t left = remaining();
         if (sent > left) {
-            m_result = std::unexpected(Http2ErrorCode::InternalError);
+            m_result = std::unexpected(Http2ErrorCode::kInternalError);
             return;
         }
 
@@ -1036,7 +1036,7 @@ struct Http2WriteState {
     }
 
     void set_send_error(const IOError& io_error) {
-        m_result = std::unexpected(Http2ErrorCode::InternalError);
+        m_result = std::unexpected(Http2ErrorCode::kInternalError);
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -1338,12 +1338,12 @@ public:
      */
     static Http2ErrorCode validate_settings_frame(const Http2SettingsFrame& frame) {
         if (frame.stream_id() != 0) {
-            return Http2ErrorCode::ProtocolError;
+            return Http2ErrorCode::kProtocolError;
         }
         if (frame.is_ack() && !frame.settings().empty()) {
-            return Http2ErrorCode::FrameSizeError;
+            return Http2ErrorCode::kFrameSizeError;
         }
-        return Http2ErrorCode::NoError;
+        return Http2ErrorCode::kNoError;
     }
 
     /**
@@ -1412,15 +1412,15 @@ public:
                 base64_value.push_back('=');
                 break;
             default:
-                return std::unexpected(Http2ErrorCode::ProtocolError);
+                return std::unexpected(Http2ErrorCode::kProtocolError);
         }
 
         if (!galay::utils::Base64Util::base64_can_decode(base64_value)) {
-            return std::unexpected(Http2ErrorCode::ProtocolError);
+            return std::unexpected(Http2ErrorCode::kProtocolError);
         }
         std::string payload = galay::utils::Base64Util::base64_decode(base64_value);
         if (payload.size() % 6 != 0) {
-            return std::unexpected(Http2ErrorCode::ProtocolError);
+            return std::unexpected(Http2ErrorCode::kProtocolError);
         }
 
         Http2SettingsFrame frame;
@@ -1441,7 +1441,7 @@ public:
 
         Http2Settings validator;
         auto error = validator.apply_settings(frame);
-        if (error != Http2ErrorCode::NoError) {
+        if (error != Http2ErrorCode::kNoError) {
             return std::unexpected(error);
         }
         return frame;
@@ -1454,20 +1454,20 @@ public:
      */
     Http2ErrorCode apply_local_settings(const Http2SettingsFrame& frame) {
         auto frame_error = validate_settings_frame(frame);
-        if (frame_error != Http2ErrorCode::NoError) {
+        if (frame_error != Http2ErrorCode::kNoError) {
             return frame_error;
         }
         if (frame.is_ack()) {
-            return Http2ErrorCode::NoError;
+            return Http2ErrorCode::kNoError;
         }
 
         auto settings_error = m_local_settings.apply_settings(frame);
-        if (settings_error != Http2ErrorCode::NoError) {
+        if (settings_error != Http2ErrorCode::kNoError) {
             return settings_error;
         }
         m_decoder.set_max_table_size(m_local_settings.header_table_size);
         m_decoder.set_max_header_list_size(m_local_settings.max_header_list_size);
-        return Http2ErrorCode::NoError;
+        return Http2ErrorCode::kNoError;
     }
 
     /**
@@ -1477,19 +1477,19 @@ public:
      */
     Http2ErrorCode apply_peer_settings(const Http2SettingsFrame& frame) {
         auto frame_error = validate_settings_frame(frame);
-        if (frame_error != Http2ErrorCode::NoError) {
+        if (frame_error != Http2ErrorCode::kNoError) {
             return frame_error;
         }
         if (frame.is_ack()) {
-            return Http2ErrorCode::NoError;
+            return Http2ErrorCode::kNoError;
         }
 
         auto settings_error = m_peer_settings.apply_settings(frame);
-        if (settings_error != Http2ErrorCode::NoError) {
+        if (settings_error != Http2ErrorCode::kNoError) {
             return settings_error;
         }
         m_encoder.set_max_table_size(m_peer_settings.header_table_size);
-        return Http2ErrorCode::NoError;
+        return Http2ErrorCode::kNoError;
     }
     
     // HPACK 编解码器
@@ -1748,7 +1748,7 @@ public:
 
             // 验证帧大小
             if (header.length > m_local_settings.max_frame_size) {
-                return std::unexpected(Http2ErrorCode::FrameSizeError);
+                return std::unexpected(Http2ErrorCode::kFrameSizeError);
             }
 
             size_t total_frame_size = kHttp2FrameHeaderLength + header.length;
@@ -1997,7 +1997,7 @@ public:
                 data_size > static_cast<size_t>(std::max<int32_t>(m_conn_send_window, 0)) ||
                 data_size > static_cast<size_t>(std::max<int32_t>(stream->send_window(), 0))) {
                 return detail::build_write_failure_operation(
-                    m_socket, Http2ErrorCode::FlowControlError);
+                    m_socket, Http2ErrorCode::kFlowControlError);
             }
         }
 
@@ -2110,7 +2110,7 @@ private:
     bool m_goaway_received;
     bool m_draining = false;
     uint32_t m_goaway_last_stream_id = 0;
-    Http2ErrorCode m_goaway_error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode m_goaway_error_code = Http2ErrorCode::kNoError;
     std::string m_goaway_debug_data;
     bool m_settings_ack_pending = false;
     std::chrono::steady_clock::time_point m_settings_sent_at{};

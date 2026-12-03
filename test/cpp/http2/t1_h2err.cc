@@ -23,14 +23,14 @@ int main() {
 
     H2CoreError protocol_error{
         .kind = H2CoreError::Kind::Protocol,
-        .h2_code = Http2ErrorCode::ProtocolError
+        .h2_code = Http2ErrorCode::kProtocolError
     };
     assert(protocol_error.kind == H2CoreError::Kind::Protocol);
-    assert(protocol_error.h2_code == Http2ErrorCode::ProtocolError);
+    assert(protocol_error.h2_code == Http2ErrorCode::kProtocolError);
 
     H2CoreError timeout_error{
         .kind = H2CoreError::Kind::Timeout,
-        .h2_code = Http2ErrorCode::NoError
+        .h2_code = Http2ErrorCode::kNoError
     };
     assert(timeout_error.kind == H2CoreError::Kind::Timeout);
     assert(!timeout_error.io_error.has_value());

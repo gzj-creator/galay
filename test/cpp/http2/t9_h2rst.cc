@@ -124,7 +124,7 @@ int main() {
         std::cout << "[T38] Scenario 3: RST_STREAM frame construction contract\n";
 
         // 构建 RST_STREAM 帧
-        auto bytes = Http2FrameBuilder::rst_stream_bytes(1, Http2ErrorCode::NoError);
+        auto bytes = Http2FrameBuilder::rst_stream_bytes(1, Http2ErrorCode::kNoError);
 
         // 验证帧格式：9 字节头部 + 4 字节错误码
         assert(bytes.size() == 13 && "RST_STREAM frame should be 13 bytes");
@@ -160,7 +160,7 @@ int main() {
         std::vector<std::string> rst_frames;
         conn.for_each_stream([&](uint32_t stream_id, Http2Stream::ptr& stream) {
             if (stream && stream->state() != Http2StreamState::Closed) {
-                auto bytes = Http2FrameBuilder::rst_stream_bytes(stream_id, Http2ErrorCode::NoError);
+                auto bytes = Http2FrameBuilder::rst_stream_bytes(stream_id, Http2ErrorCode::kNoError);
                 rst_frames.push_back(std::move(bytes));
             }
         });

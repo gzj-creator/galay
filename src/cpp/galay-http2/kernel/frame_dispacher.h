@@ -47,13 +47,13 @@ struct H2DispatchAction
 {
     H2DispatchActionType type = H2DispatchActionType::Ignore;
     uint32_t stream_id = 0;
-    Http2ErrorCode error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode error_code = Http2ErrorCode::kNoError;
 };
 
 struct H2DispatchResult
 {
     std::vector<H2DispatchAction> actions;
-    Http2ErrorCode error_code = Http2ErrorCode::NoError;
+    Http2ErrorCode error_code = Http2ErrorCode::kNoError;
     H2DispatchErrorScope error_scope = H2DispatchErrorScope::None;
     bool ok = true;
 };

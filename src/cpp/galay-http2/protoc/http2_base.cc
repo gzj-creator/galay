@@ -23,20 +23,20 @@ std::string http2_frame_type_to_string(Http2FrameType type)
 std::string http2_error_code_to_string(Http2ErrorCode code)
 {
     switch (code) {
-        case Http2ErrorCode::NoError: return "NO_ERROR";
-        case Http2ErrorCode::ProtocolError: return "PROTOCOL_ERROR";
-        case Http2ErrorCode::InternalError: return "INTERNAL_ERROR";
-        case Http2ErrorCode::FlowControlError: return "FLOW_CONTROL_ERROR";
-        case Http2ErrorCode::SettingsTimeout: return "SETTINGS_TIMEOUT";
-        case Http2ErrorCode::StreamClosed: return "STREAM_CLOSED";
-        case Http2ErrorCode::FrameSizeError: return "FRAME_SIZE_ERROR";
-        case Http2ErrorCode::RefusedStream: return "REFUSED_STREAM";
-        case Http2ErrorCode::Cancel: return "CANCEL";
-        case Http2ErrorCode::CompressionError: return "COMPRESSION_ERROR";
-        case Http2ErrorCode::ConnectError: return "CONNECT_ERROR";
-        case Http2ErrorCode::EnhanceYourCalm: return "ENHANCE_YOUR_CALM";
-        case Http2ErrorCode::InadequateSecurity: return "INADEQUATE_SECURITY";
-        case Http2ErrorCode::Http11Required: return "HTTP_1_1_REQUIRED";
+        case Http2ErrorCode::kNoError: return "NO_ERROR";
+        case Http2ErrorCode::kProtocolError: return "PROTOCOL_ERROR";
+        case Http2ErrorCode::kInternalError: return "INTERNAL_ERROR";
+        case Http2ErrorCode::kFlowControlError: return "FLOW_CONTROL_ERROR";
+        case Http2ErrorCode::kSettingsTimeout: return "SETTINGS_TIMEOUT";
+        case Http2ErrorCode::kStreamClosed: return "STREAM_CLOSED";
+        case Http2ErrorCode::kFrameSizeError: return "FRAME_SIZE_ERROR";
+        case Http2ErrorCode::kRefusedStream: return "REFUSED_STREAM";
+        case Http2ErrorCode::kCancel: return "CANCEL";
+        case Http2ErrorCode::kCompressionError: return "COMPRESSION_ERROR";
+        case Http2ErrorCode::kConnectError: return "CONNECT_ERROR";
+        case Http2ErrorCode::kEnhanceYourCalm: return "ENHANCE_YOUR_CALM";
+        case Http2ErrorCode::kInadequateSecurity: return "INADEQUATE_SECURITY";
+        case Http2ErrorCode::kHttp11Required: return "HTTP_1_1_REQUIRED";
         default: return "UNKNOWN_ERROR";
     }
 }

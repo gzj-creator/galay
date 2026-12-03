@@ -166,7 +166,7 @@ int main() {
         // Parse should return FrameSizeError
         auto result = conn.parse_buffered_frames(10);
         assert(!result.has_value() && "Should fail on oversize frame");
-        assert(result.error() == Http2ErrorCode::FrameSizeError && "Should return FrameSizeError");
+        assert(result.error() == Http2ErrorCode::kFrameSizeError && "Should return FrameSizeError");
 
         std::cout << "[T37] Scenario 3 PASS: detected FrameSizeError for oversize frame\n";
     }

@@ -114,26 +114,26 @@ H2DispatchResult Http2FrameDispatcher::dispatch(const Http2Frame& frame,
     const uint32_t stream_id = frame.stream_id();
 
     if (requires_non_zero_stream(frame) && stream_id == 0) {
-        return connection_error(Http2ErrorCode::ProtocolError);
+        return connection_error(Http2ErrorCode::kProtocolError);
     }
     if (requires_zero_stream(frame) && stream_id != 0) {
-        return connection_error(Http2ErrorCode::ProtocolError);
+        return connection_error(Http2ErrorCode::kProtocolError);
     }
 
     if (state.expecting_continuation) {
         if (!frame.is_continuation() || stream_id != state.continuation_stream_id) {
-            return connection_error(Http2ErrorCode::ProtocolError);
+            return connection_error(Http2ErrorCode::kProtocolError);
         }
     }
 
     if (is_new_stream_rejected_by_goaway(frame, state, stream_id)) {
-        return stream_error(stream_id, Http2ErrorCode::ProtocolError);
+        return stream_error(stream_id, Http2ErrorCode::kProtocolError);
     }
 
     if (frame.is_headers()) {
         auto& stream = stream_state(state, stream_id);
         if (is_remote_closed(stream)) {
-            return stream_error(stream_id, Http2ErrorCode::ProtocolError);
+            return stream_error(stream_id, Http2ErrorCode::kProtocolError);
         }
         if (stream.lifecycle == H2StreamLifecycleState::Idle) {
             stream.lifecycle = H2StreamLifecycleState::Open;
@@ -153,40 +153,40 @@ H2DispatchResult Http2FrameDispatcher::dispatch(const Http2Frame& frame,
             state.expecting_continuation = false;
             state.continuation_stream_id = 0;
         }
-        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::kNoError});
         return result;
     }
 
     if (frame.is_data()) {
         auto it = state.streams.find(stream_id);
         if (it == state.streams.end() || !can_receive_data(it->second)) {
-            return stream_error(stream_id, Http2ErrorCode::ProtocolError);
+            return stream_error(stream_id, Http2ErrorCode::kProtocolError);
         }
         const auto* data = frame.as_data();
         if (data && data->is_end_stream()) {
             mark_remote_end_stream(it->second);
         }
-        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::kNoError});
         return result;
     }
 
     if (frame.is_continuation()) {
         const auto* cont = frame.as_continuation();
         if (!state.expecting_continuation || stream_id != state.continuation_stream_id) {
-            return connection_error(Http2ErrorCode::ProtocolError);
+            return connection_error(Http2ErrorCode::kProtocolError);
         }
         if (cont && cont->is_end_headers()) {
             state.expecting_continuation = false;
             state.continuation_stream_id = 0;
         }
-        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::kNoError});
         return result;
     }
 
     if (frame.is_rst_stream()) {
         auto& stream = stream_state(state, stream_id);
         stream.lifecycle = H2StreamLifecycleState::Closed;
-        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::kNoError});
         return result;
     }
 
@@ -202,16 +202,16 @@ H2DispatchResult Http2FrameDispatcher::dispatch(const Http2Frame& frame,
         const auto* wu = frame.as_window_update();
         if (wu && wu->window_size_increment() == 0) {
             if (stream_id == 0) {
-                return connection_error(Http2ErrorCode::ProtocolError);
+                return connection_error(Http2ErrorCode::kProtocolError);
             }
-            return stream_error(stream_id, Http2ErrorCode::ProtocolError);
+            return stream_error(stream_id, Http2ErrorCode::kProtocolError);
         }
-        result.actions.push_back({H2DispatchActionType::UpdateWindow, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::UpdateWindow, stream_id, Http2ErrorCode::kNoError});
         return result;
     }
 
     if (is_stream_frame(frame)) {
-        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::NoError});
+        result.actions.push_back({H2DispatchActionType::DeliverToStream, stream_id, Http2ErrorCode::kNoError});
     }
 
     return result;

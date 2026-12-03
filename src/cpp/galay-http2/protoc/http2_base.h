@@ -92,20 +92,20 @@ enum class Http2SettingsId : uint16_t
  */
 enum class Http2ErrorCode : uint32_t
 {
-    NoError = 0x0,               ///< 无错误
-    ProtocolError = 0x1,         ///< 协议错误
-    InternalError = 0x2,         ///< 内部错误
-    FlowControlError = 0x3,      ///< 流量控制错误
-    SettingsTimeout = 0x4,       ///< 设置超时
-    StreamClosed = 0x5,          ///< 流已关闭
-    FrameSizeError = 0x6,        ///< 帧大小错误
-    RefusedStream = 0x7,         ///< 流被拒绝
-    Cancel = 0x8,                ///< 取消
-    CompressionError = 0x9,      ///< 压缩错误
-    ConnectError = 0xa,          ///< 连接错误
-    EnhanceYourCalm = 0xb,       ///< 需要降低速率
-    InadequateSecurity = 0xc,    ///< 安全级别不足
-    Http11Required = 0xd         ///< 需要 HTTP/1.1
+    kNoError = 0x0,               ///< 无错误
+    kProtocolError = 0x1,         ///< 协议错误
+    kInternalError = 0x2,         ///< 内部错误
+    kFlowControlError = 0x3,      ///< 流量控制错误
+    kSettingsTimeout = 0x4,       ///< 设置超时
+    kStreamClosed = 0x5,          ///< 流已关闭
+    kFrameSizeError = 0x6,        ///< 帧大小错误
+    kRefusedStream = 0x7,         ///< 流被拒绝
+    kCancel = 0x8,                ///< 取消
+    kCompressionError = 0x9,      ///< 压缩错误
+    kConnectError = 0xa,          ///< 连接错误
+    kEnhanceYourCalm = 0xb,       ///< 需要降低速率
+    kInadequateSecurity = 0xc,    ///< 安全级别不足
+    kHttp11Required = 0xd         ///< 需要 HTTP/1.1
 };
 
 /**

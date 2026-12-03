@@ -180,7 +180,7 @@ void test_incoming_data_checks_connection_recv_window_first()
     expect_pending_action(manager.m_pending_actions,
                         PendingAction::Type::SendGoaway,
                         0,
-                        Http2ErrorCode::FlowControlError);
+                        Http2ErrorCode::kFlowControlError);
     assert(conn.conn_recv_window() == 1);
     assert(stream->recv_window() > 1);
     assert(stream->request().body.empty());
@@ -200,7 +200,7 @@ void test_incoming_data_checks_stream_recv_window()
     expect_pending_action(manager.m_pending_actions,
                         PendingAction::Type::SendRstStream,
                         7,
-                        Http2ErrorCode::FlowControlError);
+                        Http2ErrorCode::kFlowControlError);
     assert(stream->recv_window() == 1);
     assert(stream->request().body.empty());
 }
@@ -218,7 +218,7 @@ void test_window_update_overflow()
     expect_pending_action(manager.m_pending_actions,
                         PendingAction::Type::SendGoaway,
                         0,
-                        Http2ErrorCode::FlowControlError);
+                        Http2ErrorCode::kFlowControlError);
     assert(conn.conn_send_window() == static_cast<int32_t>(kMaxStreamId));
 
     auto stream = conn.create_stream(9);
@@ -230,7 +230,7 @@ void test_window_update_overflow()
     expect_pending_action(manager.m_pending_actions,
                         PendingAction::Type::SendRstStream,
                         9,
-                        Http2ErrorCode::FlowControlError);
+                        Http2ErrorCode::kFlowControlError);
     assert(stream->send_window() == static_cast<int32_t>(kMaxStreamId));
 }
 
@@ -262,7 +262,7 @@ void test_settings_initial_window_delta_applies_to_existing_streams()
     expect_pending_action(manager.m_pending_actions,
                         PendingAction::Type::SendGoaway,
                         0,
-                        Http2ErrorCode::FlowControlError);
+                        Http2ErrorCode::kFlowControlError);
     assert(conn.peer_settings().initial_window_size == kDefaultInitialWindowSize + 1000);
 }
 
@@ -273,11 +273,11 @@ void test_new_streams_use_negotiated_windows()
     Http2StreamPool pool;
     Http2SettingsFrame local;
     local.add_setting(Http2SettingsId::InitialWindowSize, 16384);
-    assert(conn.apply_local_settings(local) == Http2ErrorCode::NoError);
+    assert(conn.apply_local_settings(local) == Http2ErrorCode::kNoError);
     for (const uint32_t window : {0u, 4096u, 6291456u, kMaxStreamId}) {
         Http2SettingsFrame peer;
         peer.add_setting(Http2SettingsId::InitialWindowSize, window);
-        assert(conn.apply_peer_settings(peer) == Http2ErrorCode::NoError);
+        assert(conn.apply_peer_settings(peer) == Http2ErrorCode::kNoError);
         auto fresh = conn.create_stream(1);
         auto reused = conn.create_stream(3, pool.acquire(3));
         assert(fresh->send_window() == static_cast<int32_t>(window));
@@ -347,7 +347,7 @@ void test_send_data_frame_rejects_insufficient_send_window()
     require(write.await_ready(), "flow-control rejection must be an immediate awaitable");
     auto result = write.await_resume();
     require(!result.has_value(), "flow-control rejection must return an error");
-    require(result.error() == Http2ErrorCode::FlowControlError,
+    require(result.error() == Http2ErrorCode::kFlowControlError,
             "flow-control rejection must preserve FlowControlError");
 }
 

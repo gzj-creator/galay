@@ -13,7 +13,7 @@ H2cUpgradeAwaitable<Strategy>::H2cUpgradeAwaitable(
 {
     if (client.m_socket == nullptr || client.m_ring_buffer == nullptr) {
         m_ready = true;
-        m_error = Http2Error(Http2ErrorCode::ConnectError, "not connected");
+        m_error = Http2Error(Http2ErrorCode::kConnectError, "not connected");
         return;
     }
 
@@ -151,7 +151,7 @@ void H2cUpgradeAwaitable<Strategy>::discard_transport(H2cClient<Strategy>& clien
             const int close_result = ::close(client.m_conn->socket().handle().fd);
             if (close_result != 0) {
                 client.m_upgrade_result = std::unexpected(Http2Error(
-                    Http2ErrorCode::ConnectError,
+                    Http2ErrorCode::kConnectError,
                     "failed to close upgraded h2c connection fd"));
             }
         }
@@ -161,7 +161,7 @@ void H2cUpgradeAwaitable<Strategy>::discard_transport(H2cClient<Strategy>& clien
         const int close_result = ::close(client.m_socket->handle().fd);
         if (close_result != 0) {
             client.m_upgrade_result = std::unexpected(Http2Error(
-                Http2ErrorCode::ConnectError,
+                Http2ErrorCode::kConnectError,
                 "failed to close h2c socket fd"));
         }
     }
@@ -182,11 +182,11 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
     client.m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket, Strategy>>(
         std::move(*client.m_socket), std::move(*client.m_ring_buffer));
     auto local_settings = Http2Conn::make_settings_frame_from_config(client.m_config, 0);
-    if (client.m_conn->apply_local_settings(local_settings) != Http2ErrorCode::NoError) {
+    if (client.m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
         return false;
     }
     if (client.m_pending_peer_settings.has_value() &&
-        client.m_conn->apply_peer_settings(*client.m_pending_peer_settings) != Http2ErrorCode::NoError) {
+        client.m_conn->apply_peer_settings(*client.m_pending_peer_settings) != Http2ErrorCode::kNoError) {
         return false;
     }
     client.m_conn->runtime_config().from(client.m_config);
@@ -217,12 +217,12 @@ template<RingBufferBackendStrategy Strategy>
 Http2Error H2cUpgradeAwaitable<Strategy>::translate_io_error(const IOError& error)
 {
     if (IOError::contains(error.code(), kTimeout)) {
-        return Http2Error(Http2ErrorCode::ConnectError, "upgrade timeout");
+        return Http2Error(Http2ErrorCode::kConnectError, "upgrade timeout");
     }
     if (IOError::contains(error.code(), kDisconnectError)) {
-        return Http2Error(Http2ErrorCode::ConnectError, error.message());
+        return Http2Error(Http2ErrorCode::kConnectError, error.message());
     }
-    return Http2Error(Http2ErrorCode::InternalError, error.message());
+    return Http2Error(Http2ErrorCode::kInternalError, error.message());
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -243,7 +243,7 @@ std::expected<bool, Http2Error> H2cUpgradeAwaitable<Strategy>::await_resume()
         return fail(*m_error);
     }
     if (m_ready) {
-        return fail(Http2Error(Http2ErrorCode::ConnectError, "not connected"));
+        return fail(Http2Error(Http2ErrorCode::kConnectError, "not connected"));
     }
     if (m_inner_operation != nullptr && m_inner_operation->m_error.has_value()) {
         cleanup_inner_if_armed();
@@ -255,7 +255,7 @@ std::expected<bool, Http2Error> H2cUpgradeAwaitable<Strategy>::await_resume()
         return fail(result.error());
     }
     if (!finalize_transport(*m_client, m_scheduler)) {
-        return fail(Http2Error(Http2ErrorCode::InternalError,
+        return fail(Http2Error(Http2ErrorCode::kInternalError,
                                "failed to finalize h2c transport"));
     }
     return result;

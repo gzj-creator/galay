@@ -70,10 +70,10 @@ bool assert_inbound_uses_local_max_frame_size_for_rejection() {
     Http2Conn conn(std::move(socket));
 
     ok &= check(conn.apply_local_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "local MAX_FRAME_SIZE setup must succeed");
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize + 4096)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize + 4096)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup must succeed");
 
     auto frame = data_frame_bytes(1, kMinFrameSize + 1);
@@ -82,7 +82,7 @@ bool assert_inbound_uses_local_max_frame_size_for_rejection() {
 
     ok &= check(!result.has_value(),
                 "inbound DATA larger than local MAX_FRAME_SIZE must be rejected");
-    ok &= check(!result.has_value() && result.error() == Http2ErrorCode::FrameSizeError,
+    ok &= check(!result.has_value() && result.error() == Http2ErrorCode::kFrameSizeError,
                 "local inbound MAX_FRAME_SIZE rejection must be FrameSizeError");
     return ok;
 }
@@ -94,10 +94,10 @@ bool assert_inbound_ignores_peer_max_frame_size_for_acceptance() {
 
     ok &= check(conn.apply_local_settings(
         settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize + 4096)) ==
-            Http2ErrorCode::NoError,
+            Http2ErrorCode::kNoError,
         "larger local MAX_FRAME_SIZE setup must succeed");
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "smaller peer MAX_FRAME_SIZE setup must succeed");
 
     auto frame = data_frame_bytes(1, kMinFrameSize + 1);
@@ -120,7 +120,7 @@ bool assert_outbound_data_splits_by_peer_max_frame_size() {
     Http2Conn conn(std::move(socket));
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound split must succeed");
 
     std::vector<Http2OutgoingFrame> send_queue;
@@ -166,11 +166,11 @@ bool assert_outbound_headers_split_by_peer_max_frame_size() {
     Http2StreamManager manager(conn);
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound HEADERS split must succeed");
     ok &= check(conn.apply_peer_settings(
         settings_frame(Http2SettingsId::MaxHeaderListSize, kMinFrameSize * 3)) ==
-            Http2ErrorCode::NoError,
+            Http2ErrorCode::kNoError,
         "peer MAX_HEADER_LIST_SIZE setup for outbound HEADERS split must succeed");
 
     auto stream = conn.create_stream(3);
@@ -224,7 +224,7 @@ bool assert_outbound_header_block_cap_rejects_oversize() {
     Http2StreamManager manager(conn);
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxHeaderListSize, 64)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxHeaderListSize, 64)) == Http2ErrorCode::kNoError,
         "peer MAX_HEADER_LIST_SIZE setup for outbound cap must succeed");
 
     auto stream = conn.create_stream(5);
@@ -248,11 +248,11 @@ bool assert_outbound_combined_headers_and_data_respect_peer_limits() {
     Http2StreamManager manager(conn);
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound combined split must succeed");
     ok &= check(conn.apply_peer_settings(
         settings_frame(Http2SettingsId::MaxHeaderListSize, kMinFrameSize * 3)) ==
-            Http2ErrorCode::NoError,
+            Http2ErrorCode::kNoError,
         "peer MAX_HEADER_LIST_SIZE setup for outbound combined split must succeed");
 
     auto stream = conn.create_stream(7);
@@ -321,7 +321,7 @@ bool assert_outbound_combined_header_block_cap_rejects_oversize() {
     Http2StreamManager manager(conn);
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxHeaderListSize, 64)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxHeaderListSize, 64)) == Http2ErrorCode::kNoError,
         "peer MAX_HEADER_LIST_SIZE setup for outbound combined cap must succeed");
 
     auto stream = conn.create_stream(9);
@@ -344,7 +344,7 @@ bool assert_outbound_data_batch_splits_by_peer_max_frame_size() {
     Http2Conn conn(std::move(socket));
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound DATA batch split must succeed");
 
     std::vector<Http2OutgoingFrame> send_queue;
@@ -379,7 +379,7 @@ bool assert_outbound_data_chunks_split_by_peer_max_frame_size() {
     Http2Conn conn(std::move(socket));
 
     ok &= check(conn.apply_peer_settings(
-        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::NoError,
+        settings_frame(Http2SettingsId::MaxFrameSize, kMinFrameSize)) == Http2ErrorCode::kNoError,
         "peer MAX_FRAME_SIZE setup for outbound DATA chunks split must succeed");
 
     std::vector<Http2OutgoingFrame> send_queue;

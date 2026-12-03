@@ -16,21 +16,21 @@ void expect_connection_error(const H2DispatchResult& result)
 {
     assert(!result.ok);
     assert(result.error_scope == H2DispatchErrorScope::Connection);
-    assert(result.error_code == Http2ErrorCode::ProtocolError);
+    assert(result.error_code == Http2ErrorCode::kProtocolError);
     assert(!result.actions.empty());
     assert(result.actions.front().type == H2DispatchActionType::SendGoaway);
-    assert(result.actions.front().error_code == Http2ErrorCode::ProtocolError);
+    assert(result.actions.front().error_code == Http2ErrorCode::kProtocolError);
 }
 
 void expect_stream_error(const H2DispatchResult& result, uint32_t stream_id)
 {
     assert(!result.ok);
     assert(result.error_scope == H2DispatchErrorScope::Stream);
-    assert(result.error_code == Http2ErrorCode::ProtocolError);
+    assert(result.error_code == Http2ErrorCode::kProtocolError);
     assert(!result.actions.empty());
     assert(result.actions.front().type == H2DispatchActionType::SendRstStream);
     assert(result.actions.front().stream_id == stream_id);
-    assert(result.actions.front().error_code == Http2ErrorCode::ProtocolError);
+    assert(result.actions.front().error_code == Http2ErrorCode::kProtocolError);
 }
 
 void expect_delivered(const H2DispatchResult& result, uint32_t stream_id)
@@ -71,10 +71,10 @@ int main() {
     auto r2 = Http2FrameDispatcher::dispatch(bad_cont, state);
     assert(!r2.ok);
     assert(r2.error_scope == H2DispatchErrorScope::Connection);
-    assert(r2.error_code == Http2ErrorCode::ProtocolError);
+    assert(r2.error_code == Http2ErrorCode::kProtocolError);
     assert(!r2.actions.empty());
     assert(r2.actions.front().type == H2DispatchActionType::SendGoaway);
-    assert(r2.actions.front().error_code == Http2ErrorCode::ProtocolError);
+    assert(r2.actions.front().error_code == Http2ErrorCode::kProtocolError);
 
     // Happy path continuation closes expectation.
     state.expecting_continuation = true;
