@@ -66,21 +66,21 @@ void test_error_mapping_and_server_metadata()
     using namespace galay::postgres;
 
     constexpr std::array<PostgresErrorType, 15> kTypes{
-        POSTGRES_ERROR_SUCCESS,
-        POSTGRES_ERROR_CONNECTION,
-        POSTGRES_ERROR_AUTH,
-        POSTGRES_ERROR_QUERY,
-        POSTGRES_ERROR_PROTOCOL,
-        POSTGRES_ERROR_TIMEOUT,
-        POSTGRES_ERROR_SEND,
-        POSTGRES_ERROR_RECV,
-        POSTGRES_ERROR_CONNECTION_CLOSED,
-        POSTGRES_ERROR_PREPARED_STMT,
-        POSTGRES_ERROR_TRANSACTION,
-        POSTGRES_ERROR_SERVER,
-        POSTGRES_ERROR_INTERNAL,
-        POSTGRES_ERROR_BUFFER_OVERFLOW,
-        POSTGRES_ERROR_INVALID_PARAM,
+        PostgresErrorType::kSuccess,
+        PostgresErrorType::kConnection,
+        PostgresErrorType::kAuth,
+        PostgresErrorType::kQuery,
+        PostgresErrorType::kProtocol,
+        PostgresErrorType::kTimeout,
+        PostgresErrorType::kSend,
+        PostgresErrorType::kRecv,
+        PostgresErrorType::kConnectionClosed,
+        PostgresErrorType::kPreparedStmt,
+        PostgresErrorType::kTransaction,
+        PostgresErrorType::kServer,
+        PostgresErrorType::kInternal,
+        PostgresErrorType::kBufferOverflow,
+        PostgresErrorType::kInvalidParam,
     };
 
     for (PostgresErrorType type : kTypes) {
@@ -91,11 +91,11 @@ void test_error_mapping_and_server_metadata()
         require(error.severity().empty(), "local errors must not have severity");
     }
 
-    const PostgresError detailed(POSTGRES_ERROR_PROTOCOL, "invalid message length");
+    const PostgresError detailed(PostgresErrorType::kProtocol, "invalid message length");
     require(detailed.message().find("invalid message length") != std::string::npos,
             "detail must be retained in formatted error message");
 
-    const PostgresError server(POSTGRES_ERROR_SERVER,
+    const PostgresError server(PostgresErrorType::kServer,
                                "42601",
                                "ERROR",
                                "syntax error at or near SELECT");

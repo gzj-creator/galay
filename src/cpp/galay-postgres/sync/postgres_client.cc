@@ -45,7 +45,7 @@ PostgresError system_error(PostgresErrorType type, std::string_view prefix, int 
 
 PostgresError protocol_error(std::string_view message)
 {
-    return PostgresError(POSTGRES_ERROR_PROTOCOL, std::string(message));
+    return PostgresError(PostgresErrorType::kProtocol, std::string(message));
 }
 
 PostgresError server_error(protocol::ErrorFields fields, PostgresErrorType type)
@@ -137,7 +137,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
     close_socket();
     m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (m_socket_fd < 0) {
-        return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+        return std::unexpected(system_error(PostgresErrorType::kConnection,
                                            "Failed to create PostgreSQL socket",
                                            errno));
     }
@@ -146,7 +146,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
     if (original_flags < 0 || ::fcntl(m_socket_fd, F_SETFL, original_flags | O_NONBLOCK) != 0) {
         const int saved_errno = errno;
         close_socket();
-        return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+        return std::unexpected(system_error(PostgresErrorType::kConnection,
                                            "Failed to configure non-blocking connect",
                                            saved_errno));
     }
@@ -165,7 +165,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
                 ::freeaddrinfo(addresses);
             }
             close_socket();
-            return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION,
+            return std::unexpected(PostgresError(PostgresErrorType::kConnection,
                                                   "Failed to resolve host " + host));
         }
         address.sin_addr = reinterpret_cast<sockaddr_in*>(addresses->ai_addr)->sin_addr;
@@ -178,7 +178,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
     if (connected != 0 && errno != EINPROGRESS) {
         const int saved_errno = errno;
         close_socket();
-        return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+        return std::unexpected(system_error(PostgresErrorType::kConnection,
                                            "PostgreSQL connect failed",
                                            saved_errno));
     }
@@ -194,13 +194,13 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
         } while (poll_result < 0 && errno == EINTR);
         if (poll_result == 0) {
             close_socket();
-            return std::unexpected(PostgresError(POSTGRES_ERROR_TIMEOUT,
+            return std::unexpected(PostgresError(PostgresErrorType::kTimeout,
                                                   "PostgreSQL connection timed out"));
         }
         if (poll_result < 0) {
             const int saved_errno = errno;
             close_socket();
-            return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+            return std::unexpected(system_error(PostgresErrorType::kConnection,
                                                "Polling PostgreSQL connection failed",
                                                saved_errno));
         }
@@ -214,7 +214,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
                          &error_length) != 0 || socket_error != 0) {
             const int saved_errno = socket_error != 0 ? socket_error : errno;
             close_socket();
-            return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+            return std::unexpected(system_error(PostgresErrorType::kConnection,
                                                "PostgreSQL connect failed",
                                                saved_errno));
         }
@@ -223,7 +223,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
     if (::fcntl(m_socket_fd, F_SETFL, original_flags) != 0) {
         const int saved_errno = errno;
         close_socket();
-        return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+        return std::unexpected(system_error(PostgresErrorType::kConnection,
                                            "Failed to restore socket flags",
                                            saved_errno));
     }
@@ -236,7 +236,7 @@ PostgresVoidResult PostgresClient::connect_socket(const std::string& host,
                          sizeof(enabled)) != 0) {
             const int saved_errno = errno;
             close_socket();
-            return std::unexpected(system_error(POSTGRES_ERROR_CONNECTION,
+            return std::unexpected(system_error(PostgresErrorType::kConnection,
                                                "Failed to enable TCP_NODELAY",
                                                saved_errno));
         }
@@ -267,7 +267,7 @@ void PostgresClient::close_socket() noexcept
 PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
 {
     if (config.host.empty() || config.username.empty() || config.port == 0) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Host, username, and port are required"));
     }
     auto socket_result = connect_socket(config.host,
@@ -281,7 +281,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
     const std::string startup = m_encoder.encode_startup_message(config);
     if (startup.empty()) {
         close_socket();
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Invalid PostgreSQL startup parameters"));
     }
     auto sent = send_all(startup);
@@ -317,7 +317,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
                               auth->mechanisms.end(),
                               "SCRAM-SHA-256") == auth->mechanisms.end()) {
                     close_socket();
-                    return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                    return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                           "Server does not offer SCRAM-SHA-256"));
                 }
                 auto nonce = protocol::ScramSha256::generate_nonce();
@@ -326,7 +326,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
                                          std::unexpected(nonce.error()));
                 if (!first) {
                     close_socket();
-                    return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH, first.error()));
+                    return std::unexpected(PostgresError(PostgresErrorType::kAuth, first.error()));
                 }
                 const std::string response =
                     m_encoder.encode_sasl_initial_response("SCRAM-SHA-256", *first);
@@ -341,7 +341,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             case protocol::AuthRequestKind::SaslContinue: {
                 if (!scram_started) {
                     close_socket();
-                    return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                    return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                           "Unexpected SCRAM continuation"));
                 }
                 auto parsed = scram.parse_server_first(auth->data);
@@ -350,7 +350,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
                                                   std::unexpected(parsed.error()));
                 if (!final_message) {
                     close_socket();
-                    return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                    return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                           final_message.error()));
                 }
                 auto response_result = send_all(m_encoder.encode_sasl_response(*final_message));
@@ -364,7 +364,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
                 auto verified = scram.verify_server_final(auth->data);
                 if (!verified) {
                     close_socket();
-                    return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                    return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                           verified.error()));
                 }
                 scram_verified = true;
@@ -395,7 +395,7 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             }
             default:
                 close_socket();
-                return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                       "Unsupported PostgreSQL authentication method"));
             }
             continue;
@@ -425,14 +425,14 @@ PostgresVoidResult PostgresClient::connect(const PostgresConfig& config)
             auto fields = parse_server_error(m_parser, message.payload);
             close_socket();
             return fields
-                ? std::unexpected(server_error(std::move(*fields), POSTGRES_ERROR_AUTH))
+                ? std::unexpected(server_error(std::move(*fields), PostgresErrorType::kAuth))
                 : std::unexpected(fields.error());
         }
         if (message.type == protocol::kMsgReadyForQuery) {
             auto ready = m_parser.parse_ready_for_query(message.payload.data(), message.payload.size());
             if (!ready || !authentication_ok || (scram_started && !scram_verified)) {
                 close_socket();
-                return std::unexpected(PostgresError(POSTGRES_ERROR_AUTH,
+                return std::unexpected(PostgresError(PostgresErrorType::kAuth,
                                                       "Authentication did not complete before ReadyForQuery"));
             }
             m_transaction_status = ready->transaction_status;
@@ -455,7 +455,7 @@ PostgresVoidResult PostgresClient::connect(const std::string& host,
 PostgresVoidResult PostgresClient::send_all(std::string_view data)
 {
     if (!m_connected) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
+        return std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
                                               "PostgreSQL connection is closed"));
     }
     size_t sent = 0;
@@ -470,13 +470,13 @@ PostgresVoidResult PostgresClient::send_all(std::string_view data)
         if (count < 0) {
             const int saved_errno = errno;
             m_connected = false;
-            return std::unexpected(system_error(POSTGRES_ERROR_SEND,
+            return std::unexpected(system_error(PostgresErrorType::kSend,
                                                "PostgreSQL send failed",
                                                saved_errno));
         }
         if (count == 0) {
             m_connected = false;
-            return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
                                                   "Connection closed during send"));
         }
         sent += static_cast<size_t>(count);
@@ -487,7 +487,7 @@ PostgresVoidResult PostgresClient::send_all(std::string_view data)
 PostgresVoidResult PostgresClient::send_allv(std::span<const struct iovec> iovecs)
 {
     if (!m_connected) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
+        return std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
                                               "PostgreSQL connection is closed"));
     }
     size_t index = 0;
@@ -520,7 +520,7 @@ PostgresVoidResult PostgresClient::send_allv(std::span<const struct iovec> iovec
         if (count <= 0) {
             const int saved_errno = count < 0 ? errno : ECONNRESET;
             m_connected = false;
-            return std::unexpected(system_error(POSTGRES_ERROR_SEND,
+            return std::unexpected(system_error(PostgresErrorType::kSend,
                                                "PostgreSQL writev failed",
                                                saved_errno));
         }
@@ -548,13 +548,13 @@ PostgresVoidResult PostgresClient::send_allv(std::span<const struct iovec> iovec
 PostgresVoidResult PostgresClient::recv_into_ring_buffer()
 {
     if (!m_connected) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
+        return std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
                                               "PostgreSQL connection is closed"));
     }
     std::array<struct iovec, 2> iovecs{};
     const size_t count = m_recv_ring_buffer.get_write_iovecs(iovecs);
     if (count == 0) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_BUFFER_OVERFLOW,
+        return std::unexpected(PostgresError(PostgresErrorType::kBufferOverflow,
                                               "PostgreSQL response exceeds receive buffer capacity"));
     }
     ssize_t received = 0;
@@ -564,13 +564,13 @@ PostgresVoidResult PostgresClient::recv_into_ring_buffer()
     if (received < 0) {
         const int saved_errno = errno;
         m_connected = false;
-        return std::unexpected(system_error(POSTGRES_ERROR_RECV,
+        return std::unexpected(system_error(PostgresErrorType::kRecv,
                                            "PostgreSQL readv failed",
                                            saved_errno));
     }
     if (received == 0) {
         m_connected = false;
-        return std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
+        return std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
                                               "Connection closed during receive"));
     }
     m_recv_ring_buffer.produce(static_cast<size_t>(received));
@@ -685,7 +685,7 @@ PostgresResult PostgresClient::receive_result_until_ready()
                 return std::unexpected(fields.error());
             }
             if (!pending_error) {
-                pending_error = server_error(std::move(*fields), POSTGRES_ERROR_SERVER);
+                pending_error = server_error(std::move(*fields), PostgresErrorType::kServer);
             }
             break;
         }
@@ -710,7 +710,7 @@ PostgresResult PostgresClient::query(std::string_view sql)
 {
     const std::string command = m_encoder.encode_query(sql);
     if (command.empty()) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Invalid PostgreSQL query"));
     }
     auto sent = send_all(command);
@@ -730,7 +730,7 @@ PostgresBatchResult PostgresClient::batch(std::span<const protocol::PostgresComm
     size_t expected_ready = 0;
     for (const auto& command : commands) {
         if (command.encoded.empty()) {
-            return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+            return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                                   "Batch contains an empty command"));
         }
         if (command.kind == protocol::PostgresCommandKind::Query ||
@@ -742,7 +742,7 @@ PostgresBatchResult PostgresClient::batch(std::span<const protocol::PostgresComm
     }
     if (expected_ready == 0) {
         return std::unexpected(PostgresError(
-            POSTGRES_ERROR_INVALID_PARAM,
+            PostgresErrorType::kInvalidParam,
             "Batch must contain a Query or Sync ReadyForQuery boundary"));
     }
     auto sent = send_allv(iovecs);
@@ -786,7 +786,7 @@ PostgresClient::prepare(std::string_view name,
     std::string describe = m_encoder.encode_describe_statement(name);
     std::string sync = m_encoder.encode_sync();
     if (parse.empty() || describe.empty() || sync.empty()) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Invalid prepared statement"));
     }
     parse += describe;
@@ -843,7 +843,7 @@ PostgresClient::prepare(std::string_view name,
                 return std::unexpected(fields.error());
             }
             if (!pending_error) {
-                pending_error = server_error(std::move(*fields), POSTGRES_ERROR_PREPARED_STMT);
+                pending_error = server_error(std::move(*fields), PostgresErrorType::kPreparedStmt);
             }
             break;
         }
@@ -873,7 +873,7 @@ PostgresResult PostgresClient::execute(
     std::string execute = m_encoder.encode_execute({});
     std::string sync = m_encoder.encode_sync();
     if (bind.empty() || describe.empty() || execute.empty() || sync.empty()) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Invalid prepared statement execution"));
     }
     bind += describe;
@@ -892,7 +892,7 @@ PostgresVoidResult PostgresClient::close_prepared(std::string_view name)
     std::string close = m_encoder.encode_close_statement(name);
     std::string sync = m_encoder.encode_sync();
     if (close.empty() || sync.empty()) {
-        return std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
+        return std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                               "Invalid prepared statement name"));
     }
     close += sync;

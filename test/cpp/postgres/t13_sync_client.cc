@@ -40,24 +40,24 @@ int main()
 {
     PostgresClient client;
     auto query_result = client.query("SELECT 1");
-    if (query_result || query_result.error().type() != POSTGRES_ERROR_CONNECTION_CLOSED) {
+    if (query_result || query_result.error().type() != PostgresErrorType::kConnectionClosed) {
         return 1;
     }
 
     const std::string invalid_name("bad\0name", 8);
     auto prepare_result = client.prepare(invalid_name, "SELECT 1");
-    if (prepare_result || prepare_result.error().type() != POSTGRES_ERROR_INVALID_PARAM) {
+    if (prepare_result || prepare_result.error().type() != PostgresErrorType::kInvalidParam) {
         return 2;
     }
 
     std::vector<std::optional<std::string>> too_many_parameters(32768);
     auto execute_result = client.execute("stmt", too_many_parameters);
-    if (execute_result || execute_result.error().type() != POSTGRES_ERROR_INVALID_PARAM) {
+    if (execute_result || execute_result.error().type() != PostgresErrorType::kInvalidParam) {
         return 3;
     }
 
     auto close_result = client.close_prepared(invalid_name);
-    if (close_result || close_result.error().type() != POSTGRES_ERROR_INVALID_PARAM) {
+    if (close_result || close_result.error().type() != PostgresErrorType::kInvalidParam) {
         return 4;
     }
 

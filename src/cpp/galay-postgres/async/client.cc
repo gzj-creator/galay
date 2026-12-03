@@ -265,18 +265,18 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
                 galay::kernel::IOError::contains(
                     send_result.error().code(), galay::kernel::kNotRunningOnIOScheduler)) {
                 co_return std::unexpected(PostgresError(
-                    POSTGRES_ERROR_INTERNAL,
+                    PostgresErrorType::kInternal,
                     "PostgreSQL close conflicts with an in-flight operation"));
             }
             const PostgresErrorType type = galay::kernel::IOError::contains(
                 send_result.error().code(), galay::kernel::kTimeout)
-                ? POSTGRES_ERROR_TIMEOUT
-                : POSTGRES_ERROR_SEND;
+                ? PostgresErrorType::kTimeout
+                : PostgresErrorType::kSend;
             first_error.emplace(type, send_result.error().message());
             break;
         }
         if (*send_result == 0) {
-            first_error.emplace(POSTGRES_ERROR_CONNECTION_CLOSED,
+            first_error.emplace(PostgresErrorType::kConnectionClosed,
                                 "Connection closed while sending Terminate");
             break;
         }
@@ -286,7 +286,7 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
     auto close_result = co_await m_socket.close();
     m_is_closed = true;
     if (!close_result && !first_error.has_value()) {
-        first_error.emplace(POSTGRES_ERROR_CONNECTION, close_result.error().message());
+        first_error.emplace(PostgresErrorType::kConnection, close_result.error().message());
     }
     if (first_error.has_value()) {
         co_return std::unexpected(std::move(*first_error));

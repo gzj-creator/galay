@@ -80,25 +80,25 @@ struct PostgresPoolAwaitableTraits
         switch (code) {
         case ErrorCode::kMissingConnectAwaitable:
             return PostgresError(
-                POSTGRES_ERROR_INTERNAL,
+                PostgresErrorType::kInternal,
                 "Missing connect awaitable while creating a pool connection");
         case ErrorCode::kConnectWithoutValue:
             return PostgresError(
-                POSTGRES_ERROR_INTERNAL,
+                PostgresErrorType::kInternal,
                 "Connect awaitable resumed without a final value");
         case ErrorCode::kWaitingWithoutClient:
             return PostgresError(
-                POSTGRES_ERROR_INTERNAL,
+                PostgresErrorType::kInternal,
                 "Pool waiter resumed without a connection");
         case ErrorCode::kEnqueueFailed:
             return PostgresError(
-                POSTGRES_ERROR_INTERNAL,
+                PostgresErrorType::kInternal,
                 "Failed to enqueue PostgreSQL pool waiter");
         case ErrorCode::kInvalidState:
-            return PostgresError(POSTGRES_ERROR_INTERNAL,
+            return PostgresError(PostgresErrorType::kInternal,
                                  "Invalid PostgreSQL pool acquire state");
         }
-        return PostgresError(POSTGRES_ERROR_INTERNAL,
+        return PostgresError(PostgresErrorType::kInternal,
                              "Invalid PostgreSQL pool acquire state");
     }
 

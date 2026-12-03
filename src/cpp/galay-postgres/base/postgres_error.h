@@ -11,23 +11,23 @@
 namespace galay::postgres
 {
 
-enum PostgresErrorType
+enum class PostgresErrorType
 {
-    POSTGRES_ERROR_SUCCESS,
-    POSTGRES_ERROR_CONNECTION,
-    POSTGRES_ERROR_AUTH,
-    POSTGRES_ERROR_QUERY,
-    POSTGRES_ERROR_PROTOCOL,
-    POSTGRES_ERROR_TIMEOUT,
-    POSTGRES_ERROR_SEND,
-    POSTGRES_ERROR_RECV,
-    POSTGRES_ERROR_CONNECTION_CLOSED,
-    POSTGRES_ERROR_PREPARED_STMT,
-    POSTGRES_ERROR_TRANSACTION,
-    POSTGRES_ERROR_SERVER,
-    POSTGRES_ERROR_INTERNAL,
-    POSTGRES_ERROR_BUFFER_OVERFLOW,
-    POSTGRES_ERROR_INVALID_PARAM,
+    kSuccess,
+    kConnection,
+    kAuth,
+    kQuery,
+    kProtocol,
+    kTimeout,
+    kSend,
+    kRecv,
+    kConnectionClosed,
+    kPreparedStmt,
+    kTransaction,
+    kServer,
+    kInternal,
+    kBufferOverflow,
+    kInvalidParam,
 };
 
 class PostgresError

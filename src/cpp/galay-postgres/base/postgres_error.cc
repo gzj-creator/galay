@@ -46,21 +46,21 @@ std::string PostgresError::message() const
 {
     std::string output;
     switch (m_type) {
-    case POSTGRES_ERROR_SUCCESS:           output = "Success"; break;
-    case POSTGRES_ERROR_CONNECTION:        output = "Connection error"; break;
-    case POSTGRES_ERROR_AUTH:              output = "Authentication error"; break;
-    case POSTGRES_ERROR_QUERY:             output = "Query error"; break;
-    case POSTGRES_ERROR_PROTOCOL:          output = "Protocol error"; break;
-    case POSTGRES_ERROR_TIMEOUT:           output = "Timeout"; break;
-    case POSTGRES_ERROR_SEND:              output = "Send error"; break;
-    case POSTGRES_ERROR_RECV:              output = "Receive error"; break;
-    case POSTGRES_ERROR_CONNECTION_CLOSED: output = "Connection closed"; break;
-    case POSTGRES_ERROR_PREPARED_STMT:      output = "Prepared statement error"; break;
-    case POSTGRES_ERROR_TRANSACTION:        output = "Transaction error"; break;
-    case POSTGRES_ERROR_SERVER:             output = "Server error"; break;
-    case POSTGRES_ERROR_INTERNAL:           output = "Internal error"; break;
-    case POSTGRES_ERROR_BUFFER_OVERFLOW:    output = "Buffer overflow"; break;
-    case POSTGRES_ERROR_INVALID_PARAM:      output = "Invalid parameter"; break;
+    case PostgresErrorType::kSuccess:           output = "Success"; break;
+    case PostgresErrorType::kConnection:        output = "Connection error"; break;
+    case PostgresErrorType::kAuth:              output = "Authentication error"; break;
+    case PostgresErrorType::kQuery:             output = "Query error"; break;
+    case PostgresErrorType::kProtocol:          output = "Protocol error"; break;
+    case PostgresErrorType::kTimeout:           output = "Timeout"; break;
+    case PostgresErrorType::kSend:              output = "Send error"; break;
+    case PostgresErrorType::kRecv:              output = "Receive error"; break;
+    case PostgresErrorType::kConnectionClosed: output = "Connection closed"; break;
+    case PostgresErrorType::kPreparedStmt:      output = "Prepared statement error"; break;
+    case PostgresErrorType::kTransaction:        output = "Transaction error"; break;
+    case PostgresErrorType::kServer:             output = "Server error"; break;
+    case PostgresErrorType::kInternal:           output = "Internal error"; break;
+    case PostgresErrorType::kBufferOverflow:    output = "Buffer overflow"; break;
+    case PostgresErrorType::kInvalidParam:      output = "Invalid parameter"; break;
     default:                                output = "Unknown error"; break;
     }
 

@@ -359,7 +359,7 @@ Task<int> run_client(IOScheduler* scheduler, uint16_t port)
     std::vector<uint32_t> too_many_types(32768);
     auto invalid_prepare = co_await client.prepare(
         "oversized", "SELECT 1", too_many_types).timeout(1s);
-    if (invalid_prepare || invalid_prepare.error().type() != POSTGRES_ERROR_INVALID_PARAM ||
+    if (invalid_prepare || invalid_prepare.error().type() != PostgresErrorType::kInvalidParam ||
         client.is_closed()) {
         co_return 11;
     }
@@ -367,7 +367,7 @@ Task<int> run_client(IOScheduler* scheduler, uint16_t port)
     std::vector<std::optional<std::string_view>> too_many_parameters(32768);
     auto invalid_execute = co_await client.execute(
         "oversized", too_many_parameters).timeout(1s);
-    if (invalid_execute || invalid_execute.error().type() != POSTGRES_ERROR_INVALID_PARAM ||
+    if (invalid_execute || invalid_execute.error().type() != PostgresErrorType::kInvalidParam ||
         client.is_closed()) {
         co_return 12;
     }
@@ -400,21 +400,21 @@ Task<int> run_client(IOScheduler* scheduler, uint16_t port)
     co_yield true;
 
     auto overlapping = co_await client.query("SELECT overlap").timeout(1s);
-    if (overlapping || overlapping.error().type() != POSTGRES_ERROR_INTERNAL ||
+    if (overlapping || overlapping.error().type() != PostgresErrorType::kInternal ||
         client.is_closed()) {
         co_return 8;
     }
 
     auto reconnecting = co_await client.connect(
         PostgresConfig::create("127.0.0.1", port, "mock", "", "mock")).timeout(1s);
-    if (reconnecting || reconnecting.error().type() != POSTGRES_ERROR_INTERNAL ||
+    if (reconnecting || reconnecting.error().type() != PostgresErrorType::kInternal ||
         client.is_closed()) {
         co_return 13;
     }
 
     auto closing = co_await client.close();
     if (!closing || closing->has_value() ||
-        closing->error().type() != POSTGRES_ERROR_INTERNAL || client.is_closed()) {
+        closing->error().type() != PostgresErrorType::kInternal || client.is_closed()) {
         co_return 15;
     }
 
@@ -434,7 +434,7 @@ Task<int> run_client(IOScheduler* scheduler, uint16_t port)
     }
 
     auto malformed = co_await client.query("SELECT malformed").timeout(3s);
-    if (malformed || malformed.error().type() != POSTGRES_ERROR_PROTOCOL ||
+    if (malformed || malformed.error().type() != PostgresErrorType::kProtocol ||
         !client.is_closed()) {
         co_return 14;
     }
