@@ -550,6 +550,11 @@ public:
         m_overflow.clear();
     }
 
+    void add(std::string_view name, std::string_view value)
+    {
+        add(name, value, fast_detail::match_common_header_icase(name));
+    }
+
     void add(std::string_view name, std::string_view value, CommonHeaderIndex common_idx)
     {
         if (common_idx != CommonHeaderIndex::NotCommon) {
@@ -651,9 +656,39 @@ public:
     std::string_view raw_query() const noexcept { return m_raw_query; }
     const QueryView& query() const noexcept { return m_query; }
     const HeadersView& headers() const noexcept { return m_headers; }
+    HeadersView& mutable_headers() noexcept { return m_headers; }
     const RouteParamsView& route_params() const noexcept { return m_route_params; }
     RouteParamsView& mutable_route_params() noexcept { return m_route_params; }
     std::string_view body() const noexcept { return m_body; }
+
+    void populate_from(HttpMethod method,
+                       HttpVersion version,
+                       std::string_view raw_target,
+                       std::string_view body,
+                       bool keep_alive,
+                       bool connection_close,
+                       bool is_chunked) noexcept
+    {
+        reset();
+        m_method = method;
+        m_version = version;
+        m_raw_target = raw_target;
+        const size_t qpos = raw_target.find('?');
+        if (qpos == std::string_view::npos) {
+            m_path = raw_target;
+            m_raw_query = {};
+        } else {
+            m_path = raw_target.substr(0, qpos);
+            m_raw_query = raw_target.substr(qpos + 1);
+        }
+        m_query.reset(m_raw_query);
+        m_body = body;
+        m_content_length = body.size();
+        m_has_content_length = !is_chunked;
+        m_keep_alive = keep_alive;
+        m_connection_close = connection_close;
+        m_is_chunked = is_chunked;
+    }
 
     std::string_view query_param(std::string_view key, std::string_view default_value = {}) const noexcept
     {

@@ -465,14 +465,19 @@ public:
                     }
 
                     if (match.fast_handler) {
-                        std::string raw_req = request.to_string();
                         HttpRequestView req_view;
-                        std::string decode_scratch;
-                        std::string chunk_scratch;
-                        bool hdr_done = false;
-                        (void)parse_http1_request_fast(raw_req.data(), raw_req.size(),
-                                                       m_config.policy.request_limits,
-                                                       req_view, decode_scratch, chunk_scratch, hdr_done);
+                        auto& hdr = request.header();
+                        req_view.populate_from(hdr.method(),
+                                               hdr.version(),
+                                               hdr.uri(),
+                                               request.body_str(),
+                                               hdr.is_keep_alive(),
+                                               hdr.is_connection_close(),
+                                               hdr.is_chunked());
+                        hdr.header_pairs().for_each_header(
+                            [&req_view](std::string_view key, std::string_view value) {
+                                req_view.mutable_headers().add(key, value);
+                            });
                         for (const auto& [k, v] : request.route_params()) {
                             req_view.mutable_route_params().emplace(k, v);
                         }

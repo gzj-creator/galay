@@ -757,7 +757,7 @@ struct RecvAwaitable: public RecvIOContext, public TimeoutSupport<RecvAwaitable>
     RecvAwaitable(IOController* controller, char* buffer, size_t length)
         : RecvIOContext(buffer, length), m_controller(controller) {}
 
-    bool await_ready() { return false; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<RecvAwaitable, RECV, kRecvFailed>(
@@ -808,7 +808,7 @@ struct SendAwaitable: public SendIOContext, public TimeoutSupport<SendAwaitable>
     SendAwaitable(IOController* controller, const char* buffer, size_t length)
         : SendIOContext(buffer, length), m_controller(controller) {}
 
-    bool await_ready() { return false; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<SendAwaitable, SEND, kSendFailed>(

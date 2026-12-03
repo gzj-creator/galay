@@ -282,7 +282,17 @@ namespace galay::redis
          * @param healthy 是否健康
          * @return 无返回值
          */
-        void set_healthy(bool healthy) { m_is_healthy = healthy; }
+        void set_healthy(bool healthy)
+        {
+            m_is_healthy = healthy;
+            if (healthy) {
+                m_needs_connect = false;
+            }
+        }
+        /**
+         * @brief 是否为尚未建立连接的预分配槽位（warmup/expand_pool/initialize_sync 创建）
+         */
+        bool needs_connect() const noexcept { return m_needs_connect; }
         /**
          * @brief 检查连接是否已关闭
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -294,6 +304,7 @@ namespace galay::redis
         IOScheduler* m_scheduler;                                        ///< IO 调度器
         std::chrono::steady_clock::time_point m_last_used;               ///< 最后使用时间
         bool m_is_healthy;                                               ///< 健康状态标志
+        bool m_needs_connect = true;                                     ///< 是否尚未建连
     };
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -394,7 +405,17 @@ namespace galay::redis
          * @param healthy 是否健康
          * @return 无返回值
          */
-        void set_healthy(bool healthy) { m_is_healthy = healthy; }
+        void set_healthy(bool healthy)
+        {
+            m_is_healthy = healthy;
+            if (healthy) {
+                m_needs_connect = false;
+            }
+        }
+        /**
+         * @brief 是否为尚未建立连接的预分配槽位
+         */
+        bool needs_connect() const noexcept { return m_needs_connect; }
         /**
          * @brief 检查连接是否已关闭
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -406,6 +427,7 @@ namespace galay::redis
         IOScheduler* m_scheduler;                                       ///< IO 调度器
         std::chrono::steady_clock::time_point m_last_used;              ///< 最后使用时间
         bool m_is_healthy;                                              ///< 健康状态标志
+        bool m_needs_connect = true;                                    ///< 是否尚未建连
     };
 #endif
 
@@ -595,7 +617,7 @@ namespace galay::redis
          * @brief 从分片空闲队列非阻塞获取健康连接
          * @return std::shared_ptr<PooledConnection> 操作结果
          */
-        std::shared_ptr<PooledConnection> try_acquire_available();
+        std::shared_ptr<PooledConnection> try_acquire_available(bool allow_unconnected = false);
         /**
          * @brief 预留容量并创建待连接槽位
          * @return std::shared_ptr<PooledConnection> 操作结果
@@ -821,7 +843,7 @@ namespace galay::redis
          * @brief 从分片空闲队列非阻塞获取健康连接
          * @return std::shared_ptr<PooledRedissConnection> 操作结果
          */
-        std::shared_ptr<PooledRedissConnection> try_acquire_available();
+        std::shared_ptr<PooledRedissConnection> try_acquire_available(bool allow_unconnected = false);
         /**
          * @brief 预留容量并创建待连接槽位
          * @return std::shared_ptr<PooledRedissConnection> 操作结果

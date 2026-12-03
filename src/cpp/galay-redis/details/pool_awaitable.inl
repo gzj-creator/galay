@@ -60,14 +60,18 @@
             return SuspendAction::Error;
         }
 
-        m_connection = m_pool->try_acquire_available();
+        m_connection = m_pool->try_acquire_available(true);
         if (m_connection) {
-            increment_counter(m_pool->m_total_acquired);
-            increment_counter(m_pool->m_active_connections);
-            m_state = State::Ready;
+            if (m_connection->needs_connect()) {
+                m_state = State::Creating;
+            } else {
+                increment_counter(m_pool->m_total_acquired);
+                increment_counter(m_pool->m_active_connections);
+                m_state = State::Ready;
+            }
         }
 
-        if (m_state == State::Ready) {
+        if (m_state == State::Ready || m_state == State::Creating) {
         } else if ((m_connection = m_pool->create_connection_slot())) {
             m_state = State::Creating;
         } else {
@@ -292,14 +296,18 @@
             return SuspendAction::Error;
         }
 
-        m_connection = m_pool->try_acquire_available();
+        m_connection = m_pool->try_acquire_available(true);
         if (m_connection) {
-            increment_counter(m_pool->m_total_acquired);
-            increment_counter(m_pool->m_active_connections);
-            m_state = State::Ready;
+            if (m_connection->needs_connect()) {
+                m_state = State::Creating;
+            } else {
+                increment_counter(m_pool->m_total_acquired);
+                increment_counter(m_pool->m_active_connections);
+                m_state = State::Ready;
+            }
         }
 
-        if (m_state == State::Ready) {
+        if (m_state == State::Ready || m_state == State::Creating) {
         } else if ((m_connection = m_pool->create_connection_slot())) {
             m_state = State::Creating;
         } else {

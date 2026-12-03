@@ -201,12 +201,65 @@ void AcceptAwaitable::timeout_on_owner() noexcept {
 }
 #endif
 
+bool RecvAwaitable::await_ready() {
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::READ] != nullptr ||
+        m_controller->m_awaitable[IOController::READ] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    return m_controller->try_consume_ready_recv(m_buffer, m_length, m_result);
+#else
+    return handle_complete(m_controller->m_handle);
+#endif
+}
+
 /**
  * @brief 恢复 recv awaitable 并返回已接收字节数
  * @return 成功时返回已接收字节数，失败时返回 IOError
  */
 std::expected<size_t, IOError> RecvAwaitable::await_resume() {
     return detail::resume_io_awaitable<RECV>(*this);
+}
+
+bool SendAwaitable::await_ready() {
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::WRITE] != nullptr ||
+        m_controller->m_awaitable[IOController::WRITE] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    // Preserve io_uring send_zc path for payloads >= kSendZcThreshold (4096).
+    static constexpr size_t kOptimisticSendLimit = 4096;
+    if (m_length >= kOptimisticSendLimit) {
+        return false;
+    }
+    const ssize_t sent = ::send(m_controller->m_handle.fd,
+                                m_buffer,
+                                m_length,
+                                MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent >= 0) {
+        m_result = static_cast<size_t>(sent);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
+    return true;
+#else
+    return handle_complete(m_controller->m_handle);
+#endif
 }
 
 /**

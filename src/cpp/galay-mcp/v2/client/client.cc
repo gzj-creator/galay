@@ -266,6 +266,7 @@ std::expected<McpHttpClient::ConnectAwaitable, McpError> McpHttpClient::connect(
 {
     if (!on_owner()) return std::unexpected(McpError::invalid_params("HTTP client requires its owner scheduler"));
     if (m_requestActive) return std::unexpected(McpError::overload("HTTP request already active"));
+    m_session.reset();
     m_toolDefinitions.clear();
     return m_client.connect(m_url);
 }
@@ -274,6 +275,7 @@ std::expected<McpHttpClient::CloseAwaitable, McpError> McpHttpClient::close()
 {
     if (!on_owner()) return std::unexpected(McpError::invalid_params("HTTP client requires its owner scheduler"));
     if (m_requestActive) return std::unexpected(McpError::overload("HTTP request already active"));
+    m_session.reset();
     m_toolDefinitions.clear();
     return m_client.close();
 }
@@ -306,6 +308,7 @@ kernel::Task<void> McpHttpClient::request(std::string method,
     HttpRequestLease lease(m_requestActive);
     auto socket = m_client.socket();
     if (!socket || socket->get().handle() == GHandle::invalid()) {
+        m_session.reset();
         auto connected = co_await m_client.connect(m_url);
         if (!connected) {
             result = std::unexpected(McpError::connection_error(std::string(connected.error().message())));
@@ -324,8 +327,11 @@ kernel::Task<void> McpHttpClient::request(std::string method,
     message.method = method;
     message.params = std::move(params.value());
     const std::string body = message.encode();
-    auto session = m_client.get_session();
-    if (!session) { result = std::unexpected(McpError::connection_error(session.error().message())); co_return; }
+    if (!m_session) {
+        auto session = m_client.get_session();
+        if (!session) { result = std::unexpected(McpError::connection_error(session.error().message())); co_return; }
+        m_session = std::move(session.value());
+    }
     std::string nameHeader;
     if (method == Methods::TOOLS_CALL || method == Methods::PROMPTS_GET || method == Methods::RESOURCES_READ) {
         const char* key = method == Methods::RESOURCES_READ ? "uri" : "name";
@@ -353,10 +359,14 @@ kernel::Task<void> McpHttpClient::request(std::string method,
             }
         }
     }
-    auto response = session.value()->post(m_client.url().path, body, "application/json", headers);
+    auto response = m_session->post(m_client.url().path, body, "application/json", headers);
     while (true) {
         auto received = co_await response;
-        if (!received) { result = std::unexpected(McpError::connection_error(std::string(received.error().message()))); co_return; }
+        if (!received) {
+            m_session.reset();
+            result = std::unexpected(McpError::connection_error(std::string(received.error().message())));
+            co_return;
+        }
         if (!received.value()) continue;
         auto value = std::move(received.value().value());
         if (value.header().code() != http::HttpStatusCode::OK_200) {

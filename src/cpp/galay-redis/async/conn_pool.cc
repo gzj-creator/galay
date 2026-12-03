@@ -209,7 +209,7 @@ namespace galay::redis
         return mixed_thread_shard_index(this, kIdleShardCount);
     }
 
-    std::shared_ptr<PooledConnection> RedisConnectionPool::try_acquire_available()
+    std::shared_ptr<PooledConnection> RedisConnectionPool::try_acquire_available(bool allow_unconnected)
     {
         const size_t start = idle_shard_index();
         for (size_t i = 0; i < kIdleShardCount; ++i) {
@@ -220,6 +220,17 @@ namespace galay::redis
                 if (conn && !conn->is_closed() && conn->is_healthy()) {
                     conn->update_last_used();
                     return conn;
+                }
+                if (conn && conn->needs_connect()) {
+                    if (allow_unconnected) {
+                        conn->update_last_used();
+                        return conn;
+                    }
+                    // Keep pre-allocated unconnected slot intact for prepare_suspend() to connect.
+                    if (!return_to_available(conn)) {
+                        REDIS_LOG_WARN("[client]", "Failed to requeue pre-allocated Redis slot");
+                    }
+                    break;
                 }
                 destroy_connection_slot(conn);
             }
@@ -857,7 +868,7 @@ namespace galay::redis
         return mixed_thread_shard_index(this, kIdleShardCount);
     }
 
-    std::shared_ptr<PooledRedissConnection> RedissConnectionPool::try_acquire_available()
+    std::shared_ptr<PooledRedissConnection> RedissConnectionPool::try_acquire_available(bool allow_unconnected)
     {
         const size_t start = idle_shard_index();
         for (size_t i = 0; i < kIdleShardCount; ++i) {
@@ -868,6 +879,16 @@ namespace galay::redis
                 if (conn && !conn->is_closed() && conn->is_healthy()) {
                     conn->update_last_used();
                     return conn;
+                }
+                if (conn && conn->needs_connect()) {
+                    if (allow_unconnected) {
+                        conn->update_last_used();
+                        return conn;
+                    }
+                    if (!return_to_available(conn)) {
+                        REDIS_LOG_WARN("[client]", "Failed to requeue pre-allocated TLS Redis slot");
+                    }
+                    break;
                 }
                 destroy_connection_slot(conn);
             }

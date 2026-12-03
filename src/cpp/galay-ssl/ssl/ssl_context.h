@@ -175,6 +175,14 @@ public:
     std::expected<void, SslError> set_ciphersuites(const std::string& ciphersuites);
 
     /**
+     * @brief 开启或关闭服务端 TLS Session Ticket（默认关闭以优化长连接吞吐）
+     * @param enabled 是否开启 Session Ticket
+     * @param num_tickets TLS 1.3 每次握手下发的 ticket 数量（enabled 为 true 时生效）
+     * @return 成功返回 void，失败返回 SslError
+     */
+    std::expected<void, SslError> set_session_tickets(bool enabled, size_t num_tickets = 2);
+
+    /**
      * @brief 设置 ALPN 协议列表
      *
      * @param protocols 协议列表，如 {"h2", "http/1.1"}

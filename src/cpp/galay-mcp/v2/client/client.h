@@ -121,6 +121,7 @@ private:
     bool on_owner() const noexcept;
 
     http::HttpClient m_client;
+    std::unique_ptr<http::HttpSession> m_session;
     ClientConfig m_config;
     using ToolDefinitions = std::unordered_map<std::string, Tool>;
     ToolDefinitions m_toolDefinitions;

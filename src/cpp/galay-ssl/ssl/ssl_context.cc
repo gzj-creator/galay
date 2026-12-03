@@ -306,6 +306,27 @@ std::expected<void, SslError> SslContext::set_ciphersuites(const std::string& ci
     return {};
 }
 
+std::expected<void, SslError> SslContext::set_session_tickets(bool enabled, size_t num_tickets)
+{
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
+    }
+
+    if (enabled) {
+        SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
+        if (SSL_CTX_set_num_tickets(m_ctx, num_tickets) != 1) {
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
+        }
+    } else {
+        SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
+        if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
+        }
+    }
+
+    return {};
+}
+
 std::expected<void, SslError> SslContext::set_alpn_protocols(const std::vector<std::string>& protocols)
 {
     if (!m_ctx) {

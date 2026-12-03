@@ -745,6 +745,15 @@ public:
         if (m_shutdown_requested.compare_exchange_strong(expected, true,
                                                          std::memory_order_acq_rel,
                                                          std::memory_order_acquire)) {
+            if (m_socket && m_socket->handle().fd >= 0) {
+                int rc = 0;
+                do {
+                    rc = ::shutdown(m_socket->handle().fd, SHUT_RD);
+                } while (rc < 0 && errno == EINTR);
+                if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+                    RPC_LOG_DEBUG("[channel] [shutdown] [shutdown-rd-failed]", "errno={}", errno);
+                }
+            }
             OutboundCall shutdown;
             shutdown.shutdown = true;
             if (!m_outbound.send(std::move(shutdown))) {
@@ -932,19 +941,8 @@ private:
             size_t batch_release_bytes = 0;
             bool should_shutdown = false;
 
-            auto locked = co_await m_state_mutex.lock();
-            if (!locked.has_value()) {
-                for (const auto& item : batch) {
-                    if (!item.shutdown && !item.cleanup_pending) {
-                        ++batch_release_count;
-                        batch_release_bytes += item.reserved_bytes;
-                    }
-                }
-                m_outbound_backpressure.release_batch(batch_release_count, batch_release_bytes);
-                request_shutdown();
-                break;
-            }
-
+            // writer_loop 和 reader_loop 始终调度在同一个单线程 IOScheduler 上，
+            // 且此处无 co_await 挂起点，直接访问 m_state / m_pending_heartbeats 无需 AsyncMutex。
             for (size_t i = 0; i < batch.size(); ++i) {
                 auto& outbound = batch[i];
                 if (outbound.shutdown) {
@@ -1028,7 +1026,6 @@ private:
             }
 
             m_pending_count.store(m_state.pending_count(), std::memory_order_release);
-            m_state_mutex.unlock();
 
             for (auto& reject : rejects) {
                 if (reject.call) {
@@ -1073,11 +1070,6 @@ private:
                 m_outbound_backpressure.release_batch(batch_release_count, batch_release_bytes);
 
                 if (send_error.has_value()) {
-                    auto fail_locked = co_await m_state_mutex.lock();
-                    if (!fail_locked.has_value()) {
-                        request_shutdown();
-                        break;
-                    }
                     for (const auto& entry : in_flight_writes) {
                         if (entry.is_heartbeat) {
                             if (!fail_heartbeat(entry.id, *send_error)) {
@@ -1094,7 +1086,6 @@ private:
                         }
                     }
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
-                    m_state_mutex.unlock();
                     request_shutdown();
                     break;
                 }
@@ -1175,10 +1166,8 @@ private:
         };
 
         std::optional<RpcError> fatal_error;
-        bool mutex_failed = false;
         while (!m_shutdown_requested.load(std::memory_order_acquire) &&
-               !fatal_error.has_value() &&
-               !mutex_failed) {
+               !fatal_error.has_value()) {
             // 排空 RingBuffer 中所有已就绪完整帧（零 awaitable 构造、连续段零拷贝）。
             while (!m_shutdown_requested.load(std::memory_order_acquire)) {
                 const size_t readable = m_ring_buffer->readable();
@@ -1252,14 +1241,7 @@ private:
                 // 超出 RingBuffer 容量的超大响应帧：先分发已就绪批次，再流式读入 body_scratch。
                 if (frame_size > m_ring_buffer->capacity()) {
                     if (!ready_heartbeats.empty() || !ready_responses.empty()) {
-                        auto locked = co_await m_state_mutex.lock();
-                        if (!locked.has_value()) {
-                            request_shutdown();
-                            mutex_failed = true;
-                            break;
-                        }
                         dispatch_ready_batch_locked();
-                        m_state_mutex.unlock();
                         emit_metrics_batch();
                     }
                     m_ring_buffer->consume(RPC_HEADER_SIZE);
@@ -1282,14 +1264,10 @@ private:
                            !m_shutdown_requested.load(std::memory_order_acquire)) {
                         auto r = co_await m_socket->recv(
                                      body_scratch.data() + filled,
-                                     header.m_body_length - filled)
-                                     .timeout(std::chrono::milliseconds(50));
+                                     header.m_body_length - filled);
                         if (!r.has_value()) {
                             if (m_shutdown_requested.load(std::memory_order_acquire)) {
                                 break;
-                            }
-                            if (IOError::contains(r.error().code(), kTimeout)) {
-                                continue;
                             }
                             fatal_error = detail::map_rpc_read_error(r.error());
                             break;
@@ -1321,27 +1299,13 @@ private:
                 break;
             }
 
-            if (mutex_failed) {
-                break;
-            }
-
             if (!ready_heartbeats.empty() || !ready_responses.empty()) {
-                auto locked = co_await m_state_mutex.lock();
-                if (!locked.has_value()) {
-                    request_shutdown();
-                    break;
-                }
                 dispatch_ready_batch_locked();
-                m_state_mutex.unlock();
                 emit_metrics_batch();
             }
 
             if (fatal_error.has_value()) {
-                auto locked = co_await m_state_mutex.lock();
-                if (locked.has_value()) {
-                    fail_all_waiters_locked(*fatal_error);
-                    m_state_mutex.unlock();
-                }
+                fail_all_waiters_locked(*fatal_error);
                 request_shutdown();
                 break;
             }
@@ -1352,30 +1316,18 @@ private:
             std::array<struct iovec, 2> write_iovecs{};
             const size_t write_iov_count = m_ring_buffer->get_write_iovecs(write_iovecs);
             if (write_iov_count == 0) {
-                auto locked = co_await m_state_mutex.lock();
-                if (locked.has_value()) {
-                    fail_all_waiters_locked(RpcError(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space"));
-                    m_state_mutex.unlock();
-                }
+                fail_all_waiters_locked(RpcError(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space"));
                 request_shutdown();
                 break;
             }
 
             auto read_result = co_await m_socket->readv(
-                                   std::span<const struct iovec>(write_iovecs.data(), write_iov_count))
-                                   .timeout(std::chrono::milliseconds(50));
+                                   std::span<const struct iovec>(write_iovecs.data(), write_iov_count));
             if (!read_result.has_value()) {
                 if (m_shutdown_requested.load(std::memory_order_acquire)) {
                     break;
                 }
-                if (IOError::contains(read_result.error().code(), kTimeout)) {
-                    continue;
-                }
-                auto locked = co_await m_state_mutex.lock();
-                if (locked.has_value()) {
-                    fail_all_waiters_locked(detail::map_rpc_read_error(read_result.error()));
-                    m_state_mutex.unlock();
-                }
+                fail_all_waiters_locked(detail::map_rpc_read_error(read_result.error()));
                 request_shutdown();
                 break;
             }
@@ -1384,11 +1336,7 @@ private:
                 if (m_shutdown_requested.load(std::memory_order_acquire)) {
                     break;
                 }
-                auto locked = co_await m_state_mutex.lock();
-                if (locked.has_value()) {
-                    fail_all_waiters_locked(RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed"));
-                    m_state_mutex.unlock();
-                }
+                fail_all_waiters_locked(RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed"));
                 request_shutdown();
                 break;
             }
@@ -1396,12 +1344,7 @@ private:
             m_ring_buffer->produce(read_result.value());
         }
 
-        auto locked = co_await m_state_mutex.lock();
-        if (!locked.has_value()) {
-            co_return;
-        }
         fail_all_waiters_locked(RpcError(RpcErrorCode::UNAVAILABLE, "RPC channel closed"));
-        m_state_mutex.unlock();
         co_return;
     }
 
@@ -1550,7 +1493,6 @@ private:
     RpcReaderSetting m_reader_setting;         ///< 读取配置
     RpcWriterSetting m_writer_setting;         ///< 写入配置
     RpcChannelState m_state;                   ///< pending分发表
-    AsyncMutex m_state_mutex;                  ///< 串行化pending/heartbeat表访问
     RpcOutboundBackpressure m_outbound_backpressure;  ///< 出站队列背压计数
     RpcMetricsSink m_metrics;                  ///< 指标回调
     galay::mpsc::UnboundedChannel<OutboundCall> m_outbound;      ///< 线程安全出站队列
