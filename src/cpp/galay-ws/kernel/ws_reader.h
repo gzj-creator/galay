@@ -236,10 +236,19 @@ inline void ws_apply_mask_iovecs_in_place(struct iovec* iovecs,
                                      const uint8_t masking_key[4]) noexcept {
     size_t logical_index = 0;
     for (size_t i = 0; i < iovec_count; ++i) {
-        auto* data = static_cast<char*>(iovecs[i].iov_base);
-        for (size_t j = 0; j < iovecs[i].iov_len; ++j, ++logical_index) {
-            data[j] ^= static_cast<char>(masking_key[logical_index % 4]);
+        const size_t len = iovecs[i].iov_len;
+        if (len == 0) {
+            continue;
         }
+        const size_t shift = logical_index & 3U;
+        const uint8_t rotated[4] = {
+            masking_key[shift],
+            masking_key[(shift + 1U) & 3U],
+            masking_key[(shift + 2U) & 3U],
+            masking_key[(shift + 3U) & 3U],
+        };
+        ws_apply_mask_in_place(static_cast<char*>(iovecs[i].iov_base), len, rotated);
+        logical_index += len;
     }
 }
 

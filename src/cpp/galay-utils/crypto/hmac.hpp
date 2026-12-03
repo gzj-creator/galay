@@ -112,6 +112,19 @@ namespace galay::utils
          * @return 32 字节的 HMAC 值数组
          */
         static std::array<uint8_t, 32> hmac_sha256(const std::string& key, const std::string& data);
+
+        /**
+         * @brief 预计算的 HMAC-SHA256 内外层初始状态（适用于 PBKDF2 等同密钥多轮迭代）
+         */
+        struct PrecomputedKey
+        {
+            uint32_t inner_state[8];
+            uint32_t outer_state[8];
+        };
+
+        static PrecomputedKey prepare_key(const uint8_t* key, size_t keyLen) noexcept;
+        static std::array<uint8_t, 32> hmac_sha256_32(const PrecomputedKey& prepared,
+                                                      const uint8_t msg[32]) noexcept;
     };
 
     // Implementation
@@ -324,6 +337,77 @@ namespace galay::utils
             result.push_back(hexChars[byte & 0x0F]);
         }
 
+        return result;
+    }
+
+    inline HMAC::PrecomputedKey HMAC::prepare_key(const uint8_t* key, size_t keyLen) noexcept
+    {
+        constexpr size_t blockSize = 64;
+        uint8_t keyBlock[blockSize] = {0};
+        if (keyLen > blockSize)
+        {
+            auto hashedKey = SHA256::hash(key, keyLen);
+            std::memcpy(keyBlock, hashedKey.data(), 32);
+        }
+        else if (keyLen > 0)
+        {
+            std::memcpy(keyBlock, key, keyLen);
+        }
+
+        uint8_t ipad[blockSize];
+        uint8_t opad[blockSize];
+        for (size_t i = 0; i < blockSize; ++i)
+        {
+            ipad[i] = keyBlock[i] ^ 0x36;
+            opad[i] = keyBlock[i] ^ 0x5c;
+        }
+
+        static constexpr uint32_t kInitialState[8] = {
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19
+        };
+        PrecomputedKey prepared{};
+        std::memcpy(prepared.inner_state, kInitialState, sizeof(kInitialState));
+        std::memcpy(prepared.outer_state, kInitialState, sizeof(kInitialState));
+        SHA256::transform(prepared.inner_state, ipad);
+        SHA256::transform(prepared.outer_state, opad);
+        return prepared;
+    }
+
+    inline std::array<uint8_t, 32> HMAC::hmac_sha256_32(const PrecomputedKey& prepared,
+                                                        const uint8_t msg[32]) noexcept
+    {
+        // Inner: 64-byte ipad (already compressed) + 32-byte msg => total 96 bytes = 768 bits (0x300).
+        uint8_t block[64] = {0};
+        std::memcpy(block, msg, 32);
+        block[32] = 0x80;
+        block[62] = 0x03;
+        block[63] = 0x00;
+
+        uint32_t state[8];
+        std::memcpy(state, prepared.inner_state, sizeof(state));
+        SHA256::transform(state, block);
+
+        // Serialize inner digest directly into block[0..31] for outer transform (same 96-byte length).
+        for (int i = 0; i < 8; ++i)
+        {
+            block[i * 4]     = static_cast<uint8_t>((state[i] >> 24) & 0xff);
+            block[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xff);
+            block[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xff);
+            block[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xff);
+        }
+
+        std::memcpy(state, prepared.outer_state, sizeof(state));
+        SHA256::transform(state, block);
+
+        std::array<uint8_t, 32> result{};
+        for (int i = 0; i < 8; ++i)
+        {
+            result[i * 4]     = static_cast<uint8_t>((state[i] >> 24) & 0xff);
+            result[i * 4 + 1] = static_cast<uint8_t>((state[i] >> 16) & 0xff);
+            result[i * 4 + 2] = static_cast<uint8_t>((state[i] >> 8) & 0xff);
+            result[i * 4 + 3] = static_cast<uint8_t>(state[i] & 0xff);
+        }
         return result;
     }
 

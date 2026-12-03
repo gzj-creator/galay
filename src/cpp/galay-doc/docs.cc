@@ -193,26 +193,6 @@ bool endpoint_matches(std::string_view pattern, std::string_view path)
     return pattern.empty() && path.empty();
 }
 
-kernel::Task<http::HttpResponseResult> make_resource(std::shared_ptr<const Resource> resource)
-{
-    http::HttpResponse response;
-    response.header().version() = http::HttpVersion::HttpVersion_1_1;
-    response.header().code() = http::HttpStatusCode::OK_200;
-    auto& headers = response.header().header_pairs();
-    const std::array<std::pair<std::string, std::string>, 3> fields{{
-        {"Content-Type", resource->content_type},
-        {"X-Content-Type-Options", "nosniff"},
-        {"Cache-Control", "no-store"}}};
-    for (const auto& [name, value] : fields) {
-        const auto added = headers.add_header_pair(name, value);
-        if (added != http::kNoError) {
-            co_return std::unexpected(http::HttpError{added, "Swagger response header " + name});
-        }
-    }
-    response.set_body_str(std::string(*resource->bytes));
-    co_return response;
-}
-
 ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
                                   const std::string* directory)
 {
@@ -291,9 +271,13 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
         }
     }
     for (const auto& route : routes) {
-        api.router.add_request_handler<http::HttpMethod::GET>(route.path,
-            [resource = route.resource](http::HttpRequest) {
-                return make_resource(resource);
+        api.router.add_fast_handler<http::HttpMethod::GET>(route.path,
+            [resource = route.resource](const http::HttpRequestView&, http::HttpResponseWriter& writer) {
+                writer.header("X-Content-Type-Options", "nosniff")
+                      .header("Cache-Control", "no-store")
+                      .write_body(http::HttpStatusCode::OK_200,
+                                  resource->content_type,
+                                  *resource->bytes);
             });
     }
     api.docs_installed = true;

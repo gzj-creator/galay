@@ -69,6 +69,8 @@ inline std::vector<uint8_t> PBKDF2::hmac_sha256(const uint8_t* password,
         std::memcpy(block_input.data(), salt, salt_len);
     }
 
+    const auto prepared_key = HMAC::prepare_key(password, password_len);
+
     for (uint32_t block_index = 1; block_index <= block_count; ++block_index) {
         block_input[salt_len] = static_cast<uint8_t>((block_index >> 24) & 0xff);
         block_input[salt_len + 1] = static_cast<uint8_t>((block_index >> 16) & 0xff);
@@ -79,7 +81,7 @@ inline std::vector<uint8_t> PBKDF2::hmac_sha256(const uint8_t* password,
         std::array<uint8_t, kDigestSize> t = u;
 
         for (uint32_t iteration = 1; iteration < iterations; ++iteration) {
-            u = HMAC::hmac_sha256(password, password_len, u.data(), u.size());
+            u = HMAC::hmac_sha256_32(prepared_key, u.data());
             for (size_t i = 0; i < kDigestSize; ++i) {
                 t[i] ^= u[i];
             }
