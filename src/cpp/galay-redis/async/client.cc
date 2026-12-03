@@ -33,10 +33,10 @@ namespace galay::redis
         RedisError map_io_error_to_redis_error(const IOError& io_error, RedisErrorType fallback)
         {
             if (IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR, io_error.message());
+                return RedisError(RedisErrorType::kTimeout, io_error.message());
             }
             if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED, io_error.message());
+                return RedisError(RedisErrorType::kConnectionClosed, io_error.message());
             }
             return RedisError(fallback, io_error.message());
         }
@@ -391,7 +391,7 @@ namespace galay::redis
             if (!nodelay_result) {
                 state.result = std::unexpected(detail::map_io_error_to_redis_error(
                     nodelay_result.error(),
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR));
+                    RedisErrorType::kConnection));
                 state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
             }
         }
@@ -424,10 +424,10 @@ namespace galay::redis
         RedisError map_io_error_to_redis_error_local(const IOError& io_error, RedisErrorType fallback)
         {
             if (IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR, io_error.message());
+                return RedisError(RedisErrorType::kTimeout, io_error.message());
             }
             if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED, io_error.message());
+                return RedisError(RedisErrorType::kConnectionClosed, io_error.message());
             }
             return RedisError(fallback, io_error.message());
         }
@@ -635,7 +635,7 @@ namespace galay::redis
             std::smatch matches;
             if (!std::regex_match(url, matches, kUrlPattern)) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_URL_INVALID_ERROR,
+                    RedisErrorType::kUrlInvalid,
                     "Invalid redis url"));
             }
 
@@ -645,7 +645,7 @@ namespace galay::redis
             });
             if (scheme != expected_scheme) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_URL_INVALID_ERROR,
+                    RedisErrorType::kUrlInvalid,
                     "Unexpected redis url scheme"));
             }
 
@@ -671,7 +671,7 @@ namespace galay::redis
                 const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
                 if (ec != std::errc{} || ptr != port_str.data() + port_str.size()) {
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_PORT_INVALID_ERROR,
+                        RedisErrorType::kPortInvalid,
                         "Invalid redis port"));
                 }
                 parsed.port = parsed_port;
@@ -683,7 +683,7 @@ namespace galay::redis
                 const auto [ptr, ec] = std::from_chars(db_str.data(), db_str.data() + db_str.size(), parsed_db);
                 if (ec != std::errc{} || ptr != db_str.data() + db_str.size()) {
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_DB_INDEX_INVALID_ERROR,
+                        RedisErrorType::kDbIndexInvalid,
                         "Invalid redis db index"));
                 }
                 parsed.options.db_index = parsed_db;
@@ -703,7 +703,7 @@ namespace galay::redis
             case System::AddressType::Invalid:
                 if (!resolve_redis_host(parsed.original_host, &parsed.resolved_host, &parsed.version)) {
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_HOST_INVALID_ERROR,
+                        RedisErrorType::kHostInvalid,
                         "Failed to resolve redis host"));
                 }
                 break;
@@ -748,7 +748,7 @@ namespace galay::redis
             {
                 if (!ssl_context.is_valid()) {
                     boot_error = RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                        RedisErrorType::kConnection,
                         ssl_context.error().message());
                     return;
                 }
@@ -789,7 +789,7 @@ namespace galay::redis
                 if (socket->handle().fd < 0) {
                     socket.reset();
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                        RedisErrorType::kConnection,
                         "Failed to create TLS socket"));
                 }
 
@@ -797,14 +797,14 @@ namespace galay::redis
                 if (!non_block) {
                     return std::unexpected(map_io_error_to_redis_error_local(
                         non_block.error(),
-                        RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR));
+                        RedisErrorType::kConnection));
                 }
                 if (config.tcp_no_delay) {
                     const auto nodelay = socket->option().handle_tcp_no_delay();
                     if (!nodelay) {
                         return std::unexpected(map_io_error_to_redis_error_local(
                             nodelay.error(),
-                            RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR));
+                            RedisErrorType::kConnection));
                     }
                 }
 
@@ -860,7 +860,7 @@ namespace galay::redis
                 , ready_socket(IPType::IPV4)
             {
                 boot_error = RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                    RedisErrorType::kConnection,
                     "galay-redis was built without SSL support");
             }
 
@@ -899,7 +899,7 @@ namespace galay::redis
             values.reserve(expected_replies);
             if (impl == nullptr) {
                 result = std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null"));
                 phase = Phase::Invalid;
                 return;
@@ -939,7 +939,7 @@ namespace galay::redis
                                                            m_state.read_buffer,
                                                            m_state.read_length)) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
+                    RedisErrorType::kBufferOverflow,
                     "Ring buffer exhausted before parsing complete response"));
                 return false;
             }
@@ -957,7 +957,7 @@ namespace galay::redis
                                                         parse_error);
             if (parse_error) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                    RedisErrorType::kParse,
                     "Parse error"));
             }
             return done;
@@ -973,7 +973,7 @@ namespace galay::redis
             switch (m_state.phase) {
             case RedissExchangeSharedState::Phase::Invalid:
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss exchange machine in invalid state"));
                 return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_state.result));
             case RedissExchangeSharedState::Phase::Start:
@@ -1017,7 +1017,7 @@ namespace galay::redis
             }
 
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Unknown rediss exchange state"));
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_state.result));
         }
@@ -1037,7 +1037,7 @@ namespace galay::redis
             }
             if (result.value() == 0) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                    RedisErrorType::kConnectionClosed,
                     "TLS redis connection closed"));
                 return;
             }
@@ -1057,7 +1057,7 @@ namespace galay::redis
             }
             if (result.value() == 0) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR,
+                    RedisErrorType::kSend,
                     "Send returned 0"));
                 return;
             }
@@ -1085,7 +1085,7 @@ namespace galay::redis
             values.reserve(1);
             if (impl == nullptr) {
                 result = std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null"));
                 phase = Phase::Invalid;
                 return;
@@ -1114,7 +1114,7 @@ namespace galay::redis
         {
             set_error(map_io_error_to_redis_error_local(
                 io_error,
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR));
+                RedisErrorType::kConnection));
         }
 
         void RedissConnectMachine::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
@@ -1135,7 +1135,7 @@ namespace galay::redis
                                                            m_state.read_buffer,
                                                            m_state.read_length)) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
+                    RedisErrorType::kBufferOverflow,
                     "No writable TLS read window for response"));
                 return false;
             }
@@ -1181,7 +1181,7 @@ namespace galay::redis
 
             if (parse_error) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                    RedisErrorType::kParse,
                     "Parse response error"));
             }
             if (!done) {
@@ -1189,7 +1189,7 @@ namespace galay::redis
             }
             if (m_state.values.empty()) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                    RedisErrorType::kParse,
                     "Empty response"));
             }
 
@@ -1198,8 +1198,8 @@ namespace galay::redis
             if (reply.is_error()) {
                 const auto error_type =
                     m_state.pending_command == RedissConnectSharedState::PendingCommand::Auth
-                        ? RedisErrorType::REDIS_ERROR_TYPE_AUTH_ERROR
-                        : RedisErrorType::REDIS_ERROR_TYPE_INVALID_ERROR;
+                        ? RedisErrorType::kAuth
+                        : RedisErrorType::kInvalid;
                 return std::unexpected(RedisError(error_type, reply.to_error()));
             }
 
@@ -1226,7 +1226,7 @@ namespace galay::redis
                     handle_recv_result(m_driver.take_recv_result());
                 } else {
                     set_error(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                        RedisErrorType::kInternal,
                         "Unexpected TLS connect driver phase"));
                 }
                 return advance();
@@ -1244,7 +1244,7 @@ namespace galay::redis
             }
 
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "TLS connect driver returned no wait action"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
@@ -1275,7 +1275,7 @@ namespace galay::redis
             }
             if (result.value() == 0) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR,
+                    RedisErrorType::kSend,
                     "Send returned 0"));
                 return;
             }
@@ -1295,7 +1295,7 @@ namespace galay::redis
             }
             if (result.value() == 0) {
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                    RedisErrorType::kConnectionClosed,
                     "TLS redis connection closed"));
                 return;
             }
@@ -1314,7 +1314,7 @@ namespace galay::redis
             switch (m_state.phase) {
             case RedissConnectSharedState::Phase::Invalid:
                 set_error(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss connect machine in invalid state"));
                 return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             case RedissConnectSharedState::Phase::Connect:
@@ -1363,7 +1363,7 @@ namespace galay::redis
             }
 
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Unknown rediss connect state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
@@ -1446,7 +1446,7 @@ namespace galay::redis
             return detail::make_ready_connect_operation(
                 nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null")));
         }
         if (m_impl->boot_error.has_value()) {
@@ -1485,7 +1485,7 @@ namespace galay::redis
         (void)url;
         return galay::kernel::AwaitableBuilder<RedisVoidResult>::ready(
             std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
     }
@@ -1499,7 +1499,7 @@ namespace galay::redis
             return detail::make_ready_connect_operation(
                 nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null")));
         }
         if (m_impl->boot_error.has_value()) {
@@ -1530,7 +1530,7 @@ namespace galay::redis
         (void)options;
         return galay::kernel::AwaitableBuilder<RedisVoidResult>::ready(
             std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
     }
@@ -1543,7 +1543,7 @@ namespace galay::redis
                 nullptr,
                 nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null")));
         }
         if (m_impl->boot_error.has_value()) {
@@ -1557,7 +1557,7 @@ namespace galay::redis
                 m_impl->ready_controller(),
                 m_impl->socket.has_value() ? &m_impl->socket_ref() : nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                    RedisErrorType::kConnectionClosed,
                     "Rediss client is not connected")));
         }
 
@@ -1575,7 +1575,7 @@ namespace galay::redis
         (void)command_packet;
         return galay::kernel::AwaitableBuilder<detail::RedissCommandResult>::ready(
             std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
     }
@@ -1588,7 +1588,7 @@ namespace galay::redis
                 nullptr,
                 nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null")));
         }
         if (m_impl->boot_error.has_value()) {
@@ -1602,7 +1602,7 @@ namespace galay::redis
                 m_impl->ready_controller(),
                 m_impl->socket.has_value() ? &m_impl->socket_ref() : nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                    RedisErrorType::kConnectionClosed,
                     "Rediss client is not connected")));
         }
 
@@ -1620,7 +1620,7 @@ namespace galay::redis
         (void)expected_replies;
         return galay::kernel::AwaitableBuilder<detail::RedissCommandResult>::ready(
             std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
     }
@@ -1633,7 +1633,7 @@ namespace galay::redis
                 nullptr,
                 nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Rediss client impl is null")));
         }
         if (m_impl->boot_error.has_value()) {
@@ -1647,7 +1647,7 @@ namespace galay::redis
                 m_impl->ready_controller(),
                 m_impl->socket.has_value() ? &m_impl->socket_ref() : nullptr,
                 std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                    RedisErrorType::kConnectionClosed,
                     "Rediss client is not connected")));
         }
 
@@ -1665,7 +1665,7 @@ namespace galay::redis
         (void)commands;
         return galay::kernel::AwaitableBuilder<detail::RedissCommandResult>::ready(
             std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
     }

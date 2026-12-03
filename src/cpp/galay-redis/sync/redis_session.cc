@@ -47,7 +47,7 @@ namespace galay::redis
                 host = matches[3];
             } else {
                 REDIS_LOG_ERROR("[client]", "[Redis host is invalid]");
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_HOST_INVALID_ERROR));
+                return std::unexpected(RedisError(RedisErrorType::kHostInvalid));
             }
             if (matches.size() > 4 && !matches[4].str().empty()) {
                 const std::string port_str = matches[4].str();
@@ -55,7 +55,7 @@ namespace galay::redis
                 const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
                 if (ec != std::errc{} || ptr != port_str.data() + port_str.size()) {
                     REDIS_LOG_ERROR("[client]", "[Redis port is invalid]");
-                    return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_PORT_INVALID_ERROR));
+                    return std::unexpected(RedisError(RedisErrorType::kPortInvalid));
                 }
                 port = parsed_port;
             }
@@ -65,13 +65,13 @@ namespace galay::redis
                 const auto [ptr, ec] = std::from_chars(db_str.data(), db_str.data() + db_str.size(), parsed_db);
                 if (ec != std::errc{} || ptr != db_str.data() + db_str.size()) {
                     REDIS_LOG_ERROR("[client]", "[Redis url is invalid]");
-                    return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_DB_INDEX_INVALID_ERROR));
+                    return std::unexpected(RedisError(RedisErrorType::kDbIndexInvalid));
                 }
                 db_index = parsed_db;
             }
         } else {
             REDIS_LOG_ERROR("[client]", "[Redis url is invalid]");
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_URL_INVALID_ERROR));
+            return std::unexpected(RedisError(RedisErrorType::kUrlInvalid));
         }
 
         std::string ip;
@@ -81,19 +81,19 @@ namespace galay::redis
             ip = host;
             break;
         case galay::utils::System::AddressType::IPv6 :
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_ADDRESS_TYPE_INVALID_ERROR, "IPv6 is not supported"));
+            return std::unexpected(RedisError(RedisErrorType::kAddressTypeInvalid, "IPv6 is not supported"));
         case galay::utils::System::AddressType::Domain:
         {
             ip = galay::utils::System::resolve_host_ipv4(host);
             if (ip.empty()) {
                 REDIS_LOG_ERROR("[client]", "[Get domain's IPV4 failed]");
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_ADDRESS_TYPE_INVALID_ERROR));
+                return std::unexpected(RedisError(RedisErrorType::kAddressTypeInvalid));
             }
             break;
         }
         default:
             REDIS_LOG_ERROR("[client]", "[Unsupported address type]");
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_ADDRESS_TYPE_INVALID_ERROR));
+            return std::unexpected(RedisError(RedisErrorType::kAddressTypeInvalid));
         }
 
         return connect(ip, port, username, password, db_index);
@@ -144,7 +144,7 @@ namespace galay::redis
                 std::string error_msg = auth_reply ? auth_reply->to_error() : "Authentication failure";
                 REDIS_LOG_ERROR("[client]", "[Authentication failure, error is {}]", error_msg);
                 disconnect();
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_AUTH_ERROR, error_msg));
+                return std::unexpected(RedisError(RedisErrorType::kAuth, error_msg));
             }
             REDIS_LOG_INFO("[client]", "[Authentication success]");
         }
@@ -158,7 +158,7 @@ namespace galay::redis
             }
             if (select_reply->is_null() || !select_reply->is_status()) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                    RedisErrorType::kParse,
                     "Unexpected SELECT response"));
             }
         }
@@ -172,7 +172,7 @@ namespace galay::redis
             m_connection->disconnect();
             return {};
         }
-        return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_FREE_REDISOBJ_ERROR, "Redis release connection failed"));
+        return std::unexpected(RedisError(RedisErrorType::kFreeRedisObj, "Redis release connection failed"));
     }
 
     std::expected<RedisValue, RedisError> RedisSession::select_db(int32_t db_index)
@@ -303,7 +303,7 @@ namespace galay::redis
 
         if (!m_connection || !m_connection->is_connected()) {
             REDIS_LOG_ERROR("[client]", "[redisCommand failed, not connected]");
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR, "Not connected"));
+            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
         }
 
         auto reply_result = m_connection->execute(encoded_cmd);

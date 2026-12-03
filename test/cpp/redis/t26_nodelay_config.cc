@@ -104,7 +104,7 @@ Task<RedisVoidResult> connect_redis_client(RedisClient<>* client, uint16_t port)
 {
     if (client == nullptr) {
         co_return std::unexpected(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+            RedisErrorType::kInternal,
             "client is null"));
     }
     co_return co_await client->connect("127.0.0.1", port);

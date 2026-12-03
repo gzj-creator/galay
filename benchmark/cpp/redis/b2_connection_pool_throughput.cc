@@ -143,7 +143,7 @@ bool parse_args(int argc, char* argv[], BenchmarkOptions& options, bool& show_he
 
 bool is_timeout_error(const RedisError& error)
 {
-    return error.type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR;
+    return error.type() == RedisErrorType::kTimeout;
 }
 
 void count_command_result(

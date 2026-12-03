@@ -112,7 +112,7 @@ namespace galay::redis
     {
         if (m_is_shutting_down) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Connection pool is shutting down"
             ));
         }
@@ -131,14 +131,14 @@ namespace galay::redis
     {
         if (!m_is_initialized) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Connection pool not initialized"
             ));
         }
 
         if (m_is_shutting_down) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Connection pool is shutting down"
             ));
         }
@@ -418,7 +418,7 @@ namespace galay::redis
             auto conn = create_connection_slot();
             if (!conn) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                    RedisErrorType::kTimeout,
                     "Connection pool exhausted"));
             }
 
@@ -433,7 +433,7 @@ namespace galay::redis
         }
 
         return std::unexpected(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            RedisErrorType::kConnection,
             "Failed to create connection"
         ));
     }
@@ -746,7 +746,7 @@ namespace galay::redis
     {
         if (m_is_shutting_down) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "TLS connection pool is shutting down"
             ));
         }
@@ -775,7 +775,7 @@ namespace galay::redis
 
         if (created_count < m_config.min_connections) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                RedisErrorType::kConnection,
                 "Failed to create minimum TLS connections"
             ));
         }
@@ -790,14 +790,14 @@ namespace galay::redis
     {
         if (!m_is_initialized) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "TLS connection pool not initialized"
             ));
         }
 
         if (m_is_shutting_down) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "TLS connection pool is shutting down"
             ));
         }
@@ -1078,7 +1078,7 @@ namespace galay::redis
             auto conn = create_connection_slot();
             if (!conn) {
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                    RedisErrorType::kTimeout,
                     "TLS connection pool exhausted"));
             }
 
@@ -1093,7 +1093,7 @@ namespace galay::redis
         }
 
         return std::unexpected(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            RedisErrorType::kConnection,
             "Failed to create TLS connection"
         ));
     }

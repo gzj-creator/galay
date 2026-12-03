@@ -289,7 +289,7 @@ void count_single_result(const T& result, std::int64_t& success, std::int64_t& e
     }
 
     if (!result) {
-        if (result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+        if (result.error().type() == RedisErrorType::kTimeout) {
             ++timeout;
         } else {
             ++error;
@@ -314,7 +314,7 @@ void count_batch_result(
     }
 
     if (!result) {
-        if (result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+        if (result.error().type() == RedisErrorType::kTimeout) {
             timeout += count;
         } else {
             error += count;

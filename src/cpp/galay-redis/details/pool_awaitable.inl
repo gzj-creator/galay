@@ -46,17 +46,17 @@
         m_start_time = std::chrono::steady_clock::now();
         if (m_pool == nullptr) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "Connection pool is missing");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "Connection pool is missing");
             return SuspendAction::Error;
         }
         if (!m_pool->m_is_initialized) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "Connection pool not initialized");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "Connection pool not initialized");
             return SuspendAction::Error;
         }
         if (m_pool->m_is_shutting_down) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "Connection pool is shutting down");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "Connection pool is shutting down");
             return SuspendAction::Error;
         }
 
@@ -103,7 +103,7 @@
         }
         if (m_state != State::Creating || !m_connection) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "Invalid connection acquire state");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "Invalid connection acquire state");
             return SuspendAction::Error;
         }
 
@@ -117,7 +117,7 @@
         if (!connect_stored) {
             m_state = State::Error;
             set_acquire_error(m_error,
-                            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                            RedisErrorType::kInternal,
                             "Failed to store Redis connect awaitable");
             return SuspendAction::Error;
         }
@@ -135,7 +135,7 @@
             if (!m_connect_awaitable.has_value() || !m_connection) {
                 m_state = State::Invalid;
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Missing Redis connect awaitable"));
             }
 
@@ -176,7 +176,7 @@
                     m_waiter.reset();
                     m_state = State::Invalid;
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                        RedisErrorType::kTimeout,
                         "Timed out waiting for Redis pool connection"));
                 }
             }
@@ -192,21 +192,21 @@
                 return std::move(m_connection);
             }
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Failed to acquire connection after wakeup"));
         }
 
         if (m_state == State::TimedOut) {
             m_state = State::Invalid;
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                RedisErrorType::kTimeout,
                 "Timed out waiting for Redis pool connection"));
         }
 
         if (m_state == State::EnqueueFailed) {
             m_state = State::Invalid;
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Failed to enqueue Redis pool waiter"));
         }
 
@@ -219,7 +219,7 @@
 
         m_state = State::Invalid;
         return std::unexpected(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+            RedisErrorType::kInternal,
             "Invalid Redis pool acquire state"));
     }
 
@@ -282,17 +282,17 @@
         m_start_time = std::chrono::steady_clock::now();
         if (m_pool == nullptr) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "TLS connection pool is missing");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "TLS connection pool is missing");
             return SuspendAction::Error;
         }
         if (!m_pool->m_is_initialized) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "TLS connection pool not initialized");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "TLS connection pool not initialized");
             return SuspendAction::Error;
         }
         if (m_pool->m_is_shutting_down) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "TLS connection pool is shutting down");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "TLS connection pool is shutting down");
             return SuspendAction::Error;
         }
 
@@ -339,7 +339,7 @@
         }
         if (m_state != State::Creating || !m_connection) {
             m_state = State::Error;
-            set_acquire_error(m_error, RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR, "Invalid TLS connection acquire state");
+            set_acquire_error(m_error, RedisErrorType::kInternal, "Invalid TLS connection acquire state");
             return SuspendAction::Error;
         }
 
@@ -353,7 +353,7 @@
         if (!connect_stored) {
             m_state = State::Error;
             set_acquire_error(m_error,
-                            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                            RedisErrorType::kInternal,
                             "Failed to store TLS Redis connect awaitable");
             return SuspendAction::Error;
         }
@@ -371,7 +371,7 @@
             if (!m_connect_awaitable.has_value() || !m_connection) {
                 m_state = State::Invalid;
                 return std::unexpected(RedisError(
-                    RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     "Missing TLS connect awaitable"));
             }
 
@@ -412,7 +412,7 @@
                     m_waiter.reset();
                     m_state = State::Invalid;
                     return std::unexpected(RedisError(
-                        RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                        RedisErrorType::kTimeout,
                         "Timed out waiting for TLS Redis pool connection"));
                 }
             }
@@ -428,21 +428,21 @@
                 return std::move(m_connection);
             }
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Failed to acquire TLS connection after wakeup"));
         }
 
         if (m_state == State::TimedOut) {
             m_state = State::Invalid;
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR,
+                RedisErrorType::kTimeout,
                 "Timed out waiting for TLS Redis pool connection"));
         }
 
         if (m_state == State::EnqueueFailed) {
             m_state = State::Invalid;
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Failed to enqueue TLS Redis pool waiter"));
         }
 
@@ -455,7 +455,7 @@
 
         m_state = State::Invalid;
         return std::unexpected(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+            RedisErrorType::kInternal,
             "Invalid TLS Redis pool acquire state"));
     }
 

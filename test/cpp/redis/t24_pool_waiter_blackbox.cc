@@ -29,7 +29,7 @@ struct WaiterProbe {
     bool got_connection = false;
     bool got_timeout = false;
     bool got_error = false;
-    RedisErrorType error_type = REDIS_ERROR_TYPE_INTERNAL_ERROR;
+    RedisErrorType error_type = RedisErrorType::kInternal;
     std::string error_message;
     std::shared_ptr<PooledConnection> connection;
 };
@@ -75,7 +75,7 @@ Task<void> acquire_in_waiter(RedisConnectionPool* pool,
     } else {
         probe->error_type = result.error().type();
         probe->error_message = result.error().message();
-        probe->got_timeout = result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR;
+        probe->got_timeout = result.error().type() == RedisErrorType::kTimeout;
         probe->got_error = true;
     }
     probe->done.store(true, std::memory_order_release);

@@ -53,7 +53,7 @@ namespace galay::redis::protocol
         // 创建socket
         m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Failed to create socket: " + std::string(strerror(errno))));
         }
 
@@ -62,7 +62,7 @@ namespace galay::redis::protocol
         if (flags == -1 || fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Failed to set non-blocking mode"));
         }
         if (tcp_no_delay) {
@@ -70,7 +70,7 @@ namespace galay::redis::protocol
             if (::setsockopt(m_socket_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) != 0) {
                 ::close(m_socket_fd);
                 m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Failed to set TCP_NODELAY: " + std::string(strerror(errno))));
             }
         }
@@ -92,7 +92,7 @@ namespace galay::redis::protocol
             if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0) {
                 ::close(m_socket_fd);
                 m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Failed to resolve hostname: " + host));
             }
 
@@ -108,7 +108,7 @@ namespace galay::redis::protocol
         if (connect_result < 0 && errno != EINPROGRESS) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Connection failed: " + std::string(strerror(errno))));
         }
 
@@ -122,12 +122,12 @@ namespace galay::redis::protocol
             if (poll_result < 0) {
                 ::close(m_socket_fd);
                 m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Poll failed: " + std::string(strerror(errno))));
             } else if (poll_result == 0) {
                 ::close(m_socket_fd);
                 m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Connection timeout"));
             }
 
@@ -137,7 +137,7 @@ namespace galay::redis::protocol
             if (getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0) {
                 ::close(m_socket_fd);
                 m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Connection failed: " + std::string(strerror(error))));
             }
         }
@@ -146,7 +146,7 @@ namespace galay::redis::protocol
         if (fcntl(m_socket_fd, F_SETFL, flags) == -1) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Failed to restore blocking mode"));
         }
 
@@ -166,7 +166,7 @@ namespace galay::redis::protocol
     std::expected<void, RedisError> Connection::send(const std::string& data)
     {
         if (!m_connected || m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Not connected"));
         }
 
@@ -176,7 +176,7 @@ namespace galay::redis::protocol
             if (sent < 0) {
                 if (errno == EINTR) continue;
                 m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kSend,
                     "Send failed: " + std::string(strerror(errno))));
             }
             total_sent += sent;
@@ -188,7 +188,7 @@ namespace galay::redis::protocol
     std::expected<RedisReply, RedisError> Connection::receive_reply()
     {
         if (!m_connected || m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+            return std::unexpected(RedisError(RedisErrorType::kConnection,
                 "Not connected"));
         }
 
@@ -202,7 +202,7 @@ namespace galay::redis::protocol
                 if (parse_result) {
                     return std::move(parse_result->second);
                 } else if (parse_result.error() != ParseError::Incomplete) {
-                    return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                    return std::unexpected(RedisError(RedisErrorType::kParse,
                         "Failed to parse response"));
                 }
             }
@@ -212,11 +212,11 @@ namespace galay::redis::protocol
             if (received < 0) {
                 if (errno == EINTR) continue;
                 m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_RECV_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kRecv,
                     "Receive failed: " + std::string(strerror(errno))));
             } else if (received == 0) {
                 m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kConnection,
                     "Connection closed by peer"));
             }
 
@@ -224,7 +224,7 @@ namespace galay::redis::protocol
 
             // 防止缓冲区无限增长
             if (buffer.size() > 1024 * 1024) {  // 1MB限制
-                return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
+                return std::unexpected(RedisError(RedisErrorType::kBufferOverflow,
                     "Response too large"));
             }
         }

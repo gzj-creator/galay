@@ -63,7 +63,7 @@ Task<void> test_redis_client_with_timeout(IOScheduler* scheduler)
         std::cout << "PING command succeeded within 100ms" << std::endl;
     } else if (!ping_result) {
         std::cerr << "PING command failed: " << ping_result.error().message() << std::endl;
-        if (ping_result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+        if (ping_result.error().type() == RedisErrorType::kTimeout) {
             std::cout << "Command timed out as expected!" << std::endl;
         }
     }

@@ -116,7 +116,7 @@ bool run_sync_case(const std::string& url,
         wrong_session.disconnect();
         return false;
     }
-    if (wrong_connected.error().type() != REDIS_ERROR_TYPE_AUTH_ERROR) {
+    if (wrong_connected.error().type() != RedisErrorType::kAuth) {
         std::cerr << "sync wrong password returned unexpected error: "
                   << wrong_connected.error().message() << std::endl;
         return false;
@@ -203,7 +203,7 @@ Task<void> run_async_case(IOScheduler* scheduler,
         finish(*state, false, "async wrong password unexpectedly connected");
         co_return;
     }
-    if (wrong_connected.error().type() != REDIS_ERROR_TYPE_AUTH_ERROR) {
+    if (wrong_connected.error().type() != RedisErrorType::kAuth) {
         finish(*state,
                false,
                "async wrong password returned unexpected error: " +

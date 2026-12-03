@@ -146,7 +146,7 @@ Task<void> verify_pool_surface(PoolSurfaceState* state, IOScheduler* scheduler)
         state->done.store(true, std::memory_order_release);
         co_return;
     }
-    if (acquire_result.error().type() == REDIS_ERROR_TYPE_INTERNAL_ERROR) {
+    if (acquire_result.error().type() == RedisErrorType::kInternal) {
         state->failure = "closed-port acquire should propagate connection failure, not internal pool error";
         state->done.store(true, std::memory_order_release);
         co_return;

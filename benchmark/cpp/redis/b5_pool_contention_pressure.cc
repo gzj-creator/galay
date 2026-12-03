@@ -46,9 +46,9 @@ Task<void> worker_task(RedisConnectionPool* pool,
         auto conn_result = co_await pool->acquire().timeout(5s);
         if (!conn_result) {
             ++local_acquire_failures;
-            if (conn_result.error().type() == REDIS_ERROR_TYPE_INTERNAL_ERROR) {
+            if (conn_result.error().type() == RedisErrorType::kInternal) {
                 ++local_acquire_internal_errors;
-            } else if (conn_result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+            } else if (conn_result.error().type() == RedisErrorType::kTimeout) {
                 ++local_acquire_timeouts;
             }
             continue;

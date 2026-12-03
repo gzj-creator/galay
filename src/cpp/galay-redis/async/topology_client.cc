@@ -43,12 +43,12 @@ namespace galay::redis
         RedisError io_error_to_redis_error(const galay::kernel::IOError& io_error)
         {
             if (IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_TIMEOUT_ERROR, io_error.message());
+                return RedisError(RedisErrorType::kTimeout, io_error.message());
             }
             if (IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
-                return RedisError(RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED, io_error.message());
+                return RedisError(RedisErrorType::kConnectionClosed, io_error.message());
             }
-            return RedisError(RedisErrorType::REDIS_ERROR_TYPE_NETWORK_ERROR, io_error.message());
+            return RedisError(RedisErrorType::kNetwork, io_error.message());
         }
 
         std::optional<std::pair<std::string, int32_t>> parse_host_port(const std::string& host_port)
@@ -147,7 +147,7 @@ namespace galay::redis
         {
             if (!result) {
                 return std::unexpected(RedisError(
-                    REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                    RedisErrorType::kInternal,
                     std::string(result.error().message())));
             }
             return std::move(result.value());
@@ -272,12 +272,12 @@ namespace galay::redis
     bool RedisMasterSlaveClient::is_retryable_connection_error(const RedisError& error) const noexcept
     {
         switch (error.type()) {
-            case REDIS_ERROR_TYPE_CONNECTION_ERROR:
-            case REDIS_ERROR_TYPE_TIMEOUT_ERROR:
-            case REDIS_ERROR_TYPE_SEND_ERROR:
-            case REDIS_ERROR_TYPE_RECV_ERROR:
-            case REDIS_ERROR_TYPE_NETWORK_ERROR:
-            case REDIS_ERROR_TYPE_CONNECTION_CLOSED:
+            case RedisErrorType::kConnection:
+            case RedisErrorType::kTimeout:
+            case RedisErrorType::kSend:
+            case RedisErrorType::kRecv:
+            case RedisErrorType::kNetwork:
+            case RedisErrorType::kConnectionClosed:
                 return true;
             default:
                 return false;
@@ -374,7 +374,7 @@ namespace galay::redis
     {
         if (m_sentinels.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No available sentinel"));
+                RedisError(RedisErrorType::kConnection, "No available sentinel"));
         }
 
         NodeHandle* selected = nullptr;
@@ -395,7 +395,7 @@ namespace galay::redis
 
         if (!selected) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No available sentinel"));
+                RedisError(RedisErrorType::kConnection, "No available sentinel"));
         }
 
         std::vector<std::string> master_query_args;
@@ -408,13 +408,13 @@ namespace galay::redis
             co_return std::unexpected(master_reply.error());
         }
         if (!master_reply.value().has_value()) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "Sentinel master reply missing"));
         }
 
         RedisNodeAddress latest_master = m_master_address;
         if (!parse_master_address_reply(master_reply.value().value(), &latest_master)) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "Failed to parse sentinel master address"));
         }
 
@@ -466,7 +466,7 @@ namespace galay::redis
         size_t max_attempts)
     {
         RedisCommandResult final_result = std::unexpected(
-            RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "Command execution not started"));
+            RedisError(RedisErrorType::kConnection, "Command execution not started"));
 
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
@@ -513,7 +513,7 @@ namespace galay::redis
             if (!exec_result) {
                 final_result = std::unexpected(exec_result.error());
             } else {
-                final_result = std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                final_result = std::unexpected(RedisError(RedisErrorType::kParse,
                                                          "Empty response from redis command"));
             }
 
@@ -829,7 +829,7 @@ namespace galay::redis
     {
         if (m_nodes.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No cluster node configured"));
+                RedisError(RedisErrorType::kConnection, "No cluster node configured"));
         }
 
         ClusterNode* seed = nullptr;
@@ -841,7 +841,7 @@ namespace galay::redis
         }
         if (!seed) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No valid cluster client"));
+                RedisError(RedisErrorType::kConnection, "No valid cluster client"));
         }
 
         if (!seed->connected) {
@@ -858,7 +858,7 @@ namespace galay::redis
             co_return std::unexpected(slots_result.error());
         }
         if (!slots_result.value().has_value()) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "CLUSTER SLOTS returned empty payload"));
         }
 
@@ -866,7 +866,7 @@ namespace galay::redis
         auto& slots_values = slots_result.value().value();
         auto values = std::move(slots_values);
         if (!apply_cluster_slots(values, &parse_error)) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR, parse_error));
+            co_return std::unexpected(RedisError(RedisErrorType::kParse, parse_error));
         }
 
         co_return std::move(values);
@@ -882,7 +882,7 @@ namespace galay::redis
     {
         if (m_nodes.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No cluster node configured"));
+                RedisError(RedisErrorType::kConnection, "No cluster node configured"));
         }
 
         if (allow_auto_refresh && should_auto_refresh()) {
@@ -910,7 +910,7 @@ namespace galay::redis
 
             if (!target || !target->client) {
                 co_return std::unexpected(
-                    RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No target cluster node"));
+                    RedisError(RedisErrorType::kConnection, "No target cluster node"));
             }
 
             if (!target->connected) {
@@ -926,7 +926,7 @@ namespace galay::redis
                 co_return std::unexpected(exec_result.error());
             }
             if (!exec_result.value().has_value() || exec_result.value()->empty()) {
-                co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                      "Cluster command returned empty payload"));
             }
 
@@ -939,7 +939,7 @@ namespace galay::redis
 
             auto* redirect_node = find_or_create_node(redirect->host, redirect->port);
             if (!redirect_node || !redirect_node->client) {
-                co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                co_return std::unexpected(RedisError(RedisErrorType::kConnection,
                                                      "Redirect target node unavailable"));
             }
 
@@ -978,7 +978,7 @@ namespace galay::redis
                     co_return std::unexpected(asking_result.error());
                 }
                 if (!asking_result.value().has_value() || asking_result.value()->size() < 2) {
-                    co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                    co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                          "ASK redirect response invalid"));
                 }
 
@@ -997,7 +997,7 @@ namespace galay::redis
             }
         }
 
-        co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_COMMAND_ERROR,
+        co_return std::unexpected(RedisError(RedisErrorType::kCommand,
                                              "Exceeded redirect retry limit"));
     }
 
@@ -1154,12 +1154,12 @@ namespace galay::redis
     bool RedissMasterSlaveClient::is_retryable_connection_error(const RedisError& error) const noexcept
     {
         switch (error.type()) {
-            case REDIS_ERROR_TYPE_CONNECTION_ERROR:
-            case REDIS_ERROR_TYPE_TIMEOUT_ERROR:
-            case REDIS_ERROR_TYPE_SEND_ERROR:
-            case REDIS_ERROR_TYPE_RECV_ERROR:
-            case REDIS_ERROR_TYPE_NETWORK_ERROR:
-            case REDIS_ERROR_TYPE_CONNECTION_CLOSED:
+            case RedisErrorType::kConnection:
+            case RedisErrorType::kTimeout:
+            case RedisErrorType::kSend:
+            case RedisErrorType::kRecv:
+            case RedisErrorType::kNetwork:
+            case RedisErrorType::kConnectionClosed:
                 return true;
             default:
                 return false;
@@ -1246,7 +1246,7 @@ namespace galay::redis
     {
         if (m_sentinels.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No available TLS sentinel"));
+                RedisError(RedisErrorType::kConnection, "No available TLS sentinel"));
         }
 
         NodeHandle* selected = nullptr;
@@ -1267,7 +1267,7 @@ namespace galay::redis
 
         if (!selected) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No available TLS sentinel"));
+                RedisError(RedisErrorType::kConnection, "No available TLS sentinel"));
         }
 
         std::vector<std::string> master_query_args;
@@ -1280,13 +1280,13 @@ namespace galay::redis
             co_return std::unexpected(master_reply.error());
         }
         if (!master_reply.value().has_value()) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "TLS sentinel master reply missing"));
         }
 
         RedisNodeAddress latest_master = m_master_address;
         if (!parse_master_address_reply(master_reply.value().value(), &latest_master)) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "Failed to parse TLS sentinel master address"));
         }
 
@@ -1338,7 +1338,7 @@ namespace galay::redis
         size_t max_attempts)
     {
         RedisCommandResult final_result = std::unexpected(
-            RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "TLS command execution not started"));
+            RedisError(RedisErrorType::kConnection, "TLS command execution not started"));
 
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
@@ -1385,7 +1385,7 @@ namespace galay::redis
             if (!exec_result) {
                 final_result = std::unexpected(exec_result.error());
             } else {
-                final_result = std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                final_result = std::unexpected(RedisError(RedisErrorType::kParse,
                                                          "Empty response from TLS redis command"));
             }
 
@@ -1704,7 +1704,7 @@ namespace galay::redis
     {
         if (m_nodes.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No TLS cluster node configured"));
+                RedisError(RedisErrorType::kConnection, "No TLS cluster node configured"));
         }
 
         ClusterNode* seed = nullptr;
@@ -1716,7 +1716,7 @@ namespace galay::redis
         }
         if (!seed) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No valid TLS cluster client"));
+                RedisError(RedisErrorType::kConnection, "No valid TLS cluster client"));
         }
 
         if (!seed->connected) {
@@ -1733,7 +1733,7 @@ namespace galay::redis
             co_return std::unexpected(slots_result.error());
         }
         if (!slots_result.value().has_value()) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+            co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                  "TLS CLUSTER SLOTS returned empty payload"));
         }
 
@@ -1741,7 +1741,7 @@ namespace galay::redis
         auto& slots_values = slots_result.value().value();
         auto values = std::move(slots_values);
         if (!apply_cluster_slots(values, &parse_error)) {
-            co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR, parse_error));
+            co_return std::unexpected(RedisError(RedisErrorType::kParse, parse_error));
         }
 
         co_return std::move(values);
@@ -1757,7 +1757,7 @@ namespace galay::redis
     {
         if (m_nodes.empty()) {
             co_return std::unexpected(
-                RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No TLS cluster node configured"));
+                RedisError(RedisErrorType::kConnection, "No TLS cluster node configured"));
         }
 
         if (allow_auto_refresh && should_auto_refresh()) {
@@ -1785,7 +1785,7 @@ namespace galay::redis
 
             if (!target || !target->client) {
                 co_return std::unexpected(
-                    RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR, "No target TLS cluster node"));
+                    RedisError(RedisErrorType::kConnection, "No target TLS cluster node"));
             }
 
             if (!target->connected) {
@@ -1801,7 +1801,7 @@ namespace galay::redis
                 co_return std::unexpected(exec_result.error());
             }
             if (!exec_result.value().has_value() || exec_result.value()->empty()) {
-                co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                      "TLS cluster command returned empty payload"));
             }
 
@@ -1814,7 +1814,7 @@ namespace galay::redis
 
             auto* redirect_node = find_or_create_node(redirect->host, redirect->port);
             if (!redirect_node || !redirect_node->client) {
-                co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_CONNECTION_ERROR,
+                co_return std::unexpected(RedisError(RedisErrorType::kConnection,
                                                      "TLS redirect target node unavailable"));
             }
 
@@ -1853,7 +1853,7 @@ namespace galay::redis
                     co_return std::unexpected(asking_result.error());
                 }
                 if (!asking_result.value().has_value() || asking_result.value()->size() < 2) {
-                    co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_PARSE_ERROR,
+                    co_return std::unexpected(RedisError(RedisErrorType::kParse,
                                                          "TLS ASK redirect response invalid"));
                 }
 
@@ -1872,7 +1872,7 @@ namespace galay::redis
             }
         }
 
-        co_return std::unexpected(RedisError(REDIS_ERROR_TYPE_COMMAND_ERROR,
+        co_return std::unexpected(RedisError(RedisErrorType::kCommand,
                                              "Exceeded TLS redirect retry limit"));
     }
 

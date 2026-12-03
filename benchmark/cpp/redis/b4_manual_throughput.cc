@@ -71,7 +71,7 @@ Task<void> benchmark_client(IOScheduler* scheduler, int client_id, int operation
         if (set_result && set_result.value()) {
             ++local_success;
         } else if (!set_result) {
-            if (set_result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+            if (set_result.error().type() == RedisErrorType::kTimeout) {
                 ++local_timeout;
             } else {
                 ++local_error;
@@ -84,7 +84,7 @@ Task<void> benchmark_client(IOScheduler* scheduler, int client_id, int operation
         if (get_result && get_result.value()) {
             ++local_success;
         } else if (!get_result) {
-            if (get_result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+            if (get_result.error().type() == RedisErrorType::kTimeout) {
                 ++local_timeout;
             } else {
                 ++local_error;
@@ -154,7 +154,7 @@ Task<void> benchmark_pipeline(IOScheduler* scheduler, int client_id, int batch_s
         if (result && result.value()) {
             local_success += batch_size;
         } else if (!result) {
-            if (result.error().type() == REDIS_ERROR_TYPE_TIMEOUT_ERROR) {
+            if (result.error().type() == RedisErrorType::kTimeout) {
                 local_timeout += batch_size;
             } else {
                 local_error += batch_size;

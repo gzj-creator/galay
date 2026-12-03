@@ -95,7 +95,7 @@
     {
         set_error(detail::map_io_error_to_redis_error(
             io_error,
-            RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR));
+            RedisErrorType::kSend));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -103,7 +103,7 @@
     {
         set_error(detail::map_io_error_to_redis_error(
             io_error,
-            RedisErrorType::REDIS_ERROR_TYPE_RECV_ERROR));
+            RedisErrorType::kRecv));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -114,7 +114,7 @@
             m_state.read_iovecs.size());
         if (m_state.read_iov_count == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
+                RedisErrorType::kBufferOverflow,
                 "Ring buffer exhausted before parsing complete response"));
             return false;
         }
@@ -134,7 +134,7 @@
             parse_error);
         if (parse_error) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                RedisErrorType::kParse,
                 "Parse error"));
         }
         return done;
@@ -152,7 +152,7 @@
         switch (m_state.phase) {
         case RedisExchangeSharedState<Strategy>::Phase::Invalid:
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Redis exchange machine in invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         case RedisExchangeSharedState<Strategy>::Phase::Start:
@@ -197,7 +197,7 @@
         }
 
         set_error(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+            RedisErrorType::kInternal,
             "Unknown redis exchange machine state"));
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
@@ -214,7 +214,7 @@
         }
         if (result.value() == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                RedisErrorType::kConnectionClosed,
                 "Connection closed"));
             return;
         }
@@ -235,7 +235,7 @@
         }
         if (result.value() == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR,
+                RedisErrorType::kSend,
                 "Send returned 0"));
             return;
         }
@@ -286,7 +286,7 @@
     {
         set_error(detail::map_io_error_to_redis_error(
             io_error,
-            RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR));
+            RedisErrorType::kConnection));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -294,7 +294,7 @@
     {
         set_error(detail::map_io_error_to_redis_error(
             io_error,
-            RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR));
+            RedisErrorType::kSend));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -302,7 +302,7 @@
     {
         set_error(detail::map_io_error_to_redis_error(
             io_error,
-            RedisErrorType::REDIS_ERROR_TYPE_RECV_ERROR));
+            RedisErrorType::kRecv));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -313,7 +313,7 @@
             m_state.read_iovecs.size());
         if (m_state.read_iov_count == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_BUFFER_OVERFLOW_ERROR,
+                RedisErrorType::kBufferOverflow,
                 "No writable iovec for response"));
             return false;
         }
@@ -361,7 +361,7 @@
 
         if (parse_error) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                RedisErrorType::kParse,
                 "Parse response error"));
         }
         if (!done) {
@@ -369,7 +369,7 @@
         }
         if (m_state.values.empty()) {
             return std::unexpected(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_PARSE_ERROR,
+                RedisErrorType::kParse,
                 "Empty response"));
         }
 
@@ -377,8 +377,8 @@
         m_state.values.clear();
         if (reply.is_error()) {
             const auto error_type = m_state.pending_command == RedisConnectSharedState<Strategy>::PendingCommand::Auth
-                ? RedisErrorType::REDIS_ERROR_TYPE_AUTH_ERROR
-                : RedisErrorType::REDIS_ERROR_TYPE_INVALID_ERROR;
+                ? RedisErrorType::kAuth
+                : RedisErrorType::kInvalid;
             return std::unexpected(RedisError(error_type, reply.to_error()));
         }
 
@@ -402,7 +402,7 @@
         switch (m_state.phase) {
         case RedisConnectSharedState<Strategy>::Phase::Invalid:
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+                RedisErrorType::kInternal,
                 "Redis connect machine in invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         case RedisConnectSharedState<Strategy>::Phase::Connect:
@@ -439,7 +439,7 @@
         }
 
         set_error(RedisError(
-            RedisErrorType::REDIS_ERROR_TYPE_INTERNAL_ERROR,
+            RedisErrorType::kInternal,
             "Unknown redis connect machine state"));
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
@@ -476,7 +476,7 @@
         }
         if (result.value() == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_CLOSED,
+                RedisErrorType::kConnectionClosed,
                 "Connection closed"));
             return;
         }
@@ -497,7 +497,7 @@
         }
         if (result.value() == 0) {
             set_error(RedisError(
-                RedisErrorType::REDIS_ERROR_TYPE_SEND_ERROR,
+                RedisErrorType::kSend,
                 "Send returned 0"));
             return;
         }
