@@ -1054,14 +1054,22 @@ inline H2Client<Strategy>::H2Client(const H2ClientConfig& config)
     , m_next_stream_id(1)
     , m_ssl_ctx(galay::ssl::SslMethod::TLS_Client)
 {
-    m_ssl_ctx.set_alpn_protocols({"h2"});
+    if (auto alpn_result = m_ssl_ctx.set_alpn_protocols({"h2"}); !alpn_result) {
+        HTTP_LOG_ERROR("[h2-client] [alpn-fail]", "msg={}", alpn_result.error().message());
+    }
 
     if (config.verify_peer) {
         m_ssl_ctx.set_verify_mode(galay::ssl::SslVerifyMode::Peer);
         if (!config.ca_path.empty()) {
-            m_ssl_ctx.load_ca_certificate(config.ca_path);
+            if (auto ca_result = m_ssl_ctx.load_ca_certificate(config.ca_path); !ca_result) {
+                HTTP_LOG_ERROR("[h2-client] [load-ca-fail]", "path={} msg={}",
+                               config.ca_path, ca_result.error().message());
+            }
         } else {
-            m_ssl_ctx.use_default_ca();
+            if (auto ca_result = m_ssl_ctx.use_default_ca(); !ca_result) {
+                HTTP_LOG_ERROR("[h2-client] [default-ca-fail]", "msg={}",
+                               ca_result.error().message());
+            }
         }
     } else {
         m_ssl_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);

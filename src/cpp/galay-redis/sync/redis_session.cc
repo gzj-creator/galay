@@ -1,6 +1,7 @@
 #include "redis_session.h"
 #include "../base/redis_log.h"
 #include "../../galay-utils/system/system.hpp"
+#include <charconv>
 #include <regex>
 #include <format>
 #include <utility>
@@ -49,20 +50,24 @@ namespace galay::redis
                 return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_HOST_INVALID_ERROR));
             }
             if (matches.size() > 4 && !matches[4].str().empty()) {
-                try {
-                    port = std::stoi(matches[4]);
-                } catch(const std::exception& e) {
+                const std::string port_str = matches[4].str();
+                int parsed_port = 0;
+                const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
+                if (ec != std::errc{} || ptr != port_str.data() + port_str.size()) {
                     REDIS_LOG_ERROR("[client]", "[Redis port is invalid]");
                     return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_PORT_INVALID_ERROR));
                 }
+                port = parsed_port;
             }
             if (matches.size() > 5 && !matches[5].str().empty()) {
-                try {
-                    db_index = std::stoi(matches[5]);
-                } catch(const std::exception& e) {
+                const std::string db_str = matches[5].str();
+                int parsed_db = 0;
+                const auto [ptr, ec] = std::from_chars(db_str.data(), db_str.data() + db_str.size(), parsed_db);
+                if (ec != std::errc{} || ptr != db_str.data() + db_str.size()) {
                     REDIS_LOG_ERROR("[client]", "[Redis url is invalid]");
                     return std::unexpected(RedisError(RedisErrorType::REDIS_ERROR_TYPE_DB_INDEX_INVALID_ERROR));
                 }
+                db_index = parsed_db;
             }
         } else {
             REDIS_LOG_ERROR("[client]", "[Redis url is invalid]");

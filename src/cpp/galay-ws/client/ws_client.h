@@ -566,18 +566,12 @@ public:
                 "WsClient not connected. Call connect() first."));
         }
 
-        try {
-            auto operation = detail::build_ws_client_upgrade_operation(
-                m_socket,
-                m_ring_buffer,
-                m_url,
-                m_ws_conn_ptr);
-            co_return co_await operation;
-        } catch (const std::exception& ex) {
-            co_return std::unexpected(WsError(kWsConnectionError, ex.what()));
-        } catch (...) {
-            co_return std::unexpected(WsError(kWsConnectionError, "WebSocket upgrade exception"));
-        }
+        auto operation = detail::build_ws_client_upgrade_operation(
+            m_socket,
+            m_ring_buffer,
+            m_url,
+            m_ws_conn_ptr);
+        co_return co_await operation;
     }
 
 private:
@@ -626,9 +620,8 @@ public:
             }
         }
 
-        try {
-            m_socket = std::make_unique<SocketType>(IPType::IPV4);
-        } catch (...) {
+        m_socket.reset(new (std::nothrow) SocketType(IPType::IPV4));
+        if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
         }
@@ -801,13 +794,8 @@ public:
         if (!m_url.is_secure) {
         }
 
-        try {
-            m_socket = std::make_unique<galay::ssl::SslSocket>(&m_ssl_ctx);
-        } catch (...) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-        if (m_socket->handle().fd < 0) {
+        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx));
+        if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
         }
@@ -827,6 +815,8 @@ public:
 
         auto sni_result = m_socket->set_hostname(m_url.host);
         if (!sni_result) {
+            m_socket.reset();
+            co_return std::unexpected(IOError(kParamInvalid, 0));
         }
 
         Host server_host(IPType::IPV4, m_url.host, m_url.port);
@@ -870,6 +860,8 @@ private:
         if (!m_wss_config.ca_path.empty()) {
             auto result = m_ssl_ctx.load_ca_certificate(m_wss_config.ca_path);
             if (!result) {
+                m_ssl_context_ready = false;
+                return;
             }
         }
 

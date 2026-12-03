@@ -182,42 +182,9 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         return;
     }
 
-    try {
-        client->m_socket = std::make_unique<galay::async::AsyncTcpSocket>(client->m_ip_type);
-        auto nonblock_result = client->m_socket->option().handle_non_block();
-        if (!nonblock_result.has_value()) {
-            EtcdError error = map_kernel_io_error(nonblock_result.error(), EtcdErrorType::Connection);
-            client->set_error(error);
-            ETCD_LOG_ERROR("[async] [connect]", "set nonblocking failed endpoint={} error={}",
-                           client->m_config.endpoint,
-                           error.message());
-            client->m_socket.reset();
-            client->m_connected = false;
-            result = std::unexpected(error);
-            return;
-        }
-
-        if (client->m_network_config.tcp_no_delay) {
-            auto nodelay_result = client->m_socket->option().handle_tcp_no_delay();
-            if (!nodelay_result.has_value()) {
-                EtcdError error = map_kernel_io_error(nodelay_result.error(), EtcdErrorType::Connection);
-                client->set_error(error);
-                ETCD_LOG_ERROR("[async] [connect]", "set TCP_NODELAY failed endpoint={} error={}",
-                               client->m_config.endpoint,
-                               error.message());
-                client->m_socket.reset();
-                client->m_connected = false;
-                result = std::unexpected(error);
-                return;
-            }
-        }
-
-        host = client->m_server_host.value();
-        phase = Phase::Connect;
-        ETCD_LOG_INFO("[async] [connect]", "connecting endpoint={}",
-                      client->m_config.endpoint);
-    } catch (const std::exception& ex) {
-        EtcdError error(EtcdErrorType::Connection, ex.what());
+    client->m_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(client->m_ip_type));
+    if (!client->m_socket || client->m_socket->handle().fd < 0) {
+        EtcdError error(EtcdErrorType::Connection, "Failed to create TCP socket");
         client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "prepare connect failed endpoint={} error={}",
                        client->m_config.endpoint,
@@ -226,7 +193,41 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         client->m_socket.reset();
         client->m_connected = false;
         result = std::unexpected(error);
+        return;
     }
+
+    auto nonblock_result = client->m_socket->option().handle_non_block();
+    if (!nonblock_result.has_value()) {
+        EtcdError error = map_kernel_io_error(nonblock_result.error(), EtcdErrorType::Connection);
+        client->set_error(error);
+        ETCD_LOG_ERROR("[async] [connect]", "set nonblocking failed endpoint={} error={}",
+                       client->m_config.endpoint,
+                       error.message());
+        client->m_socket.reset();
+        client->m_connected = false;
+        result = std::unexpected(error);
+        return;
+    }
+
+    if (client->m_network_config.tcp_no_delay) {
+        auto nodelay_result = client->m_socket->option().handle_tcp_no_delay();
+        if (!nodelay_result.has_value()) {
+            EtcdError error = map_kernel_io_error(nodelay_result.error(), EtcdErrorType::Connection);
+            client->set_error(error);
+            ETCD_LOG_ERROR("[async] [connect]", "set TCP_NODELAY failed endpoint={} error={}",
+                           client->m_config.endpoint,
+                           error.message());
+            client->m_socket.reset();
+            client->m_connected = false;
+            result = std::unexpected(error);
+            return;
+        }
+    }
+
+    host = client->m_server_host.value();
+    phase = Phase::Connect;
+    ETCD_LOG_INFO("[async] [connect]", "connecting endpoint={}",
+                  client->m_config.endpoint);
 }
 
 details::ConnectAwaitable::Machine::Machine(SharedState state)
@@ -266,17 +267,12 @@ void details::ConnectAwaitable::Machine::on_connect(
         return;
     }
 
-    try {
-        m_state.client->m_http_session = std::make_unique<galay::http::HttpSession>(
+    m_state.client->m_http_session.reset(
+        new (std::nothrow) galay::http::HttpSession(
             *m_state.client->m_socket,
-            m_state.client->m_network_config.buffer_size);
-        m_state.client->m_connected = true;
-        m_state.result = true;
-        ETCD_LOG_INFO("[async] [connect]", "connected endpoint={}",
-                      m_state.client->m_config.endpoint);
-    } catch (const std::exception& ex) {
-        EtcdError error(EtcdErrorType::Internal,
-                        std::string("create http session failed: ") + ex.what());
+            m_state.client->m_network_config.buffer_size));
+    if (!m_state.client->m_http_session) {
+        EtcdError error(EtcdErrorType::Internal, "create http session failed: out of memory");
         m_state.client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "create http session failed endpoint={} error={}",
                        m_state.client->m_config.endpoint,
@@ -285,7 +281,13 @@ void details::ConnectAwaitable::Machine::on_connect(
         m_state.client->m_socket.reset();
         m_state.client->m_connected = false;
         m_state.result = std::unexpected(error);
+        m_state.phase = Phase::Done;
+        return;
     }
+    m_state.client->m_connected = true;
+    m_state.result = true;
+    ETCD_LOG_INFO("[async] [connect]", "connected endpoint={}",
+                  m_state.client->m_config.endpoint);
 
     m_state.phase = Phase::Done;
 }

@@ -203,9 +203,8 @@ public:
             }
         }
 
-        try {
-            m_socket = std::make_unique<SocketType>(IPType::IPV4);
-        } catch (...) {
+        m_socket.reset(new (std::nothrow) SocketType(IPType::IPV4));
+        if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
         }
@@ -385,13 +384,8 @@ public:
             HTTP_LOG_WARN("[connect] [scheme]", "non-secure URL used with HttpsClient");
         }
 
-        try {
-            m_socket = std::make_unique<galay::ssl::SslSocket>(&m_ssl_ctx);
-        } catch (...) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kOpenFailed, errno));
-        }
-        if (m_socket->handle().fd < 0) {
+        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx));
+        if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
         }
@@ -456,6 +450,8 @@ private:
             auto result = m_ssl_ctx.load_ca_certificate(m_https_config.ca_path);
             if (!result) {
                 HTTP_LOG_ERROR("[ssl] [ca] [fail]", "path={}", m_https_config.ca_path);
+                m_ssl_context_ready = false;
+                return;
             }
         }
 

@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <expected>
 #include <filesystem>
 #include <fstream>
@@ -59,16 +60,12 @@ inline std::expected<int64_t, RpcConfigError> parse_int(std::string value)
     if (value.empty()) {
         return std::unexpected(RpcConfigError{RpcConfigErrorCode::Malformed, "empty integer"});
     }
-    size_t pos = 0;
-    try {
-        const auto parsed = std::stoll(value, &pos);
-        if (pos != value.size()) {
-            return std::unexpected(RpcConfigError{RpcConfigErrorCode::Malformed, "invalid integer"});
-        }
-        return parsed;
-    } catch (...) {
+    int64_t parsed = 0;
+    const auto [ptr, ec] = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (ec != std::errc{} || ptr != value.data() + value.size()) {
         return std::unexpected(RpcConfigError{RpcConfigErrorCode::Malformed, "invalid integer"});
     }
+    return parsed;
 }
 
 inline std::expected<bool, RpcConfigError> parse_bool(std::string value)

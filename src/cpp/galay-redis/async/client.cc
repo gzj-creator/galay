@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cerrno>
 #include <cstring>
 #include <memory>
@@ -315,18 +316,24 @@ namespace galay::redis
                 host = matches[3];
             }
             if (matches.size() > 4 && !matches[4].str().empty()) {
-                try {
-                    port = std::stoi(matches[4]);
-                } catch (const std::exception& e) {
-                    REDIS_LOG_WARN("[client]", "Failed to parse port from URL, using default 6379: {}", e.what());
+                const std::string port_str = matches[4].str();
+                int32_t parsed_port = 6379;
+                const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
+                if (ec == std::errc{} && ptr == port_str.data() + port_str.size()) {
+                    port = parsed_port;
+                } else {
+                    REDIS_LOG_WARN("[client]", "Failed to parse port from URL, using default 6379");
                     port = 6379;
                 }
             }
             if (matches.size() > 5 && !matches[5].str().empty()) {
-                try {
-                    db_index = std::stoi(matches[5]);
-                } catch (const std::exception& e) {
-                    REDIS_LOG_WARN("[client]", "Failed to parse db_index from URL, using default 0: {}", e.what());
+                const std::string db_str = matches[5].str();
+                int32_t parsed_db = 0;
+                const auto [ptr, ec] = std::from_chars(db_str.data(), db_str.data() + db_str.size(), parsed_db);
+                if (ec == std::errc{} && ptr == db_str.data() + db_str.size()) {
+                    db_index = parsed_db;
+                } else {
+                    REDIS_LOG_WARN("[client]", "Failed to parse db_index from URL, using default 0");
                     db_index = 0;
                 }
             }
@@ -659,23 +666,27 @@ namespace galay::redis
 
             parsed.port = default_port;
             if (matches[5].matched) {
-                try {
-                    parsed.port = static_cast<int32_t>(std::stoi(matches[5].str()));
-                } catch (const std::exception&) {
+                const std::string port_str = matches[5].str();
+                int32_t parsed_port = 0;
+                const auto [ptr, ec] = std::from_chars(port_str.data(), port_str.data() + port_str.size(), parsed_port);
+                if (ec != std::errc{} || ptr != port_str.data() + port_str.size()) {
                     return std::unexpected(RedisError(
                         RedisErrorType::REDIS_ERROR_TYPE_PORT_INVALID_ERROR,
                         "Invalid redis port"));
                 }
+                parsed.port = parsed_port;
             }
 
             if (matches[6].matched) {
-                try {
-                    parsed.options.db_index = static_cast<int32_t>(std::stoi(matches[6].str()));
-                } catch (const std::exception&) {
+                const std::string db_str = matches[6].str();
+                int32_t parsed_db = 0;
+                const auto [ptr, ec] = std::from_chars(db_str.data(), db_str.data() + db_str.size(), parsed_db);
+                if (ec != std::errc{} || ptr != db_str.data() + db_str.size()) {
                     return std::unexpected(RedisError(
                         RedisErrorType::REDIS_ERROR_TYPE_DB_INDEX_INVALID_ERROR,
                         "Invalid redis db index"));
                 }
+                parsed.options.db_index = parsed_db;
             }
 
             using galay::utils::System;
@@ -773,13 +784,13 @@ namespace galay::redis
             std::expected<void, RedisError> reset_socket(int version, std::string_view server_name)
             {
                 const auto ip_type = version == 6 ? IPType::IPV6 : IPType::IPV4;
-                try {
+                socket.reset();
+                socket.emplace(&ssl_context, ip_type);
+                if (socket->handle().fd < 0) {
                     socket.reset();
-                    socket.emplace(&ssl_context, ip_type);
-                } catch (const std::exception& e) {
                     return std::unexpected(RedisError(
                         RedisErrorType::REDIS_ERROR_TYPE_CONNECTION_ERROR,
-                        e.what()));
+                        "Failed to create TLS socket"));
                 }
 
                 const auto non_block = socket->option().handle_non_block();
