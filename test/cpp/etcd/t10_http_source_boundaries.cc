@@ -110,8 +110,8 @@ int main()
         return 1;
     }
 
-    if (!contains(async_client, "join_watch_workers()")) {
-        std::cerr << "etcd watch close source boundary should keep join isolated for future refactor\n";
+    if (contains(async_client, "thread.join()") || contains(async_client, "std::thread(")) {
+        std::cerr << "etcd async watch must run on coroutines without blocking OS threads\n";
         return 1;
     }
 

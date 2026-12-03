@@ -256,7 +256,6 @@ private:
     EtcdBoolResult start_watch_worker(const std::string& key,
                                     std::function<void(EtcdWatchResponse)> dispatch);
     void stop_watch_workers();
-    void join_watch_workers();
 
 private:
     galay::kernel::IOScheduler* m_scheduler;                              ///< IO 调度器指针
@@ -274,9 +273,8 @@ private:
 
     EtcdError m_last_error;                                                ///< 最后一次错误
     EtcdClientStats m_stats{};                                             ///< 统计快照占位
-    std::mutex m_watch_mutex;                                              ///< Watch 工作列表互斥锁
-    std::vector<std::shared_ptr<WatchWorkerState>> m_watch_workers;        ///< Watch 工作线程状态列表
-    std::atomic<bool> m_has_watch_workers{false};                          ///< 无锁快速路径标记（无 watch 时避免协程路径加锁）
+    std::vector<std::shared_ptr<WatchWorkerState>> m_watch_workers;        ///< 纯协程 Watch 状态列表
+    std::atomic<bool> m_has_watch_workers{false};                          ///< 无锁快速路径标记
     galay::kernel::IPType m_ip_type = galay::kernel::IPType::IPV4;        ///< IP 协议类型
     bool m_endpoint_valid = false;                                         ///< 端点地址是否有效
     bool m_connected = false;                                              ///< 是否已连接
