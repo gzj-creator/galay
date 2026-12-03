@@ -614,7 +614,7 @@ MysqlResult MysqlClient::query(const std::string& sql)
     if (!send_result) {
         return std::unexpected(send_result.error());
     }
-    return receive_result_set();
+    return receive_result_set(false);
 }
 
 MysqlBatchResult MysqlClient::batch(std::span<const protocol::MysqlCommandView> commands)
@@ -674,7 +674,7 @@ MysqlBatchResult MysqlClient::pipeline(std::span<const std::string_view> sqls)
     return batch(builder.commands());
 }
 
-MysqlResult MysqlClient::receive_result_set()
+MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
 {
     auto pkt_result = recv_packet();
     if (!pkt_result) {
@@ -795,9 +795,13 @@ MysqlResult MysqlClient::receive_result_set()
             return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
         }
 
-        auto row = m_parser.parse_text_row(rpayload.data(), rpayload.size(), col_count);
+        auto row = binary_protocol
+            ? m_parser.parse_binary_row(rpayload.data(), rpayload.size(), rs.fields())
+            : m_parser.parse_text_row(rpayload.data(), rpayload.size(), col_count);
         if (!row) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse text row"));
+            return std::unexpected(MysqlError(
+                MYSQL_ERROR_PROTOCOL,
+                binary_protocol ? "Failed to parse binary row" : "Failed to parse text row"));
         }
         rs.add_row(MysqlRow(std::move(row.value())));
     }
@@ -880,7 +884,7 @@ MysqlResult MysqlClient::stmt_execute(uint32_t stmt_id,
     if (!send_result) {
         return std::unexpected(send_result.error());
     }
-    return receive_result_set();
+    return receive_result_set(true);
 }
 
 MysqlVoidResult MysqlClient::stmt_close(uint32_t stmt_id)

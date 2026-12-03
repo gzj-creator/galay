@@ -251,7 +251,7 @@ public:
      * @param capacity Number of bytes to allocate
      */
     explicit Bytes(size_t capacity)
-        : m_meta(malloc_bytes(capacity))
+        : m_meta(malloc_bytes(capacity, 1))
         , m_owned(capacity > 0) {}
 
     /**

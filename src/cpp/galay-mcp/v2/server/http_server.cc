@@ -472,8 +472,26 @@ bool McpHttpServer::valid_origin(http::HttpRequest& request) const
     if (origin.empty()) {
         return true;
     }
-    return origin == "http://localhost" || origin == "http://127.0.0.1" ||
-           origin == "https://localhost" || origin == "https://127.0.0.1";
+    auto matches_local_origin = [](std::string_view value, std::string_view prefix) {
+        if (value == prefix) {
+            return true;
+        }
+        if (value.size() > prefix.size() + 1 &&
+            value.substr(0, prefix.size()) == prefix &&
+            value[prefix.size()] == ':') {
+            for (char c : value.substr(prefix.size() + 1)) {
+                if (c < '0' || c > '9') {
+                    return false;
+                }
+            }
+            return true;
+        }
+        return false;
+    };
+    return matches_local_origin(origin, "http://localhost") ||
+           matches_local_origin(origin, "http://127.0.0.1") ||
+           matches_local_origin(origin, "https://localhost") ||
+           matches_local_origin(origin, "https://127.0.0.1");
 }
 
 SubscriptionFilter McpHttpServer::accepted_filter(
@@ -639,6 +657,15 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
         co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
                                          "Invalid Origin", std::nullopt, 403));
         co_return;
+    }
+    if (m_policy.http_auth.enabled()) {
+        const std::string auth_header = request.header().header_pairs().get_value("Authorization");
+        auto auth_result = m_policy.http_auth.validate(auth_header);
+        if (!auth_result) {
+            co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
+                                             auth_result.error().message(), std::nullopt, 401));
+            co_return;
+        }
     }
     auto parsed = parse_request(request.body_str());
     if (!parsed) {

@@ -1,8 +1,22 @@
 #include "mysql_value.h"
+#include <charconv>
 #include <stdexcept>
+#include <string_view>
 
 namespace galay::mysql
 {
+
+namespace {
+
+std::string_view trim_leading_ws(std::string_view sv) noexcept
+{
+    while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' || sv.front() == '\n' || sv.front() == '\r')) {
+        sv.remove_prefix(1);
+    }
+    return sv;
+}
+
+} // namespace
 
 // ======================== MysqlField ========================
 
@@ -79,11 +93,10 @@ int64_t MysqlRow::get_int64(size_t index, int64_t default_val) const
     if (index >= m_values.size() || !m_values[index].has_value()) {
         return default_val;
     }
-    try {
-        return std::stoll(m_values[index].value());
-    } catch (...) {
-        return default_val;
-    }
+    const std::string_view sv = trim_leading_ws(m_values[index].value());
+    int64_t value = default_val;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr != sv.data()) ? value : default_val;
 }
 
 uint64_t MysqlRow::get_uint64(size_t index, uint64_t default_val) const
@@ -91,11 +104,10 @@ uint64_t MysqlRow::get_uint64(size_t index, uint64_t default_val) const
     if (index >= m_values.size() || !m_values[index].has_value()) {
         return default_val;
     }
-    try {
-        return std::stoull(m_values[index].value());
-    } catch (...) {
-        return default_val;
-    }
+    const std::string_view sv = trim_leading_ws(m_values[index].value());
+    uint64_t value = default_val;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr != sv.data()) ? value : default_val;
 }
 
 double MysqlRow::get_double(size_t index, double default_val) const
@@ -103,11 +115,10 @@ double MysqlRow::get_double(size_t index, double default_val) const
     if (index >= m_values.size() || !m_values[index].has_value()) {
         return default_val;
     }
-    try {
-        return std::stod(m_values[index].value());
-    } catch (...) {
-        return default_val;
-    }
+    const std::string_view sv = trim_leading_ws(m_values[index].value());
+    double value = default_val;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), value);
+    return (ec == std::errc{} && ptr != sv.data()) ? value : default_val;
 }
 
 // ======================== MysqlResultSet ========================

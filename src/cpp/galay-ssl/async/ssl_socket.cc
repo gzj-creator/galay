@@ -36,7 +36,13 @@ SslSocket::SslSocket(SslContext* ctx, GHandle handle)
 
 SslSocket::~SslSocket()
 {
-    // 不自动关闭，需要显式调用 close()
+    if (m_controller && m_controller->m_handle != GHandle::invalid()) {
+        const int fd = m_controller->m_handle.fd;
+        m_controller->m_handle = GHandle::invalid();
+        if (::close(fd) != 0) {
+            SSL_LOG_WARN("[socket] [dtor-close]", "fd={} errno={}", fd, errno);
+        }
+    }
 }
 
 SslSocket::SslSocket(SslSocket&& other) noexcept
@@ -54,6 +60,13 @@ SslSocket::SslSocket(SslSocket&& other) noexcept
 SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
 {
     if (this != &other) {
+        if (m_controller && m_controller->m_handle != GHandle::invalid()) {
+            const int fd = m_controller->m_handle.fd;
+            m_controller->m_handle = GHandle::invalid();
+            if (::close(fd) != 0) {
+                SSL_LOG_WARN("[socket] [move-close]", "fd={} errno={}", fd, errno);
+            }
+        }
         m_controller = std::move(other.m_controller);
         m_ctx = other.m_ctx;
         m_engine = std::move(other.m_engine);

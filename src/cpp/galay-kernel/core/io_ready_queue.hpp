@@ -278,6 +278,11 @@ struct IOReadyQueue {
      * @return 实际拉取并转移到本地队列的任务数量
      */
     size_t drain_injected() {
+        const bool injected_pending = injected_outstanding.load(std::memory_order_acquire) != 0;
+        const bool resume_pending = has_pending_resume();
+        if (!injected_pending && !resume_pending) {
+            return 0;
+        }
         if (ready_inject_buffer.empty()) {
             return 0;
         }
@@ -285,7 +290,6 @@ struct IOReadyQueue {
         if (remaining == 0) {
             return 0;
         }
-        const bool resume_pending = has_pending_resume();
         size_t normal_capacity = remaining;
         if (resume_pending) {
             if (remaining > 1) {
@@ -294,12 +298,14 @@ struct IOReadyQueue {
                 normal_capacity = 0;
             }
         }
-        const size_t target =
-            std::min(normal_capacity, ready_inject_buffer.size());
-        const size_t count =
-            ready_inject_queue.try_dequeue_bulk(ready_inject_buffer.data(), target);
-        if (count > 0) {
-            injected_outstanding.fetch_sub(count, std::memory_order_acq_rel);
+        size_t count = 0;
+        if (injected_pending && normal_capacity > 0) {
+            const size_t target =
+                std::min(normal_capacity, ready_inject_buffer.size());
+            count = ready_inject_queue.try_dequeue_bulk(ready_inject_buffer.data(), target);
+            if (count > 0) {
+                injected_outstanding.fetch_sub(count, std::memory_order_acq_rel);
+            }
         }
         // local_ring 为原生 FIFO，按出队顺序直接入队，无需逆序搬运。
         for (size_t i = 0; i < count; ++i) {

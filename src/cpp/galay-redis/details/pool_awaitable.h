@@ -47,7 +47,7 @@ namespace galay::redis
         PoolAcquireAwaitable(PoolAcquireAwaitable&&) noexcept = default;
         PoolAcquireAwaitable& operator=(PoolAcquireAwaitable&&) noexcept = default;
 
-        bool await_ready() const noexcept { return false; }
+        bool await_ready() noexcept;
         template <typename Promise>
         requires requires(const Promise& promise) {
             { promise.task_ref_view() } -> std::same_as<const galay::kernel::TaskRef&>;
@@ -141,7 +141,7 @@ namespace galay::redis
         RedissPoolAcquireAwaitable(RedissPoolAcquireAwaitable&&) noexcept = default;
         RedissPoolAcquireAwaitable& operator=(RedissPoolAcquireAwaitable&&) noexcept = default;
 
-        bool await_ready() const noexcept { return false; }
+        bool await_ready() noexcept;
         template <typename Promise>
         requires requires(const Promise& promise) {
             { promise.task_ref_view() } -> std::same_as<const galay::kernel::TaskRef&>;

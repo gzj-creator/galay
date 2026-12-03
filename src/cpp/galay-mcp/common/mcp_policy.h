@@ -74,6 +74,43 @@ struct McpHttpAuthPolicy {
     Mode mode = Mode::Disabled; ///< 默认关闭认证，保持向后兼容
 
     bool enabled() const noexcept { return mode != Mode::Disabled; }
+
+    /**
+     * @brief 校验 HTTP Authorization 头是否满足当前认证策略
+     * @param authorization_header 请求中的 Authorization 头值（缺失时为空视图）
+     * @return 校验通过返回 void，失败返回 McpErrorCode::Unauthorized 错误
+     */
+    std::expected<void, McpError> validate(std::string_view authorization_header) const {
+        if (mode == Mode::Disabled) {
+            return {};
+        }
+        if (mode == Mode::BearerToken) {
+            constexpr std::string_view kPrefix = "Bearer ";
+            if (authorization_header.size() <= kPrefix.size() ||
+                authorization_header.substr(0, kPrefix.size()) != kPrefix) {
+                return std::unexpected(McpError(McpErrorCode::Unauthorized, "Unauthorized"));
+            }
+            const std::string_view token = authorization_header.substr(kPrefix.size());
+            if (bearer_token.empty() || token.size() != bearer_token.size()) {
+                return std::unexpected(McpError(McpErrorCode::Unauthorized, "Unauthorized"));
+            }
+            unsigned char diff = 0;
+            for (std::size_t i = 0; i < token.size(); ++i) {
+                diff |= static_cast<unsigned char>(token[i] ^ bearer_token[i]);
+            }
+            if (diff != 0) {
+                return std::unexpected(McpError(McpErrorCode::Unauthorized, "Unauthorized"));
+            }
+            return {};
+        }
+        if (mode == Mode::Callback) {
+            if (!validator) {
+                return std::unexpected(McpError(McpErrorCode::Unauthorized, "Unauthorized"));
+            }
+            return validator(authorization_header);
+        }
+        return std::unexpected(McpError(McpErrorCode::Unauthorized, "Unauthorized"));
+    }
 };
 
 /**

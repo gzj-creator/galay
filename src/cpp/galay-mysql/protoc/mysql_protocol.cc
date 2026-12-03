@@ -1,5 +1,7 @@
 #include "mysql_protocol.h"
 #include <cstring>
+#include <cstdio>
+#include <charconv>
 #include <algorithm>
 #include <concepts>
 #include <limits>
@@ -504,6 +506,206 @@ MysqlParser::parse_text_row_view(const char* data, size_t len, size_t column_cou
             if (!val) return std::unexpected(val.error());
             row.push_back(val.value());
             pos += consumed;
+        }
+    }
+
+    return row;
+}
+
+std::expected<std::vector<std::optional<std::string>>, ParseError>
+MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<MysqlField>& fields)
+{
+    const size_t column_count = fields.size();
+    const size_t null_bitmap_len = (column_count + 7 + 2) / 8;
+    if (len < 1 + null_bitmap_len) {
+        return std::unexpected(ParseError::Incomplete);
+    }
+    if (static_cast<uint8_t>(data[0]) != 0x00) {
+        return std::unexpected(ParseError::InvalidFormat);
+    }
+
+    const auto* null_bitmap = reinterpret_cast<const uint8_t*>(data + 1);
+    size_t pos = 1 + null_bitmap_len;
+
+    std::vector<std::optional<std::string>> row;
+    row.reserve(column_count);
+
+    auto format_float = [](auto value) -> std::string {
+        char buf[64];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+        if (ec == std::errc{}) {
+            return std::string(buf, static_cast<size_t>(ptr - buf));
+        }
+        return std::to_string(value);
+    };
+
+    for (size_t i = 0; i < column_count; ++i) {
+        const size_t bit_index = i + 2;
+        if ((null_bitmap[bit_index >> 3] & (1u << (bit_index & 7))) != 0) {
+            row.push_back(std::nullopt);
+            continue;
+        }
+
+        const MysqlFieldType type = fields[i].type();
+        const bool is_unsigned = (fields[i].flags() & UNSIGNED_FLAG) != 0;
+
+        switch (type) {
+        case MysqlFieldType::NULL_TYPE:
+            row.push_back(std::nullopt);
+            break;
+
+        case MysqlFieldType::TINY: {
+            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            const uint8_t raw = static_cast<uint8_t>(data[pos++]);
+            if (is_unsigned) {
+                row.emplace_back(std::to_string(static_cast<unsigned int>(raw)));
+            } else {
+                row.emplace_back(std::to_string(static_cast<int>(static_cast<int8_t>(raw))));
+            }
+            break;
+        }
+
+        case MysqlFieldType::SHORT:
+        case MysqlFieldType::YEAR: {
+            if (pos + 2 > len) return std::unexpected(ParseError::Incomplete);
+            const uint16_t raw = read_uint16(data + pos);
+            pos += 2;
+            if (is_unsigned || type == MysqlFieldType::YEAR) {
+                row.emplace_back(std::to_string(raw));
+            } else {
+                row.emplace_back(std::to_string(static_cast<int16_t>(raw)));
+            }
+            break;
+        }
+
+        case MysqlFieldType::LONG:
+        case MysqlFieldType::INT24: {
+            if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+            const uint32_t raw = read_uint32(data + pos);
+            pos += 4;
+            if (is_unsigned) {
+                row.emplace_back(std::to_string(raw));
+            } else {
+                row.emplace_back(std::to_string(static_cast<int32_t>(raw)));
+            }
+            break;
+        }
+
+        case MysqlFieldType::LONGLONG: {
+            if (pos + 8 > len) return std::unexpected(ParseError::Incomplete);
+            const uint64_t raw = read_uint64(data + pos);
+            pos += 8;
+            if (is_unsigned) {
+                row.emplace_back(std::to_string(raw));
+            } else {
+                row.emplace_back(std::to_string(static_cast<int64_t>(raw)));
+            }
+            break;
+        }
+
+        case MysqlFieldType::FLOAT: {
+            if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+            const uint32_t bits = read_uint32(data + pos);
+            pos += 4;
+            float val = 0.0f;
+            std::memcpy(&val, &bits, sizeof(val));
+            row.emplace_back(format_float(val));
+            break;
+        }
+
+        case MysqlFieldType::DOUBLE: {
+            if (pos + 8 > len) return std::unexpected(ParseError::Incomplete);
+            const uint64_t bits = read_uint64(data + pos);
+            pos += 8;
+            double val = 0.0;
+            std::memcpy(&val, &bits, sizeof(val));
+            row.emplace_back(format_float(val));
+            break;
+        }
+
+        case MysqlFieldType::DATE:
+        case MysqlFieldType::DATETIME:
+        case MysqlFieldType::TIMESTAMP: {
+            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            const uint8_t dlen = static_cast<uint8_t>(data[pos++]);
+            if (pos + dlen > len) return std::unexpected(ParseError::Incomplete);
+            char buf[64];
+            int n = 0;
+            if (dlen == 0) {
+                n = std::snprintf(buf, sizeof(buf),
+                    type == MysqlFieldType::DATE ? "0000-00-00" : "0000-00-00 00:00:00");
+            } else if (dlen >= 4) {
+                const uint16_t year = read_uint16(data + pos);
+                const uint8_t month = static_cast<uint8_t>(data[pos + 2]);
+                const uint8_t day = static_cast<uint8_t>(data[pos + 3]);
+                if (dlen >= 11) {
+                    const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
+                    const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
+                    const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
+                    const uint32_t micro = read_uint32(data + pos + 7);
+                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u.%06u",
+                                      year, month, day, hour, minute, second, micro);
+                } else if (dlen >= 7) {
+                    const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
+                    const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
+                    const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
+                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
+                                      year, month, day, hour, minute, second);
+                } else {
+                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u", year, month, day);
+                }
+            } else {
+                return std::unexpected(ParseError::InvalidFormat);
+            }
+            pos += dlen;
+            row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
+            break;
+        }
+
+        case MysqlFieldType::TIME: {
+            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            const uint8_t tlen = static_cast<uint8_t>(data[pos++]);
+            if (pos + tlen > len) return std::unexpected(ParseError::Incomplete);
+            char buf[64];
+            int n = 0;
+            if (tlen == 0) {
+                n = std::snprintf(buf, sizeof(buf), "00:00:00");
+            } else if (tlen >= 8) {
+                const bool negative = static_cast<uint8_t>(data[pos]) != 0;
+                const uint32_t days = read_uint32(data + pos + 1);
+                const uint8_t hour = static_cast<uint8_t>(data[pos + 5]);
+                const uint8_t minute = static_cast<uint8_t>(data[pos + 6]);
+                const uint8_t second = static_cast<uint8_t>(data[pos + 7]);
+                const uint64_t total_hours = static_cast<uint64_t>(days) * 24ULL + hour;
+                if (tlen >= 12) {
+                    const uint32_t micro = read_uint32(data + pos + 8);
+                    n = std::snprintf(buf, sizeof(buf), "%s%02llu:%02u:%02u.%06u",
+                                      negative ? "-" : "",
+                                      static_cast<unsigned long long>(total_hours),
+                                      minute, second, micro);
+                } else {
+                    n = std::snprintf(buf, sizeof(buf), "%s%02llu:%02u:%02u",
+                                      negative ? "-" : "",
+                                      static_cast<unsigned long long>(total_hours),
+                                      minute, second);
+                }
+            } else {
+                return std::unexpected(ParseError::InvalidFormat);
+            }
+            pos += tlen;
+            row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
+            break;
+        }
+
+        default: {
+            size_t consumed = 0;
+            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
+            if (!val) return std::unexpected(val.error());
+            const std::string_view view = val.value();
+            row.emplace_back(std::string(view.data(), view.size()));
+            pos += consumed;
+            break;
+        }
         }
     }
 

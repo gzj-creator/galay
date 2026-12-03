@@ -252,7 +252,6 @@ void Runtime::apply_affinity_config()
             m_io_schedulers[i]->set_affinity(cpu % cpuCount);
             ++cpu;
         }
-        cpu = 0;
         for (size_t i = 0; i < affinity.seq_parallel_count && i < m_parallel_schedulers.size(); ++i) {
             m_parallel_schedulers[i]->set_affinity(cpu % cpuCount);
             ++cpu;

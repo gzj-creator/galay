@@ -58,6 +58,14 @@ public:
     SpanGuard& operator=(SpanGuard&& other) noexcept;
 
     /**
+     * @brief 获取被守卫的 Span（可变引用，支持写入属性、事件与状态）
+     * @return Span 的可变引用
+     */
+    [[nodiscard]] Span& span() noexcept {
+        return m_span;
+    }
+
+    /**
      * @brief 获取被守卫的 Span
      * @return Span 的常量引用
      */

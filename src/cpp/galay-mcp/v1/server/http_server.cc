@@ -146,7 +146,17 @@ void McpHttpServer::start() {
                 const std::string& requestBody = req.body_str();
                 std::string responseJson;
                 ++keepAliveRequests;
-                if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
+                if (serverPtr->m_policy.http_auth.enabled()) {
+                    const std::string auth_header = req.header().header_pairs().get_value("Authorization");
+                    auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
+                    if (!auth_result) {
+                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                                      auth_result.error().message(), "");
+                    }
+                }
+                if (!responseJson.empty()) {
+                    // 鉴权失败，直接返回错误响应
+                } else if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
                     responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                   "Keep-alive request limit exceeded", "");
                 } else if (requestBody.size() > serverPtr->m_policy.transport.max_http_body_bytes) {
@@ -196,7 +206,17 @@ void McpHttpServer::start() {
 
                 std::string responseJson;
                 ++keepAliveRequests;
-                if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
+                if (serverPtr->m_policy.http_auth.enabled()) {
+                    const std::string auth_header = nextReq.header().header_pairs().get_value("Authorization");
+                    auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
+                    if (!auth_result) {
+                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                                      auth_result.error().message(), "");
+                    }
+                }
+                if (!responseJson.empty()) {
+                    // 鉴权失败，直接返回错误响应
+                } else if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
                     responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                   "Keep-alive request limit exceeded", "");
                 } else if (requestBody.size() > serverPtr->m_policy.transport.max_http_body_bytes) {

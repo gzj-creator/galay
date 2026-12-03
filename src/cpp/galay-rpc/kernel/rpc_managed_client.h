@@ -17,9 +17,12 @@
 #include "rpc_connection_pool.h"
 #include "rpc_policy.h"
 #include "../protoc/rpc_error.h"
+#include "../../galay-kernel/core/runtime.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -91,6 +94,10 @@ public:
         , m_pool(m_config.pool)
         , m_governance(m_config.governance)
     {
+    }
+
+    ~RpcManagedClientImpl() {
+        drain_pooled_clients_detached();
     }
 
     RpcManagedClientImpl(const RpcManagedClientImpl&) = delete;
@@ -226,15 +233,52 @@ public:
         return call(service, method, nullptr, 0, options);
     }
 
-    /// @brief 关闭连接池并唤醒等待者
+    /// @brief 关闭连接池并唤醒等待者；若在运行时上下文中，异步排空并关闭已缓存的复用连接
     /// @return 成功时返回空值，失败时返回 RpcError 错误
     std::expected<void, RpcError> shutdown() {
-        return m_pool.shutdown();
+        auto pool_result = m_pool.shutdown();
+        drain_pooled_clients_detached();
+        return pool_result;
+    }
+
+    /// @brief 异步关闭连接池并等待所有缓存的 RpcClient 连接关闭完成
+    /// @return 成功时返回空值，失败时返回首个关闭错误
+    Task<std::expected<void, RpcError>> close_async() {
+        auto pool_result = m_pool.shutdown();
+        auto clients = std::move(m_clients);
+        m_clients.clear();
+
+        std::optional<RpcError> first_error;
+        if (!pool_result.has_value()) {
+            first_error = pool_result.error();
+        }
+        for (auto& [lease_id, client] : clients) {
+            if (!client) {
+                continue;
+            }
+            auto close_result = co_await client->close();
+            if (!close_result.has_value()) {
+                if (!first_error.has_value()) {
+                    first_error.emplace(RpcErrorCode::INTERNAL_ERROR, close_result.error().message());
+                }
+            } else if (!close_result->has_value() && close_result->error().code() != kClosed) {
+                if (!first_error.has_value()) {
+                    first_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::CONNECTION_CLOSED));
+                }
+            }
+        }
+        if (first_error.has_value()) {
+            co_return std::unexpected(std::move(*first_error));
+        }
+        co_return std::expected<void, RpcError>{};
     }
 
     /// @brief 暴露连接池统计，供测试和诊断使用
     /// @return const RpcConnectionPool& 只读引用
     const RpcConnectionPool& pool() const { return m_pool; }
+
+    /// @brief 当前缓存的活跃连接数量（用于测试和诊断）
+    size_t pooled_client_count() const noexcept { return m_clients.size(); }
 
 private:
     struct ServiceSnapshot {
@@ -347,44 +391,76 @@ private:
             co_return RpcManagedCallResult(std::unexpected(acquire_result->error()));
         }
         auto lease = std::move(acquire_result->value());
+        const uint64_t lease_id = lease.id();
 
-        RpcClient client(m_config.client);
-        auto connect_result = co_await client.connect(endpoint.host, endpoint.port);
-        if (!connect_result.has_value()) {
-            lease.mark_broken();
-            mark_endpoint_unavailable(endpoint);
-            RpcError primary_error(RpcErrorCode::INTERNAL_ERROR, connect_result.error().message());
-            auto release_result = m_pool.release(std::move(lease));
-            if (!release_result.has_value()) {
-                co_return RpcManagedCallResult(std::unexpected(
-                    combine_cleanup_error(primary_error, release_result.error())));
+        std::shared_ptr<RpcClient> client;
+        if (auto it = m_clients.find(lease_id); it != m_clients.end() && it->second && it->second->is_connected()) {
+            client = it->second;
+        } else {
+            if (it != m_clients.end()) {
+                auto stale_client = std::move(it->second);
+                m_clients.erase(it);
+                if (stale_client) {
+                    auto stale_close = co_await stale_client->close();
+                    if (!stale_close.has_value() ||
+                        (!stale_close->has_value() && stale_close->error().code() != kClosed)) {
+                        RPC_LOG_WARN("[managed-client] [stale-close-failed]", "lease_id={}", lease_id);
+                    }
+                }
             }
-            co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
-        }
-        if (!connect_result->has_value()) {
-            lease.mark_broken();
-            mark_endpoint_unavailable(endpoint);
-            auto primary_error = RpcError::from(connect_result->error(), RpcErrorCode::UNAVAILABLE);
-            auto release_result = m_pool.release(std::move(lease));
-            if (!release_result.has_value()) {
-                co_return RpcManagedCallResult(std::unexpected(
-                    combine_cleanup_error(primary_error, release_result.error())));
+            client = std::make_shared<RpcClient>(m_config.client);
+            auto connect_result = co_await client->connect(endpoint.host, endpoint.port);
+            if (!connect_result.has_value()) {
+                lease.mark_broken();
+                mark_endpoint_unavailable(endpoint);
+                RpcError primary_error(RpcErrorCode::INTERNAL_ERROR, connect_result.error().message());
+                auto release_result = m_pool.release(std::move(lease));
+                if (!release_result.has_value()) {
+                    co_return RpcManagedCallResult(std::unexpected(
+                        combine_cleanup_error(primary_error, release_result.error())));
+                }
+                co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
             }
-            co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
+            if (!connect_result->has_value()) {
+                lease.mark_broken();
+                mark_endpoint_unavailable(endpoint);
+                auto primary_error = RpcError::from(connect_result->error(), RpcErrorCode::UNAVAILABLE);
+                auto release_result = m_pool.release(std::move(lease));
+                if (!release_result.has_value()) {
+                    co_return RpcManagedCallResult(std::unexpected(
+                        combine_cleanup_error(primary_error, release_result.error())));
+                }
+                co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
+            }
+            m_clients.emplace(lease_id, client);
         }
 
-        auto call_result = co_await client.call(service, method, payload, payload_len, options);
-        auto close_result = co_await client.close();
-        std::optional<RpcError> close_error;
-        if (!close_result.has_value()) {
-            close_error.emplace(RpcErrorCode::INTERNAL_ERROR, close_result.error().message());
-        } else if (!close_result->has_value()) {
-            close_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::CONNECTION_CLOSED));
-        }
-        if (!call_result.has_value()) {
+        auto call_result = co_await client->call(service, method, payload, payload_len, options);
+        const bool broken_call =
+            !call_result.has_value() ||
+            (!call_result->has_value() &&
+             (call_result->error().code() == RpcErrorCode::CONNECTION_CLOSED ||
+              call_result->error().code() == RpcErrorCode::UNAVAILABLE)) ||
+            !client->is_connected();
+
+        if (broken_call) {
+            m_clients.erase(lease_id);
+            auto close_result = co_await client->close();
+            std::optional<RpcError> close_error;
+            if (!close_result.has_value()) {
+                close_error.emplace(RpcErrorCode::INTERNAL_ERROR, close_result.error().message());
+            } else if (!close_result->has_value() && close_result->error().code() != kClosed) {
+                close_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::CONNECTION_CLOSED));
+            }
+
             lease.mark_broken();
             mark_endpoint_unavailable(endpoint);
-            RpcError primary_error(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule managed RPC call");
+
+            RpcError primary_error = !call_result.has_value()
+                ? RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule managed RPC call")
+                : (call_result->has_value()
+                       ? RpcError(RpcErrorCode::CONNECTION_CLOSED, "Pooled RPC client disconnected")
+                       : call_result->error());
             if (close_error.has_value()) {
                 primary_error = combine_cleanup_error(primary_error, *close_error);
             }
@@ -395,28 +471,7 @@ private:
             co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
         }
 
-        if (close_error.has_value()) {
-            lease.mark_broken();
-            mark_endpoint_unavailable(endpoint);
-            RpcError primary_error = call_result->has_value()
-                ? *close_error
-                : combine_cleanup_error(call_result->error(), *close_error);
-            auto release_result = m_pool.release(std::move(lease));
-            if (!release_result.has_value()) {
-                co_return RpcManagedCallResult(std::unexpected(
-                    combine_cleanup_error(primary_error, release_result.error())));
-            }
-            co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
-        }
-
-        if (!call_result->has_value() &&
-            (call_result->error().code() == RpcErrorCode::CONNECTION_CLOSED ||
-             call_result->error().code() == RpcErrorCode::UNAVAILABLE)) {
-            lease.mark_broken();
-            mark_endpoint_unavailable(endpoint);
-        } else {
-            mark_endpoint_available(endpoint);
-        }
+        mark_endpoint_available(endpoint);
 
         auto release_result = m_pool.release(std::move(lease));
         if (!release_result.has_value()) {
@@ -430,6 +485,42 @@ private:
                              release_result.error().to_string())));
         }
         co_return std::move(call_result.value());
+    }
+
+    static Task<void> close_client_detached(std::shared_ptr<RpcClient> client) {
+        if (!client) {
+            co_return;
+        }
+        auto close_result = co_await client->close();
+        if (!close_result.has_value()) {
+            RPC_LOG_WARN("[managed-client] [shutdown-close-schedule-failed]",
+                         "msg={}", close_result.error().message());
+        } else if (!close_result->has_value() && close_result->error().code() != kClosed) {
+            RPC_LOG_WARN("[managed-client] [shutdown-close-io-failed]",
+                         "msg={}", close_result->error().message());
+        }
+        co_return;
+    }
+
+    void drain_pooled_clients_detached() {
+        if (m_clients.empty()) {
+            return;
+        }
+        auto clients = std::move(m_clients);
+        m_clients.clear();
+        auto runtime = RuntimeHandle::try_current();
+        if (!runtime.has_value()) {
+            return;
+        }
+        for (auto& [lease_id, client] : clients) {
+            if (!client) {
+                continue;
+            }
+            auto scheduled = runtime->spawn_io(close_client_detached(std::move(client)));
+            if (!scheduled.has_value()) {
+                RPC_LOG_WARN("[managed-client] [shutdown-spawn-failed]", "lease_id={}", lease_id);
+            }
+        }
     }
 
     std::expected<ServiceSnapshot*, RpcError> ensure_snapshot(const std::string& service) {
@@ -450,6 +541,7 @@ private:
     RpcGovernanceController m_governance;
     std::unordered_map<std::string, ServiceSnapshot> m_services;
     std::unordered_set<std::string> m_unavailable_endpoints;
+    std::unordered_map<uint64_t, std::shared_ptr<RpcClient>> m_clients;
 };
 
 using RpcManagedClient = RpcManagedClientImpl<RpcStaticDiscovery>;

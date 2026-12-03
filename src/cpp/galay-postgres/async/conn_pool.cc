@@ -200,13 +200,17 @@ void PostgresConnectionPool::release(AsyncPostgresClient<>* client)
 
     if (client->is_closed() || client->transaction_status() != 'I') {
         recycle_disconnected(client);
-        (void)fail_one_waiter();
+        if (!wake_one_waiter()) {
+            (void)fail_one_waiter();
+        }
         return;
     }
 
     if (!m_idle_clients.enqueue(client)) {
         recycle_disconnected(client);
-        (void)fail_one_waiter();
+        if (!wake_one_waiter()) {
+            (void)fail_one_waiter();
+        }
         return;
     }
     m_idle_connections.fetch_add(1, std::memory_order_acq_rel);

@@ -61,8 +61,11 @@ struct MysqlPoolAwaitableTraits
         return waiter.client.load(std::memory_order_acquire);
     }
 
-    /** @brief MySQL 直接复用失败建连的客户端槽位，无需额外回收到队列。 */
-    static void on_connect_failure(Pool&, Client*) noexcept {}
+    /** @brief MySQL 建连失败时把客户端槽位放回可重建队列，避免池槽位永久泄漏。 */
+    static void on_connect_failure(Pool& pool, Client* client)
+    {
+        pool.recycle_disconnected(client);
+    }
 
     /**
      * @brief 把公共错误分类转换为 MySQL 错误。

@@ -16,6 +16,7 @@
 #include "mysql_packet.h"
 #include "mysql_auth.h"
 #include "../base/mysql_config.h"
+#include "../base/mysql_value.h"
 #include <string>
 #include <string_view>
 #include <span>
@@ -201,6 +202,16 @@ public:
      */
     std::expected<std::vector<std::optional<std::string_view>>, ParseError>
     parse_text_row_view(const char* data, size_t len, size_t column_count);
+
+    /**
+     * @brief 解析预处理语句二进制协议行数据（COM_STMT_EXECUTE Binary Protocol Resultset Row）
+     * @param data payload数据（不含包头，首字节必须为 0x00）
+     * @param len payload长度
+     * @param fields 结果集列定义，用于按列类型与无符号标志解码二进制值
+     * @return 一行数据（每列转为文本表示，NULL用nullopt表示）
+     */
+    std::expected<std::vector<std::optional<std::string>>, ParseError>
+    parse_binary_row(const char* data, size_t len, const std::vector<MysqlField>& fields);
 
     /**
      * @brief 解析COM_STMT_PREPARE响应的OK部分

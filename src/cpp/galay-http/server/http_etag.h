@@ -222,6 +222,11 @@ public:
      */
     static std::string format_http_date(std::time_t time)
     {
+        thread_local std::time_t cached_time = static_cast<std::time_t>(-1);
+        thread_local std::string cached_date;
+        if (time == cached_time && !cached_date.empty()) {
+            return cached_date;
+        }
         char buffer[128];
         std::tm tm;
 #ifdef _WIN32
@@ -229,8 +234,10 @@ public:
 #else
         gmtime_r(&time, &tm);
 #endif
-        strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &tm);
-        return std::string(buffer);
+        const size_t n = strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &tm);
+        cached_time = time;
+        cached_date.assign(buffer, n);
+        return cached_date;
     }
 
 private:

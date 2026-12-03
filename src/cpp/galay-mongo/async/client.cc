@@ -743,7 +743,10 @@ struct AsyncMongoClientInternals
     static Task<std::expected<void, MongoError>> connect_socket(AsyncMongoClient& client,
                                                                const MongoConfig& config)
     {
-        client.m_socket.option().handle_non_block();
+        auto non_block_result = client.m_socket.option().handle_non_block();
+        if (!non_block_result.has_value()) {
+            co_return std::unexpected(map_io_error(non_block_result.error(), MONGO_ERROR_CONNECTION));
+        }
 
         galay::kernel::Host host(galay::kernel::IPType::IPV4, config.host, config.port);
         auto connect_result = co_await client.m_socket.connect(host);

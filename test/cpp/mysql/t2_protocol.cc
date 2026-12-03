@@ -498,6 +498,37 @@ void test_auth_switch_request_parse()
     std::cout << "  PASSED" << std::endl;
 }
 
+void test_binary_row_parse()
+{
+    std::cout << "Testing binary row parse..." << std::endl;
+
+    MysqlParser parser;
+    std::vector<galay::mysql::MysqlField> fields;
+    fields.emplace_back("id", galay::mysql::MysqlFieldType::LONG, 0, 11, 0);
+    fields.emplace_back("name", galay::mysql::MysqlFieldType::VAR_STRING, 0, 255, 0);
+    fields.emplace_back("note", galay::mysql::MysqlFieldType::VAR_STRING, 0, 255, 0);
+    fields.emplace_back("big", galay::mysql::MysqlFieldType::LONGLONG, galay::mysql::UNSIGNED_FLAG, 20, 0);
+
+    // 4 columns -> null_bitmap_len = (4 + 7 + 2) / 8 = 1 byte
+    // Column 2 (index 2, bit 2+2=4 -> 0x10) is NULL
+    std::string payload;
+    payload.push_back(static_cast<char>(0x00)); // binary row header
+    payload.push_back(static_cast<char>(0x10)); // col 2 is NULL
+    write_uint32(payload, static_cast<uint32_t>(-42));
+    write_len_enc_string(payload, "alice");
+    write_uint64(payload, 18446744073709551615ULL);
+
+    auto row = parser.parse_binary_row(payload.data(), payload.size(), fields);
+    assert(row.has_value());
+    assert(row->size() == 4);
+    assert((*row)[0].has_value() && *(*row)[0] == "-42");
+    assert((*row)[1].has_value() && *(*row)[1] == "alice");
+    assert(!(*row)[2].has_value());
+    assert((*row)[3].has_value() && *(*row)[3] == "18446744073709551615");
+
+    std::cout << "  PASSED" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== T1: MySQL Protocol Tests ===" << std::endl;
@@ -517,6 +548,7 @@ int main()
     test_ok_packet_parse();
     test_err_packet_parse();
     test_auth_switch_request_parse();
+    test_binary_row_parse();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;

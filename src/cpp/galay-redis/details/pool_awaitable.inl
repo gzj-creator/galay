@@ -18,8 +18,26 @@
 
     PoolAcquireAwaitable::PoolAcquireAwaitable(RedisConnectionPool& pool)
         : m_pool(&pool)
-        , m_start_time(std::chrono::steady_clock::now())
     {
+    }
+
+    bool PoolAcquireAwaitable::await_ready() noexcept
+    {
+        if (m_state != State::Invalid) {
+            return m_state == State::Ready;
+        }
+        if (m_pool == nullptr || !m_pool->m_is_initialized.load(std::memory_order_acquire) ||
+            m_pool->m_is_shutting_down.load(std::memory_order_acquire)) {
+            return false;
+        }
+        m_connection = m_pool->try_acquire_available();
+        if (m_connection) {
+            increment_counter(m_pool->m_total_acquired);
+            increment_counter(m_pool->m_active_connections);
+            m_state = State::Ready;
+            return true;
+        }
+        return false;
     }
 
     PoolAcquireAwaitable::SuspendAction
@@ -232,8 +250,26 @@
 
     RedissPoolAcquireAwaitable::RedissPoolAcquireAwaitable(RedissConnectionPool& pool)
         : m_pool(&pool)
-        , m_start_time(std::chrono::steady_clock::now())
     {
+    }
+
+    bool RedissPoolAcquireAwaitable::await_ready() noexcept
+    {
+        if (m_state != State::Invalid) {
+            return m_state == State::Ready;
+        }
+        if (m_pool == nullptr || !m_pool->m_is_initialized.load(std::memory_order_acquire) ||
+            m_pool->m_is_shutting_down.load(std::memory_order_acquire)) {
+            return false;
+        }
+        m_connection = m_pool->try_acquire_available();
+        if (m_connection) {
+            increment_counter(m_pool->m_total_acquired);
+            increment_counter(m_pool->m_active_connections);
+            m_state = State::Ready;
+            return true;
+        }
+        return false;
     }
 
     RedissPoolAcquireAwaitable::SuspendAction

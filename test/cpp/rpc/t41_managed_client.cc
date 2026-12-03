@@ -136,6 +136,19 @@ Task<void> run_managed_checks(uint16_t port, TestState* state)
         co_return;
     }
 
+    if (client.pooled_client_count() != 1) {
+        fail(state, "managed client did not retain pooled connection after first call");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
+    auto reused_result = co_await client.call("ManagedService", "echo", "managed-reused");
+    if (!payload_equals(reused_result, "managed-reused") || client.pooled_client_count() != 1) {
+        fail(state, "managed client failed to reuse pooled connection on second call");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
     RpcClient direct;
     auto connect_result = co_await direct.connect("127.0.0.1", port);
     if (!connect_result.has_value()) {

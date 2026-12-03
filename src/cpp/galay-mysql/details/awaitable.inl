@@ -1535,13 +1535,13 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
                 return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
             }
 
-            auto row = m_state.client->parser().parse_text_row(
+            auto row = m_state.client->parser().parse_binary_row(
                 pkt->payload,
                 pkt->payload_len,
-                m_state.column_count);
+                m_state.result_set.fields());
             m_state.client->ring_buffer().consume(consumed);
             if (!row) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse row failed"));
+                return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Parse binary row failed"));
             }
             m_state.result_set.add_row(MysqlRow(std::move(row.value())));
             continue;

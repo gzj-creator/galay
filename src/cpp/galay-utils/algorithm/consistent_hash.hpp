@@ -188,37 +188,6 @@ class ConsistentHash {
     struct RingSnapshot {
         std::map<uint32_t, std::shared_ptr<PhysicalNode>> ring;
         std::unordered_map<std::string, std::shared_ptr<PhysicalNode>> nodes;
-        RingSnapshot* next_retired = nullptr;
-    };
-
-    class SnapshotGuard {
-    public:
-        explicit SnapshotGuard(const ConsistentHash& owner)
-            : m_owner(owner)
-        {
-            const size_t previous = m_owner.m_readers.fetch_add(1, std::memory_order_acquire);
-            if (previous == std::numeric_limits<size_t>::max()) {
-                m_owner.m_readers.store(previous, std::memory_order_release);
-            }
-            m_snapshot = m_owner.m_state.load(std::memory_order_acquire);
-        }
-
-        ~SnapshotGuard()
-        {
-            const size_t previous = m_owner.m_readers.fetch_sub(1, std::memory_order_release);
-            if (previous == 0) {
-                m_owner.m_readers.store(0, std::memory_order_release);
-            }
-        }
-
-        SnapshotGuard(const SnapshotGuard&) = delete;
-        SnapshotGuard& operator=(const SnapshotGuard&) = delete;
-
-        const RingSnapshot* get() const { return m_snapshot; }
-
-    private:
-        const ConsistentHash& m_owner;
-        const RingSnapshot* m_snapshot;
     };
 
 public:
@@ -235,28 +204,11 @@ public:
         : m_virtualNodes(virtualNodes)
         , m_hash_func(hash_func ? std::move(hash_func) :
                      [](const std::string& key) { return MurmurHash3::hash32(key); })
-        , m_state(nullptr)
-        , m_retired(nullptr)
-        , m_readers(0)
+        , m_state(std::make_shared<const RingSnapshot>())
     {
-        auto initial = std::make_unique<RingSnapshot>();
-        m_state.store(initial.release(), std::memory_order_release);
     }
 
-    /**
-     * @brief 释放由 copy-on-write 发布过的所有快照。
-     * @note 析构要求外部已停止并发访问该对象；这与对象生命周期的一般规则一致。
-     */
-    ~ConsistentHash() {
-        delete m_state.exchange(nullptr, std::memory_order_acq_rel);
-
-        RingSnapshot* snapshot = m_retired.exchange(nullptr, std::memory_order_acq_rel);
-        while (snapshot != nullptr) {
-            RingSnapshot* next = snapshot->next_retired;
-            delete snapshot;
-            snapshot = next;
-        }
-    }
+    ~ConsistentHash() = default;
 
     ConsistentHash(const ConsistentHash&) = delete;
     ConsistentHash& operator=(const ConsistentHash&) = delete;
@@ -270,35 +222,27 @@ public:
      */
     void add_node(const NodeConfig& config) {
         auto node = std::make_shared<PhysicalNode>(config);
-        const RingSnapshot* retired = nullptr;
-        {
-            SnapshotGuard guard(*this);
-            const RingSnapshot* current = guard.get();
-            while (true) {
-                RingSnapshot* next = clone_snapshot(*current);
-                next->nodes[config.id] = node;
+        auto current = m_state.load(std::memory_order_acquire);
+        while (true) {
+            auto next = clone_snapshot(*current);
+            next->nodes[config.id] = node;
 
-                size_t vnodes = m_virtualNodes * config.weight;
-                for (size_t i = 0; i < vnodes; ++i) {
-                    std::string virtualKey = config.id + "#" + std::to_string(i);
-                    uint32_t hash = m_hash_func(virtualKey);
-                    next->ring[hash] = node;
-                }
+            size_t vnodes = m_virtualNodes * config.weight;
+            for (size_t i = 0; i < vnodes; ++i) {
+                std::string virtualKey = config.id + "#" + std::to_string(i);
+                uint32_t hash = m_hash_func(virtualKey);
+                next->ring[hash] = node;
+            }
 
-                const RingSnapshot* expected = current;
-                if (m_state.compare_exchange_weak(
-                        expected,
-                        next,
-                        std::memory_order_release,
-                        std::memory_order_acquire)) {
-                    retired = current;
-                    break;
-                }
-                delete next;
-                current = expected;
+            std::shared_ptr<const RingSnapshot> published = std::move(next);
+            if (m_state.compare_exchange_weak(
+                    current,
+                    published,
+                    std::memory_order_release,
+                    std::memory_order_acquire)) {
+                break;
             }
         }
-        retire_snapshot(retired);
     }
 
     /**
@@ -307,48 +251,39 @@ public:
      * @return 无返回值
      */
     void remove_node(const std::string& nodeId) {
-        const RingSnapshot* retired = nullptr;
-        {
-            SnapshotGuard guard(*this);
-            const RingSnapshot* current = guard.get();
-            while (true) {
-                auto it = current->nodes.find(nodeId);
-                if (it == current->nodes.end()) {
-                    return;
-                }
+        auto current = m_state.load(std::memory_order_acquire);
+        while (true) {
+            auto it = current->nodes.find(nodeId);
+            if (it == current->nodes.end()) {
+                return;
+            }
 
-                RingSnapshot* next = clone_snapshot(*current);
-                const auto& config = it->second->config;
-                size_t vnodes = m_virtualNodes * config.weight;
+            auto next = clone_snapshot(*current);
+            const auto& config = it->second->config;
+            size_t vnodes = m_virtualNodes * config.weight;
 
-                for (size_t i = 0; i < vnodes; ++i) {
-                    std::string virtualKey = nodeId + "#" + std::to_string(i);
-                    uint32_t hash = m_hash_func(virtualKey);
-                    const size_t erased = next->ring.erase(hash);
-                    if (erased == 0) {
-                        continue;
-                    }
+            for (size_t i = 0; i < vnodes; ++i) {
+                std::string virtualKey = nodeId + "#" + std::to_string(i);
+                uint32_t hash = m_hash_func(virtualKey);
+                const size_t erased = next->ring.erase(hash);
+                if (erased == 0) {
+                    continue;
                 }
+            }
 
-                const size_t erased_node = next->nodes.erase(nodeId);
-                if (erased_node == 0) {
-                    delete next;
-                    return;
-                }
-                const RingSnapshot* expected = current;
-                if (m_state.compare_exchange_weak(
-                        expected,
-                        next,
-                        std::memory_order_release,
-                        std::memory_order_acquire)) {
-                    retired = current;
-                    break;
-                }
-                delete next;
-                current = expected;
+            const size_t erased_node = next->nodes.erase(nodeId);
+            if (erased_node == 0) {
+                return;
+            }
+            std::shared_ptr<const RingSnapshot> published = std::move(next);
+            if (m_state.compare_exchange_weak(
+                    current,
+                    published,
+                    std::memory_order_release,
+                    std::memory_order_acquire)) {
+                break;
             }
         }
-        retire_snapshot(retired);
     }
 
     /**
@@ -357,8 +292,7 @@ public:
      * @return 节点配置，环为空时返回 std::nullopt
      */
     std::optional<NodeConfig> get_node(const std::string& key) const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
 
         if (state->ring.empty()) {
             return std::nullopt;
@@ -382,8 +316,7 @@ public:
      * @return 健康的节点配置，未找到时返回 std::nullopt
      */
     std::optional<NodeConfig> get_healthy_node(const std::string& key, size_t maxRetries = 3) const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
 
         if (state->ring.empty()) {
             return std::nullopt;
@@ -415,8 +348,7 @@ public:
      * @return 节点配置列表
      */
     std::vector<NodeConfig> get_nodes(const std::string& key, size_t count) const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
 
         std::vector<NodeConfig> result;
         if (state->ring.empty() || count == 0) {
@@ -451,8 +383,7 @@ public:
     }
 
     void mark_unhealthy(const std::string& nodeId) {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.record_failure();
@@ -460,8 +391,7 @@ public:
     }
 
     void mark_healthy(const std::string& nodeId) {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.mark_healthy();
@@ -469,8 +399,7 @@ public:
     }
 
     std::vector<NodeConfig> get_all_nodes() const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         std::vector<NodeConfig> result;
         result.reserve(state->nodes.size());
         for (const auto& [id, node] : state->nodes) {
@@ -480,86 +409,35 @@ public:
     }
 
     size_t node_count() const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         return state->nodes.size();
     }
 
     size_t virtual_node_count() const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         return state->ring.size();
     }
 
     bool empty() const {
-        SnapshotGuard guard(*this);
-        const RingSnapshot* state = guard.get();
+        const auto state = m_state.load(std::memory_order_acquire);
         return state->nodes.empty();
     }
 
     void clear() {
-        const RingSnapshot* retired = nullptr;
-        {
-            SnapshotGuard guard(*this);
-            const RingSnapshot* current = guard.get();
-            while (true) {
-                auto empty = std::make_unique<RingSnapshot>();
-                RingSnapshot* next = empty.release();
-                const RingSnapshot* expected = current;
-                if (m_state.compare_exchange_weak(
-                        expected,
-                        next,
-                        std::memory_order_release,
-                        std::memory_order_acquire)) {
-                    retired = current;
-                    break;
-                }
-                delete next;
-                current = expected;
-            }
-        }
-        retire_snapshot(retired);
+        m_state.store(std::make_shared<const RingSnapshot>(), std::memory_order_release);
     }
 
 private:
-    RingSnapshot* clone_snapshot(const RingSnapshot& source) {
-        auto next = std::make_unique<RingSnapshot>();
+    std::shared_ptr<RingSnapshot> clone_snapshot(const RingSnapshot& source) {
+        auto next = std::make_shared<RingSnapshot>();
         next->ring = source.ring;
         next->nodes = source.nodes;
-        return next.release();
-    }
-
-    void retire_snapshot(const RingSnapshot* snapshot) {
-        RingSnapshot* retired = const_cast<RingSnapshot*>(snapshot);
-        RingSnapshot* head = m_retired.load(std::memory_order_acquire);
-        do {
-            retired->next_retired = head;
-        } while (!m_retired.compare_exchange_weak(
-            head,
-            retired,
-            std::memory_order_release,
-            std::memory_order_acquire));
-        collect_retired_snapshots();
-    }
-
-    void collect_retired_snapshots() const {
-        if (m_readers.load(std::memory_order_acquire) != 0) {
-            return;
-        }
-
-        RingSnapshot* snapshot = m_retired.exchange(nullptr, std::memory_order_acq_rel);
-        while (snapshot != nullptr) {
-            RingSnapshot* next = snapshot->next_retired;
-            delete snapshot;
-            snapshot = next;
-        }
+        return next;
     }
 
     size_t m_virtualNodes;
     HashFunc m_hash_func;
-    std::atomic<const RingSnapshot*> m_state;
-    mutable std::atomic<RingSnapshot*> m_retired;
-    mutable std::atomic<size_t> m_readers;
+    std::atomic<std::shared_ptr<const RingSnapshot>> m_state;
 };
 
 } // namespace galay::utils

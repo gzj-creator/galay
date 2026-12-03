@@ -155,8 +155,13 @@ private:
         bool body_cacheable = false;
     };
 
-    // 返回指向内部缓存的临时视图；调用方必须在当前同步调用栈内消费，不能保存。
-    Entry* find_or_load_entry(std::string_view request_path);
+    struct CacheSnapshot {
+        std::unordered_map<std::string, std::string> request_path_cache;
+        std::unordered_map<std::string, std::shared_ptr<const Entry>> entries;
+    };
+
+    // 返回共享只读缓存项快照，多线程 IO 调度器并发访问无锁且无悬垂风险。
+    std::shared_ptr<const Entry> find_or_load_entry(std::string_view request_path);
     std::filesystem::path normalize_request_path(const std::string& request_path) const;
     bool is_inside_root(const std::filesystem::path& path) const;
     H2StaticFileLookup make_not_found() const;
@@ -165,8 +170,7 @@ private:
 
     H2StaticFileConfig m_config;
     std::filesystem::path m_root;
-    std::unordered_map<std::string, std::string> m_request_path_cache;
-    std::unordered_map<std::string, Entry> m_cache;
+    std::atomic<std::shared_ptr<const CacheSnapshot>> m_snapshot;
 };
 
 } // namespace galay::http2

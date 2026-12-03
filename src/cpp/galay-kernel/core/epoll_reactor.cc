@@ -727,8 +727,20 @@ int EpollReactor::add_sequence(IOController* controller) {
         return -1;
     }
     const auto desired_mask = detail::sync_sequence_interest_mask(controller);
-    if ((desired_mask & detail::sequence_slot_mask(IOController::READ)) != 0) {
+    const bool want_read = (desired_mask & detail::sequence_slot_mask(IOController::READ)) != 0;
+    const bool want_write = (desired_mask & detail::sequence_slot_mask(IOController::WRITE)) != 0;
+    if (want_read && want_write) {
+        if (registration_entry_for_controller(controller) == nullptr) {
+            return -1;
+        }
+        controller->m_persistent_events |= (EPOLLIN | EPOLLOUT);
+        return apply_events(controller, build_events(controller));
+    }
+    if (want_read) {
         return arm_persistent_read(controller);
+    }
+    if (want_write) {
+        return arm_persistent_write(controller);
     }
     return apply_events(controller, build_events(controller));
 }
@@ -810,20 +822,20 @@ void EpollReactor::process_event(struct epoll_event& ev) {
     }
 
     const uint32_t t = static_cast<uint32_t>(controller->m_type);
-    const auto complete_one_shot = [this, controller](auto* awaitable,
+    bool events_synced = false;
+    const auto complete_one_shot = [this, controller, &events_synced](auto* awaitable,
                                                       IOEventType event_type) -> bool {
         if (awaitable == nullptr || !awaitable->handle_complete(controller->m_handle)) {
             return false;
         }
 
-        Waker waker = awaitable->m_waker;
+        Waker waker = std::move(awaitable->m_waker);
         // 完成派发时刻先裁决超时竞争再唤醒，防止恢复排队延迟误判超时。
         awaitable->cancel_bound_timeout_timer();
         controller->remove_awaitable(event_type);
         sync_events(controller);
+        events_synced = true;
         waker.wake_up();
-        // A C coroutine may resume inline and destroy controller before this
-        // dispatch returns.  No code below may dereference the old pointer.
         return true;
     };
 
@@ -1065,7 +1077,9 @@ void EpollReactor::process_event(struct epoll_event& ev) {
         }
     }
 
-    sync_events(controller);
+    if (!events_synced) {
+        sync_events(controller);
+    }
 }
 
 }  // namespace galay::kernel

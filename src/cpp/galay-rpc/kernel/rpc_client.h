@@ -467,6 +467,11 @@ public:
      */
     const RpcReaderSetting& reader_setting() const { return m_config.reader_setting; }
 
+    /**
+     * @brief 当前是否处于已连接且底层通道就绪状态
+     */
+    bool is_connected() const noexcept { return m_connected && m_channel && m_channel->ready(); }
+
 private:
     static std::vector<char> copy_payload(const char* payload, size_t payload_len) {
         if (payload == nullptr || payload_len == 0) {

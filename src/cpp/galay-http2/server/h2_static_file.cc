@@ -74,6 +74,7 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
 
 H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
     : m_config(std::move(config))
+    , m_snapshot(std::make_shared<const CacheSnapshot>())
 {
     std::error_code ec;
     m_root = std::filesystem::weakly_canonical(m_config.root, ec);
@@ -84,8 +85,8 @@ H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
 
 H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
 {
-    auto* entry = find_or_load_entry(request.path);
-    if (entry == nullptr) {
+    auto entry = find_or_load_entry(request.path);
+    if (!entry) {
         return make_not_found();
     }
 
@@ -145,8 +146,8 @@ H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
 std::optional<H2StaticFileFastLookup> H2StaticFileCache::lookup_fast200(
     std::string_view request_path)
 {
-    auto* entry = find_or_load_entry(request_path);
-    if (entry == nullptr) {
+    auto entry = find_or_load_entry(request_path);
+    if (!entry) {
         return std::nullopt;
     }
 
@@ -162,39 +163,49 @@ std::optional<H2StaticFileFastLookup> H2StaticFileCache::lookup_fast200(
     return lookup;
 }
 
-H2StaticFileCache::Entry* H2StaticFileCache::find_or_load_entry(std::string_view request_path)
+std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::find_or_load_entry(
+    std::string_view request_path)
 {
     const auto cache_path = strip_query(request_path);
-    std::string key;
-    if (auto cached = m_request_path_cache.find(cache_path);
-        cached != m_request_path_cache.end()) {
-        key = cached->second;
-    } else {
-        auto file_path = normalize_request_path(cache_path);
-        if (file_path.empty()) {
-            return nullptr;
-        }
-        key = file_path.string();
-        auto [_, inserted] = m_request_path_cache.emplace(cache_path, key);
-        if (!inserted) {
-            m_request_path_cache[cache_path] = key;
+    auto current = m_snapshot.load(std::memory_order_acquire);
+    if (auto path_it = current->request_path_cache.find(cache_path);
+        path_it != current->request_path_cache.end()) {
+        if (auto entry_it = current->entries.find(path_it->second);
+            entry_it != current->entries.end()) {
+            return entry_it->second;
         }
     }
 
-    auto it = m_cache.find(key);
-    if (it == m_cache.end()) {
-        std::filesystem::path file_path(key);
+    auto file_path = normalize_request_path(cache_path);
+    if (file_path.empty()) {
+        return nullptr;
+    }
+    const std::string key = file_path.string();
+    std::shared_ptr<const Entry> loaded_entry;
+    if (auto existing = current->entries.find(key); existing != current->entries.end()) {
+        loaded_entry = existing->second;
+    } else {
         std::error_code ec;
         if (!std::filesystem::is_regular_file(file_path, ec) || ec) {
             return nullptr;
         }
-        auto [insert_it, inserted] = m_cache.emplace(key, load_entry(file_path));
-        it = insert_it;
-        if (!inserted) {
-            return &it->second;
+        loaded_entry = std::make_shared<const Entry>(load_entry(file_path));
+    }
+
+    while (true) {
+        auto next = std::make_shared<CacheSnapshot>(*current);
+        next->request_path_cache[cache_path] = key;
+        auto [it, inserted] = next->entries.emplace(key, loaded_entry);
+        std::shared_ptr<const Entry> result_entry = inserted ? loaded_entry : it->second;
+        std::shared_ptr<const CacheSnapshot> published = std::move(next);
+        if (m_snapshot.compare_exchange_weak(
+                current,
+                published,
+                std::memory_order_release,
+                std::memory_order_acquire)) {
+            return result_entry;
         }
     }
-    return &it->second;
 }
 
 std::filesystem::path H2StaticFileCache::normalize_request_path(

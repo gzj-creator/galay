@@ -674,14 +674,15 @@ namespace galay::redis
         std::array<IdleShard, kIdleShardCount> m_available_shards;             ///< 分片空闲连接队列
         moodycamel::ConcurrentQueue<std::shared_ptr<detail::RedisPoolWaiter>> m_waiters; ///< 等待连接的协程队列
 
-        // 统计信息
-        std::atomic<uint64_t> m_total_acquired{0};       ///< 总获取次数
-        std::atomic<uint64_t> m_total_released{0};       ///< 总归还次数
+        // 统计信息（高频热原子按缓存行隔离，避免多线程借还伪共享）
+        alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> m_total_acquired{0};       ///< 总获取次数
+        alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> m_total_released{0};       ///< 总归还次数
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_active_connections{0};     ///< 当前借出的连接数
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_idle_connections{0};       ///< 当前空闲队列中的连接数
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_waiting_requests{0};       ///< 等待中的请求数
         std::atomic<uint64_t> m_total_created{0};        ///< 总创建次数
         std::atomic<uint64_t> m_total_destroyed{0};      ///< 总销毁次数
         std::atomic<uint64_t> m_health_check_failures{0}; ///< 健康检查失败次数
-        std::atomic<size_t> m_active_connections{0};     ///< 当前借出的连接数
-        std::atomic<size_t> m_waiting_requests{0};       ///< 等待中的请求数
         std::atomic<uint64_t> m_reconnect_attempts{0};   ///< 重连尝试次数
         std::atomic<uint64_t> m_reconnect_successes{0};  ///< 重连成功次数
         std::atomic<uint64_t> m_validation_failures{0};  ///< 验证失败次数
@@ -691,7 +692,6 @@ namespace galay::redis
         std::atomic<double> m_max_acquire_time_ms{0.0};    ///< 最大获取时间（毫秒）
         std::atomic<size_t> m_peak_active_connections{0};  ///< 峰值活跃连接数
         std::atomic<size_t> m_live_connections{0};         ///< 已创建或正在连接的连接槽位数
-        std::atomic<size_t> m_idle_connections{0};         ///< 当前空闲队列中的连接数
         std::atomic<bool> m_is_initialized{false};         ///< 是否已初始化
         std::atomic<bool> m_is_shutting_down{false};       ///< 是否正在关闭
 

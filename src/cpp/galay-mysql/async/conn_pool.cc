@@ -81,6 +81,7 @@ MysqlConnectionPool::MysqlConnectionPool(galay::kernel::IOScheduler* scheduler,
     , m_min_connections(config.min_connections)
     , m_max_connections(config.max_connections)
     , m_idle_clients(m_max_connections == 0 ? 1 : m_max_connections)
+    , m_disconnected_clients(m_max_connections == 0 ? 1 : m_max_connections)
     , m_waiters(m_max_connections == 0 ? 1 : m_max_connections)
     , m_all_clients(m_max_connections)
 {
@@ -99,6 +100,7 @@ MysqlConnectionPool::~MysqlConnectionPool()
     }
     AsyncMysqlClient<>* client = nullptr;
     while (m_idle_clients.try_dequeue(client)) {}
+    while (m_disconnected_clients.try_dequeue(client)) {}
 }
 
 AsyncMysqlClient<>* MysqlConnectionPool::try_acquire()
@@ -113,6 +115,11 @@ AsyncMysqlClient<>* MysqlConnectionPool::try_acquire()
 
 AsyncMysqlClient<>* MysqlConnectionPool::create_client()
 {
+    AsyncMysqlClient<>* recycled = nullptr;
+    if (m_disconnected_clients.try_dequeue(recycled)) {
+        return recycled;
+    }
+
     size_t slot = m_total_connections.load(std::memory_order_acquire);
     while (slot < m_max_connections) {
         if (m_total_connections.compare_exchange_weak(slot,
@@ -126,6 +133,17 @@ AsyncMysqlClient<>* MysqlConnectionPool::create_client()
         }
     }
     return nullptr;
+}
+
+void MysqlConnectionPool::recycle_disconnected(AsyncMysqlClient<>* client)
+{
+    if (client == nullptr) {
+        return;
+    }
+    *client = AsyncMysqlClient<>(m_scheduler, m_async_config);
+    if (!m_disconnected_clients.enqueue(client)) {
+        (void)fail_one_waiter();
+    }
 }
 
 bool MysqlConnectionPool::enqueue_waiter(std::shared_ptr<detail::MysqlPoolWaiter> waiter)
@@ -169,11 +187,44 @@ bool MysqlConnectionPool::wake_one_waiter()
     return false;
 }
 
+bool MysqlConnectionPool::fail_one_waiter()
+{
+    std::shared_ptr<detail::MysqlPoolWaiter> waiter;
+    while (m_waiters.try_dequeue(waiter)) {
+        if (waiter == nullptr) {
+            continue;
+        }
+        bool expected = true;
+        if (!waiter->active.compare_exchange_strong(expected,
+                                                    false,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+            continue;
+        }
+        waiter->client.store(nullptr, std::memory_order_release);
+        waiter->waker.wake_up();
+        return true;
+    }
+    return false;
+}
+
 void MysqlConnectionPool::release(AsyncMysqlClient<>* client)
 {
     if (!client) return;
 
+    if (client->is_closed()) {
+        recycle_disconnected(client);
+        if (!wake_one_waiter()) {
+            (void)fail_one_waiter();
+        }
+        return;
+    }
+
     if (!m_idle_clients.enqueue(client)) {
+        recycle_disconnected(client);
+        if (!wake_one_waiter()) {
+            (void)fail_one_waiter();
+        }
         return;
     }
     m_idle_connections.fetch_add(1, std::memory_order_acq_rel);

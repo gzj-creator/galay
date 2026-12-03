@@ -204,6 +204,12 @@ private:
      */
     AsyncMysqlClient<>* create_client();
     /**
+     * @brief 回收建连失败或已断连的客户端槽位以便后续复用
+     * @param client 待回收客户端指针
+     * @return 无返回值
+     */
+    void recycle_disconnected(AsyncMysqlClient<>* client);
+    /**
      * @brief 注册等待连接的协程
      * @param waiter 等待节点
      * @return 操作成功时返回 true，否则返回 false
@@ -214,6 +220,11 @@ private:
      * @return 操作成功时返回 true，否则返回 false
      */
     bool wake_one_waiter();
+    /**
+     * @brief 在连接槽位已回收且无立即可用空闲连接时解除一个等待者阻塞
+     * @return 操作成功时返回 true，否则返回 false
+     */
+    bool fail_one_waiter();
 
     galay::kernel::IOScheduler* m_scheduler;        ///< IO调度器指针
     MysqlConfig m_mysql_config;                      ///< MySQL连接配置
@@ -222,6 +233,7 @@ private:
     size_t m_max_connections;                        ///< 最大连接数
 
     moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_idle_clients; ///< 空闲客户端队列（无锁）
+    moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_disconnected_clients; ///< 已断连可重建客户端槽位队列（无锁）
     moodycamel::ConcurrentQueue<std::shared_ptr<detail::MysqlPoolWaiter>> m_waiters; ///< 等待者队列（无锁）
     std::vector<std::unique_ptr<AsyncMysqlClient<>>> m_all_clients; ///< 所有客户端槽位，构造后不扩容
     std::atomic<size_t> m_total_connections{0};              ///< 总连接数

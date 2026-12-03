@@ -324,8 +324,10 @@ IOUringReactor::IOUringReactor(int queue_depth, std::atomic<uint64_t>& last_erro
 std::expected<void, IOError> IOUringReactor::start()
 {
     m_accept_stopping = false;
-    if (m_ring_initialized) {
-        return {};
+    // SINGLE_ISSUER 环与创建它的内核线程绑定；stop() 后再 start() 会在新线程运行，
+    // 必须销毁旧环并重建，避免 io_uring_submit_and_wait_timeout 持续返回 -EEXIST。
+    if (m_ring_initialized || m_event_fd != -1) {
+        teardown_ring();
     }
 
     m_event_fd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
@@ -401,15 +403,18 @@ std::expected<void, IOError> IOUringReactor::start()
     return {};
 }
 
-IOUringReactor::~IOUringReactor() {
+void IOUringReactor::teardown_ring() noexcept {
     if (m_recvfrom_buffer_pool) {
         recv_buffer_pool(m_recvfrom_buffer_pool)->shutdown();
+        m_recvfrom_buffer_pool.reset();
     }
     if (m_recv_buffer_pool) {
         recv_buffer_pool(m_recv_buffer_pool)->shutdown();
+        m_recv_buffer_pool.reset();
     }
     if (m_ring_initialized) {
         io_uring_queue_exit(&m_ring);
+        m_ring_initialized = false;
     }
     // A persistent handle owns a shared_ptr back to its arena. No CQE can be
     // delivered after queue_exit(), so this is the first safe point to break
@@ -422,8 +427,20 @@ IOUringReactor::~IOUringReactor() {
     }
     m_accept_registrations.clear();
     if (m_event_fd != -1) {
-        close(m_event_fd);
+        if (::close(m_event_fd) < 0) {
+            detail::store_backend_error(
+                m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
+        }
+        m_event_fd = -1;
     }
+    m_wake_read_armed = false;
+    m_send_zc_supported = false;
+    m_recvmsg_multishot_supported = false;
+    m_recvmsg_multishot_confirmed = false;
+}
+
+IOUringReactor::~IOUringReactor() {
+    teardown_ring();
 }
 
 void IOUringReactor::notify() {
@@ -587,7 +604,7 @@ int IOUringReactor::submit_multishot_accept(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -647,7 +664,7 @@ int IOUringReactor::add_connect(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -804,7 +821,7 @@ int IOUringReactor::add_send_file(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -879,7 +896,7 @@ int IOUringReactor::add_file_read(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -902,7 +919,7 @@ int IOUringReactor::add_file_write(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -986,7 +1003,7 @@ int IOUringReactor::submit_multishot_recv_from(IOController* controller)
         return -EINVAL;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -1018,7 +1035,7 @@ int IOUringReactor::add_recv_from_one_shot(IOController* controller,
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -1046,7 +1063,7 @@ int IOUringReactor::add_send_to(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -1073,7 +1090,7 @@ int IOUringReactor::add_file_watch(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
+    struct io_uring_sqe* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
@@ -1197,7 +1214,7 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
         return -ENOMEM;
     }
 
-    auto* sqe = io_uring_get_sqe(&m_ring);
+    auto* sqe = acquire_sqe();
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;

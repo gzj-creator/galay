@@ -830,16 +830,10 @@ public:
             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
             return WsMessageFastPathStatus::kReturn;
         }
-        const size_t old_size = m_message->size();
         const bool replace_message = m_first_frame;
-        const bool replace_fragment_prefix = replace_message && !prefix.fin;
-        const size_t write_offset = replace_fragment_prefix ? 0 : old_size;
-        const bool preserve_existing_message = replace_fragment_prefix && old_size != 0;
-        std::string previous_message;
+        const size_t old_size = replace_message ? 0 : m_message->size();
+        const size_t write_offset = old_size;
 
-        if (preserve_existing_message) {
-            previous_message = std::move(*m_message);
-        }
         m_message->resize(write_offset + payload_size);
         if (payload_size > 0 &&
             !ws_read_iovec_bytes(iovecs,
@@ -847,11 +841,7 @@ public:
                               prefix.payload_offset,
                               m_message->data() + write_offset,
                               payload_size)) {
-            if (preserve_existing_message) {
-                *m_message = std::move(previous_message);
-            } else {
-                m_message->resize(old_size);
-            }
+            m_message->resize(old_size);
             return WsMessageFastPathStatus::kFallback;
         }
 
@@ -870,10 +860,6 @@ public:
         payload_utf8_validated = prefix.opcode == WsOpcode::Text && prefix.fin;
 
         if (replace_message) {
-            if (!replace_fragment_prefix && old_size != 0 && payload_size != 0) {
-                std::memmove(m_message->data(), m_message->data() + old_size, payload_size);
-            }
-            m_message->resize(payload_size);
             *m_opcode = prefix.opcode;
             m_first_frame = false;
         }

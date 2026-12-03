@@ -1211,7 +1211,10 @@ public:
         , m_reader_setting(reader_setting)
         , m_writer_setting(writer_setting)
     {
-        m_socket.option().handle_non_block();
+        if (auto non_block = m_socket.option().handle_non_block(); !non_block) {
+            RPC_LOG_ERROR("[conn] [non-block-failed]", "fd={} msg={}",
+                          handle.fd, non_block.error().message());
+        }
     }
 
     /**
@@ -1230,7 +1233,9 @@ public:
         , m_reader_setting(reader_setting)
         , m_writer_setting(writer_setting)
     {
-        m_socket.option().handle_non_block();
+        if (auto non_block = m_socket.option().handle_non_block(); !non_block) {
+            RPC_LOG_ERROR("[conn] [non-block-failed]", "msg={}", non_block.error().message());
+        }
     }
 
     ~RpcConnImpl() = default;

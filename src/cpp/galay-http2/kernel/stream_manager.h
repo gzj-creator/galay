@@ -2626,59 +2626,37 @@ private:
             const bool end_stream = frame_view.end_stream();
             if (end_headers) {
                 auto payload = frame_view.payload();
-                if (end_stream && !m_conn.runtime_config().static_file_mounts.empty()) {
-                    auto decoder_snapshot = m_conn.decoder().clone();
-                    auto target = m_conn.decoder().decode_request_target(
-                        reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-                    if (!target) {
-                        enqueue_goaway_action(target.error());
-                        return true;
-                    }
-                    if (try_send_static_response(stream_id, target->method, target->path) ||
-                        try_send_static_file(stream_id,
-                                          target->method,
-                                          target->path,
-                                          target->if_none_match,
-                                          target->range)) {
-                        m_conn.set_last_peer_stream_id(stream_id);
-                        return true;
-                    }
-                    m_conn.decoder() = std::move(decoder_snapshot);
-
-                    auto fields = m_conn.decoder().decode(
-                        reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-                    if (!fields) {
-                        enqueue_goaway_action(fields.error());
-                        return true;
-                    }
-                    stream = create_stream_internal(stream_id);
-                    m_conn.set_last_peer_stream_id(stream_id);
-                    stream->on_headers_received(end_stream);
-                    stream->set_decoded_headers(std::move(*fields));
-                    complete_decoded_headers(stream, end_stream);
-                    try_retire_client_stream(stream);
-                    return true;
-                }
-                if (end_stream && !m_conn.runtime_config().static_routes.empty()) {
-                    auto decoder_snapshot = m_conn.decoder().clone();
-                    auto target = m_conn.decoder().decode_request_target(
-                        reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
-                    if (!target) {
-                        enqueue_goaway_action(target.error());
-                        return true;
-                    }
-                    if (try_send_static_response(stream_id, target->method, target->path)) {
-                        m_conn.set_last_peer_stream_id(stream_id);
-                        return true;
-                    }
-                    m_conn.decoder() = std::move(decoder_snapshot);
-                }
-
                 auto fields = m_conn.decoder().decode(
                     reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
                 if (!fields) {
                     enqueue_goaway_action(fields.error());
                     return true;
+                }
+
+                if (end_stream &&
+                    (!m_conn.runtime_config().static_file_mounts.empty() ||
+                     !m_conn.runtime_config().static_routes.empty())) {
+                    std::string_view method;
+                    std::string_view path;
+                    std::string_view if_none_match;
+                    std::string_view range;
+                    for (const auto& field : *fields) {
+                        if (field.name == ":method") {
+                            method = field.value;
+                        } else if (field.name == ":path") {
+                            path = field.value;
+                        } else if (field.name == "if-none-match") {
+                            if_none_match = field.value;
+                        } else if (field.name == "range") {
+                            range = field.value;
+                        }
+                    }
+                    if (try_send_static_response(stream_id, method, path) ||
+                        (!m_conn.runtime_config().static_file_mounts.empty() &&
+                         try_send_static_file(stream_id, method, path, if_none_match, range))) {
+                        m_conn.set_last_peer_stream_id(stream_id);
+                        return true;
+                    }
                 }
 
                 stream = create_stream_internal(stream_id);

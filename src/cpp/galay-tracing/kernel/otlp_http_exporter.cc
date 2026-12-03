@@ -176,9 +176,17 @@ void append_attributes(std::string& out, std::span<const SpanAttribute> attribut
     append_attribute_array(out, attributes);
 }
 
+std::int64_t steady_to_unix_nano(Span::Clock::time_point timestamp) noexcept {
+    static const auto kSteadyBase = Span::Clock::now();
+    static const auto kSystemBase = std::chrono::system_clock::now();
+    const auto delta = timestamp - kSteadyBase;
+    const auto wall = kSystemBase + std::chrono::duration_cast<std::chrono::system_clock::duration>(delta);
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(wall.time_since_epoch()).count();
+}
+
 void append_time_unix_nano(std::string& out, Span::Clock::time_point timestamp) {
     out.append("\"timeUnixNano\":\"");
-    append_number(out, std::chrono::duration_cast<std::chrono::nanoseconds>(timestamp.time_since_epoch()).count());
+    append_number(out, steady_to_unix_nano(timestamp));
     out.push_back('"');
 }
 
@@ -339,6 +347,16 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
         if (!span.tracestate().empty()) {
             body.append(",\"traceState\":");
             append_json_string(body, span.tracestate());
+        }
+        if (span.started_at() != Span::Clock::time_point{}) {
+            body.append(",\"startTimeUnixNano\":\"");
+            append_number(body, steady_to_unix_nano(span.started_at()));
+            body.push_back('"');
+        }
+        if (span.ended_at() != Span::Clock::time_point{}) {
+            body.append(",\"endTimeUnixNano\":\"");
+            append_number(body, steady_to_unix_nano(span.ended_at()));
+            body.push_back('"');
         }
         if (!span.attributes().empty()) {
             append_attributes(body, span.attributes());

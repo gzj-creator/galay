@@ -308,6 +308,12 @@ private:
      */
     struct io_uring_sqe* acquire_sqe() noexcept;
 
+    /**
+     * @brief 清理并释放当前 ring、缓冲池与 eventfd，供析构或重启时重建 SINGLE_ISSUER 环使用。
+     * @return 无返回值
+     */
+    void teardown_ring() noexcept;
+
     static constexpr uint16_t kRecvBufferGroup = 0;  ///< provided buffer ring 使用的固定 buffer group id
     static constexpr uint16_t kRecvBufferCount = 1024;  ///< provided buffer ring 中预留的 buffer 数量
     static constexpr size_t kRecvBufferSize = 4096;  ///< 单个 provided buffer 的容量

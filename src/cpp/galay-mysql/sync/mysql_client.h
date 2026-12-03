@@ -247,7 +247,7 @@ private:
      * @brief 接收完整结果集
      * @return MysqlResult 操作结果
      */
-    MysqlResult receive_result_set();
+    MysqlResult receive_result_set(bool binary_protocol = false);
     /**
      * @brief 执行简单SQL语句
      * @param sql SQL 语句

@@ -194,7 +194,7 @@ SslIOResult SslEngine::do_handshake()
     int ret = SSL_do_handshake(m_ssl);
     if (ret == 1) {
         m_handshakeState = SslHandshakeState::Completed;
-        SSL_LOG_INFO("[handshake] [ok]", "protocol={} cipher={}", get_protocol_version(), get_cipher());
+        SSL_LOG_DEBUG("[handshake] [ok]", "protocol={} cipher={}", get_protocol_version(), get_cipher());
         return SslIOResult::Success;
     }
 

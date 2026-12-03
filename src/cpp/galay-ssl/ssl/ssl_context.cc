@@ -68,6 +68,8 @@ SslContext::SslContext(SslMethod method)
 
     // 设置默认选项
     SSL_CTX_set_options(m_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3);
+    // 空闲连接自动释放 OpenSSL 读写缓冲，显著降低高并发空闲 TLS 连接常驻内存
+    SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS);
 
     // 启用 Session 缓存以提高性能（减少完整握手次数）
     SSL_CTX_set_session_cache_mode(m_ctx, SSL_SESS_CACHE_BOTH);
