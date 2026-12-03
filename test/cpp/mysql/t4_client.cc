@@ -30,7 +30,7 @@ struct AsyncTestState {
     { \
         auto _r = co_await client.query(sql); \
         if (!_r) { result_var = std::unexpected(_r.error()); } \
-        else if (!_r->has_value()) { result_var = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "Query awaitable resumed without value")); } \
+        else if (!_r->has_value()) { result_var = std::unexpected(MysqlError(MysqlErrorType::kInternal, "Query awaitable resumed without value")); } \
         else { result_var = std::move(_r->value()); } \
     }
 

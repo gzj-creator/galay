@@ -32,21 +32,21 @@ std::string MysqlError::message() const
 {
     std::string base;
     switch (m_type) {
-    case MYSQL_ERROR_SUCCESS:          base = "Success"; break;
-    case MYSQL_ERROR_CONNECTION:       base = "Connection error"; break;
-    case MYSQL_ERROR_AUTH:             base = "Authentication error"; break;
-    case MYSQL_ERROR_QUERY:            base = "Query error"; break;
-    case MYSQL_ERROR_PROTOCOL:         base = "Protocol error"; break;
-    case MYSQL_ERROR_TIMEOUT:          base = "Timeout"; break;
-    case MYSQL_ERROR_SEND:             base = "Send error"; break;
-    case MYSQL_ERROR_RECV:             base = "Receive error"; break;
-    case MYSQL_ERROR_CONNECTION_CLOSED:base = "Connection closed"; break;
-    case MYSQL_ERROR_PREPARED_STMT:    base = "Prepared statement error"; break;
-    case MYSQL_ERROR_TRANSACTION:      base = "Transaction error"; break;
-    case MYSQL_ERROR_SERVER:           base = "Server error"; break;
-    case MYSQL_ERROR_INTERNAL:         base = "Internal error"; break;
-    case MYSQL_ERROR_BUFFER_OVERFLOW:  base = "Buffer overflow"; break;
-    case MYSQL_ERROR_INVALID_PARAM:    base = "Invalid parameter"; break;
+    case MysqlErrorType::kSuccess:          base = "Success"; break;
+    case MysqlErrorType::kConnection:       base = "Connection error"; break;
+    case MysqlErrorType::kAuth:             base = "Authentication error"; break;
+    case MysqlErrorType::kQuery:            base = "Query error"; break;
+    case MysqlErrorType::kProtocol:         base = "Protocol error"; break;
+    case MysqlErrorType::kTimeout:          base = "Timeout"; break;
+    case MysqlErrorType::kSend:             base = "Send error"; break;
+    case MysqlErrorType::kRecv:             base = "Receive error"; break;
+    case MysqlErrorType::kConnectionClosed:base = "Connection closed"; break;
+    case MysqlErrorType::kPreparedStmt:    base = "Prepared statement error"; break;
+    case MysqlErrorType::kTransaction:      base = "Transaction error"; break;
+    case MysqlErrorType::kServer:           base = "Server error"; break;
+    case MysqlErrorType::kInternal:         base = "Internal error"; break;
+    case MysqlErrorType::kBufferOverflow:  base = "Buffer overflow"; break;
+    case MysqlErrorType::kInvalidParam:    base = "Invalid parameter"; break;
     default:                           base = "unknown error"; break;
     }
     if (m_server_errno != 0) {

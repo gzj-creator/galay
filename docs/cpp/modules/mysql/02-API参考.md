@@ -109,21 +109,21 @@ struct MysqlConnectionPoolConfig {
 
 ```cpp
 enum MysqlErrorType {
-    MYSQL_ERROR_SUCCESS,
-    MYSQL_ERROR_CONNECTION,
-    MYSQL_ERROR_AUTH,
-    MYSQL_ERROR_QUERY,
-    MYSQL_ERROR_PROTOCOL,
-    MYSQL_ERROR_TIMEOUT,
-    MYSQL_ERROR_SEND,
-    MYSQL_ERROR_RECV,
-    MYSQL_ERROR_CONNECTION_CLOSED,
-    MYSQL_ERROR_PREPARED_STMT,
-    MYSQL_ERROR_TRANSACTION,
-    MYSQL_ERROR_SERVER,
-    MYSQL_ERROR_INTERNAL,
-    MYSQL_ERROR_BUFFER_OVERFLOW,
-    MYSQL_ERROR_INVALID_PARAM,
+    MysqlErrorType::kSuccess,
+    MysqlErrorType::kConnection,
+    MysqlErrorType::kAuth,
+    MysqlErrorType::kQuery,
+    MysqlErrorType::kProtocol,
+    MysqlErrorType::kTimeout,
+    MysqlErrorType::kSend,
+    MysqlErrorType::kRecv,
+    MysqlErrorType::kConnectionClosed,
+    MysqlErrorType::kPreparedStmt,
+    MysqlErrorType::kTransaction,
+    MysqlErrorType::kServer,
+    MysqlErrorType::kInternal,
+    MysqlErrorType::kBufferOverflow,
+    MysqlErrorType::kInvalidParam,
 };
 
 class MysqlError {
@@ -138,7 +138,7 @@ public:
 };
 ```
 
-- 当前仓库里的常见归类可以按调用面理解：网络建立失败归到 `MYSQL_ERROR_CONNECTION`，认证失败归到 `MYSQL_ERROR_AUTH`，服务端 `ERR` 包通常归到 `MYSQL_ERROR_SERVER`，报文缺失 / 空 payload / 解析失败归到 `MYSQL_ERROR_PROTOCOL`，上游超时回落为 `MYSQL_ERROR_TIMEOUT`，状态机未到预期终态则归到 `MYSQL_ERROR_INTERNAL`。
+- 当前仓库里的常见归类可以按调用面理解：网络建立失败归到 `MysqlErrorType::kConnection`，认证失败归到 `MysqlErrorType::kAuth`，服务端 `ERR` 包通常归到 `MysqlErrorType::kServer`，报文缺失 / 空 payload / 解析失败归到 `MysqlErrorType::kProtocol`，上游超时回落为 `MysqlErrorType::kTimeout`，状态机未到预期终态则归到 `MysqlErrorType::kInternal`。
 - `MysqlError(server_errno, server_msg)` 这一路保留服务端 errno；需要区分“库侧失败”与“服务端拒绝”时，优先先看 `type()`，再看 `server_errno()` / `message()`。
 
 ### `MysqlFieldType` / `MysqlFieldFlags`
@@ -433,42 +433,42 @@ public:
 - 来源：`AsyncMysqlClient::connect(config)`、`AsyncMysqlClient::connect(host, port, user, password, database)`
 - `await_resume()` 返回 `std::expected<std::optional<bool>, MysqlError>`
 - 成功值当前固定为 `std::optional<bool>(true)`；它只表示握手和认证已经完成，不直接返回 capability / 握手细节
-- 当前实现支持 `mysql_native_password` 与 `caching_sha2_password` 主路径；如果服务端要求 `Auth switch`，实现会返回 `MYSQL_ERROR_AUTH`
-- 连接、握手、认证链路中的超时最终会折叠为 `MYSQL_ERROR_TIMEOUT`；未进入最终完成态就恢复结果时，返回 `MYSQL_ERROR_INTERNAL`
+- 当前实现支持 `mysql_native_password` 与 `caching_sha2_password` 主路径；如果服务端要求 `Auth switch`，实现会返回 `MysqlErrorType::kAuth`
+- 连接、握手、认证链路中的超时最终会折叠为 `MysqlErrorType::kTimeout`；未进入最终完成态就恢复结果时，返回 `MysqlErrorType::kInternal`
 
 ### `MysqlQueryAwaitable`
 
 - 来源：`AsyncMysqlClient::query(...)`、`begin_transaction()`、`commit()`、`rollback()`、`ping()`、`use_database(...)`
 - `await_resume()` 返回 `std::expected<std::optional<MysqlResultSet>, MysqlError>`
 - 成功路径返回带值的 `optional<MysqlResultSet>`；当前仓库没有把空 `optional` 当成“继续轮询”的公共协议
-- 服务端 `ERR` 包在能解析错误码时映射到 `MYSQL_ERROR_SERVER`，否则回落到 `MYSQL_ERROR_QUERY`
-- 包解析失败、列定义 / 行解析失败、状态机落入非法分支时，会返回 `MYSQL_ERROR_PROTOCOL` 或 `MYSQL_ERROR_INTERNAL`
-- 上游 `TimeoutSupport` 触发时，当前实现统一折叠为 `MYSQL_ERROR_TIMEOUT`
+- 服务端 `ERR` 包在能解析错误码时映射到 `MysqlErrorType::kServer`，否则回落到 `MysqlErrorType::kQuery`
+- 包解析失败、列定义 / 行解析失败、状态机落入非法分支时，会返回 `MysqlErrorType::kProtocol` 或 `MysqlErrorType::kInternal`
+- 上游 `TimeoutSupport` 触发时，当前实现统一折叠为 `MysqlErrorType::kTimeout`
 
 ### `MysqlPrepareAwaitable`
 
 - 来源：`AsyncMysqlClient::prepare(sql)`
 - `await_resume()` 返回 `std::expected<std::optional<PrepareResult>, MysqlError>`
 - 成功值 `PrepareResult` 包含 `statement_id`、`num_columns`、`num_params`，以及异步路径额外暴露的 `param_fields` / `column_fields`
-- 服务端返回 prepare 失败包时，当前实现映射到 `MYSQL_ERROR_PREPARED_STMT`
-- prepare 包或列定义解析失败时，返回 `MYSQL_ERROR_PROTOCOL`；未进入最终完成态就恢复结果时，返回 `MYSQL_ERROR_INTERNAL`
+- 服务端返回 prepare 失败包时，当前实现映射到 `MysqlErrorType::kPreparedStmt`
+- prepare 包或列定义解析失败时，返回 `MysqlErrorType::kProtocol`；未进入最终完成态就恢复结果时，返回 `MysqlErrorType::kInternal`
 
 ### `MysqlStmtExecuteAwaitable`
 
 - 来源：`AsyncMysqlClient::stmt_execute(...)`
 - `await_resume()` 返回 `std::expected<std::optional<MysqlResultSet>, MysqlError>`
 - 执行成功时既可能得到 OK 结果，也可能得到完整结果集；两种路径都收敛为 `MysqlResultSet`
-- 服务端 `ERR` 包在能解析错误码时映射到 `MYSQL_ERROR_SERVER`，否则回落到 `MYSQL_ERROR_QUERY`
-- 列定义 / 文本行解析失败会返回 `MYSQL_ERROR_PROTOCOL`；未进入最终完成态就恢复结果时，返回 `MYSQL_ERROR_INTERNAL`
+- 服务端 `ERR` 包在能解析错误码时映射到 `MysqlErrorType::kServer`，否则回落到 `MysqlErrorType::kQuery`
+- 列定义 / 文本行解析失败会返回 `MysqlErrorType::kProtocol`；未进入最终完成态就恢复结果时，返回 `MysqlErrorType::kInternal`
 
 ### `MysqlPipelineAwaitable`
 
 - 来源：`AsyncMysqlClient::batch(std::span<const protocol::MysqlCommandView>)`、`AsyncMysqlClient::pipeline(std::span<const std::string_view>)`
 - `await_resume()` 返回 `std::expected<std::optional<std::vector<MysqlResultSet>>, MysqlError>`
 - 空命令批次会直接落到成功完成态，并返回空 `vector`
-- 如果某个 `MysqlCommandView::encoded` 为空，当前实现会在构造阶段直接转成 `MYSQL_ERROR_PROTOCOL`
+- 如果某个 `MysqlCommandView::encoded` 为空，当前实现会在构造阶段直接转成 `MysqlErrorType::kProtocol`
 - pipeline 的每条结果会按发送顺序依次聚合到 `std::vector<MysqlResultSet>`；它不是像 `mongo` 那样的“单条失败可部分成功”模型，一旦发送 / 接收 / 解析出错，整个 awaitable 失败
-- 超时最终折叠为 `MYSQL_ERROR_TIMEOUT`；未进入最终完成态就恢复结果时，返回 `MYSQL_ERROR_INTERNAL`
+- 超时最终折叠为 `MysqlErrorType::kTimeout`；未进入最终完成态就恢复结果时，返回 `MysqlErrorType::kInternal`
 
 ### 内部边界说明
 
@@ -495,10 +495,10 @@ public:
 - 成功路径通常应拿到有值的 `optional`
 - 空 `optional` 在当前仓库中被当作异常状态，而不是“继续轮询”的协议
 - `MysqlConnectAwaitable::await_resume()` 的成功值只是 `optional<bool>(true)`；它不返回握手详情或 capability 结构，服务端 capability 需通过 client accessor 读取。
-- `MysqlQueryAwaitable` / `MysqlStmtExecuteAwaitable` 成功时返回 `MysqlResultSet`；服务端 `ERR` 包会映射为 `MysqlError(MYSQL_ERROR_SERVER, ...)`，协议解析失败 / 空 payload / 状态机异常会映射为 `MYSQL_ERROR_PROTOCOL` 或 `MYSQL_ERROR_INTERNAL`。
+- `MysqlQueryAwaitable` / `MysqlStmtExecuteAwaitable` 成功时返回 `MysqlResultSet`；服务端 `ERR` 包会映射为 `MysqlError(MysqlErrorType::kServer, ...)`，协议解析失败 / 空 payload / 状态机异常会映射为 `MysqlErrorType::kProtocol` 或 `MysqlErrorType::kInternal`。
 - `MysqlPrepareAwaitable` 成功时返回的 `PrepareResult` 包含 `statement_id` / `num_columns` / `num_params`，并且异步路径额外暴露 `param_fields` / `column_fields`。
-- `MysqlPipelineAwaitable` 对空命令 span 的行为是“成功但结果为空 vector”；如果某个 `MysqlCommandView::encoded` 为空，则在构造阶段就会变成 `MYSQL_ERROR_PROTOCOL`。
-- 上游 `galay-kernel` 的超时在这些 awaitable 的 `await_resume()` 中统一折叠为 `MYSQL_ERROR_TIMEOUT`；非超时但未命中的异常则回落为 `MYSQL_ERROR_INTERNAL`。
+- `MysqlPipelineAwaitable` 对空命令 span 的行为是“成功但结果为空 vector”；如果某个 `MysqlCommandView::encoded` 为空，则在构造阶段就会变成 `MysqlErrorType::kProtocol`。
+- 上游 `galay-kernel` 的超时在这些 awaitable 的 `await_resume()` 中统一折叠为 `MysqlErrorType::kTimeout`；非超时但未命中的异常则回落为 `MysqlErrorType::kInternal`。
 - 真实锚点：`examples/mysql/include/e1_query.cc`、`examples/mysql/include/e5_pipeline.cc`、`test/mysql/t3_client.cc`、`test/mysql/t7_stmt.cc`。
 
 ## `MysqlConnectionPool`
@@ -542,7 +542,7 @@ public:
 - 来源：`MysqlConnectionPool::acquire()`
 - `await_resume()` 返回 `std::expected<std::optional<AsyncMysqlClient*>, MysqlError>`
 - `Ready` 路径表示池里已有空闲连接；这时不会挂起，恢复结果后直接返回裸指针
-- `Creating` 路径会先创建新 client，再内部包一层 `MysqlConnectAwaitable` 完成连接；如果 connect awaitable 缺失、返回空值，或状态机不一致，当前实现会返回 `MYSQL_ERROR_INTERNAL`
+- `Creating` 路径会先创建新 client，再内部包一层 `MysqlConnectAwaitable` 完成连接；如果 connect awaitable 缺失、返回空值，或状态机不一致，当前实现会返回 `MysqlErrorType::kInternal`
 - `Waiting` 路径表示池已满且没有空闲连接；被其他连接 `release()` 唤醒后，会再次尝试从池中取连接
 - 成功返回的 `AsyncMysqlClient*` 生命周期仍由连接池拥有，调用方必须在使用后执行 `release(client)`
 - `AcquireAwaitable::State` 是内部调度状态，不是推荐业务代码依赖的稳定协议
@@ -592,8 +592,8 @@ public:
 };
 ```
 
-- `MysqlClient` 的查询、批量、预处理、事务与工具命令都要求先 `connect()`；否则底层 `send_all()` / `send_allv()` / `recv_into_ring_buffer()` 会直接返回 `MYSQL_ERROR_CONNECTION_CLOSED`。
-- `batch()` / `pipeline()` 对空输入返回成功的空 `std::vector<MysqlResultSet>`；如果某条 `MysqlCommandView::encoded` 为空，则返回 `MYSQL_ERROR_PROTOCOL`。
+- `MysqlClient` 的查询、批量、预处理、事务与工具命令都要求先 `connect()`；否则底层 `send_all()` / `send_allv()` / `recv_into_ring_buffer()` 会直接返回 `MysqlErrorType::kConnectionClosed`。
+- `batch()` / `pipeline()` 对空输入返回成功的空 `std::vector<MysqlResultSet>`；如果某条 `MysqlCommandView::encoded` 为空，则返回 `MysqlErrorType::kProtocol`。
 - 同步 `prepare()` 只返回 `{statement_id, num_columns, num_params}`；参数列 / 结果列元数据会被内部读取掉，但不会像异步 `PrepareResult` 那样向调用方暴露。
 - 同步 `stmt_execute()` 同样把缺省的 `param_types` 视为“剩余参数按 `MysqlFieldType::VAR_STRING` 编码”。
 - `stmt_close()` 只发送 `COM_STMT_CLOSE`，不会等待服务端响应。

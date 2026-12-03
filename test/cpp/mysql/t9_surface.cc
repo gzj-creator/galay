@@ -104,12 +104,12 @@ int main()
     MysqlClient sync_client;
     auto sync_result = sync_client.query(oversized_sql);
     require(!sync_result.has_value(), "oversized sync query should fail before network IO");
-    require(sync_result.error().type() == MYSQL_ERROR_INVALID_PARAM,
+    require(sync_result.error().type() == MysqlErrorType::kInvalidParam,
             "oversized sync query should return invalid param");
     std::array<std::string_view, 1> oversized_pipeline{std::string_view(oversized_sql)};
     auto sync_pipeline = sync_client.pipeline(oversized_pipeline);
     require(!sync_pipeline.has_value(), "oversized sync pipeline should fail before network IO");
-    require(sync_pipeline.error().type() == MYSQL_ERROR_INVALID_PARAM,
+    require(sync_pipeline.error().type() == MysqlErrorType::kInvalidParam,
             "oversized sync pipeline should return invalid param");
 
     DefaultMysqlClient async_client(nullptr);

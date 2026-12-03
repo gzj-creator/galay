@@ -80,24 +80,24 @@ struct MysqlPoolAwaitableTraits
         switch (code) {
         case ErrorCode::kMissingConnectAwaitable:
             return MysqlError(
-                MYSQL_ERROR_INTERNAL,
+                MysqlErrorType::kInternal,
                 "Missing connect awaitable in creating state");
         case ErrorCode::kConnectWithoutValue:
             return MysqlError(
-                MYSQL_ERROR_INTERNAL,
+                MysqlErrorType::kInternal,
                 "Connect awaitable resumed without value");
         case ErrorCode::kWaitingWithoutClient:
             return MysqlError(
-                MYSQL_ERROR_INTERNAL,
+                MysqlErrorType::kInternal,
                 "Failed to acquire connection after wakeup");
         case ErrorCode::kEnqueueFailed:
             return MysqlError(
-                MYSQL_ERROR_INTERNAL,
+                MysqlErrorType::kInternal,
                 "Failed to enqueue connection waiter");
         case ErrorCode::kInvalidState:
-            return MysqlError(MYSQL_ERROR_INTERNAL, "Invalid acquire state");
+            return MysqlError(MysqlErrorType::kInternal, "Invalid acquire state");
         }
-        return MysqlError(MYSQL_ERROR_INTERNAL, "Invalid acquire state");
+        return MysqlError(MysqlErrorType::kInternal, "Invalid acquire state");
     }
 
     static Lease make_lease(Pool& pool, Client* client) noexcept

@@ -95,14 +95,14 @@ Task<void> test_prepared_statement(IOScheduler* scheduler, AsyncTestState* state
         std::cout << "Testing EXECUTE..." << std::endl;
         {
             std::vector<std::optional<std::string>> params1 = {"Alice", "25"};
-            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "init"));
+            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MysqlErrorType::kInternal, "init"));
             MYSQL_CO_EXECUTE(client, pr.statement_id, params1, er);
             std::cout << "  Inserted, affected rows: " << er->affected_rows() << std::endl;
         }
 
         {
             std::vector<std::optional<std::string>> params2 = {"Bob", "30"};
-            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "init"));
+            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MysqlErrorType::kInternal, "init"));
             MYSQL_CO_EXECUTE(client, pr.statement_id, params2, er);
             std::cout << "  Inserted, affected rows: " << er->affected_rows() << std::endl;
         }
@@ -111,7 +111,7 @@ Task<void> test_prepared_statement(IOScheduler* scheduler, AsyncTestState* state
         std::cout << "Testing NULL parameter..." << std::endl;
         {
             std::vector<std::optional<std::string>> params3 = {"Charlie", std::nullopt};
-            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "init"));
+            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MysqlErrorType::kInternal, "init"));
             MYSQL_CO_EXECUTE(client, pr.statement_id, params3, er);
             std::cout << "  Inserted with NULL, affected rows: " << er->affected_rows() << std::endl;
         }
@@ -120,7 +120,7 @@ Task<void> test_prepared_statement(IOScheduler* scheduler, AsyncTestState* state
     // 验证数据
     std::cout << "Verifying data..." << std::endl;
     {
-        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "init"));
+        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MysqlErrorType::kInternal, "init"));
         MYSQL_CO_QUERY(client, "SELECT * FROM galay_stmt_test ORDER BY id", sr);
         std::cout << "  Total rows: " << sr->row_count() << std::endl;
         for (size_t i = 0; i < sr->row_count(); ++i) {
@@ -139,7 +139,7 @@ Task<void> test_prepared_statement(IOScheduler* scheduler, AsyncTestState* state
         if (prep_sel) {
             std::cout << "  Statement ID: " << prep_sel->statement_id << std::endl;
             std::vector<std::optional<std::string>> params = {"Alice"};
-            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, "init"));
+            std::expected<MysqlResultSet, MysqlError> er = std::unexpected(MysqlError(MysqlErrorType::kInternal, "init"));
             MYSQL_CO_EXECUTE(client, prep_sel->statement_id, params, er);
             std::cout << "  Found " << er->row_count() << " rows for Alice" << std::endl;
         }

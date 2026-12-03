@@ -112,18 +112,18 @@ MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t po
 
     m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (m_socket_fd < 0) {
-        return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "Failed to create socket"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to create socket"));
     }
 
     const int original_flags = fcntl(m_socket_fd, F_GETFL, 0);
     if (original_flags < 0) {
         close_socket();
-        return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "Failed to get socket flags"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to get socket flags"));
     }
 
     if (fcntl(m_socket_fd, F_SETFL, original_flags | O_NONBLOCK) < 0) {
         close_socket();
-        return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "Failed to set non-block socket"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to set non-block socket"));
     }
 
     struct sockaddr_in addr{};
@@ -139,7 +139,7 @@ MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t po
         const int ret = ::getaddrinfo(host.c_str(), nullptr, &hints, &result);
         if (ret != 0 || result == nullptr) {
             close_socket();
-            return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION, "Failed to resolve host: " + host));
+            return std::unexpected(MysqlError(MysqlErrorType::kConnection, "Failed to resolve host: " + host));
         }
 
         addr.sin_addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr)->sin_addr;
@@ -149,7 +149,7 @@ MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t po
     int ret = ::connect(m_socket_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
     if (ret < 0 && errno != EINPROGRESS) {
         close_socket();
-        return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "Connect failed"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Connect failed"));
     }
 
     if (ret < 0) {
@@ -159,31 +159,31 @@ MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t po
         const int poll_ret = ::poll(&pfd, 1, static_cast<int>(timeout_ms));
         if (poll_ret <= 0) {
             close_socket();
-            return std::unexpected(MysqlError(MYSQL_ERROR_TIMEOUT, "Connection timed out"));
+            return std::unexpected(MysqlError(MysqlErrorType::kTimeout, "Connection timed out"));
         }
 
         int sock_error = 0;
         socklen_t sock_error_len = sizeof(sock_error);
         if (::getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &sock_error, &sock_error_len) < 0) {
             close_socket();
-            return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "getsockopt failed"));
+            return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "getsockopt failed"));
         }
         if (sock_error != 0) {
             close_socket();
-            return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION,
+            return std::unexpected(MysqlError(MysqlErrorType::kConnection,
                                               "Connect failed: " + std::string(strerror(sock_error))));
         }
     }
 
     if (fcntl(m_socket_fd, F_SETFL, original_flags) < 0) {
         close_socket();
-        return std::unexpected(make_sys_error(MYSQL_ERROR_CONNECTION, "Failed to restore socket flags"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to restore socket flags"));
     }
 
     if (tcp_no_delay) {
         const int nodelay = 1;
         if (::setsockopt(m_socket_fd, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay)) != 0) {
-            auto error = make_sys_error(MYSQL_ERROR_CONNECTION, "Failed to set TCP_NODELAY");
+            auto error = make_sys_error(MysqlErrorType::kConnection, "Failed to set TCP_NODELAY");
             close_socket();
             return std::unexpected(std::move(error));
         }
@@ -220,20 +220,20 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
     auto& [seq_id, payload] = pkt_result.value();
 
     if (payload.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Empty handshake payload"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty handshake payload"));
     }
 
     if (static_cast<uint8_t>(payload[0]) == 0xFF) {
         auto err = m_parser.parse_err(payload.data(), payload.size(), protocol::CLIENT_PROTOCOL_41);
         if (err) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
+            return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
         }
-        return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION, "Server sent error during handshake"));
+        return std::unexpected(MysqlError(MysqlErrorType::kConnection, "Server sent error during handshake"));
     }
 
     auto hs = m_parser.parse_handshake(payload.data(), payload.size());
     if (!hs) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse handshake"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse handshake"));
     }
     m_server_capabilities = hs->capability_flags;
 
@@ -286,7 +286,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         auto& [auth_seq, auth_payload] = auth_result.value();
 
         if (auth_payload.empty()) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Empty auth response"));
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Empty auth response"));
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(auth_payload[0]);
@@ -297,15 +297,15 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         if (first_byte == 0xFF) {
             auto err = m_parser.parse_err(auth_payload.data(), auth_payload.size(), m_server_capabilities);
             if (err) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, err->error_code, err->error_message));
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth, err->error_code, err->error_message));
             }
-            return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Authentication failed"));
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Authentication failed"));
         }
 
         if (first_byte == 0xFE) {
             auto auth_switch = m_parser.parse_auth_switch_request(auth_payload.data(), auth_payload.size());
             if (!auth_switch) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Failed to parse auth switch request"));
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Failed to parse auth switch request"));
             }
 
             auth_plugin_name = std::move(auth_switch->auth_plugin_name);
@@ -315,7 +315,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
                 config.password,
                 auth_plugin_data);
             if (!switched_auth) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, switched_auth.error()));
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth, switched_auth.error()));
             }
 
             auto switched_packet = encode_raw_packet(*switched_auth, static_cast<uint8_t>(auth_seq + 1));
@@ -327,7 +327,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         }
 
         if (first_byte != 0x01) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Unexpected auth response"));
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Unexpected auth response"));
         }
 
         if (auth_payload.size() == 2 && static_cast<uint8_t>(auth_payload[1]) == 0x03) {
@@ -351,18 +351,18 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             auto& [public_key_seq, public_key_payload] = public_key_result.value();
 
             if (public_key_payload.empty()) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Empty public key response"));
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Empty public key response"));
             }
             if (static_cast<uint8_t>(public_key_payload[0]) == 0xFF) {
                 auto err = m_parser.parse_err(public_key_payload.data(),
                                              public_key_payload.size(),
                                              m_server_capabilities);
                 if (err) {
-                    return std::unexpected(MysqlError(MYSQL_ERROR_AUTH,
+                    return std::unexpected(MysqlError(MysqlErrorType::kAuth,
                                                       err->error_code,
                                                       err->error_message));
                 }
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH,
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth,
                                                   "Public key request failed"));
             }
 
@@ -376,7 +376,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
                                                                        auth_plugin_data,
                                                                        public_key_data);
             if (!encrypted) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, encrypted.error()));
+                return std::unexpected(MysqlError(MysqlErrorType::kAuth, encrypted.error()));
             }
 
             auto encrypted_packet = encode_raw_packet(*encrypted,
@@ -388,7 +388,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             continue;
         }
 
-        return std::unexpected(MysqlError(MYSQL_ERROR_AUTH, "Full auth not supported"));
+        return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Full auth not supported"));
     }
 }
 
@@ -402,7 +402,7 @@ MysqlVoidResult MysqlClient::connect(const std::string& host, uint16_t port,
 MysqlVoidResult MysqlClient::send_all(std::string_view data)
 {
     if (!m_connected) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Not connected"));
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
     }
 
     size_t total_sent = 0;
@@ -416,11 +416,11 @@ MysqlVoidResult MysqlClient::send_all(std::string_view data)
                 continue;
             }
             m_connected = false;
-            return std::unexpected(make_sys_error(MYSQL_ERROR_SEND, "Send failed"));
+            return std::unexpected(make_sys_error(MysqlErrorType::kSend, "Send failed"));
         }
         if (n == 0) {
             m_connected = false;
-            return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                               "Connection closed during send"));
         }
         total_sent += static_cast<size_t>(n);
@@ -432,7 +432,7 @@ MysqlVoidResult MysqlClient::send_all(std::string_view data)
 MysqlVoidResult MysqlClient::send_allv(std::span<const struct iovec> iovecs)
 {
     if (!m_connected) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Not connected"));
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
     }
     if (iovecs.empty()) {
         return {};
@@ -485,11 +485,11 @@ MysqlVoidResult MysqlClient::send_allv(std::span<const struct iovec> iovecs)
                 continue;
             }
             m_connected = false;
-            return std::unexpected(make_sys_error(MYSQL_ERROR_SEND, "Writev failed"));
+            return std::unexpected(make_sys_error(MysqlErrorType::kSend, "Writev failed"));
         }
         if (n == 0) {
             m_connected = false;
-            return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED,
+            return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                               "Connection closed during writev"));
         }
 
@@ -520,13 +520,13 @@ MysqlVoidResult MysqlClient::send_allv(std::span<const struct iovec> iovecs)
 MysqlVoidResult MysqlClient::recv_into_ring_buffer()
 {
     if (!m_connected) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED, "Not connected"));
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
     }
 
     struct iovec write_iovecs[2];
     const size_t write_count = m_recv_ring_buffer.get_write_iovecs(write_iovecs, 2);
     if (write_count == 0) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_RECV,
+        return std::unexpected(MysqlError(MysqlErrorType::kRecv,
                                           "Ring buffer exhausted before parsing complete MySQL responses"));
     }
 
@@ -541,12 +541,12 @@ MysqlVoidResult MysqlClient::recv_into_ring_buffer()
 
     if (n < 0) {
         m_connected = false;
-        return std::unexpected(make_sys_error(MYSQL_ERROR_RECV, "Readv failed"));
+        return std::unexpected(make_sys_error(MysqlErrorType::kRecv, "Readv failed"));
     }
 
     if (n == 0) {
         m_connected = false;
-        return std::unexpected(MysqlError(MYSQL_ERROR_CONNECTION_CLOSED,
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                           "Connection closed during recv"));
     }
 
@@ -573,7 +573,7 @@ std::expected<std::optional<MysqlClient::Packet>, MysqlError> MysqlClient::try_e
         if (packet.error() == protocol::ParseError::Incomplete) {
             return std::optional<Packet>{};
         }
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse MySQL packet"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse MySQL packet"));
     }
 
     Packet out{
@@ -606,7 +606,7 @@ MysqlResult MysqlClient::query(const std::string& sql)
 {
     auto cmd = m_encoder.encode_query(sql, 0);
     if (cmd.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_INVALID_PARAM,
+        return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
                                           "MySQL query exceeds single-packet limit"));
     }
 
@@ -628,7 +628,7 @@ MysqlBatchResult MysqlClient::batch(std::span<const protocol::MysqlCommandView> 
     iovecs.reserve(commands.size());
     for (const auto& cmd : commands) {
         if (cmd.encoded.empty()) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_INVALID_PARAM,
+            return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
                                               "Batch command encoded payload is empty"));
         }
         struct iovec iov{};
@@ -685,7 +685,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
     (void)seq_id;
 
     if (payload.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Empty server payload"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty server payload"));
     }
 
     const uint8_t first_byte = static_cast<uint8_t>(payload[0]);
@@ -693,15 +693,15 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
     if (first_byte == 0xFF) {
         auto err = m_parser.parse_err(payload.data(), payload.size(), m_server_capabilities);
         if (err) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
+            return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
         }
-        return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Query error"));
+        return std::unexpected(MysqlError(MysqlErrorType::kQuery, "Query error"));
     }
 
     if (first_byte == 0x00) {
         auto ok = m_parser.parse_ok(payload.data(), payload.size(), m_server_capabilities);
         if (!ok) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse OK packet"));
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse OK packet"));
         }
 
         MysqlResultSet rs;
@@ -716,7 +716,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
     size_t int_consumed = 0;
     auto col_count_result = protocol::read_len_enc_int(payload.data(), payload.size(), int_consumed);
     if (!col_count_result) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column count"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse column count"));
     }
 
     const uint64_t col_count = col_count_result.value();
@@ -732,7 +732,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         (void)cseq;
         auto col = m_parser.parse_column_definition(cpayload.data(), cpayload.size());
         if (!col) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse column definition"));
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse column definition"));
         }
 
         MysqlField field(col->name,
@@ -766,7 +766,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         (void)rseq;
 
         if (rpayload.empty()) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Empty row payload"));
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty row payload"));
         }
 
         const uint8_t fb = static_cast<uint8_t>(rpayload[0]);
@@ -790,9 +790,9 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         if (fb == 0xFF) {
             auto err = m_parser.parse_err(rpayload.data(), rpayload.size(), m_server_capabilities);
             if (err) {
-                return std::unexpected(MysqlError(MYSQL_ERROR_SERVER, err->error_code, err->error_message));
+                return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
             }
-            return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
+            return std::unexpected(MysqlError(MysqlErrorType::kQuery, "Error during row fetch"));
         }
 
         auto row = binary_protocol
@@ -800,7 +800,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
             : m_parser.parse_text_row(rpayload.data(), rpayload.size(), col_count);
         if (!row) {
             return std::unexpected(MysqlError(
-                MYSQL_ERROR_PROTOCOL,
+                MysqlErrorType::kProtocol,
                 binary_protocol ? "Failed to parse binary row" : "Failed to parse text row"));
         }
         rs.add_row(MysqlRow(std::move(row.value())));
@@ -813,7 +813,7 @@ std::expected<MysqlClient::PrepareResult, MysqlError> MysqlClient::prepare(const
 {
     auto cmd = m_encoder.encode_stmt_prepare(sql, 0);
     if (cmd.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_INVALID_PARAM,
+        return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
                                           "MySQL prepare exceeds single-packet limit"));
     }
 
@@ -831,22 +831,22 @@ std::expected<MysqlClient::PrepareResult, MysqlError> MysqlClient::prepare(const
     (void)seq_id;
 
     if (payload.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Empty prepare response"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty prepare response"));
     }
 
     if (static_cast<uint8_t>(payload[0]) == 0xFF) {
         auto err = m_parser.parse_err(payload.data(), payload.size(), m_server_capabilities);
         if (err) {
-            return std::unexpected(MysqlError(MYSQL_ERROR_PREPARED_STMT,
+            return std::unexpected(MysqlError(MysqlErrorType::kPreparedStmt,
                                               err->error_code,
                                               err->error_message));
         }
-        return std::unexpected(MysqlError(MYSQL_ERROR_PREPARED_STMT, "Prepare failed"));
+        return std::unexpected(MysqlError(MysqlErrorType::kPreparedStmt, "Prepare failed"));
     }
 
     auto ok = m_parser.parse_stmt_prepare_ok(payload.data(), payload.size());
     if (!ok) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse prepare ok"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare ok"));
     }
 
     for (uint16_t i = 0; i < ok->num_params; ++i) {
@@ -876,7 +876,7 @@ MysqlResult MysqlClient::stmt_execute(uint32_t stmt_id,
 {
     auto cmd = m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0);
     if (cmd.empty()) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_INVALID_PARAM,
+        return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
                                           "MySQL statement execute exceeds single-packet limit"));
     }
 

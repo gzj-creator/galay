@@ -19,23 +19,23 @@ namespace galay::mysql
 /**
  * @brief MySQL错误类型枚举
  */
-enum MysqlErrorType
+enum class MysqlErrorType
 {
-    MYSQL_ERROR_SUCCESS,          ///< 成功
-    MYSQL_ERROR_CONNECTION,       ///< 连接错误
-    MYSQL_ERROR_AUTH,             ///< 认证错误
-    MYSQL_ERROR_QUERY,            ///< 查询错误
-    MYSQL_ERROR_PROTOCOL,         ///< 协议错误
-    MYSQL_ERROR_TIMEOUT,          ///< 超时错误
-    MYSQL_ERROR_SEND,             ///< 发送错误
-    MYSQL_ERROR_RECV,             ///< 接收错误
-    MYSQL_ERROR_CONNECTION_CLOSED,///< 连接已关闭
-    MYSQL_ERROR_PREPARED_STMT,    ///< 预处理语句错误
-    MYSQL_ERROR_TRANSACTION,      ///< 事务错误
-    MYSQL_ERROR_SERVER,           ///< 服务器返回错误
-    MYSQL_ERROR_INTERNAL,         ///< 内部错误
-    MYSQL_ERROR_BUFFER_OVERFLOW,  ///< 缓冲区溢出
-    MYSQL_ERROR_INVALID_PARAM,    ///< 无效参数
+    kSuccess,          ///< 成功
+    kConnection,       ///< 连接错误
+    kAuth,             ///< 认证错误
+    kQuery,            ///< 查询错误
+    kProtocol,         ///< 协议错误
+    kTimeout,          ///< 超时错误
+    kSend,             ///< 发送错误
+    kRecv,             ///< 接收错误
+    kConnectionClosed,///< 连接已关闭
+    kPreparedStmt,    ///< 预处理语句错误
+    kTransaction,      ///< 事务错误
+    kServer,           ///< 服务器返回错误
+    kInternal,         ///< 内部错误
+    kBufferOverflow,  ///< 缓冲区溢出
+    kInvalidParam,    ///< 无效参数
 };
 
 /**

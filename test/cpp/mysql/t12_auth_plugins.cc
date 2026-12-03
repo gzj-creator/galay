@@ -157,7 +157,7 @@ bool expect_sync_wrong_password_failure(const AuthMatrixConfig& cfg, const AuthC
         client.close();
         return false;
     }
-    if (connect_result.error().type() != MYSQL_ERROR_AUTH) {
+    if (connect_result.error().type() != MysqlErrorType::kAuth) {
         std::cerr << auth.label << " wrong password used unexpected error type: "
                   << connect_result.error().message() << std::endl;
         return false;
@@ -180,7 +180,7 @@ bool expect_sync_unsupported_plugin(const AuthMatrixConfig& cfg, const AuthCase&
 
     const auto error = connect_result.error();
     const auto message = error.message();
-    if (error.type() != MYSQL_ERROR_AUTH) {
+    if (error.type() != MysqlErrorType::kAuth) {
         std::cerr << auth.label << " failed with wrong error type: " << message << std::endl;
         return false;
     }
@@ -250,7 +250,7 @@ Task<void> run_async_matrix(IOScheduler* scheduler,
             finish(*state, false, auth.label + " async unsupported plugin resumed without final result");
             co_return;
         }
-        if (connect_result.error().type() != MYSQL_ERROR_AUTH ||
+        if (connect_result.error().type() != MysqlErrorType::kAuth ||
             !contains(connect_result.error().message(), "Unsupported auth plugin: sha256_password")) {
             finish(*state,
                    false,

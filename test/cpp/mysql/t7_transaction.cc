@@ -78,7 +78,7 @@ Task<void> test_transaction(IOScheduler* scheduler, AsyncTestState* state, mysql
 
     // 验证结果
     {
-        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, ""));
+        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MysqlErrorType::kInternal, ""));
         MYSQL_CO_QUERY(client, "SELECT name, balance FROM galay_tx_test ORDER BY name", sr);
         if (sr) {
             for (size_t i = 0; i < sr->row_count(); ++i) {
@@ -98,7 +98,7 @@ Task<void> test_transaction(IOScheduler* scheduler, AsyncTestState* state, mysql
 
     // 验证回滚后数据不变
     {
-        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MYSQL_ERROR_INTERNAL, ""));
+        std::expected<MysqlResultSet, MysqlError> sr = std::unexpected(MysqlError(MysqlErrorType::kInternal, ""));
         MYSQL_CO_QUERY(client, "SELECT name, balance FROM galay_tx_test WHERE name = 'Alice'", sr);
         if (sr && sr->row_count() > 0) {
             std::cout << "  Alice balance after rollback: " << sr->row(0).get_string(1) << std::endl;

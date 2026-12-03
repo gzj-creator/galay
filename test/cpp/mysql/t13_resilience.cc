@@ -35,7 +35,7 @@ std::expected<int64_t, MysqlError> fetch_connection_id(MysqlClient& client)
         return std::unexpected(result.error());
     }
     if (result->row_count() != 1) {
-        return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "CONNECTION_ID returned no row"));
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "CONNECTION_ID returned no row"));
     }
     return result->row(0).get_int64(0, -1);
 }
@@ -106,8 +106,8 @@ bool test_connection_refused_then_recover(const mysql_test::DbTestConfig& cfg)
         bad_client.close();
         return false;
     }
-    if (bad_connect.error().type() != MYSQL_ERROR_CONNECTION &&
-        bad_connect.error().type() != MYSQL_ERROR_TIMEOUT) {
+    if (bad_connect.error().type() != MysqlErrorType::kConnection &&
+        bad_connect.error().type() != MysqlErrorType::kTimeout) {
         std::cerr << "wrong-port failure used unexpected error type: "
                   << bad_connect.error().message() << std::endl;
         return false;
@@ -159,9 +159,9 @@ bool test_killed_connection_then_reconnect(const mysql_test::DbTestConfig& cfg)
         victim.close();
         return false;
     }
-    if (after_kill.error().type() != MYSQL_ERROR_CONNECTION_CLOSED &&
-        after_kill.error().type() != MYSQL_ERROR_RECV &&
-        after_kill.error().type() != MYSQL_ERROR_SEND) {
+    if (after_kill.error().type() != MysqlErrorType::kConnectionClosed &&
+        after_kill.error().type() != MysqlErrorType::kRecv &&
+        after_kill.error().type() != MysqlErrorType::kSend) {
         std::cerr << "killed connection failed with unexpected error type: "
                   << after_kill.error().message() << std::endl;
         victim.close();
