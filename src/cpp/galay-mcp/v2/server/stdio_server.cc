@@ -302,7 +302,7 @@ void McpStdioServer::run()
     while (m_running) {
         auto message = read_message();
         if (!message) {
-            if (message.error().code() == McpErrorCode::ConnectionClosed) { break; }
+            if (message.error().code() == McpErrorCode::kConnectionClosed) { break; }
             (void)write_message(make_error_response(std::nullopt,
                                                  message.error().to_json_rpc_error_code(),
                                                  message.error().message()));

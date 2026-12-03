@@ -40,7 +40,7 @@ void run_http_server() {
         [](const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
             if (!args.is_object()) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid arguments"
                 ));
                 co_return;
@@ -49,7 +49,7 @@ void run_http_server() {
             auto op = args.at("operation").as_string();
             if (!op) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Missing required parameters"
                 ));
                 co_return;
@@ -59,7 +59,7 @@ void run_http_server() {
             auto bVal = args.at("b");
             if (!aVal.valid() || !bVal.valid()) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Missing required parameters"
                 ));
                 co_return;
@@ -69,7 +69,7 @@ void run_http_server() {
             auto bNum = bVal.as_double();
             if (!aNum) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid parameter 'a'"
                 ));
                 co_return;
@@ -77,7 +77,7 @@ void run_http_server() {
 
             if (!bNum) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid parameter 'b'"
                 ));
                 co_return;
@@ -98,7 +98,7 @@ void run_http_server() {
             } else if (operation == "divide") {
                 if (b == 0) {
                     result = std::unexpected(McpError(
-                        McpErrorCode::InvalidParams,
+                        McpErrorCode::kInvalidParams,
                         "Division by zero"
                     ));
                     co_return;
@@ -106,7 +106,7 @@ void run_http_server() {
                 answer = a / b;
             } else {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid operation"
                 ));
                 co_return;
@@ -123,7 +123,7 @@ void run_http_server() {
             (void)resWriter.end_object();
             if (!resWriter.finish()) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InternalError,
+                    McpErrorCode::kInternalError,
                     "Failed to encode result"
                 ));
                 co_return;
@@ -158,7 +158,7 @@ void run_http_server() {
         [](const std::string& name, const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
             if (!args.is_object()) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid arguments"
                 ));
                 co_return;
@@ -167,7 +167,7 @@ void run_http_server() {
             auto lang = args.at("language").as_string();
             if (!lang) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Missing 'language' parameter"
                 ));
                 co_return;
@@ -191,7 +191,7 @@ void run_http_server() {
             (void)resWriter.end_object();
             if (!resWriter.finish()) {
                 result = std::unexpected(McpError(
-                    McpErrorCode::InternalError,
+                    McpErrorCode::kInternalError,
                     "Failed to encode result"
                 ));
                 co_return;

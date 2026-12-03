@@ -98,7 +98,7 @@ int main()
     second.join();
 
     if (!secondReturned || !firstResult.has_value() || secondResult.has_value() ||
-        secondResult.error().code() != galay::mcp::McpErrorCode::Overload) {
+        secondResult.error().code() != galay::mcp::McpErrorCode::kOverload) {
         std::cerr << "stdio concurrent request was not rejected without blocking"
                   << " second_returned=" << secondReturned
                   << " first_ok=" << firstResult.has_value()

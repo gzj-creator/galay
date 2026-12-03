@@ -70,7 +70,7 @@ struct McpHttpServerTestAccess {
                 while (!quit.load(std::memory_order_acquire)) {
                     auto result = server.notify_tools_list_changed();
                     if (result) accepted.fetch_add(1, std::memory_order_relaxed);
-                    else if (result.error().code() != McpErrorCode::ConnectionClosed) {
+                    else if (result.error().code() != McpErrorCode::kConnectionClosed) {
                         failed.store(true, std::memory_order_release);
                     }
                     // 生产者每 50us 提交一次，制造持续的通知积压，并在停机期间保持并发提交。
@@ -106,7 +106,7 @@ struct McpHttpServerTestAccess {
             passed = passed && !server.is_running() && !rejected &&
                 completed.load(std::memory_order_acquire) == 4002 &&
                 !failed.load(std::memory_order_acquire) &&
-                rejected.error().code() == McpErrorCode::ConnectionClosed &&
+                rejected.error().code() == McpErrorCode::kConnectionClosed &&
                 server.m_subscriptions == nullptr &&
                 server.m_activeSubscriptions.load() == McpHttpServer::kAdmissionClosed;
         }

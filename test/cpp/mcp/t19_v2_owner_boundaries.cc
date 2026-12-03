@@ -26,8 +26,8 @@ galay::kernel::Task<void> connection_failure(
     const auto listened = co_await client.listen({}, [](std::string) { return true; }, filter);
     const auto cause = galay::kernel::IOError(galay::kernel::kParamInvalid, 0).message();
     done->set_value(requested && retried && listened && !tools && !filter &&
-        tools.error().code() == McpErrorCode::ConnectionFailed &&
-        filter.error().code() == McpErrorCode::ConnectionFailed &&
+        tools.error().code() == McpErrorCode::kConnectionFailed &&
+        filter.error().code() == McpErrorCode::kConnectionFailed &&
         tools.error().details() == cause && filter.error().details() == cause);
 }
 
@@ -40,9 +40,9 @@ galay::kernel::Task<void> wrong_owner(
     auto closed = client->close();
     done->set_value(completed.has_value() && !result &&
                     !connected && !closed &&
-                    connected.error().code() == galay::mcp::McpErrorCode::InvalidParams &&
-                    closed.error().code() == galay::mcp::McpErrorCode::InvalidParams &&
-                    result.error().code() == galay::mcp::McpErrorCode::InvalidParams);
+                    connected.error().code() == galay::mcp::McpErrorCode::kInvalidParams &&
+                    closed.error().code() == galay::mcp::McpErrorCode::kInvalidParams &&
+                    result.error().code() == galay::mcp::McpErrorCode::kInvalidParams);
 }
 
 } // namespace
@@ -53,7 +53,7 @@ int main()
     using namespace galay::kernel;
     galay::mcp::v2::McpHttpServer stoppedServer("127.0.0.1", 0, 1, 0);
     const auto rejected = stoppedServer.notify_tools_list_changed();
-    if (rejected || rejected.error().code() != galay::mcp::McpErrorCode::ConnectionClosed) return 3;
+    if (rejected || rejected.error().code() != galay::mcp::McpErrorCode::kConnectionClosed) return 3;
     Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
     if (!runtime.start()) return 1;
     galay::mcp::v2::McpHttpClient client(runtime, "http://127.0.0.1:1/mcp");

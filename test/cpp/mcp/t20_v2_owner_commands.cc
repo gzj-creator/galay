@@ -43,7 +43,7 @@ struct McpHttpServerTestAccess {
 
         if (!server.m_commands.close()) return false;
         auto rejected = server.notify_tools_list_changed();
-        if (rejected || rejected.error().code() != McpErrorCode::Overload) return false;
+        if (rejected || rejected.error().code() != McpErrorCode::kOverload) return false;
         // Release cannot require another command, allocation, or coroutine.
         kernel::detail::set_frame_allocation_failure_for_testing(true);
         subscription.finished.store(true, std::memory_order_release);
@@ -52,7 +52,7 @@ struct McpHttpServerTestAccess {
         if (server.m_subscriptions != nullptr) return false;
         server.m_admission.store(McpHttpServer::kAdmissionClosed);
         rejected = server.notify_tools_list_changed();
-        return !rejected && rejected.error().code() == McpErrorCode::ConnectionClosed;
+        return !rejected && rejected.error().code() == McpErrorCode::kConnectionClosed;
     }
 };
 

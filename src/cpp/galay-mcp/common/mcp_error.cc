@@ -15,29 +15,29 @@ std::string McpError::to_string() const {
 
 int McpError::to_json_rpc_error_code() const {
     switch (m_code) {
-        case McpErrorCode::ParseError:
+        case McpErrorCode::kParseError:
             return ErrorCodes::PARSE_ERROR;
-        case McpErrorCode::InvalidRequest:
+        case McpErrorCode::kInvalidRequest:
             return ErrorCodes::INVALID_REQUEST;
-        case McpErrorCode::MethodNotFound:
-        case McpErrorCode::InvalidMethod:
+        case McpErrorCode::kMethodNotFound:
+        case McpErrorCode::kInvalidMethod:
             return ErrorCodes::METHOD_NOT_FOUND;
-        case McpErrorCode::InvalidTransportMode:
+        case McpErrorCode::kInvalidTransportMode:
             return ErrorCodes::INVALID_REQUEST;
-        case McpErrorCode::Unauthorized:
+        case McpErrorCode::kUnauthorized:
             return ErrorCodes::INVALID_REQUEST;
-        case McpErrorCode::PayloadTooLarge:
+        case McpErrorCode::kPayloadTooLarge:
             return ErrorCodes::INVALID_REQUEST;
-        case McpErrorCode::InvalidParams:
+        case McpErrorCode::kInvalidParams:
             return ErrorCodes::INVALID_PARAMS;
-        case McpErrorCode::InternalError:
-        case McpErrorCode::ToolExecutionFailed:
-        case McpErrorCode::InitializationFailed:
-        case McpErrorCode::ReadError:
-        case McpErrorCode::WriteError:
-        case McpErrorCode::Timeout:
-        case McpErrorCode::Cancelled:
-        case McpErrorCode::Overload:
+        case McpErrorCode::kInternalError:
+        case McpErrorCode::kToolExecutionFailed:
+        case McpErrorCode::kInitializationFailed:
+        case McpErrorCode::kReadError:
+        case McpErrorCode::kWriteError:
+        case McpErrorCode::kTimeout:
+        case McpErrorCode::kCancelled:
+        case McpErrorCode::kOverload:
             return ErrorCodes::INTERNAL_ERROR;
         default:
             return ErrorCodes::INTERNAL_ERROR;

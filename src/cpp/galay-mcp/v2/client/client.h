@@ -30,7 +30,7 @@ struct ClientConfig {
  * @brief Synchronous, ordered MCP stdio client.
  * @details The input/output streams form one request/response wire. Calls
  *          from different threads are not queued or serialized by blocking;
- *          a concurrent call returns `McpErrorCode::Overload` immediately.
+ *          a concurrent call returns `McpErrorCode::kOverload` immediately.
  */
 class McpStdioClient {
 public:

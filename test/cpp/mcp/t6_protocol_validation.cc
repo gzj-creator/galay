@@ -82,23 +82,23 @@ int main()
         return 1;
     }
 
-    if (!require(McpError::timeout().code() == McpErrorCode::Timeout,
+    if (!require(McpError::timeout().code() == McpErrorCode::kTimeout,
                  "timeout error factory returned wrong code")) {
         return 1;
     }
-    if (!require(McpError::cancelled().code() == McpErrorCode::Cancelled,
+    if (!require(McpError::cancelled().code() == McpErrorCode::kCancelled,
                  "cancelled error factory returned wrong code")) {
         return 1;
     }
-    if (!require(McpError::overload().code() == McpErrorCode::Overload,
+    if (!require(McpError::overload().code() == McpErrorCode::kOverload,
                  "overload error factory returned wrong code")) {
         return 1;
     }
-    if (!require(McpError::unauthorized().code() == McpErrorCode::Unauthorized,
+    if (!require(McpError::unauthorized().code() == McpErrorCode::kUnauthorized,
                  "unauthorized error factory returned wrong code")) {
         return 1;
     }
-    if (!require(McpError::payload_too_large().code() == McpErrorCode::PayloadTooLarge,
+    if (!require(McpError::payload_too_large().code() == McpErrorCode::kPayloadTooLarge,
                  "payload-too-large error factory returned wrong code")) {
         return 1;
     }

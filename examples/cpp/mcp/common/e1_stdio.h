@@ -27,7 +27,7 @@ void run_simple_server() {
         [](const json::Json& args) -> std::expected<std::string, McpError> {
             if (!args.is_object()) {
                 return std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Invalid arguments"
                 ));
             }
@@ -35,7 +35,7 @@ void run_simple_server() {
             auto message = args.at("message").as_string();
             if (!message) {
                 return std::unexpected(McpError(
-                    McpErrorCode::InvalidParams,
+                    McpErrorCode::kInvalidParams,
                     "Missing 'message' parameter"
                 ));
             }
@@ -49,7 +49,7 @@ void run_simple_server() {
             (void)writer.end_object();
             if (!writer.finish()) {
                 return std::unexpected(McpError(
-                    McpErrorCode::InternalError,
+                    McpErrorCode::kInternalError,
                     "Failed to encode result"
                 ));
             }

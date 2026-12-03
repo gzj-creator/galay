@@ -22,44 +22,44 @@ namespace galay::mcp {
  *          工具(4xxx)、资源(5xxx)、提示(6xxx)、初始化(7xxx)、IO(8xxx)
  */
 enum class McpErrorCode {
-    Success = 0, ///< 成功，无错误
+    kSuccess = 0, ///< 成功，无错误
 
-    ConnectionFailed = 1000, ///< 连接失败
-    ConnectionClosed = 1001, ///< 连接已关闭
-    ConnectionTimeout = 1002, ///< 连接超时
+    kConnectionFailed = 1000, ///< 连接失败
+    kConnectionClosed = 1001, ///< 连接已关闭
+    kConnectionTimeout = 1002, ///< 连接超时
 
-    ProtocolError = 2000, ///< 协议错误
-    InvalidMessage = 2001, ///< 无效消息
-    InvalidMethod = 2002, ///< 无效方法
-    InvalidParams = 2003, ///< 无效参数
-    InvalidTransportMode = 2004, ///< 当前客户端模式不支持所调用的接口
-    Timeout = 2005, ///< 请求超时
-    Cancelled = 2006, ///< 请求已取消
-    Overload = 2007, ///< 请求过载或超过并发限制
-    Unauthorized = 2008, ///< 未授权
-    PayloadTooLarge = 2009, ///< 请求或响应负载过大
+    kProtocolError = 2000, ///< 协议错误
+    kInvalidMessage = 2001, ///< 无效消息
+    kInvalidMethod = 2002, ///< 无效方法
+    kInvalidParams = 2003, ///< 无效参数
+    kInvalidTransportMode = 2004, ///< 当前客户端模式不支持所调用的接口
+    kTimeout = 2005, ///< 请求超时
+    kCancelled = 2006, ///< 请求已取消
+    kOverload = 2007, ///< 请求过载或超过并发限制
+    kUnauthorized = 2008, ///< 未授权
+    kPayloadTooLarge = 2009, ///< 请求或响应负载过大
 
-    ParseError = 3000, ///< JSON解析错误
-    InvalidRequest = 3001, ///< 无效请求
-    MethodNotFound = 3002, ///< 方法未找到
-    InternalError = 3003, ///< 内部错误
+    kParseError = 3000, ///< JSON解析错误
+    kInvalidRequest = 3001, ///< 无效请求
+    kMethodNotFound = 3002, ///< 方法未找到
+    kInternalError = 3003, ///< 内部错误
 
-    ToolNotFound = 4000, ///< 工具未找到
-    ToolExecutionFailed = 4001, ///< 工具执行失败
+    kToolNotFound = 4000, ///< 工具未找到
+    kToolExecutionFailed = 4001, ///< 工具执行失败
 
-    ResourceNotFound = 5000, ///< 资源未找到
-    ResourceAccessDenied = 5001, ///< 资源访问被拒绝
+    kResourceNotFound = 5000, ///< 资源未找到
+    kResourceAccessDenied = 5001, ///< 资源访问被拒绝
 
-    PromptNotFound = 6000, ///< 提示未找到
+    kPromptNotFound = 6000, ///< 提示未找到
 
-    InitializationFailed = 7000, ///< 初始化失败
-    AlreadyInitialized = 7001, ///< 已经初始化
-    NotInitialized = 7002, ///< 尚未初始化
+    kInitializationFailed = 7000, ///< 初始化失败
+    kAlreadyInitialized = 7001, ///< 已经初始化
+    kNotInitialized = 7002, ///< 尚未初始化
 
-    ReadError = 8000, ///< 读取错误
-    WriteError = 8001, ///< 写入错误
+    kReadError = 8000, ///< 读取错误
+    kWriteError = 8001, ///< 写入错误
 
-    Unknown = 9999 ///< 未知错误
+    kUnknown = 9999 ///< 未知错误
 };
 
 /**
@@ -68,7 +68,7 @@ enum class McpErrorCode {
  */
 class McpError {
 public:
-    McpError() : m_message(""), m_code(McpErrorCode::Success) {} ///< 默认构造，表示成功
+    McpError() : m_message(""), m_code(McpErrorCode::kSuccess) {} ///< 默认构造，表示成功
 
     /**
      * @brief 带错误码和消息的构造函数
@@ -106,7 +106,7 @@ public:
      * @brief 判断是否成功
      * @return 满足所检查条件时返回 true，否则返回 false
      */
-    bool is_success() const { return m_code == McpErrorCode::Success; }
+    bool is_success() const { return m_code == McpErrorCode::kSuccess; }
 
     /**
      * @brief 转换为可读字符串
@@ -125,7 +125,7 @@ public:
      * @return 表示成功的McpError
      */
     static McpError success() {
-        return McpError(McpErrorCode::Success, "");
+        return McpError(McpErrorCode::kSuccess, "");
     }
 
     /**
@@ -134,7 +134,7 @@ public:
      * @return 连接失败的McpError
      */
     static McpError connection_failed(const std::string& details = "") {
-        return McpError(McpErrorCode::ConnectionFailed, "Connection failed", details);
+        return McpError(McpErrorCode::kConnectionFailed, "Connection failed", details);
     }
 
     /**
@@ -143,7 +143,7 @@ public:
      * @return 连接关闭的McpError
      */
     static McpError connection_closed(const std::string& details = "") {
-        return McpError(McpErrorCode::ConnectionClosed, "Connection closed", details);
+        return McpError(McpErrorCode::kConnectionClosed, "Connection closed", details);
     }
 
     /**
@@ -152,7 +152,7 @@ public:
      * @return 连接错误的McpError
      */
     static McpError connection_error(const std::string& details = "") {
-        return McpError(McpErrorCode::ConnectionFailed, "Connection error", details);
+        return McpError(McpErrorCode::kConnectionFailed, "Connection error", details);
     }
 
     /**
@@ -161,7 +161,7 @@ public:
      * @return 协议错误的McpError
      */
     static McpError protocol_error(const std::string& details = "") {
-        return McpError(McpErrorCode::ProtocolError, "Protocol error", details);
+        return McpError(McpErrorCode::kProtocolError, "Protocol error", details);
     }
 
     /**
@@ -170,7 +170,7 @@ public:
      * @return 无效消息的McpError
      */
     static McpError invalid_message(const std::string& details = "") {
-        return McpError(McpErrorCode::InvalidMessage, "Invalid message", details);
+        return McpError(McpErrorCode::kInvalidMessage, "Invalid message", details);
     }
 
     /**
@@ -179,7 +179,7 @@ public:
      * @return 无效方法的McpError
      */
     static McpError invalid_method(const std::string& method) {
-        return McpError(McpErrorCode::InvalidMethod, "Invalid method", method);
+        return McpError(McpErrorCode::kInvalidMethod, "Invalid method", method);
     }
 
     /**
@@ -188,7 +188,7 @@ public:
      * @return 无效参数的McpError
      */
     static McpError invalid_params(const std::string& details = "") {
-        return McpError(McpErrorCode::InvalidParams, "Invalid parameters", details);
+        return McpError(McpErrorCode::kInvalidParams, "Invalid parameters", details);
     }
 
     /**
@@ -197,7 +197,7 @@ public:
      * @return 无效传输模式的McpError
      */
     static McpError invalid_transport_mode(const std::string& details = "") {
-        return McpError(McpErrorCode::InvalidTransportMode, "Invalid transport mode", details);
+        return McpError(McpErrorCode::kInvalidTransportMode, "Invalid transport mode", details);
     }
 
     /**
@@ -206,7 +206,7 @@ public:
      * @return 请求超时的McpError
      */
     static McpError timeout(const std::string& details = "") {
-        return McpError(McpErrorCode::Timeout, "Request timeout", details);
+        return McpError(McpErrorCode::kTimeout, "Request timeout", details);
     }
 
     /**
@@ -215,7 +215,7 @@ public:
      * @return 请求取消的McpError
      */
     static McpError cancelled(const std::string& details = "") {
-        return McpError(McpErrorCode::Cancelled, "Request cancelled", details);
+        return McpError(McpErrorCode::kCancelled, "Request cancelled", details);
     }
 
     /**
@@ -224,7 +224,7 @@ public:
      * @return 过载的McpError
      */
     static McpError overload(const std::string& details = "") {
-        return McpError(McpErrorCode::Overload, "Overload", details);
+        return McpError(McpErrorCode::kOverload, "Overload", details);
     }
 
     /**
@@ -233,7 +233,7 @@ public:
      * @return 未授权的McpError
      */
     static McpError unauthorized(const std::string& details = "") {
-        return McpError(McpErrorCode::Unauthorized, "Unauthorized", details);
+        return McpError(McpErrorCode::kUnauthorized, "Unauthorized", details);
     }
 
     /**
@@ -242,7 +242,7 @@ public:
      * @return 负载过大的McpError
      */
     static McpError payload_too_large(const std::string& details = "") {
-        return McpError(McpErrorCode::PayloadTooLarge, "Payload too large", details);
+        return McpError(McpErrorCode::kPayloadTooLarge, "Payload too large", details);
     }
 
     /**
@@ -251,7 +251,7 @@ public:
      * @return 解析错误的McpError
      */
     static McpError parse_error(const std::string& details = "") {
-        return McpError(McpErrorCode::ParseError, "Parse error", details);
+        return McpError(McpErrorCode::kParseError, "Parse error", details);
     }
 
     /**
@@ -260,7 +260,7 @@ public:
      * @return 无效请求的McpError
      */
     static McpError invalid_request(const std::string& details = "") {
-        return McpError(McpErrorCode::InvalidRequest, "Invalid request", details);
+        return McpError(McpErrorCode::kInvalidRequest, "Invalid request", details);
     }
 
     /**
@@ -269,7 +269,7 @@ public:
      * @return 方法未找到的McpError
      */
     static McpError method_not_found(const std::string& method) {
-        return McpError(McpErrorCode::MethodNotFound, "Method not found", method);
+        return McpError(McpErrorCode::kMethodNotFound, "Method not found", method);
     }
 
     /**
@@ -278,7 +278,7 @@ public:
      * @return 内部错误的McpError
      */
     static McpError internal_error(const std::string& details = "") {
-        return McpError(McpErrorCode::InternalError, "Internal error", details);
+        return McpError(McpErrorCode::kInternalError, "Internal error", details);
     }
 
     /**
@@ -287,7 +287,7 @@ public:
      * @return 工具未找到的McpError
      */
     static McpError tool_not_found(const std::string& toolName) {
-        return McpError(McpErrorCode::ToolNotFound, "Tool not found", toolName);
+        return McpError(McpErrorCode::kToolNotFound, "Tool not found", toolName);
     }
 
     /**
@@ -296,7 +296,7 @@ public:
      * @return 工具执行失败的McpError
      */
     static McpError tool_execution_failed(const std::string& details = "") {
-        return McpError(McpErrorCode::ToolExecutionFailed, "Tool execution failed", details);
+        return McpError(McpErrorCode::kToolExecutionFailed, "Tool execution failed", details);
     }
 
     /**
@@ -305,7 +305,7 @@ public:
      * @return 工具错误的McpError
      */
     static McpError tool_error(const std::string& details = "") {
-        return McpError(McpErrorCode::ToolExecutionFailed, "Tool error", details);
+        return McpError(McpErrorCode::kToolExecutionFailed, "Tool error", details);
     }
 
     /**
@@ -314,7 +314,7 @@ public:
      * @return 资源未找到的McpError
      */
     static McpError resource_not_found(const std::string& uri) {
-        return McpError(McpErrorCode::ResourceNotFound, "Resource not found", uri);
+        return McpError(McpErrorCode::kResourceNotFound, "Resource not found", uri);
     }
 
     /**
@@ -323,7 +323,7 @@ public:
      * @return 提示未找到的McpError
      */
     static McpError prompt_not_found(const std::string& name) {
-        return McpError(McpErrorCode::PromptNotFound, "Prompt not found", name);
+        return McpError(McpErrorCode::kPromptNotFound, "Prompt not found", name);
     }
 
     /**
@@ -332,7 +332,7 @@ public:
      * @return 初始化失败的McpError
      */
     static McpError initialization_failed(const std::string& details = "") {
-        return McpError(McpErrorCode::InitializationFailed, "Initialization failed", details);
+        return McpError(McpErrorCode::kInitializationFailed, "Initialization failed", details);
     }
 
     /**
@@ -340,7 +340,7 @@ public:
      * @return 已初始化的McpError
      */
     static McpError already_initialized() {
-        return McpError(McpErrorCode::AlreadyInitialized, "Already initialized", "");
+        return McpError(McpErrorCode::kAlreadyInitialized, "Already initialized", "");
     }
 
     /**
@@ -348,7 +348,7 @@ public:
      * @return 未初始化的McpError
      */
     static McpError not_initialized() {
-        return McpError(McpErrorCode::NotInitialized, "Not initialized", "");
+        return McpError(McpErrorCode::kNotInitialized, "Not initialized", "");
     }
 
     /**
@@ -357,7 +357,7 @@ public:
      * @return 读取错误的McpError
      */
     static McpError read_error(const std::string& details = "") {
-        return McpError(McpErrorCode::ReadError, "Read error", details);
+        return McpError(McpErrorCode::kReadError, "Read error", details);
     }
 
     /**
@@ -366,7 +366,7 @@ public:
      * @return 写入错误的McpError
      */
     static McpError write_error(const std::string& details = "") {
-        return McpError(McpErrorCode::WriteError, "Write error", details);
+        return McpError(McpErrorCode::kWriteError, "Write error", details);
     }
 
     /**
@@ -375,7 +375,7 @@ public:
      * @return 未知错误的McpError
      */
     static McpError unknown(const std::string& details = "") {
-        return McpError(McpErrorCode::Unknown, "Unknown error", details);
+        return McpError(McpErrorCode::kUnknown, "Unknown error", details);
     }
 
     /**
@@ -384,7 +384,7 @@ public:
      * @return 无效响应的McpError
      */
     static McpError invalid_response(const std::string& details = "") {
-        return McpError(McpErrorCode::InvalidMessage, "Invalid response", details);
+        return McpError(McpErrorCode::kInvalidMessage, "Invalid response", details);
     }
 
     /**
@@ -397,17 +397,17 @@ public:
     static McpError from_json_rpc_error(int code, const std::string& message, const std::string& details = "") {
         McpErrorCode mcpCode;
         if (code == -32700) {
-            mcpCode = McpErrorCode::ParseError;
+            mcpCode = McpErrorCode::kParseError;
         } else if (code == -32600) {
-            mcpCode = McpErrorCode::InvalidRequest;
+            mcpCode = McpErrorCode::kInvalidRequest;
         } else if (code == -32601) {
-            mcpCode = McpErrorCode::MethodNotFound;
+            mcpCode = McpErrorCode::kMethodNotFound;
         } else if (code == -32602) {
-            mcpCode = McpErrorCode::InvalidParams;
+            mcpCode = McpErrorCode::kInvalidParams;
         } else if (code == -32603) {
-            mcpCode = McpErrorCode::InternalError;
+            mcpCode = McpErrorCode::kInternalError;
         } else {
-            mcpCode = McpErrorCode::Unknown;
+            mcpCode = McpErrorCode::kUnknown;
         }
         return McpError(mcpCode, message, details);
     }

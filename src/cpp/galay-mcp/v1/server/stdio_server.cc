@@ -126,7 +126,7 @@ void McpStdioServer::run() {
     while (m_running) {
         auto messageResult = read_message();
         if (!messageResult) {
-            if (messageResult.error().code() == McpErrorCode::PayloadTooLarge) {
+            if (messageResult.error().code() == McpErrorCode::kPayloadTooLarge) {
                 send_error(0, messageResult.error().to_json_rpc_error_code(), messageResult.error().message(), "");
                 continue;
             }
