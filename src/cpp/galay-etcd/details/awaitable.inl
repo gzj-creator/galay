@@ -20,7 +20,7 @@ details::PostJsonAwaitable::PostJsonAwaitable(
     : m_ctx(std::nullopt)
 {
     if (!client.m_connected || client.m_socket == nullptr || client.m_http_session == nullptr) {
-        client.set_error(EtcdErrorType::NotConnected, "etcd client is not connected");
+        client.set_error(EtcdErrorType::kNotConnected, "etcd client is not connected");
         return;
     }
 
@@ -42,7 +42,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
 {
     if (!m_ctx.has_value()) {
         ETCD_LOG_WARN("[async] [request]", "request rejected error=etcd client is not connected");
-        return std::unexpected(EtcdError(EtcdErrorType::NotConnected, "etcd client is not connected"));
+        return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "etcd client is not connected"));
     }
 
     auto response_result = m_ctx->awaitable.await_resume();
@@ -56,7 +56,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
     }
 
     if (!response_result->has_value()) {
-        EtcdError error(EtcdErrorType::Internal, "http response incomplete");
+        EtcdError error(EtcdErrorType::kInternal, "http response incomplete");
         m_ctx->owner->set_error(error);
         ETCD_LOG_ERROR("[async] [request]", "http response incomplete endpoint={}",
                        m_ctx->owner->m_config.endpoint);
@@ -69,7 +69,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
 
     if (status_code < 200 || status_code >= 300) {
         EtcdError error(
-            EtcdErrorType::Server,
+            EtcdErrorType::kServer,
             "HTTP status=" + std::to_string(status_code) +
             ", body=" + response_body);
         m_ctx->owner->set_error(error);
@@ -154,7 +154,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
 {
     client->reset_last_operation();
     if (client->m_scheduler == nullptr) {
-        EtcdError error(EtcdErrorType::Internal, "IOScheduler is null");
+        EtcdError error(EtcdErrorType::kInternal, "IOScheduler is null");
         client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "scheduler is null endpoint={}",
                        client->m_config.endpoint);
@@ -173,7 +173,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         const std::string message = client->m_endpoint_error.empty()
             ? "invalid endpoint"
             : client->m_endpoint_error;
-        EtcdError error(EtcdErrorType::InvalidEndpoint, message);
+        EtcdError error(EtcdErrorType::kInvalidEndpoint, message);
         client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "invalid endpoint endpoint={} error={}",
                        client->m_config.endpoint,
@@ -184,7 +184,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
 
     client->m_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(client->m_ip_type));
     if (!client->m_socket || client->m_socket->handle().fd < 0) {
-        EtcdError error(EtcdErrorType::Connection, "Failed to create TCP socket");
+        EtcdError error(EtcdErrorType::kConnection, "Failed to create TCP socket");
         client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "prepare connect failed endpoint={} error={}",
                        client->m_config.endpoint,
@@ -198,7 +198,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
 
     auto nonblock_result = client->m_socket->option().handle_non_block();
     if (!nonblock_result.has_value()) {
-        EtcdError error = map_kernel_io_error(nonblock_result.error(), EtcdErrorType::Connection);
+        EtcdError error = map_kernel_io_error(nonblock_result.error(), EtcdErrorType::kConnection);
         client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "set nonblocking failed endpoint={} error={}",
                        client->m_config.endpoint,
@@ -212,7 +212,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
     if (client->m_network_config.tcp_no_delay) {
         auto nodelay_result = client->m_socket->option().handle_tcp_no_delay();
         if (!nodelay_result.has_value()) {
-            EtcdError error = map_kernel_io_error(nodelay_result.error(), EtcdErrorType::Connection);
+            EtcdError error = map_kernel_io_error(nodelay_result.error(), EtcdErrorType::kConnection);
             client->set_error(error);
             ETCD_LOG_ERROR("[async] [connect]", "set TCP_NODELAY failed endpoint={} error={}",
                            client->m_config.endpoint,
@@ -272,7 +272,7 @@ void details::ConnectAwaitable::Machine::on_connect(
             *m_state.client->m_socket,
             m_state.client->m_network_config.buffer_size));
     if (!m_state.client->m_http_session) {
-        EtcdError error(EtcdErrorType::Internal, "create http session failed: out of memory");
+        EtcdError error(EtcdErrorType::kInternal, "create http session failed: out of memory");
         m_state.client->set_error(error);
         ETCD_LOG_ERROR("[async] [connect]", "create http session failed endpoint={} error={}",
                        m_state.client->m_config.endpoint,

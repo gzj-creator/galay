@@ -70,24 +70,24 @@ EtcdError map_http_error(const galay::http::HttpError& error)
     case kRequestTimeOut:
     case kSendTimeOut:
     case kRecvTimeOut:
-        return EtcdError(EtcdErrorType::Timeout, error.message());
+        return EtcdError(EtcdErrorType::kTimeout, error.message());
     case kTcpConnectError:
-        return EtcdError(EtcdErrorType::Connection, error.message());
+        return EtcdError(EtcdErrorType::kConnection, error.message());
     case kTcpSendError:
     case kSendError:
-        return EtcdError(EtcdErrorType::Send, error.message());
+        return EtcdError(EtcdErrorType::kSend, error.message());
     case kTcpRecvError:
     case kRecvError:
-        return EtcdError(EtcdErrorType::Recv, error.message());
+        return EtcdError(EtcdErrorType::kRecv, error.message());
     case kConnectionClose:
-        return EtcdError(EtcdErrorType::Connection, error.message());
+        return EtcdError(EtcdErrorType::kConnection, error.message());
     default:
-        return EtcdError(EtcdErrorType::Http, error.message());
+        return EtcdError(EtcdErrorType::kHttp, error.message());
     }
 }
 
 EtcdError map_kernel_io_error(const galay::kernel::IOError& error,
-                           EtcdErrorType fallback = EtcdErrorType::Connection)
+                           EtcdErrorType fallback = EtcdErrorType::kConnection)
 {
     using galay::kernel::IOError;
     using galay::kernel::kConnectFailed;
@@ -98,18 +98,18 @@ EtcdError map_kernel_io_error(const galay::kernel::IOError& error,
     using galay::kernel::kTimeout;
 
     if (IOError::contains(error.code(), kTimeout)) {
-        return EtcdError(EtcdErrorType::Timeout, error.message());
+        return EtcdError(EtcdErrorType::kTimeout, error.message());
     }
     if (IOError::contains(error.code(), kSendFailed)) {
-        return EtcdError(EtcdErrorType::Send, error.message());
+        return EtcdError(EtcdErrorType::kSend, error.message());
     }
     if (IOError::contains(error.code(), kRecvFailed)) {
-        return EtcdError(EtcdErrorType::Recv, error.message());
+        return EtcdError(EtcdErrorType::kRecv, error.message());
     }
     if (IOError::contains(error.code(), kConnectFailed) ||
         IOError::contains(error.code(), kDisconnectError) ||
         IOError::contains(error.code(), kNotRunningOnIOScheduler)) {
-        return EtcdError(EtcdErrorType::Connection, error.message());
+        return EtcdError(EtcdErrorType::kConnection, error.message());
     }
     return EtcdError(fallback, error.message());
 }
@@ -167,18 +167,18 @@ EtcdVoidResult connect_with_timeout(
         }
         const int error_number = errno;
         if (is_timeout_errno(error_number)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::Timeout, "connect timeout", error_number));
+            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", error_number));
         }
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "connect failed", error_number));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", error_number));
     }
 
     if (!set_socket_blocking(fd, false)) {
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "set nonblocking for connect failed", errno));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "set nonblocking for connect failed", errno));
     }
 
     if (::connect(fd, address, address_len) == 0) {
         if (!set_socket_blocking(fd, true)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::Connection, "restore blocking mode failed", errno));
+            return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "restore blocking mode failed", errno));
         }
         return {};
     }
@@ -187,9 +187,9 @@ EtcdVoidResult connect_with_timeout(
         const int error_number = errno;
         (void)set_socket_blocking(fd, true);
         if (is_timeout_errno(error_number)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::Timeout, "connect timeout", error_number));
+            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", error_number));
         }
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "connect failed", error_number));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", error_number));
     }
 
     pollfd pfd{};
@@ -207,12 +207,12 @@ EtcdVoidResult connect_with_timeout(
 
     if (poll_result == 0) {
         (void)set_socket_blocking(fd, true);
-        return std::unexpected(EtcdError(EtcdErrorType::Timeout, "connect timeout"));
+        return std::unexpected(EtcdError(EtcdErrorType::kTimeout, "connect timeout"));
     }
     if (poll_result < 0) {
         const int error_number = errno;
         (void)set_socket_blocking(fd, true);
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "poll connect failed", error_number));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "poll connect failed", error_number));
     }
 
     int socket_error = 0;
@@ -220,18 +220,18 @@ EtcdVoidResult connect_with_timeout(
     if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len) != 0) {
         const int error_number = errno;
         (void)set_socket_blocking(fd, true);
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "getsockopt connect failed", error_number));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "getsockopt connect failed", error_number));
     }
 
     if (!set_socket_blocking(fd, true)) {
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "restore blocking mode failed", errno));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "restore blocking mode failed", errno));
     }
 
     if (socket_error != 0) {
         if (is_timeout_errno(socket_error)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::Timeout, "connect timeout", socket_error));
+            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", socket_error));
         }
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "connect failed", socket_error));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", socket_error));
     }
 
     return {};
@@ -249,15 +249,15 @@ EtcdVoidResult send_all(int fd, std::string_view payload)
             continue;
         }
         if (sent_now == 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::Send, "send returned zero"));
+            return std::unexpected(EtcdError(EtcdErrorType::kSend, "send returned zero"));
         }
         if (errno == EINTR) {
             continue;
         }
         if (is_timeout_errno(errno)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::Timeout, "send timeout", errno));
+            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "send timeout", errno));
         }
-        return std::unexpected(make_errno_error(EtcdErrorType::Send, "send failed", errno));
+        return std::unexpected(make_errno_error(EtcdErrorType::kSend, "send failed", errno));
     }
     return {};
 }
@@ -270,10 +270,10 @@ EtcdVoidResult set_socket_timeouts(int fd, std::chrono::milliseconds timeout)
     tv.tv_usec = static_cast<decltype(tv.tv_usec)>((total_ms % 1000) * 1000);
 
     if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "setsockopt SO_SNDTIMEO failed", errno));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "setsockopt SO_SNDTIMEO failed", errno));
     }
     if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
-        return std::unexpected(make_errno_error(EtcdErrorType::Connection, "setsockopt SO_RCVTIMEO failed", errno));
+        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "setsockopt SO_RCVTIMEO failed", errno));
     }
     return {};
 }
@@ -295,11 +295,11 @@ std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view 
         ? header_block
         : header_block.substr(0, status_line_end);
     if (status_line.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "invalid http response status line"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http response status line"));
     }
     const size_t first_space = status_line.find(' ');
     if (first_space == std::string_view::npos) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "invalid http status line format"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status line format"));
     }
     size_t second_space = status_line.find(' ', first_space + 1);
     if (second_space == std::string_view::npos) {
@@ -314,7 +314,7 @@ std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view 
         status_code_view.data() + status_code_view.size(),
         status_code);
     if (status_ec != std::errc() || status_ptr != status_code_view.data() + status_code_view.size()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "invalid http status code"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status code"));
     }
     headers.status_code = status_code;
 
@@ -344,10 +344,10 @@ std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view 
                     value.data() + value.size(),
                     parsed);
                 if (len_ec != std::errc() || len_ptr != value.data() + value.size()) {
-                    return std::unexpected(EtcdError(EtcdErrorType::Parse, "invalid content-length value"));
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid content-length value"));
                 }
                 if (parsed > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
-                    return std::unexpected(EtcdError(EtcdErrorType::Parse, "content-length value too large"));
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
                 }
                 headers.content_length = static_cast<size_t>(parsed);
             } else if (equals_ascii_ignore_case(key, "transfer-encoding")) {
@@ -502,7 +502,7 @@ struct AsyncEtcdClientPoolState
         }
         if (endpoints.empty()) {
             init_error.emplace(
-                EtcdErrorType::InvalidEndpoint,
+                EtcdErrorType::kInvalidEndpoint,
                 "cluster endpoints are empty");
             return;
         }
@@ -510,13 +510,13 @@ struct AsyncEtcdClientPoolState
         const size_t per_endpoint = config.production.connections_per_endpoint;
         if (per_endpoint == 0) {
             init_error.emplace(
-                EtcdErrorType::InvalidParam,
+                EtcdErrorType::kInvalidParam,
                 "connections_per_endpoint must be greater than zero");
             return;
         }
         if (endpoints.size() > std::numeric_limits<size_t>::max() / per_endpoint) {
             init_error.emplace(
-                EtcdErrorType::InvalidParam,
+                EtcdErrorType::kInvalidParam,
                 "configured async client pool size overflows size_t");
             return;
         }
@@ -536,7 +536,7 @@ struct AsyncEtcdClientPoolState
                 if (!enqueued) {
                     queue_failed.store(true, std::memory_order_release);
                     init_error.emplace(
-                        EtcdErrorType::Internal,
+                        EtcdErrorType::kInternal,
                         "failed to initialize async client pool queue");
                     return;
                 }
@@ -641,21 +641,21 @@ AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::try_acquire()
 {
     if (m_state == nullptr) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::Internal, "async client pool is moved from"));
+            EtcdError(EtcdErrorType::kInternal, "async client pool is moved from"));
     }
     if (m_state->init_error.has_value()) {
         return std::unexpected(*m_state->init_error);
     }
     if (m_state->queue_failed.load(std::memory_order_acquire)) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::Internal, "async client pool queue failed"));
+            EtcdError(EtcdErrorType::kInternal, "async client pool queue failed"));
     }
 
     AsyncEtcdClient* client = nullptr;
     const bool dequeued = m_state->idle_clients.try_dequeue(client);
     if (!dequeued || client == nullptr) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::PoolExhausted, "no idle AsyncEtcdClient"));
+            EtcdError(EtcdErrorType::kPoolExhausted, "no idle AsyncEtcdClient"));
     }
     m_state->borrowed_count.fetch_add(1, std::memory_order_acq_rel);
     return AsyncEtcdClientLease(m_state, client);
@@ -831,7 +831,7 @@ AsyncEtcdClient::PipelineAwaitable AsyncEtcdClient::pipeline(std::vector<Pipelin
 EtcdBoolResult AsyncEtcdClient::watch(const std::string& key, WatchTaskHandler handler)
 {
     if (m_scheduler == nullptr) {
-        EtcdError error(EtcdErrorType::Internal, "IOScheduler is null");
+        EtcdError error(EtcdErrorType::kInternal, "IOScheduler is null");
         set_error(error);
         ETCD_LOG_ERROR("[async] [watch]", "scheduler is null key={}", key);
         return std::unexpected(error);
@@ -871,7 +871,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     reset_last_operation();
 
     if (!dispatch) {
-        EtcdError error(EtcdErrorType::InvalidParam, "watch handler must not be empty");
+        EtcdError error(EtcdErrorType::kInvalidParam, "watch handler must not be empty");
         set_error(error);
         ETCD_LOG_WARN("[async] [watch]", "watch handler is empty key={}", key);
         return std::unexpected(error);
@@ -879,7 +879,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
 
     auto endpoint_result = parse_endpoint(m_config.endpoint);
     if (!endpoint_result.has_value()) {
-        EtcdError error(EtcdErrorType::InvalidEndpoint, endpoint_result.error());
+        EtcdError error(EtcdErrorType::kInvalidEndpoint, endpoint_result.error());
         set_error(error);
         ETCD_LOG_ERROR("[async] [watch]", "invalid endpoint endpoint={} key={} error={}",
                        m_config.endpoint,
@@ -889,7 +889,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     }
     if (endpoint_result->secure) {
         EtcdError error(
-            EtcdErrorType::InvalidEndpoint,
+            EtcdErrorType::kInvalidEndpoint,
             "https endpoint is not supported in AsyncEtcdClient watch: " + m_config.endpoint);
         set_error(error);
         ETCD_LOG_WARN("[async] [watch]", "unsupported https endpoint={} key={}",
@@ -908,12 +908,12 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     }
 
     if (m_scheduler == nullptr) {
-        EtcdError error(EtcdErrorType::InvalidParam, "scheduler must not be null for coroutine watch");
+        EtcdError error(EtcdErrorType::kInvalidParam, "scheduler must not be null for coroutine watch");
         set_error(error);
         return std::unexpected(error);
     }
     if (!m_endpoint_valid || !m_server_host.has_value()) {
-        EtcdError error(EtcdErrorType::InvalidEndpoint,
+        EtcdError error(EtcdErrorType::kInvalidEndpoint,
                         m_endpoint_error.empty() ? "invalid etcd endpoint" : m_endpoint_error);
         set_error(error);
         return std::unexpected(error);
@@ -1017,7 +1017,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                 }
                 if (!decoded.empty()) {
                     line_buffer.append(decoded);
-                    EtcdError dispatch_error(EtcdErrorType::Success);
+                    EtcdError dispatch_error(EtcdErrorType::kSuccess);
                     if (!dispatch_watch_lines(line_buffer, on_event, &dispatch_error)) {
                         return false;
                     }
@@ -1033,7 +1033,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
             }
             if (!to_append.empty()) {
                 line_buffer.append(to_append.data(), to_append.size());
-                EtcdError dispatch_error(EtcdErrorType::Success);
+                EtcdError dispatch_error(EtcdErrorType::kSuccess);
                 if (!dispatch_watch_lines(line_buffer, on_event, &dispatch_error)) {
                     return false;
                 }
@@ -1105,7 +1105,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
 
         if (!line_buffer.empty()) {
             line_buffer.push_back('\n');
-            EtcdError dispatch_error(EtcdErrorType::Success);
+            EtcdError dispatch_error(EtcdErrorType::kSuccess);
             (void)dispatch_watch_lines(line_buffer, on_event, &dispatch_error);
         }
 
@@ -1121,7 +1121,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
     if (!galay::kernel::schedule_task(
             m_scheduler,
             run_watch(worker, ip_type, server_host, request, network_config, watch_key, std::move(dispatch)))) {
-        EtcdError error(EtcdErrorType::Internal, "failed to schedule coroutine watch task");
+        EtcdError error(EtcdErrorType::kInternal, "failed to schedule coroutine watch task");
         set_error(error);
         return std::unexpected(error);
     }
@@ -1171,7 +1171,7 @@ std::expected<std::string, EtcdError> AsyncEtcdClient::resume_post_or_current(
 {
     if (post_awaitable == nullptr) {
         if (m_last_error.is_ok()) {
-            return std::unexpected(EtcdError(EtcdErrorType::Internal, "post awaitable not started"));
+            return std::unexpected(EtcdError(EtcdErrorType::kInternal, "post awaitable not started"));
         }
         return std::unexpected(m_last_error);
     }
@@ -1187,7 +1187,7 @@ std::expected<std::string, EtcdError> AsyncEtcdClient::resume_post_or_current(
 
 void AsyncEtcdClient::reset_last_operation()
 {
-    m_last_error = EtcdError(EtcdErrorType::Success);
+    m_last_error = EtcdError(EtcdErrorType::kSuccess);
 }
 
 void AsyncEtcdClient::set_error(EtcdErrorType type, const std::string& message)

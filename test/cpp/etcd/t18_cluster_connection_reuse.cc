@@ -78,7 +78,7 @@ bool stress_pool(Pool& pool)
                         acquired = true;
                         break;
                     }
-                    if (lease.error().type() != galay::etcd::EtcdErrorType::PoolExhausted) {
+                    if (lease.error().type() != galay::etcd::EtcdErrorType::kPoolExhausted) {
                         failed.store(true, std::memory_order_release);
                         break;
                     }
@@ -133,7 +133,7 @@ int main()
     }
     auto exhausted_sync = sync_pool.try_acquire();
     if (exhausted_sync.has_value() ||
-        exhausted_sync.error().type() != galay::etcd::EtcdErrorType::PoolExhausted) {
+        exhausted_sync.error().type() != galay::etcd::EtcdErrorType::kPoolExhausted) {
         return fail("sync pool exhaustion should return PoolExhausted");
     }
 
@@ -189,7 +189,7 @@ int main()
         .build();
     auto invalid_sync = empty_sync_pool.try_acquire();
     if (invalid_sync.has_value() ||
-        invalid_sync.error().type() != galay::etcd::EtcdErrorType::InvalidParam) {
+        invalid_sync.error().type() != galay::etcd::EtcdErrorType::kInvalidParam) {
         return fail("zero connections per endpoint should be rejected");
     }
 
@@ -199,7 +199,7 @@ int main()
         .build();
     auto invalid_async = empty_async_pool.try_acquire();
     if (invalid_async.has_value() ||
-        invalid_async.error().type() != galay::etcd::EtcdErrorType::InvalidParam) {
+        invalid_async.error().type() != galay::etcd::EtcdErrorType::kInvalidParam) {
         return fail("async zero connections per endpoint should be rejected");
     }
 
@@ -209,13 +209,13 @@ int main()
     galay::etcd::EtcdClusterClient no_endpoint_sync(empty_config);
     auto no_endpoint_sync_result = no_endpoint_sync.try_acquire();
     if (no_endpoint_sync_result.has_value() ||
-        no_endpoint_sync_result.error().type() != galay::etcd::EtcdErrorType::InvalidEndpoint) {
+        no_endpoint_sync_result.error().type() != galay::etcd::EtcdErrorType::kInvalidEndpoint) {
         return fail("sync pool without endpoints should return InvalidEndpoint");
     }
     galay::etcd::AsyncEtcdClusterClient no_endpoint_async(nullptr, std::move(empty_config));
     auto no_endpoint_async_result = no_endpoint_async.try_acquire();
     if (no_endpoint_async_result.has_value() ||
-        no_endpoint_async_result.error().type() != galay::etcd::EtcdErrorType::InvalidEndpoint) {
+        no_endpoint_async_result.error().type() != galay::etcd::EtcdErrorType::kInvalidEndpoint) {
         return fail("async pool without endpoints should return InvalidEndpoint");
     }
 

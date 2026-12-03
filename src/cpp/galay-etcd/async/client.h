@@ -508,7 +508,7 @@ using AsyncEtcdClientAcquireResult = std::expected<AsyncEtcdClientLease, EtcdErr
  * @details 为每个 endpoint 创建固定数量且绑定同一 IOScheduler 的 AsyncEtcdClient。
  *          调用方通过 try_acquire() 获取独占租约，再直接 co_await client 操作；池本身
  *          不执行连接、请求、重试或健康检查。
- * @note try_acquire() 不挂起、不阻塞；池空时返回 EtcdErrorType::PoolExhausted。
+ * @note try_acquire() 不挂起、不阻塞；池空时返回 EtcdErrorType::kPoolExhausted。
  */
 class AsyncEtcdClusterClient
 {
@@ -691,7 +691,7 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
     auto operation_task_result = co_await std::invoke(fn, *lease);
     if (!operation_task_result.has_value()) {
         co_return std::unexpected(EtcdError(
-            EtcdErrorType::Internal,
+            EtcdErrorType::kInternal,
             std::string(operation_task_result.error().message())));
     }
     co_return std::move(operation_task_result.value());

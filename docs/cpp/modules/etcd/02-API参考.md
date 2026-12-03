@@ -240,7 +240,7 @@ enum class EtcdErrorType {
 
 class EtcdError {
 public:
-    EtcdError(EtcdErrorType type = EtcdErrorType::Success);
+    EtcdError(EtcdErrorType type = EtcdErrorType::kSuccess);
     EtcdError(EtcdErrorType type, std::string extra_msg);
 
     EtcdErrorType type() const;
@@ -400,7 +400,7 @@ public:
 - `with_client(fn)` 是常规入口：取得租约、在需要时同步连接、执行 `fn(EtcdClient&)`，并返回 `std::expected<T, EtcdError>`
 - `acquire_connected()` 适合需要跨多个操作持有同一 client 的场景；它返回已经连接的 move-only 租约
 - `try_acquire()` 仍作为低阶非阻塞入口保留：只访问无锁空闲队列，不连接网络、不执行请求
-- 池空返回 `EtcdErrorType::PoolExhausted`
+- 池空返回 `EtcdErrorType::kPoolExhausted`
 - 租约为 move-only；`with_client()` 的成功、建连失败、回调错误路径都会由 RAII 自动归还，手动租约析构或 `release()` 也会归还
 - pool 本身可移动，已经借出的租约仍会归还到同一共享 pool state
 
@@ -488,7 +488,7 @@ public:
 
 - `with_client(fn)` 接受 `Task<std::expected<T, EtcdError>>(AsyncEtcdClient&)` 形式的操作；它自动取得租约、按需异步连接并等待操作完成
 - `fn` 按值保存在协程 frame 中，租约也会 move 到 frame 局部，因此两者都能安全跨越所有 `co_await`
-- 回调 Task 的调度或结果消费错误会映射为 `EtcdErrorType::Internal`，并在 `EtcdError::message()` 中保留原 `TaskResultError` 消息；操作自身的 `EtcdError` 原样传播
+- 回调 Task 的调度或结果消费错误会映射为 `EtcdErrorType::kInternal`，并在 `EtcdError::message()` 中保留原 `TaskResultError` 消息；操作自身的 `EtcdError` 原样传播
 - `acquire_connected()` 返回自动完成连接的租约，适合在一个协程中连续执行多个操作
 - `try_acquire()` 仍作为低阶入口保留；它本身不挂起协程，池空时立即返回 `PoolExhausted`
 - 成功返回 move-only `AsyncEtcdClientLease`，调用方随后直接 `co_await lease->connect()/get()/put()`
@@ -593,7 +593,7 @@ public:
 - `force_timeout` 有值时优先使用它；否则在启用了 `request_timeout` 时沿用配置超时
 - `await_suspend()` 直接转发到底层 `HttpSessionAwaitable`
 - `await_resume()` 会映射 HTTP / kernel 错误到 `EtcdError`，并在成功时直接返回响应体解析后的结构化结果
-- HTTP 状态码不在 `2xx` 区间时，`await_resume()` 直接返回 `EtcdErrorType::Server`
+- HTTP 状态码不在 `2xx` 区间时，`await_resume()` 直接返回 `EtcdErrorType::kServer`
 
 ### 公开 awaitable 的 `await_*` 语义
 
@@ -760,7 +760,7 @@ std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_txn_res
 
 语义补充：
 
-- `parse_etcd_success_object()` 是通用入口：把 body 解析为 JSON object，并把 simdjson 错误映射成 `EtcdErrorType::Parse`
+- `parse_etcd_success_object()` 是通用入口：把 body 解析为 JSON object，并把 simdjson 错误映射成 `EtcdErrorType::kParse`
 - `parse_kvs_from_object()` 从 etcd 返回对象中解码 `kvs` 数组，生成 `std::vector<EtcdKeyValue>`
 - `parse_put_response()` 当前只在 body 看起来包含 etcd error 字段时进一步做对象解析；普通成功 body 会直接视为成功
 - `parse_get_response_kvs()` / `parse_delete_response_deleted_count()` / `parse_lease_grant_response_id()` / `parse_lease_keep_alive_response_id()` 分别对应公开的 `get` / `del` / `grant_lease` / `keep_alive_once` 解析语义

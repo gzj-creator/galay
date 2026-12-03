@@ -192,21 +192,21 @@ EtcdRetryDecision EtcdClusterState::classify_retry(const EtcdError& error, size_
     }
 
     switch (error.type()) {
-    case EtcdErrorType::Connection:
-    case EtcdErrorType::Timeout:
-    case EtcdErrorType::Send:
-    case EtcdErrorType::Recv:
-    case EtcdErrorType::NotConnected:
+    case EtcdErrorType::kConnection:
+    case EtcdErrorType::kTimeout:
+    case EtcdErrorType::kSend:
+    case EtcdErrorType::kRecv:
+    case EtcdErrorType::kNotConnected:
         return EtcdRetryDecision::RetryNextEndpoint;
-    case EtcdErrorType::Http:
-    case EtcdErrorType::Server:
+    case EtcdErrorType::kHttp:
+    case EtcdErrorType::kServer:
         return EtcdRetryDecision::RetrySameEndpoint;
-    case EtcdErrorType::Success:
-    case EtcdErrorType::InvalidEndpoint:
-    case EtcdErrorType::InvalidParam:
-    case EtcdErrorType::Parse:
-    case EtcdErrorType::PoolExhausted:
-    case EtcdErrorType::Internal:
+    case EtcdErrorType::kSuccess:
+    case EtcdErrorType::kInvalidEndpoint:
+    case EtcdErrorType::kInvalidParam:
+    case EtcdErrorType::kParse:
+    case EtcdErrorType::kPoolExhausted:
+    case EtcdErrorType::kInternal:
         return EtcdRetryDecision::FailFast;
     }
     return EtcdRetryDecision::FailFast;
@@ -286,7 +286,7 @@ struct EtcdClientPoolState
         }
         if (endpoints.empty()) {
             init_error.emplace(
-                EtcdErrorType::InvalidEndpoint,
+                EtcdErrorType::kInvalidEndpoint,
                 "cluster endpoints are empty");
             return;
         }
@@ -294,13 +294,13 @@ struct EtcdClientPoolState
         const size_t per_endpoint = config.production.connections_per_endpoint;
         if (per_endpoint == 0) {
             init_error.emplace(
-                EtcdErrorType::InvalidParam,
+                EtcdErrorType::kInvalidParam,
                 "connections_per_endpoint must be greater than zero");
             return;
         }
         if (endpoints.size() > std::numeric_limits<size_t>::max() / per_endpoint) {
             init_error.emplace(
-                EtcdErrorType::InvalidParam,
+                EtcdErrorType::kInvalidParam,
                 "configured client pool size overflows size_t");
             return;
         }
@@ -318,7 +318,7 @@ struct EtcdClientPoolState
                 if (!enqueued) {
                     queue_failed.store(true, std::memory_order_release);
                     init_error.emplace(
-                        EtcdErrorType::Internal,
+                        EtcdErrorType::kInternal,
                         "failed to initialize sync client pool queue");
                     return;
                 }
@@ -457,21 +457,21 @@ EtcdClientAcquireResult EtcdClusterClient::try_acquire()
 {
     if (m_state == nullptr) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::Internal, "sync client pool is moved from"));
+            EtcdError(EtcdErrorType::kInternal, "sync client pool is moved from"));
     }
     if (m_state->init_error.has_value()) {
         return std::unexpected(*m_state->init_error);
     }
     if (m_state->queue_failed.load(std::memory_order_acquire)) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::Internal, "sync client pool queue failed"));
+            EtcdError(EtcdErrorType::kInternal, "sync client pool queue failed"));
     }
 
     EtcdClient* client = nullptr;
     const bool dequeued = m_state->idle_clients.try_dequeue(client);
     if (!dequeued || client == nullptr) {
         return std::unexpected(
-            EtcdError(EtcdErrorType::PoolExhausted, "no idle sync EtcdClient"));
+            EtcdError(EtcdErrorType::kPoolExhausted, "no idle sync EtcdClient"));
     }
     m_state->borrowed_count.fetch_add(1, std::memory_order_acq_rel);
     return EtcdClientLease(m_state, client);

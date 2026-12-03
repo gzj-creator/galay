@@ -57,7 +57,7 @@ int main()
 
     state.mark_failure(
         0,
-        EtcdError(EtcdErrorType::Connection, "dial failed"),
+        EtcdError(EtcdErrorType::kConnection, "dial failed"),
         true,
         std::chrono::system_clock::time_point(std::chrono::seconds(0)));
     const auto fourth = state.select_endpoint();
@@ -72,7 +72,7 @@ int main()
     }
     if (snapshots[0].state != EtcdEndpointHealthState::Unhealthy ||
         !snapshots[0].last_error.has_value() ||
-        snapshots[0].last_error->type() != EtcdErrorType::Connection) {
+        snapshots[0].last_error->type() != EtcdErrorType::kConnection) {
         return fail("failure snapshot mismatch");
     }
     if (snapshots[1].state != EtcdEndpointHealthState::Healthy ||
@@ -83,19 +83,19 @@ int main()
         return fail("passive request failure should not create probe timestamp");
     }
 
-    if (state.classify_retry(EtcdError(EtcdErrorType::Connection, "dial failed"), 0) !=
+    if (state.classify_retry(EtcdError(EtcdErrorType::kConnection, "dial failed"), 0) !=
         EtcdRetryDecision::RetryNextEndpoint) {
         return fail("connection error should retry next endpoint");
     }
-    if (state.classify_retry(EtcdError(EtcdErrorType::Server, "server unavailable"), 1) !=
+    if (state.classify_retry(EtcdError(EtcdErrorType::kServer, "server unavailable"), 1) !=
         EtcdRetryDecision::RetrySameEndpoint) {
         return fail("server error should retry same endpoint before limit");
     }
-    if (state.classify_retry(EtcdError(EtcdErrorType::InvalidParam, "bad key"), 0) !=
+    if (state.classify_retry(EtcdError(EtcdErrorType::kInvalidParam, "bad key"), 0) !=
         EtcdRetryDecision::FailFast) {
         return fail("invalid param should fail fast");
     }
-    if (state.classify_retry(EtcdError(EtcdErrorType::Timeout, "timeout"), 4) !=
+    if (state.classify_retry(EtcdError(EtcdErrorType::kTimeout, "timeout"), 4) !=
         EtcdRetryDecision::FailFast) {
         return fail("attempts beyond retry limit should fail fast");
     }
@@ -132,12 +132,12 @@ int main()
 
     state.mark_probe_failure(
         0,
-        EtcdError(EtcdErrorType::Timeout, "probe timeout"),
+        EtcdError(EtcdErrorType::kTimeout, "probe timeout"),
         std::chrono::system_clock::time_point(std::chrono::seconds(7)));
     if (!snapshots[0].last_probe_time.has_value() ||
         *snapshots[0].last_probe_time != std::chrono::system_clock::time_point(std::chrono::seconds(7)) ||
         !snapshots[0].last_error.has_value() ||
-        snapshots[0].last_error->type() != EtcdErrorType::Timeout) {
+        snapshots[0].last_error->type() != EtcdErrorType::kTimeout) {
         return fail("probe failure should refresh probe timestamp and last error");
     }
 
@@ -164,7 +164,7 @@ int main()
     EtcdClusterState first_healthy_state(first_healthy);
     first_healthy_state.mark_failure(
         0,
-        EtcdError(EtcdErrorType::Connection, "down"),
+        EtcdError(EtcdErrorType::kConnection, "down"),
         true,
         std::chrono::system_clock::time_point(std::chrono::seconds(0)));
     const auto first_healthy_pick = first_healthy_state.select_endpoint();
@@ -186,7 +186,7 @@ int main()
 
     sticky_leader_state.mark_failure(
         2,
-        EtcdError(EtcdErrorType::Connection, "leader down"),
+        EtcdError(EtcdErrorType::kConnection, "leader down"),
         true,
         std::chrono::system_clock::time_point(std::chrono::seconds(21)));
     const auto sticky_leader_fallback = sticky_leader_state.select_endpoint();

@@ -202,7 +202,7 @@ inline std::optional<std::string> find_string_field(const json::Json& object, st
  */
 inline EtcdError make_json_parse_error(const std::string& context, const std::string& message)
 {
-    return EtcdError(EtcdErrorType::Parse, context + ": " + message);
+    return EtcdError(EtcdErrorType::kParse, context + ": " + message);
 }
 
 /**
@@ -440,7 +440,7 @@ inline std::expected<json::Json, EtcdError> parse_etcd_success_object(
     const std::string& body,
     const std::string& context)
 {
-    EtcdError parse_error(EtcdErrorType::Success);
+    EtcdError parse_error(EtcdErrorType::kSuccess);
     auto root = parse_json_object(body, thread_local_json_parser(), &parse_error, context);
     if (!root.has_value()) {
         return std::unexpected(std::move(parse_error));
@@ -452,7 +452,7 @@ inline std::expected<json::Json, EtcdError> parse_etcd_success_object(
             find_string_field(root.value(), "message")
                 .value_or("etcd server returned error");
         return std::unexpected(EtcdError(
-            EtcdErrorType::Server,
+            EtcdErrorType::kServer,
             "code=" + std::to_string(error_code.value()) + ", message=" + message));
     }
 
@@ -485,18 +485,18 @@ inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_kvs_from_object
                             const std::string& kv_context) -> std::expected<EtcdKeyValue, EtcdError> {
         const auto encoded_key = find_string_field(kv_object, "key");
         if (!encoded_key.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::Parse, kv_context + ": missing key in kv item"));
+            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": missing key in kv item"));
         }
 
         const auto decoded_key = decode_base64(encoded_key.value());
         if (!decoded_key.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::Parse, kv_context + ": failed to decode base64 key"));
+            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": failed to decode base64 key"));
         }
 
         const auto encoded_value = find_string_field(kv_object, "value").value_or("");
         const auto decoded_value = decode_base64(encoded_value);
         if (!decoded_value.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::Parse, kv_context + ": failed to decode base64 value"));
+            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": failed to decode base64 value"));
         }
 
         EtcdKeyValue item;
@@ -539,18 +539,18 @@ inline std::expected<EtcdKeyValue, EtcdError> parse_kv_object(
 {
     const auto encoded_key = find_string_field(kv_object, "key");
     if (!encoded_key.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, context + ": missing key in kv item"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": missing key in kv item"));
     }
 
     const auto decoded_key = decode_base64(encoded_key.value());
     if (!decoded_key.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, context + ": failed to decode base64 key"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": failed to decode base64 key"));
     }
 
     const auto encoded_value = find_string_field(kv_object, "value").value_or("");
     const auto decoded_value = decode_base64(encoded_value);
     if (!decoded_value.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, context + ": failed to decode base64 value"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": failed to decode base64 value"));
     }
 
     EtcdKeyValue item;
@@ -593,10 +593,10 @@ inline std::expected<std::string, EtcdError> build_put_request_body(
     std::optional<int64_t> lease_id = std::nullopt)
 {
     if (key.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "key must not be empty"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
     if (lease_id.has_value() && lease_id.value() <= 0) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "lease id must be positive"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "lease id must be positive"));
     }
 
     std::string body;
@@ -613,7 +613,7 @@ inline std::expected<std::string, EtcdError> build_put_request_body(
     }
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode put request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode put request body: " + done.error()));
     }
     return body;
 }
@@ -632,10 +632,10 @@ inline std::expected<std::string, EtcdError> build_get_request_body(
     std::optional<int64_t> limit = std::nullopt)
 {
     if (key.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "key must not be empty"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
     if (limit.has_value() && limit.value() <= 0) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "limit must be positive"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "limit must be positive"));
     }
 
     std::string body;
@@ -654,7 +654,7 @@ inline std::expected<std::string, EtcdError> build_get_request_body(
     }
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode get request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode get request body: " + done.error()));
     }
     return body;
 }
@@ -671,7 +671,7 @@ inline std::expected<std::string, EtcdError> build_delete_request_body(
     bool prefix = false)
 {
     if (key.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "key must not be empty"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
 
     std::string body;
@@ -686,7 +686,7 @@ inline std::expected<std::string, EtcdError> build_delete_request_body(
     }
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode delete request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode delete request body: " + done.error()));
     }
     return body;
 }
@@ -699,7 +699,7 @@ inline std::expected<std::string, EtcdError> build_delete_request_body(
 inline std::expected<std::string, EtcdError> build_lease_grant_request_body(int64_t ttl_seconds)
 {
     if (ttl_seconds <= 0) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "ttl must be positive"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "ttl must be positive"));
     }
     std::string body;
     auto writer = make_json_writer(body);
@@ -709,7 +709,7 @@ inline std::expected<std::string, EtcdError> build_lease_grant_request_body(int6
     (void)writer.number(ttl_seconds);
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode lease grant request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode lease grant request body: " + done.error()));
     }
     return body;
 }
@@ -722,7 +722,7 @@ inline std::expected<std::string, EtcdError> build_lease_grant_request_body(int6
 inline std::expected<std::string, EtcdError> build_lease_keep_alive_request_body(int64_t lease_id)
 {
     if (lease_id <= 0) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "lease id must be positive"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "lease id must be positive"));
     }
     std::string body;
     auto writer = make_json_writer(body);
@@ -732,7 +732,7 @@ inline std::expected<std::string, EtcdError> build_lease_keep_alive_request_body
     (void)writer.string(std::to_string(lease_id));
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode lease keepalive request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode lease keepalive request body: " + done.error()));
     }
     return body;
 }
@@ -746,7 +746,7 @@ inline std::expected<std::string, EtcdError> build_lease_keep_alive_request_body
 inline std::expected<std::string, EtcdError> build_watch_request_body(std::string_view key)
 {
     if (key.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "key must not be empty"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
 
     std::string body;
@@ -760,7 +760,7 @@ inline std::expected<std::string, EtcdError> build_watch_request_body(std::strin
     (void)writer.end_object();
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode watch request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode watch request body: " + done.error()));
     }
     return body;
 }
@@ -775,7 +775,7 @@ inline std::expected<std::string, EtcdError> build_watch_request_body(std::strin
 inline std::expected<std::string, EtcdError> build_txn_body(std::span<const PipelineOp> operations)
 {
     if (operations.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "pipeline operations must not be empty"));
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline operations must not be empty"));
     }
 
     std::string body;
@@ -789,13 +789,13 @@ inline std::expected<std::string, EtcdError> build_txn_body(std::span<const Pipe
     (void)writer.start_array();
     for (const auto& op : operations) {
         if (op.key.empty()) {
-            return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "pipeline op key must not be empty"));
+            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op key must not be empty"));
         }
         if (op.limit.has_value() && op.limit.value() <= 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "pipeline op limit must be positive"));
+            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op limit must be positive"));
         }
         if (op.lease_id.has_value() && op.lease_id.value() <= 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::InvalidParam, "pipeline op lease id must be positive"));
+            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op lease id must be positive"));
         }
 
         (void)writer.start_object();
@@ -851,7 +851,7 @@ inline std::expected<std::string, EtcdError> build_txn_body(std::span<const Pipe
     (void)writer.end_array();
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Internal, "encode txn request body: " + done.error()));
+        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode txn request body: " + done.error()));
     }
     return body;
 }
@@ -882,13 +882,13 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
     if (succeeded_field.valid()) {
         auto succeeded_result = succeeded_field.as_bool();
         if (succeeded_result.has_value() && !succeeded_result.value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::Server, "pipeline txn returned succeeded=false"));
+            return std::unexpected(EtcdError(EtcdErrorType::kServer, "pipeline txn returned succeeded=false"));
         }
     }
 
     const json::Json responses_field = root.at("responses");
     if (!responses_field.valid()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "pipeline txn response missing responses field"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "pipeline txn response missing responses field"));
     }
 
     if (!responses_field.is_array()) {
@@ -897,7 +897,7 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
 
     if (responses_field.size() != operation_types.size()) {
         return std::unexpected(EtcdError(
-            EtcdErrorType::Parse,
+            EtcdErrorType::kParse,
             "pipeline responses size mismatch, expected=" + std::to_string(operation_types.size()) +
                 ", actual=" + std::to_string(responses_field.size())));
     }
@@ -921,7 +921,7 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
             const json::Json put_field = item_object.at("response_put");
             if (!put_field.valid()) {
                 return std::unexpected(EtcdError(
-                    EtcdErrorType::Parse,
+                    EtcdErrorType::kParse,
                     "pipeline put response missing response_put"));
             }
             if (!put_field.is_object()) {
@@ -936,7 +936,7 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
             const json::Json range_field = item_object.at("response_range");
             if (!range_field.valid()) {
                 return std::unexpected(EtcdError(
-                    EtcdErrorType::Parse,
+                    EtcdErrorType::kParse,
                     "pipeline get response missing response_range"));
             }
             if (!range_field.is_object()) {
@@ -959,7 +959,7 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
             const json::Json del_field = item_object.at("response_delete_range");
             if (!del_field.valid()) {
                 return std::unexpected(EtcdError(
-                    EtcdErrorType::Parse,
+                    EtcdErrorType::kParse,
                     "pipeline delete response missing response_delete_range"));
             }
             if (!del_field.is_object()) {
@@ -1058,7 +1058,7 @@ inline std::expected<int64_t, EtcdError> parse_lease_grant_response_id(const std
 
     const auto lease_id = find_int_field(root.value(), "ID");
     if (!lease_id.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "lease grant response missing ID"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "lease grant response missing ID"));
     }
     return lease_id.value();
 }
@@ -1081,7 +1081,7 @@ inline std::expected<int64_t, EtcdError> parse_lease_keep_alive_response_id(
 
     const auto response_id = find_int_field(root.value(), "ID");
     if (response_id.has_value() && response_id.value() != expected_lease_id) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "lease keepalive response id mismatch"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "lease keepalive response id mismatch"));
     }
     return expected_lease_id;
 }
@@ -1132,7 +1132,7 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
  */
 inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const std::string& body)
 {
-    EtcdError parse_error(EtcdErrorType::Success);
+    EtcdError parse_error(EtcdErrorType::kSuccess);
     auto root = parse_json_object(body, thread_local_json_parser(), &parse_error, "parse watch response");
     if (!root.has_value()) {
         return std::unexpected(std::move(parse_error));
@@ -1140,7 +1140,7 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
 
     const json::Json result_field = root.value().at("result");
     if (!result_field.valid()) {
-        return std::unexpected(EtcdError(EtcdErrorType::Parse, "watch response missing result"));
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "watch response missing result"));
     }
 
     if (!result_field.is_object()) {

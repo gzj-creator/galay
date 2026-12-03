@@ -53,7 +53,7 @@ std::string EtcdError::message() const
 
 bool EtcdError::is_ok() const
 {
-    return m_type == EtcdErrorType::Success;
+    return m_type == EtcdErrorType::kSuccess;
 }
 
 } // namespace galay::etcd

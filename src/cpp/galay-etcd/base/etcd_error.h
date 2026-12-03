@@ -23,19 +23,19 @@ namespace galay::etcd
  */
 enum class EtcdErrorType
 {
-    Success = 0,        ///< 操作成功
-    InvalidEndpoint,    ///< 无效的端点地址
-    InvalidParam,       ///< 无效的参数
-    NotConnected,       ///< 客户端未连接
-    Connection,         ///< 连接失败
-    Timeout,            ///< 操作超时
-    Send,               ///< 发送数据失败
-    Recv,               ///< 接收数据失败
-    Http,               ///< HTTP 协议错误
-    Server,             ///< etcd 服务端返回错误
-    Parse,              ///< JSON 解析错误
-    PoolExhausted,      ///< client 池暂无空闲 client
-    Internal,           ///< 内部错误
+    kSuccess = 0,        ///< 操作成功
+    kInvalidEndpoint,    ///< 无效的端点地址
+    kInvalidParam,       ///< 无效的参数
+    kNotConnected,       ///< 客户端未连接
+    kConnection,         ///< 连接失败
+    kTimeout,            ///< 操作超时
+    kSend,               ///< 发送数据失败
+    kRecv,               ///< 接收数据失败
+    kHttp,               ///< HTTP 协议错误
+    kServer,             ///< etcd 服务端返回错误
+    kParse,              ///< JSON 解析错误
+    kPoolExhausted,      ///< client 池暂无空闲 client
+    kInternal,           ///< 内部错误
 };
 
 /**
@@ -49,7 +49,7 @@ public:
      * @brief 构造一个指定类型的错误
      * @param type 错误类型，默认为 Success
      */
-    EtcdError(EtcdErrorType type = EtcdErrorType::Success);
+    EtcdError(EtcdErrorType type = EtcdErrorType::kSuccess);
 
     /**
      * @brief 构造一个带附加消息的错误

@@ -34,7 +34,7 @@ int main()
             return 1;
         }
         if ((i % 7) == 0) {
-            state.mark_failure(*index, galay::etcd::EtcdError(galay::etcd::EtcdErrorType::Connection, "bench"), true);
+            state.mark_failure(*index, galay::etcd::EtcdError(galay::etcd::EtcdErrorType::kConnection, "bench"), true);
         } else {
             state.mark_success(*index);
         }

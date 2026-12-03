@@ -84,7 +84,7 @@ int main(int argc, char** argv)
         if ((i % 5) == 0) {
             state.mark_failure(
                 *selected,
-                galay::etcd::EtcdError(galay::etcd::EtcdErrorType::Connection, "bench"),
+                galay::etcd::EtcdError(galay::etcd::EtcdErrorType::kConnection, "bench"),
                 true);
         } else {
             state.mark_success(*selected);

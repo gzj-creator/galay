@@ -279,7 +279,7 @@ ctest --test-dir build --output-on-failure -R "redis.t22.pool.source.boundaries|
 **新增 `test/cpp/etcd/t19_pool_convenience.cc`**（gtest，sync + async 各覆盖）：
 1. `withClient` happy-path：返回操作结果，值正确。
 2. release-on-error：传入返回 `std::unexpected(...)` 的 op，调用后 `idleCount()` 回满（证明错误路径 RAII 归还）。
-3. pool-exhausted：先用 lease 抽干池，再调 `withClient`，返回 `EtcdErrorType::PoolExhausted`，不死锁、不抛。
+3. pool-exhausted：先用 lease 抽干池，再调 `withClient`，返回 `EtcdErrorType::kPoolExhausted`，不死锁、不抛。
 4. `acquireConnected`：无需手动 connect 即返回已连接 lease（或返回 connect 错误），`idleCount()` 相应下降。
 > 参考既有 `test/cpp/etcd/t18_cluster_connection_reuse.cc` 的池构造与断言风格。async 用例需 Runtime/IOScheduler + `scheduleTask`，参考 `t14_async_cluster_integration.cc`。
 

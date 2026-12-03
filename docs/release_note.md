@@ -126,7 +126,7 @@
 
 - **协程客户端 awaitable/池实现下沉 details**：galay-etcd / galay-mysql / galay-redis 三个异步客户端把 awaitable 与池 awaitable 实现迁入 `details/awaitable.{h,inl}` 与 `details/pool_awaitable.{h,inl}`，公开头/源大幅瘦身（mysql `client.cc` 净减约 2000 行），主头只保留接口与类型声明。
 - **HTTP/2 与 RPC 客户端 awaitable 边界统一**：`CaptureSchedulerAwaitable`、`H2cUpgradeAwaitable`、`RecvRpcResponseChainAwaitable` 及 RPC 响应读取状态迁入各模块 `details/*_awaitable.{h,inl}`；公开 client 头仅保留前置声明、接口与 details include，并保留任意 `Strategy` / `SocketType` 模板实例化能力。
-- **EtcdClusterClient 重构为无锁池**：移除原 cluster wrapper 的 `put/get/del/grantLease/keepAliveOnce/pipeline` 等逐请求方法与内置重试/健康探测循环，改为按 endpoint 预建固定数量 `EtcdClient`、通过 `tryAcquire()` 返回 move-only RAII 租约 `EtcdClientLease` 的无锁空闲队列模型，新增 `acquireConnected()` / `withClient()` 高阶入口；新增 `EtcdErrorType::PoolExhausted`、`EtcdProductionConfig::connections_per_endpoint` 与 `EtcdClusterClientBuilder::connectionsPerEndpoint()`；租约析构或 `release()` 归还连接，错误路径自动归还。
+- **EtcdClusterClient 重构为无锁池**：移除原 cluster wrapper 的 `put/get/del/grantLease/keepAliveOnce/pipeline` 等逐请求方法与内置重试/健康探测循环，改为按 endpoint 预建固定数量 `EtcdClient`、通过 `tryAcquire()` 返回 move-only RAII 租约 `EtcdClientLease` 的无锁空闲队列模型，新增 `acquireConnected()` / `withClient()` 高阶入口；新增 `EtcdErrorType::kPoolExhausted`、`EtcdProductionConfig::connections_per_endpoint` 与 `EtcdClusterClientBuilder::connectionsPerEndpoint()`；租约析构或 `release()` 归还连接，错误路径自动归还。
 - **galay-mcp 命名空间统一为 C++17 形式**：15 个 mcp 头/源由旧式嵌套 `namespace galay { namespace mcp {` 改为 `namespace galay::mcp {`，不改符号名。
 - **池 state 缓存行对齐**：etcd cluster 池状态字段与 redis 连接池 `IdleShard` 按 `alignas(64)` 对齐，降低多线程取还路径的伪共享。
 - **cluster 连接复用配置与池便捷 API**：mysql / redis 连接池补齐 `LeaseAwaitable` 等高阶便捷 awaitable。

@@ -173,7 +173,7 @@ int main()
     }
     state.mark_failure(
         0,
-        EtcdError(EtcdErrorType::Connection, "dial failed"),
+        EtcdError(EtcdErrorType::kConnection, "dial failed"),
         true,
         std::chrono::system_clock::time_point(std::chrono::seconds(7)));
     state.mark_success(

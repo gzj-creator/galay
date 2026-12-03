@@ -296,7 +296,7 @@ private:
  * @details 为每个 endpoint 创建固定数量的 EtcdClient。调用方通过 try_acquire()
  *          获取独占租约并直接执行 connect/put/get 等操作；池本身不代替调用方执行请求、
  *          重试或健康检查。
- * @note try_acquire() 不阻塞；池空时返回 EtcdErrorType::PoolExhausted。
+ * @note try_acquire() 不阻塞；池空时返回 EtcdErrorType::kPoolExhausted。
  */
 class EtcdClusterClient
 {

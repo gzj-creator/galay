@@ -134,7 +134,7 @@ int run_sync_cases(uint16_t port)
         -> std::expected<int, EtcdError> {
         if (!client.connected()) {
             return std::unexpected(
-                EtcdError(EtcdErrorType::Internal, "sync callback received disconnected client"));
+                EtcdError(EtcdErrorType::kInternal, "sync callback received disconnected client"));
         }
         return 42;
     });
@@ -148,10 +148,10 @@ int run_sync_cases(uint16_t port)
     auto callback_error = pool.with_client([](galay::etcd::EtcdClient&)
         -> std::expected<int, EtcdError> {
         return std::unexpected(
-            EtcdError(EtcdErrorType::Server, "sync callback failed"));
+            EtcdError(EtcdErrorType::kServer, "sync callback failed"));
     });
     if (callback_error.has_value() ||
-        callback_error.error().type() != EtcdErrorType::Server) {
+        callback_error.error().type() != EtcdErrorType::kServer) {
         return fail("sync withClient should preserve callback errors");
     }
     if (pool.idle_count() != pool.size()) {
@@ -167,7 +167,7 @@ int run_sync_cases(uint16_t port)
         return 7;
     });
     if (exhausted.has_value() ||
-        exhausted.error().type() != EtcdErrorType::PoolExhausted) {
+        exhausted.error().type() != EtcdErrorType::kPoolExhausted) {
         return fail("sync withClient should report PoolExhausted");
     }
     held->release();
@@ -220,7 +220,7 @@ galay::kernel::Task<void> run_async_cases(
         -> galay::kernel::Task<std::expected<int, EtcdError>> {
         if (!client.connected()) {
             co_return std::unexpected(
-                EtcdError(EtcdErrorType::Internal, "async callback received disconnected client"));
+                EtcdError(EtcdErrorType::kInternal, "async callback received disconnected client"));
         }
         co_return 84;
     });
@@ -242,7 +242,7 @@ galay::kernel::Task<void> run_async_cases(
     auto callback_error_task = co_await pool.with_client([](AsyncEtcdClient&)
         -> galay::kernel::Task<std::expected<int, EtcdError>> {
         co_return std::unexpected(
-            EtcdError(EtcdErrorType::Server, "async callback failed"));
+            EtcdError(EtcdErrorType::kServer, "async callback failed"));
     });
     if (!callback_error_task.has_value()) {
         finish(fail("async callback-error task failed: " +
@@ -251,7 +251,7 @@ galay::kernel::Task<void> run_async_cases(
     }
     auto callback_error = std::move(*callback_error_task);
     if (callback_error.has_value() ||
-        callback_error.error().type() != EtcdErrorType::Server) {
+        callback_error.error().type() != EtcdErrorType::kServer) {
         finish(fail("async withClient should preserve callback errors"));
         co_return;
     }
@@ -269,7 +269,7 @@ galay::kernel::Task<void> run_async_cases(
         co_return;
     }
     if (task_error->has_value() ||
-        task_error->error().type() != EtcdErrorType::Internal ||
+        task_error->error().type() != EtcdErrorType::kInternal ||
         task_error->error().message().find("task state is invalid") == std::string::npos) {
         finish(fail("async withClient should map TaskResultError to Internal with its message"));
         co_return;
@@ -295,7 +295,7 @@ galay::kernel::Task<void> run_async_cases(
     }
     auto exhausted = std::move(*exhausted_task);
     if (exhausted.has_value() ||
-        exhausted.error().type() != EtcdErrorType::PoolExhausted) {
+        exhausted.error().type() != EtcdErrorType::kPoolExhausted) {
         finish(fail("async withClient should report PoolExhausted"));
         co_return;
     }
