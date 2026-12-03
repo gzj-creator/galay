@@ -12,6 +12,7 @@
 
 #include "rpc_await.h"
 #include "../protoc/rpc_message.h"
+#include "../common/rpc_log.h"
 #include "../protoc/rpc_error.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/awaitable.h"
