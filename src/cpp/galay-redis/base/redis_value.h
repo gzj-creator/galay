@@ -227,13 +227,6 @@ namespace galay::redis
 
     protected:
         protocol::RedisReply m_reply; ///< 底层协议回复对象
-
-    private:
-        // 缓存转换后的数组和 map
-        mutable std::unique_ptr<std::vector<RedisValue>> m_cached_array;         ///< 缓存的数组转换结果
-        mutable std::unique_ptr<std::map<std::string, RedisValue>> m_cached_map; ///< 缓存的映射转换结果
-        mutable bool m_array_cached = false;  ///< 数组缓存是否有效
-        mutable bool m_map_cached = false;    ///< 映射缓存是否有效
     };
 
     /**

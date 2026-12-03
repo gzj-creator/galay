@@ -6,6 +6,9 @@
 namespace galay::mysql::details
 {
 
+using MysqlRowViewCallback =
+    std::function<void(std::span<const std::optional<std::string_view>>)>;
+
 // ======================== MysqlConnectAwaitable ========================
 
 /**
@@ -195,7 +198,9 @@ public:
      * @param client 异步MySQL客户端引用
      * @param sql SQL查询语句
      */
-    MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql);
+    MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client,
+                        std::string_view sql,
+                        MysqlRowViewCallback row_view_callback = {});
     MysqlQueryAwaitable(MysqlQueryAwaitable&&) noexcept = default;
     MysqlQueryAwaitable& operator=(MysqlQueryAwaitable&&) noexcept = default;
     MysqlQueryAwaitable(const MysqlQueryAwaitable&) = delete;
@@ -225,11 +230,14 @@ private:
      * @brief 查询等待体共享状态
      */
     struct SharedState {
-        SharedState(AsyncMysqlClient<Strategy>& client, std::string_view sql);
+        SharedState(AsyncMysqlClient<Strategy>& client,
+                    std::string_view sql,
+                    MysqlRowViewCallback row_view_callback = {});
 
         AsyncMysqlClient<Strategy>* client = nullptr;   ///< 客户端指针
         std::string encoded_cmd;                         ///< 编码后的命令
         MysqlResultSet result_set;                       ///< 结果集
+        MysqlRowViewCallback row_view_callback;          ///< 可选零拷贝行视图回调
         std::array<struct iovec, 2> read_iovecs{};       ///< 读取iovec数组
         std::optional<Result> result;                    ///< 最终结果
         uint64_t column_count = 0;                       ///< 列数

@@ -276,6 +276,11 @@ public:
      * @return 查询等待体
      */
     MysqlQueryAwaitable<Strategy> query(std::string_view sql);
+    using RowViewCallback = std::function<void(std::span<const std::optional<std::string_view>>)>;
+    /**
+     * @brief 零拷贝行视图查询（逐行回调 std::string_view 切片，避免每列 std::string 堆分配）
+     */
+    MysqlQueryAwaitable<Strategy> query_view(std::string_view sql, RowViewCallback on_row);
 
     /**
      * @brief 异步批量执行编码后的命令

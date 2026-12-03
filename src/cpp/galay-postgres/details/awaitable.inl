@@ -591,10 +591,11 @@ void PostgresConnectAwaitable<Strategy>::Machine::on_write(
 template<RingBufferBackendStrategy Strategy>
 PostgresQueryAwaitable<Strategy>::PostgresQueryAwaitable(
     AsyncPostgresClient<Strategy>& client,
-    std::string_view sql)
+    std::string_view sql,
+    PostgresRowViewCallback row_view_callback)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(SharedState(client, sql)))
+                  Machine(SharedState(client, sql, std::move(row_view_callback))))
                   .build())
 {
 }
@@ -608,9 +609,11 @@ bool PostgresQueryAwaitable<Strategy>::is_invalid() const
 template<RingBufferBackendStrategy Strategy>
 PostgresQueryAwaitable<Strategy>::SharedState::SharedState(
     AsyncPostgresClient<Strategy>& client_in,
-    std::string_view sql)
+    std::string_view sql,
+    PostgresRowViewCallback row_view_callback_in)
     : client(&client_in)
     , encoded_cmd(client_in.encoder().encode_query(sql))
+    , row_view_callback(std::move(row_view_callback_in))
 {
     if (client_in.is_closed()) {
         result = std::unexpected(PostgresError(POSTGRES_ERROR_CONNECTION_CLOSED,
@@ -620,7 +623,7 @@ PostgresQueryAwaitable<Strategy>::SharedState::SharedState(
         result = std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
                                                "Invalid PostgreSQL query"));
         phase = Phase::Invalid;
-    } else if (client_in.async_config().result_row_reserve_hint != 0) {
+    } else if (!row_view_callback && client_in.async_config().result_row_reserve_hint != 0) {
         result_set.reserve_rows(client_in.async_config().result_row_reserve_hint);
     }
 }
@@ -691,13 +694,23 @@ PostgresQueryAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             break;
         }
         case protocol::kMsgDataRow: {
-            auto row = m_state.client->parser().parse_data_row(message.payload,
-                                                             message.payload_len);
-            if (!row || (m_state.result_set.field_count() != 0 &&
-                         row->size() != m_state.result_set.field_count())) {
-                return std::unexpected(detail::protocol_error("Malformed DataRow"));
+            if (m_state.row_view_callback) {
+                auto row_view = m_state.client->parser().parse_data_row_view(
+                    message.payload, message.payload_len);
+                if (!row_view || (m_state.result_set.field_count() != 0 &&
+                                  row_view->size() != m_state.result_set.field_count())) {
+                    return std::unexpected(detail::protocol_error("Malformed DataRow"));
+                }
+                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(*row_view));
+            } else {
+                auto row = m_state.client->parser().parse_data_row(message.payload,
+                                                                 message.payload_len);
+                if (!row || (m_state.result_set.field_count() != 0 &&
+                             row->size() != m_state.result_set.field_count())) {
+                    return std::unexpected(detail::protocol_error("Malformed DataRow"));
+                }
+                m_state.result_set.add_row(std::move(*row));
             }
-            m_state.result_set.add_row(std::move(*row));
             break;
         }
         case protocol::kMsgCommandComplete: {
@@ -1142,20 +1155,13 @@ PostgresExecuteAwaitable<Strategy>::SharedState::SharedState(
         return;
     }
 
-    std::string bind = client->encoder().encode_bind({}, name, params);
-    std::string describe = client->encoder().encode_describe_portal({});
-    std::string execute = client->encoder().encode_execute({});
-    std::string sync = client->encoder().encode_sync();
-    if (bind.empty() || describe.empty() || execute.empty() || sync.empty()) {
+    encoded_cmd = client->encoder().encode_bind_describe_execute_sync(name, params);
+    if (encoded_cmd.empty()) {
         result = std::unexpected(PostgresError(POSTGRES_ERROR_INVALID_PARAM,
                                                "Invalid PostgreSQL prepared execution"));
         phase = Phase::Invalid;
         return;
     }
-    bind += describe;
-    bind += execute;
-    bind += sync;
-    encoded_cmd = std::move(bind);
     if (client->async_config().result_row_reserve_hint != 0) {
         result_set.reserve_rows(client->async_config().result_row_reserve_hint);
     }
@@ -1227,13 +1233,23 @@ PostgresExecuteAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             break;
         }
         case protocol::kMsgDataRow: {
-            auto row = m_state.client->parser().parse_data_row(message.payload,
-                                                             message.payload_len);
-            if (!row || (m_state.result_set.field_count() != 0 &&
-                         row->size() != m_state.result_set.field_count())) {
-                return std::unexpected(detail::protocol_error("Malformed DataRow"));
+            if (m_state.row_view_callback) {
+                auto row_view = m_state.client->parser().parse_data_row_view(
+                    message.payload, message.payload_len);
+                if (!row_view || (m_state.result_set.field_count() != 0 &&
+                                  row_view->size() != m_state.result_set.field_count())) {
+                    return std::unexpected(detail::protocol_error("Malformed DataRow"));
+                }
+                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(*row_view));
+            } else {
+                auto row = m_state.client->parser().parse_data_row(message.payload,
+                                                                 message.payload_len);
+                if (!row || (m_state.result_set.field_count() != 0 &&
+                             row->size() != m_state.result_set.field_count())) {
+                    return std::unexpected(detail::protocol_error("Malformed DataRow"));
+                }
+                m_state.result_set.add_row(std::move(*row));
             }
-            m_state.result_set.add_row(std::move(*row));
             break;
         }
         case protocol::kMsgCommandComplete: {

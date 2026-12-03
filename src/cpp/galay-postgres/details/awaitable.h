@@ -5,11 +5,15 @@
 
 #include <array>
 #include <coroutine>
+#include <functional>
 #include <memory>
 #include <sys/uio.h>
 
 namespace galay::postgres::details
 {
+
+using PostgresRowViewCallback =
+    std::function<void(std::span<const std::optional<std::string_view>>)>;
 
 template<RingBufferBackendStrategy Strategy>
 class PostgresConnectAwaitable
@@ -109,7 +113,9 @@ public:
     friend class galay::kernel::ForwardingAwaitable<PostgresQueryAwaitable<Strategy>>;
     using Result = std::expected<std::optional<PostgresResultSet>, PostgresError>;
 
-    PostgresQueryAwaitable(AsyncPostgresClient<Strategy>& client, std::string_view sql);
+    PostgresQueryAwaitable(AsyncPostgresClient<Strategy>& client,
+                           std::string_view sql,
+                           PostgresRowViewCallback row_view_callback = {});
     PostgresQueryAwaitable(PostgresQueryAwaitable&&) noexcept = default;
     PostgresQueryAwaitable& operator=(PostgresQueryAwaitable&&) noexcept = default;
     PostgresQueryAwaitable(const PostgresQueryAwaitable&) = delete;
@@ -122,11 +128,14 @@ private:
 
     struct SharedState
     {
-        SharedState(AsyncPostgresClient<Strategy>& client, std::string_view sql);
+        SharedState(AsyncPostgresClient<Strategy>& client,
+                    std::string_view sql,
+                    PostgresRowViewCallback row_view_callback = {});
 
         AsyncPostgresClient<Strategy>* client = nullptr;
         std::string encoded_cmd;
         PostgresResultSet result_set;
+        PostgresRowViewCallback row_view_callback;
         std::optional<PostgresError> pending_error;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;
@@ -277,6 +286,7 @@ private:
         AsyncPostgresClient<Strategy>* client = nullptr;
         std::string encoded_cmd;
         PostgresResultSet result_set;
+        PostgresRowViewCallback row_view_callback;
         std::optional<PostgresError> pending_error;
         std::array<struct iovec, 2> read_iovecs{};
         std::optional<Result> result;

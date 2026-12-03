@@ -76,6 +76,14 @@ MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::query(std::string_view
 }
 
 template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::query_view(
+    std::string_view sql,
+    RowViewCallback on_row)
+{
+    return MysqlQueryAwaitable<Strategy>(*this, sql, std::move(on_row));
+}
+
+template<RingBufferBackendStrategy Strategy>
 MysqlPipelineAwaitable<Strategy> AsyncMysqlClient<Strategy>::batch(std::span<const protocol::MysqlCommandView> commands)
 {
     return MysqlPipelineAwaitable<Strategy>(*this, commands);

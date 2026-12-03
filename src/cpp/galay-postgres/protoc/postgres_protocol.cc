@@ -692,6 +692,24 @@ std::string PostgresEncoder::encode_sync() const
     return wrap_message(kMsgSync, {});
 }
 
+std::string PostgresEncoder::encode_bind_describe_execute_sync(
+    std::string_view statement_name,
+    std::span<const std::optional<std::string_view>> parameters) const
+{
+    std::string packet = encode_bind({}, statement_name, parameters);
+    if (packet.empty()) {
+        return {};
+    }
+    // Static wire tail: DescribePortal("") (7B) + Execute("", 0) (10B) + Sync() (5B) = 22 bytes.
+    static constexpr char kDescribeExecuteSyncTail[22] = {
+        kMsgDescribe, 0, 0, 0, 6, 'P', 0,
+        kMsgExecute,  0, 0, 0, 9, 0, 0, 0, 0, 0,
+        kMsgSync,     0, 0, 0, 4,
+    };
+    packet.append(kDescribeExecuteSyncTail, sizeof(kDescribeExecuteSyncTail));
+    return packet;
+}
+
 std::string PostgresEncoder::encode_close_statement(std::string_view statement_name) const
 {
     if (has_embedded_null(statement_name)) {

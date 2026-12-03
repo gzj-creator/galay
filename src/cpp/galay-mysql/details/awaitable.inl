@@ -651,10 +651,13 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
 // ======================== MysqlQueryAwaitable<Strategy> ========================
 
 template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client, std::string_view sql)
+MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
+    AsyncMysqlClient<Strategy>& client,
+    std::string_view sql,
+    MysqlRowViewCallback row_view_callback)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(SharedState(client, sql)))
+                  Machine(SharedState(client, sql, std::move(row_view_callback))))
                   .build())
 {
 }
@@ -666,11 +669,15 @@ bool MysqlQueryAwaitable<Strategy>::is_invalid() const
 }
 
 template<RingBufferBackendStrategy Strategy>
-MysqlQueryAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strategy>& client, std::string_view sql)
+MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
+    AsyncMysqlClient<Strategy>& client,
+    std::string_view sql,
+    MysqlRowViewCallback row_view_callback_in)
     : client(&client)
     , encoded_cmd(detail::build_single_command_packet(protocol::CommandType::COM_QUERY,
                                                    sql,
                                                    protocol::MysqlCommandKind::Query))
+    , row_view_callback(std::move(row_view_callback_in))
 {
     if (encoded_cmd.empty()) {
         result = std::unexpected(MysqlError(MYSQL_ERROR_INVALID_PARAM,
@@ -679,7 +686,7 @@ MysqlQueryAwaitable<Strategy>::SharedState::SharedState(AsyncMysqlClient<Strateg
         return;
     }
 
-    if (client.async_config().result_row_reserve_hint > 0) {
+    if (!row_view_callback && client.async_config().result_row_reserve_hint > 0) {
         result_set.reserve_rows(client.async_config().result_row_reserve_hint);
     }
 }
@@ -945,6 +952,20 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
                 return std::unexpected(MysqlError(MYSQL_ERROR_QUERY, "Error during row fetch"));
             }
 
+            if (m_state.row_view_callback) {
+                auto row_view = m_state.client->parser().parse_text_row_view(
+                    pkt->payload,
+                    pkt->payload_len,
+                    m_state.column_count);
+                if (!row_view) {
+                    m_state.client->ring_buffer().consume(consumed);
+                    return std::unexpected(MysqlError(MYSQL_ERROR_PROTOCOL, "Failed to parse text row"));
+                }
+                // Invoke callback while pkt->payload in ring_buffer is still live, then consume.
+                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(*row_view));
+                m_state.client->ring_buffer().consume(consumed);
+                continue;
+            }
             auto row = m_state.client->parser().parse_text_row(
                 pkt->payload,
                 pkt->payload_len,

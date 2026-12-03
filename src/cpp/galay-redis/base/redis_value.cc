@@ -15,25 +15,13 @@ namespace galay::redis
 
     RedisValue::RedisValue(RedisValue&& other) noexcept
         : m_reply(std::move(other.m_reply))
-        , m_cached_array(std::move(other.m_cached_array))
-        , m_cached_map(std::move(other.m_cached_map))
-        , m_array_cached(other.m_array_cached)
-        , m_map_cached(other.m_map_cached)
     {
-        other.m_array_cached = false;
-        other.m_map_cached = false;
     }
 
     RedisValue& RedisValue::operator=(RedisValue&& other) noexcept
     {
         if (this != &other) {
             m_reply = std::move(other.m_reply);
-            m_cached_array = std::move(other.m_cached_array);
-            m_cached_map = std::move(other.m_cached_map);
-            m_array_cached = other.m_array_cached;
-            m_map_cached = other.m_map_cached;
-            other.m_array_cached = false;
-            other.m_map_cached = false;
         }
         return *this;
     }
@@ -102,30 +90,13 @@ namespace galay::redis
 
     std::vector<RedisValue> RedisValue::to_array() const
     {
-        if (!m_array_cached) {
-            if (!m_cached_array) {
-                m_cached_array = std::make_unique<std::vector<RedisValue>>();
-            }
-            auto& cache = *m_cached_array;
-            cache.clear();
-            if (m_reply.is_array()) {
-                const auto& arr = m_reply.as_array();
-                cache.reserve(arr.size());
-                for (const auto& elem : arr) {
-                    cache.emplace_back(elem.clone());
-                }
-            }
-            m_array_cached = true;
-        }
-        // 返回拷贝，保持接口不变
         std::vector<RedisValue> result;
-        if (!m_cached_array) {
-            return result;
-        }
-
-        result.reserve(m_cached_array->size());
-        for (const auto& elem : *m_cached_array) {
-            result.emplace_back(elem.clone());
+        if (m_reply.is_array()) {
+            const auto& arr = m_reply.as_array();
+            result.reserve(arr.size());
+            for (const auto& elem : arr) {
+                result.emplace_back(elem.clone());
+            }
         }
         return result;
     }
@@ -157,31 +128,12 @@ namespace galay::redis
 
     std::map<std::string, RedisValue> RedisValue::to_map() const
     {
-        if (!m_map_cached) {
-            if (!m_cached_map) {
-                m_cached_map = std::make_unique<std::map<std::string, RedisValue>>();
-            }
-            auto& cache = *m_cached_map;
-            cache.clear();
-            if (m_reply.is_map()) {
-                const auto& map_data = m_reply.as_map();
-                for (const auto& [key, value] : map_data) {
-                    cache.emplace(
-                        key.as_string(),
-                        RedisValue(value.clone())
-                    );
-                }
-            }
-            m_map_cached = true;
-        }
-        // 返回拷贝，保持接口不变
         std::map<std::string, RedisValue> result;
-        if (!m_cached_map) {
-            return result;
-        }
-
-        for (const auto& [key, value] : *m_cached_map) {
-            result.emplace(key, value.clone());
+        if (m_reply.is_map()) {
+            const auto& map_data = m_reply.as_map();
+            for (const auto& [key, value] : map_data) {
+                result.emplace(key.as_string(), RedisValue(value.clone()));
+            }
         }
         return result;
     }

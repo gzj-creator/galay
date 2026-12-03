@@ -108,6 +108,9 @@ public:
         std::string_view portal_name,
         std::string_view statement_name,
         std::span<const std::optional<std::string>> parameters) const;
+    [[nodiscard]] std::string encode_bind_describe_execute_sync(
+        std::string_view statement_name,
+        std::span<const std::optional<std::string_view>> parameters) const;
     [[nodiscard]] std::string encode_describe_statement(std::string_view statement_name) const;
     [[nodiscard]] std::string encode_describe_portal(std::string_view portal_name) const;
     [[nodiscard]] std::string encode_execute(std::string_view portal_name,

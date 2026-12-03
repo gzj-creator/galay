@@ -145,6 +145,13 @@ AsyncPostgresClient<Strategy>::query(std::string_view sql)
 }
 
 template<RingBufferBackendStrategy Strategy>
+typename AsyncPostgresClient<Strategy>::QueryAwaitable
+AsyncPostgresClient<Strategy>::query_view(std::string_view sql, RowViewCallback on_row)
+{
+    return QueryAwaitable(*this, sql, std::move(on_row));
+}
+
+template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::PipelineAwaitable
 AsyncPostgresClient<Strategy>::batch(
     std::span<const protocol::PostgresCommandView> commands)

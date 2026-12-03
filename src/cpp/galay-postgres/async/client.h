@@ -110,6 +110,8 @@ public:
                              std::string_view database = {});
 
     QueryAwaitable query(std::string_view sql);
+    using RowViewCallback = std::function<void(std::span<const std::optional<std::string_view>>)>;
+    QueryAwaitable query_view(std::string_view sql, RowViewCallback on_row);
     PipelineAwaitable batch(std::span<const protocol::PostgresCommandView> commands);
     PipelineAwaitable pipeline(std::span<const std::string_view> sqls);
 
