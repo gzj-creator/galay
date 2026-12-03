@@ -63,22 +63,22 @@ public:
         auto result = decode_header(data, length, header);
 
         if (result == DecodeResult::INCOMPLETE) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Incomplete data"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Incomplete data"));
         }
 
         if (result == DecodeResult::ERROR) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid header"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Invalid header"));
         }
 
         if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Not a request message"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Not a request message"));
         }
         if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Unsupported request reserved bits"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits"));
         }
 
         if (length < RPC_HEADER_SIZE + header.m_body_length) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Incomplete body"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Incomplete body"));
         }
 
         RpcRequest request;
@@ -89,7 +89,7 @@ public:
         if (!request.deserialize_body(data + RPC_HEADER_SIZE,
                                      header.m_body_length,
                                      (header.m_reserved & RPC_RESERVED_METADATA) != 0)) {
-            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body"));
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body"));
         }
 
         return request;
@@ -106,19 +106,19 @@ public:
         auto result = decode_header(data, length, header);
 
         if (result == DecodeResult::INCOMPLETE) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Incomplete data"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Incomplete data"));
         }
 
         if (result == DecodeResult::ERROR) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Invalid header"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Invalid header"));
         }
 
         if (header.m_type != static_cast<uint8_t>(RpcMessageType::RESPONSE)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Not a response message"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Not a response message"));
         }
 
         if (length < RPC_HEADER_SIZE + header.m_body_length) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Incomplete body"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Incomplete body"));
         }
 
         RpcResponse response;
@@ -127,7 +127,7 @@ public:
         response.end_of_stream(rpc_is_end_stream(header.m_flags));
 
         if (!response.deserialize_body(data + RPC_HEADER_SIZE, header.m_body_length)) {
-            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse response body"));
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Failed to parse response body"));
         }
 
         return response;

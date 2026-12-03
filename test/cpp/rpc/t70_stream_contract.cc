@@ -44,7 +44,7 @@ int expect_control_frame_body_rejected(RpcMessageType type, const char* name)
     auto result = state.take_result();
     if (auto rc = expect(completed &&
                              !result.has_value() &&
-                             result.error().code() == RpcErrorCode::INVALID_REQUEST,
+                             result.error().code() == RpcErrorCode::kInvalidRequest,
                          name)) {
         return rc;
     }
@@ -93,7 +93,7 @@ int main()
     StreamMessage oversized(7, "12345", 5);
     auto rejected = oversized.validate(limits);
     if (auto rc = expect(!rejected.has_value() &&
-                             rejected.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             rejected.error().code() == RpcErrorCode::kResourceExhausted,
                          "oversized stream frame was not rejected deterministically")) {
         return rc;
     }

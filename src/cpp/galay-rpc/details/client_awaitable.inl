@@ -43,7 +43,7 @@ bool ExpectedRpcResponseReadState<Strategy>::parse_from_ring_buffer()
         return false;
     }
     if (m_response->request_id() != m_expected_request_id) {
-        this->set_read_error(RpcError(RpcErrorCode::INVALID_RESPONSE,
+        this->set_read_error(RpcError(RpcErrorCode::kInvalidResponse,
                                     "Mismatched response request id"));
         return true;
     }

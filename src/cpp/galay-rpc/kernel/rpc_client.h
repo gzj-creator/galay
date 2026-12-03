@@ -411,7 +411,7 @@ public:
                          stream_id,
                          service,
                          method);
-            return std::unexpected(RpcError(RpcErrorCode::CONNECTION_CLOSED,
+            return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
                                             "Client is not connected"));
         }
         return RpcStreamImpl<SocketType, Strategy>(m_channel->socket(), m_channel->ring_buffer(), stream_id, service, method);
@@ -488,10 +488,10 @@ private:
                                                        RpcCallOptions options) {
         if (auto reconnect_result = co_await ensure_connected_for_next_call(); !reconnect_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::UNAVAILABLE, "Failed to schedule RPC reconnect")));
+                RpcError(RpcErrorCode::kUnavailable, "Failed to schedule RPC reconnect")));
         } else if (!reconnect_result.value().has_value()) {
             co_return RpcCallResult(std::unexpected(
-                RpcError::from(reconnect_result.value().error(), RpcErrorCode::UNAVAILABLE)));
+                RpcError::from(reconnect_result.value().error(), RpcErrorCode::kUnavailable)));
         }
         auto call_result = co_await m_channel->call_with_mode_owned(std::move(service),
                                                                     std::move(method),
@@ -501,7 +501,7 @@ private:
                                                                     std::move(options));
         if (!call_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule RPC call")));
+                RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC call")));
         }
         mark_disconnected_if_connection_error(call_result.value());
         co_return std::move(call_result.value());
@@ -576,7 +576,7 @@ private:
             return;
         }
         const auto code = result.error().code();
-        if (code == RpcErrorCode::CONNECTION_CLOSED || code == RpcErrorCode::UNAVAILABLE) {
+        if (code == RpcErrorCode::kConnectionClosed || code == RpcErrorCode::kUnavailable) {
             m_connected = false;
         }
     }

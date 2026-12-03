@@ -244,7 +244,7 @@ RPC 响应消息。
 class RpcResponse {
 public:
     RpcResponse();
-    RpcResponse(uint32_t request_id, RpcErrorCode error_code = RpcErrorCode::OK);
+    RpcResponse(uint32_t request_id, RpcErrorCode error_code = RpcErrorCode::kOk);
 
     uint32_t request_id() const;
     void request_id(uint32_t id);
@@ -325,14 +325,14 @@ public:
 
     explicit operator bool() const;  // true 表示有错误
     static RpcError from(const kernel::IOError& io_error,
-                         RpcErrorCode default_code = RpcErrorCode::INTERNAL_ERROR);
+                         RpcErrorCode default_code = RpcErrorCode::kInternalError);
     std::string to_string() const;
 };
 ```
 
 - `RpcError::from(...)` 会把底层 `kernel::IOError` 归一化成 RPC 公开错误：
-  - 包含 `kernel::kTimeout` 时映射为 `RpcErrorCode::REQUEST_TIMEOUT`
-  - 包含 `kernel::kDisconnectError` 时映射为 `RpcErrorCode::CONNECTION_CLOSED`
+  - 包含 `kernel::kTimeout` 时映射为 `RpcErrorCode::kRequestTimeout`
+  - 包含 `kernel::kDisconnectError` 时映射为 `RpcErrorCode::kConnectionClosed`
   - 其他情况使用 `default_code`
 
 ---
@@ -496,7 +496,7 @@ public:
   - `true`：消息已完整解析
   - `false`：数据仍不足，需要继续异步读取
   - `unexpected(RpcError)`：解析失败
-- 内部会把底层 IO 断开转换为 `RpcErrorCode::CONNECTION_CLOSED`
+- 内部会把底层 IO 断开转换为 `RpcErrorCode::kConnectionClosed`
 
 #### `ResumableWriteAwaitable<Derived, SocketType>`
 
@@ -900,7 +900,7 @@ Task<void> example(RpcClient& client) {
         auto result = co_await client.call("EchoService", "echo", "Hello")
             .timeout(std::chrono::milliseconds(5000));
         if (!result) {
-            if (result.error().code() == RpcErrorCode::REQUEST_TIMEOUT) {
+            if (result.error().code() == RpcErrorCode::kRequestTimeout) {
                 // 超时处理
             }
             break;

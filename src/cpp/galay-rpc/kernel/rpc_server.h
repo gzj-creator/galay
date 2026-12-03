@@ -181,11 +181,11 @@ public:
      */
     std::expected<void, RpcError> register_service(RpcService& service) {
         if (m_running.load(std::memory_order_acquire)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Cannot register RPC service after server start"));
         }
         if (service.name().empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC service name is empty"));
         }
         const size_t initial_index = service_bucket_index(service.name());
@@ -196,11 +196,11 @@ public:
                 return {};
             }
             if (slot->name() == service.name()) {
-                return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                 "Duplicate RPC service name"));
             }
         }
-        return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+        return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                         "RPC service registry capacity exceeded"));
     }
 
@@ -222,7 +222,7 @@ public:
 
         auto runtime_started = m_runtime.start();
         if (!runtime_started.has_value()) {
-            RpcError error(RpcErrorCode::INTERNAL_ERROR,
+            RpcError error(RpcErrorCode::kInternalError,
                            runtime_started.error().message());
             RPC_LOG_ERROR("[server] [runtime] [start-fail]",
                           "error={}", error.message());
@@ -283,7 +283,7 @@ public:
                     auto* scheduler = m_runtime.get_io_scheduler(i);
                     if (scheduler == nullptr ||
                         !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler))) {
-                        RpcError error(RpcErrorCode::INTERNAL_ERROR,
+                        RpcError error(RpcErrorCode::kInternalError,
                                        "Failed to schedule accept loop");
                         RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
                         m_running.store(false, std::memory_order_release);
@@ -312,7 +312,7 @@ public:
         m_running.store(true, std::memory_order_release);
         auto* scheduler = m_runtime.get_next_io_scheduler();
         if (!schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
-            RpcError error(RpcErrorCode::INTERNAL_ERROR,
+            RpcError error(RpcErrorCode::kInternalError,
                            "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
             m_running.store(false, std::memory_order_release);
@@ -483,12 +483,12 @@ private:
             if (service->name() == request.service_name()) {
                 auto* handler = service->find_method(request.method_name(), request.call_mode());
                 if (handler == nullptr) {
-                    return std::unexpected(RpcErrorCode::METHOD_NOT_FOUND);
+                    return std::unexpected(RpcErrorCode::kMethodNotFound);
                 }
                 return handler;
             }
         }
-        return std::unexpected(RpcErrorCode::SERVICE_NOT_FOUND);
+        return std::unexpected(RpcErrorCode::kServiceNotFound);
     }
 
     /**
@@ -513,7 +513,7 @@ private:
                 ? pinned_scheduler
                 : m_runtime.get_next_io_scheduler();
             if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
-                m_last_error = RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule connection handler");
+                m_last_error = RpcError(RpcErrorCode::kInternalError, "Failed to schedule connection handler");
                 RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
                 GHandle accepted = accept_result.value();
                 RpcConn conn(accepted, RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
@@ -595,7 +595,7 @@ private:
 
                 RpcHeader header;
                 if (!header.deserialize(header_ptr)) {
-                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid header");
+                    m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Invalid header");
                     conn_failed = true;
                     break;
                 }
@@ -615,8 +615,8 @@ private:
                             auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
                             if (!sr.has_value() || sr.value() == 0) {
                                 m_last_error = sr.has_value()
-                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
-                                    : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
+                                    : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
                                 write_buf.clear();
                                 conn_failed = true;
                                 break;
@@ -632,18 +632,18 @@ private:
                 }
 
                 if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
-                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unexpected RPC message type");
+                    m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Unexpected RPC message type");
                     conn_failed = true;
                     break;
                 }
 
                 if (header.m_body_length > RPC_MAX_BODY_SIZE) {
-                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Message too large");
+                    m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Message too large");
                     conn_failed = true;
                     break;
                 }
                 if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
-                    m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST, "Unsupported request reserved bits");
+                    m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits");
                     conn_failed = true;
                     break;
                 }
@@ -668,7 +668,7 @@ private:
                     }
                     rb.consume(frame_size);
                     if (!parsed) {
-                        m_last_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body");
+                        m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
                         conn_failed = true;
                         break;
                     }
@@ -680,8 +680,8 @@ private:
                             auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
                             if (!sr.has_value() || sr.value() == 0) {
                                 m_last_error = sr.has_value()
-                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
-                                    : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
+                                    : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
                                 write_buf.clear();
                                 conn_failed = true;
                                 break;
@@ -718,7 +718,7 @@ private:
                             break;
                         }
                         if (r.value() == 0) {
-                            m_last_error = RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+                            m_last_error = RpcError(RpcErrorCode::kConnectionClosed, "Connection closed");
                             conn_failed = true;
                             break;
                         }
@@ -728,7 +728,7 @@ private:
                         break;
                     }
                     if (!request.deserialize_body(body_scratch.data(), header.m_body_length, has_metadata)) {
-                        m_last_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse request body");
+                        m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
                         conn_failed = true;
                         break;
                     }
@@ -738,7 +738,7 @@ private:
                 }
 
                 // 复用 response 容量处理本次请求。
-                response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::OK);
+                response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::kOk);
 
                 auto intercept_result = m_config.interceptor(request);
                 if (!intercept_result.has_value()) {
@@ -791,8 +791,8 @@ private:
                         auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
                         if (!sr.has_value() || sr.value() == 0) {
                             m_last_error = sr.has_value()
-                                ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
-                                : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                                ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
+                                : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
                             RPC_LOG_WARN("[server] [send] [fail]",
                                          "code={} error={}",
                                          static_cast<int>(m_last_error->code()),
@@ -816,8 +816,8 @@ private:
                     auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
                     if (!sr.has_value() || sr.value() == 0) {
                         m_last_error = sr.has_value()
-                            ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR)
-                            : RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                            ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
+                            : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
                         RPC_LOG_WARN("[server] [send] [fail]",
                                      "code={} error={}",
                                      static_cast<int>(m_last_error->code()),
@@ -837,7 +837,7 @@ private:
             std::array<struct iovec, 2> write_iovecs{};
             const size_t write_iov_count = rb.get_write_iovecs(write_iovecs);
             if (write_iov_count == 0) {
-                m_last_error = RpcError(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space");
+                m_last_error = RpcError(RpcErrorCode::kInternalError, "No writable ring buffer space");
                 break;
             }
 
@@ -852,7 +852,7 @@ private:
                 break;
             }
             if (read_result.value() == 0) {
-                m_last_error = RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+                m_last_error = RpcError(RpcErrorCode::kConnectionClosed, "Connection closed");
                 break;
             }
             rb.produce(read_result.value());

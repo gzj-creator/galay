@@ -91,7 +91,7 @@ Task<void> run_pool_checks(TestState* state)
 
     auto pressure = co_await pool.acquire(endpoint);
     if (!pressure.has_value() || pressure->has_value() ||
-        pressure->error().code() != RpcErrorCode::RESOURCE_EXHAUSTED) {
+        pressure->error().code() != RpcErrorCode::kResourceExhausted) {
         fail(state, "pool pressure did not return RESOURCE_EXHAUSTED");
         state->done.store(true, std::memory_order_release);
         co_return;
@@ -151,7 +151,7 @@ Task<void> run_pool_checks(TestState* state)
 
     auto blocked_result = co_await blocked;
     if (!blocked_result.has_value() || blocked_result->has_value() ||
-        blocked_result->error().code() != RpcErrorCode::CONNECTION_CLOSED) {
+        blocked_result->error().code() != RpcErrorCode::kConnectionClosed) {
         fail(state, "shutdown did not wake waiter with CONNECTION_CLOSED");
         state->done.store(true, std::memory_order_release);
         co_return;

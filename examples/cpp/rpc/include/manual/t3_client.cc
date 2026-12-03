@@ -108,7 +108,7 @@ Task<void> test_service_not_found(RpcClient& client) {
             const auto& response = result.value().value().value();
             if (g_writer) {
                 g_writer->write_test_case("Service not found",
-                    response.error_code() == RpcErrorCode::SERVICE_NOT_FOUND);
+                    response.error_code() == RpcErrorCode::kServiceNotFound);
             }
             break;
         }
@@ -129,7 +129,7 @@ Task<void> test_method_not_found(RpcClient& client) {
             const auto& response = result.value().value().value();
             if (g_writer) {
                 g_writer->write_test_case("Method not found",
-                    response.error_code() == RpcErrorCode::METHOD_NOT_FOUND);
+                    response.error_code() == RpcErrorCode::kMethodNotFound);
             }
             break;
         }

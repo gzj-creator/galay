@@ -76,7 +76,7 @@ int main(int argc, char** argv)
             ++errors;
         }
 
-        RpcResponse response(static_cast<uint32_t>(i + 1), RpcErrorCode::OK);
+        RpcResponse response(static_cast<uint32_t>(i + 1), RpcErrorCode::kOk);
         response.payload_view(RpcPayloadView{"x", RPC_MAX_BODY_SIZE - 1, "y", 1});
         galay::rpc::detail::RpcResponseWriteState response_state(response);
         if (!response_state.take_result().has_value()) {

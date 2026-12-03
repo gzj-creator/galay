@@ -56,7 +56,7 @@ public:
 
     /// @brief 判断是否为成功状态
     /// @return 满足所检查条件时返回 true，否则返回 false
-    bool is_ok() const { return m_code == RpcErrorCode::OK; }
+    bool is_ok() const { return m_code == RpcErrorCode::kOk; }
 
     /// @brief 判断是否存在错误（非OK时返回true）
     /// @return 存在错误时返回 true，否则返回 false
@@ -70,12 +70,12 @@ public:
      * @note 自动识别超时和连接断开错误并映射到对应的RPC错误码
      */
     static RpcError from(const kernel::IOError& io_error,
-        RpcErrorCode default_code = RpcErrorCode::INTERNAL_ERROR) {
+        RpcErrorCode default_code = RpcErrorCode::kInternalError) {
         if (kernel::IOError::contains(io_error.code(), kernel::kTimeout)) {
-            return RpcError(RpcErrorCode::DEADLINE_EXCEEDED, io_error.message());
+            return RpcError(RpcErrorCode::kDeadlineExceeded, io_error.message());
         }
         if (kernel::IOError::contains(io_error.code(), kernel::kDisconnectError)) {
-            return RpcError(RpcErrorCode::CONNECTION_CLOSED, io_error.message());
+            return RpcError(RpcErrorCode::kConnectionClosed, io_error.message());
         }
         return RpcError(default_code, io_error.message());
     }
@@ -87,7 +87,7 @@ public:
     }
 
 private:
-    RpcErrorCode m_code = RpcErrorCode::OK;  ///< 错误码
+    RpcErrorCode m_code = RpcErrorCode::kOk;  ///< 错误码
     std::string m_message;                    ///< 错误消息
 };
 

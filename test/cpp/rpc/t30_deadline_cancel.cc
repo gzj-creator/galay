@@ -58,14 +58,14 @@ template<typename AwaitResult>
 RpcErrorCode result_code(const AwaitResult& result)
 {
     if (!result.has_value()) {
-        return RpcErrorCode::INTERNAL_ERROR;
+        return RpcErrorCode::kInternalError;
     }
     const auto& call_result = result.value();
     if (!call_result.has_value()) {
         return call_result.error().code();
     }
     if (!call_result->has_value()) {
-        return RpcErrorCode::UNKNOWN_ERROR;
+        return RpcErrorCode::kUnknownError;
     }
     return call_result->value().error_code();
 }
@@ -112,7 +112,7 @@ Task<void> run_deadline_cancel_client(uint16_t port, TestState* state)
     RpcCallOptions deadline_options;
     deadline_options.timeout(std::chrono::milliseconds(10));
     auto deadline_result = co_await client.call("DeadlineCancelService", "slow", "late", deadline_options);
-    if (result_code(deadline_result) != RpcErrorCode::DEADLINE_EXCEEDED) {
+    if (result_code(deadline_result) != RpcErrorCode::kDeadlineExceeded) {
         fail(*state, "slow call did not return DEADLINE_EXCEEDED");
         co_await client.close();
         state->done.store(true, std::memory_order_release);
@@ -124,7 +124,7 @@ Task<void> run_deadline_cancel_client(uint16_t port, TestState* state)
     RpcCallOptions pre_cancel_options;
     pre_cancel_options.cancellation_token(pre_cancel_source.token());
     auto pre_cancel_result = co_await client.call("DeadlineCancelService", "echo", "pre", pre_cancel_options);
-    if (result_code(pre_cancel_result) != RpcErrorCode::CANCELLED) {
+    if (result_code(pre_cancel_result) != RpcErrorCode::kCancelled) {
         fail(*state, "pre-cancelled call did not return CANCELLED");
         co_await client.close();
         state->done.store(true, std::memory_order_release);
@@ -151,7 +151,7 @@ Task<void> run_deadline_cancel_client(uint16_t port, TestState* state)
         co_return;
     }
     auto pending_cancel_result = co_await client.call("DeadlineCancelService", "slow", "cancel", pending_cancel_options);
-    if (result_code(pending_cancel_result) != RpcErrorCode::CANCELLED) {
+    if (result_code(pending_cancel_result) != RpcErrorCode::kCancelled) {
         fail(*state, "pending call did not return CANCELLED");
         co_await client.close();
         state->done.store(true, std::memory_order_release);
@@ -182,7 +182,7 @@ Task<void> run_deadline_cancel_client(uint16_t port, TestState* state)
     for (int i = 0; i < 100 && !close_done.load(std::memory_order_acquire); ++i) {
         co_await sleep(std::chrono::milliseconds(1));
     }
-    if (result_code(close_pending_result) != RpcErrorCode::UNAVAILABLE ||
+    if (result_code(close_pending_result) != RpcErrorCode::kUnavailable ||
         !close_done.load(std::memory_order_acquire)) {
         fail(*state, "close did not drain pending cancellable call");
         state->done.store(true, std::memory_order_release);

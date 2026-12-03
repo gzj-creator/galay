@@ -8,7 +8,7 @@ int main()
 {
     RpcMetadata metadata;
     auto empty = set_traceparent(metadata, "");
-    if (empty.has_value() || empty.error().code() != RpcErrorCode::INVALID_REQUEST) {
+    if (empty.has_value() || empty.error().code() != RpcErrorCode::kInvalidRequest) {
         std::cerr << "empty traceparent was accepted\n";
         return 1;
     }

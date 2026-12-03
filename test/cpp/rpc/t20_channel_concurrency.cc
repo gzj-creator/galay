@@ -45,11 +45,11 @@ int main() {
     expect(writer, "channel accepts pending calls up to max in-flight",
            first.has_value() && second.has_value() && channel.pending_count() == 2);
     expect(writer, "channel rejects calls above max in-flight",
-           !third.has_value() && third.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED);
+           !third.has_value() && third.error().code() == RpcErrorCode::kResourceExhausted);
 
-    RpcResponse response20(20, RpcErrorCode::OK);
+    RpcResponse response20(20, RpcErrorCode::kOk);
     response20.payload("twenty", 6);
-    RpcResponse response10(10, RpcErrorCode::OK);
+    RpcResponse response10(10, RpcErrorCode::kOk);
     response10.payload("ten", 3);
 
     auto dispatch20 = channel.dispatch_response(std::move(response20));
@@ -73,31 +73,31 @@ int main() {
            channel.pending_count() == 0);
 
     auto timeout_pending = channel.register_pending(40);
-    auto timeout_result = channel.fail_pending(40, RpcError(RpcErrorCode::DEADLINE_EXCEEDED));
+    auto timeout_result = channel.fail_pending(40, RpcError(RpcErrorCode::kDeadlineExceeded));
     auto timeout_wait = take_ready_result(*timeout_pending.value());
     expect(writer, "timeout removes pending entry",
            timeout_pending.has_value() &&
            timeout_result &&
            timeout_wait.has_value() &&
            !timeout_wait->has_value() &&
-           timeout_wait->error().code() == RpcErrorCode::DEADLINE_EXCEEDED &&
+           timeout_wait->error().code() == RpcErrorCode::kDeadlineExceeded &&
            channel.pending_count() == 0);
 
     auto close_first = channel.register_pending(50);
     auto close_second = channel.register_pending(60);
-    auto close_failures = channel.fail_all_pending(RpcError(RpcErrorCode::UNAVAILABLE));
+    auto close_failures = channel.fail_all_pending(RpcError(RpcErrorCode::kUnavailable));
     auto close_first_wait = take_ready_result(*close_first.value());
     auto close_second_wait = take_ready_result(*close_second.value());
     expect(writer, "connection close fails all pending calls exactly once",
            close_failures == 2 &&
            close_first_wait.has_value() &&
            !close_first_wait->has_value() &&
-           close_first_wait->error().code() == RpcErrorCode::UNAVAILABLE &&
+           close_first_wait->error().code() == RpcErrorCode::kUnavailable &&
            close_second_wait.has_value() &&
            !close_second_wait->has_value() &&
-           close_second_wait->error().code() == RpcErrorCode::UNAVAILABLE &&
+           close_second_wait->error().code() == RpcErrorCode::kUnavailable &&
            channel.pending_count() == 0 &&
-           channel.fail_all_pending(RpcError(RpcErrorCode::UNAVAILABLE)) == 0);
+           channel.fail_all_pending(RpcError(RpcErrorCode::kUnavailable)) == 0);
 
     writer.write_summary();
     return writer.failed() == 0 ? 0 : 1;

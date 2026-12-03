@@ -67,7 +67,7 @@ int main(int argc, char** argv)
             }
             const bool notified = locked->waiter.notify(
                 RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::CANCELLED, "benchmark cancel"))));
+                    RpcError(RpcErrorCode::kCancelled, "benchmark cancel"))));
             if (!notified) {
                 std::cerr << "duplicate cancel notify for request "
                           << locked->request_id << "\n";

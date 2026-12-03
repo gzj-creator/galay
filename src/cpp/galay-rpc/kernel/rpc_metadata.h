@@ -48,18 +48,18 @@ public:
      */
     static std::expected<void, RpcError> validate_key(std::string_view key) {
         if (key.empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Metadata key is empty"));
         }
         if (key.size() > kRpcMetadataMaxKeySize) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Metadata key is too long"));
         }
         for (unsigned char ch : key) {
             if (std::isalnum(ch) || ch == '_' || ch == '-' || ch == '.') {
                 continue;
             }
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Metadata key contains invalid character"));
         }
         return {};
@@ -77,12 +77,12 @@ public:
             return std::unexpected(validation.error());
         }
         if (value.size() > kRpcMetadataMaxValueSize) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Metadata value is too large"));
         }
         std::string key_string(key);
         if (!m_values.contains(key_string) && m_values.size() >= kRpcMetadataMaxEntries) {
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "Metadata entry limit exceeded"));
         }
         const size_t previous_size = encoded_value_size();
@@ -92,7 +92,7 @@ public:
         }
         next_size += encoded_entry_size(key, value);
         if (next_size > kRpcMetadataMaxWireSize) {
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "Metadata wire size limit exceeded"));
         }
         m_values.insert_or_assign(std::move(key_string), std::string(value));

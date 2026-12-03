@@ -59,10 +59,10 @@ inline bool prepare_ring_buffer_read_window(RingBuffer<Strategy, std::dynamic_ex
  * @return 映射后的RPC错误
  */
 inline RpcError map_rpc_read_error(const IOError& io_error,
-                                RpcErrorCode default_code = RpcErrorCode::INTERNAL_ERROR)
+                                RpcErrorCode default_code = RpcErrorCode::kInternalError)
 {
     if (IOError::contains(io_error.code(), kDisconnectError)) {
-        return RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+        return RpcError(RpcErrorCode::kConnectionClosed, "Connection closed");
     }
     return RpcError::from(io_error, default_code);
 }
@@ -96,7 +96,7 @@ public:
     bool prepare_read_window()
     {
         if (!prepare_ring_buffer_read_window(*m_ring_buffer, m_read_iovecs, m_read_iov_count)) {
-            m_error.emplace(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space");
+            m_error.emplace(RpcErrorCode::kInternalError, "No writable ring buffer space");
             return false;
         }
         return true;
@@ -121,7 +121,7 @@ public:
     /// @return 无返回值
     void on_peer_closed()
     {
-        m_error.emplace(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+        m_error.emplace(RpcErrorCode::kConnectionClosed, "Connection closed");
     }
 
     /// @brief 处理接收到的字节数
@@ -229,14 +229,14 @@ public:
     /// @return 无返回值
     void set_send_error(const IOError& io_error)
     {
-        m_error = RpcError::from(io_error, RpcErrorCode::INTERNAL_ERROR);
+        m_error = RpcError::from(io_error, RpcErrorCode::kInternalError);
     }
 
     /// @brief 处理零字节写入（发送失败）
     /// @return 无返回值
     void on_zero_write()
     {
-        m_error = RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR);
+        m_error = RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError);
     }
 
     /// @brief 取出最终结果

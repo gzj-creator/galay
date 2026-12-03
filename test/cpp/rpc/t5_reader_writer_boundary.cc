@@ -89,7 +89,7 @@ void test_request_metadata_split_across_iovecs(test::TestResultWriter& writer) {
 }
 
 void test_response_payload_split_across_iovecs(test::TestResultWriter& writer) {
-    RpcResponse response(1002, RpcErrorCode::OK);
+    RpcResponse response(1002, RpcErrorCode::kOk);
     const std::string first = "hello";
     const std::string second = "response";
     response.payload_view(RpcPayloadView{first.data(), first.size(), second.data(), second.size()});
@@ -106,7 +106,7 @@ void test_response_payload_split_across_iovecs(test::TestResultWriter& writer) {
         parsed_bytes.has_value() &&
         parsed_bytes.value() == serialized.size() &&
         parsed.request_id() == 1002 &&
-        parsed.error_code() == RpcErrorCode::OK &&
+        parsed.error_code() == RpcErrorCode::kOk &&
         std::string(parsed.payload().data(), parsed.payload().size()) == "helloresponse");
 }
 
@@ -122,7 +122,7 @@ void test_reader_setting_rejects_large_message(test::TestResultWriter& writer) {
 
     writer.write_test_case("RpcReaderSetting max_message_size rejects larger message",
         !parsed_bytes.has_value() &&
-        parsed_bytes.error().code() == RpcErrorCode::INVALID_REQUEST);
+        parsed_bytes.error().code() == RpcErrorCode::kInvalidRequest);
 }
 
 void test_wrong_message_type_rejected(test::TestResultWriter& writer) {
@@ -130,7 +130,7 @@ void test_wrong_message_type_rejected(test::TestResultWriter& writer) {
     auto request_serialized = request.serialize();
     std::array<iovec, 1> request_iovecs{iovec{request_serialized.data(), request_serialized.size()}};
 
-    RpcResponse response(1005, RpcErrorCode::OK);
+    RpcResponse response(1005, RpcErrorCode::kOk);
     auto response_serialized = response.serialize();
     std::array<iovec, 1> response_iovecs{iovec{response_serialized.data(), response_serialized.size()}};
 
@@ -148,9 +148,9 @@ void test_wrong_message_type_rejected(test::TestResultWriter& writer) {
 
     writer.write_test_case("RpcReader rejects wrong request/response message types",
         !request_result.has_value() &&
-        request_result.error().code() == RpcErrorCode::INVALID_REQUEST &&
+        request_result.error().code() == RpcErrorCode::kInvalidRequest &&
         !response_result.has_value() &&
-        response_result.error().code() == RpcErrorCode::INVALID_RESPONSE);
+        response_result.error().code() == RpcErrorCode::kInvalidResponse);
 }
 
 void test_unknown_reserved_bits_rejected(test::TestResultWriter& writer) {
@@ -168,9 +168,9 @@ void test_unknown_reserved_bits_rejected(test::TestResultWriter& writer) {
 
     writer.write_test_case("RpcReader rejects unknown request reserved bits",
         !parse_result.has_value() &&
-        parse_result.error().code() == RpcErrorCode::INVALID_REQUEST &&
+        parse_result.error().code() == RpcErrorCode::kInvalidRequest &&
         !decode_result.has_value() &&
-        decode_result.error().code() == RpcErrorCode::INVALID_REQUEST);
+        decode_result.error().code() == RpcErrorCode::kInvalidRequest);
 }
 
 int main() {

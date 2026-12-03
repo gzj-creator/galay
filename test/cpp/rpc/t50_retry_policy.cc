@@ -29,7 +29,7 @@ int main()
     policy.initial_backoff = std::chrono::milliseconds(0);
     policy.max_backoff = std::chrono::milliseconds(0);
     policy.jitter_ratio = 0.0;
-    policy.retryable_errors = {RpcErrorCode::UNAVAILABLE};
+    policy.retryable_errors = {RpcErrorCode::kUnavailable};
 
     RpcCallOptions idempotent;
     idempotent.idempotent(true);
@@ -41,7 +41,7 @@ int main()
         [&]() -> RetryResult {
             ++attempts;
             if (attempts == 1) {
-                return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "temporary"));
+                return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "temporary"));
             }
             return 42;
         });
@@ -60,10 +60,10 @@ int main()
         non_idempotent,
         [&]() -> RetryResult {
             ++attempts;
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "temporary"));
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "temporary"));
         });
     if (auto rc = expect(!non_idempotent_result.has_value() &&
-                             non_idempotent_result.error().code() == RpcErrorCode::UNAVAILABLE,
+                             non_idempotent_result.error().code() == RpcErrorCode::kUnavailable,
                          "non-idempotent retry returned wrong error")) {
         return rc;
     }
@@ -79,10 +79,10 @@ int main()
         deadline_options,
         [&]() -> RetryResult {
             ++attempts;
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "temporary"));
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "temporary"));
         });
     if (auto rc = expect(!deadline_result.has_value() &&
-                             deadline_result.error().code() == RpcErrorCode::DEADLINE_EXCEEDED,
+                             deadline_result.error().code() == RpcErrorCode::kDeadlineExceeded,
                          "expired deadline did not stop retry loop")) {
         return rc;
     }
@@ -98,10 +98,10 @@ int main()
         override_attempts,
         [&]() -> RetryResult {
             ++attempts;
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "temporary"));
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "temporary"));
         });
     if (auto rc = expect(!exact_attempts.has_value() &&
-                             exact_attempts.error().code() == RpcErrorCode::UNAVAILABLE,
+                             exact_attempts.error().code() == RpcErrorCode::kUnavailable,
                          "retry exhaustion returned wrong error")) {
         return rc;
     }

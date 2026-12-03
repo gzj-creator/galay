@@ -113,16 +113,16 @@ public:
     std::expected<std::shared_ptr<RpcChannelPendingCall>, RpcError> register_pending(
         std::shared_ptr<RpcChannelPendingCall> pending) {
         if (!pending) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pending call is null"));
         }
         const uint32_t request_id = pending->request_id;
         if (m_size >= m_options.max_in_flight) {
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC channel max in-flight exceeded"));
         }
         if (find_slot_index(request_id) != kNpos) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Duplicate RPC request id"));
         }
 
@@ -139,7 +139,7 @@ public:
     std::expected<std::shared_ptr<RpcChannelPendingCall>, RpcError> dispatch_response(RpcResponse response) {
         const size_t idx = find_slot_index(response.request_id());
         if (idx == kNpos) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse,
                                             "Response request id has no pending call"));
         }
 
@@ -346,12 +346,12 @@ public:
      */
     std::expected<void, RpcError> reserve(size_t bytes) {
         if (!reserve_count()) {
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC outbound queue limit exceeded"));
         }
         if (!reserve_bytes(bytes)) {
             release_count();
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC outbound byte limit exceeded"));
         }
         return {};
@@ -578,24 +578,24 @@ public:
                                              RpcCallOptions options = {}) {
         if (!m_socket || !m_ring_buffer) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::CONNECTION_CLOSED, "RPC channel is not connected")));
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
         }
 
         auto cancellation_token = options.cancellation_token();
         if (cancellation_token.has_value() && cancellation_token->cancelled()) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::CANCELLED, "RPC call cancelled before send")));
+                RpcError(RpcErrorCode::kCancelled, "RPC call cancelled before send")));
         }
 
         auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
         if (scheduler == nullptr) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, "RPC channel has no scheduler")));
+                RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
         }
         auto loops_started = co_await ensure_loops_started(scheduler);
         if (!loops_started.has_value() || !loops_started.value()) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to start RPC channel loops")));
+                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
         }
 
         const uint32_t request_id = m_request_id.fetch_add(1, std::memory_order_relaxed);
@@ -633,7 +633,7 @@ public:
                 }
                 const bool notified = pending->waiter.notify(
                     RpcCallResult(std::unexpected(
-                        RpcError(RpcErrorCode::CANCELLED, "RPC call cancelled"))));
+                        RpcError(RpcErrorCode::kCancelled, "RPC call cancelled"))));
                 if (!notified) {
                     RPC_LOG_WARN("[channel] [cancel] [notify-duplicate]",
                                  "request_id={}",
@@ -646,7 +646,7 @@ public:
         if (!m_outbound.send(std::move(outbound))) {
             m_outbound_backpressure.release(reserved_bytes);
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::RESOURCE_EXHAUSTED, "RPC outbound queue rejected call")));
+                RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected call")));
         }
 
         auto deadline = options.effective_deadline(RpcClock::now());
@@ -656,10 +656,10 @@ public:
             if (*deadline <= now) {
                 pending->completed.store(true, std::memory_order_release);
                 request_pending_cleanup(request_id,
-                                      RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+                                      RpcError(RpcErrorCode::kDeadlineExceeded,
                                                "RPC deadline exceeded"));
                 co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::DEADLINE_EXCEEDED, "RPC deadline exceeded")));
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
             }
             auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
             if (timeout.count() <= 0) {
@@ -673,18 +673,18 @@ public:
             if (IOError::contains(wait_result.error().code(), kTimeout)) {
                 pending->completed.store(true, std::memory_order_release);
                 request_pending_cleanup(request_id,
-                                      RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+                                      RpcError(RpcErrorCode::kDeadlineExceeded,
                                                "RPC deadline exceeded"));
                 co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::DEADLINE_EXCEEDED, "RPC deadline exceeded")));
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
             }
             co_return RpcCallResult(std::unexpected(
-                RpcError::from(wait_result.error(), RpcErrorCode::INTERNAL_ERROR)));
+                RpcError::from(wait_result.error(), RpcErrorCode::kInternalError)));
         }
         if (!wait_result.value().has_value() &&
-            wait_result.value().error().code() == RpcErrorCode::CANCELLED) {
+            wait_result.value().error().code() == RpcErrorCode::kCancelled) {
             request_pending_cleanup(request_id,
-                                  RpcError(RpcErrorCode::CANCELLED, "RPC call cancelled"));
+                                  RpcError(RpcErrorCode::kCancelled, "RPC call cancelled"));
         }
         co_return std::move(wait_result.value());
     }
@@ -698,18 +698,18 @@ public:
     Task<RpcHeartbeatResult> send_heartbeat() {
         if (!m_socket || !m_ring_buffer) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::CONNECTION_CLOSED, "RPC channel is not connected")));
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
         }
 
         auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
         if (scheduler == nullptr) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to start RPC channel loops")));
+                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
         }
         auto loops_started = co_await ensure_loops_started(scheduler);
         if (!loops_started.has_value() || !loops_started.value()) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to start RPC channel loops")));
+                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
         }
 
         OutboundCall outbound;
@@ -727,13 +727,13 @@ public:
         if (!m_outbound.send(std::move(outbound))) {
             m_outbound_backpressure.release(outbound.reserved_bytes);
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::RESOURCE_EXHAUSTED, "RPC outbound queue rejected heartbeat")));
+                RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected heartbeat")));
         }
 
         auto wait_result = co_await pending->waiter.wait();
         if (!wait_result.has_value()) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError::from(wait_result.error(), RpcErrorCode::INTERNAL_ERROR)));
+                RpcError::from(wait_result.error(), RpcErrorCode::kInternalError)));
         }
         co_return std::move(wait_result.value());
     }
@@ -976,7 +976,7 @@ private:
                         rejects.push_back(ImmediateReject{
                             nullptr,
                             std::move(outbound.heartbeat_pending),
-                            RpcError(RpcErrorCode::INVALID_REQUEST, "Duplicate RPC heartbeat id")
+                            RpcError(RpcErrorCode::kInvalidRequest, "Duplicate RPC heartbeat id")
                         });
                         continue;
                     }
@@ -1057,11 +1057,11 @@ private:
                 while (sent < write_buf.size()) {
                     auto sr = co_await m_socket->send(write_buf.data() + sent, write_buf.size() - sent);
                     if (!sr.has_value()) {
-                        send_error = RpcError::from(sr.error(), RpcErrorCode::INTERNAL_ERROR);
+                        send_error = RpcError::from(sr.error(), RpcErrorCode::kInternalError);
                         break;
                     }
                     if (sr.value() == 0) {
-                        send_error = RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::INTERNAL_ERROR);
+                        send_error = RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError);
                         break;
                     }
                     sent += sr.value();
@@ -1109,7 +1109,7 @@ private:
         ready_heartbeats.reserve(8);
         struct MetricRecord {
             std::shared_ptr<RpcChannelPendingCall> pending;
-            RpcErrorCode status = RpcErrorCode::OK;
+            RpcErrorCode status = RpcErrorCode::kOk;
             size_t pending_count = 0;
         };
         std::vector<MetricRecord> metrics_batch;
@@ -1190,7 +1190,7 @@ private:
 
                 RpcHeader header;
                 if (!header.deserialize(header_ptr)) {
-                    fatal_error = RpcError(RpcErrorCode::INVALID_RESPONSE, "Invalid header");
+                    fatal_error = RpcError(RpcErrorCode::kInvalidResponse, "Invalid header");
                     break;
                 }
 
@@ -1201,12 +1201,12 @@ private:
                 }
 
                 if (header.m_type != static_cast<uint8_t>(RpcMessageType::RESPONSE)) {
-                    fatal_error = RpcError(RpcErrorCode::INVALID_RESPONSE, "Unexpected RPC message type");
+                    fatal_error = RpcError(RpcErrorCode::kInvalidResponse, "Unexpected RPC message type");
                     break;
                 }
 
                 if (header.m_body_length > m_reader_setting.max_message_size) {
-                    fatal_error = RpcError(RpcErrorCode::INVALID_RESPONSE, "Message too large");
+                    fatal_error = RpcError(RpcErrorCode::kInvalidResponse, "Message too large");
                     break;
                 }
 
@@ -1231,7 +1231,7 @@ private:
                     m_ring_buffer->consume(frame_size);
 
                     if (!parsed) {
-                        fatal_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse response body");
+                        fatal_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse response body");
                         break;
                     }
                     ready_responses.push_back(std::move(response));
@@ -1274,7 +1274,7 @@ private:
                         }
                         if (r.value() == 0) {
                             if (!m_shutdown_requested.load(std::memory_order_acquire)) {
-                                fatal_error = RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed");
+                                fatal_error = RpcError(RpcErrorCode::kConnectionClosed, "Connection closed");
                             }
                             break;
                         }
@@ -1288,7 +1288,7 @@ private:
                     response.call_mode(rpc_decode_call_mode(header.m_flags));
                     response.end_of_stream(rpc_is_end_stream(header.m_flags));
                     if (!response.deserialize_body(body_scratch.data(), header.m_body_length)) {
-                        fatal_error = RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Failed to parse response body");
+                        fatal_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse response body");
                         break;
                     }
                     ready_responses.push_back(std::move(response));
@@ -1316,7 +1316,7 @@ private:
             std::array<struct iovec, 2> write_iovecs{};
             const size_t write_iov_count = m_ring_buffer->get_write_iovecs(write_iovecs);
             if (write_iov_count == 0) {
-                fail_all_waiters_locked(RpcError(RpcErrorCode::INTERNAL_ERROR, "No writable ring buffer space"));
+                fail_all_waiters_locked(RpcError(RpcErrorCode::kInternalError, "No writable ring buffer space"));
                 request_shutdown();
                 break;
             }
@@ -1336,7 +1336,7 @@ private:
                 if (m_shutdown_requested.load(std::memory_order_acquire)) {
                     break;
                 }
-                fail_all_waiters_locked(RpcError(RpcErrorCode::CONNECTION_CLOSED, "Connection closed"));
+                fail_all_waiters_locked(RpcError(RpcErrorCode::kConnectionClosed, "Connection closed"));
                 request_shutdown();
                 break;
             }
@@ -1344,7 +1344,7 @@ private:
             m_ring_buffer->produce(read_result.value());
         }
 
-        fail_all_waiters_locked(RpcError(RpcErrorCode::UNAVAILABLE, "RPC channel closed"));
+        fail_all_waiters_locked(RpcError(RpcErrorCode::kUnavailable, "RPC channel closed"));
         co_return;
     }
 

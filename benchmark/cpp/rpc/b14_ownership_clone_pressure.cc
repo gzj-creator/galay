@@ -74,9 +74,9 @@ int main(int argc, char** argv)
     RpcRequest borrowed_request(2, "BenchOwnershipService", "clone");
     borrowed_request.payload_view(borrowed_view);
 
-    RpcResponse owned_response(3, RpcErrorCode::OK);
+    RpcResponse owned_response(3, RpcErrorCode::kOk);
     owned_response.payload(owned_payload.data(), owned_payload.size());
-    RpcResponse borrowed_response(4, RpcErrorCode::OK);
+    RpcResponse borrowed_response(4, RpcErrorCode::kOk);
     borrowed_response.payload_view(borrowed_view);
 
     StreamMessage owned_message(5, owned_payload.data(), owned_payload.size());

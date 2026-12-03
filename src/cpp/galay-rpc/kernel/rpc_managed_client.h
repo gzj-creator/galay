@@ -58,7 +58,7 @@ public:
     std::expected<RpcEndpointList, RpcError> resolve(const std::string& service) const {
         auto it = m_services.find(service);
         if (it == m_services.end() || it->second.empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE,
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                             "RPC service has no discovered endpoints"));
         }
         return it->second;
@@ -139,7 +139,7 @@ public:
         }
         auto& snapshot = *snapshot_result.value();
         if (snapshot.endpoints.empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE,
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                             "RPC service has no endpoints"));
         }
 
@@ -164,7 +164,7 @@ public:
                 return endpoint;
             }
         }
-        return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE,
+        return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                         "RPC service has no allowed endpoints"));
     }
 
@@ -259,11 +259,11 @@ public:
             auto close_result = co_await client->close();
             if (!close_result.has_value()) {
                 if (!first_error.has_value()) {
-                    first_error.emplace(RpcErrorCode::INTERNAL_ERROR, close_result.error().message());
+                    first_error.emplace(RpcErrorCode::kInternalError, close_result.error().message());
                 }
             } else if (!close_result->has_value() && close_result->error().code() != kClosed) {
                 if (!first_error.has_value()) {
-                    first_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::CONNECTION_CLOSED));
+                    first_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::kConnectionClosed));
                 }
             }
         }
@@ -319,7 +319,7 @@ private:
             m_governance.on_failure();
             m_governance.release();
             co_return RpcManagedCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, retry_task_result.error().message())));
+                RpcError(RpcErrorCode::kInternalError, retry_task_result.error().message())));
         }
         auto result = std::move(retry_task_result.value());
 
@@ -333,13 +333,13 @@ private:
     }
 
     static bool is_endpoint_failure(const RpcError& error) {
-        return error.code() == RpcErrorCode::CONNECTION_CLOSED ||
-               error.code() == RpcErrorCode::UNAVAILABLE ||
-               error.code() == RpcErrorCode::INTERNAL_ERROR;
+        return error.code() == RpcErrorCode::kConnectionClosed ||
+               error.code() == RpcErrorCode::kUnavailable ||
+               error.code() == RpcErrorCode::kInternalError;
     }
 
     static RpcError combine_cleanup_error(const RpcError& primary, const RpcError& cleanup) {
-        return RpcError(RpcErrorCode::INTERNAL_ERROR,
+        return RpcError(RpcErrorCode::kInternalError,
                         primary.to_string() + "; cleanup failed: " + cleanup.to_string());
     }
 
@@ -353,7 +353,7 @@ private:
             co_return RpcManagedCallResult(std::unexpected(snapshot_result.error()));
         }
         const size_t attempts = std::max<size_t>(1, snapshot_result.value()->endpoints.size());
-        RpcError last_error(RpcErrorCode::UNAVAILABLE, "RPC service has no allowed endpoints");
+        RpcError last_error(RpcErrorCode::kUnavailable, "RPC service has no allowed endpoints");
 
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             auto selected = select_endpoint(service);
@@ -364,7 +364,7 @@ private:
             auto endpoint_task_result = co_await call_endpoint(*selected, service, method, payload, payload_len, options);
             if (!endpoint_task_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::INTERNAL_ERROR, endpoint_task_result.error().message())));
+                    RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
             }
             auto call_result = std::move(endpoint_task_result.value());
             if (call_result.has_value() || !is_endpoint_failure(call_result.error())) {
@@ -385,7 +385,7 @@ private:
         auto acquire_result = co_await m_pool.acquire(endpoint);
         if (!acquire_result.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, acquire_result.error().message())));
+                RpcError(RpcErrorCode::kInternalError, acquire_result.error().message())));
         }
         if (!acquire_result->has_value()) {
             co_return RpcManagedCallResult(std::unexpected(acquire_result->error()));
@@ -413,7 +413,7 @@ private:
             if (!connect_result.has_value()) {
                 lease.mark_broken();
                 mark_endpoint_unavailable(endpoint);
-                RpcError primary_error(RpcErrorCode::INTERNAL_ERROR, connect_result.error().message());
+                RpcError primary_error(RpcErrorCode::kInternalError, connect_result.error().message());
                 auto release_result = m_pool.release(std::move(lease));
                 if (!release_result.has_value()) {
                     co_return RpcManagedCallResult(std::unexpected(
@@ -424,7 +424,7 @@ private:
             if (!connect_result->has_value()) {
                 lease.mark_broken();
                 mark_endpoint_unavailable(endpoint);
-                auto primary_error = RpcError::from(connect_result->error(), RpcErrorCode::UNAVAILABLE);
+                auto primary_error = RpcError::from(connect_result->error(), RpcErrorCode::kUnavailable);
                 auto release_result = m_pool.release(std::move(lease));
                 if (!release_result.has_value()) {
                     co_return RpcManagedCallResult(std::unexpected(
@@ -439,8 +439,8 @@ private:
         const bool broken_call =
             !call_result.has_value() ||
             (!call_result->has_value() &&
-             (call_result->error().code() == RpcErrorCode::CONNECTION_CLOSED ||
-              call_result->error().code() == RpcErrorCode::UNAVAILABLE)) ||
+             (call_result->error().code() == RpcErrorCode::kConnectionClosed ||
+              call_result->error().code() == RpcErrorCode::kUnavailable)) ||
             !client->is_connected();
 
         if (broken_call) {
@@ -448,18 +448,18 @@ private:
             auto close_result = co_await client->close();
             std::optional<RpcError> close_error;
             if (!close_result.has_value()) {
-                close_error.emplace(RpcErrorCode::INTERNAL_ERROR, close_result.error().message());
+                close_error.emplace(RpcErrorCode::kInternalError, close_result.error().message());
             } else if (!close_result->has_value() && close_result->error().code() != kClosed) {
-                close_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::CONNECTION_CLOSED));
+                close_error.emplace(RpcError::from(close_result->error(), RpcErrorCode::kConnectionClosed));
             }
 
             lease.mark_broken();
             mark_endpoint_unavailable(endpoint);
 
             RpcError primary_error = !call_result.has_value()
-                ? RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule managed RPC call")
+                ? RpcError(RpcErrorCode::kInternalError, "Failed to schedule managed RPC call")
                 : (call_result->has_value()
-                       ? RpcError(RpcErrorCode::CONNECTION_CLOSED, "Pooled RPC client disconnected")
+                       ? RpcError(RpcErrorCode::kConnectionClosed, "Pooled RPC client disconnected")
                        : call_result->error());
             if (close_error.has_value()) {
                 primary_error = combine_cleanup_error(primary_error, *close_error);
@@ -480,7 +480,7 @@ private:
                     combine_cleanup_error(call_result->error(), release_result.error())));
             }
             co_return RpcManagedCallResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR,
+                RpcError(RpcErrorCode::kInternalError,
                          "RPC managed client release failed after successful call: " +
                              release_result.error().to_string())));
         }

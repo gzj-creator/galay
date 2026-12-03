@@ -80,7 +80,7 @@ Task<void> run_multi_endpoint_checks(TestState* state)
     for (const auto& endpoint : endpoints) {
         auto pressure = co_await pool.acquire(endpoint);
         if (!pressure.has_value() || pressure->has_value() ||
-            pressure->error().code() != RpcErrorCode::RESOURCE_EXHAUSTED) {
+            pressure->error().code() != RpcErrorCode::kResourceExhausted) {
             fail(state, "endpoint pressure did not return RESOURCE_EXHAUSTED");
             state->done.store(true, std::memory_order_release);
             co_return;

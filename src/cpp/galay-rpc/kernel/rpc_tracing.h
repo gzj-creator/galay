@@ -23,7 +23,7 @@ inline constexpr std::string_view kRpcTraceparentKey = "traceparent";
 inline std::expected<void, RpcError> set_traceparent(RpcMetadata& metadata, std::string_view value)
 {
     if (value.empty()) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                         "traceparent is empty"));
     }
     return metadata.insert(kRpcTraceparentKey, value);

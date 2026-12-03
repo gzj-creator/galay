@@ -39,7 +39,7 @@ int main()
     }
     auto limited = controller.try_acquire();
     if (auto rc = expect(!limited.has_value() &&
-                             limited.error().code() == RpcErrorCode::RATE_LIMITED,
+                             limited.error().code() == RpcErrorCode::kRateLimited,
                          "limiter rejection did not return RATE_LIMITED")) {
         return rc;
     }
@@ -56,7 +56,7 @@ int main()
 
     auto open = controller.try_acquire();
     if (auto rc = expect(!open.has_value() &&
-                             open.error().code() == RpcErrorCode::CIRCUIT_OPEN,
+                             open.error().code() == RpcErrorCode::kCircuitOpen,
                          "open breaker did not return CIRCUIT_OPEN")) {
         return rc;
     }
@@ -67,7 +67,7 @@ int main()
     }
     auto second_probe = controller.try_acquire();
     if (auto rc = expect(!second_probe.has_value() &&
-                             second_probe.error().code() == RpcErrorCode::CIRCUIT_OPEN,
+                             second_probe.error().code() == RpcErrorCode::kCircuitOpen,
                          "half-open allowed more than one probe")) {
         return rc;
     }

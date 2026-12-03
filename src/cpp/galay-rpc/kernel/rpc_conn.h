@@ -167,26 +167,26 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
         header_ptr = static_cast<const char*>(iovecs[0].iov_base);
     } else {
         if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Failed to read request header"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Failed to read request header"));
         }
         header_ptr = header_buf;
     }
 
     RpcHeader header;
     if (!header.deserialize(header_ptr)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid message header"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Invalid message header"));
     }
 
     if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Not a request message"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Not a request message"));
     }
     if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Unsupported request reserved bits"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits"));
     }
 
     const size_t msg_len = RPC_HEADER_SIZE + header.m_body_length;
     if (msg_len > max_message_size + RPC_HEADER_SIZE) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST, "Message too large"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Message too large"));
     }
 
     if (total_readable < msg_len) {
@@ -202,7 +202,7 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
     if (!iovecs.empty() && iovecs[0].iov_len >= msg_len) {
         const auto* base = static_cast<const char*>(iovecs[0].iov_base);
         if (!request.deserialize_body(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata)) {
-            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
         }
         return msg_len;
     }
@@ -212,20 +212,20 @@ inline std::expected<size_t, RpcError> try_parse_request_message(std::span<const
         char stack_body[1024];
         if (header.m_body_length > 0 &&
             !copy_from_iovecs(iovecs, RPC_HEADER_SIZE, stack_body, header.m_body_length)) {
-            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
         }
         if (!request.deserialize_body(stack_body, header.m_body_length, has_metadata)) {
-            return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
         }
         return msg_len;
     }
 
     std::vector<char> body(header.m_body_length);
     if (!copy_from_iovecs(iovecs, RPC_HEADER_SIZE, body.data(), body.size())) {
-        return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
     }
     if (!request.deserialize_body(body.data(), body.size(), has_metadata)) {
-        return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid request body"));
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
     }
     return msg_len;
 }
@@ -252,23 +252,23 @@ inline std::expected<size_t, RpcError> try_parse_response_message(std::span<cons
         header_ptr = static_cast<const char*>(iovecs[0].iov_base);
     } else {
         if (!copy_from_iovecs(iovecs, 0, header_buf, RPC_HEADER_SIZE)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Failed to read response header"));
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Failed to read response header"));
         }
         header_ptr = header_buf;
     }
 
     RpcHeader header;
     if (!header.deserialize(header_ptr)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Invalid message header"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Invalid message header"));
     }
 
     if (header.m_type != static_cast<uint8_t>(RpcMessageType::RESPONSE)) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Not a response message"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Not a response message"));
     }
 
     const size_t msg_len = RPC_HEADER_SIZE + header.m_body_length;
     if (msg_len > max_message_size + RPC_HEADER_SIZE) {
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE, "Message too large"));
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Message too large"));
     }
 
     if (total_readable < msg_len) {
@@ -276,20 +276,20 @@ inline std::expected<size_t, RpcError> try_parse_response_message(std::span<cons
     }
 
     if (header.m_body_length < sizeof(uint16_t)) {
-        return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Response body too short"));
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Response body too short"));
     }
 
     size_t cursor = RPC_HEADER_SIZE;
     uint16_t error_code_net = 0;
     if (!copy_from_iovecs(iovecs, cursor, reinterpret_cast<char*>(&error_code_net), sizeof(error_code_net))) {
-        return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid response error code"));
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid response error code"));
     }
     cursor += sizeof(error_code_net);
 
     const size_t payload_len = msg_len - cursor;
     RpcPayloadView payload_view;
     if (!payload_view_from_iovecs(iovecs, cursor, payload_len, payload_view)) {
-        return std::unexpected(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid response payload view"));
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid response payload view"));
     }
 
     response.request_id(header.m_request_id);
@@ -470,7 +470,7 @@ public:
         copy_from_iovecs(read_span, 0, header_buf, RPC_HEADER_SIZE);
 
         if (!m_header->deserialize(header_buf)) {
-            this->set_read_error(RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid header"));
+            this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest, "Invalid header"));
             return true;
         }
 

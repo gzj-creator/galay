@@ -33,11 +33,11 @@ int main()
     }
     auto pending_b = state.register_pending(2);
     if (auto rc = expect(!pending_b.has_value() &&
-                             pending_b.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             pending_b.error().code() == RpcErrorCode::kResourceExhausted,
                          "in-flight limit did not return RESOURCE_EXHAUSTED")) {
         return rc;
     }
-    state.fail_pending(1, RpcError(RpcErrorCode::CANCELLED, "cleanup"));
+    state.fail_pending(1, RpcError(RpcErrorCode::kCancelled, "cleanup"));
     auto pending_c = state.register_pending(3);
     if (auto rc = expect(pending_c.has_value(), "in-flight exhaustion poisoned later registration")) {
         return rc;
@@ -50,14 +50,14 @@ int main()
     }
     auto too_many_items = outbound.reserve(1);
     if (auto rc = expect(!too_many_items.has_value() &&
-                             too_many_items.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             too_many_items.error().code() == RpcErrorCode::kResourceExhausted,
                          "outbound queue item limit did not reject")) {
         return rc;
     }
     outbound.release(4);
     auto too_many_bytes = outbound.reserve(9);
     if (auto rc = expect(!too_many_bytes.has_value() &&
-                             too_many_bytes.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             too_many_bytes.error().code() == RpcErrorCode::kResourceExhausted,
                          "outbound byte limit did not reject")) {
         return rc;
     }
@@ -71,7 +71,7 @@ int main()
     StreamMessage frame(7, "12345", 5);
     auto oversized = frame.validate(stream_limits);
     if (auto rc = expect(!oversized.has_value() &&
-                             oversized.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             oversized.error().code() == RpcErrorCode::kResourceExhausted,
                          "stream frame limit did not reject oversized payload")) {
         return rc;
     }

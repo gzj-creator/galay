@@ -96,7 +96,7 @@ void test_service_registration(test::TestResultWriter& writer)
         "RpcServer registration returns explicit duplicate error",
         registered.has_value() &&
             !duplicate.has_value() &&
-            duplicate.error().code() == RpcErrorCode::INVALID_REQUEST);
+            duplicate.error().code() == RpcErrorCode::kInvalidRequest);
 
     RpcStreamServer stream_server = RpcStreamServerBuilder().build();
     auto stream_registered = stream_server.register_service(first);
@@ -105,7 +105,7 @@ void test_service_registration(test::TestResultWriter& writer)
         "RpcStreamServer registration returns explicit duplicate error",
         stream_registered.has_value() &&
             !stream_duplicate.has_value() &&
-            stream_duplicate.error().code() == RpcErrorCode::INVALID_REQUEST);
+            stream_duplicate.error().code() == RpcErrorCode::kInvalidRequest);
 }
 
 void test_service_capacity(test::TestResultWriter& writer)
@@ -131,7 +131,7 @@ void test_service_capacity(test::TestResultWriter& writer)
         "RpcServer registration capacity returns resource exhausted",
         unary_registered &&
             !unary_overflow.has_value() &&
-            unary_overflow.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED);
+            unary_overflow.error().code() == RpcErrorCode::kResourceExhausted);
 
     RpcStreamServer stream_server = RpcStreamServerBuilder().build();
     bool stream_registered = true;
@@ -147,7 +147,7 @@ void test_service_capacity(test::TestResultWriter& writer)
         "RpcStreamServer registration capacity returns resource exhausted",
         stream_registered &&
             !stream_overflow.has_value() &&
-            stream_overflow.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED);
+            stream_overflow.error().code() == RpcErrorCode::kResourceExhausted);
 }
 
 void test_bind_failure_propagation(test::TestResultWriter& writer)

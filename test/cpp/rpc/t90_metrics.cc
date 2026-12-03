@@ -38,7 +38,7 @@ Task<void> run(uint16_t p, State* state)
     config.channel_options.metrics_callback = [state](const RpcMetricEvent& event) {
         state->events.fetch_add(1, std::memory_order_relaxed);
         if (event.service == "MetricsService" && event.method == "echo" &&
-            event.status == RpcErrorCode::OK && event.pending_calls == 0) {
+            event.status == RpcErrorCode::kOk && event.pending_calls == 0) {
             state->ok_events.fetch_add(1, std::memory_order_relaxed);
         }
     };

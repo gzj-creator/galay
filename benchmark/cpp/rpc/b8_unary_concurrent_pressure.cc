@@ -25,7 +25,7 @@ int main(int argc, char** argv)
             ++errors;
             continue;
         }
-        state.fail_pending(static_cast<uint32_t>(i + 1), RpcError(RpcErrorCode::CANCELLED, "done"));
+        state.fail_pending(static_cast<uint32_t>(i + 1), RpcError(RpcErrorCode::kCancelled, "done"));
     }
     const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     std::cout << "RPC unary concurrent pressure\nrequests=" << requests

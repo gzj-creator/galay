@@ -26,21 +26,21 @@ bool write_state_failed(galay::rpc::detail::RpcRequestWriteState& state)
 {
     auto result = state.take_result();
     return !result.has_value() &&
-           result.error().code() == RpcErrorCode::INVALID_REQUEST;
+           result.error().code() == RpcErrorCode::kInvalidRequest;
 }
 
 bool write_state_failed(galay::rpc::detail::RpcResponseWriteState& state)
 {
     auto result = state.take_result();
     return !result.has_value() &&
-           result.error().code() == RpcErrorCode::INVALID_RESPONSE;
+           result.error().code() == RpcErrorCode::kInvalidResponse;
 }
 
 bool write_state_failed(galay::rpc::detail::StreamFrameWriteState& state)
 {
     auto result = state.take_result();
     return !result.has_value() &&
-           result.error().code() == RpcErrorCode::INVALID_REQUEST;
+           result.error().code() == RpcErrorCode::kInvalidRequest;
 }
 
 } // namespace
@@ -97,7 +97,7 @@ int main()
         return rc;
     }
 
-    RpcResponse oversized_response(4, RpcErrorCode::OK);
+    RpcResponse oversized_response(4, RpcErrorCode::kOk);
     oversized_response.payload_view(RpcPayloadView{"x", RPC_MAX_BODY_SIZE - 1, "y", 1});
     galay::rpc::detail::RpcResponseWriteState oversized_response_state(oversized_response);
     if (auto rc = expect(write_state_failed(oversized_response_state),
@@ -136,8 +136,8 @@ int main()
         return rc;
     }
 
-    auto first = state.fail_pending(7, RpcError(RpcErrorCode::CANCELLED, "cancelled"));
-    auto second = state.fail_pending(7, RpcError(RpcErrorCode::UNAVAILABLE, "closed"));
+    auto first = state.fail_pending(7, RpcError(RpcErrorCode::kCancelled, "cancelled"));
+    auto second = state.fail_pending(7, RpcError(RpcErrorCode::kUnavailable, "closed"));
     if (auto rc = expect(first &&
                              !second &&
                              state.pending_count() == 0,

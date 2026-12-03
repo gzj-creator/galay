@@ -75,7 +75,7 @@ Task<void> run_client(uint16_t port, State* state)
     auto rejected_task = co_await client.call("AuthService", "echo", "x", missing_options);
     if (!rejected_task.has_value() || !rejected_task->has_value() ||
         !rejected_task->value().has_value() ||
-        rejected_task->value()->error_code() != RpcErrorCode::UNAUTHENTICATED) {
+        rejected_task->value()->error_code() != RpcErrorCode::kUnauthenticated) {
         state->ok = false;
         state->error = "auth interceptor did not reject with UNAUTHENTICATED";
         co_await client.close();
@@ -110,7 +110,7 @@ int main()
         .interceptor([](const RpcRequest& request) -> std::expected<void, RpcError> {
             auto authorization = request.metadata().get("authorization");
             if (!authorization.has_value() || *authorization != "token") {
-                return std::unexpected(RpcError(RpcErrorCode::UNAUTHENTICATED, "missing token"));
+                return std::unexpected(RpcError(RpcErrorCode::kUnauthenticated, "missing token"));
             }
             return {};
         })

@@ -23,7 +23,7 @@ namespace galay::rpc
 struct RpcMetricEvent {
     std::string service;
     std::string method;
-    RpcErrorCode status = RpcErrorCode::OK;
+    RpcErrorCode status = RpcErrorCode::kOk;
     std::chrono::nanoseconds latency{0};
     size_t pending_calls = 0;
 };

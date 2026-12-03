@@ -59,7 +59,7 @@ public:
             int32_t result = a + b;
             ctx.set_payload(reinterpret_cast<char*>(&result), sizeof(result));
         } else {
-            ctx.set_error(RpcErrorCode::INVALID_REQUEST);
+            ctx.set_error(RpcErrorCode::kInvalidRequest);
         }
         co_return;
     }

@@ -116,13 +116,13 @@ public:
                           Operation&& operation) {
         auto deadline = options.effective_deadline(RpcClock::now());
         if (deadline.has_value() && *deadline <= RpcClock::now()) {
-            return std::unexpected(RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+            return std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                             "RPC retry deadline exceeded"));
         }
 
         const uint32_t attempts = max_attempts(policy, options);
         const bool retry_allowed = !policy.require_idempotent || options.idempotent();
-        Result last = std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "RPC retry not attempted"));
+        Result last = std::unexpected(RpcError(RpcErrorCode::kUnavailable, "RPC retry not attempted"));
 
         for (uint32_t attempt = 1; attempt <= attempts; ++attempt) {
             last = std::invoke(operation);
@@ -133,7 +133,7 @@ public:
                 return last;
             }
             if (deadline.has_value() && *deadline <= RpcClock::now()) {
-                return std::unexpected(RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+                return std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                 "RPC retry deadline exceeded"));
             }
         }
@@ -154,13 +154,13 @@ public:
                                          Operation&& operation) {
         auto deadline = options.effective_deadline(RpcClock::now());
         if (deadline.has_value() && *deadline <= RpcClock::now()) {
-            co_return Result(std::unexpected(RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+            co_return Result(std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                       "RPC retry deadline exceeded")));
         }
 
         const uint32_t attempts = max_attempts(policy, options);
         const bool retry_allowed = !policy.require_idempotent || options.idempotent();
-        Result last = std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE, "RPC retry not attempted"));
+        Result last = std::unexpected(RpcError(RpcErrorCode::kUnavailable, "RPC retry not attempted"));
 
         for (uint32_t attempt = 1; attempt <= attempts; ++attempt) {
             auto task_result = co_await std::invoke(operation);
@@ -176,11 +176,11 @@ public:
             if (deadline.has_value()) {
                 const auto now = RpcClock::now();
                 if (*deadline <= now) {
-                    co_return Result(std::unexpected(RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+                    co_return Result(std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                               "RPC retry deadline exceeded")));
                 }
                 if (delay > std::chrono::milliseconds::zero() && now + delay >= *deadline) {
-                    co_return Result(std::unexpected(RpcError(RpcErrorCode::DEADLINE_EXCEEDED,
+                    co_return Result(std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                               "RPC retry deadline exceeded")));
                 }
             }
@@ -224,7 +224,7 @@ private:
     static Result unwrap_task_result(AwaitResult&& await_result) {
         if constexpr (requires { await_result.has_value(); await_result.error().message(); }) {
             if (!await_result.has_value()) {
-                return std::unexpected(RpcError(RpcErrorCode::INTERNAL_ERROR,
+                return std::unexpected(RpcError(RpcErrorCode::kInternalError,
                                                 await_result.error().message()));
             }
             return std::move(await_result.value());
@@ -258,10 +258,10 @@ public:
         if (m_policy.circuit_breaker.enabled &&
             m_breaker.state() == utils::CircuitState::Open &&
             !m_open_observed.exchange(true, std::memory_order_acq_rel)) {
-            return std::unexpected(RpcError(RpcErrorCode::CIRCUIT_OPEN, "RPC circuit breaker is open"));
+            return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
         }
         if (m_policy.circuit_breaker.enabled && !m_breaker.allow_request()) {
-            return std::unexpected(RpcError(RpcErrorCode::CIRCUIT_OPEN, "RPC circuit breaker is open"));
+            return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
         }
 
         if (!m_policy.rate_limit.enabled) {
@@ -273,7 +273,7 @@ public:
             ? m_bucket.try_acquire()
             : m_semaphore.try_acquire();
         if (!acquired) {
-            return std::unexpected(RpcError(RpcErrorCode::RATE_LIMITED, "RPC rate limited"));
+            return std::unexpected(RpcError(RpcErrorCode::kRateLimited, "RPC rate limited"));
         }
         m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
         return {};

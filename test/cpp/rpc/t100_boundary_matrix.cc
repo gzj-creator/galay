@@ -69,7 +69,7 @@ int main()
     RpcClient stream_client;
     auto stream_before_connect = stream_client.create_stream(1, "StreamService", "open");
     if (auto rc = expect(!stream_before_connect.has_value() &&
-                             stream_before_connect.error().code() == RpcErrorCode::CONNECTION_CLOSED,
+                             stream_before_connect.error().code() == RpcErrorCode::kConnectionClosed,
                          "createStream before connect did not return connection closed")) {
         return rc;
     }
@@ -110,17 +110,17 @@ int main()
     auto first = state.register_pending(9);
     auto duplicate = state.register_pending(9);
     if (auto rc = expect(first.has_value() && !duplicate.has_value() &&
-                             duplicate.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             duplicate.error().code() == RpcErrorCode::kResourceExhausted,
                          "duplicate/pressure pending boundary did not reject")) {
         return rc;
     }
-    state.fail_pending(9, RpcError(RpcErrorCode::CANCELLED, "cleanup"));
+    state.fail_pending(9, RpcError(RpcErrorCode::kCancelled, "cleanup"));
 
     RpcOutboundBackpressure outbound(options);
     auto reserve = outbound.reserve(1);
     auto queued = outbound.reserve(1);
     if (auto rc = expect(reserve.has_value() && !queued.has_value() &&
-                             queued.error().code() == RpcErrorCode::RESOURCE_EXHAUSTED,
+                             queued.error().code() == RpcErrorCode::kResourceExhausted,
                          "outbound queue boundary did not reject")) {
         return rc;
     }

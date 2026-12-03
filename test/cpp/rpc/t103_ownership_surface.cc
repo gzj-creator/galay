@@ -188,7 +188,7 @@ bool request_borrowed_clone_deep_copies()
 bool response_owned_clone_deep_copies()
 {
     std::string payload = "response-owned-payload";
-    RpcResponse response(9, RpcErrorCode::OK);
+    RpcResponse response(9, RpcErrorCode::kOk);
     response.call_mode(RpcCallMode::SERVER_STREAMING);
     response.end_of_stream(false);
     response.payload(payload.data(), payload.size());
@@ -220,7 +220,7 @@ bool response_borrowed_clone_deep_copies()
 {
     const std::string first = "response-";
     const std::string second = "borrowed";
-    RpcResponse response(10, RpcErrorCode::OK);
+    RpcResponse response(10, RpcErrorCode::kOk);
     response.payload_view(RpcPayloadView{first.data(), first.size(), second.data(), second.size()});
 
     RpcResponse cloned = response.clone();

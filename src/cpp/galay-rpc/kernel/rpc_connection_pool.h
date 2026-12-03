@@ -159,11 +159,11 @@ public:
      */
     std::expected<void, RpcError> ensure_endpoint(const RpcEndpoint& endpoint) {
         if (!is_valid_endpoint(endpoint)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC endpoint is invalid"));
         }
         if (m_shutdown) {
-            return std::unexpected(RpcError(RpcErrorCode::CONNECTION_CLOSED,
+            return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
                                             "RPC connection pool is shut down"));
         }
 
@@ -185,14 +185,14 @@ public:
      */
     Task<RpcPoolAcquireResult> acquire(const RpcEndpoint& endpoint) {
         auto ready = try_acquire(endpoint);
-        if (ready.has_value() || ready.error().code() != RpcErrorCode::RESOURCE_EXHAUSTED) {
+        if (ready.has_value() || ready.error().code() != RpcErrorCode::kResourceExhausted) {
             co_return std::move(ready);
         }
 
         auto& bucket = bucket_for(endpoint);
         if (bucket.waiters.size() >= m_config.max_waiters_per_endpoint) {
             co_return RpcPoolAcquireResult(std::unexpected(
-                RpcError(RpcErrorCode::RESOURCE_EXHAUSTED, "RPC connection pool waiters exhausted")));
+                RpcError(RpcErrorCode::kResourceExhausted, "RPC connection pool waiters exhausted")));
         }
 
         auto waiter = std::make_shared<PoolWaiter>();
@@ -200,7 +200,7 @@ public:
         auto wait_result = co_await waiter->waiter.wait();
         if (!wait_result.has_value()) {
             co_return RpcPoolAcquireResult(std::unexpected(
-                RpcError(RpcErrorCode::INTERNAL_ERROR, wait_result.error().message())));
+                RpcError(RpcErrorCode::kInternalError, wait_result.error().message())));
         }
         co_return std::move(wait_result.value());
     }
@@ -215,12 +215,12 @@ public:
      */
     std::expected<void, RpcError> release(RpcPooledConnection connection) {
         if (!connection.valid()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pooled connection is invalid"));
         }
         auto* bucket = find_bucket_mutable(connection.endpoint());
         if (bucket == nullptr) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pooled endpoint is unknown"));
         }
 
@@ -260,7 +260,7 @@ public:
             return {};
         }
         m_shutdown = true;
-        RpcError error(RpcErrorCode::CONNECTION_CLOSED, "RPC connection pool shut down");
+        RpcError error(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down");
         for (auto& [_, bucket] : m_buckets) {
             for (auto& waiter : bucket.waiters) {
                 waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)));
@@ -386,11 +386,11 @@ private:
 
     RpcPoolAcquireResult try_acquire(const RpcEndpoint& endpoint) {
         if (!is_valid_endpoint(endpoint)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC endpoint is invalid"));
         }
         if (m_shutdown) {
-            return std::unexpected(RpcError(RpcErrorCode::CONNECTION_CLOSED,
+            return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
                                             "RPC connection pool is shut down"));
         }
 
@@ -406,7 +406,7 @@ private:
             ++bucket.in_use;
             return new_connection(endpoint);
         }
-        return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+        return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                         "RPC connection pool is exhausted"));
     }
 

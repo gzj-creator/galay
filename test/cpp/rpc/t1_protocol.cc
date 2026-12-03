@@ -51,7 +51,7 @@ void test_rpc_request(test::TestResultWriter& writer) {
 }
 
 void test_rpc_response(test::TestResultWriter& writer) {
-    RpcResponse response(2001, RpcErrorCode::OK);
+    RpcResponse response(2001, RpcErrorCode::kOk);
     std::string payload = "Response data";
     response.payload(payload.data(), payload.size());
 
@@ -62,12 +62,12 @@ void test_rpc_response(test::TestResultWriter& writer) {
     writer.write_test_case("RpcResponse serialize/deserialize",
         result.has_value() &&
         result->request_id() == 2001 &&
-        result->error_code() == RpcErrorCode::OK &&
+        result->error_code() == RpcErrorCode::kOk &&
         std::string(result->payload().data(), result->payload().size()) == payload);
 }
 
 void test_rpc_response_error(test::TestResultWriter& writer) {
-    RpcResponse response(3001, RpcErrorCode::SERVICE_NOT_FOUND);
+    RpcResponse response(3001, RpcErrorCode::kServiceNotFound);
 
     auto serialized = response.serialize();
     auto result = RpcCodec::decode_response(serialized.data(), serialized.size());
@@ -75,7 +75,7 @@ void test_rpc_response_error(test::TestResultWriter& writer) {
     writer.write_test_case("RpcResponse error code",
         result.has_value() &&
         result->request_id() == 3001 &&
-        result->error_code() == RpcErrorCode::SERVICE_NOT_FOUND &&
+        result->error_code() == RpcErrorCode::kServiceNotFound &&
         !result->is_ok());
 }
 
@@ -227,7 +227,7 @@ void test_rpc_call_mode_flags(test::TestResultWriter& writer) {
         !request_decoded->end_of_stream() &&
         std::string(request_decoded->payload().data(), request_decoded->payload().size()) == payload);
 
-    RpcResponse response(700, RpcErrorCode::OK);
+    RpcResponse response(700, RpcErrorCode::kOk);
     response.call_mode(RpcCallMode::SERVER_STREAMING);
     response.end_of_stream(false);
     response.payload(payload.data(), payload.size());
@@ -367,7 +367,7 @@ void test_rpc_response_borrowed_payload_serialize(test::TestResultWriter& writer
     static const char segment1[] = "hello";
     static const char segment2[] = "rpc";
 
-    RpcResponse response(821, RpcErrorCode::OK);
+    RpcResponse response(821, RpcErrorCode::kOk);
     response.payload_view(RpcPayloadView{
         segment1,
         sizeof(segment1) - 1,
@@ -380,7 +380,7 @@ void test_rpc_response_borrowed_payload_serialize(test::TestResultWriter& writer
     const bool passed =
         decoded.has_value() &&
         decoded->request_id() == 821 &&
-        decoded->error_code() == RpcErrorCode::OK &&
+        decoded->error_code() == RpcErrorCode::kOk &&
         std::string(decoded->payload().data(), decoded->payload().size()) == "hellorpc";
 
     writer.write_test_case("RpcResponse borrowed payload serialize", passed);

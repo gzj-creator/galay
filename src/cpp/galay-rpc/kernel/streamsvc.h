@@ -163,11 +163,11 @@ public:
      */
     std::expected<void, RpcError> register_service(RpcService& service) {
         if (m_running.load(std::memory_order_acquire)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Cannot register RPC stream service after server start"));
         }
         if (service.name().empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC stream service name is empty"));
         }
         const size_t initial_index = service_bucket_index(service.name());
@@ -178,11 +178,11 @@ public:
                 return {};
             }
             if (slot->name() == service.name()) {
-                return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                 "Duplicate RPC stream service name"));
             }
         }
-        return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+        return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                         "RPC stream service registry capacity exceeded"));
     }
 
@@ -204,7 +204,7 @@ public:
 
         auto runtime_started = m_runtime.start();
         if (!runtime_started.has_value()) {
-            RpcError error(RpcErrorCode::INTERNAL_ERROR,
+            RpcError error(RpcErrorCode::kInternalError,
                            runtime_started.error().message());
             RPC_LOG_ERROR("[stream-server] [runtime] [start-fail]",
                           "error={}", error.message());
@@ -265,7 +265,7 @@ public:
         m_running.store(true, std::memory_order_release);
         auto* scheduler = m_runtime.get_next_io_scheduler();
         if (!schedule_task(scheduler, accept_loop(std::move(listener)))) {
-            RpcError error(RpcErrorCode::INTERNAL_ERROR,
+            RpcError error(RpcErrorCode::kInternalError,
                            "Failed to schedule stream accept loop");
             RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "accept-loop");
             m_running.store(false, std::memory_order_release);
@@ -325,12 +325,12 @@ private:
             if (service->name() == init_req.service_name()) {
                 auto* handler = service->find_stream_method(init_req.method_name());
                 if (handler == nullptr) {
-                    return std::unexpected(RpcErrorCode::METHOD_NOT_FOUND);
+                    return std::unexpected(RpcErrorCode::kMethodNotFound);
                 }
                 return handler;
             }
         }
-        return std::unexpected(RpcErrorCode::SERVICE_NOT_FOUND);
+        return std::unexpected(RpcErrorCode::kServiceNotFound);
     }
 
     Task<void> accept_loop(AsyncTcpSocket listener) {
@@ -347,7 +347,7 @@ private:
 
             auto* scheduler = m_runtime.get_next_io_scheduler();
             if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
-                m_last_error = RpcError(RpcErrorCode::INTERNAL_ERROR, "Failed to schedule stream connection handler");
+                m_last_error = RpcError(RpcErrorCode::kInternalError, "Failed to schedule stream connection handler");
                 RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "connection-handler");
                 AsyncTcpSocket socket(accept_result.value());
                 auto close_result = co_await socket.close();
@@ -423,7 +423,7 @@ private:
             RpcStream stream(socket, ring_buffer, stream_id);
 
             if (init_frame.message_type() != RpcMessageType::STREAM_INIT) {
-                m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST,
+                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
                                         "Expected STREAM_INIT as first frame");
                 RPC_LOG_WARN("[stream-server] [protocol] [invalid-first-frame]",
                              "stream_id={} type={}",
@@ -450,7 +450,7 @@ private:
 
             StreamInitRequest init_req;
             if (!init_req.deserialize_body(init_frame.payload().data(), init_frame.payload().size())) {
-                m_last_error = RpcError(RpcErrorCode::INVALID_REQUEST,
+                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
                                         "Failed to parse stream init body");
                 RPC_LOG_WARN("[stream-server] [protocol] [parse-init-fail]",
                              "stream_id={} payload_size={}",

@@ -155,7 +155,7 @@ Task<void> run_unary_client(uint16_t port, CallResult* state)
     auto missing_service = co_await client.call("MissingService", "echo", "x");
     const RpcResponse* missing_service_response = response_ptr(missing_service);
     if (missing_service_response == nullptr ||
-        missing_service_response->error_code() != RpcErrorCode::SERVICE_NOT_FOUND) {
+        missing_service_response->error_code() != RpcErrorCode::kServiceNotFound) {
         fail(*state, "missing service did not return SERVICE_NOT_FOUND");
         co_await client.close();
         state->done = true;
@@ -165,7 +165,7 @@ Task<void> run_unary_client(uint16_t port, CallResult* state)
     auto missing_method = co_await client.call("LoopbackService", "missing", "x");
     const RpcResponse* missing_method_response = response_ptr(missing_method);
     if (missing_method_response == nullptr ||
-        missing_method_response->error_code() != RpcErrorCode::METHOD_NOT_FOUND) {
+        missing_method_response->error_code() != RpcErrorCode::kMethodNotFound) {
         fail(*state, "missing method did not return METHOD_NOT_FOUND");
         co_await client.close();
         state->done = true;

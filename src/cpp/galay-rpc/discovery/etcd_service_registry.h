@@ -133,7 +133,7 @@ public:
 
     std::expected<void, RpcError> integration_available() const {
         if (m_config.endpoint.empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE,
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                             "GALAY_ETCD_ENDPOINT is empty"));
         }
 #ifdef GALAY_RPC_HAS_ETCD
@@ -143,7 +143,7 @@ public:
             return std::unexpected(from_etcd_error("etcd connect", connected.error()));
         }
         if (!connected.value()) {
-            return std::unexpected(RpcError(RpcErrorCode::UNAVAILABLE,
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                             "etcd connect returned false"));
         }
         return {};
@@ -271,7 +271,7 @@ private:
     static std::expected<void, RpcError> validate_endpoint(const RpcEndpointInfo& endpoint) {
         if (endpoint.host.empty() || endpoint.port == 0 || endpoint.service.empty() ||
             endpoint.instance_id.empty()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC endpoint is missing host, port, service, or instance_id"));
         }
         return {};
@@ -317,7 +317,7 @@ private:
                 continue;
             }
             if (i + 2 >= value.size() || !is_hex(value[i + 1]) || !is_hex(value[i + 2])) {
-                return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                 "invalid escaped endpoint value"));
             }
             const auto decoded = static_cast<char>((hex_value(value[i + 1]) << 4) |
@@ -359,7 +359,7 @@ private:
         if (value == "Serving") return RpcEndpointStatus::Serving;
         if (value == "Draining") return RpcEndpointStatus::Draining;
         if (value == "Unavailable") return RpcEndpointStatus::Unavailable;
-        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                         "invalid endpoint status"));
     }
 
@@ -401,7 +401,7 @@ private:
             if (!line.empty()) {
                 const size_t equals = line.find('=');
                 if (equals == std::string_view::npos) {
-                    return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                    return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                     "malformed endpoint value"));
                 }
                 const auto key = line.substr(0, equals);
@@ -414,7 +414,7 @@ private:
                 } else if (key == "port") {
                     uint64_t parsed = 0;
                     if (!parse_unsigned(*decoded, parsed) || parsed > 65535) {
-                        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                         "invalid endpoint port"));
                     }
                     endpoint.port = static_cast<uint16_t>(parsed);
@@ -426,7 +426,7 @@ private:
                     uint64_t parsed = 0;
                     if (!parse_unsigned(*decoded, parsed) ||
                         parsed > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
-                        return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+                        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                                         "invalid endpoint weight"));
                     }
                     endpoint.weight = static_cast<uint32_t>(parsed);
@@ -493,7 +493,7 @@ private:
         if (key_template.find("{prefix}") == std::string_view::npos ||
             key_template.find("{service}") == std::string_view::npos ||
             key_template.find("{instance}") == std::string_view::npos) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "etcd key_template must contain {prefix}, {service}, and {instance}"));
         }
         return {};
@@ -534,13 +534,13 @@ private:
     }
 
     static RpcError from_etcd_error(const char* operation, const galay::etcd::EtcdError& error) {
-        return RpcError(RpcErrorCode::UNAVAILABLE,
+        return RpcError(RpcErrorCode::kUnavailable,
                         std::string(operation) + " failed: " + error.message());
     }
 #endif
 
     static RpcError no_etcd_support() {
-        return RpcError(RpcErrorCode::UNAVAILABLE,
+        return RpcError(RpcErrorCode::kUnavailable,
                         "galay-rpc was built without galay-etcd support");
     }
 

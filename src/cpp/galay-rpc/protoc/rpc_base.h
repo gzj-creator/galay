@@ -146,25 +146,25 @@ inline uint8_t rpc_set_end_stream_flag(uint8_t flags, bool end_stream) {
  * @brief RPC错误码
  */
 enum class RpcErrorCode : uint16_t {
-    OK = 0,                      ///< 成功
-    UNKNOWN_ERROR = 1,           ///< 未知错误
-    SERVICE_NOT_FOUND = 2,       ///< 服务未找到
-    METHOD_NOT_FOUND = 3,        ///< 方法未找到
-    INVALID_REQUEST = 4,         ///< 无效请求
-    INVALID_RESPONSE = 5,        ///< 无效响应
-    REQUEST_TIMEOUT = 6,         ///< 超时
-    CONNECTION_CLOSED = 7,       ///< 连接关闭
-    SERIALIZATION_ERROR = 8,     ///< 序列化错误
-    DESERIALIZATION_ERROR = 9,   ///< 反序列化错误
-    INTERNAL_ERROR = 10,         ///< 内部错误
-    CANCELLED = 11,              ///< 调用取消
-    DEADLINE_EXCEEDED = 12,      ///< 调用deadline超时
-    RESOURCE_EXHAUSTED = 13,     ///< 资源耗尽或限流前置拒绝
-    RATE_LIMITED = 14,           ///< 速率限制拒绝
-    CIRCUIT_OPEN = 15,           ///< 熔断器打开
-    UNAUTHENTICATED = 16,        ///< 未认证
-    PERMISSION_DENIED = 17,      ///< 无权限
-    UNAVAILABLE = 18,            ///< 服务或连接暂不可用
+    kOk = 0,                      ///< 成功
+    kUnknownError = 1,           ///< 未知错误
+    kServiceNotFound = 2,       ///< 服务未找到
+    kMethodNotFound = 3,        ///< 方法未找到
+    kInvalidRequest = 4,         ///< 无效请求
+    kInvalidResponse = 5,        ///< 无效响应
+    kRequestTimeout = 6,         ///< 超时
+    kConnectionClosed = 7,       ///< 连接关闭
+    kSerializationError = 8,     ///< 序列化错误
+    kDeserializationError = 9,   ///< 反序列化错误
+    kInternalError = 10,         ///< 内部错误
+    kCancelled = 11,              ///< 调用取消
+    kDeadlineExceeded = 12,      ///< 调用deadline超时
+    kResourceExhausted = 13,     ///< 资源耗尽或限流前置拒绝
+    kRateLimited = 14,           ///< 速率限制拒绝
+    kCircuitOpen = 15,           ///< 熔断器打开
+    kUnauthenticated = 16,        ///< 未认证
+    kPermissionDenied = 17,      ///< 无权限
+    kUnavailable = 18,            ///< 服务或连接暂不可用
 };
 
 /**
@@ -174,25 +174,25 @@ enum class RpcErrorCode : uint16_t {
  */
 inline const char* rpc_error_code_to_string(RpcErrorCode code) {
     switch (code) {
-        case RpcErrorCode::OK: return "OK";
-        case RpcErrorCode::UNKNOWN_ERROR: return "Unknown error";
-        case RpcErrorCode::SERVICE_NOT_FOUND: return "Service not found";
-        case RpcErrorCode::METHOD_NOT_FOUND: return "Method not found";
-        case RpcErrorCode::INVALID_REQUEST: return "Invalid request";
-        case RpcErrorCode::INVALID_RESPONSE: return "Invalid response";
-        case RpcErrorCode::REQUEST_TIMEOUT: return "Request timeout";
-        case RpcErrorCode::CONNECTION_CLOSED: return "Connection closed";
-        case RpcErrorCode::SERIALIZATION_ERROR: return "Serialization error";
-        case RpcErrorCode::DESERIALIZATION_ERROR: return "Deserialization error";
-        case RpcErrorCode::INTERNAL_ERROR: return "Internal error";
-        case RpcErrorCode::CANCELLED: return "Cancelled";
-        case RpcErrorCode::DEADLINE_EXCEEDED: return "Deadline exceeded";
-        case RpcErrorCode::RESOURCE_EXHAUSTED: return "Resource exhausted";
-        case RpcErrorCode::RATE_LIMITED: return "Rate limited";
-        case RpcErrorCode::CIRCUIT_OPEN: return "Circuit open";
-        case RpcErrorCode::UNAUTHENTICATED: return "Unauthenticated";
-        case RpcErrorCode::PERMISSION_DENIED: return "Permission denied";
-        case RpcErrorCode::UNAVAILABLE: return "Unavailable";
+        case RpcErrorCode::kOk: return "OK";
+        case RpcErrorCode::kUnknownError: return "Unknown error";
+        case RpcErrorCode::kServiceNotFound: return "Service not found";
+        case RpcErrorCode::kMethodNotFound: return "Method not found";
+        case RpcErrorCode::kInvalidRequest: return "Invalid request";
+        case RpcErrorCode::kInvalidResponse: return "Invalid response";
+        case RpcErrorCode::kRequestTimeout: return "Request timeout";
+        case RpcErrorCode::kConnectionClosed: return "Connection closed";
+        case RpcErrorCode::kSerializationError: return "Serialization error";
+        case RpcErrorCode::kDeserializationError: return "Deserialization error";
+        case RpcErrorCode::kInternalError: return "Internal error";
+        case RpcErrorCode::kCancelled: return "Cancelled";
+        case RpcErrorCode::kDeadlineExceeded: return "Deadline exceeded";
+        case RpcErrorCode::kResourceExhausted: return "Resource exhausted";
+        case RpcErrorCode::kRateLimited: return "Rate limited";
+        case RpcErrorCode::kCircuitOpen: return "Circuit open";
+        case RpcErrorCode::kUnauthenticated: return "Unauthenticated";
+        case RpcErrorCode::kPermissionDenied: return "Permission denied";
+        case RpcErrorCode::kUnavailable: return "Unavailable";
         default: return "Unknown";
     }
 }

@@ -356,19 +356,19 @@ public:
      */
     std::expected<void, RpcError> validate_for_write() const {
         if (m_service_name.size() > std::numeric_limits<uint16_t>::max()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC service name too large"));
         }
         if (m_method_name.size() > std::numeric_limits<uint16_t>::max()) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC method name too large"));
         }
         if (serialized_metadata_size() > kRpcMetadataMaxWireSize) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC metadata too large"));
         }
         if (payload_size() > RPC_MAX_BODY_SIZE || serialized_body_size() > RPC_MAX_BODY_SIZE) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_REQUEST,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC request body too large"));
         }
         return {};
@@ -704,7 +704,7 @@ public:
      * @param request_id 对应的请求ID
      * @param error_code 错误码，默认OK
      */
-    RpcResponse(uint32_t request_id, RpcErrorCode error_code = RpcErrorCode::OK)
+    RpcResponse(uint32_t request_id, RpcErrorCode error_code = RpcErrorCode::kOk)
         : m_request_id(request_id)
         , m_error_code(error_code) {}
 
@@ -829,7 +829,7 @@ public:
 
     /// @brief 判断响应是否为成功状态
     /// @return 满足所检查条件时返回 true，否则返回 false
-    bool is_ok() const { return m_error_code == RpcErrorCode::OK; }
+    bool is_ok() const { return m_error_code == RpcErrorCode::kOk; }
 
     /**
      * @brief 校验响应是否可安全写入协议帧
@@ -841,7 +841,7 @@ public:
         const auto payload_size = this->payload_size();
         if (payload_size > RPC_MAX_BODY_SIZE ||
             payload_size > RPC_MAX_BODY_SIZE - sizeof(uint16_t)) {
-            return std::unexpected(RpcError(RpcErrorCode::INVALID_RESPONSE,
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse,
                                             "RPC response body too large"));
         }
         return {};
@@ -851,7 +851,7 @@ public:
     void reset(uint32_t request_id = 0,
                RpcCallMode call_mode = RpcCallMode::UNARY,
                bool end_of_stream = true,
-               RpcErrorCode error_code = RpcErrorCode::OK) noexcept {
+               RpcErrorCode error_code = RpcErrorCode::kOk) noexcept {
         m_request_id = request_id;
         m_call_mode = call_mode;
         m_end_of_stream = end_of_stream;
@@ -1023,7 +1023,7 @@ private:
     uint32_t m_request_id = 0;              ///< 请求ID
     RpcCallMode m_call_mode = RpcCallMode::UNARY;  ///< 调用模式
     bool m_end_of_stream = true;             ///< 流结束标志
-    RpcErrorCode m_error_code = RpcErrorCode::OK;  ///< 错误码
+    RpcErrorCode m_error_code = RpcErrorCode::kOk;  ///< 错误码
     mutable std::vector<char> m_payload;     ///< payload缓冲区
     mutable RpcPayloadView m_payload_view{}; ///< payload零拷贝视图
     mutable bool m_payload_owned = true;     ///< 是否拥有payload数据

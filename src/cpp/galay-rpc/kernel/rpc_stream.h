@@ -284,7 +284,7 @@ public:
      */
     std::expected<void, RpcError> validate(const RpcStreamLimits& limits) const {
         if (payload_size() > limits.max_frame_bytes) {
-            return std::unexpected(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC stream frame limit exceeded"));
         }
         return {};
@@ -511,7 +511,7 @@ public:
             }
             rb.consume(m_body_length);
             m_state = State::ReadHeader;
-            this->set_read_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+            this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest,
                                         "RPC stream control frame must not carry a body"));
             return true;
         }
@@ -525,7 +525,7 @@ public:
             copy_from_iovecs(read_iovecs, 0, header_buf, RPC_HEADER_SIZE);
 
             if (!m_header.deserialize(header_buf)) {
-                this->set_read_error(RpcError(RpcErrorCode::INVALID_REQUEST, "Invalid header"));
+                this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest, "Invalid header"));
                 return true;
             }
 
@@ -546,7 +546,7 @@ public:
                     }
                     rb.consume(RPC_HEADER_SIZE + m_body_length);
                     m_state = State::ReadHeader;
-                    this->set_read_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+                    this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest,
                                                 "RPC stream control frame must not carry a body"));
                     return true;
                 }
@@ -565,7 +565,7 @@ public:
             }
 
             if (m_body_length > m_limits.max_frame_bytes) {
-                this->set_read_error(RpcError(RpcErrorCode::RESOURCE_EXHAUSTED,
+                this->set_read_error(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC stream frame limit exceeded"));
                 m_state = State::ReadHeader;
                 return true;
@@ -584,7 +584,7 @@ public:
 
             RpcPayloadView payload_view;
             if (!payload_view_from_iovecs(read_iovecs, 0, m_body_length, payload_view)) {
-                this->set_read_error(RpcError(RpcErrorCode::DESERIALIZATION_ERROR, "Invalid stream payload view"));
+                this->set_read_error(RpcError(RpcErrorCode::kDeserializationError, "Invalid stream payload view"));
                 return true;
             }
 
@@ -680,18 +680,18 @@ public:
         , m_method(method)
     {
         if (m_service.size() > std::numeric_limits<uint16_t>::max()) {
-            set_write_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
                                    "RPC stream service name too large"));
             return;
         }
         if (m_method.size() > std::numeric_limits<uint16_t>::max()) {
-            set_write_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
                                    "RPC stream method name too large"));
             return;
         }
         const size_t body_size = 2 + m_service.size() + 2 + m_method.size();
         if (body_size > RPC_MAX_BODY_SIZE) {
-            set_write_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
                                    "RPC stream init body too large"));
             return;
         }
@@ -732,7 +732,7 @@ private:
     void build_data_frame(uint32_t stream_id, const RpcPayloadView& payload_view)
     {
         if (payload_view.size() > RPC_MAX_BODY_SIZE) {
-            set_write_error(RpcError(RpcErrorCode::INVALID_REQUEST,
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
                                    "RPC stream data body too large"));
             return;
         }
