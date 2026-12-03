@@ -174,6 +174,9 @@ public:
     TokenBucketLimiter(double rate, size_t capacity)
         : m_rate_units(detail::to_rate_limiter_units(rate))
         , m_capacity_units(detail::to_rate_limiter_units(capacity))
+        , m_unit_cost_ns(compute_unit_cost_ns(m_rate_units.load(std::memory_order_relaxed)))
+        , m_burst_ns(compute_burst_ns(m_capacity_units.load(std::memory_order_relaxed),
+                                      m_rate_units.load(std::memory_order_relaxed)))
         , m_tokens(detail::to_rate_limiter_units(capacity))
         , m_tat_ns(detail::steady_now_ns()) {}
 
@@ -205,8 +208,10 @@ public:
             return false;
         }
 
-        const int64_t cost_ns = detail::units_to_ns_ceil(needed_units, rate_units);
-        const int64_t burst_ns = detail::units_to_ns_floor(cap_units, rate_units);
+        const int64_t cost_ns = (tokens == 1)
+            ? m_unit_cost_ns.load(std::memory_order_acquire)
+            : detail::units_to_ns_ceil(needed_units, rate_units);
+        const int64_t burst_ns = m_burst_ns.load(std::memory_order_acquire);
         if (cost_ns > burst_ns) {
             return false;
         }
@@ -279,6 +284,8 @@ public:
             m_tat_ns.store(now + detail::units_to_ns_ceil(deficit_units, new_rate),
                            std::memory_order_release);
         }
+        m_unit_cost_ns.store(compute_unit_cost_ns(new_rate), std::memory_order_release);
+        m_burst_ns.store(compute_burst_ns(cap_units, new_rate), std::memory_order_release);
         m_rate_units.store(new_rate, std::memory_order_release);
     }
 
@@ -315,6 +322,7 @@ public:
         const int64_t new_deficit_ns = detail::units_to_ns_ceil(
             std::max<int64_t>(0, new_cap - clamped_avail), rate_units);
 
+        m_burst_ns.store(compute_burst_ns(new_cap, rate_units), std::memory_order_release);
         m_capacity_units.store(new_cap, std::memory_order_release);
         m_tat_ns.store(now + new_deficit_ns, std::memory_order_release);
     }
@@ -337,8 +345,20 @@ public:
     }
 
 private:
+    static int64_t compute_unit_cost_ns(int64_t rate_units) noexcept {
+        return rate_units > 0
+            ? detail::units_to_ns_ceil(detail::to_rate_limiter_units(static_cast<size_t>(1)), rate_units)
+            : 0;
+    }
+
+    static int64_t compute_burst_ns(int64_t cap_units, int64_t rate_units) noexcept {
+        return rate_units > 0 ? detail::units_to_ns_floor(cap_units, rate_units) : 0;
+    }
+
     alignas(kCacheLineSize) std::atomic<int64_t> m_rate_units;
     std::atomic<int64_t> m_capacity_units;
+    std::atomic<int64_t> m_unit_cost_ns;
+    std::atomic<int64_t> m_burst_ns;
     alignas(kCacheLineSize) std::atomic<int64_t> m_tokens;
     alignas(kCacheLineSize) std::atomic<int64_t> m_tat_ns;
 };

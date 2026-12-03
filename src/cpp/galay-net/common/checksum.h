@@ -36,7 +36,10 @@ inline uint16_t internet_checksum_finish(uint32_t sum) noexcept {
 inline uint32_t internet_checksum_sum(std::span<const std::byte> bytes) noexcept {
     const auto* ptr = bytes.data();
     size_t remaining = bytes.size();
-    uint64_t raw_sum = 0;
+    uint64_t s0 = 0;
+    uint64_t s1 = 0;
+    uint64_t s2 = 0;
+    uint64_t s3 = 0;
 
     while (remaining >= 32) {
         uint64_t w0 = 0;
@@ -47,17 +50,24 @@ inline uint32_t internet_checksum_sum(std::span<const std::byte> bytes) noexcept
         std::memcpy(&w1, ptr + 8, 8);
         std::memcpy(&w2, ptr + 16, 8);
         std::memcpy(&w3, ptr + 24, 8);
-        raw_sum += w0;
-        raw_sum += raw_sum < w0;
-        raw_sum += w1;
-        raw_sum += raw_sum < w1;
-        raw_sum += w2;
-        raw_sum += raw_sum < w2;
-        raw_sum += w3;
-        raw_sum += raw_sum < w3;
+        s0 += w0;
+        s0 += s0 < w0;
+        s1 += w1;
+        s1 += s1 < w1;
+        s2 += w2;
+        s2 += s2 < w2;
+        s3 += w3;
+        s3 += s3 < w3;
         ptr += 32;
         remaining -= 32;
     }
+
+    s0 += s1;
+    s0 += s0 < s1;
+    s2 += s3;
+    s2 += s2 < s3;
+    uint64_t raw_sum = s0 + s2;
+    raw_sum += raw_sum < s2;
     while (remaining >= 8) {
         uint64_t w = 0;
         std::memcpy(&w, ptr, 8);

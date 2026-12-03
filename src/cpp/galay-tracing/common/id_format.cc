@@ -45,22 +45,47 @@ bool fill_with_csprng(std::byte* data, std::size_t size) noexcept {
     return RAND_priv_bytes(reinterpret_cast<unsigned char*>(data), static_cast<int>(size)) == 1;
 }
 
-template <std::size_t N>
-void fill_random_bytes(std::array<std::byte, N>& bytes) noexcept {
-    if (fill_with_csprng(bytes.data(), bytes.size())) {
-        return;
+struct ThreadLocalRng {
+    std::array<std::uint64_t, 4> state{};
+
+    ThreadLocalRng() noexcept {
+        if (!fill_with_csprng(reinterpret_cast<std::byte*>(state.data()), sizeof(state))) {
+            for (auto& word : state) {
+                word = fallback_word();
+            }
+        }
+        // Guarantee non-zero state for xoshiro256**.
+        if ((state[0] | state[1] | state[2] | state[3]) == 0) {
+            state[0] = fallback_word() | 1ULL;
+        }
     }
 
-    std::uint64_t chunk = 0;
-    int remaining = 0;
-    for (auto& byte : bytes) {
-        if (remaining == 0) {
-            chunk = fallback_word();
-            remaining = 8;
-        }
-        byte = static_cast<std::byte>(chunk & 0xffU);
-        chunk >>= 8U;
-        --remaining;
+    static std::uint64_t rotl(std::uint64_t x, int k) noexcept {
+        return (x << k) | (x >> (64 - k));
+    }
+
+    std::uint64_t next() noexcept {
+        const std::uint64_t result = rotl(state[1] * 5ULL, 7) * 9ULL;
+        const std::uint64_t t = state[1] << 17U;
+        state[2] ^= state[0];
+        state[3] ^= state[1];
+        state[1] ^= state[2];
+        state[0] ^= state[3];
+        state[2] ^= t;
+        state[3] = rotl(state[3], 45);
+        return result;
+    }
+};
+
+template <std::size_t N>
+void fill_random_bytes(std::array<std::byte, N>& bytes) noexcept {
+    thread_local ThreadLocalRng rng;
+    std::size_t offset = 0;
+    while (offset < N) {
+        const std::uint64_t word = rng.next();
+        const std::size_t copy_len = (N - offset) < sizeof(word) ? (N - offset) : sizeof(word);
+        std::memcpy(bytes.data() + offset, &word, copy_len);
+        offset += copy_len;
     }
 }
 
