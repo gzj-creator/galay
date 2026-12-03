@@ -604,7 +604,9 @@ int IOUringReactor::submit_multishot_accept(IOController* controller) {
         return -ENOMEM;
     }
 
-    struct io_uring_sqe* sqe = acquire_sqe();
+    // Keep raw io_uring_get_sqe here so SQ exhaustion surfaces -EAGAIN
+    // synchronously to submit_accept()/terminal rearm without mid-batch flushing.
+    struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring);
     if (!sqe) {
         handle->recycle();
         return -EAGAIN;
