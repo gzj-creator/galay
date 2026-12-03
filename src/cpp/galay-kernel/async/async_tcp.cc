@@ -175,4 +175,57 @@ std::expected<void, IOError> AsyncTcpSocket::listen(int backlog)
     return {};
 }
 
+std::expected<void, IOError> AsyncTcpSocket::shutdown(ShutdownHow how)
+{
+    if (!m_controller || m_controller->m_handle == GHandle::invalid()) {
+        return std::unexpected(IOError(kClosed, 0));
+    }
+    int flag = SHUT_RDWR;
+    switch (how) {
+    case ShutdownHow::kRead:
+        flag = SHUT_RD;
+        break;
+    case ShutdownHow::kWrite:
+        flag = SHUT_WR;
+        break;
+    case ShutdownHow::kBoth:
+        flag = SHUT_RDWR;
+        break;
+    }
+    int rc = 0;
+    do {
+        rc = ::shutdown(m_controller->m_handle.fd, flag);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) {
+        return std::unexpected(IOError(kDisconnectError, errno));
+    }
+    return {};
+}
+
+std::expected<Host, IOError> AsyncTcpSocket::local_addr() const
+{
+    if (!m_controller || m_controller->m_handle == GHandle::invalid()) {
+        return std::unexpected(IOError(kClosed, 0));
+    }
+    sockaddr_storage addr{};
+    socklen_t len = sizeof(addr);
+    if (::getsockname(m_controller->m_handle.fd, reinterpret_cast<sockaddr*>(&addr), &len) < 0) {
+        return std::unexpected(IOError(kParamInvalid, errno));
+    }
+    return Host::from_sock_addr(addr);
+}
+
+std::expected<Host, IOError> AsyncTcpSocket::peer_addr() const
+{
+    if (!m_controller || m_controller->m_handle == GHandle::invalid()) {
+        return std::unexpected(IOError(kClosed, 0));
+    }
+    sockaddr_storage addr{};
+    socklen_t len = sizeof(addr);
+    if (::getpeername(m_controller->m_handle.fd, reinterpret_cast<sockaddr*>(&addr), &len) < 0) {
+        return std::unexpected(IOError(kDisconnectError, errno));
+    }
+    return Host::from_sock_addr(addr);
+}
+
 }

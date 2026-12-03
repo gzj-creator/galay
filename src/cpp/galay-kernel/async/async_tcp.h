@@ -160,6 +160,34 @@ public:
      * @endcode
      */
     /**
+     * @brief 半关闭方向枚举
+     */
+    enum class ShutdownHow {
+        kRead,
+        kWrite,
+        kBoth,
+    };
+
+    /**
+     * @brief 半关闭或全关闭底层 TCP 连接（不释放 fd，仍需 close()）
+     * @param how 关闭方向（默认双向）
+     * @return 成功返回 void，失败返回 IOError
+     */
+    std::expected<void, galay::kernel::IOError> shutdown(ShutdownHow how = ShutdownHow::kBoth);
+
+    /**
+     * @brief 查询本地绑定地址与端口（getsockname）
+     * @return 成功返回 Host，失败返回 IOError
+     */
+    std::expected<galay::kernel::Host, galay::kernel::IOError> local_addr() const;
+
+    /**
+     * @brief 查询对端地址与端口（getpeername）
+     * @return 成功返回 Host，失败返回 IOError
+     */
+    std::expected<galay::kernel::Host, galay::kernel::IOError> peer_addr() const;
+
+    /**
      * @brief 绑定本地地址；成功返回 void，失败返回 IOError
      * @param host 目标主机地址
      * @return 成功时返回空值，失败时返回 galay::kernel::IOError 错误
