@@ -12,6 +12,7 @@
 #define GALAY_UTILS_HUFFMAN_HPP
 
 #include "../common/defn.hpp"
+#include <array>
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -97,6 +98,17 @@ public:
         }
         m_encodeTable[symbol] = HuffmanCode(code, length);
         m_decodeTable[{code, length}] = symbol;
+        if (length >= 1 && length <= 8 && code < (1u << length)) {
+            if (!m_fastDecodeTable) {
+                m_fastDecodeTable = std::make_unique<std::array<FastEntry, 256>>();
+            }
+            const uint8_t shift = static_cast<uint8_t>(8 - length);
+            const uint16_t start = static_cast<uint16_t>(code << shift);
+            const uint16_t count = static_cast<uint16_t>(1u << shift);
+            for (uint16_t i = 0; i < count; ++i) {
+                (*m_fastDecodeTable)[start + i] = FastEntry{symbol, length};
+            }
+        }
     }
 
     /**
@@ -170,6 +182,19 @@ public:
      */
     size_t size() const { return m_encodeTable.size(); }
 
+    bool try_decode_fast_byte(uint8_t byte, T& symbol, uint8_t& consumed_bits) const {
+        if (!m_fastDecodeTable) {
+            return false;
+        }
+        const auto& entry = (*m_fastDecodeTable)[byte];
+        if (entry.length == 0) {
+            return false;
+        }
+        symbol = entry.symbol;
+        consumed_bits = entry.length;
+        return true;
+    }
+
     /**
      * @brief 清空编码表
      * @return 无返回值
@@ -177,11 +202,35 @@ public:
     void clear() {
         m_encodeTable.clear();
         m_decodeTable.clear();
+        m_fastDecodeTable.reset();
     }
 
 private:
-    HuffmanTable(const HuffmanTable&) = default;
-    HuffmanTable& operator=(const HuffmanTable&) = default;
+    HuffmanTable(const HuffmanTable& other)
+        : m_encodeTable(other.m_encodeTable)
+        , m_decodeTable(other.m_decodeTable) {
+        if (other.m_fastDecodeTable) {
+            m_fastDecodeTable = std::make_unique<std::array<FastEntry, 256>>(*other.m_fastDecodeTable);
+        }
+    }
+
+    HuffmanTable& operator=(const HuffmanTable& other) {
+        if (this != &other) {
+            m_encodeTable = other.m_encodeTable;
+            m_decodeTable = other.m_decodeTable;
+            if (other.m_fastDecodeTable) {
+                m_fastDecodeTable = std::make_unique<std::array<FastEntry, 256>>(*other.m_fastDecodeTable);
+            } else {
+                m_fastDecodeTable.reset();
+            }
+        }
+        return *this;
+    }
+
+    struct FastEntry {
+        T symbol{};
+        uint8_t length{0};
+    };
 
     struct CodeKey {
         uint32_t code;
@@ -201,6 +250,7 @@ private:
 
     std::unordered_map<T, HuffmanCode> m_encodeTable;
     std::unordered_map<CodeKey, T, CodeKeyHash> m_decodeTable;
+    std::unique_ptr<std::array<FastEntry, 256>> m_fastDecodeTable;
 };
 
 /**
@@ -322,13 +372,37 @@ public:
      */
     std::vector<T> decode(const std::vector<uint8_t>& data, size_t symbolCount = 0) {
         std::vector<T> result;
+        if (symbolCount > 0) {
+            result.reserve(symbolCount);
+        }
         uint32_t code = 0;
         uint8_t codeLen = 0;
         size_t bitIndex = 0;
+        const size_t totalBits = data.size() * 8;
 
-        while (bitIndex < data.size() * 8) {
-            size_t byteIndex = bitIndex / 8;
-            size_t bitOffset = 7 - (bitIndex % 8);
+        while (bitIndex < totalBits) {
+            if (codeLen == 0 && bitIndex + 8 <= totalBits) {
+                const size_t byteIndex = bitIndex >> 3;
+                const size_t bitInByte = bitIndex & 7;
+                const uint8_t peekByte = (bitInByte == 0)
+                    ? data[byteIndex]
+                    : static_cast<uint8_t>((data[byteIndex] << bitInByte) |
+                                           (data[byteIndex + 1] >> (8 - bitInByte)));
+                T fastSym;
+                uint8_t consumed = 0;
+                if (m_table.try_decode_fast_byte(peekByte, fastSym, consumed) &&
+                    consumed >= m_minCodeLen && consumed <= m_maxCodeLen) {
+                    result.push_back(std::move(fastSym));
+                    bitIndex += consumed;
+                    if (symbolCount > 0 && result.size() >= symbolCount) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            size_t byteIndex = bitIndex >> 3;
+            size_t bitOffset = 7 - (bitIndex & 7);
             uint8_t bit = (data[byteIndex] >> bitOffset) & 1;
 
             code = (code << 1) | bit;

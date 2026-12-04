@@ -188,6 +188,30 @@ namespace galay::redis::protocol
         return empty;
     }
 
+    std::string RedisReply::take_string()
+    {
+        if (auto* str = std::get_if<std::string>(&m_data)) {
+            return std::move(*str);
+        }
+        return {};
+    }
+
+    std::vector<RedisReply> RedisReply::take_array()
+    {
+        if (auto* arr = std::get_if<std::vector<RedisReply>>(&m_data)) {
+            return std::move(*arr);
+        }
+        return {};
+    }
+
+    std::vector<std::pair<RedisReply, RedisReply>> RedisReply::take_map()
+    {
+        if (auto* map = std::get_if<std::vector<std::pair<RedisReply, RedisReply>>>(&m_data)) {
+            return std::move(*map);
+        }
+        return {};
+    }
+
     // RespParser实现
     RespParser::RespParser()
     {

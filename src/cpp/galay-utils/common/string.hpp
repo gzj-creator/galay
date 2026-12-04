@@ -7,8 +7,11 @@
 #include <string_view>
 #include <sstream>
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <cctype>
 #include <cerrno>
+#include <cstring>
 #include <iomanip>
 #include <cstdlib>
 #include <type_traits>
@@ -128,10 +131,16 @@ public:
     static std::string join(const std::vector<std::string>& parts, std::string_view delimiter) {
         if (parts.empty()) return "";
 
-        std::string result = parts[0];
+        size_t total_len = (parts.size() - 1) * delimiter.size();
+        for (const auto& part : parts) {
+            total_len += part.size();
+        }
+        std::string result;
+        result.reserve(total_len);
+        result.append(parts[0]);
         for (size_t i = 1; i < parts.size(); ++i) {
-            result += delimiter;
-            result += parts[i];
+            result.append(delimiter);
+            result.append(parts[i]);
         }
         return result;
     }
@@ -519,31 +528,62 @@ public:
      */
     template<typename T>
     static T parse(std::string_view str, T defaultValue = T{}) {
-        const std::string text = trim(str);
-        if (text.empty()) {
+        size_t start = 0;
+        size_t end = str.size();
+        while (start < end && std::isspace(static_cast<unsigned char>(str[start]))) {
+            ++start;
+        }
+        while (end > start && std::isspace(static_cast<unsigned char>(str[end - 1]))) {
+            --end;
+        }
+        std::string_view trimmed = str.substr(start, end - start);
+        if (trimmed.empty()) {
             return defaultValue;
         }
 
-        if constexpr (std::is_floating_point_v<T>) {
-            char* end = nullptr;
-            errno = 0;
-            const long double value = std::strtold(text.c_str(), &end);
-            if (end == text.c_str() || *end != '\0' || errno == ERANGE) {
-                return defaultValue;
+        if constexpr (std::is_integral_v<T> && !std::same_as<std::remove_cv_t<T>, bool> &&
+                      !std::same_as<std::remove_cv_t<T>, char>) {
+            if (trimmed.size() > 1 && trimmed.front() == '+' && trimmed[1] != '-' && trimmed[1] != '+') {
+                trimmed.remove_prefix(1);
             }
-            return static_cast<T>(value);
-        }
-
-        std::istringstream iss{text};
-        T value;
-        if (iss >> value) {
-            iss >> std::ws;
-            if (!iss.eof()) {
+            T value{};
+            const auto [ptr, ec] = std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), value);
+            if (ec != std::errc{} || ptr != trimmed.data() + trimmed.size()) {
                 return defaultValue;
             }
             return value;
+        } else if constexpr (std::is_floating_point_v<T>) {
+            std::array<char, 128> stack_buf{};
+            std::string heap_buf;
+            const char* cstr = nullptr;
+            if (trimmed.size() < stack_buf.size()) {
+                std::memcpy(stack_buf.data(), trimmed.data(), trimmed.size());
+                stack_buf[trimmed.size()] = '\0';
+                cstr = stack_buf.data();
+            } else {
+                heap_buf.assign(trimmed);
+                cstr = heap_buf.c_str();
+            }
+            char* parse_end = nullptr;
+            errno = 0;
+            const long double value = std::strtold(cstr, &parse_end);
+            if (parse_end == cstr || *parse_end != '\0' || errno == ERANGE) {
+                return defaultValue;
+            }
+            return static_cast<T>(value);
+        } else {
+            const std::string text(trimmed);
+            std::istringstream iss{text};
+            T value;
+            if (iss >> value) {
+                iss >> std::ws;
+                if (!iss.eof()) {
+                    return defaultValue;
+                }
+                return value;
+            }
+            return defaultValue;
         }
-        return defaultValue;
     }
 
     /**
@@ -553,6 +593,14 @@ public:
      */
     template<typename T>
     static std::string to_string(const T& value) {
+        using U = std::remove_cvref_t<T>;
+        if constexpr (std::is_integral_v<U> && !std::same_as<U, bool> && !std::same_as<U, char>) {
+            std::array<char, 32> buf{};
+            const auto [ptr, ec] = std::to_chars(buf.data(), buf.data() + buf.size(), value);
+            if (ec == std::errc{}) {
+                return std::string(buf.data(), static_cast<size_t>(ptr - buf.data()));
+            }
+        }
         std::ostringstream oss;
         oss << value;
         return oss.str();

@@ -94,6 +94,107 @@ strict_base64_decode(std::string_view encoded)
     return std::vector<uint8_t>(bytes, bytes + decoded.size());
 }
 
+struct ScramDerivedKeys
+{
+    std::array<uint8_t, 32> client_key{};
+    std::array<uint8_t, 32> stored_key{};
+    std::array<uint8_t, 32> server_key{};
+};
+
+struct ScramKeyCacheEntry
+{
+    std::string password;
+    std::vector<uint8_t> salt;
+    uint32_t iterations = 0;
+    ScramDerivedKeys keys{};
+    bool valid = false;
+};
+
+struct ScramKeyCache
+{
+    static constexpr size_t kCapacity = 16;
+    std::array<ScramKeyCacheEntry, kCapacity> entries{};
+    size_t cursor = 0;
+
+    ~ScramKeyCache() noexcept
+    {
+        for (auto& entry : entries) {
+            std::fill(entry.password.begin(), entry.password.end(), '\0');
+            std::fill(entry.keys.client_key.begin(), entry.keys.client_key.end(), uint8_t{0});
+            std::fill(entry.keys.stored_key.begin(), entry.keys.stored_key.end(), uint8_t{0});
+            std::fill(entry.keys.server_key.begin(), entry.keys.server_key.end(), uint8_t{0});
+        }
+    }
+
+    std::optional<ScramDerivedKeys> lookup(std::string_view password,
+                                           std::span<const uint8_t> salt,
+                                           uint32_t iterations) const
+    {
+        for (const auto& entry : entries) {
+            if (entry.valid &&
+                entry.iterations == iterations &&
+                entry.password == password &&
+                entry.salt.size() == salt.size() &&
+                std::equal(entry.salt.begin(), entry.salt.end(), salt.begin())) {
+                return entry.keys;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void insert(std::string_view password,
+                std::span<const uint8_t> salt,
+                uint32_t iterations,
+                const ScramDerivedKeys& keys)
+    {
+        auto& slot = entries[cursor];
+        cursor = (cursor + 1) % kCapacity;
+        slot.password.assign(password);
+        slot.salt.assign(salt.begin(), salt.end());
+        slot.iterations = iterations;
+        slot.keys = keys;
+        slot.valid = true;
+    }
+};
+
+std::expected<ScramDerivedKeys, std::string>
+derive_or_lookup_scram_keys(std::string_view password,
+                            std::span<const uint8_t> salt,
+                            uint32_t iterations)
+{
+    thread_local ScramKeyCache t_cache;
+    if (auto cached = t_cache.lookup(password, salt, iterations); cached.has_value()) {
+        return *cached;
+    }
+
+    const auto* password_bytes = reinterpret_cast<const uint8_t*>(password.data());
+    std::vector<uint8_t> salted_password = galay::utils::PBKDF2::hmac_sha256(
+        password_bytes,
+        password.size(),
+        salt.data(),
+        salt.size(),
+        iterations,
+        32);
+    if (salted_password.size() != 32) {
+        return std::unexpected("PBKDF2-HMAC-SHA256 failed");
+    }
+
+    static constexpr std::string_view kClientKeyLabel = "Client Key";
+    static constexpr std::string_view kServerKeyLabel = "Server Key";
+    ScramDerivedKeys keys{};
+    keys.client_key = galay::utils::HMAC::hmac_sha256(
+        salted_password.data(), salted_password.size(),
+        reinterpret_cast<const uint8_t*>(kClientKeyLabel.data()), kClientKeyLabel.size());
+    keys.stored_key = galay::utils::SHA256::hash(keys.client_key.data(), keys.client_key.size());
+    keys.server_key = galay::utils::HMAC::hmac_sha256(
+        salted_password.data(), salted_password.size(),
+        reinterpret_cast<const uint8_t*>(kServerKeyLabel.data()), kServerKeyLabel.size());
+    std::fill(salted_password.begin(), salted_password.end(), uint8_t{0});
+
+    t_cache.insert(password, salt, iterations, keys);
+    return keys;
+}
+
 } // namespace
 
 std::expected<std::string, std::string> ScramSha256::generate_nonce()
@@ -193,45 +294,28 @@ ScramSha256::client_final_message(std::string_view password)
         return std::unexpected("SCRAM client-final-message is out of order");
     }
 
-    const auto* password_bytes = reinterpret_cast<const uint8_t*>(password.data());
-    std::vector<uint8_t> salted_password = galay::utils::PBKDF2::hmac_sha256(
-        password_bytes,
-        password.size(),
-        m_salt.data(),
-        m_salt.size(),
-        m_iterations,
-        32);
-    if (salted_password.size() != 32) {
-        return std::unexpected("PBKDF2-HMAC-SHA256 failed");
+    auto keys = derive_or_lookup_scram_keys(password, m_salt, m_iterations);
+    if (!keys) {
+        return std::unexpected(keys.error());
     }
 
     const std::string client_final_without_proof = "c=biws,r=" + m_server_nonce;
     const std::string auth_message = m_client_first_bare + "," + m_server_first + "," +
                                      client_final_without_proof;
-    static constexpr std::string_view kClientKeyLabel = "Client Key";
-    static constexpr std::string_view kServerKeyLabel = "Server Key";
 
-    const auto client_key = galay::utils::HMAC::hmac_sha256(
-        salted_password.data(), salted_password.size(),
-        reinterpret_cast<const uint8_t*>(kClientKeyLabel.data()), kClientKeyLabel.size());
-    const auto stored_key = galay::utils::SHA256::hash(client_key.data(), client_key.size());
     const auto client_signature = galay::utils::HMAC::hmac_sha256(
-        stored_key.data(), stored_key.size(),
+        keys->stored_key.data(), keys->stored_key.size(),
         reinterpret_cast<const uint8_t*>(auth_message.data()), auth_message.size());
 
     std::array<uint8_t, 32> client_proof{};
     for (size_t index = 0; index < client_proof.size(); ++index) {
-        client_proof[index] = static_cast<uint8_t>(client_key[index] ^ client_signature[index]);
+        client_proof[index] = static_cast<uint8_t>(keys->client_key[index] ^ client_signature[index]);
     }
 
-    const auto server_key = galay::utils::HMAC::hmac_sha256(
-        salted_password.data(), salted_password.size(),
-        reinterpret_cast<const uint8_t*>(kServerKeyLabel.data()), kServerKeyLabel.size());
     m_expected_server_signature = galay::utils::HMAC::hmac_sha256(
-        server_key.data(), server_key.size(),
+        keys->server_key.data(), keys->server_key.size(),
         reinterpret_cast<const uint8_t*>(auth_message.data()), auth_message.size());
 
-    std::fill(salted_password.begin(), salted_password.end(), uint8_t{0});
     m_phase = Phase::ClientFinalSent;
     return client_final_without_proof + ",p=" + base64_encode(client_proof);
 }

@@ -201,6 +201,19 @@ namespace galay::redis::protocol
         const std::vector<std::pair<RedisReply, RedisReply>>& as_map() const;
 
         /**
+         * @brief 移动提取字符串载荷（避免二次复制）
+         */
+        std::string take_string();
+        /**
+         * @brief 移动提取数组载荷（避免递归 clone）
+         */
+        std::vector<RedisReply> take_array();
+        /**
+         * @brief 移动提取映射载荷（避免递归 clone）
+         */
+        std::vector<std::pair<RedisReply, RedisReply>> take_map();
+
+        /**
          * @brief 获取类型
          * @return 当前对象的类型、状态或错误码
          */

@@ -63,16 +63,6 @@ void write_double_le(std::string& out, double value)
     write_int64_le(out, static_cast<int64_t>(bits));
 }
 
-MongoArray decode_array_from_document(MongoDocument array_as_document)
-{
-    MongoArray array;
-    array.reserve(array_as_document.size());
-    for (auto& [_, value] : array_as_document.fields()) {
-        array.append(std::move(value));
-    }
-    return array;
-}
-
 } // namespace
 
 std::expected<std::string, std::string> BsonCodec::encode_document(const MongoDocument& document)
@@ -197,6 +187,52 @@ BsonCodec::decode_document(const char* data, size_t len, size_t& consumed)
     return std::move(document);
 }
 
+std::expected<MongoArray, std::string>
+BsonCodec::decode_array(const char* data, size_t len, size_t& consumed)
+{
+    if (data == nullptr || len < 5) {
+        return std::unexpected("BSON document too short");
+    }
+
+    auto total_len_or_err = read_int32(data, len, 0);
+    if (!total_len_or_err) {
+        return std::unexpected(total_len_or_err.error());
+    }
+
+    const int32_t total_len = total_len_or_err.value();
+    if (total_len < 5) {
+        return std::unexpected("Invalid BSON length");
+    }
+    if (static_cast<size_t>(total_len) > len) {
+        return std::unexpected("Incomplete BSON document");
+    }
+    if (data[total_len - 1] != '\0') {
+        return std::unexpected("BSON document is not null terminated");
+    }
+
+    MongoArray array;
+    size_t pos = 4;
+
+    while (pos < static_cast<size_t>(total_len - 1)) {
+        const auto type = static_cast<BsonType>(static_cast<uint8_t>(data[pos++]));
+
+        auto skipped = skip_c_string(data, total_len, pos);
+        if (!skipped) {
+            return std::unexpected(skipped.error());
+        }
+
+        auto value_or_err = decode_element_value(type, data, total_len, pos);
+        if (!value_or_err) {
+            return std::unexpected(value_or_err.error());
+        }
+
+        array.append(std::move(value_or_err.value()));
+    }
+
+    consumed = static_cast<size_t>(total_len);
+    return array;
+}
+
 void BsonCodec::write_int32(std::string& out, int32_t value)
 {
     write_int32_le(out, value);
@@ -269,6 +305,20 @@ std::expected<std::string, std::string> BsonCodec::read_c_string(const char* dat
     std::string value(data + start, pos - start);
     ++pos; // skip '\0'
     return value;
+}
+
+std::expected<void, std::string> BsonCodec::skip_c_string(const char* data, size_t len, size_t& pos)
+{
+    if (pos >= len) {
+        return std::unexpected("readCString out of range");
+    }
+    const void* term = std::memchr(data + pos, '\0', len - pos);
+    if (term == nullptr) {
+        pos = len;
+        return std::unexpected("CString terminator not found");
+    }
+    pos = static_cast<size_t>(static_cast<const char*>(term) - data) + 1;
+    return {};
 }
 
 std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
@@ -426,12 +476,12 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
     }
     case BsonType::Array: {
         size_t consumed = 0;
-        auto doc_or_err = decode_document(data + pos, len - pos, consumed);
-        if (!doc_or_err) {
-            return std::unexpected(doc_or_err.error());
+        auto arr_or_err = decode_array(data + pos, len - pos, consumed);
+        if (!arr_or_err) {
+            return std::unexpected(arr_or_err.error());
         }
         pos += consumed;
-        return MongoValue(decode_array_from_document(std::move(doc_or_err.value())));
+        return MongoValue(std::move(arr_or_err.value()));
     }
     case BsonType::Binary: {
         auto blob_len_or_err = read_int32(data, len, pos);

@@ -48,9 +48,14 @@ namespace galay::redis
         return m_reply.is_simple_string();
     }
 
-    std::string RedisValue::to_status() const
+    std::string RedisValue::to_status() const &
     {
         return m_reply.as_string();
+    }
+
+    std::string RedisValue::to_status() &&
+    {
+        return m_reply.take_string();
     }
 
     bool RedisValue::is_error() const
@@ -58,9 +63,14 @@ namespace galay::redis
         return m_reply.is_error();
     }
 
-    std::string RedisValue::to_error() const
+    std::string RedisValue::to_error() const &
     {
         return m_reply.as_string();
+    }
+
+    std::string RedisValue::to_error() &&
+    {
+        return m_reply.take_string();
     }
 
     bool RedisValue::is_integer() const
@@ -78,9 +88,14 @@ namespace galay::redis
         return m_reply.is_bulk_string();
     }
 
-    std::string RedisValue::to_string() const
+    std::string RedisValue::to_string() const &
     {
         return m_reply.as_string();
+    }
+
+    std::string RedisValue::to_string() &&
+    {
+        return m_reply.take_string();
     }
 
     bool RedisValue::is_array() const
@@ -88,7 +103,7 @@ namespace galay::redis
         return m_reply.is_array();
     }
 
-    std::vector<RedisValue> RedisValue::to_array() const
+    std::vector<RedisValue> RedisValue::to_array() const &
     {
         std::vector<RedisValue> result;
         if (m_reply.is_array()) {
@@ -96,6 +111,19 @@ namespace galay::redis
             result.reserve(arr.size());
             for (const auto& elem : arr) {
                 result.emplace_back(elem.clone());
+            }
+        }
+        return result;
+    }
+
+    std::vector<RedisValue> RedisValue::to_array() &&
+    {
+        std::vector<RedisValue> result;
+        if (m_reply.is_array()) {
+            auto arr = m_reply.take_array();
+            result.reserve(arr.size());
+            for (auto& elem : arr) {
+                result.emplace_back(std::move(elem));
             }
         }
         return result;
@@ -126,7 +154,7 @@ namespace galay::redis
         return m_reply.is_map();
     }
 
-    std::map<std::string, RedisValue> RedisValue::to_map() const
+    std::map<std::string, RedisValue> RedisValue::to_map() const &
     {
         std::map<std::string, RedisValue> result;
         if (m_reply.is_map()) {
@@ -138,12 +166,24 @@ namespace galay::redis
         return result;
     }
 
+    std::map<std::string, RedisValue> RedisValue::to_map() &&
+    {
+        std::map<std::string, RedisValue> result;
+        if (m_reply.is_map()) {
+            auto map_data = m_reply.take_map();
+            for (auto& [key, value] : map_data) {
+                result.emplace(key.take_string(), RedisValue(std::move(value)));
+            }
+        }
+        return result;
+    }
+
     bool RedisValue::is_set() const
     {
         return m_reply.is_set();
     }
 
-    std::vector<RedisValue> RedisValue::to_set() const
+    std::vector<RedisValue> RedisValue::to_set() const &
     {
         std::vector<RedisValue> result;
         if (m_reply.is_set()) {
@@ -151,6 +191,19 @@ namespace galay::redis
             result.reserve(set_data.size());
             for (const auto& elem : set_data) {
                 result.push_back(RedisValue(elem.clone()));
+            }
+        }
+        return result;
+    }
+
+    std::vector<RedisValue> RedisValue::to_set() &&
+    {
+        std::vector<RedisValue> result;
+        if (m_reply.is_set()) {
+            auto set_data = m_reply.take_array();
+            result.reserve(set_data.size());
+            for (auto& elem : set_data) {
+                result.emplace_back(std::move(elem));
             }
         }
         return result;
@@ -166,7 +219,7 @@ namespace galay::redis
         return m_reply.is_push();
     }
 
-    std::vector<RedisValue> RedisValue::to_push() const
+    std::vector<RedisValue> RedisValue::to_push() const &
     {
         std::vector<RedisValue> result;
         if (m_reply.is_push()) {
@@ -174,6 +227,19 @@ namespace galay::redis
             result.reserve(push_data.size());
             for (const auto& elem : push_data) {
                 result.push_back(RedisValue(elem.clone()));
+            }
+        }
+        return result;
+    }
+
+    std::vector<RedisValue> RedisValue::to_push() &&
+    {
+        std::vector<RedisValue> result;
+        if (m_reply.is_push()) {
+            auto push_data = m_reply.take_array();
+            result.reserve(push_data.size());
+            for (auto& elem : push_data) {
+                result.emplace_back(std::move(elem));
             }
         }
         return result;

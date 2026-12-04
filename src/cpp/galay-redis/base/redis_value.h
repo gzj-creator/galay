@@ -80,7 +80,8 @@ namespace galay::redis
          * @brief 转换为状态字符串
          * @return 处理后的 std::string 结果
          */
-        std::string to_status() const;
+        std::string to_status() const &;
+        std::string to_status() &&;
         /**
          * @brief 判断是否为错误回复
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -90,7 +91,8 @@ namespace galay::redis
          * @brief 转换为错误字符串
          * @return 处理后的 std::string 结果
          */
-        std::string to_error() const;
+        std::string to_error() const &;
+        std::string to_error() &&;
         /**
          * @brief 判断是否为整数
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -110,7 +112,8 @@ namespace galay::redis
          * @brief 转换为字符串
          * @return 处理后的 std::string 结果
          */
-        std::string to_string() const;
+        std::string to_string() const &;
+        std::string to_string() &&;
         /**
          * @brief 判断是否为数组
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -120,9 +123,9 @@ namespace galay::redis
         /**
          * @brief 转换为数组
          * @return RedisValue 数组
-         * @note 返回的 vector 生命周期需小于等于 RedisValue 的生命周期
          */
-        std::vector<RedisValue> to_array() const;
+        std::vector<RedisValue> to_array() const &;
+        std::vector<RedisValue> to_array() &&;
 
         // RESP3 类型判断和转换
         /**
@@ -156,7 +159,8 @@ namespace galay::redis
          * @return 字符串到 RedisValue 的映射
          * @note 返回的 map 生命周期需小于等于 RedisValue 的生命周期
          */
-        std::map<std::string, RedisValue> to_map() const;
+        std::map<std::string, RedisValue> to_map() const &;
+        std::map<std::string, RedisValue> to_map() &&;
 
         /**
          * @brief 判断是否为集合（RESP3）
@@ -167,9 +171,9 @@ namespace galay::redis
         /**
          * @brief 转换为集合
          * @return RedisValue 数组（集合元素）
-         * @note 返回的 vector 生命周期需小于等于 RedisValue 的生命周期
          */
-        std::vector<RedisValue> to_set() const;
+        std::vector<RedisValue> to_set() const &;
+        std::vector<RedisValue> to_set() &&;
 
         /**
          * @brief 判断是否为属性（RESP3）
@@ -185,9 +189,9 @@ namespace galay::redis
         /**
          * @brief 转换为推送数组
          * @return RedisValue 数组（推送消息）
-         * @note 返回的 vector 生命周期需小于等于 RedisValue 的生命周期
          */
-        std::vector<RedisValue> to_push() const;
+        std::vector<RedisValue> to_push() const &;
+        std::vector<RedisValue> to_push() &&;
 
         /**
          * @brief 判断是否为大数字（RESP3）
@@ -223,7 +227,7 @@ namespace galay::redis
          */
         protocol::RedisReply& get_reply() { return m_reply; }
 
-        virtual ~RedisValue() = default;
+        ~RedisValue() = default;
 
     protected:
         protocol::RedisReply m_reply; ///< 底层协议回复对象

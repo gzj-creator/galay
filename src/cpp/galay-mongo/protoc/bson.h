@@ -160,6 +160,8 @@ private:
      * @return 成功时返回 std::string，失败时返回 std::string 错误
      */
     static std::expected<std::string, std::string> read_c_string(const char* data, size_t len, size_t& pos);
+    static std::expected<void, std::string> skip_c_string(const char* data, size_t len, size_t& pos);
+    static std::expected<MongoArray, std::string> decode_array(const char* data, size_t len, size_t& consumed);
 
     /**
      * @brief 编码单个 BSON 元素

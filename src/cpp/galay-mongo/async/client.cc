@@ -181,6 +181,106 @@ std::expected<std::vector<uint8_t>, MongoError> sha256(const std::vector<uint8_t
     return std::vector<uint8_t>(digest.begin(), digest.end());
 }
 
+struct MongoScramDerivedKeys
+{
+    std::vector<uint8_t> client_key;
+    std::vector<uint8_t> stored_key;
+    std::vector<uint8_t> server_key;
+};
+
+struct MongoScramKeyCacheEntry
+{
+    std::string password;
+    std::vector<uint8_t> salt;
+    int32_t iterations = 0;
+    MongoScramDerivedKeys keys;
+    bool valid = false;
+};
+
+struct MongoScramKeyCache
+{
+    static constexpr size_t kCapacity = 16;
+    std::array<MongoScramKeyCacheEntry, kCapacity> entries{};
+    size_t cursor = 0;
+
+    ~MongoScramKeyCache() noexcept
+    {
+        for (auto& entry : entries) {
+            std::fill(entry.password.begin(), entry.password.end(), '\0');
+            std::fill(entry.keys.client_key.begin(), entry.keys.client_key.end(), uint8_t{0});
+            std::fill(entry.keys.stored_key.begin(), entry.keys.stored_key.end(), uint8_t{0});
+            std::fill(entry.keys.server_key.begin(), entry.keys.server_key.end(), uint8_t{0});
+        }
+    }
+
+    std::optional<MongoScramDerivedKeys> lookup(const std::string& password,
+                                                const std::vector<uint8_t>& salt,
+                                                int32_t iterations) const
+    {
+        for (const auto& entry : entries) {
+            if (entry.valid &&
+                entry.iterations == iterations &&
+                entry.password == password &&
+                entry.salt == salt) {
+                return entry.keys;
+            }
+        }
+        return std::nullopt;
+    }
+
+    void insert(const std::string& password,
+                const std::vector<uint8_t>& salt,
+                int32_t iterations,
+                const MongoScramDerivedKeys& keys)
+    {
+        auto& slot = entries[cursor];
+        cursor = (cursor + 1) % kCapacity;
+        slot.password = password;
+        slot.salt = salt;
+        slot.iterations = iterations;
+        slot.keys = keys;
+        slot.valid = true;
+    }
+};
+
+std::expected<MongoScramDerivedKeys, MongoError>
+derive_or_lookup_mongo_scram_keys(const std::string& password,
+                                  const std::vector<uint8_t>& salt,
+                                  int32_t iterations)
+{
+    if (iterations <= 0) {
+        return std::unexpected(MongoError(MongoErrorType::kAuth, "PKCS5_PBKDF2_HMAC failed"));
+    }
+    thread_local MongoScramKeyCache t_cache;
+    if (auto cached = t_cache.lookup(password, salt, iterations); cached.has_value()) {
+        return *cached;
+    }
+    auto salted_password = pbkdf2_hmac_sha256(password, salt, iterations);
+    if (!salted_password) {
+        return std::unexpected(salted_password.error());
+    }
+    auto client_key = hmac_sha256(salted_password.value(), "Client Key");
+    if (!client_key) {
+        return std::unexpected(client_key.error());
+    }
+    auto stored_key = sha256(client_key.value());
+    if (!stored_key) {
+        return std::unexpected(stored_key.error());
+    }
+    auto server_key = hmac_sha256(salted_password.value(), "Server Key");
+    if (!server_key) {
+        return std::unexpected(server_key.error());
+    }
+    std::fill(salted_password->begin(), salted_password->end(), uint8_t{0});
+    MongoScramDerivedKeys keys{
+        std::move(*client_key),
+        std::move(*stored_key),
+        std::move(*server_key),
+    };
+    t_cache.insert(password, salt, iterations, keys);
+    return keys;
+}
+
 std::vector<uint8_t> xor_bytes(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b)
 {
     const size_t size = std::min(a.size(), b.size());
@@ -597,38 +697,23 @@ struct AsyncMongoClientInternals
                                              server_first_message + "," +
                                              client_final_without_proof;
 
-            auto salted_password =
-                pbkdf2_hmac_sha256(config.password, salt_or_err.value(), iterations);
-            if (!salted_password) {
-                return std::unexpected(salted_password.error());
+            auto derived_keys =
+                derive_or_lookup_mongo_scram_keys(config.password, salt_or_err.value(), iterations);
+            if (!derived_keys) {
+                return std::unexpected(derived_keys.error());
             }
 
-            auto client_key = hmac_sha256(salted_password.value(), "Client Key");
-            if (!client_key) {
-                return std::unexpected(client_key.error());
-            }
-
-            auto stored_key = sha256(client_key.value());
-            if (!stored_key) {
-                return std::unexpected(stored_key.error());
-            }
-
-            auto client_signature = hmac_sha256(stored_key.value(), auth_message);
+            auto client_signature = hmac_sha256(derived_keys->stored_key, auth_message);
             if (!client_signature) {
                 return std::unexpected(client_signature.error());
             }
 
-            auto server_key = hmac_sha256(salted_password.value(), "Server Key");
-            if (!server_key) {
-                return std::unexpected(server_key.error());
-            }
-
-            auto server_signature = hmac_sha256(server_key.value(), auth_message);
+            auto server_signature = hmac_sha256(derived_keys->server_key, auth_message);
             if (!server_signature) {
                 return std::unexpected(server_signature.error());
             }
 
-            const auto client_proof = xor_bytes(client_key.value(), client_signature.value());
+            const auto client_proof = xor_bytes(derived_keys->client_key, client_signature.value());
             auth_expected_server_signature = base64_encode(server_signature.value());
             if (auth_expected_server_signature.empty()) {
                 return std::unexpected(MongoError(MongoErrorType::kAuth,
