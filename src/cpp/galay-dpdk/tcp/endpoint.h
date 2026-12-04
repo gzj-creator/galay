@@ -110,7 +110,7 @@ public:
             if (!connected) {
                 return std::unexpected(TcpConnectError{connected.error()});
             }
-            return *connected;
+            return make_connect_ok(*connected);
         }
         // 未传入 Port 时仅适用于单队列：直接按 entropy 扫描可用临时端口。
         if (!range.first || range.first > range.last || !remote_port) {
@@ -125,7 +125,7 @@ public:
                 if (!connected) {
                     return std::unexpected(TcpConnectError{connected.error()});
                 }
-                return *connected;
+                return make_connect_ok(*connected);
             }
         }
         return std::unexpected(TcpConnectError{DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL}});
@@ -142,7 +142,7 @@ public:
         if (!connected) {
             return std::unexpected(TcpConnectError{connected.error()});
         }
-        return *connected;
+        return make_connect_ok(*connected);
     }
 
     /// @brief 第一阶段（RX Burst 内逐包）：仅校验解析并批量入栈，不触发逐包 drain 与逐包除法。
@@ -291,6 +291,14 @@ private:
             }
         }
         m_stack.drain_events(events);
+    }
+
+    static std::expected<galay::tcp::ConnectionId, TcpConnectError>
+    make_connect_ok(galay::tcp::ConnectionId id) noexcept {
+        std::expected<galay::tcp::ConnectionId, TcpConnectError> result{
+            std::unexpect, TcpConnectError{DpdkError{DpdkErrorCode::kParamInvalid, 0}}};
+        result.emplace(id);
+        return result;
     }
 
     QueueContext& m_context;

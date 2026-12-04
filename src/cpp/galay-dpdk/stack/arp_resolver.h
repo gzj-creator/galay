@@ -123,6 +123,7 @@ private:
                                           std::optional<net::MacAddress> unicast_target = std::nullopt);
     /// @brief 填写二层目的 MAC 并提交给队列；仅成功入队才转移报文所有权。
     std::expected<void, DpdkError> send_resolved(QueueContext& context, net::MacAddress mac, Mbuf&& packet);
+    void flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
 
     net::Ipv4Address m_ip;
     net::MacAddress m_mac;

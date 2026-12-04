@@ -54,10 +54,11 @@ void TimerWheel::advance(uint64_t now, std::vector<void*>& due) {
     if (target <= m_cursor) {
         return;
     }
-    // 跨过整圈时每个槽最多扫描一次；按绝对截止时间排除尚未到期的节点。
+    // 跨过整圈时每个槽最多扫描一次；按时间先后顺序推进槽位并排除尚未到期的节点。
     const auto count = std::min<uint64_t>(target - m_cursor, m_slots.size());
+    const auto start_tick = target - count + 1;
     for (uint64_t offset = 0; offset < count; ++offset) {
-        const auto tick = target - offset;
+        const auto tick = start_tick + offset;
         auto* timer = m_slots[tick % m_slots.size()];
         while (timer) {
             auto* next = timer->next;

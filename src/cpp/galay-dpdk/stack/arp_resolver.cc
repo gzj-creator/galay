@@ -99,6 +99,32 @@ net::Ipv4Address ArpResolver::resolve_next_hop(net::Ipv4Address destination) con
     return destination;
 }
 
+void ArpResolver::flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
+    if (m_pending.empty()) {
+        return;
+    }
+    bool any_remaining_for_ip = false;
+    size_t kept = 0;
+    for (size_t index = 0; index < m_pending.size(); ++index) {
+        auto& pending = m_pending[index];
+        if (pending.address == ip) {
+            if (!context.tx_is_full() && send_resolved(context, mac, std::move(pending.packet))) {
+                continue;
+            }
+            any_remaining_for_ip = true;
+        }
+        if (kept != index) {
+            m_pending[kept] = std::move(pending);
+        }
+        ++kept;
+    }
+    m_pending.resize(kept);
+
+    if (!any_remaining_for_ip && !m_solicitations.empty()) {
+        std::erase_if(m_solicitations, [ip](const SolicitTracker& tracker) { return tracker.address == ip; });
+    }
+}
+
 bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
     if (ip == m_ip || !m_table.learn(ip, mac, context.now_tsc())) {
         return false;
@@ -114,6 +140,7 @@ bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddr
         }
         m_broadcast_drops += dropped;
     }
+    flush_pending_for(context, ip, mac);
     return true;
 }
 
@@ -200,6 +227,8 @@ void ArpResolver::on_tick(QueueContext& context) {
         }
     }
     const uint64_t now = context.now_tsc();
+    std::optional<net::Ipv4Address> cached_addr;
+    std::optional<net::MacAddress> cached_mac;
     size_t kept = 0;
     for (size_t index = 0; index < m_pending.size(); ++index) {
         auto& pending = m_pending[index];
@@ -207,8 +236,11 @@ void ArpResolver::on_tick(QueueContext& context) {
             ++m_pending_drops;
             continue;
         }
-        const auto mac = lookup(pending.address, now);
-        if (mac && send_resolved(context, *mac, std::move(pending.packet))) {
+        if (!cached_addr || *cached_addr != pending.address) {
+            cached_addr = pending.address;
+            cached_mac = lookup(pending.address, now);
+        }
+        if (cached_mac && send_resolved(context, *cached_mac, std::move(pending.packet))) {
             continue;
         }
         if (kept != index) {

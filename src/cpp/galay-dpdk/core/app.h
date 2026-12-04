@@ -13,9 +13,9 @@
 namespace galay::dpdk {
 
 struct AppConfig {
-    EalConfig eal;
-    PortConfig port;
-    MempoolConfig pool;
+    EalConfig eal{};
+    PortConfig port{};
+    MempoolConfig pool{};
     /// @brief 执行应用的 Linux CPU 编号。必须属于调用线程原有的亲和性掩码。
     int cpu = -1;
     uint16_t rx_burst = 32;

@@ -562,8 +562,8 @@ bool TcpStack::update_sack(Control& connection, const TcpSegment& segment) {
             }
         }
     }
-    // RFC 6675 IsLost：若某未确认段之后已被至少 3 个 SACK 段（或 >= 3*MSS）跨越，标记其丢失。
-    if (have_sacked && !connection.flight.empty()) {
+    // RFC 6675 IsLost：仅在本轮新增 SACK 标记时反向扫描记分牌，避免重复 SACK 块触发 O(flight) 空扫。
+    if (changed && have_sacked && !connection.flight.empty()) {
         uint32_t sacked_segs_after = 0;
         uint32_t sacked_bytes_after = 0;
         const uint32_t threshold_bytes = 3u * connection.send_mss;

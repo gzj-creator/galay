@@ -226,10 +226,10 @@ int main(int argc, char** argv) {
     CHECK(!state.constructed_on_cpu && !state.started);
     CHECK(!dpdk::run_app<Application>({}, state.stop.get_token(), state));
     {
-        dpdk::AppConfig bad_mtu{.port = {.mtu = 500}, .cpu = cpu};
+        dpdk::AppConfig bad_mtu{.eal = {}, .port = {.mtu = 500}, .pool = {}, .cpu = cpu};
         const auto bad = dpdk::run_app<Application>(bad_mtu, state.stop.get_token(), state);
         CHECK(!bad && bad.error().code() == dpdk::DpdkErrorCode::kMtuInvalid);
-        dpdk::AppConfig bad_pool{.pool = {.name = "", .capacity = 127}, .cpu = cpu};
+        dpdk::AppConfig bad_pool{.eal = {}, .port = {}, .pool = {.name = "", .capacity = 127}, .cpu = cpu};
         const auto empty_name = dpdk::run_app<Application>(bad_pool, state.stop.get_token(), state);
         CHECK(!empty_name && empty_name.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
     }

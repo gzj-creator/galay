@@ -133,9 +133,20 @@ private:
             return false;
         }
         if (first->source) {
-            key.source = datagram.ingress.ip.source();
-            if (!std::ranges::binary_search(first, subscriptions.end(), key)) {
-                return false;
+            const auto src = datagram.ingress.ip.source();
+            if (*first->source != src) {
+                bool matched = false;
+                for (auto it = first + 1;
+                     it != subscriptions.end() && it->destination == key.destination && it->port == key.port;
+                     ++it) {
+                    if (!it->source || *it->source == src) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    return false;
+                }
             }
         }
         m_handler.on_udp(datagram);
