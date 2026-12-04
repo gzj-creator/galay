@@ -16,7 +16,7 @@
 #include "../core/waker.h"
 
 #include <atomic>
-#include <concurrentqueue/moodycamel/concurrentqueue.h>
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <coroutine>
 #include <cstddef>
 #include <memory>

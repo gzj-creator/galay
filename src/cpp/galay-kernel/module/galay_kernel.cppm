@@ -38,7 +38,9 @@ using ::galay::utils::ByteQueueView;
 #include "../concurrency/spsc/unbounded_channel.h"
 
 #include "../async/async_mutex.h"
+#include "../async/async_semaphore.h"
 #include "../async/async_waiter.h"
+#include "../async/cancellation_token.h"
 #include "../async/async_tcp.h"
 #include "../async/async_udp.h"
 #include "../async/async_file_watcher.h"

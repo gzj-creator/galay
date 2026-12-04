@@ -1,11 +1,15 @@
 #include <galay/cpp/galay-kernel/async/async_semaphore.h>
+#include <galay/cpp/galay-kernel/async/async_tcp.h>
+#include <galay/cpp/galay-kernel/async/async_udp.h>
 #include <galay/cpp/galay-kernel/async/cancellation_token.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <atomic>
 #include <chrono>
+#include <fcntl.h>
 #include <iostream>
+#include <memory>
 #include <thread>
 
 using namespace galay::kernel;
@@ -122,6 +126,59 @@ int main()
                   << " peak=" << peak_in_flight.load()
                   << " avail=" << sem.available_permits() << "\n";
         return 1;
+    }
+
+    // 3. CancellationRegistration & repeated create_linked unregistration / compaction
+    {
+        CancellationSource long_lived_root;
+        auto guard_probe = std::make_shared<int>(42);
+        std::atomic<int> unregistered_cb_calls{0};
+        {
+            auto reg = long_lived_root.token().register_callback(
+                [guard_probe, &unregistered_cb_calls]() noexcept {
+                    unregistered_cb_calls.fetch_add(1, std::memory_order_acq_rel);
+                });
+            if (!reg || guard_probe.use_count() < 2) {
+                std::cerr << "register_callback did not retain callback\n";
+                return 1;
+            }
+        }
+        // Scope exit must immediately release captured shared_ptr!
+        if (guard_probe.use_count() != 1) {
+            std::cerr << "CancellationRegistration destructor leaked captured callback\n";
+            return 1;
+        }
+        for (int i = 0; i < 256; ++i) {
+            CancellationSource ephemeral_child = CancellationSource::create_linked(long_lived_root.token());
+            if (ephemeral_child.is_cancelled()) {
+                std::cerr << "ephemeral linked child unexpectedly cancelled\n";
+                return 1;
+            }
+        }
+        std::atomic<int> surviving_cb_calls{0};
+        auto live_reg = long_lived_root.token().register_callback(
+            [&]() noexcept { surviving_cb_calls.fetch_add(1, std::memory_order_acq_rel); });
+        (void)long_lived_root.cancel();
+        if (unregistered_cb_calls.load(std::memory_order_acquire) != 0 ||
+            surviving_cb_calls.load(std::memory_order_acquire) != 1) {
+            std::cerr << "compaction/unregister check failed\n";
+            return 1;
+        }
+    }
+
+    // 4. Default O_NONBLOCK and FD_CLOEXEC on AsyncTcpSocket & AsyncUdpSocket
+    {
+        galay::async::AsyncTcpSocket tcp_sock;
+        galay::async::AsyncUdpSocket udp_sock;
+        const int tcp_fl = ::fcntl(tcp_sock.handle().fd, F_GETFL, 0);
+        const int tcp_fd = ::fcntl(tcp_sock.handle().fd, F_GETFD, 0);
+        const int udp_fl = ::fcntl(udp_sock.handle().fd, F_GETFL, 0);
+        const int udp_fd = ::fcntl(udp_sock.handle().fd, F_GETFD, 0);
+        if ((tcp_fl & O_NONBLOCK) == 0 || (tcp_fd & FD_CLOEXEC) == 0 ||
+            (udp_fl & O_NONBLOCK) == 0 || (udp_fd & FD_CLOEXEC) == 0) {
+            std::cerr << "Async sockets must default to O_NONBLOCK | FD_CLOEXEC\n";
+            return 1;
+        }
     }
 
     std::cout << "T200-CancellationAndSemaphore PASS\n";

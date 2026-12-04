@@ -12,6 +12,7 @@
 #include "../common/defn.hpp"
 #include "../common/host.hpp"
 #include <cerrno>
+#include <fcntl.h>
 #include <unistd.h>
 
 namespace galay::async
@@ -114,15 +115,43 @@ AsyncUdpSocket& AsyncUdpSocket::operator=(AsyncUdpSocket&& other) noexcept
 std::expected<GHandle, IOError> AsyncUdpSocket::open_handle(IPType type)
 {
     int domain = (type == IPType::IPV4) ? AF_INET : AF_INET6;
-    int fd = ::socket(domain, SOCK_DGRAM, 0);  // SOCK_DGRAM 用于 UDP
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    int fd = ::socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+    int fd = ::socket(domain, SOCK_DGRAM, 0);
+#endif
     if (fd < 0) {
         return std::unexpected(IOError(kOpenFailed, errno));
+    }
+#if !(defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC))
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const int saved_errno = errno;
+        (void)::close(fd); // rollback on error
+        return std::unexpected(IOError(kOpenFailed, saved_errno));
+    }
+    auto non_block = HandleOption(GHandle{.fd = fd}).handle_non_block();
+    if (!non_block) {
+        const auto option_error = non_block.error();
+        (void)::close(fd); // rollback on error
+        return std::unexpected(option_error);
+    }
+#endif
+    auto no_sigpipe = HandleOption(GHandle{.fd = fd}).handle_no_sig_pipe();
+    if (!no_sigpipe) {
+        const auto option_error = no_sigpipe.error();
+        if (::close(fd) != 0) {
+            return std::unexpected(IOError(kDisconnectError, errno));
+        }
+        return std::unexpected(option_error);
     }
     if (type == IPType::IPV6) {
         auto dual_stack = HandleOption(GHandle{.fd = fd}).handle_ipv6_only(false);
         if (!dual_stack) {
-            ::close(fd);
-            return std::unexpected(dual_stack.error());
+            const auto option_error = dual_stack.error();
+            if (::close(fd) != 0) {
+                return std::unexpected(IOError(kDisconnectError, errno));
+            }
+            return std::unexpected(option_error);
         }
     }
     return GHandle{.fd = fd};

@@ -378,6 +378,15 @@ namespace galay::redis
                                                                      int32_t port,
                                                                      RedisConnectOptions options)
     {
+        const bool want_ipv6 = (options.version == 6) || (ip.find(':') != std::string::npos);
+        const auto ip_type = want_ipv6 ? IPType::IPV6 : IPType::IPV4;
+        if (m_is_closed || m_socket.handle().fd < 0 || want_ipv6) {
+            m_socket = AsyncTcpSocket(ip_type);
+            m_is_closed = false;
+            m_parser = protocol::RespParser();
+            m_ring_buffer.clear();
+            m_parse_buffer.clear();
+        }
         detail::RedisConnectSharedState<Strategy> state(
             *this,
             ip,
@@ -385,14 +394,27 @@ namespace galay::redis
             std::move(options.username),
             std::move(options.password),
             options.db_index,
-            options.version);
-        if (m_config.tcp_no_delay) {
-            auto nodelay_result = m_socket.option().handle_tcp_no_delay();
-            if (!nodelay_result) {
+            want_ipv6 ? 6 : options.version);
+        if (m_socket.handle().fd < 0) {
+            state.result = std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to create TCP socket"));
+            state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
+        } else {
+            auto nonblock_result = m_socket.option().handle_non_block();
+            if (!nonblock_result) {
                 state.result = std::unexpected(detail::map_io_error_to_redis_error(
-                    nodelay_result.error(),
+                    nonblock_result.error(),
                     RedisErrorType::kConnection));
                 state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
+            } else if (m_config.tcp_no_delay) {
+                auto nodelay_result = m_socket.option().handle_tcp_no_delay();
+                if (!nodelay_result) {
+                    state.result = std::unexpected(detail::map_io_error_to_redis_error(
+                        nodelay_result.error(),
+                        RedisErrorType::kConnection));
+                    state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
+                }
             }
         }
         return galay::kernel::AwaitableBuilder<RedisVoidResult>::from_state_machine(

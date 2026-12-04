@@ -16,7 +16,7 @@
 #include "../../galay-kernel/async/async_semaphore.h"
 
 #include <atomic>
-#include <concurrentqueue/moodycamel/concurrentqueue.h>
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <cstddef>
 #include <expected>
 #include <memory>

@@ -11,6 +11,7 @@
 
 #include "async_tcp.h"
 #include "../common/defn.hpp"
+#include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
 
@@ -113,10 +114,27 @@ AsyncTcpSocket& AsyncTcpSocket::operator=(AsyncTcpSocket&& other) noexcept
 std::expected<GHandle, IOError> AsyncTcpSocket::open_handle(IPType type)
 {
     int domain = (type == IPType::IPV4) ? AF_INET : AF_INET6;
-    int fd = socket(domain, SOCK_STREAM, 0);
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
+    int fd = ::socket(domain, SOCK_STREAM, 0);
+#endif
     if (fd < 0) {
         return std::unexpected(IOError(kOpenFailed, errno));
     }
+#if !(defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC))
+    if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const int saved_errno = errno;
+        (void)::close(fd); // rollback on error
+        return std::unexpected(IOError(kOpenFailed, saved_errno));
+    }
+    auto non_block = HandleOption(GHandle{.fd = fd}).handle_non_block();
+    if (!non_block) {
+        const auto option_error = non_block.error();
+        (void)::close(fd); // rollback on error
+        return std::unexpected(option_error);
+    }
+#endif
     auto no_sigpipe = HandleOption(GHandle{.fd = fd}).handle_no_sig_pipe();
     if (!no_sigpipe) {
         const auto option_error = no_sigpipe.error();

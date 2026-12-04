@@ -65,6 +65,19 @@ inline std::pair<std::expected<GHandle, IOError>, Host> handle_accept(GHandle li
         }
         return {std::unexpected(IOError(kAcceptFailed, static_cast<uint32_t>(errno))), Host{}};
     }
+#if !defined(__linux__)
+    if (::fcntl(handle.fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const auto saved_errno = static_cast<uint32_t>(errno);
+        (void)galay_close(handle.fd); // rollback on error
+        return {std::unexpected(IOError(kAcceptFailed, saved_errno)), Host{}};
+    }
+    auto non_block = HandleOption(handle).handle_non_block();
+    if (!non_block) {
+        const auto option_error = non_block.error();
+        (void)galay_close(handle.fd); // rollback on error
+        return {std::unexpected(option_error), Host{}};
+    }
+#endif
     auto no_sigpipe = HandleOption(handle).handle_no_sig_pipe();
     if (!no_sigpipe) {
         const auto option_error = no_sigpipe.error();

@@ -1,5 +1,6 @@
 #include "ssl_socket.h"
 #include "../common/ssl_log.h"
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
@@ -17,8 +18,20 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
     , m_engineInitialized(false)
 {
     int domain = (type == IPType::IPV4) ? AF_INET : AF_INET6;
+#if defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC)
+    int fd = ::socket(domain, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+#else
     int fd = ::socket(domain, SOCK_STREAM, 0);
+#endif
     if (fd >= 0) {
+#if !(defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC))
+        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+        (void)HandleOption(GHandle{.fd = fd}).handle_non_block();
+#endif
+        (void)HandleOption(GHandle{.fd = fd}).handle_no_sig_pipe();
+        if (type == IPType::IPV6) {
+            (void)HandleOption(GHandle{.fd = fd}).handle_ipv6_only(false);
+        }
         m_controller->m_handle.fd = fd;
     }
 }
