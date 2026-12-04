@@ -341,6 +341,12 @@ namespace galay::http {
         std::string to_string() const;
 
         /**
+         * @brief 将请求头直接追加序列化到目标缓冲区（复用容量，避免临时字符串分配）
+         * @param out 目标输出缓冲区
+         */
+        void append_to(std::string& out) const;
+
+        /**
          * @brief 判断是否为 Keep-Alive 连接
          * @return Keep-Alive 返回 true
          */
@@ -555,6 +561,12 @@ namespace galay::http {
          * @return 格式如 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
          */
         std::string to_string() const;
+
+        /**
+         * @brief 将响应头直接追加序列化到目标缓冲区（复用容量，避免临时字符串分配）
+         * @param out 目标输出缓冲区
+         */
+        void append_to(std::string& out) const;
 
         /**
          * @brief 从字符串增量解析响应头

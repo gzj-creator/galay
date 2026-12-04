@@ -29,9 +29,14 @@ using galay::kernel::FileDescriptor;
 
 namespace {
 
+struct PooledProxyClient {
+    std::unique_ptr<HttpClient> client;
+    std::unique_ptr<HttpSession> session;
+};
+
 constexpr size_t kProxyMaxIdleConnectionsPerUpstream = 32;
 constexpr size_t kProxyRawRelayBufferSize = 16 * 1024;
-thread_local std::unordered_map<std::string, std::vector<std::unique_ptr<HttpClient>>> g_proxyClientPools;
+thread_local std::unordered_map<std::string, std::vector<PooledProxyClient>> g_proxyClientPools;
 
 std::string to_lower_ascii(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
@@ -1312,9 +1317,11 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         
         auto& pool = g_proxyClientPools[pool_key];
         std::unique_ptr<HttpClient> client;
+        std::unique_ptr<HttpSession> session;
         bool borrowed_from_pool = false;
         if (!pool.empty()) {
-            client = std::move(pool.back());
+            client = std::move(pool.back().client);
+            session = std::move(pool.back().session);
             pool.pop_back();
             borrowed_from_pool = true;
         }
@@ -1337,20 +1344,23 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         bool retried = false;
 
         while (!request_ok) {
-            auto session_result = client->get_session();
-            if (!session_result) {
-                HTTP_LOG_ERROR("[proxy] [session-fail]", "error={}", session_result.error().message());
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=session-fail error={}",
-                                  close_result.error().message());
+            if (!session) {
+                auto session_result = client->get_session();
+                if (!session_result) {
+                    HTTP_LOG_ERROR("[proxy] [session-fail]", "error={}", session_result.error().message());
+                    auto close_result = co_await client->close();
+                    if (!close_result) {
+                        HTTP_LOG_WARN("[proxy] [client-close-fail]",
+                                      "context=session-fail error={}",
+                                      close_result.error().message());
+                    }
+                    co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
+                                            "Bad Gateway: upstream session failed");
+                    co_return;
                 }
-                co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
-                                        "Bad Gateway: upstream session failed");
-                co_return;
+                session = std::move(session_result.value());
             }
-            auto& upstream_writer = session_result.value()->get_writer();
+            auto& upstream_writer = session->get_writer();
             bool send_ok = false;
             while (true) {
                 auto send_result = co_await upstream_writer.send_request(req);
@@ -1367,6 +1377,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
 
             if (!send_ok) {
+                session.reset();
                 auto close_result = co_await client->close();
                 if (!close_result) {
                     HTTP_LOG_WARN("[proxy] [client-close-fail]",
@@ -1394,7 +1405,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                 co_return;
             }
 
-            auto& upstream_reader = session_result.value()->get_reader();
+            auto& upstream_reader = session->get_reader();
             upstream_response.reset();
             const bool is_head_request = req.header().method() == HttpMethod::HEAD;
             bool recv_ok = false;
@@ -1418,6 +1429,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
 
             if (!recv_ok) {
+                session.reset();
                 auto close_result = co_await client->close();
                 if (!close_result) {
                     HTTP_LOG_WARN("[proxy] [client-close-fail]",
@@ -1471,8 +1483,9 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         if (keep_upstream) {
             auto& idle = g_proxyClientPools[pool_key];
             if (idle.size() < kProxyMaxIdleConnectionsPerUpstream) {
-                idle.push_back(std::move(client));
+                idle.push_back(PooledProxyClient{std::move(client), std::move(session)});
             } else if (client) {
+                session.reset();
                 auto close_result = co_await client->close();
                 if (!close_result) {
                     HTTP_LOG_WARN("[proxy] [client-close-fail]",
@@ -1481,6 +1494,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                 }
             }
         } else if (client) {
+            session.reset();
             auto close_result = co_await client->close();
             if (!close_result) {
                 HTTP_LOG_WARN("[proxy] [client-close-fail]",

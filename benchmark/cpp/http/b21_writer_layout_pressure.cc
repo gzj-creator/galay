@@ -71,19 +71,17 @@ int main(int argc, char** argv)
 
     AsyncTcpSocket socket(IPType::IPV4);
     HttpWriterImpl<AsyncTcpSocket> writer(HttpWriterSetting(), socket);
-    const std::string header =
-        "HTTP/1.1 200 OK\r\n"
-        "Content-Type: text/plain\r\n"
-        "Content-Length: 32\r\n"
-        "\r\n";
+    HttpResponseHeader header;
+    header.version() = HttpVersion::HttpVersion_1_1;
+    header.code() = HttpStatusCode::OK_200;
+    (void) header.header_pairs().add_header_pair("Content-Type", "text/plain");
+    (void) header.header_pairs().add_header_pair("Content-Length", "32");
     const std::string body = "0123456789abcdef0123456789abcdef";
-    writer.m_buffer.reserve(header.size());
+    writer.m_buffer.reserve(128);
     writer.m_body_buffer.reserve(body.size());
 
     if (!run_bench("BM_HttpWriterTcpLayout", iterations, [&](size_t i) {
-            writer.m_buffer = header;
-            writer.m_body_buffer = body;
-            writer.prepare_tcp_send_layout();
+            writer.prepare_tcp_message_copy(header, body);
             const size_t count = writer.get_iovecs_count();
             const size_t remaining = writer.get_remaining_bytes();
             writer.update_remaining_writev(remaining);
@@ -93,7 +91,7 @@ int main(int argc, char** argv)
     }
 
     if (!run_bench("BM_HttpWriterSslCoalesceLayout", iterations, [&](size_t i) {
-            writer.prepare_ssl_send_layout(header, body);
+            writer.prepare_ssl_message(header, body);
             const size_t remaining = writer.get_remaining_bytes();
             writer.update_remaining(remaining);
             return remaining + (i & 1U);

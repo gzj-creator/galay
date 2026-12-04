@@ -1314,7 +1314,7 @@ namespace galay::http
         return {kIncomplete, static_cast<ssize_t>(total_consumed)};
     }
 
-    std::string HttpRequestHeader::to_string() const
+    void HttpRequestHeader::append_to(std::string& out) const
     {
         // 构建 URI（带参数）
         std::string uri_str = m_uri;
@@ -1333,27 +1333,31 @@ namespace galay::http
             }
         }
         uri_str = convert_to_uri(std::move(uri_str));
-        
-        // 获取方法、版本和头部字符串
+
         const std::string_view method_str = http_method_to_string_view(this->m_method);
         const std::string_view version_str = http_version_to_string_view(this->m_version);
         const size_t headers_size = m_headerPairs.estimated_serialized_size();
 
-        // 预分配结果字符串
         const size_t estimated_size = method_str.size() + 1 + uri_str.size() + 1 +
                                       version_str.size() + 2 + headers_size + 2;
+        if (out.capacity() - out.size() < estimated_size) {
+            out.reserve(out.size() + estimated_size);
+        }
+
+        out.append(method_str.data(), method_str.size());
+        out.push_back(' ');
+        out.append(uri_str);
+        out.push_back(' ');
+        out.append(version_str.data(), version_str.size());
+        out.append("\r\n", 2);
+        m_headerPairs.append_to(out);
+        out.append("\r\n", 2);
+    }
+
+    std::string HttpRequestHeader::to_string() const
+    {
         std::string result;
-        result.reserve(estimated_size);
-
-        result.append(method_str.data(), method_str.size());
-        result.push_back(' ');
-        result.append(uri_str);
-        result.push_back(' ');
-        result.append(version_str.data(), version_str.size());
-        result.append("\r\n", 2);
-        m_headerPairs.append_to(result);
-        result.append("\r\n", 2);
-
+        append_to(result);
         return result;
     }
 
@@ -1724,7 +1728,7 @@ namespace galay::http
         return false;
     }
 
-    std::string HttpResponseHeader::to_string() const
+    void HttpResponseHeader::append_to(std::string& out) const
     {
         const std::string_view version_str = http_version_to_string_view(m_version);
         char code_buf[16];
@@ -1738,18 +1742,24 @@ namespace galay::http
 
         const size_t estimated_size = version_str.size() + 1 + code_str.size() + 1 +
                                       status_str.size() + 2 + headers_size + 2;
+        if (out.capacity() - out.size() < estimated_size) {
+            out.reserve(out.size() + estimated_size);
+        }
+
+        out.append(version_str.data(), version_str.size());
+        out.push_back(' ');
+        out.append(code_str.data(), code_str.size());
+        out.push_back(' ');
+        out.append(status_str.data(), status_str.size());
+        out.append("\r\n", 2);
+        m_headerPairs.append_to(out);
+        out.append("\r\n", 2);
+    }
+
+    std::string HttpResponseHeader::to_string() const
+    {
         std::string result;
-        result.reserve(estimated_size);
-
-        result.append(version_str.data(), version_str.size());
-        result.push_back(' ');
-        result.append(code_str.data(), code_str.size());
-        result.push_back(' ');
-        result.append(status_str.data(), status_str.size());
-        result.append("\r\n", 2);
-        m_headerPairs.append_to(result);
-        result.append("\r\n", 2);
-
+        append_to(result);
         return result;
     }
 

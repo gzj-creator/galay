@@ -22,6 +22,7 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <expected>
 #include <optional>
@@ -296,21 +297,15 @@ public:
     auto send_response(HttpResponse& response) {
         if (m_remaining_bytes == 0) {
             log_response_status(response.header().code());
+            const std::string& body = response.body_str();
+            if (!response.header().is_chunked()) {
+                ensure_content_length(response.header().header_pairs(), body.size());
+            }
 
             if constexpr (is_tcp_socket_v<SocketType>) {
-                m_body_buffer = response.body_str();
-
-                if (!response.header().is_chunked()) {
-                    ensure_content_length(response.header().header_pairs(), m_body_buffer.size());
-                }
-
-                m_buffer = response.header().to_string();
-                prepare_tcp_send_layout();
+                prepare_tcp_message_copy(response.header(), body);
             } else {
-                if (!response.header().is_chunked()) {
-                    ensure_content_length(response.header().header_pairs(), response.body_str().size());
-                }
-                prepare_ssl_send_layout(response.header().to_string(), response.body_str());
+                prepare_ssl_message(response.header(), body);
             }
         }
 
@@ -329,22 +324,24 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 response 引用
      */
     auto send_response(HttpResponse&& response) {
-        if constexpr (is_tcp_socket_v<SocketType>) {
-            if (m_remaining_bytes == 0) {
-                log_response_status(response.header().code());
-                m_body_buffer = response.get_body_str();
-
-                if (!response.header().is_chunked()) {
-                    ensure_content_length(response.header().header_pairs(), m_body_buffer.size());
-                }
-
-                m_buffer = response.header().to_string();
-                prepare_tcp_send_layout();
+        if (m_remaining_bytes == 0) {
+            log_response_status(response.header().code());
+            const size_t body_size = response.body_str().size();
+            if (!response.header().is_chunked()) {
+                ensure_content_length(response.header().header_pairs(), body_size);
             }
 
+            if constexpr (is_tcp_socket_v<SocketType>) {
+                prepare_tcp_message_move(response.header(), response.get_body_str());
+            } else {
+                prepare_ssl_message(response.header(), response.body_str());
+            }
+        }
+
+        if constexpr (is_tcp_socket_v<SocketType>) {
             return with_configured_timeout(make_writev_awaitable());
         } else {
-            return send_response(response);
+            return with_configured_timeout(make_send_awaitable());
         }
     }
 
@@ -356,20 +353,15 @@ public:
      */
     auto send_request(HttpRequest& request) {
         if (m_remaining_bytes == 0) {
+            const std::string& body = request.body_str();
+            if (!request.header().is_chunked()) {
+                ensure_content_length(request.header().header_pairs(), body.size());
+            }
+
             if constexpr (is_tcp_socket_v<SocketType>) {
-                m_body_buffer = request.body_str();
-
-                if (!request.header().is_chunked()) {
-                    ensure_content_length(request.header().header_pairs(), m_body_buffer.size());
-                }
-
-                m_buffer = request.header().to_string();
-                prepare_tcp_send_layout();
+                prepare_tcp_message_copy(request.header(), body);
             } else {
-                if (!request.header().is_chunked()) {
-                    ensure_content_length(request.header().header_pairs(), request.body_str().size());
-                }
-                prepare_ssl_send_layout(request.header().to_string(), request.body_str());
+                prepare_ssl_message(request.header(), body);
             }
         }
 
@@ -388,21 +380,23 @@ public:
      * @note 启动新发送时，待发送数据会在返回异步操作前保存到 writer，不持有 request 引用
      */
     auto send_request(HttpRequest&& request) {
-        if constexpr (is_tcp_socket_v<SocketType>) {
-            if (m_remaining_bytes == 0) {
-                m_body_buffer = request.get_body_str();
-
-                if (!request.header().is_chunked()) {
-                    ensure_content_length(request.header().header_pairs(), m_body_buffer.size());
-                }
-
-                m_buffer = request.header().to_string();
-                prepare_tcp_send_layout();
+        if (m_remaining_bytes == 0) {
+            const size_t body_size = request.body_str().size();
+            if (!request.header().is_chunked()) {
+                ensure_content_length(request.header().header_pairs(), body_size);
             }
 
+            if constexpr (is_tcp_socket_v<SocketType>) {
+                prepare_tcp_message_move(request.header(), request.get_body_str());
+            } else {
+                prepare_ssl_message(request.header(), request.body_str());
+            }
+        }
+
+        if constexpr (is_tcp_socket_v<SocketType>) {
             return with_configured_timeout(make_writev_awaitable());
         } else {
-            return send_request(request);
+            return with_configured_timeout(make_send_awaitable());
         }
     }
 
@@ -416,7 +410,9 @@ public:
     auto send_header(HttpResponseHeader& header) {
         if (m_remaining_bytes == 0) {
             log_response_status(header.code());
-            m_buffer = header.to_string();
+            clear_external_buffer();
+            m_buffer.clear();
+            header.append_to(m_buffer);
             m_remaining_bytes = m_buffer.size();
         }
 
@@ -442,7 +438,9 @@ public:
      */
     auto send_header(HttpRequestHeader& header) {
         if (m_remaining_bytes == 0) {
-            m_buffer = header.to_string();
+            clear_external_buffer();
+            m_buffer.clear();
+            header.append_to(m_buffer);
             m_remaining_bytes = m_buffer.size();
         }
 
@@ -601,34 +599,67 @@ private:
     }
 
     static void ensure_content_length(HeaderPair& headers, size_t size) {
+        char buf[24];
+        const auto [end, ec] = std::to_chars(buf, buf + sizeof(buf), size);
         const HttpErrorCode result = headers.add_header_pair_if_not_exist(
             "Content-Length",
-            std::to_string(size));
+            ec == std::errc{} ? std::string(buf, static_cast<size_t>(end - buf)) : std::to_string(size));
         if (result != kNoError && result != kHeaderPairExist) {
             HTTP_LOG_WARN("[writer] [content-length-header-fail]", "code={}", static_cast<int>(result));
         }
     }
 
-    void prepare_tcp_send_layout() {
-        const size_t total_size = m_buffer.size() + m_body_buffer.size();
+    template <typename HeaderType>
+    void prepare_tcp_message_copy(const HeaderType& header, std::string_view body) {
+        clear_external_buffer();
+        m_buffer.clear();
+        header.append_to(m_buffer);
+        const size_t total_size = m_buffer.size() + body.size();
         const size_t coalesce_threshold = m_setting.get_writev_coalesce_threshold();
-
         if (coalesce_threshold > 0 && total_size <= coalesce_threshold) {
-            if (!m_body_buffer.empty()) {
-                std::string& appended = m_buffer.append(m_body_buffer);
-                if (&appended != &m_buffer) {
-                    HTTP_LOG_WARN("[writer] [tcp-coalesce-append-unexpected]", "body_size={}", m_body_buffer.size());
+            if (!body.empty()) {
+                if (m_buffer.capacity() < total_size) {
+                    m_buffer.reserve(total_size);
                 }
-                m_body_buffer.clear();
+                m_buffer.append(body.data(), body.size());
             }
+            m_body_buffer.clear();
             std::array<iovec, 2> iovecs{};
-            size_t iov_count = 0;
-            iovecs[iov_count++] = {const_cast<char*>(m_buffer.data()), m_buffer.size()};
-            m_writev_cursor.reset(iovecs, iov_count);
+            iovecs[0] = {const_cast<char*>(m_buffer.data()), m_buffer.size()};
+            m_writev_cursor.reset(iovecs, 1);
             m_remaining_bytes = m_writev_cursor.remaining_bytes();
             return;
         }
+        m_body_buffer.assign(body.data(), body.size());
+        set_two_segment_writev_cursor();
+    }
 
+    template <typename HeaderType>
+    void prepare_tcp_message_move(const HeaderType& header, std::string&& body) {
+        clear_external_buffer();
+        m_buffer.clear();
+        header.append_to(m_buffer);
+        const size_t total_size = m_buffer.size() + body.size();
+        const size_t coalesce_threshold = m_setting.get_writev_coalesce_threshold();
+        if (coalesce_threshold > 0 && total_size <= coalesce_threshold) {
+            if (!body.empty()) {
+                if (m_buffer.capacity() < total_size) {
+                    m_buffer.reserve(total_size);
+                }
+                m_buffer.append(body.data(), body.size());
+            }
+            m_body_buffer.clear();
+            std::array<iovec, 2> iovecs{};
+            iovecs[0] = {const_cast<char*>(m_buffer.data()), m_buffer.size()};
+            m_writev_cursor.reset(iovecs, 1);
+            m_remaining_bytes = m_writev_cursor.remaining_bytes();
+            return;
+        }
+        m_body_buffer = std::move(body);
+        set_two_segment_writev_cursor();
+    }
+
+    void set_two_segment_writev_cursor() {
         std::array<iovec, 2> iovecs{};
         size_t iov_count = 0;
         iovecs[iov_count++] = {const_cast<char*>(m_buffer.data()), m_buffer.size()};
@@ -639,19 +670,17 @@ private:
         m_remaining_bytes = m_writev_cursor.remaining_bytes();
     }
 
-    void prepare_ssl_send_layout(std::string header, std::string_view body) {
+    template <typename HeaderType>
+    void prepare_ssl_message(const HeaderType& header, std::string_view body) {
         clear_external_buffer();
         m_buffer.clear();
-        m_buffer.reserve(header.size() + body.size());
-        std::string& header_appended = m_buffer.append(header);
-        if (&header_appended != &m_buffer) {
-            HTTP_LOG_WARN("[writer] [ssl-header-append-unexpected]", "header_size={}", header.size());
-        }
+        header.append_to(m_buffer);
         if (!body.empty()) {
-            std::string& body_appended = m_buffer.append(body.data(), body.size());
-            if (&body_appended != &m_buffer) {
-                HTTP_LOG_WARN("[writer] [ssl-body-append-unexpected]", "body_size={}", body.size());
+            const size_t total_size = m_buffer.size() + body.size();
+            if (m_buffer.capacity() < total_size) {
+                m_buffer.reserve(total_size);
             }
+            m_buffer.append(body.data(), body.size());
         }
         m_remaining_bytes = m_buffer.size();
         ++m_fast_path_counters.ssl_coalesced_layout_hits;
