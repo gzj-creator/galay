@@ -17,7 +17,7 @@ uint16_t UdpView::length() const noexcept { return static_cast<uint16_t>(m_bytes
 /// @brief 跳过固定的 8 字节头并借用剩余数据。
 std::span<const std::byte> UdpView::payload() const noexcept { return m_bytes.subspan(kHeaderLength); }
 
-/// @brief 要求长度字段恰好覆盖整个数据报，对非零校验和按需结合 IPv4 伪首部验证。
+/// @brief 校验 UDP 长度（允许 RFC 1122 §4.1.3.6 规定的尾部填充字节），对非零校验和按需结合 IPv4 伪首部验证。
 std::expected<UdpView, net::ParseError>
 parse_udp(std::span<const std::byte> datagram, std::span<const uint8_t, 4> source_address,
           std::span<const uint8_t, 4> destination_address, bool skip_checksum) noexcept {
@@ -25,15 +25,16 @@ parse_udp(std::span<const std::byte> datagram, std::span<const uint8_t, 4> sourc
         return std::unexpected(net::ParseError{net::ParseErrorCode::kTruncated, static_cast<uint32_t>(datagram.size())});
     }
     const auto length = net::read_be16(datagram, 4);
-    if (length != datagram.size()) {
+    if (length < UdpView::kHeaderLength || length > datagram.size()) {
         return std::unexpected(net::ParseError{net::ParseErrorCode::kBadUdpLength, length});
     }
-    if (!skip_checksum && net::read_be16(datagram, 6) != 0 &&
-        net::internet_checksum(datagram, net::pseudo_header_sum(std::as_bytes(source_address),
+    const auto trimmed = datagram.first(length);
+    if (!skip_checksum && net::read_be16(trimmed, 6) != 0 &&
+        net::internet_checksum(trimmed, net::pseudo_header_sum(std::as_bytes(source_address),
             std::as_bytes(destination_address), net::kIpProtocolUdp, length)) != 0) {
         return std::unexpected(net::ParseError{net::ParseErrorCode::kBadChecksum, 6});
     }
-    return UdpView{datagram};
+    return UdpView{trimmed};
 }
 
 /// @brief 从目标范围得出长度，只写 UDP 头，并填入软件校验和或卸载所需的伪首部和。

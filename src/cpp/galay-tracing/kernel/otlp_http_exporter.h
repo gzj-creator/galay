@@ -48,6 +48,8 @@ struct OtlpHttpExporterConfig {
     std::vector<OtlpHttpHeader> headers;         ///< 自定义 HTTP 请求头
     std::vector<SpanAttribute> resource_attributes; ///< 资源属性列表
     InstrumentationScopeConfig scope;            ///< 仪表作用域配置
+    std::string tls_ca_path;                     ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
+    bool tls_verify_peer{true};                  ///< HTTPS 端点是否校验服务端证书
 };
 
 /**
@@ -83,6 +85,8 @@ using OtlpHttpTransport = std::function<OtlpHttpResponse(OtlpHttpRequest request
 struct GalayHttpOtlpTransportConfig {
     std::size_t io_scheduler_count{1};     ///< IO 调度器数量
     bool reject_on_runtime_thread{true};   ///< 是否拒绝在调度器线程上调用
+    std::string tls_ca_path;               ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
+    bool tls_verify_peer{true};            ///< HTTPS 端点是否校验服务端证书
 };
 
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)

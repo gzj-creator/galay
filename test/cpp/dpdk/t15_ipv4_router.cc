@@ -100,7 +100,7 @@ int main() {
         CHECK(net::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
         if (variant == 0) { net::write_be16(frame, 16, 60); }
         if (variant == 2) { frame[42] = std::byte{1}; }
-        if (variant == 3) { net::write_be16(frame, 38, 8); }
+        if (variant == 3) { net::write_be16(frame, 38, 7); }
         if (variant == 4) { frame[0] = std::byte{0xff}; }
         CHECK(peer->send(std::move(*malformed)));
     }

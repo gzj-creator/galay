@@ -18,10 +18,19 @@ int main() {
     CHECK(udp::parse_udp(packet, source, source, false).error().code() == net::ParseErrorCode::kBadChecksum);
     net::write_be16(packet, 6, 0);
     CHECK(udp::parse_udp(packet, source, source, false).has_value());
-    for (const uint16_t bad_length : {7, 10, 12}) {
+    for (const uint16_t bad_length : {7, 12}) {
         net::write_be16(packet, 4, bad_length);
         const auto bad = udp::parse_udp(packet, source, destination, true);
         CHECK(!bad && bad.error().code() == net::ParseErrorCode::kBadUdpLength);
     }
+    // RFC 1122 §4.1.3.6: UDP length may be smaller than enclosing IP payload (trailing padding).
+    std::array<std::byte, 11> padded{};
+    padded[9] = std::byte{0x42};
+    padded[10] = std::byte{0xee};
+    CHECK(udp::write_udp(std::span<std::byte>(padded).first(10), {0x1234, 0x5678},
+                         source, destination, false) == 10);
+    const auto trimmed = udp::parse_udp(padded, source, destination, false);
+    CHECK(trimmed && trimmed->length() == 10 && trimmed->payload().size() == 2 &&
+          trimmed->payload().back() == std::byte{0x42});
     return 0;
 }

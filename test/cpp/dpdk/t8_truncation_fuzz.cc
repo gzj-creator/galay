@@ -44,7 +44,7 @@ int main() {
         const auto l3 = net::parse_ipv4(bytes, true);
         CHECK(!l3 || l3->payload().size() + l3->header_length() <= bytes.size());
         const auto udp = udp::parse_udp(bytes, ip.source, ip.destination, true);
-        CHECK(!udp || udp->payload().size() + 8 == bytes.size());
+        CHECK(!udp || (udp->length() == udp->payload().size() + 8 && udp->length() <= bytes.size()));
         const auto segment = tcp::parse_tcp(bytes, ip.source, ip.destination, true);
         if (segment) {
             CHECK(segment->payload().size() + segment->header_length() == bytes.size());

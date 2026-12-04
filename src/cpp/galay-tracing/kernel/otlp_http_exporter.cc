@@ -420,13 +420,21 @@ public:
     void shutdown() noexcept {
         std::lock_guard lock(m_mutex);
         m_stopped = true;
-        if (m_client && m_runtime) {
+        const bool has_client = static_cast<bool>(m_client)
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            || static_cast<bool>(m_https_client)
+#endif
+            ;
+        if (has_client && m_runtime) {
             auto join = m_runtime->spawn_io(close_persistent_client());
             if (join) {
                 (void)join->join(); // 停止阶段尽力排空底层 socket 关闭
             }
         }
         m_client.reset();
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        m_https_client.reset();
+#endif
         m_connected_origin.clear();
         if (m_runtime) {
             m_runtime->stop();
@@ -482,10 +490,26 @@ private:
     galay::kernel::Task<void> close_persistent_client() {
         if (m_client) {
             auto client = std::move(m_client);
-            m_connected_origin.clear();
             (void)co_await client->close(); // 允许对端已先行关闭的幂等清理
         }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if (m_https_client) {
+            auto https_client = std::move(m_https_client);
+            (void)co_await https_client->close(); // 允许对端已先行关闭的幂等清理
+        }
+#endif
+        m_connected_origin.clear();
         co_return;
+    }
+
+    static OtlpHttpResponse decode_http_response(
+        galay::http::HttpResponse response,
+        bool caller_requested_close,
+        bool& should_close) {
+        auto body = response.get_body_str();
+        const int status_code = static_cast<int>(response.header().code());
+        should_close = caller_requested_close || response.header().is_connection_close();
+        return OtlpHttpResponse{.status_code = status_code, .body = std::move(body)};
     }
 
     galay::kernel::Task<OtlpHttpResponse> send_on_runtime(OtlpHttpRequest request) {
@@ -494,9 +518,11 @@ private:
         if (!parsed.has_value()) {
             co_return OtlpHttpResponse{.status_code = 0, .error = "invalid OTLP HTTP endpoint"};
         }
+#ifndef GALAY_SSL_FEATURE_ENABLED
         if (parsed->is_secure) {
-            co_return OtlpHttpResponse{.status_code = 0, .error = "https OTLP endpoints require a TLS transport"};
+            co_return OtlpHttpResponse{.status_code = 0, .error = "https OTLP endpoints require TLS support"};
         }
+#endif
 
         std::string content_type = "application/json";
         std::map<std::string, std::string> headers;
@@ -528,21 +554,112 @@ private:
             }
         }
 
-        const std::string origin = parsed->host + ":" + std::to_string(parsed->port);
-        if (m_client && m_connected_origin != origin) {
+        const std::string origin = std::string(parsed->is_secure ? "https://" : "http://") +
+            parsed->host + ":" + std::to_string(parsed->port);
+        if (!m_connected_origin.empty() && m_connected_origin != origin) {
             co_await close_persistent_client();
         }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        if (parsed->is_secure) {
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                const bool reused_existing = (m_https_client != nullptr);
+                if (!m_https_client) {
+                    auto builder = galay::http::HttpsClientBuilder()
+                        .verify_peer(m_config.tls_verify_peer);
+                    if (!m_config.tls_ca_path.empty()) {
+                        builder.ca_path(m_config.tls_ca_path);
+                    }
+                    auto fresh_client = std::make_unique<galay::http::HttpsClient>(builder.build());
+                    auto connect_task = co_await fresh_client->connect(endpoint);
+                    if (!connect_task) {
+                        co_return OtlpHttpResponse{
+                            .status_code = 0,
+                            .error = std::string(connect_task.error().message()),
+                        };
+                    }
+                    if (!connect_task.value()) {
+                        co_return OtlpHttpResponse{
+                            .status_code = 0,
+                            .error = std::string(connect_task.value().error().message()),
+                        };
+                    }
+                    auto handshake_task = co_await fresh_client->handshake();
+                    if (!handshake_task) {
+                        (void)co_await fresh_client->close(); // 握手异常时清理底层连接
+                        co_return OtlpHttpResponse{
+                            .status_code = 0,
+                            .error = std::string(handshake_task.error().message()),
+                        };
+                    }
+                    if (!handshake_task.value()) {
+                        (void)co_await fresh_client->close(); // 握手失败时清理底层连接
+                        co_return OtlpHttpResponse{
+                            .status_code = 0,
+                            .error = handshake_task.value().error().message(),
+                        };
+                    }
+                    m_https_client = std::move(fresh_client);
+                    m_connected_origin = origin;
+                }
+
+                auto session_result = m_https_client->get_session();
+                if (!session_result) {
+                    co_await close_persistent_client();
+                    if (reused_existing && attempt == 0) {
+                        continue;
+                    }
+                    co_return OtlpHttpResponse{
+                        .status_code = 0,
+                        .error = std::string(session_result.error().message()),
+                    };
+                }
+
+                std::string body_payload = (attempt == 0 && reused_existing)
+                    ? request.body
+                    : std::move(request.body);
+                auto result = co_await session_result.value()->post(
+                    parsed->path, std::move(body_payload), content_type, headers)
+                    .timeout(request.timeout);
+                if (!result || !result.value().has_value()) {
+                    const std::string err_msg = !result
+                        ? std::string(result.error().message())
+                        : std::string("incomplete OTLP HTTPS response");
+                    co_await close_persistent_client();
+                    if (reused_existing && attempt == 0) {
+                        continue;
+                    }
+                    co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
+                }
+
+                bool should_close = false;
+                auto out = decode_http_response(
+                    std::move(result.value().value()), caller_requested_close, should_close);
+                if (should_close) {
+                    co_await close_persistent_client();
+                }
+                co_return out;
+            }
+            co_return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTPS transport retry exhausted"};
+        }
+#endif
 
         for (int attempt = 0; attempt < 2; ++attempt) {
             const bool reused_existing = (m_client != nullptr);
             if (!m_client) {
                 auto fresh_client = std::make_unique<galay::http::HttpClient>(
                     galay::http::HttpClientBuilder().build());
-                auto connect_result = co_await fresh_client->connect(endpoint);
-                if (!connect_result) {
+                auto connect_task = co_await fresh_client->connect(endpoint);
+                if (!connect_task) {
                     co_return OtlpHttpResponse{
                         .status_code = 0,
-                        .error = std::string(connect_result.error().message()),
+                        .error = std::string(connect_task.error().message()),
+                    };
+                }
+                if (!connect_task.value()) {
+                    co_return OtlpHttpResponse{
+                        .status_code = 0,
+                        .error = std::string(connect_task.value().error().message()),
                     };
                 }
                 m_client = std::move(fresh_client);
@@ -578,13 +695,13 @@ private:
                 co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
             }
 
-            auto response = std::move(result.value().value());
-            auto body = response.get_body_str();
-            const int status_code = static_cast<int>(response.header().code());
-            if (caller_requested_close || response.header().is_connection_close()) {
+            bool should_close = false;
+            auto out = decode_http_response(
+                std::move(result.value().value()), caller_requested_close, should_close);
+            if (should_close) {
                 co_await close_persistent_client();
             }
-            co_return OtlpHttpResponse{.status_code = status_code, .body = std::move(body)};
+            co_return out;
         }
 
         co_return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport retry exhausted"};
@@ -594,6 +711,9 @@ private:
     std::mutex m_mutex;
     std::unique_ptr<galay::kernel::Runtime> m_runtime;
     std::unique_ptr<galay::http::HttpClient> m_client;
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    std::unique_ptr<galay::http::HttpsClient> m_https_client;
+#endif
     std::string m_connected_origin;
     bool m_stopped{false};
 };
@@ -614,7 +734,10 @@ OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config)
     : m_config(std::move(config)),
       m_headers(make_headers(m_config)) {
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
-    auto state = std::make_shared<GalayHttpTransportState>(GalayHttpOtlpTransportConfig{});
+    GalayHttpOtlpTransportConfig transport_config;
+    transport_config.tls_ca_path = m_config.tls_ca_path;
+    transport_config.tls_verify_peer = m_config.tls_verify_peer;
+    auto state = std::make_shared<GalayHttpTransportState>(std::move(transport_config));
     m_transport = [state](OtlpHttpRequest request) {
         return state->send(std::move(request));
     };
