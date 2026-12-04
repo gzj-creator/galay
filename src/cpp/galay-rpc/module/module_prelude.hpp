@@ -249,9 +249,6 @@
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
-#if __has_include(<condition_variable>)
-#include <condition_variable>
-#endif
 #if __has_include(<coroutine>)
 #include <coroutine>
 #endif
@@ -308,6 +305,9 @@
 #if defined(_MSC_VER) && __has_include(<intrin.h>)
 #include <intrin.h>
 #endif
+#if __has_include(<iterator>)
+#include <iterator>
+#endif
 // <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
 #if __has_include(<libaio.h>)
 #include <libaio.h>
@@ -349,11 +349,11 @@
 #if __has_include(<sched.h>)
 #include <sched.h>
 #endif
+#if __has_include(<semaphore>)
+#include <semaphore>
+#endif
 #if __has_include(<span>)
 #include <span>
-#endif
-#if __has_include(<sstream>)
-#include <sstream>
 #endif
 #if __has_include(<string>)
 #include <string>

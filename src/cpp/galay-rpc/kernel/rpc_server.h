@@ -34,9 +34,11 @@
 #include "../utils/runtime_compat.h"
 #include "../../galay-kernel/core/runtime.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
 #include <array>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <string_view>
 #include <atomic>
@@ -64,6 +66,7 @@ struct RpcServerConfig {
     size_t parallel_scheduler_count = 0; ///< 计算调度器数量，0表示自动
     RuntimeAffinityConfig affinity;     ///< 绑核配置
     size_t ring_buffer_size = kDefaultRpcRingBufferSize;  ///< RingBuffer大小
+    size_t max_in_flight_per_connection = 64;             ///< 单连接最大并发在途请求数（>=1）
     RpcServerInterceptor interceptor = allow_all_rpc_interceptor();  ///< 请求前置拦截器
 };
 
@@ -132,6 +135,10 @@ public:
     /// @param value 待设置或处理的值
     /// @return 当前对象引用
     RpcServerBuilder& ring_buffer_size(size_t value)                       { m_config.ring_buffer_size = value; return *this; }
+    /// @brief 设置单连接最大并发在途请求数
+    /// @param value 最大并发数（传 0 自动归一为 1）
+    /// @return 当前对象引用
+    RpcServerBuilder& max_in_flight_per_connection(size_t value)           { m_config.max_in_flight_per_connection = value > 0 ? value : 1; return *this; }
     /// @brief 设置请求前置拦截器
     /// @param value 待设置或处理的值
     /// @return 当前对象引用
@@ -521,7 +528,7 @@ private:
             auto* scheduler = pinned_scheduler != nullptr
                 ? pinned_scheduler
                 : m_runtime.get_next_io_scheduler();
-            if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
+            if (!schedule_task(scheduler, handle_connection(accept_result.value(), scheduler))) {
                 m_last_error = RpcError(RpcErrorCode::kInternalError, "Failed to schedule connection handler");
                 RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
                 GHandle accepted = accept_result.value();
@@ -546,12 +553,151 @@ private:
         co_return;
     }
 
+    struct InFlightSlot {
+        std::vector<char> body_storage;
+        RpcRequest request;
+        RpcResponse response;
+    };
+
+    struct ConnPipelineState {
+        RpcServer* server = nullptr;
+        RpcConn* conn = nullptr;
+        Scheduler* scheduler = nullptr;
+        std::vector<char> write_buf;
+        std::vector<char> sending_buf;
+        std::vector<std::unique_ptr<InFlightSlot>> free_slots;
+        AsyncWaiter<void>* capacity_waiter = nullptr;
+        AsyncWaiter<void>* drained_waiter = nullptr;
+        AsyncWaiter<void>* write_idle_waiter = nullptr;
+        size_t in_flight = 0;
+        bool reading_batch = false;
+        bool write_in_progress = false;
+        bool conn_failed = false;
+
+        std::unique_ptr<InFlightSlot> acquire_slot() {
+            if (!free_slots.empty()) {
+                auto slot = std::move(free_slots.back());
+                free_slots.pop_back();
+                return slot;
+            }
+            return std::make_unique<InFlightSlot>();
+        }
+
+        void recycle_slot(std::unique_ptr<InFlightSlot> slot) {
+            if (free_slots.size() < 64) {
+                free_slots.push_back(std::move(slot));
+            }
+        }
+    };
+
+    void abort_connection_socket(ConnPipelineState& state) noexcept {
+        const int fd = state.conn->socket().handle().fd;
+        if (fd >= 0) {
+            int rc = 0;
+            do {
+                rc = ::shutdown(fd, SHUT_RDWR);
+            } while (rc < 0 && errno == EINTR);
+            (void)rc; // 连接异常清理时忽略已断开错误
+        }
+    }
+
+    Task<void> flush_pipeline_writes(ConnPipelineState* state) {
+        if (state->write_in_progress || state->conn_failed || state->write_buf.empty()) {
+            co_return;
+        }
+        state->write_in_progress = true;
+
+        while (!state->write_buf.empty() && !state->conn_failed) {
+            state->sending_buf.clear();
+            std::swap(state->write_buf, state->sending_buf);
+
+            size_t sent = 0;
+            while (sent < state->sending_buf.size()) {
+                auto sr = co_await state->conn->socket().send(
+                    state->sending_buf.data() + sent,
+                    state->sending_buf.size() - sent);
+                if (!sr.has_value() || sr.value() == 0) {
+                    m_last_error = sr.has_value()
+                        ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
+                        : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
+                    RPC_LOG_WARN("[server] [send] [fail]",
+                                 "code={} error={}",
+                                 static_cast<int>(m_last_error->code()),
+                                 m_last_error->message());
+                    state->sending_buf.clear();
+                    state->write_buf.clear();
+                    state->conn_failed = true;
+                    abort_connection_socket(*state);
+                    break;
+                }
+                sent += sr.value();
+            }
+            state->sending_buf.clear();
+        }
+
+        state->write_in_progress = false;
+        if (state->write_idle_waiter != nullptr) {
+            auto* waiter = state->write_idle_waiter;
+            state->write_idle_waiter = nullptr;
+            (void)waiter->notify();
+        }
+        co_return;
+    }
+
+    Task<void> execute_inflight_request(ConnPipelineState* state,
+                                        std::unique_ptr<InFlightSlot> slot,
+                                        RpcMethodHandler* handler) {
+        if (handler != nullptr) {
+            RpcContext ctx(slot->request, slot->response);
+            co_await (*handler)(ctx);
+        }
+
+        if (!state->conn_failed) {
+            auto appended = slot->response.append_serialized(state->write_buf);
+            if (!appended.has_value()) {
+                m_last_error = appended.error();
+                state->conn_failed = true;
+                abort_connection_socket(*state);
+            }
+        }
+
+        state->recycle_slot(std::move(slot));
+        --state->in_flight;
+
+        if (state->capacity_waiter != nullptr) {
+            auto* waiter = state->capacity_waiter;
+            state->capacity_waiter = nullptr;
+            (void)waiter->notify();
+        }
+        if (state->in_flight == 0 && state->drained_waiter != nullptr) {
+            auto* waiter = state->drained_waiter;
+            state->drained_waiter = nullptr;
+            (void)waiter->notify();
+        }
+
+        if (!state->reading_batch &&
+            !state->conn_failed &&
+            !state->write_in_progress &&
+            !state->write_buf.empty() &&
+            state->scheduler != nullptr) {
+            if (!schedule_task_immediately(state->scheduler, flush_pipeline_writes(state))) {
+                state->conn_failed = true;
+                abort_connection_socket(*state);
+            }
+        }
+        co_return;
+    }
+
     /**
      * @brief 处理连接
      * @param handle 句柄
+     * @param scheduler 连接所属 IO 调度器
      * @return 执行该操作的协程任务，完成后无结果值
      */
-    Task<void> handle_connection(GHandle handle) {
+    Task<void> handle_connection(GHandle handle, Scheduler* scheduler = nullptr) {
+        if (scheduler == nullptr) {
+            scheduler = galay::kernel::detail::current_scheduler();
+        }
         RpcConn conn(handle, RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
         if (m_config.tcp_no_delay) {
             auto nodelay_result = conn.socket().option().handle_tcp_no_delay();
@@ -570,20 +716,44 @@ private:
         size_t route_cache_cursor = 0;
         RouteCacheEntry* last_hit = nullptr;
 
-        RpcRequest request;
-        RpcResponse response;
-        std::vector<char> body_scratch;
-        std::vector<char> write_buf;
-        write_buf.reserve(4096);
+        ConnPipelineState state;
+        state.server = this;
+        state.conn = &conn;
+        state.scheduler = scheduler;
+        state.write_buf.reserve(4096);
+        state.sending_buf.reserve(4096);
 
         static constexpr size_t kWriteFlushThreshold = 64 * 1024;
+        const size_t max_in_flight = std::max<size_t>(1, m_config.max_in_flight_per_connection);
 
         auto& rb = conn.ring_buffer();
-        bool conn_failed = false;
 
-        while (m_running.load(std::memory_order_acquire) && !conn_failed) {
-            // 批量排空 RingBuffer 中所有已就绪的完整帧，并将流水线响应合并写入 write_buf。
-            while (m_running.load(std::memory_order_acquire)) {
+        while (m_running.load(std::memory_order_acquire) && !state.conn_failed) {
+            state.reading_batch = true;
+            // 批量排空 RingBuffer 中所有已就绪的完整帧，支持单连接并发挂起与乱序回包。
+            while (m_running.load(std::memory_order_acquire) && !state.conn_failed) {
+                while (state.in_flight >= max_in_flight &&
+                       !state.conn_failed &&
+                       m_running.load(std::memory_order_acquire)) {
+                    state.reading_batch = false;
+                    if (!state.write_buf.empty() && !state.write_in_progress) {
+                        co_await flush_pipeline_writes(&state);
+                        if (state.conn_failed || state.in_flight < max_in_flight) {
+                            state.reading_batch = true;
+                            break;
+                        }
+                    }
+                    AsyncWaiter<void> waiter;
+                    state.capacity_waiter = &waiter;
+                    auto wait_res = co_await waiter.wait();
+                    (void)wait_res; // 容量信号等待器仅做唤醒同步
+                    state.capacity_waiter = nullptr;
+                    state.reading_batch = true;
+                }
+                if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+                    break;
+                }
+
                 const size_t readable = rb.readable();
                 if (readable < RPC_HEADER_SIZE) {
                     break;
@@ -605,107 +775,81 @@ private:
                 RpcHeader header;
                 if (!header.deserialize(header_ptr)) {
                     m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Invalid header");
-                    conn_failed = true;
+                    state.conn_failed = true;
                     break;
                 }
 
                 if (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT)) {
                     rb.consume(RPC_HEADER_SIZE);
-                    const size_t base = write_buf.size();
-                    write_buf.resize(base + RPC_HEADER_SIZE);
+                    const size_t base = state.write_buf.size();
+                    state.write_buf.resize(base + RPC_HEADER_SIZE);
                     RpcHeader hb_reply;
                     hb_reply.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
                     hb_reply.m_request_id = header.m_request_id;
                     hb_reply.m_body_length = 0;
-                    hb_reply.serialize(write_buf.data() + base);
-                    if (write_buf.size() >= kWriteFlushThreshold) {
-                        size_t sent = 0;
-                        while (sent < write_buf.size()) {
-                            auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
-                            if (!sr.has_value() || sr.value() == 0) {
-                                m_last_error = sr.has_value()
-                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
-                                    : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
-                                write_buf.clear();
-                                conn_failed = true;
-                                break;
-                            }
-                            sent += sr.value();
-                        }
-                        write_buf.clear();
-                        if (conn_failed) {
-                            break;
-                        }
+                    hb_reply.serialize(state.write_buf.data() + base);
+                    if (state.write_buf.size() >= kWriteFlushThreshold && !state.write_in_progress) {
+                        state.reading_batch = false;
+                        co_await flush_pipeline_writes(&state);
+                        state.reading_batch = true;
                     }
                     continue;
                 }
 
                 if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
                     m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Unexpected RPC message type");
-                    conn_failed = true;
+                    state.conn_failed = true;
                     break;
                 }
 
                 if (header.m_body_length > RPC_MAX_BODY_SIZE) {
                     m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Message too large");
-                    conn_failed = true;
+                    state.conn_failed = true;
                     break;
                 }
                 if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
                     m_last_error = RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits");
-                    conn_failed = true;
+                    state.conn_failed = true;
                     break;
                 }
 
                 const size_t frame_size = RPC_HEADER_SIZE + header.m_body_length;
                 const bool has_metadata = (header.m_reserved & RPC_RESERVED_METADATA) != 0;
-                request.request_id(header.m_request_id);
-                request.call_mode(rpc_decode_call_mode(header.m_flags));
-                request.end_of_stream(rpc_is_end_stream(header.m_flags));
 
-                size_t deferred_rb_consume = 0;
+                if (readable < frame_size && frame_size <= rb.capacity()) {
+                    // 帧不完整，等待下一次 readv。
+                    break;
+                }
+
+                auto slot = state.acquire_slot();
+                slot->request.request_id(header.m_request_id);
+                slot->request.call_mode(rpc_decode_call_mode(header.m_flags));
+                slot->request.end_of_stream(rpc_is_end_stream(header.m_flags));
+
                 if (readable >= frame_size) {
-                    bool parsed = false;
-                    if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
-                        const auto* base = static_cast<const char*>(read_iovecs[0].iov_base);
-                        parsed = request.deserialize_body_view(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata);
-                    } else {
-                        body_scratch.resize(header.m_body_length);
-                        if (header.m_body_length > 0) {
-                            detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, body_scratch.data(), header.m_body_length);
+                    slot->body_storage.resize(header.m_body_length);
+                    if (header.m_body_length > 0) {
+                        if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
+                            const auto* base = static_cast<const char*>(read_iovecs[0].iov_base);
+                            std::memcpy(slot->body_storage.data(), base + RPC_HEADER_SIZE, header.m_body_length);
+                        } else {
+                            detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, slot->body_storage.data(), header.m_body_length);
                         }
-                        parsed = request.deserialize_body_view(body_scratch.data(), header.m_body_length, has_metadata);
                     }
-                    if (!parsed) {
-                        rb.consume(frame_size);
-                        m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
-                        conn_failed = true;
-                        break;
-                    }
-                    deferred_rb_consume = frame_size;
-                } else if (frame_size > rb.capacity()) {
-                    // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 body_scratch。
-                    if (!write_buf.empty()) {
-                        size_t sent = 0;
-                        while (sent < write_buf.size()) {
-                            auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
-                            if (!sr.has_value() || sr.value() == 0) {
-                                m_last_error = sr.has_value()
-                                    ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
-                                    : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
-                                write_buf.clear();
-                                conn_failed = true;
-                                break;
-                            }
-                            sent += sr.value();
-                        }
-                        write_buf.clear();
-                        if (conn_failed) {
+                    rb.consume(frame_size);
+                } else {
+                    // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 slot->body_storage。
+                    if (!state.write_buf.empty() && !state.write_in_progress) {
+                        state.reading_batch = false;
+                        co_await flush_pipeline_writes(&state);
+                        state.reading_batch = true;
+                        if (state.conn_failed) {
+                            state.recycle_slot(std::move(slot));
                             break;
                         }
                     }
                     rb.consume(RPC_HEADER_SIZE);
-                    body_scratch.resize(header.m_body_length);
+                    slot->body_storage.resize(header.m_body_length);
                     size_t filled = 0;
                     const size_t avail = std::min(static_cast<size_t>(header.m_body_length), rb.readable());
                     if (avail > 0) {
@@ -714,67 +858,71 @@ private:
                         detail::copy_from_iovecs(
                             std::span<const struct iovec>(rem_iovs.data(), rem_cnt),
                             0,
-                            body_scratch.data(),
+                            slot->body_storage.data(),
                             avail);
                         rb.consume(avail);
                         filled = avail;
                     }
+                    state.reading_batch = false;
                     while (filled < header.m_body_length && m_running.load(std::memory_order_acquire)) {
                         auto r = co_await conn.socket().recv(
-                            body_scratch.data() + filled,
+                            slot->body_storage.data() + filled,
                             header.m_body_length - filled);
                         if (!r.has_value()) {
                             m_last_error = detail::map_rpc_read_error(r.error());
-                            conn_failed = true;
+                            state.conn_failed = true;
                             break;
                         }
                         if (r.value() == 0) {
                             m_last_error = RpcError(RpcErrorCode::kConnectionClosed, "Connection closed");
-                            conn_failed = true;
+                            state.conn_failed = true;
                             break;
                         }
                         filled += r.value();
                     }
-                    if (conn_failed || !m_running.load(std::memory_order_acquire)) {
+                    state.reading_batch = true;
+                    if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+                        state.recycle_slot(std::move(slot));
                         break;
                     }
-                    if (!request.deserialize_body_view(body_scratch.data(), header.m_body_length, has_metadata)) {
-                        m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
-                        conn_failed = true;
-                        break;
-                    }
-                } else {
-                    // 帧不完整，等待下一次 readv。
+                }
+
+                if (!slot->request.deserialize_body_view(
+                        slot->body_storage.data(), header.m_body_length, has_metadata)) {
+                    state.recycle_slot(std::move(slot));
+                    m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
+                    state.conn_failed = true;
                     break;
                 }
 
-                // 复用 response 容量处理本次请求。
-                response.reset(request.request_id(), request.call_mode(), true, RpcErrorCode::kOk);
+                slot->response.reset(
+                    slot->request.request_id(), slot->request.call_mode(), true, RpcErrorCode::kOk);
 
-                auto intercept_result = m_config.interceptor(request);
+                RpcMethodHandler* handler = nullptr;
+                auto intercept_result = m_config.interceptor(slot->request);
                 if (!intercept_result.has_value()) {
-                    response.error_code(intercept_result.error().code());
+                    slot->response.error_code(intercept_result.error().code());
                 } else {
-                    const uint64_t route_hash = build_route_hash(request.service_name(),
-                                                                 request.method_name(),
-                                                                 request.call_mode());
-                    RpcMethodHandler* handler = find_cached_handler(request,
-                                                                    route_hash,
-                                                                    route_cache,
-                                                                    last_hit);
+                    const uint64_t route_hash = build_route_hash(slot->request.service_name(),
+                                                                 slot->request.method_name(),
+                                                                 slot->request.call_mode());
+                    handler = find_cached_handler(slot->request,
+                                                  route_hash,
+                                                  route_cache,
+                                                  last_hit);
                     if (handler == nullptr) {
-                        auto resolve_result = resolve_method_handler(request);
+                        auto resolve_result = resolve_method_handler(slot->request);
                         if (!resolve_result.has_value()) {
-                            response.error_code(resolve_result.error());
+                            slot->response.error_code(resolve_result.error());
                             RPC_LOG_WARN("[server] [route] [not-found]",
                                          "service={} method={} mode={} code={}",
-                                         request.service_name(),
-                                         request.method_name(),
-                                         static_cast<int>(request.call_mode()),
+                                         slot->request.service_name(),
+                                         slot->request.method_name(),
+                                         static_cast<int>(slot->request.call_mode()),
                                          static_cast<int>(resolve_result.error()));
                         } else {
                             handler = resolve_result.value();
-                            update_route_cache(request,
+                            update_route_cache(slot->request,
                                                route_hash,
                                                handler,
                                                route_cache,
@@ -782,70 +930,42 @@ private:
                                                last_hit);
                         }
                     }
+                }
 
-                    if (handler != nullptr) {
-                        RpcContext ctx(request, response);
-                        co_await (*handler)(ctx);
+                if (handler == nullptr) {
+                    auto appended = slot->response.append_serialized(state.write_buf);
+                    state.recycle_slot(std::move(slot));
+                    if (!appended.has_value()) {
+                        m_last_error = appended.error();
+                        state.conn_failed = true;
+                        break;
+                    }
+                } else {
+                    ++state.in_flight;
+                    if (!schedule_task_immediately(
+                            scheduler, execute_inflight_request(&state, std::move(slot), handler))) {
+                        --state.in_flight;
+                        m_last_error = RpcError(RpcErrorCode::kInternalError, "Failed to dispatch RPC handler");
+                        state.conn_failed = true;
+                        break;
                     }
                 }
 
-                if (deferred_rb_consume > 0) {
-                    rb.consume(deferred_rb_consume);
-                }
-
-                auto appended = response.append_serialized(write_buf);
-                if (!appended.has_value()) {
-                    m_last_error = appended.error();
-                    conn_failed = true;
-                    break;
-                }
-
-                if (write_buf.size() >= kWriteFlushThreshold) {
-                    size_t sent = 0;
-                    while (sent < write_buf.size()) {
-                        auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
-                        if (!sr.has_value() || sr.value() == 0) {
-                            m_last_error = sr.has_value()
-                                ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
-                                : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
-                            RPC_LOG_WARN("[server] [send] [fail]",
-                                         "code={} error={}",
-                                         static_cast<int>(m_last_error->code()),
-                                         m_last_error->message());
-                            write_buf.clear();
-                            conn_failed = true;
-                            break;
-                        }
-                        sent += sr.value();
-                    }
-                    write_buf.clear();
-                    if (conn_failed) {
+                if (state.write_buf.size() >= kWriteFlushThreshold && !state.write_in_progress) {
+                    state.reading_batch = false;
+                    co_await flush_pipeline_writes(&state);
+                    state.reading_batch = true;
+                    if (state.conn_failed) {
                         break;
                     }
                 }
             }
+            state.reading_batch = false;
 
-            if (!write_buf.empty()) {
-                size_t sent = 0;
-                while (sent < write_buf.size()) {
-                    auto sr = co_await conn.socket().send(write_buf.data() + sent, write_buf.size() - sent);
-                    if (!sr.has_value() || sr.value() == 0) {
-                        m_last_error = sr.has_value()
-                            ? RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError)
-                            : RpcError::from(sr.error(), RpcErrorCode::kInternalError);
-                        RPC_LOG_WARN("[server] [send] [fail]",
-                                     "code={} error={}",
-                                     static_cast<int>(m_last_error->code()),
-                                     m_last_error->message());
-                        write_buf.clear();
-                        conn_failed = true;
-                        break;
-                    }
-                    sent += sr.value();
-                }
-                write_buf.clear();
+            if (!state.write_buf.empty() && !state.write_in_progress && !state.conn_failed) {
+                co_await flush_pipeline_writes(&state);
             }
-            if (conn_failed || !m_running.load(std::memory_order_acquire)) {
+            if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
                 break;
             }
 
@@ -859,11 +979,13 @@ private:
             auto read_result = co_await conn.socket().readv(
                 std::span<const struct iovec>(write_iovecs.data(), write_iov_count));
             if (!read_result.has_value()) {
-                m_last_error = detail::map_rpc_read_error(read_result.error());
-                RPC_LOG_WARN("[server] [recv] [fail]",
-                             "code={} error={}",
-                             static_cast<int>(m_last_error->code()),
-                             m_last_error->message());
+                if (!state.conn_failed) {
+                    m_last_error = detail::map_rpc_read_error(read_result.error());
+                    RPC_LOG_WARN("[server] [recv] [fail]",
+                                 "code={} error={}",
+                                 static_cast<int>(m_last_error->code()),
+                                 m_last_error->message());
+                }
                 break;
             }
             if (read_result.value() == 0) {
@@ -871,6 +993,25 @@ private:
                 break;
             }
             rb.produce(read_result.value());
+        }
+
+        // 等待连接上所有已派发的在途协程与写出缓冲排空后再关闭连接，杜绝悬垂引用。
+        while (state.in_flight > 0) {
+            AsyncWaiter<void> waiter;
+            state.drained_waiter = &waiter;
+            auto wait_res = co_await waiter.wait();
+            (void)wait_res; // 仅同步等待在途请求清零
+            state.drained_waiter = nullptr;
+        }
+        if (!state.conn_failed && !state.write_buf.empty() && !state.write_in_progress) {
+            co_await flush_pipeline_writes(&state);
+        }
+        while (state.write_in_progress) {
+            AsyncWaiter<void> waiter;
+            state.write_idle_waiter = &waiter;
+            auto wait_res = co_await waiter.wait();
+            (void)wait_res; // 仅同步等待底层写出完成
+            state.write_idle_waiter = nullptr;
         }
 
         auto close_result = co_await conn.close();

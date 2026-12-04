@@ -61,8 +61,8 @@ int main()
 
     auto missing = load_rpc_config(temp_path("missing"));
     if (auto rc = expect(!missing.has_value() &&
-                             missing.error().code == RpcConfigErrorCode::MissingFile,
-                         "missing config did not return MissingFile")) {
+                             missing.error().code == RpcConfigErrorCode::kMissingFile,
+                         "missing config did not return kMissingFile")) {
         return rc;
     }
 
@@ -71,8 +71,8 @@ int main()
     auto malformed = load_rpc_config(malformed_path);
     std::filesystem::remove(malformed_path);
     if (auto rc = expect(!malformed.has_value() &&
-                             malformed.error().code == RpcConfigErrorCode::Malformed,
-                         "malformed config did not return Malformed")) {
+                             malformed.error().code == RpcConfigErrorCode::kMalformed,
+                         "malformed config did not return kMalformed")) {
         return rc;
     }
 
@@ -83,8 +83,8 @@ int main()
     auto invalid = load_rpc_config(invalid_path);
     std::filesystem::remove(invalid_path);
     if (auto rc = expect(!invalid.has_value() &&
-                             invalid.error().code == RpcConfigErrorCode::InvalidValue,
-                         "invalid port did not return InvalidValue")) {
+                             invalid.error().code == RpcConfigErrorCode::kInvalidValue,
+                         "invalid port did not return kInvalidValue")) {
         return rc;
     }
 
@@ -93,12 +93,14 @@ int main()
               "[server]\n"
               "host = \"127.0.0.1\"\n"
               "port = 7000\n"
+              "max_in_flight_per_connection = 128\n"
               "\n"
               "[client]\n"
               "default_timeout_ms = 250\n"
               "\n"
               "[pool]\n"
               "max_connections_per_endpoint = 8\n"
+              "max_in_flight_per_connection = 96\n"
               "\n"
               "[retry]\n"
               "max_attempts = 3\n"
@@ -122,7 +124,10 @@ int main()
     if (auto rc = expect(partial.has_value(), "partial config did not load")) {
         return rc;
     }
-    if (auto rc = expect(partial->server.host == "127.0.0.1" && partial->server.port == 7000,
+    if (auto rc = expect(partial->server.host == "127.0.0.1" &&
+                             partial->server.port == 7000 &&
+                             partial->server.max_in_flight_per_connection == 128 &&
+                             partial->pool.max_in_flight_per_connection == 96,
                          "server partial overrides not applied")) {
         return rc;
     }

@@ -23,6 +23,8 @@ public:
         : RpcService("ConcurrentUnaryService")
     {
         register_method("echo", &ConcurrentUnaryService::echo);
+        register_method("slow", &ConcurrentUnaryService::slow);
+        register_method("fast", &ConcurrentUnaryService::fast);
     }
 
     Task<void> echo(RpcContext& ctx)
@@ -35,11 +37,27 @@ public:
         ctx.set_payload(ctx.request().payload_view());
         co_return;
     }
+
+    Task<void> slow(RpcContext& ctx)
+    {
+        co_await sleep(std::chrono::milliseconds(120));
+        ctx.set_payload(ctx.request().payload_view());
+        co_return;
+    }
+
+    Task<void> fast(RpcContext& ctx)
+    {
+        ctx.set_payload(ctx.request().payload_view());
+        co_return;
+    }
 };
 
 struct SharedState {
     std::atomic<int> completed{0};
     std::atomic<int> failed{0};
+    std::atomic<int> completion_seq{0};
+    std::atomic<int> slow_order{0};
+    std::atomic<int> fast_order{0};
 };
 
 uint16_t loopback_port()
@@ -78,6 +96,22 @@ Task<void> run_one_call(RpcClient* client, int index, SharedState* state)
     co_return;
 }
 
+Task<void> run_named_call(RpcClient* client,
+                          const char* method,
+                          std::string payload,
+                          std::atomic<int>* order_out,
+                          SharedState* state)
+{
+    auto result = co_await client->call("ConcurrentUnaryService", method, payload);
+    const RpcResponse* response = response_ptr(result);
+    if (response == nullptr || !response->is_ok() || !payload_equals(*response, payload)) {
+        state->failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    order_out->store(state->completion_seq.fetch_add(1, std::memory_order_acq_rel) + 1,
+                     std::memory_order_release);
+    co_return;
+}
+
 Task<void> run_concurrent_client(uint16_t port, SharedState* state)
 {
     RpcClient client;
@@ -102,6 +136,25 @@ Task<void> run_concurrent_client(uint16_t port, SharedState* state)
         state->completed.fetch_add(64, std::memory_order_release);
         co_await client.close();
         co_return;
+    }
+
+    // Verify single-connection out-of-order execution: fast call overtakes slow call
+    auto slow_spawned = runtime->spawn_io(run_named_call(&client, "slow", "slow-req", &state->slow_order, state));
+    if (!slow_spawned.has_value()) {
+        state->failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    co_await sleep(std::chrono::milliseconds(5));
+    auto fast_spawned = runtime->spawn_io(run_named_call(&client, "fast", "fast-req", &state->fast_order, state));
+    if (!fast_spawned.has_value()) {
+        state->failed.fetch_add(1, std::memory_order_relaxed);
+    }
+    while (state->slow_order.load(std::memory_order_acquire) == 0 ||
+           state->fast_order.load(std::memory_order_acquire) == 0) {
+        co_await sleep(std::chrono::milliseconds(1));
+    }
+    if (state->fast_order.load(std::memory_order_acquire) >=
+        state->slow_order.load(std::memory_order_acquire)) {
+        state->failed.fetch_add(1, std::memory_order_relaxed);
     }
 
     for (int i = 0; i < 64; ++i) {

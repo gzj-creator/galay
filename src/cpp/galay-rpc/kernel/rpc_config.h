@@ -32,6 +32,7 @@ struct RpcServerRuntimeConfig {
     int backlog = 128;
     size_t io_scheduler_count = 0;
     size_t parallel_scheduler_count = 0;
+    size_t max_in_flight_per_connection = 64;
 };
 
 struct RpcClientRuntimeConfig {
