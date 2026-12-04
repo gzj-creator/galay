@@ -37,6 +37,70 @@ inline bool valid_name(std::string_view name) {
         std::none_of(name.begin(), name.end(), [](unsigned char ch) { return ch < 0x20 || ch == 0x7f; });
 }
 
+inline bool is_valid_source(ParameterSource source) noexcept {
+    return source == ParameterSource::path || source == ParameterSource::query ||
+           source == ParameterSource::header || source == ParameterSource::cookie;
+}
+
+inline bool is_http_tchar(unsigned char ch) noexcept {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+        return true;
+    }
+    switch (ch) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool valid_http_token(std::string_view name) noexcept {
+    return !name.empty() &&
+        std::all_of(name.begin(), name.end(), [](unsigned char ch) { return is_http_tchar(ch); });
+}
+
+inline bool ascii_equals_ignore_case(std::string_view left, std::string_view right) noexcept {
+    if (left.size() != right.size()) return false;
+    for (std::size_t i = 0; i < left.size(); ++i) {
+        const auto a = static_cast<unsigned char>(left[i]);
+        const auto b = static_cast<unsigned char>(right[i]);
+        const auto la = (a >= 'A' && a <= 'Z') ? static_cast<unsigned char>(a + ('a' - 'A')) : a;
+        const auto lb = (b >= 'A' && b <= 'Z') ? static_cast<unsigned char>(b + ('a' - 'A')) : b;
+        if (la != lb) return false;
+    }
+    return true;
+}
+
+inline std::optional<std::string_view> find_cookie_value(std::string_view cookie_header,
+                                                         std::string_view name) noexcept {
+    std::size_t pos = 0;
+    while (pos < cookie_header.size()) {
+        const std::size_t semi = cookie_header.find(';', pos);
+        std::string_view pair = (semi == std::string_view::npos)
+            ? cookie_header.substr(pos)
+            : cookie_header.substr(pos, semi - pos);
+        pos = (semi == std::string_view::npos) ? cookie_header.size() : semi + 1;
+
+        while (!pair.empty() && (pair.front() == ' ' || pair.front() == '\t')) pair.remove_prefix(1);
+        while (!pair.empty() && (pair.back() == ' ' || pair.back() == '\t')) pair.remove_suffix(1);
+        const std::size_t eq = pair.find('=');
+        if (eq == std::string_view::npos) continue;
+
+        std::string_view key = pair.substr(0, eq);
+        while (!key.empty() && (key.back() == ' ' || key.back() == '\t')) key.remove_suffix(1);
+        if (key != name) continue;
+
+        std::string_view value = pair.substr(eq + 1);
+        while (!value.empty() && (value.front() == ' ' || value.front() == '\t')) value.remove_prefix(1);
+        if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+            value = value.substr(1, value.size() - 2);
+        }
+        return value;
+    }
+    return std::nullopt;
+}
+
 template<class T>
 constexpr bool scalar() {
     using U = std::remove_cvref_t<T>;
@@ -202,12 +266,27 @@ InputBinding<Input>& InputBinding<Input>::query(std::string name) {
 
 template<class Input>
 template<auto Member>
+InputBinding<Input>& InputBinding<Input>::header(std::string name) {
+    return add<Member>(ParameterSource::header, std::move(name));
+}
+
+template<class Input>
+template<auto Member>
+InputBinding<Input>& InputBinding<Input>::cookie(std::string name) {
+    return add<Member>(ParameterSource::cookie, std::move(name));
+}
+
+template<class Input>
+template<auto Member>
 InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::string name) {
     if (error_) return *this;
-    if (source != ParameterSource::path && source != ParameterSource::query) {
+    if (!binding_detail::is_valid_source(source)) {
         error_ = binding_detail::invalid("unknown parameter source");
     } else if (!binding_detail::valid_name(name)) {
         error_ = binding_detail::invalid("parameter name must be nonempty UTF-8 without control characters");
+    } else if ((source == ParameterSource::header || source == ParameterSource::cookie) &&
+               !binding_detail::valid_http_token(name)) {
+        error_ = binding_detail::invalid("header and cookie parameter names must be valid HTTP tokens");
     } else if constexpr (!reflect::StaticReflectable<Input> ||
                          !std::is_member_object_pointer_v<decltype(Member)> ||
                          !requires(Input& input) { input.*Member; }) {
@@ -231,8 +310,11 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                     } else {
                         const std::string field_name(descriptor.name);
                         for (const auto& previous : members_) {
-                            if (previous.field_name == field_name ||
-                                (previous.source == source && previous.name == name)) {
+                            const bool same_source = previous.source == source &&
+                                (source == ParameterSource::header
+                                     ? binding_detail::ascii_equals_ignore_case(previous.name, name)
+                                     : previous.name == name);
+                            if (previous.field_name == field_name || same_source) {
                                 error_ = binding_detail::invalid("duplicate DTO member or parameter source");
                                 return;
                             }
@@ -307,7 +389,7 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
         BindingPlan<Input> plan;
         std::vector<std::string> path_names;
         for (const auto& member : members_) {
-            if (member.source != ParameterSource::path && member.source != ParameterSource::query) {
+            if (!binding_detail::is_valid_source(member.source)) {
                 return std::unexpected(binding_detail::invalid("unknown parameter source"));
             }
             auto parameter = member.describe();
@@ -396,6 +478,16 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                     const auto& parameters = request.header().args();
                     if (const auto* found = parameters.find(member.name); found != nullptr) {
                         text = *found;
+                    }
+                } else if (member.source == ParameterSource::header) {
+                    if (const auto* found = request.header().header_pairs().get_value_ptr(member.name);
+                        found != nullptr) {
+                        text = *found;
+                    }
+                } else if (member.source == ParameterSource::cookie) {
+                    if (const auto* cookie_hdr = request.header().header_pairs().get_value_ptr("Cookie");
+                        cookie_hdr != nullptr) {
+                        text = binding_detail::find_cookie_value(*cookie_hdr, member.name);
                     }
                 } else return std::unexpected(binding_detail::invalid("unknown parameter source"));
                 if (auto decoded = member.decode(input, text); !decoded) return std::unexpected(std::move(decoded.error()));

@@ -214,6 +214,42 @@ json::result<void> write_schema(Writer& writer, const Schema& schema) {
     return writer.end_object();
 }
 
+std::string_view parameter_source_name(ParameterSource source) noexcept {
+    switch (source) {
+    case ParameterSource::path: return "path";
+    case ParameterSource::query: return "query";
+    case ParameterSource::header: return "header";
+    case ParameterSource::cookie: return "cookie";
+    default: return {};
+    }
+}
+
+bool is_http_tchar(unsigned char ch) noexcept {
+    if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9')) {
+        return true;
+    }
+    switch (ch) {
+    case '!': case '#': case '$': case '%': case '&': case '\'': case '*':
+    case '+': case '-': case '.': case '^': case '_': case '`': case '|': case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool valid_http_token(std::string_view name) noexcept {
+    return !name.empty() &&
+        std::all_of(name.begin(), name.end(), [](unsigned char ch) { return is_http_tchar(ch); });
+}
+
+std::string ascii_lower(std::string_view text) {
+    std::string out(text);
+    for (char& ch : out) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch + ('a' - 'A'));
+    }
+    return out;
+}
+
 std::string_view method_name(http::HttpMethod method) {
     switch (method) {
     case http::HttpMethod::GET: return "get";
@@ -312,7 +348,7 @@ json::result<void> write_operation(Writer& writer, const EndpointSpec& endpoint)
         for (const auto* parameter : parameters) {
             if (auto written = writer.start_object(); !written) return written;
             if (auto written = member(writer, "name", parameter->name); !written) return written;
-            const std::string_view source = parameter->source == ParameterSource::path ? "path" : "query";
+            const std::string_view source = parameter_source_name(parameter->source);
             if (auto written = member(writer, "in", source); !written) return written;
             if (auto written = member(writer, "required", parameter->required); !written) return written;
             if (!parameter->description.empty()) {
@@ -483,11 +519,15 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
     std::set<std::string> fields;
     std::set<std::string> bound_paths;
     for (const auto& parameter : endpoint.parameters) {
-        if (parameter.source != ParameterSource::path && parameter.source != ParameterSource::query) {
+        if (parameter_source_name(parameter.source).empty()) {
             return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "unknown parameter source"));
         }
         if (parameter.name.empty() || parameter.field_name.empty()) {
             return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "parameter and DTO field names must not be empty"));
+        }
+        if ((parameter.source == ParameterSource::header || parameter.source == ParameterSource::cookie) &&
+            !valid_http_token(parameter.name)) {
+            return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "header and cookie parameter names must be valid HTTP tokens"));
         }
         if (std::any_of(parameter.name.begin(), parameter.name.end(), [](unsigned char ch) {
                 return ch < 0x20 || ch == 0x7f;
@@ -497,7 +537,10 @@ ApiResult<void> validate_endpoint(const EndpointSpec& endpoint, std::span<const 
         for (const auto* value : {&parameter.name, &parameter.field_name, &parameter.description}) {
             if (auto checked = text_metadata(*value); !checked) return checked;
         }
-        const auto [source_position, source_inserted] = sources.emplace(parameter.source, parameter.name);
+        const std::string source_key = parameter.source == ParameterSource::header
+            ? ascii_lower(parameter.name)
+            : parameter.name;
+        const auto [source_position, source_inserted] = sources.emplace(parameter.source, source_key);
         if (!source_inserted) return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "duplicate parameter source: " + source_position->second));
         const auto [field_position, field_inserted] = fields.insert(parameter.field_name);
         if (!field_inserted) return std::unexpected(failure(ApiErrorCode::kInvalidBinding, "DTO field has multiple parameter sources: " + *field_position));

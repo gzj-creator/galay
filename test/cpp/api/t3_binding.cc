@@ -88,6 +88,15 @@ struct AliasMembers { int value{}; };
 REFLECT_FIELDS(AliasMembers, ALIAS_FIELDS)
 #undef ALIAS_FIELDS
 struct Character { char32_t value{}; };
+struct HeaderAndCookie {
+    std::string request_id;
+    std::optional<int> tenant_id;
+    std::string session_token;
+    std::optional<std::string> theme;
+};
+#define HEADER_COOKIE_FIELDS(X) X(request_id) X(tenant_id) X(session_token) X(theme)
+REFLECT_FIELDS(HeaderAndCookie, HEADER_COOKIE_FIELDS)
+#undef HEADER_COOKIE_FIELDS
 #define CHARACTER_FIELDS(X) X(value)
 REFLECT_FIELDS(Character, CHARACTER_FIELDS)
 #undef CHARACTER_FIELDS
@@ -341,6 +350,70 @@ void test_character_integer_codec() {
     rejected(plan->decode(req), ApiErrorCode::kBadRequest, "character integer overflow rejected");
 }
 
+void test_header_and_cookie_binding() {
+    auto binding = InputBinding<fixture::HeaderAndCookie>{};
+    binding.header<&fixture::HeaderAndCookie::request_id>("X-Request-Id")
+        .header<&fixture::HeaderAndCookie::tenant_id>("X-Tenant-Id")
+        .cookie<&fixture::HeaderAndCookie::session_token>("session")
+        .cookie<&fixture::HeaderAndCookie::theme>("theme");
+    const auto plan = binding.prepare(HttpMethod::GET, "/whoami");
+    require(plan.has_value() && plan->parameters.size() == 4, "header and cookie parameters prepared");
+    require(plan->parameters[0].source == ParameterSource::header && plan->parameters[0].required,
+            "required header parameter metadata");
+    require(plan->parameters[1].source == ParameterSource::header && !plan->parameters[1].required,
+            "optional header parameter metadata");
+    require(plan->parameters[2].source == ParameterSource::cookie && plan->parameters[2].required,
+            "required cookie parameter metadata");
+    require(plan->parameters[3].source == ParameterSource::cookie && !plan->parameters[3].required,
+            "optional cookie parameter metadata");
+
+    auto req = request({}, {});
+    req.header().header_pairs().add_header_pair("x-request-id", "req-99");
+    req.header().header_pairs().add_header_pair("X-Tenant-Id", "42");
+    req.header().header_pairs().add_header_pair("Cookie", "other=1; session=\"tok-77\"; theme=dark");
+    const auto decoded = plan->decode(req);
+    require(decoded && decoded->request_id == "req-99" &&
+            decoded->tenant_id == 42 &&
+            decoded->session_token == "tok-77" &&
+            decoded->theme == "dark",
+            "case-insensitive header and RFC 6265 cookie decoding");
+
+    auto missing_opt = request({}, {});
+    missing_opt.header().header_pairs().add_header_pair("X-Request-Id", "req-100");
+    missing_opt.header().header_pairs().add_header_pair("cookie", "session=plain-tok");
+    const auto decoded_opt = plan->decode(missing_opt);
+    require(decoded_opt && decoded_opt->request_id == "req-100" &&
+            !decoded_opt->tenant_id.has_value() &&
+            decoded_opt->session_token == "plain-tok" &&
+            !decoded_opt->theme.has_value(),
+            "optional header and cookie may be omitted");
+
+    auto missing_cookie = request({}, {});
+    missing_cookie.header().header_pairs().add_header_pair("X-Request-Id", "req-101");
+    missing_cookie.header().header_pairs().add_header_pair("Cookie", "other=1");
+    rejected(plan->decode(missing_cookie), ApiErrorCode::kBadRequest, "missing required cookie rejected");
+
+    auto missing_header = request({}, {});
+    missing_header.header().header_pairs().add_header_pair("Cookie", "session=ok");
+    rejected(plan->decode(missing_header), ApiErrorCode::kBadRequest, "missing required header rejected");
+
+    auto dup_hdr = InputBinding<fixture::HeaderAndCookie>{};
+    dup_hdr.header<&fixture::HeaderAndCookie::request_id>("X-Request-Id")
+        .header<&fixture::HeaderAndCookie::session_token>("x-request-id");
+    rejected(dup_hdr.prepare(HttpMethod::GET, "/dup"), ApiErrorCode::kInvalidBinding,
+             "case-insensitive duplicate header name rejected");
+
+    auto bad_hdr = InputBinding<fixture::HeaderAndCookie>{};
+    bad_hdr.header<&fixture::HeaderAndCookie::request_id>("Bad:Header");
+    rejected(bad_hdr.prepare(HttpMethod::GET, "/bad-hdr"), ApiErrorCode::kInvalidBinding,
+             "invalid header token rejected");
+
+    auto bad_cookie = InputBinding<fixture::HeaderAndCookie>{};
+    bad_cookie.cookie<&fixture::HeaderAndCookie::session_token>("bad;cookie");
+    rejected(bad_cookie.prepare(HttpMethod::GET, "/bad-cookie"), ApiErrorCode::kInvalidBinding,
+             "invalid cookie token rejected");
+}
+
 } // namespace
 
 int main() {
@@ -350,5 +423,6 @@ int main() {
     test_prepare_errors();
     test_descriptor_stability();
     test_character_integer_codec();
+    test_header_and_cookie_binding();
     std::cout << "P2 binding behavior PASS\n";
 }

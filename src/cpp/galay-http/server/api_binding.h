@@ -40,6 +40,12 @@ public:
     /** @brief 将 DTO 成员绑定到 query 参数。 */
     template<auto Member>
     InputBinding& query(std::string name);
+    /** @brief 将 DTO 成员绑定到 HTTP 请求头参数（名称按大小写不敏感匹配）。 */
+    template<auto Member>
+    InputBinding& header(std::string name);
+    /** @brief 将 DTO 成员绑定到 HTTP Cookie 参数。 */
+    template<auto Member>
+    InputBinding& cookie(std::string name);
     /**
      * @brief 根据 HTTP 方法和路由模板校验绑定并生成解码计划。
      * @param method 注册此操作使用的 HTTP 方法。

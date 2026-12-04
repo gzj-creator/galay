@@ -15,8 +15,10 @@ namespace galay::api {
 
 /** @brief HTTP 请求参数的来源。 */
 enum class ParameterSource {
-    path,  ///< 路由模板中的路径参数。
-    query  ///< URL query 参数。
+    path,   ///< 路由模板中的路径参数。
+    query,  ///< URL query 参数。
+    header, ///< HTTP 请求头参数（名称不区分大小写）。
+    cookie  ///< HTTP Cookie 请求头中的 cookie 参数。
 };
 
 /** @brief OpenAPI responses 中声明的业务错误响应。 */

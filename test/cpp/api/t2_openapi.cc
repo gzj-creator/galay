@@ -222,6 +222,47 @@ int main() {
     passed &= error_is(render_openapi(ApiInfo{"", "1.0", ""}, {}), ApiErrorCode::kInvalidMetadata, "empty API title");
     const auto empty_document = render_openapi(info, {});
     passed &= expect(empty_document.has_value(), "empty API document");
+
+    {
+        auto hdr_cookie = endpoint(HttpMethod::GET, "/session", "getSession");
+        hdr_cookie.parameters.push_back(Parameter{
+            .source = ParameterSource::header, .name = "X-Trace-Id", .field_name = "trace_id",
+            .required = true, .schema = scalar("string")});
+        hdr_cookie.parameters.push_back(Parameter{
+            .source = ParameterSource::cookie, .name = "sid", .field_name = "session_id",
+            .required = false, .schema = scalar("string")});
+        passed &= expect(validate_endpoint(hdr_cookie, {}).has_value(), "header/cookie endpoint validated");
+
+        auto dup_header = hdr_cookie;
+        dup_header.parameters.push_back(Parameter{
+            .source = ParameterSource::header, .name = "x-trace-id", .field_name = "trace_dup",
+            .required = false, .schema = scalar("string")});
+        passed &= error_is(validate_endpoint(dup_header, {}), ApiErrorCode::kInvalidBinding,
+                           "case-insensitive duplicate header rejected in OpenAPI validation");
+
+        auto bad_header = hdr_cookie;
+        bad_header.parameters[0].name = "X:Bad";
+        passed &= error_is(validate_endpoint(bad_header, {}), ApiErrorCode::kInvalidBinding,
+                           "invalid header token rejected in OpenAPI validation");
+
+        const std::array hc_endpoints{hdr_cookie};
+        const auto rendered = render_openapi(info, hc_endpoints);
+        passed &= expect(rendered.has_value(), "header/cookie OpenAPI rendered");
+        if (rendered) {
+            const auto parsed = json::parse(*rendered);
+            passed &= expect(parsed.has_value(), "header/cookie OpenAPI valid JSON");
+            if (parsed) {
+                const auto params = (*parsed)["paths"]["/session"]["get"]["parameters"];
+                passed &= expect(params.size() == 2 &&
+                                 params[0]["in"].as_string() == std::string_view{"header"} &&
+                                 params[0]["name"].as_string() == std::string_view{"X-Trace-Id"} &&
+                                 params[1]["in"].as_string() == std::string_view{"cookie"} &&
+                                 params[1]["name"].as_string() == std::string_view{"sid"},
+                                 "OpenAPI renders in=header and in=cookie parameters");
+            }
+        }
+    }
+
     if (passed) std::cout << "api OpenAPI contract passed\n";
     return passed ? 0 : 1;
 }
