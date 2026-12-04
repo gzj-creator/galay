@@ -129,6 +129,13 @@ MysqlStmtExecuteAwaitable<Strategy> AsyncMysqlClient<Strategy>::stmt_execute(uin
 }
 
 template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::stmt_close(uint32_t stmt_id)
+{
+    return MysqlQueryAwaitable<Strategy>::from_encoded(
+        *this, m_encoder.encode_stmt_close(stmt_id, 0), false);
+}
+
+template<RingBufferBackendStrategy Strategy>
 MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::begin_transaction()
 {
     return query("BEGIN");
@@ -149,7 +156,15 @@ MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::rollback()
 template<RingBufferBackendStrategy Strategy>
 MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::ping()
 {
-    return query("SELECT 1");
+    return MysqlQueryAwaitable<Strategy>::from_encoded(
+        *this, m_encoder.encode_ping(0), true);
+}
+
+template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::reset_connection()
+{
+    return MysqlQueryAwaitable<Strategy>::from_encoded(
+        *this, m_encoder.encode_reset_connection(0), true);
 }
 
 template<RingBufferBackendStrategy Strategy>

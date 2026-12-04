@@ -201,6 +201,16 @@ public:
     MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client,
                         std::string_view sql,
                         MysqlRowViewCallback row_view_callback = {});
+    /**
+     * @brief 从已编码命令包构造等待体（用于 COM_PING / COM_RESET_CONNECTION / COM_STMT_CLOSE）
+     * @param client 异步MySQL客户端引用
+     * @param encoded_cmd 已编码的完整 MySQL 命令报文
+     * @param expect_response 是否等待服务端回包（COM_STMT_CLOSE 为 false）
+     * @return 查询等待体
+     */
+    static MysqlQueryAwaitable from_encoded(AsyncMysqlClient<Strategy>& client,
+                                            std::string encoded_cmd,
+                                            bool expect_response = true);
     MysqlQueryAwaitable(MysqlQueryAwaitable&&) noexcept = default;
     MysqlQueryAwaitable& operator=(MysqlQueryAwaitable&&) noexcept = default;
     MysqlQueryAwaitable(const MysqlQueryAwaitable&) = delete;
@@ -213,6 +223,13 @@ public:
     bool is_invalid() const;
 
 private:
+    struct EncodedCommandTag {};
+
+    MysqlQueryAwaitable(AsyncMysqlClient<Strategy>& client,
+                        EncodedCommandTag,
+                        std::string encoded_cmd,
+                        bool expect_response);
+
     /**
      * @brief 查询阶段枚举
      */
@@ -233,6 +250,10 @@ private:
         SharedState(AsyncMysqlClient<Strategy>& client,
                     std::string_view sql,
                     MysqlRowViewCallback row_view_callback = {});
+        SharedState(AsyncMysqlClient<Strategy>& client,
+                    EncodedCommandTag,
+                    std::string encoded_cmd_in,
+                    bool expect_response_in);
 
         AsyncMysqlClient<Strategy>* client = nullptr;   ///< 客户端指针
         std::string encoded_cmd;                         ///< 编码后的命令
@@ -245,6 +266,7 @@ private:
         size_t columns_received = 0;                     ///< 已接收列数
         size_t read_iov_count = 0;                       ///< 读取iovec数量
         Phase phase = Phase::SendCommand;                ///< 当前阶段
+        bool expect_response = true;                     ///< 是否等待服务端响应报文
     };
 
     /**

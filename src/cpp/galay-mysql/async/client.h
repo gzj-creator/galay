@@ -327,6 +327,13 @@ public:
                                                     std::span<const std::optional<std::string_view>> params,
                                                     std::span<const uint8_t> param_types = {});
 
+    /**
+     * @brief 异步关闭预处理语句（发送 COM_STMT_CLOSE，协议无响应包）
+     * @param stmt_id 语句ID（由prepare返回）
+     * @return 发送完成等待体
+     */
+    MysqlQueryAwaitable<Strategy> stmt_close(uint32_t stmt_id);
+
     // ======================== 事务 ========================
 
     /**
@@ -348,10 +355,15 @@ public:
     // ======================== 工具命令 ========================
 
     /**
-     * @brief 异步发送心跳检测
+     * @brief 异步发送协议级心跳检测（COM_PING）
      * @return MysqlQueryAwaitable<Strategy> 等待体，通过 co_await 执行并取得操作结果
      */
     MysqlQueryAwaitable<Strategy> ping();
+    /**
+     * @brief 异步重置连接会话状态（COM_RESET_CONNECTION）
+     * @return MysqlQueryAwaitable<Strategy> 等待体，通过 co_await 执行并取得操作结果
+     */
+    MysqlQueryAwaitable<Strategy> reset_connection();
     /**
      * @brief 异步切换数据库
      * @param database 数据库名称

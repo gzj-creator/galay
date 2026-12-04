@@ -663,6 +663,28 @@ MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
 }
 
 template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy>::MysqlQueryAwaitable(
+    AsyncMysqlClient<Strategy>& client,
+    EncodedCommandTag tag,
+    std::string encoded_cmd,
+    bool expect_response)
+    : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
+                  client.socket().controller(),
+                  Machine(SharedState(client, tag, std::move(encoded_cmd), expect_response)))
+                  .build())
+{
+}
+
+template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy> MysqlQueryAwaitable<Strategy>::from_encoded(
+    AsyncMysqlClient<Strategy>& client,
+    std::string encoded_cmd,
+    bool expect_response)
+{
+    return MysqlQueryAwaitable<Strategy>(client, EncodedCommandTag{}, std::move(encoded_cmd), expect_response);
+}
+
+template<RingBufferBackendStrategy Strategy>
 bool MysqlQueryAwaitable<Strategy>::is_invalid() const
 {
     return m_inner.machine().is_invalid();
@@ -688,6 +710,23 @@ MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
 
     if (!row_view_callback && client.async_config().result_row_reserve_hint > 0) {
         result_set.reserve_rows(client.async_config().result_row_reserve_hint);
+    }
+}
+
+template<RingBufferBackendStrategy Strategy>
+MysqlQueryAwaitable<Strategy>::SharedState::SharedState(
+    AsyncMysqlClient<Strategy>& client,
+    EncodedCommandTag,
+    std::string encoded_cmd_in,
+    bool expect_response_in)
+    : client(&client)
+    , encoded_cmd(std::move(encoded_cmd_in))
+    , expect_response(expect_response_in)
+{
+    if (encoded_cmd.empty()) {
+        result = std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
+                                            "Empty encoded MySQL command"));
+        phase = Phase::Invalid;
     }
 }
 
@@ -745,6 +784,10 @@ MysqlQueryAwaitable<Strategy>::Machine::advance()
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     case Phase::SendCommand:
         if (m_state.sent >= m_state.encoded_cmd.size()) {
+            if (!m_state.expect_response) {
+                m_state.phase = Phase::Done;
+                return galay::kernel::MachineAction<result_type>::continue_();
+            }
             m_state.client->ring_buffer().clear();
             m_state.phase = Phase::ReceivingHeader;
             return galay::kernel::MachineAction<result_type>::continue_();
@@ -815,8 +858,12 @@ void MysqlQueryAwaitable<Strategy>::Machine::on_write(std::expected<size_t, IOEr
     }
     m_state.sent += result.value();
     if (m_state.sent >= m_state.encoded_cmd.size()) {
-        m_state.client->ring_buffer().clear();
-        m_state.phase = Phase::ReceivingHeader;
+        if (!m_state.expect_response) {
+            m_state.phase = Phase::Done;
+        } else {
+            m_state.client->ring_buffer().clear();
+            m_state.phase = Phase::ReceivingHeader;
+        }
     }
 }
 

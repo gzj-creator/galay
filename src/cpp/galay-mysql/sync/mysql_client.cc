@@ -905,7 +905,33 @@ MysqlVoidResult MysqlClient::run_simple_statement(const std::string& sql)
 MysqlVoidResult MysqlClient::begin_transaction() { return run_simple_statement("BEGIN"); }
 MysqlVoidResult MysqlClient::commit() { return run_simple_statement("COMMIT"); }
 MysqlVoidResult MysqlClient::rollback() { return run_simple_statement("ROLLBACK"); }
-MysqlVoidResult MysqlClient::ping() { return run_simple_statement("SELECT 1"); }
+MysqlVoidResult MysqlClient::ping()
+{
+    auto cmd = m_encoder.encode_ping(0);
+    auto send_result = send_all(cmd);
+    if (!send_result) {
+        return std::unexpected(send_result.error());
+    }
+    auto res = receive_result_set(false);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
+}
+
+MysqlVoidResult MysqlClient::reset_connection()
+{
+    auto cmd = m_encoder.encode_reset_connection(0);
+    auto send_result = send_all(cmd);
+    if (!send_result) {
+        return std::unexpected(send_result.error());
+    }
+    auto res = receive_result_set(false);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
+}
 MysqlVoidResult MysqlClient::use_database(const std::string& database) { return run_simple_statement("USE " + database); }
 
 void MysqlClient::close()

@@ -3,6 +3,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <thread>
+#include <sys/socket.h>
+#include <unistd.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/protoc/builder.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_packet.h>
@@ -529,6 +534,93 @@ void test_binary_row_parse()
     std::cout << "  PASSED" << std::endl;
 }
 
+void test_async_ping_reset_and_stmt_close()
+{
+    std::cout << "Testing async COM_PING, COM_RESET_CONNECTION, and COM_STMT_CLOSE..." << std::endl;
+
+    int fds[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+
+    auto recv_exact = [](int fd, char* buf, size_t n) -> bool {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    const uint8_t ok_pkt[11] = {0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        char pkt[16]{};
+        if (!recv_exact(fds[1], pkt, 5)) return;
+        if (read_uint24(pkt) != 1 || static_cast<uint8_t>(pkt[4]) != static_cast<uint8_t>(CommandType::COM_PING)) {
+            return;
+        }
+        if (::send(fds[1], ok_pkt, sizeof(ok_pkt), 0) != static_cast<ssize_t>(sizeof(ok_pkt))) return;
+
+        if (!recv_exact(fds[1], pkt, 5)) return;
+        if (read_uint24(pkt) != 1 ||
+            static_cast<uint8_t>(pkt[4]) != static_cast<uint8_t>(CommandType::COM_RESET_CONNECTION)) {
+            return;
+        }
+        if (::send(fds[1], ok_pkt, sizeof(ok_pkt), 0) != static_cast<ssize_t>(sizeof(ok_pkt))) return;
+
+        if (!recv_exact(fds[1], pkt, 9)) return;
+        if (read_uint24(pkt) != 5 ||
+            static_cast<uint8_t>(pkt[4]) != static_cast<uint8_t>(CommandType::COM_STMT_CLOSE) ||
+            read_uint32(pkt + 5) != 42U) {
+            return;
+        }
+        // COM_STMT_CLOSE has no server response per MySQL wire protocol.
+        server_ok = true;
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
+        client.set_server_capabilities(CLIENT_PROTOCOL_41);
+        auto nonblock = client.socket().option().handle_non_block();
+        if (!nonblock) {
+            (void)co_await client.close();
+            co_return false;
+        }
+        auto ping_res = co_await client.ping();
+        if (!ping_res || !ping_res->has_value()) {
+            (void)co_await client.close();
+            co_return false;
+        }
+        auto reset_res = co_await client.reset_connection();
+        if (!reset_res || !reset_res->has_value()) {
+            (void)co_await client.close();
+            co_return false;
+        }
+        auto close_stmt_res = co_await client.stmt_close(42U);
+        (void)co_await client.close();
+        co_return close_stmt_res && close_stmt_res->has_value();
+    }());
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(fds[1]);
+
+    require(client_ok, "async ping/reset_connection/stmt_close client check failed");
+    require(server_ok, "async ping/reset_connection/stmt_close wire protocol check failed");
+    std::cout << "  PASSED" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== T1: MySQL Protocol Tests ===" << std::endl;
@@ -549,6 +641,7 @@ int main()
     test_err_packet_parse();
     test_auth_switch_request_parse();
     test_binary_row_parse();
+    test_async_ping_reset_and_stmt_close();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;

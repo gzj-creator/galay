@@ -168,10 +168,15 @@ public:
     // ======================== 工具 ========================
 
     /**
-     * @brief 发送心跳检测
+     * @brief 发送协议级心跳检测（COM_PING）
      * @return MysqlVoidResult 操作结果
      */
     MysqlVoidResult ping();
+    /**
+     * @brief 重置连接会话状态（COM_RESET_CONNECTION）
+     * @return MysqlVoidResult 操作结果
+     */
+    MysqlVoidResult reset_connection();
     /**
      * @brief 切换数据库
      * @param database 数据库名称
