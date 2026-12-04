@@ -162,16 +162,19 @@ struct RecvBufferPool {
         }
 
         io_uring_buf_ring_init(buf_ring);
-        buffers.reserve(ring_entries);
+        slab = std::unique_ptr<char[]>(new (std::nothrow) char[static_cast<size_t>(ring_entries) * buffer_size]);
+        if (!slab) {
+            (void)io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
+            buf_ring = nullptr;
+            return std::unexpected(IOError(kOpenFailed, ENOMEM));
+        }
         for (uint16_t bid = 0; bid < ring_entries; ++bid) {
-            auto storage = std::make_unique<char[]>(buffer_size);
             io_uring_buf_ring_add(buf_ring,
-                                  storage.get(),
+                                  slab.get() + static_cast<size_t>(bid) * buffer_size,
                                   static_cast<unsigned>(buffer_size),
                                   bid,
                                   mask,
                                   bid);
-            buffers.push_back(std::move(storage));
         }
         io_uring_buf_ring_advance(buf_ring, ring_entries);
         return {};
@@ -180,27 +183,37 @@ struct RecvBufferPool {
     ~RecvBufferPool() = default;
 
     char* data(uint16_t bid) const noexcept {
-        if (bid >= buffers.size()) {
+        if (!slab || bid >= ring_entries) {
             return nullptr;
         }
-        return buffers[bid].get();
+        return slab.get() + static_cast<size_t>(bid) * buffer_size;
     }
 
     void recycle(uint16_t bid) noexcept {
-        if (!active || buf_ring == nullptr || bid >= buffers.size()) {
+        if (!active || buf_ring == nullptr || !slab || bid >= ring_entries) {
             return;
         }
         io_uring_buf_ring_add(buf_ring,
-                              buffers[bid].get(),
+                              slab.get() + static_cast<size_t>(bid) * buffer_size,
                               static_cast<unsigned>(buffer_size),
                               bid,
                               mask,
-                              0);
-        io_uring_buf_ring_advance(buf_ring, 1);
+                              pending_advance++);
+        if (pending_advance >= 64) {
+            flush();
+        }
+    }
+
+    void flush() noexcept {
+        if (active && buf_ring != nullptr && pending_advance > 0) {
+            io_uring_buf_ring_advance(buf_ring, pending_advance);
+            pending_advance = 0;
+        }
     }
 
     void shutdown() noexcept {
         active = false;
+        pending_advance = 0;
         if (buf_ring != nullptr) {
             (void)io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
             buf_ring = nullptr;
@@ -213,9 +226,16 @@ struct RecvBufferPool {
     uint16_t buffer_group = 0;
     size_t buffer_size = 0;
     int mask = 0;
+    int pending_advance = 0;
     bool active = true;
-    std::vector<std::unique_ptr<char[]>> buffers;
+    std::unique_ptr<char[]> slab;
 };
+
+inline void flush_recv_buffer_pool(const std::shared_ptr<void>& owner) noexcept {
+    if (owner) {
+        static_cast<RecvBufferPool*>(owner.get())->flush();
+    }
+}
 
 inline void recycle_recv_buffer(const std::shared_ptr<void>& owner, uint16_t bid) noexcept {
     if (!owner) {
@@ -459,6 +479,8 @@ struct io_uring_sqe* IOUringReactor::acquire_sqe() noexcept {
     if (struct io_uring_sqe* sqe = io_uring_get_sqe(&m_ring); sqe != nullptr) {
         return sqe;
     }
+    flush_recv_buffer_pool(m_recv_buffer_pool);
+    flush_recv_buffer_pool(m_recvfrom_buffer_pool);
     if (io_uring_submit(&m_ring) < 0) {
         return nullptr;
     }
@@ -761,6 +783,13 @@ int IOUringReactor::add_readv(IOController* controller) {
     }
     if (controller->m_recv_multishot_armed) {
         return 0;
+    }
+    size_t total_capacity = 0;
+    for (const auto& iov : awaitable->m_iovecs) {
+        total_capacity += iov.iov_len;
+    }
+    if (total_capacity > 0 && m_recv_buffer_pool) {
+        return submit_multishot_recv(controller);
     }
     auto* handle = controller->make_sqe_request(IOController::READ);
     if (handle == nullptr) {
@@ -1210,6 +1239,25 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             return add_sequence(controller);
         }
     }
+    // Sequence RECV 用于 TLS 等需要外部 BIO 直接 ::recv 套接字缓冲的场景（超时不得预抽空密文），
+    // 因此仅对纯用户态缓冲区的 READV 启用 multishot buffer ring。
+    if (slot == IOController::READ && type == READV && m_recv_buffer_pool) {
+        size_t wanted = 0;
+        for (const auto& iov : static_cast<ReadvIOContext*>(ctx)->m_iovecs) {
+            wanted += iov.iov_len;
+        }
+        if (wanted > 0) {
+            owner->m_sqe_type = SEQUENCE;
+            controller->m_awaitable[IOController::READ] = owner;
+            controller->m_recv_result_assigned = false;
+            const int ms_ret = submit_multishot_recv(controller);
+            if (ms_ret == 0) {
+                return 0;
+            }
+            controller->m_awaitable[IOController::READ] = nullptr;
+            return ms_ret;
+        }
+    }
 
     auto* handle = controller->make_sqe_request(slot);
     if (handle == nullptr) {
@@ -1374,6 +1422,8 @@ void IOUringReactor::ensure_wake_read_armed() {
 
 void IOUringReactor::poll(uint64_t timeout_ns, WakeCoordinator& wake_coordinator) {
     ensure_wake_read_armed();
+    flush_recv_buffer_pool(m_recv_buffer_pool);
+    flush_recv_buffer_pool(m_recvfrom_buffer_pool);
 
     struct io_uring_cqe* cqe = nullptr;
     struct __kernel_timespec timeout;
@@ -1407,6 +1457,8 @@ void IOUringReactor::poll(uint64_t timeout_ns, WakeCoordinator& wake_coordinator
 
     if (count > 0) {
         io_uring_cq_advance(&m_ring, count);
+        flush_recv_buffer_pool(m_recv_buffer_pool);
+        flush_recv_buffer_pool(m_recvfrom_buffer_pool);
     }
 
     if (wake_triggered) {

@@ -922,7 +922,7 @@ struct ReadvAwaitable: public ReadvIOContext, public TimeoutSupport<ReadvAwaitab
     ReadvAwaitable(IOController* controller, struct iovec (&iovecs)[N], size_t count)
         : ReadvIOContext(iovecs, count), m_controller(controller) {}
 
-    bool await_ready() { return m_immediate_result; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<ReadvAwaitable, READV, kRecvFailed>(
@@ -957,7 +957,7 @@ struct WritevAwaitable: public WritevIOContext, public TimeoutSupport<WritevAwai
     WritevAwaitable(IOController* controller, struct iovec (&iovecs)[N], size_t count)
         : WritevIOContext(iovecs, count), m_controller(controller) {}
 
-    bool await_ready() { return m_immediate_result; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<WritevAwaitable, WRITEV, kSendFailed>(

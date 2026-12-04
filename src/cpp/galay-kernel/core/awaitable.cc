@@ -270,12 +270,76 @@ std::expected<size_t, IOError> SendAwaitable::await_resume() {
     return detail::resume_io_awaitable<SEND>(*this);
 }
 
+bool ReadvAwaitable::await_ready() {
+    if (m_immediate_result) {
+        return true;
+    }
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::READ] != nullptr ||
+        m_controller->m_awaitable[IOController::READ] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    return m_controller->try_consume_ready_readv(m_iovecs.data(), m_iovecs.size(), m_result);
+#else
+    return handle_complete(m_controller->m_handle);
+#endif
+}
+
 /**
  * @brief 恢复 readv awaitable 并返回已读取字节数
  * @return 成功时返回已读取字节数，失败时返回 IOError
  */
 std::expected<size_t, IOError> ReadvAwaitable::await_resume() {
     return detail::resume_io_awaitable<READV>(*this);
+}
+
+bool WritevAwaitable::await_ready() {
+    if (m_immediate_result) {
+        return true;
+    }
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::WRITE] != nullptr ||
+        m_controller->m_awaitable[IOController::WRITE] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    static constexpr size_t kOptimisticSendLimit = 4096;
+    size_t total_len = 0;
+    for (const auto& iov : m_iovecs) {
+        total_len += iov.iov_len;
+        if (total_len >= kOptimisticSendLimit) {
+            return false;
+        }
+    }
+    struct msghdr msg{};
+    msg.msg_iov = const_cast<struct iovec*>(m_iovecs.data());
+    msg.msg_iovlen = m_iovecs.size();
+    const ssize_t sent = ::sendmsg(m_controller->m_handle.fd,
+                                   &msg,
+                                   MSG_NOSIGNAL | MSG_DONTWAIT);
+    if (sent >= 0) {
+        m_result = static_cast<size_t>(sent);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
+    return true;
+#else
+    return handle_complete(m_controller->m_handle);
+#endif
 }
 
 /**
