@@ -144,7 +144,9 @@ private:
      * @param responseJson 响应JSON字符串
      * @return 协程任务
      */
-    galay::kernel::Task<void> send_json_response(http::HttpConn& conn, const std::string& responseJson);
+    galay::kernel::Task<void> send_json_response(http::HttpConn& conn,
+                                                 const std::string& responseJson,
+                                                 int status_code = 200);
 
     /**
      * @brief 处理JSON-RPC请求（协程）

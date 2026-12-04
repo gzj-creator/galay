@@ -309,7 +309,7 @@ void check_native_document() {
     api.router.add_handler<HttpMethod::GET>("/raw", raw);
     api.router.add_handler<HttpMethod::POST>("/raw/:name", raw);
     check_unchanged(api, snapshot, baseline);
-    require(api.docs_installed && api.router.find_handler(HttpMethod::GET, "/reference").request_handler,
+    require(api.docs_installed && api.router.find_handler(HttpMethod::GET, "/reference").fast_handler,
         "native builder installs configured offline UI");
     require(!api.router.find_handler(HttpMethod::GET, "/docs"), "default UI is not installed");
 }

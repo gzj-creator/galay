@@ -145,11 +145,13 @@ void McpHttpServer::start() {
             {
                 const std::string& requestBody = req.body_str();
                 std::string responseJson;
+                int responseStatus = 200;
                 ++keepAliveRequests;
                 if (serverPtr->m_policy.http_auth.enabled()) {
                     const std::string auth_header = req.header().header_pairs().get_value("Authorization");
                     auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
                     if (!auth_result) {
+                        responseStatus = 401;
                         responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                       auth_result.error().message(), "");
                     }
@@ -175,7 +177,7 @@ void McpHttpServer::start() {
                     responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                   "Payload too large", "");
                 }
-                co_await serverPtr->send_json_response(conn, responseJson);
+                co_await serverPtr->send_json_response(conn, responseJson, responseStatus);
             }
 
             // Keep-Alive: 循环处理后续请求，直到连接关闭
@@ -205,11 +207,13 @@ void McpHttpServer::start() {
                 const std::string& requestBody = nextReq.body_str();
 
                 std::string responseJson;
+                int responseStatus = 200;
                 ++keepAliveRequests;
                 if (serverPtr->m_policy.http_auth.enabled()) {
                     const std::string auth_header = nextReq.header().header_pairs().get_value("Authorization");
                     auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
                     if (!auth_result) {
+                        responseStatus = 401;
                         responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                       auth_result.error().message(), "");
                     }
@@ -235,7 +239,7 @@ void McpHttpServer::start() {
                     responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                                                   "Payload too large", "");
                 }
-                co_await serverPtr->send_json_response(conn, responseJson);
+                co_await serverPtr->send_json_response(conn, responseJson, responseStatus);
             }
         });
 
@@ -273,12 +277,21 @@ bool McpHttpServer::is_running() const {
     return m_running;
 }
 
-galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn, const std::string& responseJson) {
+galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn,
+                                                            const std::string& responseJson,
+                                                            int status_code) {
     std::string wireBytes;
     const std::string serverHeader = m_serverName + "/" + m_serverVersion;
     const std::string contentLength = std::to_string(responseJson.size());
+    const std::string_view reason = http::http_status_code_to_string_view(
+        static_cast<http::HttpStatusCode>(status_code));
+    const std::string_view reasonText = reason.empty() ? std::string_view("Error") : reason;
     wireBytes.reserve(serverHeader.size() + contentLength.size() + responseJson.size() + 96);
-    wireBytes += "HTTP/1.1 200 OK\r\n";
+    wireBytes += "HTTP/1.1 ";
+    wireBytes += std::to_string(status_code);
+    wireBytes.push_back(' ');
+    wireBytes.append(reasonText.data(), reasonText.size());
+    wireBytes += "\r\n";
     wireBytes += "Server: ";
     wireBytes += serverHeader;
     wireBytes += "\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ";

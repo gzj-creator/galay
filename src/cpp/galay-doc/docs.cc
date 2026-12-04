@@ -41,9 +41,35 @@ constexpr auto reflect_fields(const UiConfiguration&)
     return reflect_fields(std::type_identity<UiConfiguration>{});
 }
 
+std::string compute_etag(std::string_view bytes)
+{
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char ch : bytes) {
+        hash ^= ch;
+        hash *= 1099511628211ull;
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(18);
+    out.push_back('"');
+    for (int shift = 60; shift >= 0; shift -= 4) {
+        out.push_back(kHex[(hash >> shift) & 0x0full]);
+    }
+    out.push_back('"');
+    return out;
+}
+
 struct Resource {
     std::shared_ptr<const std::string> bytes;
     std::string content_type;
+    std::string etag;
+
+    Resource(std::shared_ptr<const std::string> b, std::string ct)
+        : bytes(std::move(b))
+        , content_type(std::move(ct))
+        , etag(bytes ? compute_etag(*bytes) : std::string("\"0000000000000000\""))
+    {
+    }
 };
 
 struct DocumentRoute {
@@ -271,11 +297,17 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
         }
     }
     for (const auto& route : routes) {
-        api.router.add_fast_handler<http::HttpMethod::GET>(route.path,
-            [resource = route.resource](const http::HttpRequestView&, http::HttpResponseWriter& writer) {
+        api.router.add_fast_handler<http::HttpMethod::GET, http::HttpMethod::HEAD>(route.path,
+            [resource = route.resource](const http::HttpRequestView& req, http::HttpResponseWriter& writer) {
                 writer.header("X-Content-Type-Options", "nosniff")
-                      .header("Cache-Control", "no-store")
-                      .write_body(http::HttpStatusCode::OK_200,
+                      .header("Cache-Control", "no-cache")
+                      .header("ETag", resource->etag);
+                const std::string_view inm = req.header("If-None-Match");
+                if (!inm.empty() && (inm == "*" || inm.find(resource->etag) != std::string_view::npos)) {
+                    writer.status(http::HttpStatusCode::NotModified_304).body({});
+                    return;
+                }
+                writer.write_body(http::HttpStatusCode::OK_200,
                                   resource->content_type,
                                   *resource->bytes);
             });

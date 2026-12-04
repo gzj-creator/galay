@@ -338,7 +338,11 @@ std::uint16_t free_port()
     return port;
 }
 
-HttpResponse request(std::uint16_t port, const std::string& path)
+HttpResponse request_raw(std::uint16_t port,
+                         std::string_view method,
+                         const std::string& path,
+                         std::string_view extra_headers,
+                         HttpStatusCode expected_status)
 {
     sockaddr_in address{};
     address.sin_family = AF_INET;
@@ -362,8 +366,10 @@ HttpResponse request(std::uint16_t port, const std::string& path)
         close_fd(fd);
         fail("cannot set socket timeouts");
     }
-    const std::string wire = "GET " + path + " HTTP/1.1\r\nHost: localhost\r\n"
-                             "Connection: close\r\n\r\n";
+    std::string wire(method);
+    wire += " " + path + " HTTP/1.1\r\nHost: localhost\r\n";
+    wire.append(extra_headers.data(), extra_headers.size());
+    wire += "Connection: close\r\n\r\n";
     std::size_t offset = 0;
     while (offset < wire.size()) {
         const auto size = ::send(fd, wire.data() + offset, wire.size() - offset, MSG_NOSIGNAL);
@@ -390,11 +396,21 @@ HttpResponse request(std::uint16_t port, const std::string& path)
     close_fd(fd);
     HttpResponse response;
     std::vector<iovec> views{{.iov_base = bytes.data(), .iov_len = bytes.size()}};
-    const auto [error, consumed] = response.from_io_vec(views);
-    require(error == kNoError && consumed > 0 && response.is_complete(),
-            "invalid or truncated HTTP response for " + path);
-    require(response.header().code() == HttpStatusCode::OK_200, "docs response must be 200");
+    if (method == "HEAD") {
+        const auto [error, consumed] = response.header().from_io_vec(views);
+        require(error == kNoError && consumed > 0, "invalid HEAD response header for " + path);
+    } else {
+        const auto [error, consumed] = response.from_io_vec(views);
+        require(error == kNoError && consumed > 0 && response.is_complete(),
+                "invalid or truncated HTTP response for " + path);
+    }
+    require(response.header().code() == expected_status, "unexpected docs status for " + path);
     return response;
+}
+
+HttpResponse request(std::uint16_t port, const std::string& path)
+{
+    return request_raw(port, "GET", path, {}, HttpStatusCode::OK_200);
 }
 
 void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
@@ -426,8 +442,10 @@ void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
         require(api.docs_installed, "success must mark docs installed");
         for (const auto& path : docs_paths(config)) {
             const auto match = api.router.find_handler(HttpMethod::GET, path);
-            require(match.request_handler != nullptr, "docs route not registered: " + path);
-            detached.add_request_handler<HttpMethod::GET>(path, *match.request_handler);
+            require(match.fast_handler != nullptr, "docs route not registered: " + path);
+            const auto head_match = api.router.find_handler(HttpMethod::HEAD, path);
+            require(head_match.fast_handler != nullptr, "docs HEAD route not registered: " + path);
+            detached.add_fast_handler<HttpMethod::GET, HttpMethod::HEAD>(path, *match.fast_handler);
         }
         auto repeated_config = config;
         repeated_config.ui_path = "/second-docs";
@@ -450,6 +468,14 @@ void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
     require(spec.body_str() == document, "served document must match offline snapshot");
     require(spec.header().header_pairs().get_value("Content-Type") == "application/json; charset=utf-8",
             "spec content type must be JSON");
+    const std::string spec_etag = spec.header().header_pairs().get_value("ETag");
+    require(!spec_etag.empty(), "spec response must include ETag");
+    auto not_modified = request_raw(port, "GET", config.spec_path,
+                                    "If-None-Match: " + spec_etag + "\r\n",
+                                    HttpStatusCode::NotModified_304);
+    require(not_modified.body_str().empty(), "304 Not Modified must omit body");
+    auto head_spec = request_raw(port, "HEAD", config.spec_path, {}, HttpStatusCode::OK_200);
+    require(head_spec.body_str().empty(), "HEAD docs response must omit body");
     auto html = request(port, config.ui_path);
     require(html.header().header_pairs().get_value("Content-Type") == "text/html; charset=utf-8",
             "UI content type must be HTML");

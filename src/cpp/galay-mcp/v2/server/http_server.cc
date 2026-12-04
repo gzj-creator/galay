@@ -620,6 +620,9 @@ galay::kernel::Task<void> McpHttpServer::listen(
             if (!finalSent || !*finalSent) subscription->events.close();
         }
     } while (false);
+    // SSE stream advertised Connection: close; close socket before returning to HttpServer loop.
+    auto closeResult = co_await conn.close();
+    (void)closeResult;
     // Last node access: the owner may reclaim it as soon as finished is visible.
     // The operation lease keeps the server alive through wake_owner().
     subscription->finished.store(true, std::memory_order_release);
@@ -630,13 +633,16 @@ galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
                                                       const HttpResult& result)
 {
     const std::string body = result.body;
+    const std::string_view reason = http::http_status_code_to_string_view(
+        static_cast<http::HttpStatusCode>(result.status));
+    const std::string_view reasonText = reason.empty() ? std::string_view("Error") : reason;
     std::string wire;
     wire.reserve(body.size() + 180);
     wire += "HTTP/1.1 ";
     wire += std::to_string(result.status);
-    wire += result.status == 200 ? " OK\r\n" :
-        result.status == 400 ? " Bad Request\r\n" :
-        result.status == 403 ? " Forbidden\r\n" : " Not Found\r\n";
+    wire.push_back(' ');
+    wire.append(reasonText.data(), reasonText.size());
+    wire += "\r\n";
     wire += "Server: " + m_serverName + "/" + m_serverVersion + "\r\n";
     wire += "Content-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ";
     wire += std::to_string(body.size());

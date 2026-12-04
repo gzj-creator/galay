@@ -263,6 +263,36 @@ int main()
         server.stop(); serverThread.join(); return 1;
     }
 
+    {
+        const uint16_t authPort = port();
+        if (!require(authPort != 0, "failed to select auth test port")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+        galay::mcp::v2::McpHttpServer authServer("127.0.0.1", authPort, 1, 1);
+        galay::mcp::McpProductionPolicy authPolicy;
+        authPolicy.http_auth.mode = galay::mcp::McpHttpAuthPolicy::Mode::BearerToken;
+        authPolicy.http_auth.bearer_token = "secret-token";
+        authServer.set_production_policy(authPolicy);
+        std::thread authThread([&authServer] { authServer.start(); });
+        const int authProbe = connect_to(authPort);
+        if (!require(authProbe >= 0, "auth v2 HTTP server did not start")) {
+            authServer.stop(); authThread.join();
+            server.stop(); serverThread.join(); return 1;
+        }
+        ::close(authProbe);
+        const auto unauthorized = exchange(authPort,
+                                           discover,
+                                           "Accept: application/json, text/event-stream\r\n"
+                                           "MCP-Protocol-Version: 2026-07-28\r\n"
+                                           "Mcp-Method: server/discover\r\n");
+        authServer.stop();
+        authThread.join();
+        if (!require(unauthorized.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos,
+                     "missing bearer token was not rejected with HTTP 401 Unauthorized")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+    }
+
     const auto listen = make_body(
         galay::mcp::v2::Methods::SUBSCRIPTIONS_LISTEN,
         R"({"notifications":{"toolsListChanged":true,"promptsListChanged":true,"resourcesListChanged":true,"resourceSubscriptions":["mem://hello"]}})");

@@ -50,23 +50,35 @@ bool valid_content_length(const http2::Http2Request& request)
     return converted.ec == std::errc{} && converted.ptr == value.data() + value.size() && length == request.body_size();
 }
 
-kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpResponse response, bool head)
+bool is_hop_by_hop_or_managed_header(std::string_view lower) noexcept
+{
+    return lower == "connection" || lower == "keep-alive" || lower == "proxy-connection" ||
+           lower == "transfer-encoding" || lower == "upgrade" || lower == "content-length";
+}
+
+void push_normalized_h2_header(std::vector<http2::Http2HeaderField>& headers,
+                               std::string_view name,
+                               std::string_view value)
+{
+    std::string lower(name);
+    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char character) {
+        return character >= 'A' && character <= 'Z' ? static_cast<char>(character + ('a' - 'A')) : static_cast<char>(character);
+    });
+    if (is_hop_by_hop_or_managed_header(lower)) return;
+    headers.push_back({std::move(lower), std::string(value)});
+}
+
+kernel::Task<void> send_h2_parts(http2::Http2Stream::ptr stream,
+                                 int status,
+                                 std::vector<http2::Http2HeaderField> headers,
+                                 std::string body,
+                                 bool head)
 {
     if (stream->is_frame_queue_closed()) co_return;
-    const int status = static_cast<int>(response.header().code());
-    std::vector<http2::Http2HeaderField> headers{{":status", std::to_string(status)}};
-    response.header().header_pairs().for_each_header([&](std::string_view name, std::string_view value) {
-        std::string lower(name);
-        std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char character) {
-            return character >= 'A' && character <= 'Z' ? static_cast<char>(character + ('a' - 'A')) : static_cast<char>(character);
-        });
-        if (lower == "connection" || lower == "keep-alive" || lower == "proxy-connection" ||
-            lower == "transfer-encoding" || lower == "upgrade" || lower == "content-length") return;
-        headers.push_back({std::move(lower), std::string(value)});
-    });
-    std::string body = response.get_body_str();
-    const bool empty = head || status == 204 || status == 205 || body.empty();
-    if (!head && status != 204) headers.push_back({"content-length", std::to_string(empty ? 0 : body.size())});
+    const bool empty = head || status == 204 || status == 205 || status == 304 || body.empty();
+    if (!head && status != 204 && status != 304) {
+        headers.push_back({"content-length", std::to_string(empty ? 0 : body.size())});
+    }
     const auto sent = empty ? co_await stream->reply_header(headers, true)
                             : co_await stream->reply_headers_and_data(headers, std::move(body));
     if (!sent && !stream->is_frame_queue_closed()) {
@@ -74,6 +86,17 @@ kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpRespo
         const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kInternalError);
         if (!reset) HTTP_LOG_WARN("[api-h2] [reset-fail]", "stream={} error={}", stream->stream_id(), reset.error().message());
     }
+}
+
+kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpResponse response, bool head)
+{
+    if (stream->is_frame_queue_closed()) co_return;
+    const int status = static_cast<int>(response.header().code());
+    std::vector<http2::Http2HeaderField> headers{{":status", std::to_string(status)}};
+    response.header().header_pairs().for_each_header([&](std::string_view name, std::string_view value) {
+        push_normalized_h2_header(headers, name, value);
+    });
+    co_await send_h2_parts(stream, status, std::move(headers), response.get_body_str(), head);
 }
 
 } // namespace
@@ -106,6 +129,55 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
     } else {
         auto match = router->find_handler(request->header().method(), request->header().uri());
         request->set_route_params(std::move(match.params));
+        if (match.fast_handler) {
+            http::HttpRequestView req_view;
+            auto& hdr = request->header();
+            req_view.populate_from(hdr.method(),
+                                   hdr.version(),
+                                   hdr.uri(),
+                                   request->body_str(),
+                                   true,
+                                   false,
+                                   false);
+            hdr.header_pairs().for_each_header(
+                [&req_view](std::string_view key, std::string_view value) {
+                    req_view.mutable_headers().add(key, value);
+                });
+            for (const auto& [k, v] : request->route_params()) {
+                req_view.mutable_route_params().emplace(k, v);
+            }
+            std::string fast_body;
+            http::HttpResponseWriter resp_writer(fast_body, head, http::HttpBodyCaptureTag{});
+            (*match.fast_handler)(req_view, resp_writer);
+            if (!resp_writer.is_committed()) {
+                resp_writer.finish();
+            }
+            if (stream->is_frame_queue_closed()) co_return;
+            if (resp_writer.used_raw_response()) {
+                http::HttpResponse parsed_raw;
+                std::vector<iovec> views{{.iov_base = fast_body.data(), .iov_len = fast_body.size()}};
+                const auto [parse_err, consumed] = parsed_raw.from_io_vec(views);
+                if (parse_err != http::kNoError || consumed == 0) {
+                    const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kInternalError);
+                    if (!reset) HTTP_LOG_WARN("[api-h2] [reset-fail]", "stream={} error={}", stream->stream_id(), reset.error().message());
+                    co_return;
+                }
+                const auto sent = co_await send_response(stream, std::move(parsed_raw), head);
+                if (!sent) HTTP_LOG_ERROR("[api-h2] [send-task-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
+                co_return;
+            }
+            const int status = static_cast<int>(resp_writer.status_code());
+            std::vector<http2::Http2HeaderField> headers{{":status", std::to_string(status)}};
+            if (!resp_writer.content_type_view().empty() && status != 204 && status != 304) {
+                headers.push_back({"content-type", std::string(resp_writer.content_type_view())});
+            }
+            resp_writer.for_each_header([&](std::string_view name, std::string_view value) {
+                push_normalized_h2_header(headers, name, value);
+            });
+            const auto sent = co_await send_h2_parts(stream, status, std::move(headers), std::move(fast_body), head);
+            if (!sent) HTTP_LOG_ERROR("[api-h2] [send-task-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
+            co_return;
+        }
         if (!match.request_handler) {
             http::HttpResponse missing;
             missing.header().code() = http::HttpStatusCode::NotFound_404;

@@ -291,6 +291,31 @@ int main()
         return 1;
     }
 
+    {
+        const uint16_t authPort = pick_free_port();
+        galay::mcp::McpHttpServer authServer("127.0.0.1", authPort, 1, 1);
+        galay::mcp::McpProductionPolicy authPolicy;
+        authPolicy.http_auth.mode = galay::mcp::McpHttpAuthPolicy::Mode::BearerToken;
+        authPolicy.http_auth.bearer_token = "v1-secret";
+        authServer.set_production_policy(authPolicy);
+        std::thread authThread([&authServer] { authServer.start(); });
+        if (!require(wait_until_listening(authPort), "v1 auth server did not start")) {
+            authServer.stop();
+            authThread.join();
+            return 1;
+        }
+        const int authFd = connect_with_retry(authPort);
+        send_all(authFd, make_post(initialize_body(99), "close"));
+        const auto authResp = read_http_response(authFd);
+        ::close(authFd);
+        authServer.stop();
+        authThread.join();
+        if (!require(authResp.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos,
+                     "v1 HTTP server auth failure must return HTTP 401 Unauthorized")) {
+            return 1;
+        }
+    }
+
     std::cout << "T9-HttpServerSecurityLifecycle PASS\n";
     return 0;
 }

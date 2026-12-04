@@ -1039,8 +1039,10 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     return {kNoError, header_length + out.m_content_length};
 }
 
+struct HttpBodyCaptureTag {};
+
 /**
- * @brief 零分配 HTTP/1.1 响应直写器（直接追加到连接写缓冲）
+ * @brief 零分配 HTTP/1.1 响应直写器（直接追加到连接写缓冲，或按 HttpBodyCaptureTag 捕获状态头与正文供 HTTP/2 直发）
  */
 class HttpResponseWriter
 {
@@ -1049,6 +1051,12 @@ public:
         : m_out(&out)
         , m_keep_alive(keep_alive)
         , m_head_only(head_only) {}
+
+    HttpResponseWriter(std::string& body_out, bool head_only, HttpBodyCaptureTag) noexcept
+        : m_out(&body_out)
+        , m_keep_alive(true)
+        , m_head_only(head_only)
+        , m_capture_body_only(true) {}
 
     HttpResponseWriter& status(HttpStatusCode code) noexcept
     {
@@ -1137,6 +1145,16 @@ public:
         }
         m_committed = true;
 
+        if (m_capture_body_only) {
+            if (!m_head_only &&
+                m_status != HttpStatusCode::NoContent_204 &&
+                m_status != HttpStatusCode::NotModified_304 &&
+                !payload.empty()) {
+                m_out->assign(payload.data(), payload.size());
+            }
+            return;
+        }
+
         // Ultra-fast single-append path for common 200 OK text/plain with no extra headers
         if (m_status == HttpStatusCode::OK_200 &&
             m_extra_header_count == 0 &&
@@ -1172,7 +1190,8 @@ public:
             m_out->append(v.data(), v.size());
             m_out->append("\r\n", 2);
         }
-        if (m_status != HttpStatusCode::NoContent_204) {
+        if (m_status != HttpStatusCode::NoContent_204 &&
+            m_status != HttpStatusCode::NotModified_304) {
             m_out->append("Content-Length: ", 16);
             fast_detail::append_uint_decimal(*m_out, payload.size());
             m_out->append("\r\n", 2);
@@ -1181,7 +1200,10 @@ public:
             m_out->append("Connection: close\r\n", 19);
         }
         m_out->append("\r\n", 2);
-        if (!m_head_only && m_status != HttpStatusCode::NoContent_204 && !payload.empty()) {
+        if (!m_head_only &&
+            m_status != HttpStatusCode::NoContent_204 &&
+            m_status != HttpStatusCode::NotModified_304 &&
+            !payload.empty()) {
             m_out->append(payload.data(), payload.size());
         }
     }
@@ -1199,11 +1221,26 @@ public:
             return;
         }
         m_committed = true;
+        m_raw_mode = true;
         m_out->append(raw_http_response.data(), raw_http_response.size());
     }
 
     bool is_committed() const noexcept { return m_committed; }
     bool wants_close() const noexcept { return !m_keep_alive; }
+    bool used_raw_response() const noexcept { return m_raw_mode; }
+    HttpStatusCode status_code() const noexcept { return m_status; }
+    std::string_view content_type_view() const noexcept { return m_content_type; }
+
+    template<typename Fn>
+    void for_each_header(Fn&& fn) const
+    {
+        for (size_t i = 0; i < m_extra_header_count; ++i) {
+            fn(m_extra_headers[i].first, m_extra_headers[i].second);
+        }
+        for (const auto& [k, v] : m_overflow_headers) {
+            fn(std::string_view(k), std::string_view(v));
+        }
+    }
 
 private:
     void write_status_line()
@@ -1229,6 +1266,8 @@ private:
     bool m_keep_alive = true;
     bool m_head_only = false;
     bool m_committed = false;
+    bool m_capture_body_only = false;
+    bool m_raw_mode = false;
 };
 
 /**
