@@ -30,6 +30,9 @@
 #if __has_include("../../galay-etcd/sync/etcd_client.h")
 #include "../../galay-etcd/sync/etcd_client.h"
 #endif
+#if __has_include("../../galay-kernel/async/async_byte_stream.h")
+#include "../../galay-kernel/async/async_byte_stream.h"
+#endif
 #if __has_include("../../galay-kernel/async/async_mutex.h")
 #include "../../galay-kernel/async/async_mutex.h"
 #endif

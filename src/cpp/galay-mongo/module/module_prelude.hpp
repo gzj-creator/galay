@@ -12,6 +12,9 @@
 
 #pragma once
 
+#if __has_include("../../galay-kernel/async/async_byte_stream.h")
+#include "../../galay-kernel/async/async_byte_stream.h"
+#endif
 #if __has_include("../../galay-kernel/async/async_semaphore.h")
 #include "../../galay-kernel/async/async_semaphore.h"
 #endif

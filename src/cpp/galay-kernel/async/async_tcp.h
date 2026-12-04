@@ -46,6 +46,7 @@
 #ifndef GALAY_KERNEL_ASYNC_TCP_H
 #define GALAY_KERNEL_ASYNC_TCP_H
 
+#include "async_byte_stream.h"
 #include "../common/defn.hpp"
 #include "../common/error.h"
 #include "../common/host.hpp"
@@ -544,6 +545,9 @@ private:
 private:
     std::shared_ptr<galay::kernel::IOController> m_controller;  ///< IO事件控制器；clone 共享同一实例
 };
+
+static_assert(AsyncByteStream<AsyncTcpSocket>);
+static_assert(HandleBackedAsyncByteStream<AsyncTcpSocket>);
 
 } // namespace galay::async
 

@@ -15,6 +15,7 @@
 #include "../ssl/ssl_context.h"
 #include "../ssl/ssl_engine.h"
 #include "awaitable.h"
+#include "../../galay-kernel/async/async_byte_stream.h"
 #include "../../galay-kernel/common/defn.hpp"
 #include "../../galay-kernel/common/host.hpp"
 #include "../../galay-kernel/common/handle_option.h"
@@ -323,6 +324,9 @@ private:
     bool m_isServer;            ///< 是否为服务端模式
     bool m_engineInitialized;   ///< SSL 引擎是否已初始化
 };
+
+static_assert(galay::async::AsyncByteStream<SslSocket>);
+static_assert(galay::async::HandleBackedAsyncByteStream<SslSocket>);
 
 } // namespace galay::ssl
 
