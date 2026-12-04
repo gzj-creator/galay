@@ -467,10 +467,64 @@ public:
      * @return 消息体解析成功时返回 true，否则返回 false
      */
     bool deserialize_body(const char* body, size_t length, bool has_metadata) {
+        size_t offset = 0;
+        if (!parse_body_prefix(body, length, has_metadata, offset)) {
+            return false;
+        }
+
+        // payload
+        if (offset < length) {
+            m_payload.assign(body + offset, body + length);
+            m_payload_owned = true;
+            m_payload_view = RpcPayloadView{
+                m_payload.data(),
+                m_payload.size(),
+                nullptr,
+                0
+            };
+        } else {
+            m_payload.clear();
+            m_payload_owned = true;
+            m_payload_view = RpcPayloadView{};
+        }
+
+        return true;
+    }
+
+    /**
+     * @brief 零拷贝反序列化请求体（payload 仅记录借用视图，不复制字节）
+     * @param body 消息体指针，在消息消费或触发 payload() 实体化前必须保持有效
+     * @param length 缓冲区字节数
+     * @param has_metadata header reserved位是否声明了metadata扩展
+     * @return 消息体解析成功时返回 true，否则返回 false
+     */
+    bool deserialize_body_view(const char* body, size_t length, bool has_metadata = false) {
+        size_t offset = 0;
+        if (!parse_body_prefix(body, length, has_metadata, offset)) {
+            return false;
+        }
+
+        m_payload.clear();
+        if (offset < length) {
+            m_payload_owned = false;
+            m_payload_view = RpcPayloadView{
+                body + offset,
+                length - offset,
+                nullptr,
+                0
+            };
+        } else {
+            m_payload_owned = true;
+            m_payload_view = RpcPayloadView{};
+        }
+        return true;
+    }
+
+private:
+    bool parse_body_prefix(const char* body, size_t length, bool has_metadata, size_t& offset) {
         if (length < 4) return false;
 
-        size_t offset = 0;
-
+        offset = 0;
         m_metadata.clear();
         if (has_metadata) {
             uint16_t possible_marker;
@@ -525,26 +579,8 @@ public:
         m_method_name.assign(body + offset, method_len);
         offset += method_len;
 
-        // payload
-        if (offset < length) {
-            m_payload.assign(body + offset, body + length);
-            m_payload_owned = true;
-            m_payload_view = RpcPayloadView{
-                m_payload.data(),
-                m_payload.size(),
-                nullptr,
-                0
-            };
-        } else {
-            m_payload.clear();
-            m_payload_owned = true;
-            m_payload_view = RpcPayloadView{};
-        }
-
         return true;
     }
-
-private:
     void move_from(RpcRequest&& other) noexcept {
         m_request_id = other.m_request_id;
         m_call_mode = other.m_call_mode;

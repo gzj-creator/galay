@@ -587,15 +587,20 @@ public:
                 RpcError(RpcErrorCode::kCancelled, "RPC call cancelled before send")));
         }
 
-        auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
-        if (scheduler == nullptr) {
+        if (!m_loops_ready.load(std::memory_order_acquire)) {
+            auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            if (scheduler == nullptr) {
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
+            }
+            auto loops_started = co_await ensure_loops_started(scheduler);
+            if (!loops_started.has_value() || !loops_started.value()) {
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+            }
+        } else if (m_shutdown_requested.load(std::memory_order_acquire)) {
             co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
-        }
-        auto loops_started = co_await ensure_loops_started(scheduler);
-        if (!loops_started.has_value() || !loops_started.value()) {
-            co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
 
         const uint32_t request_id = m_request_id.fetch_add(1, std::memory_order_relaxed);
@@ -701,15 +706,20 @@ public:
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
         }
 
-        auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
-        if (scheduler == nullptr) {
+        if (!m_loops_ready.load(std::memory_order_acquire)) {
+            auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            if (scheduler == nullptr) {
+                co_return RpcHeartbeatResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+            }
+            auto loops_started = co_await ensure_loops_started(scheduler);
+            if (!loops_started.has_value() || !loops_started.value()) {
+                co_return RpcHeartbeatResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+            }
+        } else if (m_shutdown_requested.load(std::memory_order_acquire)) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
-        }
-        auto loops_started = co_await ensure_loops_started(scheduler);
-        if (!loops_started.has_value() || !loops_started.value()) {
-            co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
 
         OutboundCall outbound;
@@ -857,6 +867,7 @@ private:
             co_return true;
         }
 
+        m_loops_drained_waiter = std::make_shared<AsyncWaiter<void>>();
         const size_t loops_before_start = m_active_loops.fetch_add(2, std::memory_order_acq_rel);
         if (loops_before_start > std::numeric_limits<size_t>::max() - 2) {
             RPC_LOG_WARN("[channel] [loops] [count-overflow-risk]",
@@ -870,6 +881,7 @@ private:
                              "previous={}",
                              loops_before_sub);
             }
+            m_loops_drained_waiter.reset();
             m_loops_started.store(false, std::memory_order_release);
             co_return false;
         }
@@ -887,13 +899,28 @@ private:
                              "state={}",
                              1);
             }
+            m_loops_drained_waiter.reset();
             m_loops_started.store(false, std::memory_order_release);
             co_return false;
         }
+        m_loops_ready.store(true, std::memory_order_release);
         co_return true;
     }
 
     Task<std::expected<void, IOError>> wait_for_background_tasks(std::chrono::milliseconds timeout) {
+        if (m_active_loops.load(std::memory_order_acquire) == 0) {
+            co_return std::expected<void, IOError>{};
+        }
+        if (auto waiter = m_loops_drained_waiter; waiter != nullptr) {
+            if (m_active_loops.load(std::memory_order_acquire) == 0) {
+                co_return std::expected<void, IOError>{};
+            }
+            auto wait_res = co_await waiter->wait().timeout(timeout);
+            if (!wait_res.has_value() && m_active_loops.load(std::memory_order_acquire) != 0) {
+                co_return std::unexpected(IOError(kTimeout, 0));
+            }
+            co_return std::expected<void, IOError>{};
+        }
         const auto deadline = std::chrono::steady_clock::now() + timeout;
         while (m_active_loops.load(std::memory_order_acquire) != 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
@@ -1478,6 +1505,9 @@ private:
                 RPC_LOG_WARN("[channel] [loops] [guard-underflow]",
                              "previous={}",
                              loops_before_sub);
+            } else if (loops_before_sub == 1 && m_channel.m_loops_drained_waiter != nullptr) {
+                // 全部后台循环均已退出，发布一次性完成事件唤醒 close()
+                (void)m_channel.m_loops_drained_waiter->notify();
             }
         }
 
@@ -1497,11 +1527,13 @@ private:
     RpcMetricsSink m_metrics;                  ///< 指标回调
     galay::mpsc::UnboundedChannel<OutboundCall> m_outbound;      ///< 线程安全出站队列
     std::vector<std::pair<uint32_t, std::shared_ptr<RpcChannelPendingHeartbeat>>> m_pending_heartbeats;  ///< heartbeat等待表
+    std::shared_ptr<AsyncWaiter<void>> m_loops_drained_waiter;  ///< 后台loop排空事件等待器
     size_t m_ring_buffer_size;                 ///< ring buffer大小
     std::atomic<size_t> m_pending_count{0};    ///< 无锁诊断用pending数量快照
     std::atomic<uint32_t> m_request_id{0};     ///< 请求ID生成器
     std::atomic<size_t> m_active_loops{0};      ///< 仍在访问通道状态的后台loop数量
-    std::atomic<bool> m_loops_started{false};  ///< reader/writer loop是否已启动
+    std::atomic<bool> m_loops_started{false};  ///< reader/writer loop启动认领标志
+    std::atomic<bool> m_loops_ready{false};    ///< reader/writer loop已完成调度就绪标志
     std::atomic<bool> m_shutdown_requested{false};  ///< 是否请求关闭
     bool m_tcp_no_delay = true;                ///< 是否为连接 socket 启用 TCP_NODELAY
 };

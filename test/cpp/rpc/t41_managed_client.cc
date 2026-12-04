@@ -149,6 +149,44 @@ Task<void> run_managed_checks(uint16_t port, TestState* state)
         co_return;
     }
 
+    // 验证单连接并发多路复用：多个并发调用共享同一个底层连接且不排队超限
+    auto runtime = RuntimeHandle::current();
+    if (!runtime.has_value()) {
+        fail(state, "runtime handle unavailable for concurrent multiplexing check");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+    static constexpr int kConcurrentCalls = 8;
+    std::atomic<int> completed_calls{0};
+    std::atomic<bool> concurrent_ok{true};
+    for (int i = 0; i < kConcurrentCalls; ++i) {
+        auto spawned = runtime->spawn_io([](RpcManagedClient* client_ptr,
+                                            int index,
+                                            std::atomic<int>* completed_ptr,
+                                            std::atomic<bool>* ok_ptr) -> Task<void> {
+            const std::string msg = "mux-" + std::to_string(index);
+            auto mux_res = co_await client_ptr->call("ManagedService", "echo", msg);
+            if (!payload_equals(mux_res, msg)) {
+                ok_ptr->store(false, std::memory_order_release);
+            }
+            completed_ptr->fetch_add(1, std::memory_order_acq_rel);
+            co_return;
+        }(&client, i, &completed_calls, &concurrent_ok));
+        if (!spawned.has_value()) {
+            fail(state, "failed to spawn concurrent managed call");
+            state->done.store(true, std::memory_order_release);
+            co_return;
+        }
+    }
+    while (completed_calls.load(std::memory_order_acquire) < kConcurrentCalls) {
+        co_await sleep(std::chrono::milliseconds(1));
+    }
+    if (!concurrent_ok.load(std::memory_order_acquire) || client.pooled_client_count() != 1) {
+        fail(state, "concurrent managed calls did not multiplex over single pooled client");
+        state->done.store(true, std::memory_order_release);
+        co_return;
+    }
+
     RpcClient direct;
     auto connect_result = co_await direct.connect("127.0.0.1", port);
     if (!connect_result.has_value()) {

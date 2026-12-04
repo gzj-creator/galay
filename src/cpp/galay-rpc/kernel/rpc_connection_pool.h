@@ -58,6 +58,7 @@ struct RpcEndpoint {
 struct RpcConnectionPoolConfig {
     size_t min_connections_per_endpoint = 0;  ///< ensureEndpoint时预热的最小逻辑连接数
     size_t max_connections_per_endpoint = 1;  ///< 单endpoint最大逻辑连接数，0会规范化为1
+    size_t max_in_flight_per_connection = 1;  ///< 单逻辑连接允许的最大并发租约数，0会规范化为1
     size_t max_waiters_per_endpoint = 64;     ///< 单endpoint最大等待协程数
     std::chrono::milliseconds idle_ttl{0};    ///< 预留：空闲连接最大保留时间，0表示不主动淘汰
     std::chrono::milliseconds max_lifetime{0};///< 预留：连接最大生命周期，0表示不按寿命淘汰
@@ -170,7 +171,7 @@ public:
         auto& bucket = bucket_for(endpoint);
         while (bucket.total < m_config.min_connections_per_endpoint &&
                bucket.total < m_config.max_connections_per_endpoint) {
-            bucket.available.push_back(new_connection(endpoint));
+            bucket.connections.push_back(LogicalConnection{m_next_id++, 0, false});
             ++bucket.total;
         }
         return {};
@@ -210,14 +211,18 @@ public:
      * @param connection acquire返回的租约
      * @return 成功或无效租约错误
      *
-     * @details broken连接不会复用；如果仍有waiter且未shutdown，会创建替代连接唤醒
-     *          一个waiter。正常连接优先交给等待者，否则回收到available队列。
+     * @details broken连接不会继续复用；如果仍有waiter且未shutdown，会创建替代连接或复用可用槽位唤醒
+     *          等待者。支持单逻辑连接并发租约复用。
      */
     std::expected<void, RpcError> release(RpcPooledConnection connection) {
         if (!connection.valid()) {
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pooled connection is invalid"));
         }
+        const uint64_t conn_id = connection.id();
+        const bool is_broken = connection.broken();
+        connection.m_valid = false;
+
         auto* bucket = find_bucket_mutable(connection.endpoint());
         if (bucket == nullptr) {
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
@@ -229,25 +234,31 @@ public:
         }
 
         if (m_shutdown) {
-            if (bucket->total > 0) {
-                --bucket->total;
+            bucket->connections.clear();
+            bucket->total = 0;
+            return {};
+        }
+
+        for (auto it = bucket->connections.begin(); it != bucket->connections.end(); ++it) {
+            if (it->id != conn_id) {
+                continue;
             }
-            return {};
-        }
-
-        if (connection.broken()) {
-            if (bucket->total > 0) {
-                --bucket->total;
+            if (it->in_flight > 0) {
+                --it->in_flight;
             }
-            wake_next_waiter(*bucket);
-            return {};
+            if (is_broken && !it->broken) {
+                it->broken = true;
+                if (bucket->total > 0) {
+                    --bucket->total;
+                }
+            }
+            if (it->broken && it->in_flight == 0) {
+                bucket->connections.erase(it);
+            }
+            break;
         }
 
-        if (!bucket->waiters.empty() && wake_next_waiter(*bucket, std::move(connection))) {
-            return {};
-        }
-
-        bucket->available.push_back(std::move(connection));
+        wake_waiters(*bucket);
         return {};
     }
 
@@ -263,22 +274,31 @@ public:
         RpcError error(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down");
         for (auto& [_, bucket] : m_buckets) {
             for (auto& waiter : bucket.waiters) {
-                waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)));
+                (void)waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)));
             }
             bucket.waiters.clear();
-            bucket.available.clear();
+            bucket.connections.clear();
             bucket.in_use = 0;
             bucket.total = 0;
         }
         return {};
     }
 
-    /// @brief 指定endpoint可复用连接数量
+    /// @brief 指定endpoint仍具剩余并发租约容量的健康连接数量
     /// @param endpoint 服务端点
     /// @return 对应的大小或数量
     size_t available_count(const RpcEndpoint& endpoint) const {
         const auto* bucket = find_bucket(endpoint);
-        return bucket == nullptr ? 0 : bucket->available.size();
+        if (bucket == nullptr) {
+            return 0;
+        }
+        size_t count = 0;
+        for (const auto& conn : bucket->connections) {
+            if (!conn.broken && conn.in_flight < m_config.max_in_flight_per_connection) {
+                ++count;
+            }
+        }
+        return count;
     }
 
     /// @brief 指定endpoint当前租出数量
@@ -310,9 +330,15 @@ private:
         AsyncWaiter<RpcPoolAcquireResult> waiter;
     };
 
+    struct LogicalConnection {
+        uint64_t id = 0;
+        size_t in_flight = 0;
+        bool broken = false;
+    };
+
     struct EndpointBucket {
         RpcEndpoint endpoint;
-        std::deque<RpcPooledConnection> available;
+        std::deque<LogicalConnection> connections;
         std::deque<std::shared_ptr<PoolWaiter>> waiters;
         size_t in_use = 0;
         size_t total = 0;
@@ -332,6 +358,9 @@ private:
         if (config.max_connections_per_endpoint == 0) {
             config.max_connections_per_endpoint = 1;
         }
+        if (config.max_in_flight_per_connection == 0) {
+            config.max_in_flight_per_connection = 1;
+        }
         if (config.min_connections_per_endpoint > config.max_connections_per_endpoint) {
             config.min_connections_per_endpoint = config.max_connections_per_endpoint;
         }
@@ -340,10 +369,6 @@ private:
 
     static bool is_valid_endpoint(const RpcEndpoint& endpoint) {
         return !endpoint.host.empty() && endpoint.port != 0;
-    }
-
-    RpcPooledConnection new_connection(const RpcEndpoint& endpoint) {
-        return RpcPooledConnection(endpoint, m_next_id++);
     }
 
     EndpointBucket& bucket_for(const RpcEndpoint& endpoint) {
@@ -384,6 +409,37 @@ private:
         return &it->second;
     }
 
+    std::optional<RpcPooledConnection> checkout_from_bucket(EndpointBucket& bucket) {
+        for (auto& conn : bucket.connections) {
+            if (!conn.broken && conn.in_flight == 0) {
+                ++conn.in_flight;
+                ++bucket.in_use;
+                return RpcPooledConnection(bucket.endpoint, conn.id);
+            }
+        }
+        if (bucket.total < m_config.max_connections_per_endpoint) {
+            const uint64_t id = m_next_id++;
+            bucket.connections.push_back(LogicalConnection{id, 1, false});
+            ++bucket.total;
+            ++bucket.in_use;
+            return RpcPooledConnection(bucket.endpoint, id);
+        }
+        LogicalConnection* best = nullptr;
+        for (auto& conn : bucket.connections) {
+            if (!conn.broken && conn.in_flight < m_config.max_in_flight_per_connection) {
+                if (best == nullptr || conn.in_flight < best->in_flight) {
+                    best = &conn;
+                }
+            }
+        }
+        if (best != nullptr) {
+            ++best->in_flight;
+            ++bucket.in_use;
+            return RpcPooledConnection(bucket.endpoint, best->id);
+        }
+        return std::nullopt;
+    }
+
     RpcPoolAcquireResult try_acquire(const RpcEndpoint& endpoint) {
         if (!is_valid_endpoint(endpoint)) {
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
@@ -395,49 +451,23 @@ private:
         }
 
         auto& bucket = bucket_for(endpoint);
-        if (!bucket.available.empty()) {
-            auto connection = std::move(bucket.available.front());
-            bucket.available.pop_front();
-            ++bucket.in_use;
-            return connection;
-        }
-        if (bucket.total < m_config.max_connections_per_endpoint) {
-            ++bucket.total;
-            ++bucket.in_use;
-            return new_connection(endpoint);
+        if (auto lease = checkout_from_bucket(bucket); lease.has_value()) {
+            return std::move(*lease);
         }
         return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                         "RPC connection pool is exhausted"));
     }
 
-    bool wake_next_waiter(EndpointBucket& bucket, RpcPooledConnection connection) {
-        while (!bucket.waiters.empty()) {
+    void wake_waiters(EndpointBucket& bucket) {
+        while (!bucket.waiters.empty() && !m_shutdown) {
+            auto lease = checkout_from_bucket(bucket);
+            if (!lease.has_value()) {
+                return;
+            }
             auto waiter = std::move(bucket.waiters.front());
             bucket.waiters.pop_front();
-            ++bucket.in_use;
-            waiter->waiter.notify(RpcPoolAcquireResult(std::move(connection)));
-            return true;
+            (void)waiter->waiter.notify(RpcPoolAcquireResult(std::move(*lease)));
         }
-        return false;
-    }
-
-    bool wake_next_waiter(EndpointBucket& bucket) {
-        while (!bucket.waiters.empty()) {
-            if (m_shutdown) {
-                return false;
-            }
-            if (bucket.total >= m_config.max_connections_per_endpoint) {
-                return false;
-            }
-            ++bucket.total;
-            auto replacement = new_connection(bucket.endpoint);
-            auto waiter = std::move(bucket.waiters.front());
-            bucket.waiters.pop_front();
-            ++bucket.in_use;
-            waiter->waiter.notify(RpcPoolAcquireResult(std::move(replacement)));
-            return true;
-        }
-        return false;
     }
 
     RpcConnectionPoolConfig m_config;

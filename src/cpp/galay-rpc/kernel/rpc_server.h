@@ -263,6 +263,7 @@ public:
             return sock;
         };
 
+        m_listener_fds.clear();
 #if defined(__linux__)
         const size_t io_count = m_runtime.get_io_scheduler_count();
         if (m_config.port != 0 && io_count > 1) {
@@ -278,6 +279,10 @@ public:
                 listeners.push_back(std::move(*sock));
             }
             if (reuseport_ok) {
+                m_listener_fds.reserve(io_count);
+                for (const auto& listener : listeners) {
+                    m_listener_fds.push_back(listener.handle().fd);
+                }
                 m_running.store(true, std::memory_order_release);
                 for (size_t i = 0; i < io_count; ++i) {
                     auto* scheduler = m_runtime.get_io_scheduler(i);
@@ -287,6 +292,7 @@ public:
                                        "Failed to schedule accept loop");
                         RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
                         m_running.store(false, std::memory_order_release);
+                        shutdown_listeners();
                         m_runtime.stop();
                         return std::unexpected(std::move(error));
                     }
@@ -309,6 +315,7 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        m_listener_fds.push_back(listener_result->handle().fd);
         m_running.store(true, std::memory_order_release);
         auto* scheduler = m_runtime.get_next_io_scheduler();
         if (!schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
@@ -316,6 +323,7 @@ public:
                            "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
             m_running.store(false, std::memory_order_release);
+            shutdown_listeners();
             m_runtime.stop();
             return std::unexpected(std::move(error));
         }
@@ -329,6 +337,7 @@ public:
     void stop() {
         if (m_running.exchange(false, std::memory_order_acq_rel)) {
             RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
+            shutdown_listeners();
             m_runtime.stop();
         }
     }
@@ -654,24 +663,26 @@ private:
                 request.call_mode(rpc_decode_call_mode(header.m_flags));
                 request.end_of_stream(rpc_is_end_stream(header.m_flags));
 
+                size_t deferred_rb_consume = 0;
                 if (readable >= frame_size) {
                     bool parsed = false;
                     if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
                         const auto* base = static_cast<const char*>(read_iovecs[0].iov_base);
-                        parsed = request.deserialize_body(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata);
+                        parsed = request.deserialize_body_view(base + RPC_HEADER_SIZE, header.m_body_length, has_metadata);
                     } else {
                         body_scratch.resize(header.m_body_length);
                         if (header.m_body_length > 0) {
                             detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, body_scratch.data(), header.m_body_length);
                         }
-                        parsed = request.deserialize_body(body_scratch.data(), header.m_body_length, has_metadata);
+                        parsed = request.deserialize_body_view(body_scratch.data(), header.m_body_length, has_metadata);
                     }
-                    rb.consume(frame_size);
                     if (!parsed) {
+                        rb.consume(frame_size);
                         m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
                         conn_failed = true;
                         break;
                     }
+                    deferred_rb_consume = frame_size;
                 } else if (frame_size > rb.capacity()) {
                     // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 body_scratch。
                     if (!write_buf.empty()) {
@@ -727,7 +738,7 @@ private:
                     if (conn_failed || !m_running.load(std::memory_order_acquire)) {
                         break;
                     }
-                    if (!request.deserialize_body(body_scratch.data(), header.m_body_length, has_metadata)) {
+                    if (!request.deserialize_body_view(body_scratch.data(), header.m_body_length, has_metadata)) {
                         m_last_error = RpcError(RpcErrorCode::kDeserializationError, "Failed to parse request body");
                         conn_failed = true;
                         break;
@@ -776,6 +787,10 @@ private:
                         RpcContext ctx(request, response);
                         co_await (*handler)(ctx);
                     }
+                }
+
+                if (deferred_rb_consume > 0) {
+                    rb.consume(deferred_rb_consume);
                 }
 
                 auto appended = response.append_serialized(write_buf);
@@ -869,9 +884,23 @@ private:
     }
 
 private:
+    void shutdown_listeners() noexcept {
+        for (int fd : m_listener_fds) {
+            if (fd >= 0) {
+                int rc = 0;
+                do {
+                    rc = ::shutdown(fd, SHUT_RDWR);
+                } while (rc < 0 && errno == EINTR);
+                (void)rc; // 允许已在停止流程中关闭或未连接的监听套接字忽略错误
+            }
+        }
+        m_listener_fds.clear();
+    }
+
     RpcServerConfig m_config;          ///< 服务器配置
     Runtime m_runtime;                 ///< 运行时
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
+    std::vector<int> m_listener_fds;   ///< 监听套接字fd列表，用于stop()主动唤醒accept
     std::optional<RpcError> m_last_error; ///< 最后一次错误
     std::atomic<bool> m_running{false}; ///< 运行标志
 };
