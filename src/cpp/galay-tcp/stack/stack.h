@@ -316,7 +316,7 @@ private:
 
     bool prepare_next_new_segment(Control& connection, uint32_t max_bytes, TcpPayload& out_payload,
                                   bool& out_psh, uint16_t& out_gso_mss);
-    void commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload);
+    void commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload, uint16_t gso_mss = 0);
 
     TcpConfig m_config;
     uint64_t m_now;
@@ -441,6 +441,9 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
             if (!handshake && window == 0) {
                 break;
             }
+            const uint16_t eff_mss = static_cast<uint16_t>(
+                std::max<uint32_t>(1, std::min<uint32_t>(connection.send_mss,
+                                                         m_config.mtu - (connection.timestamps ? 52 : 40))));
             if (allow < seq_len && !handshake && !sent.payload.empty()) {
                 // 窗口不足以重传整段且当前无在途数据时，先发可容纳前缀；已有在途则等待 ACK 腾窗。
                 if (pipe > 0) {
@@ -450,7 +453,9 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
                 auto flags = sent.flags;
                 flags.fin = false;
                 flags.psh = false;
-                const auto seg = build_segment(connection, sent.sequence, flags, sent.payload.slice(0, part_len));
+                const uint16_t retransmit_gso = part_len > eff_mss ? eff_mss : uint16_t{0};
+                const auto seg = build_segment(connection, sent.sequence, flags,
+                                               sent.payload.slice(0, part_len), retransmit_gso);
                 if (!try_send(seg)) {
                     return emitted;
                 }
@@ -462,7 +467,8 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
                 }
                 break;
             }
-            const auto seg = build_segment(connection, sent.sequence, sent.flags, sent.payload);
+            const uint16_t retransmit_gso = sent.payload.size() > eff_mss ? eff_mss : uint16_t{0};
+            const auto seg = build_segment(connection, sent.sequence, sent.flags, sent.payload, retransmit_gso);
             if (!try_send(seg)) {
                 return emitted;
             }
@@ -479,7 +485,11 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
     if (emitted < quota && connection.pending_tlp_probe) {
         if (!connection.flight.empty() && connection.send_window > 0) {
             auto& tail = connection.flight.back();
-            const auto seg = build_segment(connection, tail.sequence, tail.flags, tail.payload);
+            const uint16_t eff_mss = static_cast<uint16_t>(
+                std::max<uint32_t>(1, std::min<uint32_t>(connection.send_mss,
+                                                         m_config.mtu - (connection.timestamps ? 52 : 40))));
+            const uint16_t tlp_gso = tail.payload.size() > eff_mss ? eff_mss : uint16_t{0};
+            const auto seg = build_segment(connection, tail.sequence, tail.flags, tail.payload, tlp_gso);
             if (!try_send(seg)) {
                 return emitted;
             }
@@ -510,7 +520,7 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
                 // 失败时不修改 pending / flight / send_next，保持完全无损重试。
                 return emitted;
             }
-            commit_new_segment(connection, flags, std::move(payload));
+            commit_new_segment(connection, flags, std::move(payload), gso_mss);
         }
 
         if (emitted < quota && connection.shutdown && connection.pending.empty() &&

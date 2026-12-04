@@ -283,6 +283,56 @@ int test_syn_cookie_and_time_wait_reuse() {
     return 0;
 }
 
+int test_tso_partial_sack_and_single_mss_retransmit() {
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    server_cfg.timestamps = client_cfg.timestamps = false;
+    server_cfg.delayed_ack_ms = 0;
+    client_cfg.max_tso_size = 8192;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    constexpr size_t mss = 536;
+    std::vector<std::byte> data(mss * 6);
+    for (size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::byte>((i * 7) & 0xff);
+    }
+    CHECK(client->send(link.client_id, data) == data.size());
+    client->drain(link.from_client);
+    // 首次发送合成为单个 TSO 超大段（gso_mss == 536，载荷 6 * 536）
+    CHECK(link.from_client.segments.size() == 1);
+    const auto tso_seg = link.from_client.segments[0];
+    CHECK(tso_seg.gso_mss == mss && tso_seg.payload.size() == data.size());
+    link.from_client.segments.clear();
+
+    // 模拟网卡 TSO 切分为 6 个 MSS 包后，第 0 包丢失、第 1..5 包到达对端触发 SACK
+    for (size_t idx = 1; idx < 6; ++idx) {
+        tcp::TcpSegment wire_seg = tso_seg;
+        wire_seg.gso_mss = 0;
+        wire_seg.sequence = tso_seg.sequence + static_cast<uint32_t>(idx * mss);
+        wire_seg.payload = tso_seg.payload.slice(idx * mss, mss);
+        wire_seg.flags.psh = (idx == 5);
+        server->input(fixture::flip(wire_seg));
+        server->drain(link.from_server);
+        fixture::transfer(link.from_server, *client);
+    }
+
+    // 客户端应识别部分 SACK 并精准重传丢失的第 0 个 MSS 段（而非忽略 SACK 或重传整块 6*MSS）
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1);
+    CHECK(link.from_client.segments[0].sequence == tso_seg.sequence);
+    CHECK(link.from_client.segments[0].payload.size() == mss);
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    CHECK(client->connection_info(link.client_id)->send_buffered == 0);
+    CHECK(server->consume(link.server_id, data.size()));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -291,5 +341,6 @@ int main() {
            test_rto_skips_sacked_segments() ||
            test_tlp_tail_loss_probe() ||
            test_pull_backpressure_and_small_packet_truesize() ||
-           test_syn_cookie_and_time_wait_reuse();
+           test_syn_cookie_and_time_wait_reuse() ||
+           test_tso_partial_sack_and_single_mss_retransmit();
 }

@@ -50,7 +50,7 @@ public:
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EADDRINUSE});
         }
         if ((m_count + m_tombstones + 1) * 2 > m_table.size()) {
-            rehash(std::max<size_t>(16, m_table.size() * 2));
+            rehash(std::bit_ceil(std::max<size_t>(16, (m_count + 1) * 4)));
         }
         insert_unchecked(port, &handler);
         ++m_count;

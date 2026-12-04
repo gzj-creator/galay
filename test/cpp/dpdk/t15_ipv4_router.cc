@@ -163,6 +163,19 @@ int main() {
               udp1 && udp1->source_port() == 7002 && udp1->destination_port() == 7003 &&
               udp1->payload().size() == mcast_data.size() && udp1->payload()[2] == std::byte{'!'});
     }
+    // 验证 UdpEndpoint 高频 bind/unbind 墓碑清理不会触发指数级扩容
+    {
+        struct NoopUdp {
+            void on_udp(dpdk::QueueContext&, dpdk::Mbuf&, const stack::UdpDatagram&) {}
+        } noop;
+        stack::UdpEndpoint<NoopUdp> ep;
+        for (uint16_t iter = 0; iter < 512; ++iter) {
+            const uint16_t p = static_cast<uint16_t>(10000 + (iter % 256));
+            CHECK(ep.bind(p, noop));
+            CHECK(ep.unbind(p));
+        }
+        CHECK(ep.bind(20000, noop) && ep.unbind(20000));
+    }
     CHECK(resolver.pending_drops() == 0 && pool->available() == 255);
     return 0;
 }

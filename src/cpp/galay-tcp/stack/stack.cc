@@ -912,7 +912,7 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
     return true;
 }
 
-void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload) {
+void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload, uint16_t gso_mss) {
     size_t remaining = payload.size();
     while (remaining > 0 && !connection.pending.empty()) {
         auto& front = connection.pending.front();
@@ -924,10 +924,33 @@ void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, TcpPayloa
             remaining = 0;
         }
     }
-    const uint32_t seg_len = static_cast<uint32_t>(payload.size());
-    connection.flight.emplace_back(detail::TcpTransmission{
-        connection.send_next, flags, std::move(payload), m_now});
-    connection.send_next += seg_len + flags.syn + flags.fin;
+    if (gso_mss > 0 && payload.size() > gso_mss) {
+        // 按硬件 TSO 实际上线的 gso_mss 粒度记录在途段（零拷贝 slice），确保 SACK 部分确认与单 MSS 精准重传。
+        size_t offset = 0;
+        const size_t total = payload.size();
+        while (offset < total) {
+            const size_t chunk_len = std::min<size_t>(gso_mss, total - offset);
+            const bool first_slice = (offset == 0);
+            const bool last_slice = (offset + chunk_len == total);
+            TcpFlags slice_flags = flags;
+            if (!first_slice) {
+                slice_flags.syn = false;
+            }
+            if (!last_slice) {
+                slice_flags.psh = false;
+                slice_flags.fin = false;
+            }
+            connection.flight.emplace_back(detail::TcpTransmission{
+                connection.send_next, slice_flags, payload.slice(offset, chunk_len), m_now});
+            connection.send_next += static_cast<uint32_t>(chunk_len) + slice_flags.syn + slice_flags.fin;
+            offset += chunk_len;
+        }
+    } else {
+        const uint32_t seg_len = static_cast<uint32_t>(payload.size());
+        connection.flight.emplace_back(detail::TcpTransmission{
+            connection.send_next, flags, std::move(payload), m_now});
+        connection.send_next += seg_len + flags.syn + flags.fin;
+    }
     if (connection.rto_at == kNoDeadline) {
         connection.rto_at = m_now + connection.rto;
     }

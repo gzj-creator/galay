@@ -52,22 +52,22 @@ cxxflags = ["-UNDEBUG"]
 
 [targets.test_net_import]
 kind = "bin"
-main = "test/cpp/dpdk/import/net.cc"
+main = "test/cpp/dpdk/import/t1_net.cc"
 required_features = ["net"]
 
 [targets.test_tcp_import]
 kind = "bin"
-main = "test/cpp/dpdk/import/tcp.cc"
+main = "test/cpp/dpdk/import/t2_tcp.cc"
 required_features = ["tcp"]
 
 [targets.test_udp_import]
 kind = "bin"
-main = "test/cpp/dpdk/import/udp.cc"
+main = "test/cpp/dpdk/import/t3_udp.cc"
 required_features = ["udp"]
 
 [targets.test_arp_import]
 kind = "bin"
-main = "test/cpp/dpdk/import/arp.cc"
+main = "test/cpp/dpdk/import/t4_arp.cc"
 required_features = ["arp"]
 
 [targets.test_dpdk_import]
