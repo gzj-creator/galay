@@ -354,9 +354,6 @@
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
-#if __has_include(<condition_variable>)
-#include <condition_variable>
-#endif
 #if __has_include(<coroutine>)
 #include <coroutine>
 #endif
@@ -474,6 +471,9 @@
 #if __has_include(<sched.h>)
 #include <sched.h>
 #endif
+#if __has_include(<semaphore>)
+#include <semaphore>
+#endif
 #if __has_include(<span>)
 #include <span>
 #endif
@@ -533,6 +533,9 @@
 #endif
 #if __has_include(<unordered_map>)
 #include <unordered_map>
+#endif
+#if __has_include(<unordered_set>)
+#include <unordered_set>
 #endif
 #if __has_include(<utility>)
 #include <utility>

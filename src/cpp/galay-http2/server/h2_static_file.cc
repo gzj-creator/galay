@@ -7,19 +7,12 @@
 #include <chrono>
 #include <sstream>
 #include <string_view>
+#include <sys/stat.h>
 
 namespace galay::http2
 {
 
 namespace {
-
-std::time_t to_time_t(std::filesystem::file_time_type file_time)
-{
-    const auto system_time = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
-        file_time - std::filesystem::file_time_type::clock::now() +
-        std::chrono::system_clock::now());
-    return std::chrono::system_clock::to_time_t(system_time);
-}
 
 std::string extension_to_mime(const std::filesystem::path& path)
 {
@@ -30,13 +23,10 @@ std::string extension_to_mime(const std::filesystem::path& path)
     return galay::http::MimeType::convert_to_mime_type(ext);
 }
 
-std::string strip_query(std::string_view path)
+std::string_view strip_query_view(std::string_view path) noexcept
 {
     const auto query_pos = path.find('?');
-    if (query_pos == std::string_view::npos) {
-        return std::string(path);
-    }
-    return std::string(path.substr(0, query_pos));
+    return query_pos == std::string_view::npos ? path : path.substr(0, query_pos);
 }
 
 } // namespace
@@ -166,7 +156,7 @@ std::optional<H2StaticFileFastLookup> H2StaticFileCache::lookup_fast200(
 std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::find_or_load_entry(
     std::string_view request_path)
 {
-    const auto cache_path = strip_query(request_path);
+    const std::string_view cache_path = strip_query_view(request_path);
     auto current = m_snapshot.load(std::memory_order_acquire);
     if (auto path_it = current->request_path_cache.find(cache_path);
         path_it != current->request_path_cache.end()) {
@@ -175,9 +165,24 @@ std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::find_or_load_
             return entry_it->second;
         }
     }
+    if (current->negative_paths.contains(cache_path)) {
+        return nullptr;
+    }
 
     auto file_path = normalize_request_path(cache_path);
     if (file_path.empty()) {
+        if (m_config.max_negative_entries > 0 && !cache_path.empty() && cache_path.size() <= 512) {
+            while (current->negative_paths.size() < m_config.max_negative_entries &&
+                   !current->negative_paths.contains(cache_path)) {
+                auto next = std::make_shared<CacheSnapshot>(*current);
+                next->negative_paths.emplace(cache_path);
+                std::shared_ptr<const CacheSnapshot> published = std::move(next);
+                if (m_snapshot.compare_exchange_weak(
+                        current, published, std::memory_order_release, std::memory_order_acquire)) {
+                    break;
+                }
+            }
+        }
         return nullptr;
     }
     const std::string key = file_path.string();
@@ -185,16 +190,28 @@ std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::find_or_load_
     if (auto existing = current->entries.find(key); existing != current->entries.end()) {
         loaded_entry = existing->second;
     } else {
-        std::error_code ec;
-        if (!std::filesystem::is_regular_file(file_path, ec) || ec) {
+        auto maybe_entry = load_entry(file_path);
+        if (!maybe_entry.has_value()) {
             return nullptr;
         }
-        loaded_entry = std::make_shared<const Entry>(load_entry(file_path));
+        loaded_entry = std::make_shared<const Entry>(std::move(*maybe_entry));
+    }
+
+    if (m_config.max_cached_entries == 0) {
+        return loaded_entry;
     }
 
     while (true) {
         auto next = std::make_shared<CacheSnapshot>(*current);
-        next->request_path_cache[cache_path] = key;
+        if (next->entries.size() >= m_config.max_cached_entries && !next->entries.contains(key)) {
+            next->entries.clear();
+            next->request_path_cache.clear();
+        }
+        if (next->request_path_cache.size() >= m_config.max_cached_entries * 2 &&
+            !next->request_path_cache.contains(cache_path)) {
+            next->request_path_cache.clear();
+        }
+        next->request_path_cache.insert_or_assign(std::string(cache_path), key);
         auto [it, inserted] = next->entries.emplace(key, loaded_entry);
         std::shared_ptr<const Entry> result_entry = inserted ? loaded_entry : it->second;
         std::shared_ptr<const CacheSnapshot> published = std::move(next);
@@ -209,31 +226,29 @@ std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::find_or_load_
 }
 
 std::filesystem::path H2StaticFileCache::normalize_request_path(
-    const std::string& request_path) const
+    std::string_view request_path) const
 {
-    if (request_path.empty() || request_path.find('\0') != std::string::npos) {
+    if (request_path.empty() || request_path.find('\0') != std::string_view::npos) {
         return {};
     }
 
-    std::string relative = request_path;
-    const auto query_pos = relative.find('?');
-    if (query_pos != std::string::npos) {
-        relative.resize(query_pos);
+    while (!request_path.empty() && request_path.front() == '/') {
+        request_path.remove_prefix(1);
     }
-    while (!relative.empty() && relative.front() == '/') {
-        relative.erase(relative.begin());
-    }
-    if (relative.empty()) {
-        relative = "index.html";
-    }
+    const std::string_view relative = request_path.empty() ? std::string_view("index.html") : request_path;
 
     std::error_code ec;
     auto candidate = (m_root / relative).lexically_normal();
     if (!is_inside_root(candidate)) {
         return {};
     }
-    if (!std::filesystem::exists(candidate, ec) || ec) {
+    struct stat lstat_buf{};
+    if (::lstat(candidate.c_str(), &lstat_buf) != 0) {
         return {};
+    }
+    if (!S_ISLNK(lstat_buf.st_mode)) {
+        // Common non-symlink path: candidate is already lexically normalized inside canonical m_root
+        return S_ISREG(lstat_buf.st_mode) ? candidate : std::filesystem::path{};
     }
     auto canonical = std::filesystem::weakly_canonical(candidate, ec);
     if (ec || !is_inside_root(canonical)) {
@@ -293,25 +308,24 @@ H2StaticFileLookup H2StaticFileCache::make_lookup(const Entry& entry, int status
     return lookup;
 }
 
-H2StaticFileCache::Entry H2StaticFileCache::load_entry(
+std::optional<H2StaticFileCache::Entry> H2StaticFileCache::load_entry(
     const std::filesystem::path& file_path) const
 {
+    struct stat st{};
+    if (::stat(file_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return std::nullopt;
+    }
+
     Entry entry;
     entry.file_path = file_path;
-
-    std::error_code ec;
-    entry.file_size = std::filesystem::file_size(file_path, ec);
-    if (ec) {
-        entry.file_size = 0;
-    }
-    entry.last_modified = to_time_t(std::filesystem::last_write_time(file_path, ec));
-    if (ec) {
-        entry.last_modified = 0;
-    }
+    entry.file_size = static_cast<uintmax_t>(st.st_size);
+    entry.last_modified = st.st_mtime;
     entry.content_type = extension_to_mime(file_path);
     if (m_config.enable_etag) {
-        entry.etag = galay::http::ETagGenerator::generate_strong(
-            file_path, static_cast<size_t>(entry.file_size), entry.last_modified);
+        entry.etag = galay::http::ETagGenerator::format_strong(
+            static_cast<uint64_t>(st.st_ino),
+            static_cast<size_t>(entry.file_size),
+            entry.last_modified);
     }
     entry.headers.push_back({"content-length", std::to_string(entry.file_size)});
     entry.headers.push_back({"content-type", entry.content_type});

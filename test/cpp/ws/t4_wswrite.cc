@@ -115,6 +115,27 @@ int main() {
         return fail("ping fallback regression");
     }
 
+    // Client masked frames must also hit the writev fast path and round-trip cleanly
+    WsWriterSetting client_setting = WsWriterSetting::by_client();
+    Writer client_writer(client_setting, socket);
+    client_writer.prepare_send_frame(text_frame);
+    if (!check(client_writer.m_fast_path_counters.hits == 1 &&
+                   client_writer.m_fast_path_counters.fallbacks == 0,
+               "masked client text send should hit writev fast path")) {
+        return fail("masked client fast-path miss");
+    }
+    const auto masked_wire = flatten_io_vecs(client_writer);
+    std::string mutable_wire = masked_wire;
+    struct iovec wire_iov{mutable_wire.data(), mutable_wire.size()};
+    WsFrame decoded_masked;
+    const auto parsed = WsFrameParser::from_io_vec(&wire_iov, 1, decoded_masked, true);
+    if (!check(parsed.has_value() &&
+                   *parsed == mutable_wire.size() &&
+                   decoded_masked.payload == text_payload,
+               "masked client fast-path frame must decode back to original payload")) {
+        return fail("masked client round-trip mismatch");
+    }
+
     std::cout << "T61-WsWriterCommonFastPath PASS\n";
     return 0;
 }

@@ -57,15 +57,19 @@ public:
      * @return 带引号的强实体标签
      * @details 使用 inode + mtime + size 生成，确保文件唯一性
      */
-    static std::string generate_strong(const fs::path& filePath, size_t fileSize, std::time_t lastModified)
+    static std::string format_strong(uint64_t inode, size_t fileSize, std::time_t lastModified)
     {
-        uint64_t inode = get_file_inode(filePath);
         char etag[128];
         snprintf(etag, sizeof(etag), "\"%lx-%zx-%lx\"",
                  static_cast<unsigned long>(inode),
                  fileSize,
                  static_cast<unsigned long>(lastModified));
         return std::string(etag);
+    }
+
+    static std::string generate_strong(const fs::path& filePath, size_t fileSize, std::time_t lastModified)
+    {
+        return format_strong(get_file_inode(filePath), fileSize, lastModified);
     }
 
     /**
@@ -89,21 +93,18 @@ public:
      */
     static std::string generate(const fs::path& filePath, Type type = Type::STRONG)
     {
-        std::error_code ec;
-
-        // 获取文件大小
-        auto fileSize = fs::file_size(filePath, ec);
-        if (ec) return "\"\"";
-
-        // 获取文件的真实修改时间
-        std::time_t lastModifiedTimeT = get_file_modification_time(filePath);
-        if (lastModifiedTimeT == 0) return "\"\"";
-
-        if (type == Type::WEAK) {
-            return generate_weak(filePath, fileSize, lastModifiedTimeT);
-        } else {
-            return generate_strong(filePath, fileSize, lastModifiedTimeT);
+        struct stat st{};
+        if (::stat(filePath.c_str(), &st) != 0) {
+            return "\"\"";
         }
+        std::string strong = format_strong(
+            static_cast<uint64_t>(st.st_ino),
+            static_cast<size_t>(st.st_size),
+            st.st_mtime);
+        if (type == Type::WEAK) {
+            return "W/" + strong;
+        }
+        return strong;
     }
 
     /**

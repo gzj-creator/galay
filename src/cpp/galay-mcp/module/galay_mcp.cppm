@@ -1,6 +1,7 @@
 module;
 
 #include "module_prelude.hpp"
+#include <serde/json/json.hpp>
 
 export module galay.mcp;
 
@@ -8,7 +9,6 @@ export module galay.mcp;
 // transitional interface is consumed by GCC modules.
 export extern "C++" {
 #include "../common/mcp_error.h"
-#include <serde/json/json.hpp>
 #include "../common/mcp_base.h"
 #include "../common/request_codec.h"
 #include "../common/schema_builder.h"

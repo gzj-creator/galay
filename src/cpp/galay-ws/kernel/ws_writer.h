@@ -16,6 +16,7 @@
 #include "../../galay-http/common/iovec_utils.h"
 #include "../protoc/ws_frame.h"
 #include "../protoc/ws_error.h"
+#include "../utils/ws_helper.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include <array>
@@ -508,17 +509,21 @@ private:
         other.reset_pending_state();
     }
 
-    static constexpr bool can_use_common_tcp_fast_path(WsOpcode opcode, bool fin, bool use_mask) {
-        return !use_mask &&
-               fin &&
+    static constexpr bool can_use_common_tcp_fast_path(WsOpcode opcode, bool fin) {
+        return fin &&
                (opcode == WsOpcode::Text || opcode == WsOpcode::Binary);
+    }
+
+    static constexpr bool can_use_common_tcp_frame_fast_path(const WsFrameHeader& header) {
+        return can_use_common_tcp_fast_path(header.opcode, header.fin) &&
+               !header.rsv1 && !header.rsv2 && !header.rsv3;
     }
 
     bool try_prepare_common_tcp_frame(WsOpcode opcode, const std::string& payload, bool fin) {
         if constexpr (!is_tcp_socket_v<SocketType>) {
             return false;
         } else {
-            if (!can_use_common_tcp_fast_path(opcode, fin, m_setting.use_mask)) {
+            if (!can_use_common_tcp_fast_path(opcode, fin)) {
                 return false;
             }
 
@@ -533,7 +538,7 @@ private:
         if constexpr (!is_tcp_socket_v<SocketType>) {
             return false;
         } else {
-            if (!can_use_common_tcp_fast_path(opcode, fin, m_setting.use_mask)) {
+            if (!can_use_common_tcp_fast_path(opcode, fin)) {
                 return false;
             }
 
@@ -548,7 +553,7 @@ private:
         if constexpr (!is_tcp_socket_v<SocketType>) {
             return false;
         } else {
-            if (!can_use_common_tcp_fast_path(frame.header.opcode, frame.header.fin, m_setting.use_mask)) {
+            if (!can_use_common_tcp_frame_fast_path(frame.header)) {
                 return false;
             }
 
@@ -563,7 +568,7 @@ private:
         if constexpr (!is_tcp_socket_v<SocketType>) {
             return false;
         } else {
-            if (!can_use_common_tcp_fast_path(frame.header.opcode, frame.header.fin, m_setting.use_mask)) {
+            if (!can_use_common_tcp_frame_fast_path(frame.header)) {
                 return false;
             }
 
@@ -577,31 +582,9 @@ private:
     void prepare_common_tcp_frame_header(WsOpcode opcode, size_t payload_size) {
         m_buffer.clear();
         const uint64_t payload_len = static_cast<uint64_t>(payload_size);
-        if (payload_len < 126) {
-            m_buffer.reserve(2);
-        } else if (payload_len <= 0xFFFF) {
-            m_buffer.reserve(4);
-        } else {
-            m_buffer.reserve(10);
-        }
-
-        m_buffer.push_back(static_cast<char>(0x80 | (static_cast<uint8_t>(opcode) & 0x0F)));
-        if (payload_len < 126) {
-            m_buffer.push_back(static_cast<char>(payload_len));
-            return;
-        }
-
-        if (payload_len <= 0xFFFF) {
-            m_buffer.push_back(static_cast<char>(126));
-            m_buffer.push_back(static_cast<char>((payload_len >> 8) & 0xFF));
-            m_buffer.push_back(static_cast<char>(payload_len & 0xFF));
-            return;
-        }
-
-        m_buffer.push_back(static_cast<char>(127));
-        for (int i = 7; i >= 0; --i) {
-            m_buffer.push_back(static_cast<char>((payload_len >> (i * 8)) & 0xFF));
-        }
+        m_buffer.reserve(ws_frame_header_length(payload_len, m_setting.use_mask));
+        append_ws_frame_header(
+            m_buffer, opcode, true, false, false, false, payload_len, m_setting.use_mask, m_masking_key);
     }
 
     void prepare_send_frame(const WsFrame& frame) {

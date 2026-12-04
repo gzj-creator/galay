@@ -12,11 +12,13 @@
 #include <cstdint>
 #include <ctime>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace galay::http2
@@ -25,6 +27,8 @@ namespace galay::http2
 struct H2StaticFileConfig {
     std::filesystem::path root;
     size_t small_file_threshold = 64 * 1024;
+    size_t max_cached_entries = 4096;
+    size_t max_negative_entries = 1024;
     bool enable_etag = true;
 };
 
@@ -155,18 +159,26 @@ private:
         bool body_cacheable = false;
     };
 
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+
     struct CacheSnapshot {
-        std::unordered_map<std::string, std::string> request_path_cache;
-        std::unordered_map<std::string, std::shared_ptr<const Entry>> entries;
+        std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> request_path_cache;
+        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> entries;
+        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> negative_paths;
     };
 
     // 返回共享只读缓存项快照，多线程 IO 调度器并发访问无锁且无悬垂风险。
     std::shared_ptr<const Entry> find_or_load_entry(std::string_view request_path);
-    std::filesystem::path normalize_request_path(const std::string& request_path) const;
+    std::filesystem::path normalize_request_path(std::string_view request_path) const;
     bool is_inside_root(const std::filesystem::path& path) const;
     H2StaticFileLookup make_not_found() const;
     H2StaticFileLookup make_lookup(const Entry& entry, int status) const;
-    Entry load_entry(const std::filesystem::path& file_path) const;
+    std::optional<Entry> load_entry(const std::filesystem::path& file_path) const;
 
     H2StaticFileConfig m_config;
     std::filesystem::path m_root;
