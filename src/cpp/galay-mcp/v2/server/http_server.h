@@ -211,6 +211,7 @@ private:
     std::optional<Command> m_pendingNotification; // Owned only by the start() thread.
     std::atomic<std::size_t> m_admission{kAdmissionClosed};
     std::atomic<std::size_t> m_activeSubscriptions{kAdmissionClosed};
+    std::atomic<std::size_t> m_inFlightRequests{0};
     std::atomic<std::uint64_t> m_wakeSequence{0};
     std::atomic<LifecycleState> m_lifecycle{LifecycleState::kStopped};
     std::atomic<bool> m_running{false};

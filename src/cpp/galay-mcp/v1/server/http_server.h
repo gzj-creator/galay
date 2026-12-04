@@ -139,6 +139,19 @@ public:
 
 private:
     /**
+     * @brief 处理单个 HTTP POST MCP 请求（协程）
+     * @param conn HTTP连接
+     * @param req HTTP请求
+     * @param connectionInitialized [in,out] 连接初始化状态
+     * @param keepAliveRequests [in,out] 连接已处理请求数
+     * @return 协程任务
+     */
+    galay::kernel::Task<void> handle_http_request(http::HttpConn& conn,
+                                                  http::HttpRequest& req,
+                                                  bool& connectionInitialized,
+                                                  std::size_t& keepAliveRequests);
+
+    /**
      * @brief 发送JSON响应（协程）
      * @param conn HTTP连接
      * @param responseJson 响应JSON字符串
@@ -335,6 +348,7 @@ private:
     bool m_promptsCacheDirty; ///< 提示列表缓存脏标志
     std::atomic<bool> m_running; ///< 服务器运行状态
     std::atomic<bool> m_initialized; ///< 初始化状态
+    std::atomic<std::size_t> m_inFlightRequests{0}; ///< 当前在途请求数
 };
 
 } // namespace galay::mcp

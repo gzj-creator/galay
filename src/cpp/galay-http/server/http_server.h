@@ -304,6 +304,18 @@ public:
         m_router = std::move(router);
     }
 
+    /**
+     * @brief 在启动前更新 HTTP 服务器运行策略
+     * @param policy 新的运行策略
+     * @return 无返回值
+     */
+    void set_policy(HttpServerPolicy policy)
+    {
+        if (!m_running.load(std::memory_order_acquire)) {
+            m_config.policy = std::move(policy);
+        }
+    }
+
     api::ApiResult<void> start()
     {
         if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,

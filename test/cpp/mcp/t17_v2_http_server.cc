@@ -4,10 +4,12 @@
  */
 
 #include <galay/cpp/galay-mcp/v2/server/http_server.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 
 #include <arpa/inet.h>
 #include <chrono>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <netinet/in.h>
 #include <string>
@@ -289,6 +291,94 @@ int main()
         authThread.join();
         if (!require(unauthorized.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos,
                      "missing bearer token was not rejected with HTTP 401 Unauthorized")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+    }
+
+    {
+        const uint16_t capPort = port();
+        if (!require(capPort != 0, "failed to select in-flight cap test port")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+        galay::mcp::v2::McpHttpServer capServer("127.0.0.1", capPort, 2, 1);
+        galay::mcp::McpProductionPolicy capPolicy;
+        capPolicy.transport.max_in_flight_requests = 1;
+        capServer.set_production_policy(capPolicy);
+
+        std::promise<void> entered;
+        auto enteredFuture = entered.get_future();
+        galay::kernel::AsyncWaiter<bool> releaseGate;
+        capServer.add_tool("hold", "blocks until released",
+            R"({"type":"object","properties":{}})",
+            [&entered, &releaseGate](const json::Json&,
+                                     std::expected<std::string, galay::mcp::McpError>& result)
+                -> galay::kernel::Task<void> {
+                entered.set_value();
+                auto woken = co_await releaseGate.wait();
+                if (!woken) {
+                    result = std::unexpected(galay::mcp::McpError::internal_error("wait failed"));
+                    co_return;
+                }
+                result = std::string("released");
+                co_return;
+            });
+
+        std::thread capThread([&capServer] { capServer.start(); });
+        const int capProbe = connect_to(capPort);
+        if (!require(capProbe >= 0, "v2 in-flight cap server did not start")) {
+            capServer.stop(); capThread.join();
+            server.stop(); serverThread.join(); return 1;
+        }
+        ::close(capProbe);
+
+        const auto holdBody = make_body(
+            galay::mcp::v2::Methods::TOOLS_CALL,
+            R"({"name":"hold","arguments":{}})");
+        std::string holdResponse;
+        std::thread holdClient([&] {
+            holdResponse = exchange(capPort, holdBody,
+                "Accept: application/json, text/event-stream\r\n"
+                "MCP-Protocol-Version: 2026-07-28\r\n"
+                "Mcp-Method: tools/call\r\n"
+                "Mcp-Name: hold\r\n");
+        });
+
+        if (!require(enteredFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                     "v2 hold tool did not enter handler")) {
+            (void)releaseGate.notify(true);
+            holdClient.join();
+            capServer.stop(); capThread.join();
+            server.stop(); serverThread.join(); return 1;
+        }
+
+        const auto overloaded = exchange(capPort, discover,
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\n"
+            "Mcp-Method: server/discover\r\n");
+
+        (void)releaseGate.notify(true);
+        holdClient.join();
+
+        const auto recovered = exchange(capPort, discover,
+            "Accept: application/json, text/event-stream\r\n"
+            "MCP-Protocol-Version: 2026-07-28\r\n"
+            "Mcp-Method: server/discover\r\n");
+
+        capServer.stop();
+        capThread.join();
+
+        if (!require(overloaded.find("HTTP/1.1 503 Service Unavailable\r\n") != std::string::npos &&
+                         overloaded.find("Too many in-flight requests") != std::string::npos,
+                     "v2 HTTP server must reject excess in-flight requests with HTTP 503")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+        if (!require(holdResponse.find("200 OK") != std::string::npos &&
+                         holdResponse.find("released") != std::string::npos,
+                     "v2 held request did not complete after gate release")) {
+            server.stop(); serverThread.join(); return 1;
+        }
+        if (!require(recovered.find("200 OK") != std::string::npos,
+                     "v2 server did not release in-flight lease after completion")) {
             server.stop(); serverThread.join(); return 1;
         }
     }

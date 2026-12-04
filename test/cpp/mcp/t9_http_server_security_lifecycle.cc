@@ -5,11 +5,13 @@
 
 #include <galay/cpp/galay-mcp/v1/server/http_server.h>
 #include <galay/cpp/galay-mcp/common/mcp_policy.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 
 #include <arpa/inet.h>
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <future>
 #include <iostream>
 #include <netinet/in.h>
 #include <optional>
@@ -312,6 +314,91 @@ int main()
         authThread.join();
         if (!require(authResp.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos,
                      "v1 HTTP server auth failure must return HTTP 401 Unauthorized")) {
+            return 1;
+        }
+    }
+
+    {
+        const uint16_t capPort = pick_free_port();
+        galay::mcp::McpHttpServer capServer("127.0.0.1", capPort, 2, 1);
+        galay::mcp::McpProductionPolicy capPolicy;
+        capPolicy.transport.max_in_flight_requests = 1;
+        capServer.set_production_policy(capPolicy);
+
+        std::promise<void> entered;
+        auto enteredFuture = entered.get_future();
+        galay::kernel::AsyncWaiter<bool> releaseGate;
+        capServer.add_tool("hold", "blocks until released", "{}",
+            [&entered, &releaseGate](const json::Json&,
+                                     std::expected<std::string, galay::mcp::McpError>& result)
+                -> galay::kernel::Task<void> {
+                entered.set_value();
+                auto woken = co_await releaseGate.wait();
+                if (!woken) {
+                    result = std::unexpected(galay::mcp::McpError::internal_error("wait failed"));
+                    co_return;
+                }
+                result = std::string("released");
+                co_return;
+            });
+
+        std::thread capThread([&capServer] { capServer.start(); });
+        if (!require(wait_until_listening(capPort), "v1 in-flight cap server did not start")) {
+            capServer.stop();
+            capThread.join();
+            return 1;
+        }
+
+        const int holdFd = connect_with_retry(capPort);
+        if (!require(holdFd >= 0, "v1 in-flight hold connect failed")) {
+            capServer.stop();
+            capThread.join();
+            return 1;
+        }
+        send_all(holdFd, make_post(initialize_body(101)));
+        (void)read_http_response(holdFd);
+        send_all(holdFd, make_post(R"({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"hold","arguments":{}}})"));
+
+        if (!require(enteredFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
+                     "v1 hold tool did not enter handler")) {
+            (void)releaseGate.notify(true);
+            ::close(holdFd);
+            capServer.stop();
+            capThread.join();
+            return 1;
+        }
+
+        const int overflowFd = connect_with_retry(capPort);
+        if (!require(overflowFd >= 0, "v1 in-flight overflow connect failed")) {
+            (void)releaseGate.notify(true);
+            ::close(holdFd);
+            capServer.stop();
+            capThread.join();
+            return 1;
+        }
+        send_all(overflowFd, make_post(initialize_body(103), "close"));
+        const auto overflowResp = read_http_response(overflowFd);
+        ::close(overflowFd);
+
+        (void)releaseGate.notify(true);
+        const auto holdResp = read_http_response(holdFd);
+        ::close(holdFd);
+
+        const auto afterReleaseResp = post_once(capPort, initialize_body(104));
+        capServer.stop();
+        capThread.join();
+
+        if (!require(overflowResp.find("HTTP/1.1 503 Service Unavailable\r\n") != std::string::npos &&
+                         overflowResp.find("Too many in-flight requests") != std::string::npos,
+                     "v1 HTTP server must reject excess in-flight requests with HTTP 503")) {
+            return 1;
+        }
+        if (!require(holdResp.find("released") != std::string::npos,
+                     "v1 held request did not complete after gate release")) {
+            return 1;
+        }
+        if (!require(afterReleaseResp.find("\"result\"") != std::string::npos,
+                     "v1 server did not release in-flight lease after completion")) {
             return 1;
         }
     }

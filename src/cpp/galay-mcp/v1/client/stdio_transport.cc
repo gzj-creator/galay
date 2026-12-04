@@ -306,13 +306,10 @@ std::expected<void, McpError> StdioClientTransport::write_message(const std::str
         return std::unexpected(McpError::invalid_params("stdio input/output stream is null"));
     }
 
-    try {
-        *m_output << message << '\n';
-        m_output->flush();
-        return {};
-    } catch (const std::exception& e) {
-        return std::unexpected(McpError::write_error(e.what()));
+    if (!(*m_output << message << '\n') || !m_output->flush()) {
+        return std::unexpected(McpError::write_error("Failed to write to output stream"));
     }
+    return {};
 }
 
 int64_t StdioClientTransport::generate_request_id() {

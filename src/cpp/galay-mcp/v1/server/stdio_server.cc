@@ -582,13 +582,10 @@ std::expected<std::string, McpError> McpStdioServer::read_message() {
 std::expected<void, McpError> McpStdioServer::write_message(const std::string& message) {
     std::lock_guard<std::mutex> lock(m_outputMutex);
 
-    try {
-        *m_output << message << '\n';
-        m_output->flush();
-        return {};
-    } catch (const std::exception& e) {
-        return std::unexpected(McpError::write_error(e.what()));
+    if (!(*m_output << message << '\n') || !m_output->flush()) {
+        return std::unexpected(McpError::write_error("Failed to write to output stream"));
     }
+    return {};
 }
 
 } // namespace galay::mcp

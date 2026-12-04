@@ -11,6 +11,59 @@
 namespace galay::mcp::v2 {
 
 namespace {
+
+class InFlightLease {
+public:
+    static InFlightLease try_acquire(std::atomic<std::size_t>& active,
+                                     std::size_t limit) noexcept
+    {
+        if (limit == 0) {
+            return InFlightLease{nullptr, true};
+        }
+        std::size_t current = active.load(std::memory_order_acquire);
+        while (current < limit) {
+            if (active.compare_exchange_weak(current, current + 1,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return InFlightLease{&active, true};
+            }
+        }
+        return InFlightLease{nullptr, false};
+    }
+
+    InFlightLease(InFlightLease&& other) noexcept
+        : m_active(std::exchange(other.m_active, nullptr))
+        , m_acquired(std::exchange(other.m_acquired, false))
+    {
+    }
+
+    ~InFlightLease()
+    {
+        release();
+    }
+
+    void release() noexcept
+    {
+        if (m_active != nullptr) {
+            m_active->fetch_sub(1, std::memory_order_release);
+            m_active = nullptr;
+        }
+    }
+
+    explicit operator bool() const noexcept { return m_acquired; }
+
+private:
+    InFlightLease(std::atomic<std::size_t>* active, bool acquired) noexcept
+        : m_active(active), m_acquired(acquired)
+    {
+    }
+    InFlightLease(const InFlightLease&) = delete;
+    InFlightLease& operator=(const InFlightLease&) = delete;
+
+    std::atomic<std::size_t>* m_active = nullptr;
+    bool m_acquired = false;
+};
+
 std::expected<json::Json, McpError> object_params(const ParsedRequest& request)
 {
     if (!request.request.params.is_object()) {
@@ -673,6 +726,13 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
             co_return;
         }
     }
+    auto inFlight = InFlightLease::try_acquire(
+        m_inFlightRequests, m_policy.transport.max_in_flight_requests);
+    if (!inFlight) {
+        co_await send_response(conn, error(std::nullopt,
+            McpError::overload("Too many in-flight requests"), 503));
+        co_return;
+    }
     auto parsed = parse_request(request.body_str());
     if (!parsed) {
         co_await send_response(conn, error(std::nullopt, parsed.error()));
@@ -696,6 +756,7 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
         co_return;
     }
     if (parsed->request.method == Methods::SUBSCRIPTIONS_LISTEN) {
+        inFlight.release();
         co_await listen(conn, parsed.value());
         co_return;
     }
@@ -720,6 +781,23 @@ void McpHttpServer::start()
             std::memory_order_acq_rel, std::memory_order_acquire)) {
         return;
     }
+    http::HttpServerPolicy httpPolicy;
+    if (m_policy.transport.max_http_body_bytes > httpPolicy.request_limits.max_body_size) {
+        httpPolicy.request_limits.max_body_size = m_policy.transport.max_http_body_bytes;
+    }
+    if (m_policy.transport.max_response_bytes > httpPolicy.response_limits.max_response_size) {
+        httpPolicy.response_limits.max_response_size = m_policy.transport.max_response_bytes;
+    }
+    if (m_policy.transport.max_keep_alive_requests > 0) {
+        httpPolicy.keep_alive.max_requests_per_connection = m_policy.transport.max_keep_alive_requests;
+    }
+    if (m_policy.timeouts.request_timeout_enabled()) {
+        httpPolicy.timeouts.request_header_timeout = m_policy.timeouts.request_timeout;
+        httpPolicy.timeouts.request_body_timeout = m_policy.timeouts.request_timeout;
+        httpPolicy.timeouts.response_write_timeout = m_policy.timeouts.request_timeout;
+    }
+    m_httpServer.set_policy(std::move(httpPolicy));
+
     http::HttpRouter router;
     auto* server = this;
     router.add_handler<http::HttpMethod::POST>("/mcp",

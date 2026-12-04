@@ -1,10 +1,51 @@
 #include "http_server.h"
 #include "../../common/mcp_log.h"
 #include "../../common/protocol_utils.h"
+#include <utility>
 
 namespace galay::mcp {
 
 namespace {
+
+class InFlightLease {
+public:
+    static InFlightLease try_acquire(std::atomic<std::size_t>& active,
+                                     std::size_t limit) noexcept {
+        if (limit == 0) {
+            return InFlightLease{nullptr, true};
+        }
+        std::size_t current = active.load(std::memory_order_acquire);
+        while (current < limit) {
+            if (active.compare_exchange_weak(current, current + 1,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+                return InFlightLease{&active, true};
+            }
+        }
+        return InFlightLease{nullptr, false};
+    }
+
+    InFlightLease(InFlightLease&& other) noexcept
+        : m_active(std::exchange(other.m_active, nullptr))
+        , m_acquired(std::exchange(other.m_acquired, false)) {}
+
+    ~InFlightLease() {
+        if (m_active != nullptr) {
+            m_active->fetch_sub(1, std::memory_order_release);
+        }
+    }
+
+    explicit operator bool() const noexcept { return m_acquired; }
+
+private:
+    InFlightLease(std::atomic<std::size_t>* active, bool acquired) noexcept
+        : m_active(active), m_acquired(acquired) {}
+    InFlightLease(const InFlightLease&) = delete;
+    InFlightLease& operator=(const InFlightLease&) = delete;
+
+    std::atomic<std::size_t>* m_active = nullptr;
+    bool m_acquired = false;
+};
 
 std::string empty_object_string() {
     return "{}";
@@ -141,44 +182,7 @@ void McpHttpServer::start() {
             bool connectionInitialized = false;
             std::size_t keepAliveRequests = 0;
 
-            // 处理第一个请求
-            {
-                const std::string& requestBody = req.body_str();
-                std::string responseJson;
-                int responseStatus = 200;
-                ++keepAliveRequests;
-                if (serverPtr->m_policy.http_auth.enabled()) {
-                    const std::string auth_header = req.header().header_pairs().get_value("Authorization");
-                    auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
-                    if (!auth_result) {
-                        responseStatus = 401;
-                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                      auth_result.error().message(), "");
-                    }
-                }
-                if (!responseJson.empty()) {
-                    // 鉴权失败，直接返回错误响应
-                } else if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Keep-alive request limit exceeded", "");
-                } else if (requestBody.size() > serverPtr->m_policy.transport.max_http_body_bytes) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Payload too large", "");
-                } else {
-                    try {
-                        co_await serverPtr->process_request(requestBody, responseJson, connectionInitialized);
-                    } catch (const std::exception& e) {
-                        MCP_LOG_WARN("[http_server]", "initial request failed error={}", e.what());
-                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INTERNAL_ERROR,
-                                                                      "Internal error", "");
-                    }
-                }
-                if (responseJson.size() > serverPtr->m_policy.transport.max_response_bytes) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Payload too large", "");
-                }
-                co_await serverPtr->send_json_response(conn, responseJson, responseStatus);
-            }
+            co_await serverPtr->handle_http_request(conn, req, connectionInitialized, keepAliveRequests);
 
             // Keep-Alive: 循环处理后续请求，直到连接关闭
             auto reader = conn.get_reader();
@@ -189,7 +193,6 @@ void McpHttpServer::start() {
                     if (!result) {
                         MCP_LOG_DEBUG("[http_server]", "connection closed or read failed error={}",
                                       result.error().message());
-                        // 连接关闭或出错
                         auto closeResult = co_await conn.close();
                         if (!closeResult) {
                             MCP_LOG_DEBUG("[http_server]", "connection close failed error={}",
@@ -198,48 +201,11 @@ void McpHttpServer::start() {
                         co_return;
                     }
                     if (result.value()) {
-                        // 请求完整
                         break;
                     }
-                    // 请求不完整，继续读取
                 }
 
-                const std::string& requestBody = nextReq.body_str();
-
-                std::string responseJson;
-                int responseStatus = 200;
-                ++keepAliveRequests;
-                if (serverPtr->m_policy.http_auth.enabled()) {
-                    const std::string auth_header = nextReq.header().header_pairs().get_value("Authorization");
-                    auto auth_result = serverPtr->m_policy.http_auth.validate(auth_header);
-                    if (!auth_result) {
-                        responseStatus = 401;
-                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                      auth_result.error().message(), "");
-                    }
-                }
-                if (!responseJson.empty()) {
-                    // 鉴权失败，直接返回错误响应
-                } else if (keepAliveRequests > serverPtr->m_policy.transport.max_keep_alive_requests) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Keep-alive request limit exceeded", "");
-                } else if (requestBody.size() > serverPtr->m_policy.transport.max_http_body_bytes) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Payload too large", "");
-                } else {
-                    try {
-                        co_await serverPtr->process_request(requestBody, responseJson, connectionInitialized);
-                    } catch (const std::exception& e) {
-                        MCP_LOG_WARN("[http_server]", "keepalive request failed error={}", e.what());
-                        responseJson = serverPtr->create_error_response(0, ErrorCodes::INTERNAL_ERROR,
-                                                                      "Internal error", "");
-                    }
-                }
-                if (responseJson.size() > serverPtr->m_policy.transport.max_response_bytes) {
-                    responseJson = serverPtr->create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                                                  "Payload too large", "");
-                }
-                co_await serverPtr->send_json_response(conn, responseJson, responseStatus);
+                co_await serverPtr->handle_http_request(conn, nextReq, connectionInitialized, keepAliveRequests);
             }
         });
 
@@ -250,6 +216,17 @@ void McpHttpServer::start() {
     config.io_scheduler_count = m_ioSchedulers;
     config.parallel_scheduler_count = m_parallelSchedulers;
     config.tcp_no_delay = m_tcpNoDelay;
+    if (m_policy.transport.max_http_body_bytes > config.policy.request_limits.max_body_size) {
+        config.policy.request_limits.max_body_size = m_policy.transport.max_http_body_bytes;
+    }
+    if (m_policy.transport.max_response_bytes > config.policy.response_limits.max_response_size) {
+        config.policy.response_limits.max_response_size = m_policy.transport.max_response_bytes;
+    }
+    if (m_policy.timeouts.request_timeout_enabled()) {
+        config.policy.timeouts.request_header_timeout = m_policy.timeouts.request_timeout;
+        config.policy.timeouts.request_body_timeout = m_policy.timeouts.request_timeout;
+        config.policy.timeouts.response_write_timeout = m_policy.timeouts.request_timeout;
+    }
 
     m_httpServer = std::make_unique<http::HttpServer>(config);
     m_running = true;
@@ -275,6 +252,57 @@ void McpHttpServer::stop() {
 
 bool McpHttpServer::is_running() const {
     return m_running;
+}
+
+galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& conn,
+                                                             http::HttpRequest& req,
+                                                             bool& connectionInitialized,
+                                                             std::size_t& keepAliveRequests) {
+    const std::string& requestBody = req.body_str();
+    std::string responseJson;
+    int responseStatus = 200;
+    ++keepAliveRequests;
+
+    if (m_policy.http_auth.enabled()) {
+        const std::string auth_header = req.header().header_pairs().get_value("Authorization");
+        auto auth_result = m_policy.http_auth.validate(auth_header);
+        if (!auth_result) {
+            responseStatus = 401;
+            responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                 auth_result.error().message(), "");
+        }
+    }
+
+    if (!responseJson.empty()) {
+        // 鉴权失败，直接返回错误响应
+    } else if (m_policy.transport.max_keep_alive_requests > 0 &&
+               keepAliveRequests > m_policy.transport.max_keep_alive_requests) {
+        responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                             "Keep-alive request limit exceeded", "");
+    } else if (requestBody.size() > m_policy.transport.max_http_body_bytes) {
+        responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                             "Payload too large", "");
+    } else {
+        auto inFlight = InFlightLease::try_acquire(
+            m_inFlightRequests, m_policy.transport.max_in_flight_requests);
+        if (!inFlight) {
+            responseStatus = 503;
+            const auto overload = McpError::overload("Too many in-flight requests");
+            responseJson = create_error_response(0,
+                                                 overload.to_json_rpc_error_code(),
+                                                 overload.message(),
+                                                 overload.details());
+        } else {
+            co_await process_request(requestBody, responseJson, connectionInitialized);
+        }
+    }
+
+    if (responseJson.size() > m_policy.transport.max_response_bytes) {
+        responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                             "Payload too large", "");
+    }
+    co_await send_json_response(conn, responseJson, responseStatus);
+    co_return;
 }
 
 galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn,
@@ -310,51 +338,45 @@ galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn
 }
 
 galay::kernel::Task<void> McpHttpServer::process_request(const std::string& requestBody, std::string& responseJson, bool& connectionInitialized) {
-    try {
-        auto parsed = parse_json_rpc_request(requestBody);
-        if (!parsed) {
-            MCP_LOG_WARN("[http_server]", "json-rpc request parse failed error={}",
-                         parsed.error().details());
-            responseJson = create_error_response(0,
-                                   parsed.error().to_json_rpc_error_code(),
-                                   parsed.error().message(),
-                                   parsed.error().details());
-            co_return;
-        }
+    auto parsed = parse_json_rpc_request(requestBody);
+    if (!parsed) {
+        MCP_LOG_WARN("[http_server]", "json-rpc request parse failed error={}",
+                     parsed.error().details());
+        responseJson = create_error_response(0,
+                               parsed.error().to_json_rpc_error_code(),
+                               parsed.error().message(),
+                               parsed.error().details());
+        co_return;
+    }
 
-        const JsonRpcRequestView& request = parsed.value().request;
-        const std::string& method = request.method;
+    const JsonRpcRequestView& request = parsed.value().request;
+    const std::string& method = request.method;
 
-        if (method == Methods::INITIALIZE) {
-            responseJson = handle_initialize(request, connectionInitialized);
-        } else if (method == Methods::TOOLS_LIST) {
-            responseJson = handle_tools_list(request, connectionInitialized);
-        } else if (method == Methods::TOOLS_CALL) {
-            co_await handle_tools_call(request, responseJson, connectionInitialized);
-        } else if (method == Methods::RESOURCES_LIST) {
-            responseJson = handle_resources_list(request, connectionInitialized);
-        } else if (method == Methods::RESOURCES_READ) {
-            co_await handle_resources_read(request, responseJson, connectionInitialized);
-        } else if (method == Methods::PROMPTS_LIST) {
-            responseJson = handle_prompts_list(request, connectionInitialized);
-        } else if (method == Methods::PROMPTS_GET) {
-            co_await handle_prompts_get(request, responseJson, connectionInitialized);
-        } else if (method == Methods::PING) {
-            responseJson = handle_ping(request);
+    if (method == Methods::INITIALIZE) {
+        responseJson = handle_initialize(request, connectionInitialized);
+    } else if (method == Methods::TOOLS_LIST) {
+        responseJson = handle_tools_list(request, connectionInitialized);
+    } else if (method == Methods::TOOLS_CALL) {
+        co_await handle_tools_call(request, responseJson, connectionInitialized);
+    } else if (method == Methods::RESOURCES_LIST) {
+        responseJson = handle_resources_list(request, connectionInitialized);
+    } else if (method == Methods::RESOURCES_READ) {
+        co_await handle_resources_read(request, responseJson, connectionInitialized);
+    } else if (method == Methods::PROMPTS_LIST) {
+        responseJson = handle_prompts_list(request, connectionInitialized);
+    } else if (method == Methods::PROMPTS_GET) {
+        co_await handle_prompts_get(request, responseJson, connectionInitialized);
+    } else if (method == Methods::PING) {
+        responseJson = handle_ping(request);
+    } else {
+        if (request.id.has_value()) {
+            MCP_LOG_WARN("[http_server]", "method not found method={} id={}", method, request.id.value());
+            responseJson = create_error_response(request.id.value(),
+                                     ErrorCodes::METHOD_NOT_FOUND,
+                                     "Method not found", method);
         } else {
-            if (request.id.has_value()) {
-                MCP_LOG_WARN("[http_server]", "method not found method={} id={}", method, request.id.value());
-                responseJson = create_error_response(request.id.value(),
-                                         ErrorCodes::METHOD_NOT_FOUND,
-                                         "Method not found", method);
-            } else {
-                responseJson = empty_object_string();
-            }
+            responseJson = empty_object_string();
         }
-    } catch (const std::exception& e) {
-        MCP_LOG_WARN("[http_server]", "process request failed error={}", e.what());
-        responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                  "Invalid request", "");
     }
     co_return;
 }
