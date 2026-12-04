@@ -31,8 +31,44 @@ void test_dynamic_table_growth()
         for (std::size_t index = 0; index < table.count(); ++index) {
             const auto* field = table.get(index);
             assert(field && field->value == std::to_string(count - index));
+            const auto found = table.find(field->name, field->value);
+            assert(found.first == index && !found.second);
         }
+        const auto name_only = table.find("x-sequence", "missing-value");
+        assert(name_only.first == 0 && name_only.second);
+        const auto evicted_lookup = table.find("x-sequence", "1");
+        assert(evicted_lookup.first == 0 && evicted_lookup.second);
     }
+
+    // Duplicate (name, value) pairs return the newest index (0)
+    table.add({"x-dup", "same"});
+    table.add({"x-other", "middle"});
+    table.add({"x-dup", "same"});
+    const auto dup_found = table.find("x-dup", "same");
+    assert(dup_found.first == 0 && !dup_found.second);
+
+    // Outbound size-guarded Huffman shrinks ASCII literals while never inflating high-entropy bytes
+    HpackEncoder huff_encoder;
+    HpackEncoder raw_encoder;
+    raw_encoder.set_use_huffman(false);
+    const std::vector<Http2HeaderField> compressible = {
+        {"x-trace-context", "/api/v1/organizations/acme/orders/2026-12-04/summary"}
+    };
+    const auto huff_bytes = huff_encoder.encode_stateless(compressible);
+    const auto raw_bytes = raw_encoder.encode_stateless(compressible);
+    assert(huff_bytes.size() < raw_bytes.size());
+    HpackDecoder huff_decoder;
+    const auto huff_decoded = huff_decoder.decode(huff_bytes);
+    assert(huff_decoded && *huff_decoded == compressible);
+
+    const std::vector<Http2HeaderField> incompressible = {
+        {"x-bin", std::string("\xff\xfe\xfd\xfc", 4)}
+    };
+    const auto guarded_bytes = huff_encoder.encode_stateless(incompressible);
+    const auto raw_bin_bytes = raw_encoder.encode_stateless(incompressible);
+    assert(guarded_bytes.size() <= raw_bin_bytes.size());
+    const auto bin_decoded = huff_decoder.decode(guarded_bytes);
+    assert(bin_decoded && *bin_decoded == incompressible);
 
     HpackEncoder encoder;
     HpackDecoder decoder;

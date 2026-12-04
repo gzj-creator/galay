@@ -13,7 +13,9 @@
 
 #include "http2_base.h"
 #include "http2_error.h"
+#include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <unordered_map>
 #include <expected>
@@ -144,23 +146,40 @@ public:
     HpackDynamicTable clone() const {
         HpackDynamicTable copy(m_max_size);
         copy.m_ring = m_ring;
-        copy.m_head = m_head;
+        copy.m_tail_seq = m_tail_seq;
+        copy.m_next_seq = m_next_seq;
         copy.m_count = m_count;
         copy.m_current_size = m_current_size;
         return copy;
     }
 
 private:
+    struct IndexBucket {
+        static constexpr uint64_t kEmptySeq = UINT64_MAX;
+        uint64_t seq = kEmptySeq;
+        uint64_t hash = 0;
+    };
+
     HpackDynamicTable(const HpackDynamicTable&) = delete;
     HpackDynamicTable& operator=(const HpackDynamicTable&) = delete;
 
     void evict();
+    void rebuild_index() const;
+    void index_entry(uint64_t seq, const Http2HeaderField& field) const;
+    void upsert_pair_bucket(uint64_t seq, const Http2HeaderField& field, uint64_t pair_hash) const;
+    void upsert_name_bucket(uint64_t seq, const Http2HeaderField& field, uint64_t name_hash) const;
 
-    std::vector<Http2HeaderField> m_ring;  // 环形缓冲区
-    size_t m_head = 0;    // 下一个写入位置（最新条目的后一位）
-    size_t m_count = 0;   // 当前条目数
+    std::vector<Http2HeaderField> m_ring;  // 2 的幂容量环形缓冲区，按 seq & (cap - 1) 寻址
+    uint64_t m_tail_seq = 0;               // 最旧存活条目的单调序号
+    uint64_t m_next_seq = 0;               // 下一个待插入条目的单调序号
+    size_t m_count = 0;                    // 当前条目数
     size_t m_max_size;
     size_t m_current_size = 0;
+    mutable std::vector<IndexBucket> m_pair_buckets;
+    mutable std::vector<IndexBucket> m_name_buckets;
+    mutable size_t m_pair_occupied = 0;
+    mutable size_t m_name_occupied = 0;
+    mutable bool m_index_ready = false;
 };
 
 /**
@@ -182,6 +201,10 @@ public:
 
     // 设置动态表最大大小
     void set_max_table_size(size_t size);
+
+    // 控制字面字符串是否启用长度守卫的 Huffman 编码（默认启用）
+    void set_use_huffman(bool enable) noexcept { m_use_huffman = enable; }
+    bool use_huffman() const noexcept { return m_use_huffman; }
 
     // 获取动态表
     HpackDynamicTable& dynamic_table() { return m_dynamic_table; }
@@ -227,7 +250,7 @@ private:
 
     HpackDynamicTable m_dynamic_table;
     size_t m_pending_table_size = 0;
-    bool m_use_huffman = false;  // 是否使用 Huffman 编码
+    bool m_use_huffman = true;  // 是否对缩短字节数的字面字符串启用 Huffman 编码
     bool m_table_size_update_pending = false;
 };
 
@@ -304,12 +327,16 @@ class HpackHuffman
 public:
     // Huffman 编码
     static std::string encode(const std::string& input);
+    static void encode_to(std::string_view input, std::string& output);
 
     // Huffman 解码
     static std::expected<std::string, Http2ErrorCode> decode(const uint8_t* data, size_t length);
 
     // 计算 Huffman 编码后的长度
-    static size_t encoded_length(const std::string& input);
+    static size_t encoded_length(std::string_view input);
+    static size_t encoded_length(const std::string& input) {
+        return encoded_length(std::string_view(input));
+    }
 };
 
 } // namespace galay::http2

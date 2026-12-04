@@ -1,5 +1,6 @@
 #include "http2_hpack.h"
 #include <algorithm>
+#include <bit>
 #include <cstring>
 #include <limits>
 
@@ -4843,9 +4844,151 @@ std::pair<size_t, bool> HpackStaticTable::find(const std::string& name, const st
 
 // ==================== HpackDynamicTable ====================
 
+namespace
+{
+
+uint64_t hash_header_name(std::string_view name) noexcept
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 32;
+    return h;
+}
+
+uint64_t hash_header_pair(std::string_view name, std::string_view value) noexcept
+{
+    uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : name) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= 0xFFU;
+    h *= 1099511628211ULL;
+    for (unsigned char c : value) {
+        h ^= c;
+        h *= 1099511628211ULL;
+    }
+    h ^= h >> 32;
+    return h;
+}
+
+} // namespace
+
 HpackDynamicTable::HpackDynamicTable(size_t max_size)
     : m_max_size(max_size)
 {
+}
+
+void HpackDynamicTable::upsert_pair_bucket(
+    uint64_t seq, const Http2HeaderField& field, uint64_t pair_hash) const
+{
+    const size_t mask = m_pair_buckets.size() - 1;
+    const size_t ring_mask = m_ring.size() - 1;
+    size_t first_expired = SIZE_MAX;
+
+    for (size_t idx = static_cast<size_t>(pair_hash) & mask; ; idx = (idx + 1) & mask) {
+        auto& bucket = m_pair_buckets[idx];
+        if (bucket.seq == IndexBucket::kEmptySeq) {
+            if (first_expired != SIZE_MAX) {
+                m_pair_buckets[first_expired] = IndexBucket{seq, pair_hash};
+            } else {
+                bucket = IndexBucket{seq, pair_hash};
+                ++m_pair_occupied;
+            }
+            return;
+        }
+        if (bucket.seq < m_tail_seq) {
+            if (first_expired == SIZE_MAX) {
+                first_expired = idx;
+            }
+            continue;
+        }
+        if (bucket.hash == pair_hash) {
+            const auto& existing = m_ring[bucket.seq & ring_mask];
+            if (existing.name == field.name && existing.value == field.value) {
+                bucket.seq = seq;
+                return;
+            }
+        }
+    }
+}
+
+void HpackDynamicTable::upsert_name_bucket(
+    uint64_t seq, const Http2HeaderField& field, uint64_t name_hash) const
+{
+    const size_t mask = m_name_buckets.size() - 1;
+    const size_t ring_mask = m_ring.size() - 1;
+    size_t first_expired = SIZE_MAX;
+
+    for (size_t idx = static_cast<size_t>(name_hash) & mask; ; idx = (idx + 1) & mask) {
+        auto& bucket = m_name_buckets[idx];
+        if (bucket.seq == IndexBucket::kEmptySeq) {
+            if (first_expired != SIZE_MAX) {
+                m_name_buckets[first_expired] = IndexBucket{seq, name_hash};
+            } else {
+                bucket = IndexBucket{seq, name_hash};
+                ++m_name_occupied;
+            }
+            return;
+        }
+        if (bucket.seq < m_tail_seq) {
+            if (first_expired == SIZE_MAX) {
+                first_expired = idx;
+            }
+            continue;
+        }
+        if (bucket.hash == name_hash) {
+            const auto& existing = m_ring[bucket.seq & ring_mask];
+            if (existing.name == field.name) {
+                bucket.seq = seq;
+                return;
+            }
+        }
+    }
+}
+
+void HpackDynamicTable::rebuild_index() const
+{
+    const size_t desired_cap = std::bit_ceil(std::max<size_t>(32, m_count * 2));
+    if (m_pair_buckets.size() != desired_cap) {
+        m_pair_buckets.assign(desired_cap, IndexBucket{});
+    } else {
+        std::fill(m_pair_buckets.begin(), m_pair_buckets.end(), IndexBucket{});
+    }
+    if (m_name_buckets.size() != desired_cap) {
+        m_name_buckets.assign(desired_cap, IndexBucket{});
+    } else {
+        std::fill(m_name_buckets.begin(), m_name_buckets.end(), IndexBucket{});
+    }
+    m_pair_occupied = 0;
+    m_name_occupied = 0;
+    m_index_ready = true;
+
+    if (m_count == 0) {
+        return;
+    }
+
+    const size_t ring_mask = m_ring.size() - 1;
+    for (uint64_t s = m_tail_seq; s < m_next_seq; ++s) {
+        const auto& entry = m_ring[s & ring_mask];
+        upsert_pair_bucket(s, entry, hash_header_pair(entry.name, entry.value));
+        upsert_name_bucket(s, entry, hash_header_name(entry.name));
+    }
+}
+
+void HpackDynamicTable::index_entry(uint64_t seq, const Http2HeaderField& field) const
+{
+    if (m_pair_buckets.empty() ||
+        (m_pair_occupied + 1) * 4 >= m_pair_buckets.size() * 3 ||
+        (m_name_occupied + 1) * 4 >= m_name_buckets.size() * 3) {
+        rebuild_index();
+        return;
+    }
+    upsert_pair_bucket(seq, field, hash_header_pair(field.name, field.value));
+    upsert_name_bucket(seq, field, hash_header_name(field.name));
 }
 
 void HpackDynamicTable::add(const Http2HeaderField& field)
@@ -4863,29 +5006,29 @@ void HpackDynamicTable::add(const Http2HeaderField& field)
         evict();
     }
 
-    // 添加到环形缓冲区头部
-    if (m_count < m_ring.size()) {
-        // 缓冲区有空位，直接覆盖
-        m_ring[m_head] = field;
-    } else {
-        // Linearize oldest to newest so get(0) still precedes m_head after growth.
-        std::vector<Http2HeaderField> new_ring;
-        size_t new_cap = m_count == 0 ? 8 : m_count * 2;
-        new_ring.resize(new_cap);
-        for (size_t i = 0; i < m_count; ++i) {
-            size_t old_idx = (m_head + m_ring.size() - 1 - i) % m_ring.size();
-            new_ring[m_count - 1 - i] = std::move(m_ring[old_idx]);
+    if (m_count == m_ring.size()) {
+        const size_t new_cap = m_ring.empty() ? 16 : m_ring.size() * 2;
+        std::vector<Http2HeaderField> new_ring(new_cap);
+        if (!m_ring.empty()) {
+            const size_t old_mask = m_ring.size() - 1;
+            const size_t new_mask = new_cap - 1;
+            for (uint64_t s = m_tail_seq; s < m_next_seq; ++s) {
+                new_ring[s & new_mask] = std::move(m_ring[s & old_mask]);
+            }
         }
-        new_ring[m_count] = field;
         m_ring = std::move(new_ring);
-        m_head = (m_count + 1) % m_ring.size();
-        m_count++;
-        m_current_size += entry_size;
-        return;
     }
-    m_head = (m_head + 1) % m_ring.size();
-    m_count++;
+
+    const uint64_t seq = m_next_seq;
+    auto& slot = m_ring[seq & (m_ring.size() - 1)];
+    slot = field;
+    ++m_next_seq;
+    ++m_count;
     m_current_size += entry_size;
+
+    if (m_index_ready) {
+        index_entry(seq, slot);
+    }
 }
 
 const Http2HeaderField* HpackDynamicTable::get(size_t index) const
@@ -4893,11 +5036,9 @@ const Http2HeaderField* HpackDynamicTable::get(size_t index) const
     if (index >= m_count) {
         return nullptr;
     }
-    // index 0 = 最新条目 = ring[(head - 1 + cap) % cap]
-    // index i = ring[(head - 1 - i + cap) % cap]
-    size_t cap = m_ring.size();
-    size_t pos = (m_head + cap - 1 - index) % cap;
-    return &m_ring[pos];
+    // index 0 = 最新条目 = seq (m_next_seq - 1)
+    const uint64_t seq = (m_next_seq - 1) - index;
+    return &m_ring[seq & (m_ring.size() - 1)];
 }
 
 std::pair<size_t, bool> HpackDynamicTable::find(const std::string& name, const std::string& value) const
@@ -4906,24 +5047,43 @@ std::pair<size_t, bool> HpackDynamicTable::find(const std::string& name, const s
         return {SIZE_MAX, false};
     }
 
-    size_t name_match = 0;
-    const size_t cap = m_ring.size();
-    size_t pos = (m_head + cap - 1) % cap;
-    for (size_t i = 0; i < m_count; ++i) {
-        const auto& entry = m_ring[pos];
-        if (entry.name == name) {
-            if (entry.value == value) {
-                return {i, false};  // 完全匹配
-            }
-            if (name_match == 0) {
-                name_match = i + 1;  // 记录第一个名称匹配（+1 表示找到）
-            }
+    if (!m_index_ready) {
+        rebuild_index();
+    }
+
+    const size_t ring_mask = m_ring.size() - 1;
+    const uint64_t pair_hash = hash_header_pair(name, value);
+    const size_t pair_mask = m_pair_buckets.size() - 1;
+    for (size_t idx = static_cast<size_t>(pair_hash) & pair_mask; ; idx = (idx + 1) & pair_mask) {
+        const auto& bucket = m_pair_buckets[idx];
+        if (bucket.seq == IndexBucket::kEmptySeq) {
+            break;
         }
-        pos = pos == 0 ? cap - 1 : pos - 1;
+        if (bucket.seq < m_tail_seq || bucket.hash != pair_hash) {
+            continue;
+        }
+        const auto& entry = m_ring[bucket.seq & ring_mask];
+        if (entry.name == name && entry.value == value) {
+            return {static_cast<size_t>((m_next_seq - 1) - bucket.seq), false};
+        }
     }
-    if (name_match > 0) {
-        return {name_match - 1, true};  // 只匹配名称
+
+    const uint64_t name_hash = hash_header_name(name);
+    const size_t name_mask = m_name_buckets.size() - 1;
+    for (size_t idx = static_cast<size_t>(name_hash) & name_mask; ; idx = (idx + 1) & name_mask) {
+        const auto& bucket = m_name_buckets[idx];
+        if (bucket.seq == IndexBucket::kEmptySeq) {
+            break;
+        }
+        if (bucket.seq < m_tail_seq || bucket.hash != name_hash) {
+            continue;
+        }
+        const auto& entry = m_ring[bucket.seq & ring_mask];
+        if (entry.name == name) {
+            return {static_cast<size_t>((m_next_seq - 1) - bucket.seq), true};
+        }
     }
+
     return {SIZE_MAX, false};  // 未找到：用 SIZE_MAX 区分于索引 0 的完全匹配
 }
 
@@ -4938,9 +5098,15 @@ void HpackDynamicTable::set_max_size(size_t max_size)
 void HpackDynamicTable::clear()
 {
     m_ring.clear();
-    m_head = 0;
+    m_pair_buckets.clear();
+    m_name_buckets.clear();
+    m_tail_seq = 0;
+    m_next_seq = 0;
     m_count = 0;
     m_current_size = 0;
+    m_pair_occupied = 0;
+    m_name_occupied = 0;
+    m_index_ready = false;
 }
 
 void HpackDynamicTable::evict()
@@ -4948,45 +5114,54 @@ void HpackDynamicTable::evict()
     if (m_count == 0) {
         return;
     }
-    // 最旧条目 = get(m_count - 1) = ring[(head - count + cap) % cap]
-    size_t cap = m_ring.size();
-    size_t oldest = (m_head + cap - m_count) % cap;
-    m_current_size -= m_ring[oldest].size();
-    m_ring[oldest] = Http2HeaderField{};  // 释放内存
-    m_count--;
+    auto& oldest = m_ring[m_tail_seq & (m_ring.size() - 1)];
+    m_current_size -= oldest.size();
+    oldest = Http2HeaderField{};  // 释放内存
+    ++m_tail_seq;
+    --m_count;
+    if (m_count == 0 && m_index_ready) {
+        std::fill(m_pair_buckets.begin(), m_pair_buckets.end(), IndexBucket{});
+        std::fill(m_name_buckets.begin(), m_name_buckets.end(), IndexBucket{});
+        m_pair_occupied = 0;
+        m_name_occupied = 0;
+    }
 }
 
 
 // ==================== HpackHuffman ====================
 
-std::string HpackHuffman::encode(const std::string& input)
+void HpackHuffman::encode_to(std::string_view input, std::string& output)
 {
-    std::string output;
-    output.reserve(input.size());  // Huffman 编码后通常 ≤ 原始长度
     uint64_t buffer = 0;
     int bits_in_buffer = 0;
-    
+
     for (unsigned char c : input) {
         const HuffmanCode& code = kHuffmanCodes[c];
         buffer = (buffer << code.bits) | code.code;
         bits_in_buffer += code.bits;
-        
+
         while (bits_in_buffer >= 8) {
             bits_in_buffer -= 8;
             output.push_back(static_cast<char>((buffer >> bits_in_buffer) & 0xFF));
         }
     }
-    
+
     // 填充 EOS 符号的前缀
     if (bits_in_buffer > 0) {
         buffer = (buffer << (8 - bits_in_buffer)) | (0xFF >> bits_in_buffer);
         output.push_back(static_cast<char>(buffer & 0xFF));
     }
-    
+}
+
+std::string HpackHuffman::encode(const std::string& input)
+{
+    std::string output;
+    output.reserve(input.size());  // Huffman 编码后通常 ≤ 原始长度
+    encode_to(input, output);
     return output;
 }
 
-size_t HpackHuffman::encoded_length(const std::string& input)
+size_t HpackHuffman::encoded_length(std::string_view input)
 {
     size_t bits = 0;
     for (unsigned char c : input) {
@@ -5061,14 +5236,16 @@ void HpackEncoder::encode_integer(uint32_t value, uint8_t prefix_bits, uint8_t p
 
 void HpackEncoder::encode_string(const std::string& str, bool use_huffman, std::string& output)
 {
-    if (use_huffman) {
-        std::string encoded = HpackHuffman::encode(str);
-        encode_integer(encoded.size(), 7, 0x80, output);  // H=1
-        output.append(encoded);
-    } else {
-        encode_integer(str.size(), 7, 0x00, output);  // H=0
-        output.append(str);
+    if (use_huffman && !str.empty()) {
+        const size_t huff_len = HpackHuffman::encoded_length(str);
+        if (huff_len < str.size()) {
+            encode_integer(static_cast<uint32_t>(huff_len), 7, 0x80, output);  // H=1
+            HpackHuffman::encode_to(str, output);
+            return;
+        }
     }
+    encode_integer(static_cast<uint32_t>(str.size()), 7, 0x00, output);  // H=0
+    output.append(str);
 }
 
 void HpackEncoder::encode_indexed(size_t index, std::string& output)
