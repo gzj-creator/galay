@@ -1,6 +1,7 @@
 #include "topology_client.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <string_view>
@@ -10,6 +11,45 @@ namespace galay::redis
 {
     namespace
     {
+        constexpr std::array<uint16_t, 256> make_crc16_table() noexcept
+        {
+            std::array<uint16_t, 256> table{};
+            for (uint32_t byte = 0; byte < 256; ++byte) {
+                uint16_t crc = static_cast<uint16_t>(byte << 8);
+                for (int bit = 0; bit < 8; ++bit) {
+                    crc = (crc & 0x8000u) != 0
+                        ? static_cast<uint16_t>((crc << 1) ^ 0x1021u)
+                        : static_cast<uint16_t>(crc << 1);
+                }
+                table[byte] = crc;
+            }
+            return table;
+        }
+
+        inline constexpr auto kCrc16Table = make_crc16_table();
+
+        constexpr uint16_t compute_crc16(const uint8_t* data, size_t len) noexcept
+        {
+            uint16_t crc = 0;
+            for (size_t i = 0; i < len; ++i) {
+                crc = static_cast<uint16_t>(
+                    (crc << 8) ^ kCrc16Table[static_cast<uint8_t>((crc >> 8) ^ data[i])]);
+            }
+            return crc;
+        }
+
+        constexpr std::string_view extract_hash_tag_view(std::string_view key) noexcept
+        {
+            const auto left = key.find('{');
+            if (left == std::string_view::npos) {
+                return key;
+            }
+            const auto right = key.find('}', left + 1);
+            if (right == std::string_view::npos || right == left + 1) {
+                return key;
+            }
+            return key.substr(left + 1, right - left - 1);
+        }
         std::string value_to_string(const RedisValue& value)
         {
             if (value.is_string()) {
@@ -234,8 +274,11 @@ namespace galay::redis
 
     RedisClient<>* RedisMasterSlaveClient::choose_read_client()
     {
-        if (m_replicas.empty()) {
+        if (m_read_policy == RedisReadPolicy::MasterOnly) {
             return ensure_master();
+        }
+        if (m_replicas.empty()) {
+            return m_read_policy == RedisReadPolicy::ReplicaOnly ? nullptr : ensure_master();
         }
 
         const size_t base_index = m_read_cursor % m_replicas.size();
@@ -248,7 +291,7 @@ namespace galay::redis
             }
         }
 
-        return ensure_master();
+        return m_read_policy == RedisReadPolicy::ReplicaOnly ? nullptr : ensure_master();
     }
 
     RedisClient<>& RedisMasterSlaveClient::master()
@@ -471,6 +514,11 @@ namespace galay::redis
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
             RedisClient<>* target = prefer_read ? choose_read_client() : ensure_master();
+            if (!target) {
+                final_result = std::unexpected(
+                    RedisError(RedisErrorType::kConnection, "No replica available for ReplicaOnly policy"));
+                break;
+            }
             bool is_master_target = (target == ensure_master());
             size_t replica_index = static_cast<size_t>(-1);
             if (!is_master_target) {
@@ -626,8 +674,8 @@ namespace galay::redis
 
     uint16_t RedisClusterClient::key_slot(const std::string& key) const
     {
-        auto hash_key = extract_hash_tag(key);
-        return crc16(reinterpret_cast<const uint8_t*>(hash_key.data()), hash_key.size()) % 16384;
+        const std::string_view hash_key = extract_hash_tag_view(key);
+        return compute_crc16(reinterpret_cast<const uint8_t*>(hash_key.data()), hash_key.size()) & 0x3FFFu;
     }
 
     size_t RedisClusterClient::node_count() const noexcept
@@ -892,11 +940,6 @@ namespace galay::redis
             }
         }
 
-        std::vector<std::string> cmd_parts;
-        cmd_parts.reserve(1 + args.size());
-        cmd_parts.push_back(cmd);
-        cmd_parts.insert(cmd_parts.end(), args.begin(), args.end());
-
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
             ClusterNode* target = nullptr;
@@ -963,15 +1006,15 @@ namespace galay::redis
 
             if (redirect->type == RedirectInfo::Type::Ask) {
                 RedisCommandBuilder asking_builder;
-                asking_builder.reserve(2, 1 + cmd_parts.size(), 64);
+                asking_builder.reserve(2, 2 + args.size(), 64 + cmd.size());
                 asking_builder.append("ASKING");
 
                 std::vector<std::string_view> cmd_args;
-                cmd_args.reserve(cmd_parts.size() > 1 ? cmd_parts.size() - 1 : 0);
-                for (size_t i = 1; i < cmd_parts.size(); ++i) {
-                    cmd_args.emplace_back(cmd_parts[i]);
+                cmd_args.reserve(args.size());
+                for (const auto& arg : args) {
+                    cmd_args.emplace_back(arg);
                 }
-                asking_builder.append(cmd_parts[0], std::span<const std::string_view>(cmd_args));
+                asking_builder.append(cmd, std::span<const std::string_view>(cmd_args));
 
                 auto asking_result = co_await redirect_node->client->batch(asking_builder.commands());
                 if (!asking_result) {
@@ -1003,33 +1046,12 @@ namespace galay::redis
 
     uint16_t RedisClusterClient::crc16(const uint8_t* data, size_t len)
     {
-        uint16_t crc = 0;
-        for (size_t i = 0; i < len; ++i) {
-            crc ^= static_cast<uint16_t>(data[i]) << 8;
-            for (int j = 0; j < 8; ++j) {
-                if ((crc & 0x8000) != 0) {
-                    crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
-                } else {
-                    crc = static_cast<uint16_t>(crc << 1);
-                }
-            }
-        }
-        return crc;
+        return compute_crc16(data, len);
     }
 
     std::string RedisClusterClient::extract_hash_tag(const std::string& key)
     {
-        const auto left = key.find('{');
-        if (left == std::string::npos) {
-            return key;
-        }
-
-        const auto right = key.find('}', left + 1);
-        if (right == std::string::npos || right == left + 1) {
-            return key;
-        }
-
-        return key.substr(left + 1, right - left - 1);
+        return std::string(extract_hash_tag_view(key));
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -1116,8 +1138,11 @@ namespace galay::redis
 
     RedissClient* RedissMasterSlaveClient::choose_read_client()
     {
-        if (m_replicas.empty()) {
+        if (m_read_policy == RedisReadPolicy::MasterOnly) {
             return ensure_master();
+        }
+        if (m_replicas.empty()) {
+            return m_read_policy == RedisReadPolicy::ReplicaOnly ? nullptr : ensure_master();
         }
 
         const size_t base_index = m_read_cursor % m_replicas.size();
@@ -1130,7 +1155,7 @@ namespace galay::redis
             }
         }
 
-        return ensure_master();
+        return m_read_policy == RedisReadPolicy::ReplicaOnly ? nullptr : ensure_master();
     }
 
     RedissClient& RedissMasterSlaveClient::master()
@@ -1343,6 +1368,11 @@ namespace galay::redis
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
             RedissClient* target = prefer_read ? choose_read_client() : ensure_master();
+            if (!target) {
+                final_result = std::unexpected(
+                    RedisError(RedisErrorType::kConnection, "No TLS replica available for ReplicaOnly policy"));
+                break;
+            }
             bool is_master_target = (target == ensure_master());
             size_t replica_index = static_cast<size_t>(-1);
             if (!is_master_target) {
@@ -1501,8 +1531,8 @@ namespace galay::redis
 
     uint16_t RedissClusterClient::key_slot(const std::string& key) const
     {
-        auto hash_key = extract_hash_tag(key);
-        return crc16(reinterpret_cast<const uint8_t*>(hash_key.data()), hash_key.size()) % 16384;
+        const std::string_view hash_key = extract_hash_tag_view(key);
+        return compute_crc16(reinterpret_cast<const uint8_t*>(hash_key.data()), hash_key.size()) & 0x3FFFu;
     }
 
     size_t RedissClusterClient::node_count() const noexcept
@@ -1767,11 +1797,6 @@ namespace galay::redis
             }
         }
 
-        std::vector<std::string> cmd_parts;
-        cmd_parts.reserve(1 + args.size());
-        cmd_parts.push_back(cmd);
-        cmd_parts.insert(cmd_parts.end(), args.begin(), args.end());
-
         max_attempts = std::max<size_t>(1, max_attempts);
         for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
             ClusterNode* target = nullptr;
@@ -1838,15 +1863,15 @@ namespace galay::redis
 
             if (redirect->type == RedirectInfo::Type::Ask) {
                 RedisCommandBuilder asking_builder;
-                asking_builder.reserve(2, 1 + cmd_parts.size(), 64);
+                asking_builder.reserve(2, 2 + args.size(), 64 + cmd.size());
                 asking_builder.append("ASKING");
 
                 std::vector<std::string_view> cmd_args;
-                cmd_args.reserve(cmd_parts.size() > 1 ? cmd_parts.size() - 1 : 0);
-                for (size_t i = 1; i < cmd_parts.size(); ++i) {
-                    cmd_args.emplace_back(cmd_parts[i]);
+                cmd_args.reserve(args.size());
+                for (const auto& arg : args) {
+                    cmd_args.emplace_back(arg);
                 }
-                asking_builder.append(cmd_parts[0], std::span<const std::string_view>(cmd_args));
+                asking_builder.append(cmd, std::span<const std::string_view>(cmd_args));
 
                 auto asking_result = co_await redirect_node->client->batch(asking_builder.commands());
                 if (!asking_result) {
@@ -1878,33 +1903,12 @@ namespace galay::redis
 
     uint16_t RedissClusterClient::crc16(const uint8_t* data, size_t len)
     {
-        uint16_t crc = 0;
-        for (size_t i = 0; i < len; ++i) {
-            crc ^= static_cast<uint16_t>(data[i]) << 8;
-            for (int j = 0; j < 8; ++j) {
-                if ((crc & 0x8000) != 0) {
-                    crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
-                } else {
-                    crc = static_cast<uint16_t>(crc << 1);
-                }
-            }
-        }
-        return crc;
+        return compute_crc16(data, len);
     }
 
     std::string RedissClusterClient::extract_hash_tag(const std::string& key)
     {
-        const auto left = key.find('{');
-        if (left == std::string::npos) {
-            return key;
-        }
-
-        const auto right = key.find('}', left + 1);
-        if (right == std::string::npos || right == left + 1) {
-            return key;
-        }
-
-        return key.substr(left + 1, right - left - 1);
+        return std::string(extract_hash_tag_view(key));
     }
 #endif
 } // namespace galay::redis

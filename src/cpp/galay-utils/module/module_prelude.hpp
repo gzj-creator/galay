@@ -109,17 +109,11 @@
 #if __has_include(<iostream>)
 #include <iostream>
 #endif
-#if __has_include(<iterator>)
-#include <iterator>
-#endif
 #if __has_include(<limits>)
 #include <limits>
 #endif
 #if __has_include(<linux/mempolicy.h>)
 #include <linux/mempolicy.h>
-#endif
-#if __has_include(<list>)
-#include <list>
 #endif
 #if __has_include(<mach-o/dyld.h>)
 #include <mach-o/dyld.h>

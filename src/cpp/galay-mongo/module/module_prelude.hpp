@@ -195,9 +195,6 @@
 #if __has_include(<concepts>)
 #include <concepts>
 #endif
-#if __has_include(<condition_variable>)
-#include <condition_variable>
-#endif
 #if __has_include(<coroutine>)
 #include <coroutine>
 #endif
@@ -271,6 +268,9 @@
 #endif
 #if __has_include(<optional>)
 #include <optional>
+#endif
+#if __has_include(<semaphore>)
+#include <semaphore>
 #endif
 #if __has_include(<span>)
 #include <span>

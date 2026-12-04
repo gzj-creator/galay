@@ -76,8 +76,12 @@ SslContext::SslContext(SslMethod method)
     SSL_CTX_set_timeout(m_ctx, 300);  // Session 有效期 5 分钟
 
     // Default server contexts prioritize steady-state throughput and avoid
-    // post-handshake TLS 1.3 session ticket traffic on long-lived connections.
+    // post-handshake TLS 1.3 session ticket traffic on long-lived connections,
+    // while initializing session_id_context so stateful session resumption works out of the box.
     if (is_server_method(method)) {
+        static constexpr unsigned char kDefaultSessionIdCtx[] = "galay-ssl";
+        (void)SSL_CTX_set_session_id_context(
+            m_ctx, kDefaultSessionIdCtx, sizeof(kDefaultSessionIdCtx) - 1);
         SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
         SSL_CTX_set_num_tickets(m_ctx, 0);
     }
@@ -324,6 +328,36 @@ std::expected<void, SslError> SslContext::set_session_tickets(bool enabled, size
         }
     }
 
+    return {};
+}
+
+std::expected<void, SslError> SslContext::set_session_id_context(std::string_view context)
+{
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
+    }
+    if (context.empty() || context.size() > SSL_MAX_SSL_SESSION_ID_LENGTH) {
+        return std::unexpected(SslError(SslErrorCode::kUnknown));
+    }
+    if (SSL_CTX_set_session_id_context(
+            m_ctx,
+            reinterpret_cast<const unsigned char*>(context.data()),
+            static_cast<unsigned int>(context.size())) != 1) {
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
+    }
+    return {};
+}
+
+std::expected<void, SslError> SslContext::set_session_ticket_keys(std::span<const uint8_t, 48> keys)
+{
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
+    }
+    unsigned char mutable_copy[48]{};
+    std::memcpy(mutable_copy, keys.data(), sizeof(mutable_copy));
+    if (SSL_CTX_set_tlsext_ticket_keys(m_ctx, mutable_copy, sizeof(mutable_copy)) != 1) {
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
+    }
     return {};
 }
 

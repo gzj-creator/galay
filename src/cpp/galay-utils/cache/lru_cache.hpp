@@ -11,17 +11,17 @@
 #ifndef GALAY_UTILS_CACHE_LRU_CACHE_HPP
 #define GALAY_UTILS_CACHE_LRU_CACHE_HPP
 
+#include <algorithm>
+#include <bit>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <iterator>
-#include <list>
 #include <memory>
 #include <optional>
 #include <queue>
 #include <type_traits>
-#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -212,7 +212,7 @@ public:
      * @note 只影响哈希表分配策略，不改变缓存容量上限。
      */
     void reserve(size_type count) {
-        m_index.reserve(count);
+        ensure_bucket_capacity_for(count);
     }
 
     /**
@@ -221,7 +221,9 @@ public:
      * @return 无返回值
      */
     void max_load_factor(float factor) {
-        m_index.max_load_factor(factor);
+        if (factor > 0.1f && factor <= 0.95f) {
+            m_max_load_factor = factor;
+        }
     }
 
     /**
@@ -229,7 +231,7 @@ public:
      * @return 最大负载因子
      */
     float max_load_factor() const {
-        return m_index.max_load_factor();
+        return m_max_load_factor;
     }
 
     /**
@@ -271,16 +273,17 @@ public:
     Value* get(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(std::addressof(key));
-        if (it == m_index.end()) {
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
             record_miss();
             return nullptr;
         }
 
+        const size_type slot_idx = m_buckets[bucket].slot_idx;
         record_hit();
-        touch(it->second);
-        refresh_expiration_after_access(it->second);
-        return std::addressof(it->second->value);
+        touch_slot(slot_idx);
+        refresh_expiration_after_access(slot_idx);
+        return std::addressof(slot_at(slot_idx).payload->value);
     }
 
     /**
@@ -292,16 +295,17 @@ public:
     const Value* get(const Key& key) const {
         purge_expired();
 
-        auto it = m_index.find(std::addressof(key));
-        if (it == m_index.end()) {
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
             record_miss();
             return nullptr;
         }
 
+        const size_type slot_idx = m_buckets[bucket].slot_idx;
         record_hit();
-        touch(it->second);
-        refresh_expiration_after_access(it->second);
-        return std::addressof(it->second->value);
+        touch_slot(slot_idx);
+        refresh_expiration_after_access(slot_idx);
+        return std::addressof(slot_at(slot_idx).payload->value);
     }
 
     /**
@@ -312,13 +316,13 @@ public:
     Value* peek(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(std::addressof(key));
-        if (it == m_index.end()) {
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
             record_miss();
             return nullptr;
         }
         record_hit();
-        return std::addressof(it->second->value);
+        return std::addressof(slot_at(m_buckets[bucket].slot_idx).payload->value);
     }
 
     /**
@@ -329,13 +333,13 @@ public:
     const Value* peek(const Key& key) const {
         purge_expired();
 
-        auto it = m_index.find(std::addressof(key));
-        if (it == m_index.end()) {
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
             record_miss();
             return nullptr;
         }
         record_hit();
-        return std::addressof(it->second->value);
+        return std::addressof(slot_at(m_buckets[bucket].slot_idx).payload->value);
     }
 
     /**
@@ -346,7 +350,7 @@ public:
      */
     bool contains(const Key& key) const {
         purge_expired();
-        const bool found = m_index.find(std::addressof(key)) != m_index.end();
+        const bool found = find_bucket(key) != kNil;
         if (found) {
             record_hit();
         } else {
@@ -363,12 +367,12 @@ public:
     bool remove(const Key& key) {
         purge_expired();
 
-        auto it = m_index.find(std::addressof(key));
-        if (it == m_index.end()) {
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
             return false;
         }
 
-        erase_entry(it, EvictReason::Removed);
+        erase_at_bucket(bucket, EvictReason::Removed);
         return true;
     }
 
@@ -380,21 +384,29 @@ public:
     void clear() {
         if (!m_on_evict) {
             if constexpr (EnableStats) {
-                m_stats.clears += m_items.size();
+                m_stats.clears += m_size;
             }
-            m_index.clear();
-            m_items.clear();
+            size_type cur = m_head;
+            while (cur != kNil) {
+                Slot& slot = slot_at(cur);
+                const size_type next = slot.next;
+                slot.payload.reset();
+                slot.prev = kNil;
+                slot.next = m_free_head;
+                m_free_head = cur;
+                cur = next;
+            }
+            m_head = kNil;
+            m_tail = kNil;
+            m_size = 0;
+            m_tombstones = 0;
+            std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
             m_expirations = {};
             return;
         }
 
-        while (!m_items.empty()) {
-            auto it = m_index.find(std::addressof(m_items.back().key));
-            if (it == m_index.end()) {
-                m_items.pop_back();
-                continue;
-            }
-            erase_entry(it, EvictReason::Cleared);
+        while (m_tail != kNil) {
+            erase_slot(m_tail, EvictReason::Cleared);
         }
 
         m_expirations = {};
@@ -407,7 +419,7 @@ public:
      */
     size_type size() const {
         purge_expired();
-        return m_items.size();
+        return m_size;
     }
 
     /**
@@ -458,12 +470,29 @@ public:
     }
 
 private:
-    struct Entry {
+    static constexpr size_type kNil = static_cast<size_type>(-1);
+    static constexpr size_type kTombstone = static_cast<size_type>(-2);
+    static constexpr size_type kChunkShift = 6;
+    static constexpr size_type kChunkSize = size_type{1} << kChunkShift;
+    static constexpr size_type kChunkMask = kChunkSize - 1;
+
+    struct Payload {
         Key key;
         Value value;
         std::optional<time_point> expiresAt;
         std::optional<duration> ttl;
-        std::uint64_t version;
+    };
+
+    struct Slot {
+        std::optional<Payload> payload;
+        size_type prev = kNil;
+        size_type next = kNil;
+        std::uint64_t version = 0;
+    };
+
+    struct IndexBucket {
+        size_type slot_idx = kNil;
+        size_type hash = 0;
     };
 
     struct Expiration {
@@ -473,7 +502,7 @@ private:
 
     struct ExpireNode {
         time_point expiresAt;
-        Key key;
+        size_type slot_idx;
         std::uint64_t version;
     };
 
@@ -483,24 +512,19 @@ private:
         }
     };
 
-    struct KeyPtrHash {
-        [[no_unique_address]] Hash hasher{};
-        size_t operator()(const Key* key) const {
-            return hasher(*key);
-        }
-    };
+    Slot& slot_at(size_type idx) const noexcept {
+        return m_chunks[idx >> kChunkShift][idx & kChunkMask];
+    }
 
-    struct KeyPtrEqual {
-        [[no_unique_address]] KeyEqual equal{};
-        bool operator()(const Key* lhs, const Key* rhs) const {
-            return equal(*lhs, *rhs);
+    size_type hash_key(const Key& key) const {
+        size_type h = m_hasher(key);
+        if constexpr (sizeof(size_type) >= 8) {
+            h ^= h >> 32;
+        } else {
+            h ^= h >> 16;
         }
-    };
-
-    using ItemList = std::list<Entry>;
-    using ListIterator = typename ItemList::iterator;
-    // 键仅存储在 std::list<Entry> 节点内，哈希索引保存稳定地址 const Key*，消除双份 Key 副本与分配。
-    using IndexMap = std::unordered_map<const Key*, ListIterator, KeyPtrHash, KeyPtrEqual>;
+        return h;
+    }
 
     Expiration expiration_from_ttl(std::optional<duration> ttl) const {
         if (!ttl.has_value()) {
@@ -517,6 +541,149 @@ private:
         return expiresAt.has_value() && *expiresAt <= Clock::now();
     }
 
+    size_type allocate_slot() const {
+        if (m_free_head != kNil) {
+            const size_type idx = m_free_head;
+            Slot& slot = slot_at(idx);
+            m_free_head = slot.next;
+            slot.prev = kNil;
+            slot.next = kNil;
+            return idx;
+        }
+        if ((m_allocated_slots & kChunkMask) == 0) {
+            m_chunks.push_back(std::make_unique<Slot[]>(kChunkSize));
+        }
+        return m_allocated_slots++;
+    }
+
+    void release_slot(size_type idx) const noexcept {
+        Slot& slot = slot_at(idx);
+        slot.payload.reset();
+        slot.prev = kNil;
+        slot.next = m_free_head;
+        m_free_head = idx;
+    }
+
+    void link_front(size_type idx) const noexcept {
+        Slot& slot = slot_at(idx);
+        slot.prev = kNil;
+        slot.next = m_head;
+        if (m_head != kNil) {
+            slot_at(m_head).prev = idx;
+        } else {
+            m_tail = idx;
+        }
+        m_head = idx;
+    }
+
+    void unlink_slot(size_type idx) const noexcept {
+        Slot& slot = slot_at(idx);
+        if (slot.prev != kNil) {
+            slot_at(slot.prev).next = slot.next;
+        } else {
+            m_head = slot.next;
+        }
+        if (slot.next != kNil) {
+            slot_at(slot.next).prev = slot.prev;
+        } else {
+            m_tail = slot.prev;
+        }
+        slot.prev = kNil;
+        slot.next = kNil;
+    }
+
+    void touch_slot(size_type idx) const noexcept {
+        if (idx == m_head) {
+            return;
+        }
+        unlink_slot(idx);
+        link_front(idx);
+    }
+
+    void ensure_bucket_capacity_for(size_type desired_entries) const {
+        if (desired_entries == 0) {
+            return;
+        }
+        const auto min_buckets = static_cast<size_type>(
+            std::ceil(static_cast<double>(desired_entries + 1) / static_cast<double>(m_max_load_factor)));
+        const size_type target_cap = std::bit_ceil(std::max<size_type>(16, min_buckets));
+        if (target_cap > m_buckets.size()) {
+            rehash_buckets(target_cap);
+        }
+    }
+
+    void maybe_rehash_before_insert() const {
+        if (m_buckets.empty()) {
+            rehash_buckets(std::bit_ceil(std::max<size_type>(16, std::min<size_type>(m_capacity, 64) * 2)));
+            return;
+        }
+        const auto limit = static_cast<size_type>(
+            static_cast<double>(m_buckets.size()) * static_cast<double>(m_max_load_factor));
+        if (m_size + m_tombstones + 1 > std::max<size_type>(1, limit)) {
+            const auto needed = static_cast<size_type>(
+                std::ceil(static_cast<double>(m_size + 1) / static_cast<double>(m_max_load_factor)));
+            const size_type target_cap = std::bit_ceil(std::max<size_type>(16, needed * 2));
+            rehash_buckets(std::max(m_buckets.size(), target_cap));
+        }
+    }
+
+    void rehash_buckets(size_type new_cap) const {
+        if (m_buckets.size() == new_cap) {
+            std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
+        } else {
+            m_buckets.assign(new_cap, IndexBucket{});
+        }
+        m_tombstones = 0;
+        const size_type mask = new_cap - 1;
+        for (size_type cur = m_head; cur != kNil; cur = slot_at(cur).next) {
+            const Slot& slot = slot_at(cur);
+            const size_type h = hash_key(slot.payload->key);
+            size_type b = h & mask;
+            while (m_buckets[b].slot_idx != kNil) {
+                b = (b + 1) & mask;
+            }
+            m_buckets[b] = IndexBucket{cur, h};
+        }
+    }
+
+    size_type find_bucket_with_hash(const Key& key, size_type h) const {
+        if (m_buckets.empty() || m_size == 0) {
+            return kNil;
+        }
+        const size_type mask = m_buckets.size() - 1;
+        for (size_type b = h & mask; ; b = (b + 1) & mask) {
+            const auto& entry = m_buckets[b];
+            if (entry.slot_idx == kNil) {
+                return kNil;
+            }
+            if (entry.slot_idx != kTombstone &&
+                entry.hash == h &&
+                m_equal(slot_at(entry.slot_idx).payload->key, key)) {
+                return b;
+            }
+        }
+    }
+
+    size_type find_bucket(const Key& key) const {
+        return find_bucket_with_hash(key, hash_key(key));
+    }
+
+    void insert_bucket_for_slot(size_type slot_idx, size_type h) const {
+        const size_type mask = m_buckets.size() - 1;
+        for (size_type b = h & mask; ; b = (b + 1) & mask) {
+            auto& entry = m_buckets[b];
+            if (entry.slot_idx == kNil) {
+                entry = IndexBucket{slot_idx, h};
+                return;
+            }
+            if (entry.slot_idx == kTombstone) {
+                entry = IndexBucket{slot_idx, h};
+                --m_tombstones;
+                return;
+            }
+        }
+    }
+
     template<typename K, typename V>
     bool put_with_expiration(K&& key, V&& value, Expiration expiration) {
         purge_expired();
@@ -530,60 +697,36 @@ private:
                 remove_capacity_key(key);
                 return false;
             }
-            auto indexIt = m_index.find(std::addressof(key));
-            if (indexIt != m_index.end()) {
-                auto itemIt = indexIt->second;
-                itemIt->value = std::forward<V>(value);
-                update_expiration(itemIt, expiration);
-                touch(itemIt);
+            const size_type h = hash_key(key);
+            const size_type bucket = find_bucket_with_hash(key, h);
+            if (bucket != kNil) {
+                const size_type slot_idx = m_buckets[bucket].slot_idx;
+                slot_at(slot_idx).payload->value = std::forward<V>(value);
+                update_expiration(slot_idx, expiration);
+                touch_slot(slot_idx);
                 record_update();
                 return true;
             }
-            m_items.push_front(Entry{
+            maybe_rehash_before_insert();
+            const size_type slot_idx = allocate_slot();
+            Slot& slot = slot_at(slot_idx);
+            slot.payload.emplace(Payload{
                 Key(std::forward<K>(key)),
                 Value(std::forward<V>(value)),
                 std::nullopt,
-                std::nullopt,
-                next_version()
+                std::nullopt
             });
+            link_front(slot_idx);
+            ++m_size;
+            insert_bucket_for_slot(slot_idx, h);
+            update_expiration(slot_idx, expiration);
+            record_insert();
+            enforce_capacity();
+            return true;
         } else {
             Key normalized_key(std::forward<K>(key));
-            if (is_expired(expiration.expiresAt)) {
-                remove_expired_key(normalized_key);
-                return false;
-            }
-            if (m_capacity == 0) {
-                remove_capacity_key(normalized_key);
-                return false;
-            }
-            auto indexIt = m_index.find(std::addressof(normalized_key));
-            if (indexIt != m_index.end()) {
-                auto itemIt = indexIt->second;
-                itemIt->value = std::forward<V>(value);
-                update_expiration(itemIt, expiration);
-                touch(itemIt);
-                record_update();
-                return true;
-            }
-            m_items.push_front(Entry{
-                std::move(normalized_key),
-                Value(std::forward<V>(value)),
-                std::nullopt,
-                std::nullopt,
-                next_version()
-            });
+            return put_with_expiration(std::move(normalized_key), std::forward<V>(value), expiration);
         }
-
-        auto itemIt = m_items.begin();
-        auto [insertedIt, inserted] = m_index.emplace(std::addressof(itemIt->key), itemIt);
-        if (!inserted || insertedIt == m_index.end()) {
-            m_items.pop_front();
-            return false;
-        }
-        update_expiration(itemIt, expiration);
-        record_insert();
-        enforce_capacity();
-        return true;
     }
 
     template<typename K, typename... Args>
@@ -599,97 +742,69 @@ private:
                 remove_capacity_key(key);
                 return false;
             }
-            auto indexIt = m_index.find(std::addressof(key));
-            if (indexIt != m_index.end()) {
-                auto itemIt = indexIt->second;
-                itemIt->value = Value(std::forward<Args>(args)...);
-                update_expiration(itemIt, expiration);
-                touch(itemIt);
+            const size_type h = hash_key(key);
+            const size_type bucket = find_bucket_with_hash(key, h);
+            if (bucket != kNil) {
+                const size_type slot_idx = m_buckets[bucket].slot_idx;
+                slot_at(slot_idx).payload->value = Value(std::forward<Args>(args)...);
+                update_expiration(slot_idx, expiration);
+                touch_slot(slot_idx);
                 record_update();
                 return true;
             }
-            m_items.push_front(Entry{
+            maybe_rehash_before_insert();
+            const size_type slot_idx = allocate_slot();
+            Slot& slot = slot_at(slot_idx);
+            slot.payload.emplace(Payload{
                 Key(std::forward<K>(key)),
                 Value(std::forward<Args>(args)...),
                 std::nullopt,
-                std::nullopt,
-                next_version()
+                std::nullopt
             });
+            link_front(slot_idx);
+            ++m_size;
+            insert_bucket_for_slot(slot_idx, h);
+            update_expiration(slot_idx, expiration);
+            record_insert();
+            enforce_capacity();
+            return true;
         } else {
             Key normalized_key(std::forward<K>(key));
-            if (is_expired(expiration.expiresAt)) {
-                remove_expired_key(normalized_key);
-                return false;
-            }
-            if (m_capacity == 0) {
-                remove_capacity_key(normalized_key);
-                return false;
-            }
-            auto indexIt = m_index.find(std::addressof(normalized_key));
-            if (indexIt != m_index.end()) {
-                auto itemIt = indexIt->second;
-                itemIt->value = Value(std::forward<Args>(args)...);
-                update_expiration(itemIt, expiration);
-                touch(itemIt);
-                record_update();
-                return true;
-            }
-            m_items.push_front(Entry{
-                std::move(normalized_key),
-                Value(std::forward<Args>(args)...),
-                std::nullopt,
-                std::nullopt,
-                next_version()
-            });
+            return emplace_with_expiration(std::move(normalized_key), expiration, std::forward<Args>(args)...);
         }
-
-        auto itemIt = m_items.begin();
-        auto [insertedIt, inserted] = m_index.emplace(std::addressof(itemIt->key), itemIt);
-        if (!inserted || insertedIt == m_index.end()) {
-            m_items.pop_front();
-            return false;
-        }
-        update_expiration(itemIt, expiration);
-        record_insert();
-        enforce_capacity();
-        return true;
     }
 
     std::uint64_t next_version() const {
         return ++m_nextVersion;
     }
 
-    void update_expiration(ListIterator it, const Expiration& expiration) const {
-        it->expiresAt = expiration.expiresAt;
-        it->ttl = expiration.ttl;
-        it->version = next_version();
+    void update_expiration(size_type slot_idx, const Expiration& expiration) const {
+        Slot& slot = slot_at(slot_idx);
+        slot.payload->expiresAt = expiration.expiresAt;
+        slot.payload->ttl = expiration.ttl;
+        slot.version = next_version();
 
         if (expiration.expiresAt.has_value()) {
-            m_expirations.push(ExpireNode{*expiration.expiresAt, it->key, it->version});
+            m_expirations.push(ExpireNode{*expiration.expiresAt, slot_idx, slot.version});
         }
     }
 
-    void refresh_expiration_after_access(ListIterator it) const {
-        if (m_expirationPolicy != ExpirationPolicy::ExpireAfterAccess || !it->ttl.has_value()) {
+    void refresh_expiration_after_access(size_type slot_idx) const {
+        Slot& slot = slot_at(slot_idx);
+        if (m_expirationPolicy != ExpirationPolicy::ExpireAfterAccess || !slot.payload->ttl.has_value()) {
             return;
         }
 
         const auto now = Clock::now();
-        if (it->expiresAt.has_value()) {
-            const duration refreshInterval = *it->ttl / 4;
-            const time_point lastRefresh = *it->expiresAt - *it->ttl;
+        if (slot.payload->expiresAt.has_value()) {
+            const duration refreshInterval = *slot.payload->ttl / 4;
+            const time_point lastRefresh = *slot.payload->expiresAt - *slot.payload->ttl;
             if (refreshInterval > duration::zero() && now - lastRefresh < refreshInterval) {
                 return;
             }
         }
 
-        update_expiration(it, Expiration{now + *it->ttl, it->ttl});
-    }
-
-    void touch(ListIterator it) const {
-        if (it != m_items.begin()) {
-            m_items.splice(m_items.begin(), m_items, it);
-        }
+        update_expiration(slot_idx, Expiration{now + *slot.payload->ttl, slot.payload->ttl});
     }
 
     size_type purge_expired_impl() const {
@@ -701,27 +816,24 @@ private:
         const auto now = Clock::now();
 
         while (!m_expirations.empty()) {
-            const auto& top = m_expirations.top();
+            const ExpireNode top = m_expirations.top();
             if (top.expiresAt > now) {
                 break;
             }
-
-            ExpireNode node = top;
             m_expirations.pop();
 
-            auto indexIt = m_index.find(std::addressof(node.key));
-            if (indexIt == m_index.end()) {
+            if (top.slot_idx >= m_allocated_slots) {
+                continue;
+            }
+            const Slot& slot = slot_at(top.slot_idx);
+            if (!slot.payload.has_value() ||
+                !slot.payload->expiresAt.has_value() ||
+                slot.version != top.version ||
+                *slot.payload->expiresAt != top.expiresAt) {
                 continue;
             }
 
-            auto itemIt = indexIt->second;
-            if (!itemIt->expiresAt.has_value() ||
-                itemIt->version != node.version ||
-                *itemIt->expiresAt != node.expiresAt) {
-                continue;
-            }
-
-            erase_entry(indexIt, EvictReason::Expired);
+            erase_slot(top.slot_idx, EvictReason::Expired);
             ++removed;
         }
 
@@ -729,51 +841,69 @@ private:
     }
 
     void enforce_capacity() const {
-        while (m_items.size() > m_capacity) {
-            auto last = std::prev(m_items.end());
-            auto indexIt = m_index.find(std::addressof(last->key));
-            if (indexIt == m_index.end()) {
-                auto next = m_items.erase(last);
-                if (next != m_items.end()) {
-                    continue;
-                }
-                continue;
-            }
-            erase_entry(indexIt, EvictReason::Capacity);
+        while (m_size > m_capacity && m_tail != kNil) {
+            erase_slot(m_tail, EvictReason::Capacity);
         }
     }
 
     void remove_expired_key(const Key& key) {
-        auto indexIt = m_index.find(std::addressof(key));
-        if (indexIt != m_index.end()) {
-            erase_entry(indexIt, EvictReason::Expired);
+        const size_type bucket = find_bucket(key);
+        if (bucket != kNil) {
+            erase_at_bucket(bucket, EvictReason::Expired);
         }
     }
 
     void remove_capacity_key(const Key& key) {
-        auto indexIt = m_index.find(std::addressof(key));
-        if (indexIt != m_index.end()) {
-            erase_entry(indexIt, EvictReason::Capacity);
+        const size_type bucket = find_bucket(key);
+        if (bucket != kNil) {
+            erase_at_bucket(bucket, EvictReason::Capacity);
         }
     }
 
-    void erase_entry(typename IndexMap::iterator indexIt, EvictReason reason) const {
-        auto itemIt = indexIt->second;
-        notify_evict(itemIt, reason);
+    void erase_slot(size_type slot_idx, EvictReason reason) const {
+        const Slot& slot = slot_at(slot_idx);
+        const size_type h = hash_key(slot.payload->key);
+        const size_type mask = m_buckets.size() - 1;
+        for (size_type b = h & mask; ; b = (b + 1) & mask) {
+            if (m_buckets[b].slot_idx == slot_idx) {
+                erase_at_bucket(b, reason);
+                return;
+            }
+            if (m_buckets[b].slot_idx == kNil) {
+                break;
+            }
+        }
+        // Fallback safety if bucket was not present
+        notify_evict(slot_idx, reason);
         record_eviction(reason);
-        auto nextIndex = m_index.erase(indexIt);
-        if (nextIndex != m_index.end()) {
-            // erase 返回值已显式处理；调用方不依赖后继位置。
-        }
-        auto nextItem = m_items.erase(itemIt);
-        if (nextItem != m_items.end()) {
-            // erase 返回值已显式处理；调用方不依赖后继位置。
-        }
+        unlink_slot(slot_idx);
+        release_slot(slot_idx);
+        --m_size;
     }
 
-    void notify_evict(ListIterator it, EvictReason reason) const {
+    void erase_at_bucket(size_type bucket, EvictReason reason) const {
+        const size_type slot_idx = m_buckets[bucket].slot_idx;
+        const size_type mask = m_buckets.size() - 1;
+        const size_type next_bucket = (bucket + 1) & mask;
+        if (m_buckets[next_bucket].slot_idx == kNil) {
+            m_buckets[bucket] = IndexBucket{};
+        } else {
+            m_buckets[bucket].slot_idx = kTombstone;
+            m_buckets[bucket].hash = 0;
+            ++m_tombstones;
+        }
+
+        notify_evict(slot_idx, reason);
+        record_eviction(reason);
+        unlink_slot(slot_idx);
+        release_slot(slot_idx);
+        --m_size;
+    }
+
+    void notify_evict(size_type slot_idx, EvictReason reason) const {
         if (m_on_evict) {
-            m_on_evict(it->key, it->value, reason);
+            const auto& payload = *slot_at(slot_idx).payload;
+            m_on_evict(payload.key, payload.value, reason);
         }
     }
 
@@ -825,11 +955,20 @@ private:
     struct DisabledStats {};
     using StatsStorage = std::conditional_t<EnableStats, Stats, DisabledStats>;
 
-    mutable ItemList m_items;
-    mutable IndexMap m_index;
+    mutable std::vector<std::unique_ptr<Slot[]>> m_chunks;
+    mutable std::vector<IndexBucket> m_buckets;
     mutable std::priority_queue<ExpireNode, std::vector<ExpireNode>, ExpireCompare> m_expirations;
+    mutable size_type m_allocated_slots = 0;
+    mutable size_type m_free_head = kNil;
+    mutable size_type m_head = kNil;
+    mutable size_type m_tail = kNil;
+    mutable size_type m_size = 0;
+    mutable size_type m_tombstones = 0;
     mutable std::uint64_t m_nextVersion = 0;
+    [[no_unique_address]] Hash m_hasher{};
+    [[no_unique_address]] KeyEqual m_equal{};
     [[no_unique_address]] mutable StatsStorage m_stats;
+    float m_max_load_factor = 0.75f;
     size_type m_capacity;
     std::optional<duration> m_defaultTtl;
     EvictCallback m_on_evict;

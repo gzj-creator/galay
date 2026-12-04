@@ -328,6 +328,7 @@ ws = ["websocket"]
 full = [
     "serde",
     "ssl",
+    "doc",
     "websocket",
     "http2",
     "redis",
@@ -338,6 +339,7 @@ full = [
     "rpc-etcd",
     "mcp",
     "tracing",
+    "tracing-http",
 ]
 
 [features.net]

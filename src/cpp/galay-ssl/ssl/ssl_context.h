@@ -14,8 +14,11 @@
 
 #include "../common/defn.hpp"
 #include "../common/error.h"
+#include <cstdint>
 #include <expected>
+#include <span>
 #include <string>
+#include <string_view>
 #include <memory>
 #include <functional>
 #include <vector>
@@ -181,6 +184,20 @@ public:
      * @return 成功返回 void，失败返回 SslError
      */
     std::expected<void, SslError> set_session_tickets(bool enabled, size_t num_tickets = 2);
+
+    /**
+     * @brief 设置服务端 TLS 会话 ID 上下文（启用 TLS 1.2 Session ID 恢复所必需）
+     * @param context 会话上下文标识（最长 SSL_MAX_SSL_SESSION_ID_LENGTH 字节，通常 <= 32B）
+     * @return 成功返回 void，失败返回 SslError
+     */
+    std::expected<void, SslError> set_session_id_context(std::string_view context);
+
+    /**
+     * @brief 设置集群共享的 48 字节 TLS Session Ticket 密钥（16B key name + 16B AES key + 16B HMAC key）
+     * @param keys 48 字节密钥材料
+     * @return 成功返回 void，失败返回 SslError
+     */
+    std::expected<void, SslError> set_session_ticket_keys(std::span<const uint8_t, 48> keys);
 
     /**
      * @brief 设置 ALPN 协议列表
