@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "../context/context_storage.h"
 #include "span.h"
 
 #include <optional>
@@ -88,16 +89,22 @@ public:
     void end() noexcept;
 
 private:
+    SpanGuard(Span span, detail::SavedContextToken savedToken) noexcept;
+
     /**
      * @brief 恢复之前的追踪上下文
      * @return 无返回值
      */
     void restore() noexcept;
 
+    friend SpanGuard start_span(std::string_view name);
+    friend SpanGuard start_server_span(std::string_view name, const TraceContext& parent);
+
     Span m_span;                              ///< 被守卫的 Span
-    std::string m_previousTracestate;        ///< 之前的 tracestate
-    std::optional<SpanContext> m_previousContext; ///< 之前的 Span 上下文
-    bool m_active{false};                    ///< 守卫是否活跃
+    detail::SavedContextToken m_savedToken;   ///< 零分配上下文恢复令牌
+    std::string m_previousTracestate;         ///< 显式构造回退保存的 tracestate
+    std::optional<SpanContext> m_previousContext; ///< 显式构造回退保存的 Span 上下文
+    bool m_active{false};                     ///< 守卫是否活跃
 };
 
 /**

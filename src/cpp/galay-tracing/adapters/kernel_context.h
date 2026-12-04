@@ -30,27 +30,28 @@ public:
      * @brief 构造并设置当前线程的追踪上下文
      * @param context 要设置的追踪上下文，可为空以清除当前上下文
      */
-    explicit KernelTraceContextScope(std::optional<TraceContext> context)
-        : m_previous(current_context()) {
-        set_current_context(std::move(context));
+    explicit KernelTraceContextScope(std::optional<TraceContext> context) noexcept
+        : m_saved(detail::push_context_state(
+              context.has_value()
+                  ? detail::CurrentContextState{
+                        .tracestate = context->tracestate(),
+                        .spanContext = SpanContext(*context),
+                    }
+                  : detail::CurrentContextState{})) {
     }
 
     /**
      * @brief 析构时恢复之前的追踪上下文
      */
     ~KernelTraceContextScope() noexcept {
-        try {
-            set_current_context(std::move(m_previous));
-        } catch (...) {
-            clear_current_context();
-        }
+        detail::pop_context_state(m_saved);
     }
 
     KernelTraceContextScope(const KernelTraceContextScope&) = delete;
     KernelTraceContextScope& operator=(const KernelTraceContextScope&) = delete;
 
 private:
-    std::optional<TraceContext> m_previous; ///< 保存之前的追踪上下文，析构时恢复
+    detail::SavedContextToken m_saved; ///< 零分配恢复令牌
 };
 
 /**

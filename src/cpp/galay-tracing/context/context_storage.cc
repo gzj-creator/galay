@@ -24,16 +24,61 @@ thread_local detail::CurrentContextState t_currentContext;
 
 struct TracingCoroutineContext final : galay::kernel::detail::CoroutineContextBase {
     detail::CurrentContextState state;
+    TracingCoroutineContext* next_free{nullptr};
 
-    static void destroy_self(CoroutineContextBase* base) noexcept {
-        delete static_cast<TracingCoroutineContext*>(base);
-    }
+    static void destroy_self(CoroutineContextBase* base) noexcept;
 
-    explicit TracingCoroutineContext(detail::CurrentContextState s)
+    explicit TracingCoroutineContext(detail::CurrentContextState s) noexcept
         : state(std::move(s)) {
         destroy = &destroy_self;
     }
 };
+
+struct TracingContextFreeList {
+    static constexpr std::size_t kMaxCachedNodes = 64;
+    TracingCoroutineContext* head{nullptr};
+    std::size_t count{0};
+
+    ~TracingContextFreeList() noexcept {
+        while (head != nullptr) {
+            auto* cur = head;
+            head = head->next_free;
+            delete cur;
+        }
+    }
+
+    [[nodiscard]] TracingCoroutineContext* acquire(detail::CurrentContextState state) noexcept {
+        if (head != nullptr) {
+            auto* node = head;
+            head = node->next_free;
+            --count;
+            node->next_free = nullptr;
+            node->refs.store(1, std::memory_order_relaxed);
+            node->destroy = &TracingCoroutineContext::destroy_self;
+            node->state = std::move(state);
+            return node;
+        }
+        return new (std::nothrow) TracingCoroutineContext(std::move(state));
+    }
+
+    void release(TracingCoroutineContext* node) noexcept {
+        if (count >= kMaxCachedNodes) {
+            delete node;
+            return;
+        }
+        node->state.spanContext.reset();
+        node->state.tracestate.clear();
+        node->next_free = head;
+        head = node;
+        ++count;
+    }
+};
+
+thread_local TracingContextFreeList t_contextPool;
+
+void TracingCoroutineContext::destroy_self(CoroutineContextBase* base) noexcept {
+    t_contextPool.release(static_cast<TracingCoroutineContext*>(base));
+}
 
 const detail::CurrentContextState* active_coroutine_state() noexcept {
     auto* task_state = galay::kernel::detail::current_task_state();
@@ -46,6 +91,68 @@ const detail::CurrentContextState* active_coroutine_state() noexcept {
 } // namespace
 
 namespace detail {
+
+const CurrentContextState* peek_current_context_state() noexcept {
+    if (galay::kernel::detail::current_task_state() != nullptr) {
+        return active_coroutine_state();
+    }
+    return t_currentContext.spanContext.has_value() ? &t_currentContext : nullptr;
+}
+
+SavedContextToken push_context_state(CurrentContextState next) noexcept {
+    if (!next.spanContext.has_value()) {
+        next.tracestate.clear();
+    }
+    if (auto* task_state = galay::kernel::detail::current_task_state()) {
+        auto* prev = task_state->m_context;
+        if (prev != nullptr) {
+            prev->retain();
+        }
+        if (!next.spanContext.has_value()) {
+            galay::kernel::detail::adopt_task_context(task_state, nullptr);
+        } else {
+            auto* node = t_contextPool.acquire(std::move(next));
+            galay::kernel::detail::adopt_task_context(task_state, node);
+        }
+        SavedContextToken token;
+        token.saved_node = prev;
+        token.from_coroutine = true;
+        token.engaged = true;
+        return token;
+    }
+
+    SavedContextToken token;
+    token.previous_context = t_currentContext.spanContext;
+    token.previous_tracestate = std::move(t_currentContext.tracestate);
+    token.from_coroutine = false;
+    token.engaged = true;
+    t_currentContext = std::move(next);
+    return token;
+}
+
+void pop_context_state(SavedContextToken& token) noexcept {
+    if (!token.engaged) {
+        return;
+    }
+    token.engaged = false;
+    if (token.from_coroutine) {
+        auto* prev = static_cast<galay::kernel::detail::CoroutineContextBase*>(token.saved_node);
+        token.saved_node = nullptr;
+        if (auto* task_state = galay::kernel::detail::current_task_state()) {
+            galay::kernel::detail::adopt_task_context(task_state, prev);
+        }
+        if (prev != nullptr) {
+            prev->release();
+        }
+        return;
+    }
+
+    t_currentContext.spanContext = std::move(token.previous_context);
+    t_currentContext.tracestate = std::move(token.previous_tracestate);
+    if (!t_currentContext.spanContext.has_value()) {
+        t_currentContext.tracestate.clear();
+    }
+}
 
 CurrentContextState current_context_state() {
     if (galay::kernel::detail::current_task_state() != nullptr) {
@@ -84,7 +191,7 @@ void set_current_context_state(CurrentContextState state) {
             galay::kernel::detail::adopt_task_context(task_state, nullptr);
             return;
         }
-        auto* node = new (std::nothrow) TracingCoroutineContext(std::move(state));
+        auto* node = t_contextPool.acquire(std::move(state));
         galay::kernel::detail::adopt_task_context(task_state, node);
         return;
     }
@@ -117,7 +224,7 @@ void set_current_context(std::optional<TraceContext> context) {
         .spanContext = SpanContext(*context),
     };
     if (auto* task_state = galay::kernel::detail::current_task_state()) {
-        auto* node = new (std::nothrow) TracingCoroutineContext(std::move(next));
+        auto* node = t_contextPool.acquire(std::move(next));
         galay::kernel::detail::adopt_task_context(task_state, node);
         return;
     }

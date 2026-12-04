@@ -29,6 +29,32 @@ struct CurrentContextState {
 };
 
 /**
+ * @brief 零拷贝上下文保存令牌（供 SpanGuard 压栈/弹栈使用）
+ */
+struct SavedContextToken {
+    void* saved_node{nullptr};                  ///< 协程上下文节点引用（from_coroutine 为 true 时有效）
+    std::string previous_tracestate;            ///< 普通线程模式保存的 tracestate
+    std::optional<SpanContext> previous_context;///< 普通线程模式保存的 SpanContext
+    bool from_coroutine{false};                 ///< 是否来自协程上下文槽
+    bool engaged{false};                        ///< 令牌是否有效
+};
+
+/**
+ * @brief 只读借用当前活跃上下文状态（不拷贝 tracestate 字符串）
+ */
+[[nodiscard]] const CurrentContextState* peek_current_context_state() noexcept;
+
+/**
+ * @brief 压入新上下文状态并返回零分配恢复令牌
+ */
+[[nodiscard]] SavedContextToken push_context_state(CurrentContextState next) noexcept;
+
+/**
+ * @brief 按令牌恢复先前的上下文状态
+ */
+void pop_context_state(SavedContextToken& token) noexcept;
+
+/**
  * @brief 获取当前线程的上下文状态快照
  * @return 当前线程的 CurrentContextState
  */

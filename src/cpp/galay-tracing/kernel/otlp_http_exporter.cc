@@ -16,7 +16,6 @@
 #include <array>
 #include <charconv>
 #include <cctype>
-#include <exception>
 #include <memory>
 #include <mutex>
 #include <string_view>
@@ -389,14 +388,6 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
     };
 }
 
-[[nodiscard]] OtlpHttpTransport make_default_transport() {
-#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
-    return make_galay_http_otlp_transport();
-#else
-    return make_unavailable_transport();
-#endif
-}
-
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
 [[nodiscard]] bool has_mapped_header(const std::map<std::string, std::string>& headers, std::string_view name) {
     return std::ranges::any_of(headers, [name](const auto& entry) {
@@ -412,8 +403,92 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
     return url.host + ":" + std::to_string(url.port);
 }
 
-galay::kernel::Task<OtlpHttpResponse> send_with_galay_http(OtlpHttpRequest request) {
-    try {
+class GalayHttpTransportState {
+public:
+    explicit GalayHttpTransportState(GalayHttpOtlpTransportConfig config)
+        : m_config(std::move(config)) {
+        m_config.io_scheduler_count = std::max<std::size_t>(m_config.io_scheduler_count, 1);
+    }
+
+    ~GalayHttpTransportState() noexcept {
+        shutdown();
+    }
+
+    GalayHttpTransportState(const GalayHttpTransportState&) = delete;
+    GalayHttpTransportState& operator=(const GalayHttpTransportState&) = delete;
+
+    void shutdown() noexcept {
+        std::lock_guard lock(m_mutex);
+        m_stopped = true;
+        if (m_client && m_runtime) {
+            auto join = m_runtime->spawn_io(close_persistent_client());
+            if (join) {
+                (void)join->join(); // 停止阶段尽力排空底层 socket 关闭
+            }
+        }
+        m_client.reset();
+        m_connected_origin.clear();
+        if (m_runtime) {
+            m_runtime->stop();
+            m_runtime.reset();
+        }
+    }
+
+    OtlpHttpResponse send(OtlpHttpRequest request) {
+        if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
+            return OtlpHttpResponse{
+                .status_code = 0,
+                .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
+            };
+        }
+
+        std::lock_guard lock(m_mutex);
+        if (m_stopped) {
+            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
+        }
+        if (!ensure_runtime()) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to start OTLP HTTP transport runtime"};
+        }
+        auto join = m_runtime->spawn_io(send_on_runtime(std::move(request)));
+        if (!join) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
+        }
+        auto result = join->join();
+        if (!result) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
+        }
+        return std::move(result.value());
+    }
+
+private:
+    bool ensure_runtime() {
+        if (m_runtime) {
+            return true;
+        }
+
+        auto runtime_config = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(m_config.io_scheduler_count)
+            .parallel_scheduler_count(0)
+            .build_config();
+        m_runtime = std::make_unique<galay::kernel::Runtime>(runtime_config);
+        auto started = m_runtime->start();
+        if (!started.has_value()) {
+            m_runtime.reset();
+            return false;
+        }
+        return true;
+    }
+
+    galay::kernel::Task<void> close_persistent_client() {
+        if (m_client) {
+            auto client = std::move(m_client);
+            m_connected_origin.clear();
+            (void)co_await client->close(); // 允许对端已先行关闭的幂等清理
+        }
+        co_return;
+    }
+
+    galay::kernel::Task<OtlpHttpResponse> send_on_runtime(OtlpHttpRequest request) {
         const std::string endpoint(request.endpoint);
         auto parsed = galay::http::HttpUrl::parse(endpoint);
         if (!parsed.has_value()) {
@@ -441,90 +516,86 @@ galay::kernel::Task<OtlpHttpResponse> send_with_galay_http(OtlpHttpRequest reque
         if (!has_mapped_header(headers, "user-agent")) {
             headers["User-Agent"] = "galay-tracing";
         }
+        bool caller_requested_close = false;
         if (!has_mapped_header(headers, "connection")) {
-            headers["Connection"] = "close";
+            headers["Connection"] = "keep-alive";
+        } else {
+            for (const auto& [k, v] : headers) {
+                if (ascii_equals_ignore_case(k, "connection") && ascii_equals_ignore_case(v, "close")) {
+                    caller_requested_close = true;
+                    break;
+                }
+            }
         }
 
-        auto client = galay::http::HttpClientBuilder().build();
-        auto connect_result = co_await client.connect(endpoint);
-        if (!connect_result) {
-            co_return OtlpHttpResponse{.status_code = 0, .error = std::string(connect_result.error().message())};
+        const std::string origin = parsed->host + ":" + std::to_string(parsed->port);
+        if (m_client && m_connected_origin != origin) {
+            co_await close_persistent_client();
         }
 
-        auto session_result = client.get_session();
-        if (!session_result) {
-            static_cast<void>(co_await client.close());
-            co_return OtlpHttpResponse{.status_code = 0, .error = std::string(session_result.error().message())};
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool reused_existing = (m_client != nullptr);
+            if (!m_client) {
+                auto fresh_client = std::make_unique<galay::http::HttpClient>(
+                    galay::http::HttpClientBuilder().build());
+                auto connect_result = co_await fresh_client->connect(endpoint);
+                if (!connect_result) {
+                    co_return OtlpHttpResponse{
+                        .status_code = 0,
+                        .error = std::string(connect_result.error().message()),
+                    };
+                }
+                m_client = std::move(fresh_client);
+                m_connected_origin = origin;
+            }
+
+            auto session_result = m_client->get_session();
+            if (!session_result) {
+                co_await close_persistent_client();
+                if (reused_existing && attempt == 0) {
+                    continue;
+                }
+                co_return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = std::string(session_result.error().message()),
+                };
+            }
+
+            std::string body_payload = (attempt == 0 && reused_existing)
+                ? request.body
+                : std::move(request.body);
+            auto result = co_await session_result.value()->post(
+                parsed->path, std::move(body_payload), content_type, headers)
+                .timeout(request.timeout);
+            if (!result || !result.value().has_value()) {
+                const std::string err_msg = !result
+                    ? std::string(result.error().message())
+                    : std::string("incomplete OTLP HTTP response");
+                co_await close_persistent_client();
+                if (reused_existing && attempt == 0) {
+                    continue;
+                }
+                co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
+            }
+
+            auto response = std::move(result.value().value());
+            auto body = response.get_body_str();
+            const int status_code = static_cast<int>(response.header().code());
+            if (caller_requested_close || response.header().is_connection_close()) {
+                co_await close_persistent_client();
+            }
+            co_return OtlpHttpResponse{.status_code = status_code, .body = std::move(body)};
         }
 
-        auto result = co_await session_result.value()->post(parsed->path, std::move(request.body), content_type, headers)
-            .timeout(request.timeout);
-        if (!result) {
-            static_cast<void>(co_await client.close());
-            co_return OtlpHttpResponse{.status_code = 0, .error = std::string(result.error().message())};
-        }
-        if (!result.value().has_value()) {
-            static_cast<void>(co_await client.close());
-            co_return OtlpHttpResponse{.status_code = 0, .error = "incomplete OTLP HTTP response"};
-        }
-
-        auto response = std::move(result.value().value());
-        auto body = response.get_body_str();
-        const int status_code = static_cast<int>(response.header().code());
-        static_cast<void>(co_await client.close());
-        co_return OtlpHttpResponse{.status_code = status_code, .body = std::move(body)};
-    } catch (const std::exception& error) {
-        co_return OtlpHttpResponse{.status_code = 0, .error = error.what()};
-    } catch (...) {
-        co_return OtlpHttpResponse{.status_code = 0, .error = "unknown OTLP HTTP transport error"};
-    }
-}
-
-class GalayHttpTransportState {
-public:
-    explicit GalayHttpTransportState(GalayHttpOtlpTransportConfig config)
-        : m_config(std::move(config)) {
-        m_config.io_scheduler_count = std::max<std::size_t>(m_config.io_scheduler_count, 1);
-    }
-
-    OtlpHttpResponse send(OtlpHttpRequest request) {
-        if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
-            return OtlpHttpResponse{
-                .status_code = 0,
-                .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
-            };
-        }
-
-        std::lock_guard lock(m_mutex);
-        ensure_runtime();
-        auto join = m_runtime->spawn_io(send_with_galay_http(std::move(request)));
-        if (!join) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
-        }
-        auto result = join->join();
-        if (!result) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
-        }
-        return std::move(result.value());
-    }
-
-private:
-    void ensure_runtime() {
-        if (m_runtime) {
-            return;
-        }
-
-        auto runtime_config = galay::kernel::RuntimeBuilder()
-            .io_scheduler_count(m_config.io_scheduler_count)
-            .parallel_scheduler_count(0)
-            .build_config();
-        m_runtime = std::make_unique<galay::kernel::Runtime>(runtime_config);
-        m_runtime->start();
+        co_return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport retry exhausted"};
     }
 
     GalayHttpOtlpTransportConfig m_config;
     std::mutex m_mutex;
     std::unique_ptr<galay::kernel::Runtime> m_runtime;
+    std::unique_ptr<galay::http::HttpClient> m_client;
+    std::string m_connected_origin;
+    bool m_stopped{false};
 };
 #endif
 
@@ -540,7 +611,19 @@ OtlpHttpTransport make_galay_http_otlp_transport(GalayHttpOtlpTransportConfig co
 #endif
 
 OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config)
-    : OtlpHttpExporter(std::move(config), make_default_transport()) {
+    : m_config(std::move(config)),
+      m_headers(make_headers(m_config)) {
+#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
+    auto state = std::make_shared<GalayHttpTransportState>(GalayHttpOtlpTransportConfig{});
+    m_transport = [state](OtlpHttpRequest request) {
+        return state->send(std::move(request));
+    };
+    m_shutdown_hook = [state]() noexcept {
+        state->shutdown();
+    };
+#else
+    m_transport = make_unavailable_transport();
+#endif
 }
 
 OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config, OtlpHttpTransport transport)
@@ -593,6 +676,10 @@ bool OtlpHttpExporter::force_flush(std::chrono::milliseconds) {
 }
 
 bool OtlpHttpExporter::shutdown(std::chrono::milliseconds) {
+    if (m_shutdown_hook) {
+        m_shutdown_hook();
+        m_shutdown_hook = nullptr;
+    }
     return true;
 }
 

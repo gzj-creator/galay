@@ -155,6 +155,7 @@ private:
     OtlpHttpExporterConfig m_config;       ///< 导出器配置
     std::vector<OtlpHttpHeader> m_headers; ///< 编码后的请求头
     OtlpHttpTransport m_transport;         ///< HTTP 传输函数
+    std::function<void()> m_shutdown_hook; ///< 内置传输层优雅停止钩子
 };
 
 } // namespace galay::tracing

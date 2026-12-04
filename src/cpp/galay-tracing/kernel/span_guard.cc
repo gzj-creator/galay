@@ -40,8 +40,8 @@ constexpr std::uint8_t kSampledFlag = 0x01;
     return context;
 }
 
-[[nodiscard]] SpanContext make_next_context(const std::optional<SpanContext>& parent) {
-    if (parent.has_value() && parent->is_valid()) {
+[[nodiscard]] SpanContext make_next_context(const SpanContext* parent) {
+    if (parent != nullptr && parent->is_valid()) {
         return make_child_context(*parent);
     }
     return make_root_context();
@@ -66,15 +66,24 @@ SpanGuard::SpanGuard(Span span, std::optional<SpanContext> previousContext, std:
       m_active(true) {
 }
 
+SpanGuard::SpanGuard(Span span, detail::SavedContextToken savedToken) noexcept
+    : m_span(std::move(span)),
+      m_savedToken(std::move(savedToken)),
+      m_active(true) {
+}
+
 SpanGuard::~SpanGuard() noexcept {
     restore();
 }
 
 SpanGuard::SpanGuard(SpanGuard&& other) noexcept
     : m_span(std::move(other.m_span)),
+      m_savedToken(std::move(other.m_savedToken)),
       m_previousTracestate(std::move(other.m_previousTracestate)),
       m_previousContext(std::move(other.m_previousContext)),
       m_active(other.m_active) {
+    other.m_savedToken.engaged = false;
+    other.m_savedToken.saved_node = nullptr;
     other.m_active = false;
 }
 
@@ -82,9 +91,12 @@ SpanGuard& SpanGuard::operator=(SpanGuard&& other) noexcept {
     if (this != &other) {
         restore();
         m_span = std::move(other.m_span);
+        m_savedToken = std::move(other.m_savedToken);
         m_previousContext = std::move(other.m_previousContext);
         m_previousTracestate = std::move(other.m_previousTracestate);
         m_active = other.m_active;
+        other.m_savedToken.engaged = false;
+        other.m_savedToken.saved_node = nullptr;
         other.m_active = false;
     }
     return *this;
@@ -104,52 +116,54 @@ void SpanGuard::restore() noexcept {
     end();
     if (m_span.span_context().sampled()) {
         if (auto* processor = current_span_processor(); processor != nullptr) {
+            // 用户自定义 SpanProcessor 可能抛出异常；noexcept 析构边界必须兜底避免 std::terminate
             try {
                 processor->on_end(std::move(m_span));
             } catch (...) {
             }
         }
     }
-    try {
+    if (m_savedToken.engaged) {
+        detail::pop_context_state(m_savedToken);
+    } else {
         detail::set_current_context_state(detail::CurrentContextState{
             .tracestate = std::move(m_previousTracestate),
             .spanContext = std::move(m_previousContext),
         });
-    } catch (...) {
-        clear_current_context();
     }
     m_active = false;
 }
 
 SpanGuard start_span(std::string_view name) {
-    auto previous = detail::current_context_state();
-    const auto* parent = previous.spanContext.has_value() && previous.spanContext->is_valid()
-        ? &*previous.spanContext
+    const auto* previous = detail::peek_current_context_state();
+    const auto* parent = (previous != nullptr && previous->spanContext.has_value() && previous->spanContext->is_valid())
+        ? &*previous->spanContext
         : nullptr;
-    auto context = make_next_context(previous.spanContext);
+    auto context = make_next_context(parent);
     apply_sampling(context, parent);
-    auto tracestate = previous.spanContext.has_value() ? previous.tracestate : std::string();
-    Span span(std::string(name), context, tracestate);
-    detail::set_current_context_state(detail::CurrentContextState{
-        .tracestate = tracestate,
+    std::string tracestate = (parent != nullptr) ? previous->tracestate : std::string();
+    const auto timing = context.sampled() ? span_timing_policy() : SpanTimingPolicy::kDisabled;
+    Span span(std::string(name), context, tracestate, timing);
+    auto token = detail::push_context_state(detail::CurrentContextState{
+        .tracestate = std::move(tracestate),
         .spanContext = context,
     });
-    return SpanGuard(std::move(span), std::move(previous.spanContext), std::move(previous.tracestate));
+    return SpanGuard(std::move(span), std::move(token));
 }
 
 SpanGuard start_server_span(std::string_view name, const TraceContext& parent) {
-    auto previous = detail::current_context_state();
     auto context = parent.is_valid() ? make_child_context(parent) : make_root_context();
     auto samplingParent = parent.is_valid() ? std::optional<SpanContext>(SpanContext(parent)) : std::nullopt;
     apply_sampling(context, samplingParent.has_value() ? &*samplingParent : nullptr);
-    auto tracestate = parent.is_valid() ? parent.tracestate() : std::string();
-    Span span(std::string(name), context, tracestate);
+    std::string tracestate = parent.is_valid() ? parent.tracestate() : std::string();
+    const auto timing = context.sampled() ? span_timing_policy() : SpanTimingPolicy::kDisabled;
+    Span span(std::string(name), context, tracestate, timing);
     span.set_kind(SpanKind::kServer);
-    detail::set_current_context_state(detail::CurrentContextState{
-        .tracestate = tracestate,
+    auto token = detail::push_context_state(detail::CurrentContextState{
+        .tracestate = std::move(tracestate),
         .spanContext = context,
     });
-    return SpanGuard(std::move(span), std::move(previous.spanContext), std::move(previous.tracestate));
+    return SpanGuard(std::move(span), std::move(token));
 }
 
 } // namespace galay::tracing
