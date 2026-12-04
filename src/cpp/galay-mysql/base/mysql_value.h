@@ -281,11 +281,11 @@ public:
     const std::optional<std::string>& operator[](size_t index) const;
 
     /**
-     * @brief 通过索引访问列值（带边界检查）
+     * @brief 通过索引安全访问列值（无异常边界检查）
      * @param index 列索引
-     * @return 列值，NULL时为nullopt
+     * @return 索引有效时返回指向列值的指针，越界返回 nullptr
      */
-    const std::optional<std::string>& at(size_t index) const;
+    const std::optional<std::string>* try_at(size_t index) const noexcept;
 
     /**
      * @brief 判断指定列是否为NULL
@@ -378,11 +378,18 @@ public:
     size_t field_count() const { return m_fields.size(); }
 
     /**
-     * @brief 获取指定索引的列定义
+     * @brief 获取指定索引的列定义（调用方需保证 index < field_count()）
      * @param index 列索引
      * @return 列定义引用
      */
-    const MysqlField& field(size_t index) const;
+    const MysqlField& field(size_t index) const noexcept;
+
+    /**
+     * @brief 带边界检查获取指定索引的列定义（无异常）
+     * @param index 列索引
+     * @return 索引有效时返回列定义指针，越界返回 nullptr
+     */
+    const MysqlField* try_field(size_t index) const noexcept;
 
     /**
      * @brief 获取所有列定义
@@ -411,11 +418,18 @@ public:
     size_t row_count() const { return m_rows.size(); }
 
     /**
-     * @brief 获取指定索引的行数据
+     * @brief 获取指定索引的行数据（调用方需保证 index < row_count()）
      * @param index 行索引
      * @return 行数据引用
      */
-    const MysqlRow& row(size_t index) const;
+    const MysqlRow& row(size_t index) const noexcept;
+
+    /**
+     * @brief 带边界检查获取指定索引的行数据（无异常）
+     * @param index 行索引
+     * @return 索引有效时返回行数据指针，越界返回 nullptr
+     */
+    const MysqlRow* try_row(size_t index) const noexcept;
 
     /**
      * @brief 获取所有行数据

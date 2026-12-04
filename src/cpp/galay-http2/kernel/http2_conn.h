@@ -1415,10 +1415,11 @@ public:
                 return std::unexpected(Http2ErrorCode::kProtocolError);
         }
 
-        if (!galay::utils::Base64Util::base64_can_decode(base64_value)) {
+        auto decoded = galay::utils::Base64Util::base64_decode_expected(base64_value);
+        if (!decoded) {
             return std::unexpected(Http2ErrorCode::kProtocolError);
         }
-        std::string payload = galay::utils::Base64Util::base64_decode(base64_value);
+        std::string payload = std::move(*decoded);
         if (payload.size() % 6 != 0) {
             return std::unexpected(Http2ErrorCode::kProtocolError);
         }

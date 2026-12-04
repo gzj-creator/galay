@@ -145,12 +145,11 @@ std::expected<std::vector<uint8_t>, MongoError> base64_decode(const std::string&
         return std::vector<uint8_t>{};
     }
 
-    if (!galay::utils::Base64Util::base64_can_decode(text)) {
+    auto decoded = galay::utils::Base64Util::base64_decode_expected(text);
+    if (!decoded) {
         return std::unexpected(MongoError(MongoErrorType::kAuth, "base64 decode failed"));
     }
-
-    std::string decoded = galay::utils::Base64Util::base64_decode(text);
-    return std::vector<uint8_t>(decoded.begin(), decoded.end());
+    return std::vector<uint8_t>(decoded->begin(), decoded->end());
 }
 
 std::expected<std::vector<uint8_t>, MongoError>

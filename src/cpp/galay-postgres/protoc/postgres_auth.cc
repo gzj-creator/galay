@@ -80,10 +80,11 @@ strict_base64_decode(std::string_view encoded)
         }
     }
 
-    if (!galay::utils::Base64Util::base64_can_decode_view(encoded)) {
+    auto decoded_exp = galay::utils::Base64Util::base64_decode_expected(encoded);
+    if (!decoded_exp) {
         return std::unexpected("invalid Base64 input");
     }
-    const std::string decoded = galay::utils::Base64Util::base64_decode_view(encoded);
+    const std::string& decoded = *decoded_exp;
     if (decoded.empty()) {
         return std::unexpected("empty Base64 value");
     }

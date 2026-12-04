@@ -1,6 +1,5 @@
 #include "mysql_value.h"
 #include <charconv>
-#include <stdexcept>
 #include <string_view>
 
 namespace galay::mysql
@@ -66,12 +65,12 @@ const std::optional<std::string>& MysqlRow::operator[](size_t index) const
     return m_values[index];
 }
 
-const std::optional<std::string>& MysqlRow::at(size_t index) const
+const std::optional<std::string>* MysqlRow::try_at(size_t index) const noexcept
 {
     if (index >= m_values.size()) {
-        throw std::out_of_range("MysqlRow index out of range");
+        return nullptr;
     }
-    return m_values[index];
+    return &m_values[index];
 }
 
 bool MysqlRow::is_null(size_t index) const
@@ -147,9 +146,14 @@ void MysqlResultSet::add_field(MysqlField field)
     m_fields.push_back(std::move(field));
 }
 
-const MysqlField& MysqlResultSet::field(size_t index) const
+const MysqlField& MysqlResultSet::field(size_t index) const noexcept
 {
-    return m_fields.at(index);
+    return m_fields[index];
+}
+
+const MysqlField* MysqlResultSet::try_field(size_t index) const noexcept
+{
+    return index < m_fields.size() ? &m_fields[index] : nullptr;
 }
 
 void MysqlResultSet::add_row(MysqlRow row)
@@ -157,9 +161,14 @@ void MysqlResultSet::add_row(MysqlRow row)
     m_rows.push_back(std::move(row));
 }
 
-const MysqlRow& MysqlResultSet::row(size_t index) const
+const MysqlRow& MysqlResultSet::row(size_t index) const noexcept
 {
-    return m_rows.at(index);
+    return m_rows[index];
+}
+
+const MysqlRow* MysqlResultSet::try_row(size_t index) const noexcept
+{
+    return index < m_rows.size() ? &m_rows[index] : nullptr;
 }
 
 int MysqlResultSet::find_field(const std::string& name) const

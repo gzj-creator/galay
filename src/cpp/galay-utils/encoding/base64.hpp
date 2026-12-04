@@ -14,6 +14,8 @@
 #include <string>
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
+#include <expected>
 
 #if __cplusplus >= 201703L
 #include <string_view>
@@ -21,6 +23,24 @@
 
 namespace galay::utils
 {
+    /**
+     * @brief Base64 解码错误码
+     */
+    enum class Base64Error : uint8_t {
+        kInvalidLength,    ///< 有效字符数非法（如 mod 4 == 1）
+        kInvalidCharacter, ///< 包含非 Base64 字符
+    };
+
+    inline constexpr const char* base64_error_string(Base64Error error) noexcept
+    {
+        switch (error) {
+        case Base64Error::kInvalidLength:
+            return "invalid base64 length";
+        case Base64Error::kInvalidCharacter:
+            return "invalid base64 character";
+        }
+        return "unknown base64 error";
+    }
     /// 标准 Base64 和 URL 安全 Base64 字符集
     inline constexpr const char *base64_chars[2] = {
         "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
@@ -140,6 +160,15 @@ namespace galay::utils
         static std::string base64_decode_view(std::string_view s, bool remove_linebreaks = false);
 
         /**
+         * @brief 单遍解码 string_view 并以 std::expected 显式返回错误（避免先校验再解码的双遍扫描）
+         * @param s 待解码的 Base64 字符串视图
+         * @param remove_linebreaks 是否跳过空白/换行符
+         * @return 成功返回解码后的原始字节字符串；非法输入返回 Base64Error
+         */
+        static std::expected<std::string, Base64Error> base64_decode_expected(
+            std::string_view s, bool remove_linebreaks = false);
+
+        /**
          * @brief 检查 string_view 是否为可解码的 Base64 输入（C++17）
          * @param s 待检查的 Base64 字符串视图
          * @param remove_linebreaks 是否在检查前移除换行符
@@ -150,12 +179,62 @@ namespace galay::utils
     private:
         static constexpr unsigned int invalid_char = 0xffU;
 
-        static bool is_decode_whitespace(unsigned char ch)
+        static bool is_decode_whitespace(unsigned char ch) noexcept
         {
             return std::isspace(ch) != 0;
         }
 
-        static bool can_decode_chunk(const unsigned char char_array_4[4], size_t chars_in_chunk)
+        static std::expected<void, Base64Error> append_decode_chunk_expected(
+            const unsigned char char_array_4[4], size_t chars_in_chunk, std::string &ret)
+        {
+            if (chars_in_chunk == 0) {
+                return {};
+            }
+            if (chars_in_chunk == 1) {
+                return std::unexpected(Base64Error::kInvalidLength);
+            }
+
+            const unsigned int pos_of_char_0 = pos_of_char(char_array_4[0]);
+            const unsigned int pos_of_char_1 = pos_of_char(char_array_4[1]);
+            if (pos_of_char_0 == invalid_char || pos_of_char_1 == invalid_char) {
+                return std::unexpected(Base64Error::kInvalidCharacter);
+            }
+
+            unsigned int pos_of_char_2 = 0;
+            const bool emit_second = chars_in_chunk > 2 &&
+                char_array_4[2] != '=' &&
+                char_array_4[2] != '.';
+            if (emit_second) {
+                pos_of_char_2 = pos_of_char(char_array_4[2]);
+                if (pos_of_char_2 == invalid_char) {
+                    return std::unexpected(Base64Error::kInvalidCharacter);
+                }
+            }
+
+            unsigned int pos_of_char_3 = 0;
+            const bool emit_third = emit_second &&
+                chars_in_chunk > 3 &&
+                char_array_4[3] != '=' &&
+                char_array_4[3] != '.';
+            if (emit_third) {
+                pos_of_char_3 = pos_of_char(char_array_4[3]);
+                if (pos_of_char_3 == invalid_char) {
+                    return std::unexpected(Base64Error::kInvalidCharacter);
+                }
+            }
+
+            ret.push_back(static_cast<std::string::value_type>((pos_of_char_0 << 2) + ((pos_of_char_1 & 0x30) >> 4)));
+            if (emit_second) {
+                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_1 & 0x0f) << 4) + ((pos_of_char_2 & 0x3c) >> 2)));
+            }
+            if (emit_third) {
+                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_2 & 0x03) << 6) + pos_of_char_3));
+            }
+
+            return {};
+        }
+
+        static bool can_decode_chunk(const unsigned char char_array_4[4], size_t chars_in_chunk) noexcept
         {
             if (chars_in_chunk == 0) {
                 return true;
@@ -191,130 +270,83 @@ namespace galay::utils
             return true;
         }
 
-        static bool append_decode_chunk(const unsigned char char_array_4[4], size_t chars_in_chunk, std::string &ret)
+        static std::expected<std::string, Base64Error> decode_expected(
+            std::string_view encoded_string, bool remove_linebreaks)
         {
-            if (chars_in_chunk == 0) {
-                return true;
-            }
-            if (chars_in_chunk == 1) {
-                return false;
-            }
-
-            const unsigned int pos_of_char_0 = pos_of_char(char_array_4[0]);
-            const unsigned int pos_of_char_1 = pos_of_char(char_array_4[1]);
-            if (pos_of_char_0 == invalid_char || pos_of_char_1 == invalid_char) {
-                return false;
-            }
-
-            unsigned int pos_of_char_2 = 0;
-            const bool emit_second = chars_in_chunk > 2 &&
-                char_array_4[2] != '=' &&
-                char_array_4[2] != '.';
-            if (emit_second) {
-                pos_of_char_2 = pos_of_char(char_array_4[2]);
-                if (pos_of_char_2 == invalid_char) {
-                    return false;
-                }
-            }
-
-            unsigned int pos_of_char_3 = 0;
-            const bool emit_third = emit_second &&
-                chars_in_chunk > 3 &&
-                char_array_4[3] != '=' &&
-                char_array_4[3] != '.';
-            if (emit_third) {
-                pos_of_char_3 = pos_of_char(char_array_4[3]);
-                if (pos_of_char_3 == invalid_char) {
-                    return false;
-                }
-            }
-
-            ret.push_back(static_cast<std::string::value_type>((pos_of_char_0 << 2) + ((pos_of_char_1 & 0x30) >> 4)));
-            if (emit_second) {
-                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_1 & 0x0f) << 4) + ((pos_of_char_2 & 0x3c) >> 2)));
-            }
-            if (emit_third) {
-                ret.push_back(static_cast<std::string::value_type>(((pos_of_char_2 & 0x03) << 6) + pos_of_char_3));
-            }
-
-            return true;
-        }
-
-        template <typename String>
-        static std::string decode(String const &encoded_string, bool remove_linebreaks)
-        {
-            //
-            // decode(…) is templated so that it can be used with String = const std::string&
-            // or std::string_view (requires at least C++17)
-            //
-
-            if (encoded_string.empty())
+            if (encoded_string.empty()) {
                 return std::string();
+            }
 
-            //
-            // The approximate length (bytes) of the decoded string might be one or
-            // two bytes smaller, depending on the amount of trailing equal signs
-            // in the encoded string. This approximation is needed to reserve
-            // enough space in the string to be returned.
-            //
-            size_t approx_length_of_decoded_string = encoded_string.length() / 4 * 3;
+            const size_t len = encoded_string.length();
+            if (!remove_linebreaks && (len % 4 == 1)) {
+                return std::unexpected(Base64Error::kInvalidLength);
+            }
+
             std::string ret;
-            ret.reserve(approx_length_of_decoded_string);
+            ret.reserve((len / 4) * 3 + 3);
 
             if (!remove_linebreaks) {
-                for (size_t pos = 0; pos < encoded_string.length(); pos += 4) {
+                for (size_t pos = 0; pos < len; pos += 4) {
                     unsigned char char_array_4[4] = {};
-                    const size_t chars_in_chunk = std::min<size_t>(4, encoded_string.length() - pos);
+                    const size_t chars_in_chunk = std::min<size_t>(4, len - pos);
                     for (size_t i = 0; i < chars_in_chunk; ++i) {
-                        char_array_4[i] = static_cast<unsigned char>(encoded_string.at(pos + i));
+                        char_array_4[i] = static_cast<unsigned char>(encoded_string[pos + i]);
                     }
-                    if (!append_decode_chunk(char_array_4, chars_in_chunk, ret)) {
-                        return std::string();
+                    auto appended = append_decode_chunk_expected(char_array_4, chars_in_chunk, ret);
+                    if (!appended) {
+                        return std::unexpected(appended.error());
                     }
                 }
-
                 return ret;
             }
 
             unsigned char char_array_4[4] = {};
             size_t chars_in_chunk = 0;
-            for (size_t pos = 0; pos < encoded_string.length(); ++pos) {
-                const auto ch = static_cast<unsigned char>(encoded_string.at(pos));
+            for (size_t pos = 0; pos < len; ++pos) {
+                const auto ch = static_cast<unsigned char>(encoded_string[pos]);
                 if (is_decode_whitespace(ch)) {
                     continue;
                 }
 
                 char_array_4[chars_in_chunk++] = ch;
                 if (chars_in_chunk == 4) {
-                    if (!append_decode_chunk(char_array_4, chars_in_chunk, ret)) {
-                        return std::string();
+                    auto appended = append_decode_chunk_expected(char_array_4, chars_in_chunk, ret);
+                    if (!appended) {
+                        return std::unexpected(appended.error());
                     }
                     chars_in_chunk = 0;
                 }
             }
 
-            if (!append_decode_chunk(char_array_4, chars_in_chunk, ret)) {
-                return std::string();
+            auto appended = append_decode_chunk_expected(char_array_4, chars_in_chunk, ret);
+            if (!appended) {
+                return std::unexpected(appended.error());
             }
-
             return ret;
         }
 
-        static inline unsigned int pos_of_char(const unsigned char chr)
+        template <typename String>
+        static std::string decode(String const &encoded_string, bool remove_linebreaks)
+        {
+            auto decoded = decode_expected(std::string_view(encoded_string), remove_linebreaks);
+            return decoded.has_value() ? std::move(*decoded) : std::string();
+        }
+
+        static inline unsigned int pos_of_char(const unsigned char chr) noexcept
         {
             unsigned char value = decode_table[chr];
             return value == 0xFF ? invalid_char : value;
         }
 
         template <typename String>
-        static bool can_decode(String const &encoded_string, bool remove_linebreaks)
+        static bool can_decode(String const &encoded_string, bool remove_linebreaks) noexcept
         {
             if (encoded_string.empty()) {
                 return true;
             }
 
+            const size_t length_of_string = encoded_string.length();
             if (!remove_linebreaks) {
-                const size_t length_of_string = encoded_string.length();
                 if (length_of_string % 4 == 1) {
                     return false;
                 }
@@ -323,7 +355,7 @@ namespace galay::utils
                     unsigned char char_array_4[4] = {};
                     const size_t chars_in_chunk = std::min<size_t>(4, length_of_string - pos);
                     for (size_t i = 0; i < chars_in_chunk; ++i) {
-                        char_array_4[i] = static_cast<unsigned char>(encoded_string.at(pos + i));
+                        char_array_4[i] = static_cast<unsigned char>(encoded_string[pos + i]);
                     }
                     if (!can_decode_chunk(char_array_4, chars_in_chunk)) {
                         return false;
@@ -335,8 +367,8 @@ namespace galay::utils
 
             unsigned char char_array_4[4] = {};
             size_t chars_in_chunk = 0;
-            for (size_t pos = 0; pos < encoded_string.length(); ++pos) {
-                const auto ch = static_cast<unsigned char>(encoded_string.at(pos));
+            for (size_t pos = 0; pos < length_of_string; ++pos) {
+                const auto ch = static_cast<unsigned char>(encoded_string[pos]);
                 if (is_decode_whitespace(ch)) {
                     continue;
                 }
@@ -499,6 +531,12 @@ namespace galay::utils
     inline std::string Base64Util::base64_decode_view(std::string_view s, bool remove_linebreaks)
     {
         return decode(s, remove_linebreaks);
+    }
+
+    inline std::expected<std::string, Base64Error> Base64Util::base64_decode_expected(
+        std::string_view s, bool remove_linebreaks)
+    {
+        return decode_expected(s, remove_linebreaks);
     }
 
     inline bool Base64Util::base64_can_decode_view(std::string_view s, bool remove_linebreaks)

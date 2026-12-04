@@ -170,6 +170,14 @@ void test_result_set_clone_deep_copies_fields_and_rows()
             "result clone should deep-copy row buffers");
     require(cloned.info().data() != result.info().data(),
             "result clone should deep-copy info buffer");
+
+    require(cloned.try_field(0) != nullptr && cloned.try_field(0)->name() == result.field(0).name(),
+            "try_field should return valid pointer for in-bounds index");
+    require(cloned.try_field(1) == nullptr, "try_field should return nullptr out of bounds");
+    require(cloned.try_row(0) != nullptr && cloned.try_row(0)->try_at(0) != nullptr,
+            "try_row/try_at should return valid pointers for in-bounds indices");
+    require(cloned.try_row(0)->try_at(1) == nullptr, "try_at should return nullptr out of bounds");
+    require(cloned.try_row(1) == nullptr, "try_row should return nullptr out of bounds");
 }
 
 void test_prepare_result_clone_deep_copies_fields()

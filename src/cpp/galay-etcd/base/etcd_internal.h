@@ -296,10 +296,11 @@ inline std::string encode_base64(std::string_view data)
  */
 inline std::optional<std::string> decode_base64(std::string_view data)
 {
-    if (!galay::utils::Base64Util::base64_can_decode_view(data)) {
+    auto decoded = galay::utils::Base64Util::base64_decode_expected(data);
+    if (!decoded) {
         return std::nullopt;
     }
-    return galay::utils::Base64Util::base64_decode_view(data);
+    return std::move(*decoded);
 }
 
 /**

@@ -67,10 +67,11 @@ std::expected<std::string, McpError> decode_header_value(std::string_view value)
             return std::unexpected(McpError::protocol_error("invalid encoded header value"));
         }
         const auto encoded = value.substr(prefix.size(), value.size() - prefix.size() - suffix.size());
-        if (!galay::utils::Base64Util::base64_can_decode_view(encoded)) {
+        auto decoded = galay::utils::Base64Util::base64_decode_expected(encoded);
+        if (!decoded) {
             return std::unexpected(McpError::protocol_error("invalid encoded header value"));
         }
-        return galay::utils::Base64Util::base64_decode_view(encoded);
+        return std::move(*decoded);
     }
     if (!safe_header_value(value)) {
         return std::unexpected(McpError::protocol_error("invalid header value"));

@@ -31,6 +31,18 @@ void test_base64_short_malformed_reports_decode_error()
 {
     assert(!galay::utils::Base64Util::base64_can_decode("A"));
     assert(galay::utils::Base64Util::base64_decode("A").empty());
+
+    const auto short_err = galay::utils::Base64Util::base64_decode_expected("A");
+    assert(!short_err.has_value());
+    assert(short_err.error() == galay::utils::Base64Error::kInvalidLength);
+
+    const auto bad_char = galay::utils::Base64Util::base64_decode_expected("SGVs*A==");
+    assert(!bad_char.has_value());
+    assert(bad_char.error() == galay::utils::Base64Error::kInvalidCharacter);
+
+    const auto ok = galay::utils::Base64Util::base64_decode_expected("SGVsbG8=");
+    assert(ok.has_value());
+    assert(*ok == "Hello");
 }
 
 void test_base64_crlf_whitespace_decode()
@@ -39,6 +51,12 @@ void test_base64_crlf_whitespace_decode()
     assert(!galay::utils::Base64Util::base64_can_decode("SGVs\r\n bG8=\t", false));
     const std::string decoded = galay::utils::Base64Util::base64_decode("SGVs\r\n bG8=\t", true);
     assert(decoded == "Hello");
+    const auto ws_ok = galay::utils::Base64Util::base64_decode_expected("SGVs\r\n bG8=\t", true);
+    assert(ws_ok.has_value());
+    assert(*ws_ok == "Hello");
+    const auto ws_reject = galay::utils::Base64Util::base64_decode_expected("SGVs\r\n bG8=\t", false);
+    assert(!ws_reject.has_value());
+    assert(ws_reject.error() == galay::utils::Base64Error::kInvalidCharacter);
     assert(galay::utils::Base64Util::base64_can_decode("\r\n\t ", true));
     assert(!galay::utils::Base64Util::base64_can_decode("\r\n\t ", false));
     assert(galay::utils::Base64Util::base64_decode("\r\n\t ", true).empty());
