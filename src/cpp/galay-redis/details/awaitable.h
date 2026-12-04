@@ -175,6 +175,7 @@
              */
             enum class PendingCommand : uint8_t {
                 None,   ///< 无
+                Hello,  ///< HELLO 命令（RESP3 协商）
                 Auth,   ///< AUTH 命令
                 Select  ///< SELECT 命令
             };
@@ -213,6 +214,7 @@
             int version = 2;                            ///< RESP 协议版本
             Phase phase = Phase::Connect;               ///< 当前阶段
             PendingCommand pending_command = PendingCommand::None; ///< 待处理命令
+            bool hello_sent = false;                    ///< HELLO 是否已发送
             bool auth_sent = false;                     ///< AUTH 是否已发送
             bool select_sent = false;                   ///< SELECT 是否已发送
         };
@@ -390,6 +392,7 @@
 
             enum class PendingCommand : uint8_t {
                 None,
+                Hello,
                 Auth,
                 Select
             };
@@ -414,6 +417,7 @@
             int32_t port = 0;
             Phase phase = Phase::Connect;
             PendingCommand pending_command = PendingCommand::None;
+            bool hello_sent = false;
             bool auth_sent = false;
             bool select_sent = false;
         };

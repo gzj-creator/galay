@@ -295,42 +295,46 @@ namespace galay::redis::protocol
         char type_marker = data[0];
         switch (type_marker) {
             case '+':  // Simple String
-                return parse_simple_string_fast(data, length, out);
+                return parse_simple_string_fast(data, length, out, RespType::SimpleString);
             case '-':  // Error
                 return parse_error_fast(data, length, out);
             case ':':  // Integer
                 return parse_integer_fast(data, length, out);
             case '$':  // Bulk String
-                return parse_bulk_string_fast(data, length, out);
+                return parse_bulk_string_fast(data, length, out, RespType::BulkString);
             case '*':  // Array
-                return parse_array_fast(data, length, out);
+                return parse_array_fast(data, length, out, RespType::Array);
+            case '_':  // Null (RESP3)
+                return parse_null_fast(data, length, out);
             case ',':  // Double (RESP3)
                 return parse_double_fast(data, length, out);
             case '#':  // Boolean (RESP3)
                 return parse_boolean_fast(data, length, out);
             case '%':  // Map (RESP3)
-                return parse_map_fast(data, length, out);
+                return parse_map_fast(data, length, out, RespType::Map);
+            case '|':  // Attribute (RESP3)
+                return parse_map_fast(data, length, out, RespType::Attribute);
             case '~':  // Set (RESP3)
                 return parse_set_fast(data, length, out);
             case '>':  // Push (RESP3)
-                return parse_array_fast(data, length, out);
+                return parse_array_fast(data, length, out, RespType::Push);
             case '=':  // VerbatimString (RESP3)
-                return parse_bulk_string_fast(data, length, out);
+                return parse_bulk_string_fast(data, length, out, RespType::VerbatimString);
             case '(':  // BigNumber (RESP3)
-                return parse_simple_string_fast(data, length, out);
+                return parse_simple_string_fast(data, length, out, RespType::BigNumber);
             case '!':  // BlobError (RESP3)
-                return parse_bulk_string_fast(data, length, out);
+                return parse_bulk_string_fast(data, length, out, RespType::BlobError);
             default:
                 return std::unexpected(ParseError::kInvalidType);
         }
     }
 
     std::expected<size_t, ParseError>
-    RespParser::parse_simple_string_fast(const char* data, size_t length, RedisReply* out)
+    RespParser::parse_simple_string_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
         // Hot path for short status replies such as "+OK\r\n".
-        if (length >= 5 && data[3] == '\r' && data[4] == '\n') {
-            out->assign_string(RespType::SimpleString, data + 1, 2);
+        if (type == RespType::SimpleString && length >= 5 && data[3] == '\r' && data[4] == '\n') {
+            out->assign_string(type, data + 1, 2);
             return 5;
         }
 
@@ -339,7 +343,7 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
-        out->assign_string(RespType::SimpleString, data + 1, *crlf_pos - 1);
+        out->assign_string(type, data + 1, *crlf_pos - 1);
         return *crlf_pos + 2;
     }
 
@@ -373,7 +377,7 @@ namespace galay::redis::protocol
     }
 
     std::expected<size_t, ParseError>
-    RespParser::parse_bulk_string_fast(const char* data, size_t length, RedisReply* out)
+    RespParser::parse_bulk_string_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
@@ -386,7 +390,7 @@ namespace galay::redis::protocol
         }
 
         int64_t str_len = *len_result;
-        if (str_len == -1) {
+        if (str_len == -1 && type == RespType::BulkString) {
             *out = RedisReply(RespType::Null, std::monostate{});
             return *crlf_pos + 2;
         }
@@ -413,12 +417,12 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kInvalidFormat);
         }
 
-        out->assign_string(RespType::BulkString, data + content_start, str_size);
+        out->assign_string(type, data + content_start, str_size);
         return content_end + 2;
     }
 
     std::expected<size_t, ParseError>
-    RespParser::parse_array_fast(const char* data, size_t length, RedisReply* out)
+    RespParser::parse_array_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
@@ -431,7 +435,7 @@ namespace galay::redis::protocol
         }
 
         int64_t array_len = *len_result;
-        if (array_len == -1) {
+        if (array_len == -1 && type == RespType::Array) {
             *out = RedisReply(RespType::Null, std::monostate{});
             return *crlf_pos + 2;
         }
@@ -459,8 +463,21 @@ namespace galay::redis::protocol
             elements.push_back(std::move(element));
         }
 
-        *out = RedisReply(RespType::Array, std::move(elements));
+        *out = RedisReply(type, std::move(elements));
         return offset;
+    }
+
+    std::expected<size_t, ParseError>
+    RespParser::parse_null_fast(const char* data, size_t length, RedisReply* out)
+    {
+        if (length < 3) {
+            return std::unexpected(ParseError::kIncomplete);
+        }
+        if (data[1] != '\r' || data[2] != '\n') {
+            return std::unexpected(ParseError::kInvalidFormat);
+        }
+        *out = RedisReply(RespType::Null, std::monostate{});
+        return 3;
     }
 
     std::expected<size_t, ParseError>
@@ -517,7 +534,7 @@ namespace galay::redis::protocol
     }
 
     std::expected<size_t, ParseError>
-    RespParser::parse_map_fast(const char* data, size_t length, RedisReply* out)
+    RespParser::parse_map_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
@@ -564,7 +581,7 @@ namespace galay::redis::protocol
             map_data.emplace_back(std::move(key_reply), std::move(value_reply));
         }
 
-        *out = RedisReply(RespType::Map, std::move(map_data));
+        *out = RedisReply(type, std::move(map_data));
         return offset;
     }
 

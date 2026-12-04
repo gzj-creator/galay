@@ -46,7 +46,8 @@ namespace galay::redis::protocol
         BigNumber,      ///< 大数字 (()
         Map,            ///< 映射 (%)
         Set,            ///< 集合 (~)
-        Push            ///< 推送 (>)
+        Push,           ///< 推送 (>)
+        Attribute       ///< 属性 (|)
     };
 
     // Redis响应值的前向声明
@@ -118,10 +119,14 @@ namespace galay::redis::protocol
          */
         bool is_simple_string() const { return m_type == RespType::SimpleString; }
         /**
-         * @brief 判断是否为错误
+         * @brief 判断是否为错误（包括 RESP2 Simple Error 和 RESP3 BlobError）
          * @return 满足所检查条件时返回 true，否则返回 false
          */
-        bool is_error() const { return m_type == RespType::Error; }
+        bool is_error() const { return m_type == RespType::Error || m_type == RespType::BlobError; }
+        /**
+         * @brief 判断是否为 RESP3 BlobError (!)
+         */
+        bool is_blob_error() const { return m_type == RespType::BlobError; }
         /**
          * @brief 判断是否为整数
          * @return 满足所检查条件时返回 true，否则返回 false
@@ -167,6 +172,18 @@ namespace galay::redis::protocol
          * @return 满足所检查条件时返回 true，否则返回 false
          */
         bool is_push() const { return m_type == RespType::Push; }
+        /**
+         * @brief 判断是否为原义字符串（RESP3 =）
+         */
+        bool is_verbatim_string() const { return m_type == RespType::VerbatimString; }
+        /**
+         * @brief 判断是否为大数字（RESP3 (）
+         */
+        bool is_big_number() const { return m_type == RespType::BigNumber; }
+        /**
+         * @brief 判断是否为属性映射（RESP3 |）
+         */
+        bool is_attribute() const { return m_type == RespType::Attribute; }
 
         // 获取值
         /**
@@ -301,7 +318,10 @@ namespace galay::redis::protocol
          * @return 成功时返回 size_t，失败时返回 ParseError 错误
          */
         std::expected<size_t, ParseError>
-            parse_simple_string_fast(const char* data, size_t length, RedisReply* out);
+            parse_simple_string_fast(const char* data,
+                                     size_t length,
+                                     RedisReply* out,
+                                     RespType type = RespType::SimpleString);
 
         /**
          * @brief 解析错误 (-Error message\r\n)
@@ -324,24 +344,38 @@ namespace galay::redis::protocol
             parse_integer_fast(const char* data, size_t length, RedisReply* out);
 
         /**
-         * @brief 解析批量字符串 ($6\r\nfoobar\r\n)
+         * @brief 解析批量字符串 ($6\r\nfoobar\r\n) / BlobError (!) / VerbatimString (=)
          * @param data 输入数据
          * @param length 缓冲区字节数
          * @param out 接收输出结果的指针
+         * @param type 目标 RESP 类型
          * @return 成功时返回 size_t，失败时返回 ParseError 错误
          */
         std::expected<size_t, ParseError>
-            parse_bulk_string_fast(const char* data, size_t length, RedisReply* out);
+            parse_bulk_string_fast(const char* data,
+                                   size_t length,
+                                   RedisReply* out,
+                                   RespType type = RespType::BulkString);
 
         /**
-         * @brief 解析数组 (*2\r\n$3\r\nfoo\r\n$3\r\nbar\r\n)
+         * @brief 解析数组 (*2\r\n...) / 推送 (>2\r\n...)
          * @param data 输入数据
          * @param length 缓冲区字节数
          * @param out 接收输出结果的指针
+         * @param type 目标 RESP 类型
          * @return 成功时返回 size_t，失败时返回 ParseError 错误
          */
         std::expected<size_t, ParseError>
-            parse_array_fast(const char* data, size_t length, RedisReply* out);
+            parse_array_fast(const char* data,
+                             size_t length,
+                             RedisReply* out,
+                             RespType type = RespType::Array);
+
+        /**
+         * @brief 解析 RESP3 空值 (_\r\n)
+         */
+        std::expected<size_t, ParseError>
+            parse_null_fast(const char* data, size_t length, RedisReply* out);
 
         /**
          * @brief 解析双精度浮点数 (,1.23\r\n) - RESP3
@@ -364,14 +398,18 @@ namespace galay::redis::protocol
             parse_boolean_fast(const char* data, size_t length, RedisReply* out);
 
         /**
-         * @brief 解析映射 (%2\r\n...) - RESP3
+         * @brief 解析映射 (%2\r\n...) / 属性 (|2\r\n...) - RESP3
          * @param data 输入数据
          * @param length 缓冲区字节数
          * @param out 接收输出结果的指针
+         * @param type 目标 RESP 类型
          * @return 成功时返回 size_t，失败时返回 ParseError 错误
          */
         std::expected<size_t, ParseError>
-            parse_map_fast(const char* data, size_t length, RedisReply* out);
+            parse_map_fast(const char* data,
+                           size_t length,
+                           RedisReply* out,
+                           RespType type = RespType::Map);
 
         /**
          * @brief 解析集合 (~2\r\n...) - RESP3

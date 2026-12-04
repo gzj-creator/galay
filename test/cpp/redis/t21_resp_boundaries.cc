@@ -1,13 +1,23 @@
 #include <galay/cpp/galay-redis/protoc/redis_protocol.h>
+#include <galay/cpp/galay-redis/base/redis_value.h>
+#include <galay/cpp/galay-redis/async/client.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 
 using namespace galay::redis::protocol;
 
@@ -264,6 +274,184 @@ bool test_double_parse_boundaries()
     return true;
 }
 
+bool test_resp3_wire_types()
+{
+    RespParser parser;
+    auto parse_value = [&](std::string_view wire) -> std::optional<galay::redis::RedisValue> {
+        RedisReply reply;
+        auto res = parser.parse_fast(wire.data(), wire.size(), &reply);
+        if (!res || *res != wire.size()) {
+            return std::nullopt;
+        }
+        return galay::redis::RedisValue(std::move(reply));
+    };
+
+    // RESP3 Null: _\r\n
+    auto null_val = parse_value("_\r\n");
+    if (!null_val || !null_val->is_null()) {
+        std::cerr << "RESP3 null failed\n";
+        return false;
+    }
+    if (!expect_fast_parse_error("_x\r\n", ParseError::kInvalidFormat, "RESP3 null invalid trailer") ||
+        !expect_fast_parse_error("_\r", ParseError::kIncomplete, "RESP3 null truncated")) {
+        return false;
+    }
+
+    // RESP3 BlobError: !<len>\r\n<msg>\r\n
+    auto blob_err = parse_value("!11\r\nSYNTAX fail\r\n");
+    if (!blob_err || !blob_err->is_error() || !blob_err->get_reply().is_blob_error() ||
+        blob_err->to_error() != "SYNTAX fail") {
+        std::cerr << "RESP3 blob error failed\n";
+        return false;
+    }
+    if (!expect_fast_parse_error("!-1\r\n", ParseError::kInvalidLength, "RESP3 blob error negative length")) {
+        return false;
+    }
+
+    // RESP3 Push: ><len>\r\n...
+    auto push_val = parse_value(">2\r\n+pubsub\r\n$5\r\nhello\r\n");
+    if (!push_val || !push_val->is_push() || push_val->is_array()) {
+        std::cerr << "RESP3 push type classification failed\n";
+        return false;
+    }
+    auto push_items = std::move(*push_val).to_push();
+    if (push_items.size() != 2 || push_items[0].to_status() != "pubsub" ||
+        push_items[1].to_string() != "hello") {
+        std::cerr << "RESP3 push elements failed\n";
+        return false;
+    }
+    if (!expect_fast_parse_error(">-1\r\n", ParseError::kInvalidLength, "RESP3 push negative length")) {
+        return false;
+    }
+
+    // RESP3 VerbatimString: =<len>\r\ntxt:payload\r\n
+    auto verb_val = parse_value("=11\r\ntxt:payload\r\n");
+    if (!verb_val || !verb_val->is_verb() || verb_val->is_string() ||
+        verb_val->to_verb() != "txt:payload") {
+        std::cerr << "RESP3 verbatim string failed\n";
+        return false;
+    }
+
+    // RESP3 BigNumber: (<digits>\r\n
+    auto big_val = parse_value("(3492890328409238509324850943850943825024385\r\n");
+    if (!big_val || !big_val->is_big_number() || big_val->is_status() ||
+        big_val->to_big_number() != "3492890328409238509324850943850943825024385") {
+        std::cerr << "RESP3 big number failed\n";
+        return false;
+    }
+
+    // RESP3 Attribute: |<pairs>\r\n...
+    auto attr_val = parse_value("|1\r\n+key-popularity\r\n,0.75\r\n");
+    if (!attr_val || !attr_val->is_attr() || attr_val->is_map()) {
+        std::cerr << "RESP3 attribute classification failed\n";
+        return false;
+    }
+    auto attr_map = attr_val->to_map();
+    if (attr_map.size() != 1 || attr_map.at("key-popularity").to_double() != 0.75) {
+        std::cerr << "RESP3 attribute map extraction failed\n";
+        return false;
+    }
+    if (!expect_fast_parse_error("|-1\r\n", ParseError::kInvalidLength, "RESP3 attribute negative length")) {
+        return false;
+    }
+
+    return true;
+}
+
+bool test_async_hello3_negotiation()
+{
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        return false;
+    }
+    int one = 1;
+    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+        ::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 4) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::string received_hello;
+    std::string received_select;
+    std::thread server_thread([&] {
+        const int conn_fd = ::accept(listen_fd, nullptr, nullptr);
+        if (conn_fd < 0) {
+            return;
+        }
+        char buf[512];
+        const ssize_t n1 = ::recv(conn_fd, buf, sizeof(buf), 0);
+        if (n1 > 0) {
+            received_hello.assign(buf, static_cast<size_t>(n1));
+            const char hello_resp[] = "%1\r\n$5\r\nproto\r\n:3\r\n";
+            (void)::send(conn_fd, hello_resp, sizeof(hello_resp) - 1, 0);
+        }
+        const ssize_t n2 = ::recv(conn_fd, buf, sizeof(buf), 0);
+        if (n2 > 0) {
+            received_select.assign(buf, static_cast<size_t>(n2));
+            const char ok_resp[] = "+OK\r\n";
+            (void)::send(conn_fd, ok_resp, sizeof(ok_resp) - 1, 0);
+        }
+        ::close(conn_fd);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    auto started = runtime.start();
+    if (!started) {
+        ::close(listen_fd);
+        server_thread.join();
+        return false;
+    }
+
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::redis::RedisClient<> client(scheduler);
+        galay::redis::RedisConnectOptions opts;
+        opts.username = "alice";
+        opts.password = "secret";
+        opts.db_index = 2;
+        opts.version = 3;
+        auto connected = co_await client.connect("127.0.0.1", port, std::move(opts));
+        (void)co_await client.close();
+        co_return connected.has_value();
+    }());
+    bool connected_ok = false;
+    if (join) {
+        auto joined = join->join();
+        connected_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    ::close(listen_fd);
+    server_thread.join();
+
+    if (!connected_ok) {
+        std::cerr << "async HELLO 3 connect failed\n";
+        return false;
+    }
+    if (received_hello.find("HELLO\r\n$1\r\n3\r\n$4\r\nAUTH\r\n$5\r\nalice\r\n$6\r\nsecret\r\n") == std::string::npos) {
+        std::cerr << "async HELLO 3 wire command mismatch: " << received_hello << "\n";
+        return false;
+    }
+    if (received_select.find("SELECT\r\n$1\r\n2\r\n") == std::string::npos) {
+        std::cerr << "async SELECT after HELLO 3 mismatch: " << received_select << "\n";
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -281,6 +469,12 @@ int main()
         return 1;
     }
     if (!test_double_parse_boundaries()) {
+        return 1;
+    }
+    if (!test_resp3_wire_types()) {
+        return 1;
+    }
+    if (!test_async_hello3_negotiation()) {
         return 1;
     }
     std::cout << "T21-RedisRespBoundaries PASS\n";

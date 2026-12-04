@@ -394,7 +394,7 @@ namespace galay::redis
             std::move(options.username),
             std::move(options.password),
             options.db_index,
-            want_ipv6 ? 6 : options.version);
+            options.version);
         if (m_socket.handle().fd < 0) {
             state.result = std::unexpected(RedisError(
                 RedisErrorType::kConnection,
@@ -1098,7 +1098,7 @@ namespace galay::redis
                                                            std::string ip_in,
                                                            int32_t port_in,
                                                            RedisConnectOptions options_in)
-            : host(options_in.version == 6 ? IPType::IPV6 : IPType::IPV4, ip_in, port_in)
+            : host((options_in.version == 6 || ip_in.find(':') != std::string::npos) ? IPType::IPV6 : IPType::IPV4, ip_in, port_in)
             , options(std::move(options_in))
             , ip(std::move(ip_in))
             , impl(impl_in)
@@ -1167,6 +1167,24 @@ namespace galay::redis
         bool RedissConnectMachine::prepare_next_command()
         {
             RedisCommandBuilder builder;
+            if (!m_state.hello_sent && m_state.options.version == 3) {
+                m_state.pending_command = RedissConnectSharedState::PendingCommand::Hello;
+                m_state.hello_sent = true;
+                if (!m_state.options.username.empty() || !m_state.options.password.empty()) {
+                    m_state.auth_sent = true;
+                    const std::string_view user = m_state.options.username.empty()
+                        ? std::string_view("default")
+                        : std::string_view(m_state.options.username);
+                    const std::array<std::string_view, 4> args{"3", "AUTH", user, m_state.options.password};
+                    m_state.encoded_cmd = builder.command("HELLO", args).encoded;
+                } else {
+                    const std::array<std::string_view, 1> args{"3"};
+                    m_state.encoded_cmd = builder.command("HELLO", args).encoded;
+                }
+                m_state.sent = 0;
+                return true;
+            }
+
             if (!m_state.auth_sent &&
                 (!m_state.options.username.empty() || !m_state.options.password.empty())) {
                 m_state.pending_command = RedissConnectSharedState::PendingCommand::Auth;
@@ -1218,10 +1236,13 @@ namespace galay::redis
             RedisValue reply = std::move(m_state.values.front());
             m_state.values.clear();
             if (reply.is_error()) {
-                const auto error_type =
-                    m_state.pending_command == RedissConnectSharedState::PendingCommand::Auth
-                        ? RedisErrorType::kAuth
-                        : RedisErrorType::kInvalid;
+                const bool is_auth_error =
+                    m_state.pending_command == RedissConnectSharedState::PendingCommand::Auth ||
+                    (m_state.pending_command == RedissConnectSharedState::PendingCommand::Hello &&
+                     (!m_state.options.username.empty() || !m_state.options.password.empty()));
+                const auto error_type = is_auth_error
+                    ? RedisErrorType::kAuth
+                    : RedisErrorType::kInvalid;
                 return std::unexpected(RedisError(error_type, reply.to_error()));
             }
 

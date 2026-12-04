@@ -157,7 +157,7 @@ namespace galay::redis
     std::map<std::string, RedisValue> RedisValue::to_map() const &
     {
         std::map<std::string, RedisValue> result;
-        if (m_reply.is_map()) {
+        if (m_reply.is_map() || m_reply.is_attribute()) {
             const auto& map_data = m_reply.as_map();
             for (const auto& [key, value] : map_data) {
                 result.emplace(key.as_string(), RedisValue(value.clone()));
@@ -169,7 +169,7 @@ namespace galay::redis
     std::map<std::string, RedisValue> RedisValue::to_map() &&
     {
         std::map<std::string, RedisValue> result;
-        if (m_reply.is_map()) {
+        if (m_reply.is_map() || m_reply.is_attribute()) {
             auto map_data = m_reply.take_map();
             for (auto& [key, value] : map_data) {
                 result.emplace(key.take_string(), RedisValue(std::move(value)));
@@ -211,7 +211,7 @@ namespace galay::redis
 
     bool RedisValue::is_attr() const
     {
-        return false;  // 暂未实现
+        return m_reply.is_attribute();
     }
 
     bool RedisValue::is_push() const
@@ -247,22 +247,22 @@ namespace galay::redis
 
     bool RedisValue::is_big_number() const
     {
-        return false;  // 暂未实现
+        return m_reply.is_big_number();
     }
 
     std::string RedisValue::to_big_number() const
     {
-        return "";  // 暂未实现
+        return m_reply.is_big_number() ? m_reply.as_string() : std::string{};
     }
 
     bool RedisValue::is_verb() const
     {
-        return false;  // 暂未实现
+        return m_reply.is_verbatim_string();
     }
 
     std::string RedisValue::to_verb() const
     {
-        return "";  // 暂未实现
+        return m_reply.is_verbatim_string() ? m_reply.as_string() : std::string{};
     }
 
     // RedisAsyncValue实现
