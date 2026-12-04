@@ -12,9 +12,7 @@
 #include "state.h"
 
 #include <concepts>
-#include <deque>
 #include <limits>
-#include <unordered_map>
 #include <vector>
 
 namespace galay::tcp {
@@ -110,6 +108,8 @@ struct TcpConfig {
     bool sack = true;
     /// @brief 是否启用 Nagle 合并小块数据。
     bool nagle = true;
+    /// @brief 拥塞控制算法（默认 NewReno，可选高 BDP 场景整数 CUBIC）。
+    CongestionAlgorithm congestion = CongestionAlgorithm::kNewReno;
 };
 
 /** @brief 单线程 TCP 状态机，通过段和事件接口对接传输适配器。
@@ -254,9 +254,73 @@ private:
     }
 
     struct ListenerState {
-        uint32_t backlog;
+        uint16_t port = 0;
+        uint32_t backlog = 0;
         uint32_t half_open = 0;
     };
+
+    class StatelessTxRing {
+    public:
+        bool empty() const noexcept { return m_count == 0; }
+
+        TcpSegment& front() noexcept { return m_buffer[m_head]; }
+        const TcpSegment& front() const noexcept { return m_buffer[m_head]; }
+
+        TcpSegment& back() noexcept {
+            return m_buffer[(m_head + m_count - 1u) & (m_buffer.size() - 1u)];
+        }
+
+        void pop_front() noexcept {
+            m_buffer[m_head] = TcpSegment{};
+            m_head = (m_head + 1u) & (m_buffer.size() - 1u);
+            --m_count;
+            if (m_count == 0) {
+                m_head = 0;
+            }
+        }
+
+        void emplace_back(TcpSegment segment) {
+            if (m_count == m_buffer.size()) {
+                grow();
+            }
+            const size_t tail = (m_head + m_count) & (m_buffer.size() - 1u);
+            m_buffer[tail] = std::move(segment);
+            ++m_count;
+        }
+
+    private:
+        void grow() {
+            const size_t new_cap = m_buffer.empty() ? 16u : m_buffer.size() * 2u;
+            std::vector<TcpSegment> next(new_cap);
+            for (size_t i = 0; i < m_count; ++i) {
+                next[i] = std::move(m_buffer[(m_head + i) & (m_buffer.size() - 1u)]);
+            }
+            m_buffer = std::move(next);
+            m_head = 0;
+        }
+
+        std::vector<TcpSegment> m_buffer;
+        size_t m_head = 0;
+        size_t m_count = 0;
+    };
+
+    ListenerState* find_listener(uint16_t port) noexcept {
+        for (auto& entry : m_listeners) {
+            if (entry.port == port) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
+    const ListenerState* find_listener(uint16_t port) const noexcept {
+        for (const auto& entry : m_listeners) {
+            if (entry.port == port) {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
 
     using Control = detail::TcpControlBlock;
 
@@ -331,8 +395,8 @@ private:
     size_t m_tx_count = 0;
     uint64_t m_challenge_window_ms = 0;
     uint32_t m_challenge_sent = 0;
-    std::unordered_map<uint16_t, ListenerState> m_listeners;
-    std::deque<TcpSegment> m_stateless_tx;
+    std::vector<ListenerState> m_listeners;
+    StatelessTxRing m_stateless_tx;
     std::vector<TcpEvent> m_events;
     std::vector<uint32_t> m_rx_dirty_slots;
     std::vector<void*> m_due;

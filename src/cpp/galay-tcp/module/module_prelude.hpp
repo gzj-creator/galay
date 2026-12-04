@@ -48,9 +48,6 @@
 #if __has_include(<string_view>)
 #include <string_view>
 #endif
-#if __has_include(<unordered_map>)
-#include <unordered_map>
-#endif
 #if __has_include(<utility>)
 #include <utility>
 #endif

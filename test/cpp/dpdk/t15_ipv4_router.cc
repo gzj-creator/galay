@@ -162,6 +162,29 @@ int main() {
         CHECK(eth1 && eth1->destination() == group_mac && ip1 && ip1->destination() == group &&
               udp1 && udp1->source_port() == 7002 && udp1->destination_port() == 7003 &&
               udp1->payload().size() == mcast_data.size() && udp1->payload()[2] == std::byte{'!'});
+
+        // 验证 255.255.255.255 受限广播以及基于 Mbuf&& 原地 prepend 的零拷贝 UDP 发送
+        constexpr net::Ipv4Address bcast_ip{255, 255, 255, 255};
+        constexpr net::MacAddress bcast_mac{0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+        auto zc_mbuf = local->allocate(64, 4);
+        CHECK(zc_mbuf);
+        const void* original_raw = zc_mbuf->raw();
+        zc_mbuf->data()[0] = std::byte{'Z'};
+        zc_mbuf->data()[1] = std::byte{'C'};
+        zc_mbuf->data()[2] = std::byte{'!'};
+        zc_mbuf->data()[3] = std::byte{'!'};
+        CHECK(stack::send_udp(*local, resolver, 7004, bcast_ip, 7005, std::move(*zc_mbuf)));
+        CHECK(local->flush().sent == 1);
+        std::array<dpdk::Mbuf, 1> bcast_rx;
+        CHECK(peer->receive(bcast_rx) == 1);
+        CHECK(bcast_rx[0].raw() == original_raw);
+        const auto eth2 = net::parse_ethernet(bcast_rx[0].data());
+        const auto ip2 = eth2 ? net::parse_ipv4(eth2->payload(), false) : std::unexpected(eth2.error());
+        const auto udp2 = ip2 ? galay::udp::parse_udp(ip2->payload(), ip2->source(), ip2->destination(), false)
+                              : std::unexpected(ip2.error());
+        CHECK(eth2 && eth2->destination() == bcast_mac && ip2 && ip2->destination() == bcast_ip &&
+              udp2 && udp2->source_port() == 7004 && udp2->destination_port() == 7005 &&
+              udp2->payload().size() == 4 && udp2->payload()[0] == std::byte{'Z'});
     }
     // 验证 UdpEndpoint 高频 bind/unbind 墓碑清理不会触发指数级扩容
     {

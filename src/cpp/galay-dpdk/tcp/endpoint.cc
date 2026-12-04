@@ -9,16 +9,25 @@
 
 namespace galay::dpdk::tcp::detail {
 
+namespace {
+
+void retain_dpdk_mbuf(void* raw) noexcept {
+    rte_pktmbuf_refcnt_update(static_cast<rte_mbuf*>(raw), 1);
+}
+
+void release_dpdk_mbuf(void* raw) noexcept {
+    rte_pktmbuf_free(static_cast<rte_mbuf*>(raw));
+}
+
+} // namespace
+
 galay::tcp::TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> payload) noexcept {
     if (payload.empty()) {
         return {};
     }
     const uint32_t truesize = packet.buffer_length();
-    return galay::tcp::TcpPayload::adopt(payload, packet.release(), [](void* raw) noexcept {
-        rte_pktmbuf_refcnt_update(static_cast<rte_mbuf*>(raw), 1);
-    }, [](void* raw) noexcept {
-        rte_pktmbuf_free(static_cast<rte_mbuf*>(raw));
-    }, truesize);
+    return galay::tcp::TcpPayload::adopt(
+        payload, packet.release(), &retain_dpdk_mbuf, &release_dpdk_mbuf, truesize);
 }
 
 std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::ArpResolver& arp,
@@ -83,7 +92,33 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
                             : arp.transmit(context, segment.flow.remote_address, std::move(*packet));
     }
 
-    // 3. 大段（TSO 超大段）通过头池 + 数据池批量分配多段链封装；常规段走单连续 mbuf 快速路径。
+    // 3. 当网卡支持多段 TX 且载荷本身来自已有 rte_mbuf 时，直接用 indirect mbuf 零拷贝挂载，跳过载荷 memcpy。
+    if (context.has_multi_seg_tx() && segment.payload.owned_by(&retain_dpdk_mbuf)) {
+        auto attached = context.attach_payload_chain(
+            headers_length, static_cast<rte_mbuf*>(segment.payload.owner()), segment.payload.bytes());
+        if (attached) {
+            auto hdr_span = attached->data();
+            const uint16_t ip_total = static_cast<uint16_t>(l3_length + l4_length + payload_length);
+            const auto cksum_mode = use_tso ? galay::tcp::TcpChecksumMode::kHardwareTso
+                                  : (offload_tcp ? galay::tcp::TcpChecksumMode::kHardwareChecksum
+                                                 : galay::tcp::TcpChecksumMode::kSoftware);
+            if (!galay::tcp::encode_segment_header(hdr_span.subspan(l2_length + l3_length), segment, cksum_mode) ||
+                !net::write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, offload_ip || use_tso) ||
+                !net::write_ethernet(hdr_span, dst_mac, mac, net::kEtherTypeIpv4)) {
+                return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
+            }
+            attached->set_tx_offload(offload_flags, static_cast<uint16_t>(l2_length),
+                                     static_cast<uint16_t>(l3_length), static_cast<uint16_t>(l4_length),
+                                     use_tso ? segment.gso_mss : 0);
+            return mac_resolved ? context.send(std::move(*attached))
+                                : arp.transmit(context, segment.flow.remote_address, std::move(*attached));
+        }
+        if (attached.error().code() == DpdkErrorCode::kMbufAllocFailed) {
+            return std::unexpected(attached.error());
+        }
+    }
+
+    // 4. 大段（TSO 超大段）通过头池 + 数据池批量分配多段链封装；常规段走单连续 mbuf 快速路径。
     if (use_tso && context.has_multi_seg_tx()) {
         auto head = context.allocate_chain(headers_length, segment.payload.bytes());
         if (!head) {

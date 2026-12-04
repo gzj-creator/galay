@@ -333,6 +333,69 @@ int test_tso_partial_sack_and_single_mss_retransmit() {
     return 0;
 }
 
+int test_cubic_congestion_control() {
+    auto server_cfg = fixture::tcp_config();
+    auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    client_cfg.congestion = tcp::CongestionAlgorithm::kCubic;
+    server_cfg.delayed_ack_ms = 0;
+    server_cfg.receive_capacity = 262144;
+    client_cfg.send_capacity = 262144;
+    auto server = tcp::TcpStack::create(server_cfg, 100);
+    auto client = tcp::TcpStack::create(client_cfg, 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    // 1. 验证整数立方根与 RFC 9438 0.7x 降窗及凹凸增长特性
+    tcp::detail::CongestionControl cubic;
+    cubic.reset(1000, tcp::CongestionAlgorithm::kCubic);
+    CHECK(cubic.algorithm() == tcp::CongestionAlgorithm::kCubic);
+    CHECK(tcp::detail::integer_cbrt64(0) == 0);
+    CHECK(tcp::detail::integer_cbrt64(1000000000ULL) == 1000);
+    CHECK(tcp::detail::integer_cbrt64(27000000ULL) == 300);
+
+    // 慢启动推高 cwnd 至 40 MSS
+    uint32_t ack = 10000;
+    for (int i = 0; i < 30; ++i) {
+        ack += 1000;
+        CHECK(!cubic.acknowledge(1000, ack, 40000, true, 100 + static_cast<uint64_t>(i * 10), 20));
+    }
+    const uint32_t peak_cwnd = cubic.window();
+    CHECK(peak_cwnd >= 35000);
+
+    // 触发 SACK 快速恢复：CUBIC 应按 ~0.7x 缩窗（远高于 NewReno 的 0.5x）
+    CHECK(cubic.enter_sack_recovery(peak_cwnd, ack + peak_cwnd));
+    CHECK(cubic.threshold() >= (peak_cwnd * 69u) / 100u);
+    CHECK(cubic.window() == cubic.threshold());
+    // 退出恢复（仍有在途流量，cwnd 停留在 ssthresh = ~0.7 * peak_cwnd）
+    ack += peak_cwnd;
+    CHECK(!cubic.acknowledge(peak_cwnd, ack, cubic.threshold(), true, 500, 20));
+    CHECK(!cubic.in_recovery());
+    const uint32_t post_recovery_cwnd = cubic.window();
+    CHECK(post_recovery_cwnd == cubic.threshold());
+
+    // 随时间推进跨过 K 进入凸区，cwnd 必须超越原峰值 peak_cwnd
+    uint64_t now = 600;
+    for (int round = 0; round < 40; ++round) {
+        now += 150;
+        const uint32_t bytes = cubic.window();
+        ack += bytes;
+        CHECK(!cubic.acknowledge(bytes, ack, bytes, true, now, 20));
+    }
+    CHECK(cubic.window() > peak_cwnd && cubic.window() > post_recovery_cwnd);
+
+    // 2. 端到端 CUBIC TcpStack 收发校验
+    std::vector<std::byte> payload(4096, std::byte{0x5a});
+    CHECK(client->send(link.client_id, payload) == payload.size());
+    client->drain(link.from_client);
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    fixture::transfer(link.from_server, *client);
+    CHECK(client->connection_info(link.client_id)->send_buffered == 0);
+    CHECK(server->consume(link.server_id, payload.size()));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -342,5 +405,6 @@ int main() {
            test_tlp_tail_loss_probe() ||
            test_pull_backpressure_and_small_packet_truesize() ||
            test_syn_cookie_and_time_wait_reuse() ||
-           test_tso_partial_sack_and_single_mss_retransmit();
+           test_tso_partial_sack_and_single_mss_retransmit() ||
+           test_cubic_congestion_control();
 }

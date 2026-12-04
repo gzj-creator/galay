@@ -61,24 +61,29 @@ std::expected<void, TcpErrorCode> TcpStack::listen(TcpListener listener) {
     if (listener.port == 0 || listener.backlog == 0) {
         return std::unexpected(TcpErrorCode::kInvalidConfig);
     }
-    if (m_flow_map.any_local_port(listener.port) ||
-        !m_listeners.try_emplace(listener.port, ListenerState{listener.backlog}).second) {
+    if (m_flow_map.any_local_port(listener.port) || find_listener(listener.port) != nullptr) {
         return std::unexpected(TcpErrorCode::kAddressInUse);
     }
+    m_listeners.push_back(ListenerState{listener.port, listener.backlog, 0});
     return {};
 }
 
 bool TcpStack::unlisten(uint16_t port) noexcept {
-    const auto listener = m_listeners.find(port);
-    if (listener == m_listeners.end() || listener->second.half_open) {
-        return false;
+    for (auto it = m_listeners.begin(); it != m_listeners.end(); ++it) {
+        if (it->port == port) {
+            if (it->half_open != 0) {
+                return false;
+            }
+            *it = m_listeners.back();
+            m_listeners.pop_back();
+            return true;
+        }
     }
-    m_listeners.erase(listener);
-    return true;
+    return false;
 }
 
 bool TcpStack::port_available(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_port) const noexcept {
-    return local_port != 0 && !m_listeners.contains(local_port) &&
+    return local_port != 0 && find_listener(local_port) == nullptr &&
            !m_flow_map.contains(TcpFlow{m_config.address, remote, local_port, remote_port});
 }
 
@@ -261,9 +266,8 @@ void TcpStack::remove(Control& connection, TcpErrorCode error) {
         --m_time_wait;
     }
     if (connection.passive && connection.state == TcpState::kSynReceived) {
-        const auto listener = m_listeners.find(flow.local_port);
-        if (listener != m_listeners.end() && listener->second.half_open > 0) {
-            --listener->second.half_open;
+        if (auto* listener = find_listener(flow.local_port); listener != nullptr && listener->half_open > 0) {
+            --listener->half_open;
         }
     }
     // 从侵入式 TX 队列中安全摘除（若仍在队中）
@@ -353,7 +357,7 @@ bool TcpStack::try_accept_syn_cookie(const TcpSegment& ack) {
     if (!m_config.syn_cookies || ack.flags.syn || ack.flags.rst || !ack.flags.ack) {
         return false;
     }
-    if (!m_listeners.contains(ack.flow.local_port)) {
+    if (find_listener(ack.flow.local_port) == nullptr) {
         return false;
     }
     const uint32_t cookie = ack.acknowledgement - 1;
@@ -377,7 +381,7 @@ bool TcpStack::try_accept_syn_cookie(const TcpSegment& ack) {
     connection->receive_next = ack.sequence;
     connection->last_ack_sent = ack.sequence;
     connection->send_mss = std::min<uint16_t>(static_cast<uint16_t>(m_config.mtu - 40), kSynCookieMssTable[mss_index]);
-    connection->congestion.reset(connection->send_mss);
+    connection->congestion.reset(connection->send_mss, m_config.congestion);
     connection->send_window = ack.window;
     connection->window_sequence = ack.sequence;
     connection->window_ack = ack.acknowledgement;
@@ -690,7 +694,8 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
     connection.ack_progressed_in_burst = true;
 
     const bool partial_ack = connection.congestion.acknowledge(
-        acknowledged_bytes, ack, connection.send_next - ack, connection.sack);
+        acknowledged_bytes, ack, connection.send_next - ack, connection.sack,
+        m_now, connection.smoothed_rtt);
     if (partial_ack) {
         const auto found = std::ranges::find_if(connection.flight, [](const auto& s) { return !s.sacked; });
         if (found != connection.flight.end() && !found->lost) {

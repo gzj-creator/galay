@@ -25,7 +25,7 @@ void TcpStack::negotiate(Control& connection, const TcpSegment& segment) {
     connection.send_scale = connection.window_scaling ? std::min<uint8_t>(*segment.window_scale, 14) : 0;
     const auto mss = segment.maximum_segment_size.value_or(536);
     connection.send_mss = std::min<uint16_t>(static_cast<uint16_t>(m_config.mtu - 40), std::max<uint16_t>(mss, 1));
-    connection.congestion.reset(connection.send_mss);
+    connection.congestion.reset(connection.send_mss, m_config.congestion);
     connection.send_window = segment.window;
     connection.window_sequence = segment.sequence;
     connection.window_ack = segment.acknowledgement;
@@ -37,9 +37,8 @@ void TcpStack::negotiate(Control& connection, const TcpSegment& segment) {
 
 void TcpStack::established(Control& connection) {
     if (connection.passive) {
-        const auto listener = m_listeners.find(connection.flow.local_port);
-        if (listener != m_listeners.end() && listener->second.half_open > 0) {
-            --listener->second.half_open;
+        if (auto* listener = find_listener(connection.flow.local_port); listener != nullptr && listener->half_open > 0) {
+            --listener->half_open;
         }
     }
     connection.state = TcpState::kEstablished;
@@ -61,8 +60,8 @@ void TcpStack::receive_new_connection(const TcpSegment& segment) {
     if (segment.flags.rst) {
         return;
     }
-    const auto listener = m_listeners.find(segment.flow.local_port);
-    if (listener == m_listeners.end()) {
+    auto* listener = find_listener(segment.flow.local_port);
+    if (listener == nullptr) {
         queue_stateless_reset(segment);
         return;
     }
@@ -70,7 +69,7 @@ void TcpStack::receive_new_connection(const TcpSegment& segment) {
         return;
     }
     const bool at_capacity = (m_pool.size() - m_time_wait >= m_config.max_connections) ||
-                             (listener->second.half_open >= listener->second.backlog);
+                             (listener->half_open >= listener->backlog);
     if (at_capacity) {
         // 半连接队列或连接表满额时，启用无状态 SYN Cookie 抵御 SYN Flood 而不分配控制块。
         if (m_config.syn_cookies) {
@@ -82,7 +81,7 @@ void TcpStack::receive_new_connection(const TcpSegment& segment) {
     if (!connection) {
         return;
     }
-    ++listener->second.half_open;
+    ++listener->half_open;
     connection->passive = true;
     connection->state = TcpState::kSynReceived;
     connection->close_at = m_now + std::min(7u * m_config.initial_rto_ms, 7000u);
@@ -177,7 +176,7 @@ void TcpStack::input(TcpSegment segment) {
     if (connection.state == TcpState::kTimeWait) {
         // RFC 6191：在 TIME_WAIT 收到指向已监听端口且合法递增的新 SYN 时安全回收并建连。
         if (segment.flags.syn && !segment.flags.ack && !segment.flags.rst &&
-            m_listeners.contains(segment.flow.local_port)) {
+            find_listener(segment.flow.local_port) != nullptr) {
             const bool ts_ok = !connection.timestamps || !segment.timestamp ||
                                !seq_before(segment.timestamp->first, connection.timestamp_recent);
             const bool seq_ok = seq_before(connection.receive_next, segment.sequence) ||

@@ -59,6 +59,8 @@ public:
     bool empty() const noexcept { return m_bytes.empty(); }
     /// @brief 判断此载荷是否持有底层缓冲区引用。
     bool owns_bytes() const noexcept { return m_owner != nullptr; }
+    /// @brief 判断底层缓冲区是否由指定的 retain 回调类型托管（用于零拷贝适配器识别）。
+    bool owned_by(Ref retain_fn) const noexcept { return m_owner != nullptr && m_retain == retain_fn; }
     /// @brief 返回底层所有者指针，供传输适配器复用缓冲区。
     void* owner() const noexcept { return m_owner; }
 

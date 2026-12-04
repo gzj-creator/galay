@@ -146,6 +146,51 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length
     return head;
 }
 
+std::expected<Mbuf, DpdkError> QueueContext::attach_payload_chain(size_t header_length,
+                                                                  rte_mbuf* source_mbuf,
+                                                                  std::span<const std::byte> payload) noexcept {
+    if (!m_tx_pool || !source_mbuf || payload.empty()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (payload.size() > std::numeric_limits<uint16_t>::max() ||
+        payload.size() > std::numeric_limits<uint32_t>::max() - header_length) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
+    }
+    rte_mbuf* direct = RTE_MBUF_CLONED(source_mbuf) ? rte_mbuf_from_indirect(source_mbuf) : source_mbuf;
+    if (!direct || !direct->buf_addr) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
+    }
+    const auto* buf_begin = static_cast<const std::byte*>(direct->buf_addr);
+    const auto* buf_end = buf_begin + direct->buf_len;
+    if (payload.data() < buf_begin || payload.data() + payload.size() > buf_end) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
+    }
+    const auto data_off = static_cast<uint16_t>(payload.data() - buf_begin);
+
+    auto head = allocate_header(0, header_length);
+    if (!head) {
+        return std::unexpected(head.error());
+    }
+    rte_mbuf* indirect = rte_pktmbuf_alloc(m_tx_pool);
+    if (!indirect) {
+        ++m_stats.allocation_failures;
+        return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
+    }
+    rte_pktmbuf_attach(indirect, direct);
+    indirect->data_off = data_off;
+    indirect->data_len = static_cast<uint16_t>(payload.size());
+    indirect->pkt_len = static_cast<uint32_t>(payload.size());
+    indirect->port = m_port_id;
+    indirect->next = nullptr;
+    indirect->nb_segs = 1;
+
+    rte_mbuf* const head_raw = head->raw();
+    head_raw->next = indirect;
+    head_raw->nb_segs = 2;
+    head_raw->pkt_len = static_cast<uint32_t>(header_length + payload.size());
+    return head;
+}
+
 std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {
     if (!m_rx_pool || !packet) {
         ++m_stats.tx_rejected;
