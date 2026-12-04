@@ -26,12 +26,20 @@ struct PostgresPoolAwaitableTraits;
 
 struct PostgresPoolWaiter
 {
-    explicit PostgresPoolWaiter(galay::kernel::Waker waiter_waker)
+    using ReconnectStarter = bool (*)(void* awaitable_ptr, AsyncPostgresClient<>* recycled_client);
+
+    explicit PostgresPoolWaiter(galay::kernel::Waker waiter_waker,
+                                void* waiter_awaitable = nullptr,
+                                ReconnectStarter starter = nullptr)
         : waker(std::move(waiter_waker))
+        , awaitable(waiter_awaitable)
+        , start_reconnect(starter)
     {
     }
 
     galay::kernel::Waker waker;
+    void* awaitable = nullptr;
+    ReconnectStarter start_reconnect = nullptr;
     std::atomic<AsyncPostgresClient<>*> client{nullptr};
     std::atomic<bool> active{true};
 };

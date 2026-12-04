@@ -154,7 +154,9 @@ bool MysqlConnectionPool::enqueue_waiter(std::shared_ptr<detail::MysqlPoolWaiter
 bool MysqlConnectionPool::wake_one_waiter()
 {
     std::shared_ptr<detail::MysqlPoolWaiter> waiter;
-    while (m_idle_connections.load(std::memory_order_acquire) > 0 &&
+    while ((m_idle_connections.load(std::memory_order_acquire) > 0 ||
+            m_disconnected_clients.size_approx() > 0 ||
+            m_total_connections.load(std::memory_order_acquire) < m_max_connections) &&
            m_waiters.try_dequeue(waiter)) {
         if (waiter == nullptr) {
             continue;
@@ -169,19 +171,29 @@ bool MysqlConnectionPool::wake_one_waiter()
         }
 
         auto* client = try_acquire();
-        if (client == nullptr) {
-            waiter->active.store(true, std::memory_order_release);
-            auto requeued_waiter = waiter;
-            if (!enqueue_waiter(std::move(waiter)) && requeued_waiter != nullptr) {
-                requeued_waiter->active.store(false, std::memory_order_release);
-                requeued_waiter->waker.wake_up();
-            }
-            return false;
+        if (client != nullptr) {
+            waiter->client.store(client, std::memory_order_release);
+            waiter->waker.wake_up();
+            return true;
         }
 
-        waiter->client.store(client, std::memory_order_release);
-        waiter->waker.wake_up();
-        return true;
+        if (waiter->start_reconnect != nullptr && waiter->awaitable != nullptr) {
+            auto* recycled = create_client();
+            if (recycled != nullptr) {
+                if (!waiter->start_reconnect(waiter->awaitable, recycled)) {
+                    waiter->waker.wake_up();
+                }
+                return true;
+            }
+        }
+
+        waiter->active.store(true, std::memory_order_release);
+        auto requeued_waiter = waiter;
+        if (!enqueue_waiter(std::move(waiter)) && requeued_waiter != nullptr) {
+            requeued_waiter->active.store(false, std::memory_order_release);
+            requeued_waiter->waker.wake_up();
+        }
+        return false;
     }
 
     return false;
@@ -214,17 +226,13 @@ void MysqlConnectionPool::release(AsyncMysqlClient<>* client)
 
     if (client->is_closed()) {
         recycle_disconnected(client);
-        if (!wake_one_waiter()) {
-            (void)fail_one_waiter();
-        }
+        (void)wake_one_waiter();
         return;
     }
 
     if (!m_idle_clients.enqueue(client)) {
         recycle_disconnected(client);
-        if (!wake_one_waiter()) {
-            (void)fail_one_waiter();
-        }
+        (void)wake_one_waiter();
         return;
     }
     m_idle_connections.fetch_add(1, std::memory_order_acq_rel);

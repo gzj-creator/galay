@@ -2,51 +2,55 @@
 #define GALAY_UTILS_SIGNAL_HANDLER_HPP
 
 #include "../common/defn.hpp"
-#include <functional>
-#include <unordered_map>
-#include <mutex>
+#include <array>
+#include <atomic>
 #include <csignal>
+#include <cstdint>
+#include <functional>
+#include <new>
+#include <utility>
 
 /**
  * @file signal.hpp
- * @brief 信号处理工具
+ * @brief 异步信号安全的免锁信号处理工具
  * @author galay-utils
- * @version 1.0.0
+ * @version 1.1.0
  *
  * @details 提供跨平台的信号处理器注册、移除、忽略和阻塞功能。
- *          单例模式，支持自定义信号回调函数。
+ *          采用固定信号槽 + `is_always_lock_free` 原子指针与在途引用计数：
+ *          信号上下文内零 `std::mutex`、零哈希表查找、零堆内存分配/释放，彻底消除异步信号死锁 UB。
  */
 
 namespace galay::utils {
 
-/**
- * @brief 信号处理器工具类
- * @details 单例模式，提供信号处理器的注册、移除、忽略和阻塞功能。
- */
 class SignalHandler {
 public:
-    /// 信号处理回调函数类型
     using Handler = std::function<void(int)>;
 
-    /**
-     * @brief 获取单例实例
-     * @return 信号处理器实例引用
-     */
+    static constexpr int kMaxSignals = 128;
+
     static SignalHandler& instance() {
         static SignalHandler instance;
         return instance;
     }
 
-    /**
-     * @brief 设置信号处理器
-     * @param signal 信号编号
-     * @param handler 处理回调函数
-     * @return 设置成功返回 true
-     */
     bool set_handler(int signal, Handler handler) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
+        reclaim_retired();
 
-        m_handlers[signal] = std::move(handler);
+        HandlerSlot* next_slot = nullptr;
+        if (handler) {
+            next_slot = new (std::nothrow) HandlerSlot{std::move(handler), nullptr};
+            if (next_slot == nullptr) {
+                return false;
+            }
+        }
+
+        HandlerSlot* prev = m_slots[static_cast<size_t>(signal)].exchange(
+            next_slot, std::memory_order_acq_rel);
+        retire_or_delete(signal, prev);
 
 #if defined(_WIN32)
         auto result = std::signal(signal, &SignalHandler::signal_callback);
@@ -60,12 +64,6 @@ public:
 #endif
     }
 
-    /**
-     * @brief 为多个信号设置同一个处理器
-     * @tparam Signals 信号编号参数包
-     * @param handler 处理回调函数
-     * @return 所有信号均设置成功返回 true
-     */
     template<int... Signals>
     bool set_handler(Handler handler) {
         bool success = true;
@@ -73,15 +71,15 @@ public:
         return success;
     }
 
-    /**
-     * @brief 移除信号处理器并恢复默认行为
-     * @param signal 信号编号
-     * @return 移除成功返回 true
-     */
     bool remove_handler(int signal) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
+        reclaim_retired();
 
-        m_handlers.erase(signal);
+        HandlerSlot* prev = m_slots[static_cast<size_t>(signal)].exchange(
+            nullptr, std::memory_order_acq_rel);
+        retire_or_delete(signal, prev);
 
 #if defined(_WIN32)
         auto result = std::signal(signal, SIG_DFL);
@@ -94,24 +92,19 @@ public:
 #endif
     }
 
-    /**
-     * @brief 恢复信号默认处理行为
-     * @param signal 信号编号
-     * @return 恢复成功返回 true
-     */
     bool restore_default(int signal) {
         return remove_handler(signal);
     }
 
-    /**
-     * @brief 忽略指定信号
-     * @param signal 信号编号
-     * @return 设置成功返回 true
-     */
     bool ignore_signal(int signal) {
-        std::lock_guard<std::mutex> lock(m_mutex);
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
+        reclaim_retired();
 
-        m_handlers.erase(signal);
+        HandlerSlot* prev = m_slots[static_cast<size_t>(signal)].exchange(
+            nullptr, std::memory_order_acq_rel);
+        retire_or_delete(signal, prev);
 
 #if defined(_WIN32)
         auto result = std::signal(signal, SIG_IGN);
@@ -124,15 +117,14 @@ public:
 #endif
     }
 
-    /**
-     * @brief 阻塞指定信号
-     * @param signal 信号编号
-     * @return 阻塞成功返回 true（Windows 不支持，返回 false）
-     */
     bool block_signal(int signal) {
 #if defined(_WIN32)
+        (void)signal;
         return false;
 #else
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, signal);
@@ -140,15 +132,14 @@ public:
 #endif
     }
 
-    /**
-     * @brief 取消阻塞指定信号
-     * @param signal 信号编号
-     * @return 取消成功返回 true（Windows 不支持，返回 false）
-     */
     bool unblock_signal(int signal) {
 #if defined(_WIN32)
+        (void)signal;
         return false;
 #else
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
         sigset_t set;
         sigemptyset(&set);
         sigaddset(&set, signal);
@@ -156,35 +147,115 @@ public:
 #endif
     }
 
-    /**
-     * @brief 检查信号是否已注册处理器
-     * @param signal 信号编号
-     * @return 已注册返回 true
-     */
-    bool has_handler(int signal) const {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        return m_handlers.find(signal) != m_handlers.end();
+    bool has_handler(int signal) const noexcept {
+        if (!is_valid_signal(signal)) {
+            return false;
+        }
+        const HandlerSlot* slot =
+            m_slots[static_cast<size_t>(signal)].load(std::memory_order_acquire);
+        return slot != nullptr && static_cast<bool>(slot->fn);
     }
 
 private:
-    SignalHandler() = default;
-    ~SignalHandler() = default;
+    struct HandlerSlot {
+        Handler fn{};
+        HandlerSlot* next_retired = nullptr;
+    };
+
+    static_assert(std::atomic<HandlerSlot*>::is_always_lock_free,
+                  "SignalHandler requires lock-free pointer atomics");
+    static_assert(std::atomic<uint32_t>::is_always_lock_free,
+                  "SignalHandler requires lock-free counter atomics");
+
+    SignalHandler() noexcept = default;
+    ~SignalHandler() {
+        for (auto& slot_atomic : m_slots) {
+            delete slot_atomic.exchange(nullptr, std::memory_order_acq_rel);
+        }
+        HandlerSlot* retired = m_retired.exchange(nullptr, std::memory_order_acq_rel);
+        while (retired != nullptr) {
+            HandlerSlot* next = retired->next_retired;
+            delete retired;
+            retired = next;
+        }
+    }
 
     SignalHandler(const SignalHandler&) = delete;
     SignalHandler& operator=(const SignalHandler&) = delete;
 
-    static void signal_callback(int signal) {
-        auto& self = instance();
-        std::lock_guard<std::mutex> lock(self.m_mutex);
+    static constexpr bool is_valid_signal(int signal) noexcept {
+        return signal > 0 && signal < kMaxSignals;
+    }
 
-        auto it = self.m_handlers.find(signal);
-        if (it != self.m_handlers.end() && it->second) {
-            it->second(signal);
+    bool any_signal_in_flight() const noexcept {
+        for (const auto& active : m_in_signal) {
+            if (active.load(std::memory_order_acquire) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void retire_or_delete(int signal, HandlerSlot* old_slot) noexcept {
+        if (old_slot == nullptr) {
+            return;
+        }
+        if (m_in_signal[static_cast<size_t>(signal)].load(std::memory_order_acquire) == 0) {
+            delete old_slot;
+            return;
+        }
+        HandlerSlot* head = m_retired.load(std::memory_order_acquire);
+        do {
+            old_slot->next_retired = head;
+        } while (!m_retired.compare_exchange_weak(
+            head, old_slot, std::memory_order_acq_rel, std::memory_order_acquire));
+    }
+
+    void reclaim_retired() noexcept {
+        if (m_retired.load(std::memory_order_acquire) == nullptr || any_signal_in_flight()) {
+            return;
+        }
+        HandlerSlot* list = m_retired.exchange(nullptr, std::memory_order_acq_rel);
+        if (list == nullptr) {
+            return;
+        }
+        if (any_signal_in_flight()) {
+            // Re-queue if a signal arrived concurrently during exchange.
+            while (list != nullptr) {
+                HandlerSlot* next = list->next_retired;
+                HandlerSlot* head = m_retired.load(std::memory_order_acquire);
+                do {
+                    list->next_retired = head;
+                } while (!m_retired.compare_exchange_weak(
+                    head, list, std::memory_order_acq_rel, std::memory_order_acquire));
+                list = next;
+            }
+            return;
+        }
+        while (list != nullptr) {
+            HandlerSlot* next = list->next_retired;
+            delete list;
+            list = next;
         }
     }
 
-    mutable std::mutex m_mutex;
-    std::unordered_map<int, Handler> m_handlers;
+    static void signal_callback(int signal) noexcept {
+        if (!is_valid_signal(signal)) {
+            return;
+        }
+        auto& self = instance();
+        const auto idx = static_cast<size_t>(signal);
+        self.m_in_signal[idx].fetch_add(1, std::memory_order_acq_rel);
+        const HandlerSlot* slot = self.m_slots[idx].load(std::memory_order_acquire);
+        if (slot != nullptr && slot->fn) {
+            slot->fn(signal);
+        }
+        self.m_in_signal[idx].fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    std::array<std::atomic<HandlerSlot*>, kMaxSignals> m_slots{};
+    std::array<std::atomic<uint32_t>, kMaxSignals> m_in_signal{};
+    std::atomic<HandlerSlot*> m_retired{nullptr};
 };
 
 } // namespace galay::utils

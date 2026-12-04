@@ -37,12 +37,20 @@ namespace detail
 struct MysqlPoolAwaitableTraits;
 
 struct MysqlPoolWaiter {
-    explicit MysqlPoolWaiter(galay::kernel::Waker waiter_waker)
+    using ReconnectStarter = bool (*)(void* awaitable_ptr, AsyncMysqlClient<>* recycled_client);
+
+    explicit MysqlPoolWaiter(galay::kernel::Waker waiter_waker,
+                             void* waiter_awaitable = nullptr,
+                             ReconnectStarter starter = nullptr)
         : waker(std::move(waiter_waker))
+        , awaitable(waiter_awaitable)
+        , start_reconnect(starter)
     {
     }
 
     galay::kernel::Waker waker;                 ///< 等待协程唤醒器
+    void* awaitable = nullptr;                  ///< 关联的获取等待体指针
+    ReconnectStarter start_reconnect = nullptr; ///< 回收槽位就地发起异步重连回调
     std::atomic<AsyncMysqlClient<>*> client{nullptr}; ///< 唤醒前预留给该等待者的连接
     std::atomic<bool> active{true};             ///< 防止陈旧等待节点重复唤醒
 };

@@ -30,9 +30,11 @@ struct PostgresPoolAwaitableTraits
      */
     template <typename Promise>
     static std::shared_ptr<Waiter> make_waiter(
-        std::coroutine_handle<Promise> handle)
+        std::coroutine_handle<Promise> handle,
+        void* awaitable = nullptr,
+        typename Waiter::ReconnectStarter starter = nullptr)
     {
-        return std::make_shared<Waiter>(galay::kernel::Waker(handle));
+        return std::make_shared<Waiter>(galay::kernel::Waker(handle), awaitable, starter);
     }
 
     static Client* try_acquire(Pool& pool) { return pool.try_acquire(); }
@@ -46,7 +48,8 @@ struct PostgresPoolAwaitableTraits
 
     static bool has_idle_connection(Pool& pool) noexcept
     {
-        return pool.m_idle_connections.load(std::memory_order_acquire) > 0;
+        return pool.m_idle_connections.load(std::memory_order_acquire) > 0 ||
+               pool.m_disconnected_clients.size_approx() > 0;
     }
 
     static bool wake_one_waiter(Pool& pool) { return pool.wake_one_waiter(); }
@@ -61,10 +64,11 @@ struct PostgresPoolAwaitableTraits
         return waiter.client.load(std::memory_order_acquire);
     }
 
-    /** @brief Postgres 建连失败时把客户端槽位放回可重建队列。 */
+    /** @brief Postgres 建连失败时把客户端槽位放回可重建队列，并尝试唤醒后续等待者。 */
     static void on_connect_failure(Pool& pool, Client* client)
     {
         pool.recycle_disconnected(client);
+        (void)pool.wake_one_waiter();
     }
 
     /**

@@ -107,12 +107,19 @@ public:
             m_state = State::kCreating;
             m_connect_awaitable.emplace(
                 *m_client, Traits::connect_config(m_pool));
+            if (m_connect_awaitable->await_ready()) {
+                return false;
+            }
             return m_connect_awaitable->await_suspend(handle);
         }
 
         m_state = State::kWaiting;
         m_connect_awaitable.reset();
-        m_waiter = Traits::template make_waiter<Promise>(handle);
+        m_saved_handle_addr = handle.address();
+        m_waiter = Traits::template make_waiter<Promise>(
+            handle,
+            this,
+            &ConnectionPoolAcquireAwaitable::reconnect_from_waiter<Promise>);
         if (!Traits::enqueue_waiter(m_pool, m_waiter)) {
             m_state = State::kEnqueueFailed;
             return false;
@@ -193,6 +200,21 @@ private:
         kEnqueueFailed,
     };
 
+    template <typename Promise>
+    static bool reconnect_from_waiter(void* raw_self, Client* recycled_client)
+    {
+        auto* self = static_cast<ConnectionPoolAcquireAwaitable*>(raw_self);
+        auto handle = std::coroutine_handle<Promise>::from_address(self->m_saved_handle_addr);
+        self->m_client = recycled_client;
+        self->m_state = State::kCreating;
+        self->m_connect_awaitable.emplace(
+            *recycled_client, Traits::connect_config(self->m_pool));
+        if (self->m_connect_awaitable->await_ready()) {
+            return false;
+        }
+        return self->m_connect_awaitable->await_suspend(handle);
+    }
+
     /**
      * @brief 结束当前操作并交还连接所有权。
      * @return 当前操作持有的连接，没有连接时返回 nullptr。
@@ -200,6 +222,7 @@ private:
     Client* finish_operation() noexcept
     {
         m_state = State::kInvalid;
+        m_saved_handle_addr = nullptr;
         m_waiter.reset();
         m_connect_awaitable.reset();
         return std::exchange(m_client, nullptr);
@@ -210,12 +233,14 @@ private:
     {
         m_state = State::kInvalid;
         m_client = nullptr;
+        m_saved_handle_addr = nullptr;
         m_waiter.reset();
         m_connect_awaitable.reset();
     }
 
     Pool& m_pool; ///< 目标连接池。
     Client* m_client = nullptr; ///< 当前连接或正在建立连接的客户端。
+    void* m_saved_handle_addr = nullptr; ///< 挂起协程句柄地址（供回收槽位就地转建连使用）。
     std::shared_ptr<Waiter> m_waiter; ///< 排队等待节点。
     std::optional<ConnectAwaitable> m_connect_awaitable; ///< 异步建连等待体。
     State m_state = State::kInvalid; ///< 当前获取阶段。
