@@ -5,7 +5,7 @@
  * @version 1.0.0
  *
  * @details 命令行解析全部通过返回值传播错误，不使用异常。
- *          `CliErrorCode::HelpRequested` 与 `CliErrorCode::VersionRequested`
+ *          `CliErrorCode::kHelpRequested` 与 `CliErrorCode::kVersionRequested`
  *          表示用户主动请求帮助/版本，属于正常终止而非失败。
  */
 
@@ -19,14 +19,14 @@ namespace galay::utils {
 
 /// 命令行解析错误码
 enum class CliErrorCode {
-    UnknownOption,      ///< 未定义的选项
-    MissingValue,       ///< 选项缺少取值
-    InvalidValue,       ///< 取值无法转换为目标类型
-    MissingRequired,    ///< 必选选项或必选位置参数缺失
-    NotInChoices,       ///< 取值不在候选集合内
-    UnknownSubcommand,  ///< 未定义的子命令
-    HelpRequested,      ///< 用户请求帮助（非失败）
-    VersionRequested,   ///< 用户请求版本（非失败）
+    kUnknownOption,      ///< 未定义的选项
+    kMissingValue,       ///< 选项缺少取值
+    kInvalidValue,       ///< 取值无法转换为目标类型
+    kMissingRequired,    ///< 必选选项或必选位置参数缺失
+    kNotInChoices,       ///< 取值不在候选集合内
+    kUnknownSubcommand,  ///< 未定义的子命令
+    kHelpRequested,      ///< 用户请求帮助（非失败）
+    kVersionRequested,   ///< 用户请求版本（非失败）
 };
 
 /**
@@ -36,21 +36,21 @@ enum class CliErrorCode {
  */
 inline constexpr const char* cli_error_string(CliErrorCode code) noexcept {
     switch (code) {
-    case CliErrorCode::UnknownOption:
+    case CliErrorCode::kUnknownOption:
         return "unknown option";
-    case CliErrorCode::MissingValue:
+    case CliErrorCode::kMissingValue:
         return "missing value";
-    case CliErrorCode::InvalidValue:
+    case CliErrorCode::kInvalidValue:
         return "invalid value";
-    case CliErrorCode::MissingRequired:
+    case CliErrorCode::kMissingRequired:
         return "missing required argument";
-    case CliErrorCode::NotInChoices:
+    case CliErrorCode::kNotInChoices:
         return "value not allowed";
-    case CliErrorCode::UnknownSubcommand:
+    case CliErrorCode::kUnknownSubcommand:
         return "unknown subcommand";
-    case CliErrorCode::HelpRequested:
+    case CliErrorCode::kHelpRequested:
         return "help requested";
-    case CliErrorCode::VersionRequested:
+    case CliErrorCode::kVersionRequested:
         return "version requested";
     }
     return "unknown cli error";
@@ -61,14 +61,14 @@ inline constexpr const char* cli_error_string(CliErrorCode code) noexcept {
  * @details `source` 为出错的选项名或位置参数名，`detail` 为补充说明。
  */
 struct CliError {
-    CliErrorCode code{CliErrorCode::UnknownOption};
+    CliErrorCode code{CliErrorCode::kUnknownOption};
     std::string source;
     std::string detail;
 
     /// 判断是否为帮助/版本这类正常终止
     /// @return 满足所检查条件时返回 true，否则返回 false
     [[nodiscard]] bool is_termination() const noexcept {
-        return code == CliErrorCode::HelpRequested || code == CliErrorCode::VersionRequested;
+        return code == CliErrorCode::kHelpRequested || code == CliErrorCode::kVersionRequested;
     }
 
     /// 拼装可直接输出的错误信息

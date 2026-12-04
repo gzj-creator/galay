@@ -24,7 +24,7 @@ std::expected<void, H2FlowControlError> H2FlowController::ensure_stream(uint32_t
 std::expected<void, H2FlowControlError> H2FlowController::apply_connection_window_update(uint32_t increment)
 {
     if (would_exceed_max_window(m_window.conn_window, increment)) {
-        return std::unexpected(H2FlowControlError::WindowOverflow);
+        return std::unexpected(H2FlowControlError::kWindowOverflow);
     }
     m_window.conn_window += static_cast<int64_t>(increment);
     return {};
@@ -35,10 +35,10 @@ std::expected<void, H2FlowControlError> H2FlowController::apply_stream_window_up
 {
     auto it = m_window.stream_windows.find(stream_id);
     if (it == m_window.stream_windows.end()) {
-        return std::unexpected(H2FlowControlError::UnknownStream);
+        return std::unexpected(H2FlowControlError::kUnknownStream);
     }
     if (would_exceed_max_window(it->second, increment)) {
-        return std::unexpected(H2FlowControlError::WindowOverflow);
+        return std::unexpected(H2FlowControlError::kWindowOverflow);
     }
     it->second += static_cast<int64_t>(increment);
     return {};
@@ -47,14 +47,14 @@ std::expected<void, H2FlowControlError> H2FlowController::apply_stream_window_up
 std::expected<void, H2FlowControlError> H2FlowController::apply_initial_stream_window_size(uint32_t new_size)
 {
     if (new_size > static_cast<uint32_t>(kH2MaxFlowControlWindow)) {
-        return std::unexpected(H2FlowControlError::WindowOverflow);
+        return std::unexpected(H2FlowControlError::kWindowOverflow);
     }
 
     const int64_t delta = static_cast<int64_t>(new_size) - m_window.initial_stream_window;
     for (const auto& [stream_id, window] : m_window.stream_windows) {
         (void)stream_id;
         if (window + delta > kH2MaxFlowControlWindow) {
-            return std::unexpected(H2FlowControlError::WindowOverflow);
+            return std::unexpected(H2FlowControlError::kWindowOverflow);
         }
     }
 
@@ -92,11 +92,11 @@ std::expected<void, H2FlowControlError> H2FlowController::consume_send_window(ui
 {
     auto it = m_window.stream_windows.find(stream_id);
     if (it == m_window.stream_windows.end()) {
-        return std::unexpected(H2FlowControlError::UnknownStream);
+        return std::unexpected(H2FlowControlError::kUnknownStream);
     }
     if (bytes > static_cast<size_t>(std::max<int64_t>(0, m_window.conn_window)) ||
         bytes > static_cast<size_t>(std::max<int64_t>(0, it->second))) {
-        return std::unexpected(H2FlowControlError::InsufficientWindow);
+        return std::unexpected(H2FlowControlError::kInsufficientWindow);
     }
 
     const auto consumed = static_cast<int64_t>(bytes);

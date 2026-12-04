@@ -38,7 +38,7 @@ int32_t read_signed_int32(const char* data) noexcept
 std::expected<void, ParseError> parse_empty_payload(size_t length)
 {
     if (length != 0) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return {};
 }
@@ -50,7 +50,7 @@ std::expected<std::string, ParseError> build_bind_payload(std::string_view porta
 {
     if (has_embedded_null(portal_name) || has_embedded_null(statement_name) ||
         parameters.size() > static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
 
     std::string payload;
@@ -65,7 +65,7 @@ std::expected<std::string, ParseError> build_bind_payload(std::string_view porta
         }
         const std::string_view value = *parameter;
         if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         write_int32(payload, static_cast<uint32_t>(value.size()));
         payload.append(value.data(), value.size());
@@ -109,11 +109,11 @@ std::expected<std::string, ParseError> read_c_string(const char* data,
                                                    size_t& consumed)
 {
     if (length == 0) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const void* terminator = std::memchr(data, '\0', length);
     if (terminator == nullptr) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const auto* end = static_cast<const char*>(terminator);
     const size_t string_length = static_cast<size_t>(end - data);
@@ -131,12 +131,12 @@ std::expected<MessageHeader, ParseError>
 PostgresParser::parse_header(const char* data, size_t length) const
 {
     if (length < kMessageHeaderSize) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const uint32_t message_length = read_int32(data + 1);
     if (message_length < kLengthFieldSize ||
         message_length > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return MessageHeader{.type = data[0], .length = message_length};
 }
@@ -150,7 +150,7 @@ PostgresParser::extract_message(const char* data, size_t length) const
     }
     const size_t total_length = 1 + static_cast<size_t>(header->length);
     if (length < total_length) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     return MessageView{
         .payload = data + kMessageHeaderSize,
@@ -164,7 +164,7 @@ std::expected<AuthenticationRequest, ParseError>
 PostgresParser::parse_authentication_request(const char* data, size_t length) const
 {
     if (length < 4) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     const uint32_t raw_kind = read_int32(data);
@@ -180,7 +180,7 @@ PostgresParser::parse_authentication_request(const char* data, size_t length) co
     case 10: request.kind = AuthRequestKind::Sasl; break;
     case 11: request.kind = AuthRequestKind::SaslContinue; break;
     case 12: request.kind = AuthRequestKind::SaslFinal; break;
-    default: return std::unexpected(ParseError::InvalidType);
+    default: return std::unexpected(ParseError::kInvalidType);
     }
 
     if (request.kind == AuthRequestKind::Sasl) {
@@ -194,13 +194,13 @@ PostgresParser::parse_authentication_request(const char* data, size_t length) co
             position += consumed;
             if (mechanism->empty()) {
                 if (request.mechanisms.empty() || position != length) {
-                    return std::unexpected(ParseError::InvalidFormat);
+                    return std::unexpected(ParseError::kInvalidFormat);
                 }
                 return request;
             }
             request.mechanisms.push_back(std::move(*mechanism));
         }
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     if (request.kind == AuthRequestKind::SaslContinue ||
@@ -212,7 +212,7 @@ PostgresParser::parse_authentication_request(const char* data, size_t length) co
 
     const size_t expected_length = request.kind == AuthRequestKind::Md5Password ? 8 : 4;
     if (length != expected_length) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     if (request.kind == AuthRequestKind::Md5Password) {
         request.data.assign(data + 4, 4);
@@ -224,7 +224,7 @@ std::expected<ErrorFields, ParseError>
 PostgresParser::parse_error_response(const char* data, size_t length) const
 {
     if (length == 0) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     ErrorFields fields;
@@ -235,12 +235,12 @@ PostgresParser::parse_error_response(const char* data, size_t length) const
         const auto tag = static_cast<uint8_t>(data[position++]);
         if (tag == 0) {
             if (position != length) {
-                return std::unexpected(ParseError::InvalidFormat);
+                return std::unexpected(ParseError::kInvalidFormat);
             }
             return fields;
         }
         if (seen[tag]) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         seen[tag] = true;
 
@@ -275,22 +275,22 @@ PostgresParser::parse_error_response(const char* data, size_t length) const
         default: break;
         }
     }
-    return std::unexpected(ParseError::Incomplete);
+    return std::unexpected(ParseError::kIncomplete);
 }
 
 std::expected<std::vector<RowDescriptionField>, ParseError>
 PostgresParser::parse_row_description(const char* data, size_t length) const
 {
     if (length < 2) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const int16_t signed_count = read_signed_int16(data);
     if (signed_count < 0) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     const size_t count = static_cast<size_t>(signed_count);
     if (count > (length - 2) / 19) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     std::vector<RowDescriptionField> fields;
@@ -304,7 +304,7 @@ PostgresParser::parse_row_description(const char* data, size_t length) const
         }
         position += consumed;
         if (length - position < 18) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         RowDescriptionField field;
@@ -316,12 +316,12 @@ PostgresParser::parse_row_description(const char* data, size_t length) const
         field.type_modifier = read_signed_int32(data + position); position += 4;
         field.format = read_signed_int16(data + position); position += 2;
         if (field.format != 0 && field.format != 1) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         fields.push_back(std::move(field));
     }
     if (position != length) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return fields;
 }
@@ -334,22 +334,22 @@ std::expected<std::vector<std::optional<Value>>, ParseError>
 parse_data_row_values(const char* data, size_t length)
 {
     if (length < 2) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const int16_t signed_count = read_signed_int16(data);
     if (signed_count < 0) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     const size_t count = static_cast<size_t>(signed_count);
     if (count > (length - 2) / 4) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     std::vector<std::optional<Value>> values(count);
     size_t position = 2;
     for (size_t index = 0; index < count; ++index) {
         if (length - position < 4) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         const int32_t value_length = read_signed_int32(data + position);
         position += 4;
@@ -357,17 +357,17 @@ parse_data_row_values(const char* data, size_t length)
             continue;
         }
         if (value_length < -1) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         const size_t value_size = static_cast<size_t>(value_length);
         if (value_size > length - position) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         values[index].emplace(data + position, value_size);
         position += value_size;
     }
     if (position != length) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return values;
 }
@@ -392,15 +392,15 @@ PostgresParser::parse_data_row_view_into(
     std::vector<std::optional<std::string_view>>& out) const
 {
     if (length < 2) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const int16_t signed_count = read_signed_int16(data);
     if (signed_count < 0) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     const size_t count = static_cast<size_t>(signed_count);
     if (count > (length - 2) / 4) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     out.clear();
@@ -408,7 +408,7 @@ PostgresParser::parse_data_row_view_into(
     size_t position = 2;
     for (size_t index = 0; index < count; ++index) {
         if (length - position < 4) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         const int32_t value_length = read_signed_int32(data + position);
         position += 4;
@@ -416,17 +416,17 @@ PostgresParser::parse_data_row_view_into(
             continue;
         }
         if (value_length < -1) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         const size_t value_size = static_cast<size_t>(value_length);
         if (value_size > length - position) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         out[index].emplace(data + position, value_size);
         position += value_size;
     }
     if (position != length) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return {};
 }
@@ -450,7 +450,7 @@ PostgresParser::parse_command_complete(const char* data, size_t length) const
         return std::unexpected(tag.error());
     }
     if (consumed != length || tag->empty()) {
-        return std::unexpected(ParseError::InvalidFormat);
+        return std::unexpected(ParseError::kInvalidFormat);
     }
 
     CommandCompleteInfo info;
@@ -473,13 +473,13 @@ std::expected<ReadyForQueryInfo, ParseError>
 PostgresParser::parse_ready_for_query(const char* data, size_t length) const
 {
     if (length < 1) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     if (length != 1) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     if (data[0] != 'I' && data[0] != 'T' && data[0] != 'E') {
-        return std::unexpected(ParseError::InvalidFormat);
+        return std::unexpected(ParseError::kInvalidFormat);
     }
     return ReadyForQueryInfo{.transaction_status = data[0]};
 }
@@ -500,7 +500,7 @@ PostgresParser::parse_parameter_status(const char* data, size_t length) const
         return std::unexpected(value.error());
     }
     if (first_consumed + second_consumed != length || name->empty()) {
-        return std::unexpected(ParseError::InvalidFormat);
+        return std::unexpected(ParseError::kInvalidFormat);
     }
     return ParameterStatusInfo{.name = std::move(*name), .value = std::move(*value)};
 }
@@ -509,10 +509,10 @@ std::expected<BackendKeyDataInfo, ParseError>
 PostgresParser::parse_backend_key_data(const char* data, size_t length) const
 {
     if (length < 8) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     if (length != 8) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     return BackendKeyDataInfo{
         .process_id = read_int32(data),
@@ -524,18 +524,18 @@ std::expected<std::vector<uint32_t>, ParseError>
 PostgresParser::parse_parameter_description(const char* data, size_t length) const
 {
     if (length < 2) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     const int16_t signed_count = read_signed_int16(data);
     if (signed_count < 0) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
     const size_t count = static_cast<size_t>(signed_count);
     if (count > (length - 2) / 4) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     if (length != 2 + count * 4) {
-        return std::unexpected(ParseError::InvalidLength);
+        return std::unexpected(ParseError::kInvalidLength);
     }
 
     std::vector<uint32_t> oids;

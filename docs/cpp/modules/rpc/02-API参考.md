@@ -1137,14 +1137,14 @@ struct ServiceEndpoint {
 ```cpp
 struct DiscoveryError {
     enum Code {
-        OK = 0,
-        NOT_FOUND,
-        CONNECTION_ERROR,
-        LOCK_TIMEOUT,
-        INTERNAL_ERROR
+        kOk = 0,
+        kNotFound,
+        kConnectionError,
+        kLockTimeout,
+        kInternalError
     };
 
-    Code code = OK;
+    Code code = kOk;
     std::string message;
 
     bool is_ok() const;

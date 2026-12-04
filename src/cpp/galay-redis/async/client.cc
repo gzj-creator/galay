@@ -91,7 +91,7 @@ namespace galay::redis
                     continue;
                 }
 
-                if (parse_result.error() == protocol::ParseError::Incomplete) {
+                if (parse_result.error() == protocol::ParseError::kIncomplete) {
                     result.state = ParseChunkState::NeedMore;
                 } else {
                     result.state = ParseChunkState::ParseError;
@@ -505,7 +505,7 @@ namespace galay::redis
                     continue;
                 }
 
-                if (parse_result.error() == protocol::ParseError::Incomplete) {
+                if (parse_result.error() == protocol::ParseError::kIncomplete) {
                     result.state = RedissParseChunkState::NeedMore;
                 } else {
                     result.state = RedissParseChunkState::ParseError;

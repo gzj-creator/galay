@@ -247,12 +247,12 @@ namespace galay::redis::protocol
      */
     enum class ParseError
     {
-        Success,        ///< 解析成功
-        Incomplete,     ///< 数据不完整，需要更多数据
-        InvalidFormat,  ///< 格式错误
-        InvalidType,    ///< 无效的类型标识
-        InvalidLength,  ///< 无效的长度
-        BufferOverflow  ///< 缓冲区溢出
+        kSuccess,        ///< 解析成功
+        kIncomplete,     ///< 数据不完整，需要更多数据
+        kInvalidFormat,  ///< 格式错误
+        kInvalidType,    ///< 无效的类型标识
+        kInvalidLength,  ///< 无效的长度
+        kBufferOverflow  ///< 缓冲区溢出
     };
 
     /**

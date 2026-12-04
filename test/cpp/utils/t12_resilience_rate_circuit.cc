@@ -222,7 +222,7 @@ void test_circuit_breaker_expected_execution() {
         return 99;
     });
     assert(!blocked.has_value());
-    assert(std::get<CircuitBreakerError>(blocked.error()) == CircuitBreakerError::Open);
+    assert(std::get<CircuitBreakerError>(blocked.error()) == CircuitBreakerError::kOpen);
     assert(calls == 3);
 
     std::cout << "CircuitBreaker expected execution tests passed!" << std::endl;

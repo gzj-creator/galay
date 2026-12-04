@@ -468,7 +468,7 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
   - `using CircuitBreaker = BasicCircuitBreaker<>`
   - `allow_request()`
   - `on_success()` / `on_failure()`
-  - `execute(F&&)`：主函数必须返回 expected-like 结果，且 `error_type` 可从 `CircuitBreakerError` 构造；成功结果记录成功，失败结果记录失败；熔断打开时返回包含 `CircuitBreakerError::Open` 的失败结果
+  - `execute(F&&)`：主函数必须返回 expected-like 结果，且 `error_type` 可从 `CircuitBreakerError` 构造；成功结果记录成功，失败结果记录失败；熔断打开时返回包含 `CircuitBreakerError::kOpen` 的失败结果
   - `execute_with_fallback(F&&, Fallback&&)`：主函数和 fallback 必须返回同一 expected-like 类型；主函数失败或熔断打开时返回 fallback 结果
   - `state()` / `state_string()`
   - `failure_count()` / `success_count()`
@@ -603,11 +603,11 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
 
 - 头文件拆分：`app/error.hpp`（错误类型）、`app/value.hpp`（无异常类型转换）、`app/arg.hpp`（选项）、`app/positional.hpp`（位置参数）、`app/cmd.hpp`（命令与解析）、`app/app.hpp`（入口，聚合以上全部）
 - `CliErrorCode`
-  - `UnknownOption` / `MissingValue` / `InvalidValue` / `MissingRequired` / `NotInChoices` / `UnknownSubcommand` / `HelpRequested` / `VersionRequested`
+  - `kUnknownOption` / `kMissingValue` / `kInvalidValue` / `kMissingRequired` / `kNotInChoices` / `kUnknownSubcommand` / `kHelpRequested` / `kVersionRequested`
 - `cli_error_string(CliErrorCode) -> const char*`
 - `CliError`
   - `code` / `source` / `detail`
-  - `is_termination()`：`HelpRequested` 与 `VersionRequested` 为正常终止
+  - `is_termination()`：`kHelpRequested` 与 `kVersionRequested` 为正常终止
   - `message()`
 - `CliValue<T>`（转换器，支持 `bool`、整数、浮点、`std::string`）
   - `type_name()` / `parse(std::string_view) -> std::expected<T, std::string>` / `to_string(const T&)`

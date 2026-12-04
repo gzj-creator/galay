@@ -273,12 +273,12 @@ enum class ResponseType : uint8_t
  */
 enum class ParseError
 {
-    Success,        ///< 解析成功
-    Incomplete,     ///< 数据不完整
-    InvalidFormat,  ///< 格式无效
-    InvalidType,    ///< 类型无效
-    InvalidLength,  ///< 长度无效
-    BufferOverflow, ///< 缓冲区溢出
+    kSuccess,        ///< 解析成功
+    kIncomplete,     ///< 数据不完整
+    kInvalidFormat,  ///< 格式无效
+    kInvalidType,    ///< 类型无效
+    kInvalidLength,  ///< 长度无效
+    kBufferOverflow, ///< 缓冲区溢出
 };
 
 } // namespace galay::mysql::protocol

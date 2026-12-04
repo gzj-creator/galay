@@ -96,10 +96,10 @@ void test_process_priority_errors() {
     using galay::utils::ProcessPriorityError;
 
     const ProcessPriorityError errors[] = {
-        ProcessPriorityError::InvalidPriority,
-        ProcessPriorityError::PermissionDenied,
-        ProcessPriorityError::NotFound,
-        ProcessPriorityError::SystemError,
+        ProcessPriorityError::kInvalidPriority,
+        ProcessPriorityError::kPermissionDenied,
+        ProcessPriorityError::kNotFound,
+        ProcessPriorityError::kSystemError,
     };
 
     for (ProcessPriorityError error : errors) {
@@ -112,7 +112,7 @@ void test_process_affinity() {
     auto original = Process::cpu_affinity(pid);
 
 #if !defined(_WIN32) && !defined(__linux__)
-    if (original || original.error() != ProcessAffinityError::Unsupported) {
+    if (original || original.error() != ProcessAffinityError::kUnsupported) {
         std::exit(1);
     }
 #else
@@ -137,29 +137,29 @@ void test_process_affinity() {
 
     const std::array<unsigned int, 0> empty{};
     auto emptyResult = Process::set_cpu_affinity(pid, empty);
-    if (emptyResult || emptyResult.error() != ProcessAffinityError::EmptyCpuSet) {
+    if (emptyResult || emptyResult.error() != ProcessAffinityError::kEmptyCpuSet) {
         std::exit(1);
     }
 
     const std::array<unsigned int, 1> invalid{std::numeric_limits<unsigned>::max()};
     auto invalidResult = Process::set_cpu_affinity(pid, invalid);
 #if defined(_WIN32) || defined(__linux__)
-    if (invalidResult || invalidResult.error() != ProcessAffinityError::InvalidCpu) {
+    if (invalidResult || invalidResult.error() != ProcessAffinityError::kInvalidCpu) {
         std::exit(1);
     }
 #else
-    if (invalidResult || invalidResult.error() != ProcessAffinityError::Unsupported) {
+    if (invalidResult || invalidResult.error() != ProcessAffinityError::kUnsupported) {
         std::exit(1);
     }
 #endif
 
     const ProcessAffinityError errors[] = {
-        ProcessAffinityError::EmptyCpuSet,
-        ProcessAffinityError::InvalidCpu,
-        ProcessAffinityError::PermissionDenied,
-        ProcessAffinityError::NotFound,
-        ProcessAffinityError::Unsupported,
-        ProcessAffinityError::SystemError,
+        ProcessAffinityError::kEmptyCpuSet,
+        ProcessAffinityError::kInvalidCpu,
+        ProcessAffinityError::kPermissionDenied,
+        ProcessAffinityError::kNotFound,
+        ProcessAffinityError::kUnsupported,
+        ProcessAffinityError::kSystemError,
     };
     for (ProcessAffinityError error : errors) {
         assert(process_affinity_error_string(error)[0] != '\0');
@@ -199,7 +199,7 @@ void test_process() {
 
     auto invalidPriority = Process::set_priority(pid, 20);
     assert(!invalidPriority.has_value());
-    assert(invalidPriority.error() == ProcessPriorityError::InvalidPriority);
+    assert(invalidPriority.error() == ProcessPriorityError::kInvalidPriority);
 
     test_process_priority_errors();
     test_process_affinity();

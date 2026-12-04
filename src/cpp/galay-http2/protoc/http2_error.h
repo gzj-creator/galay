@@ -165,13 +165,13 @@ private:
  */
 enum class Http2RuntimeError
 {
-    ProtocolViolation,      ///< 协议违规
-    FlowControlViolation,   ///< 流量控制违规
-    StreamClosed,           ///< 流已关闭
-    StreamReset,            ///< 流被重置
-    Timeout,                ///< 超时
-    PeerClosed,             ///< 对端关闭连接
-    IoError                 ///< I/O 错误
+    kProtocolViolation,      ///< 协议违规
+    kFlowControlViolation,   ///< 流量控制违规
+    kStreamClosed,           ///< 流已关闭
+    kStreamReset,            ///< 流被重置
+    kTimeout,                ///< 超时
+    kPeerClosed,             ///< 对端关闭连接
+    kIoError                 ///< I/O 错误
 };
 
 /**
@@ -181,13 +181,13 @@ enum class Http2RuntimeError
  */
 inline std::string http2_runtime_error_to_string(Http2RuntimeError error) {
     switch (error) {
-        case Http2RuntimeError::ProtocolViolation:    return "protocol-violation";
-        case Http2RuntimeError::FlowControlViolation: return "flow-control-violation";
-        case Http2RuntimeError::StreamClosed:         return "stream-closed";
-        case Http2RuntimeError::StreamReset:          return "stream-reset";
-        case Http2RuntimeError::Timeout:              return "timeout";
-        case Http2RuntimeError::PeerClosed:           return "peer-closed";
-        case Http2RuntimeError::IoError:              return "io-error";
+        case Http2RuntimeError::kProtocolViolation:    return "protocol-violation";
+        case Http2RuntimeError::kFlowControlViolation: return "flow-control-violation";
+        case Http2RuntimeError::kStreamClosed:         return "stream-closed";
+        case Http2RuntimeError::kStreamReset:          return "stream-reset";
+        case Http2RuntimeError::kTimeout:              return "timeout";
+        case Http2RuntimeError::kPeerClosed:           return "peer-closed";
+        case Http2RuntimeError::kIoError:              return "io-error";
     }
     return "unknown";
 }
@@ -195,18 +195,18 @@ inline std::string http2_runtime_error_to_string(Http2RuntimeError error) {
 /**
  * @brief 判断运行时错误是否为连接级致命错误
  * @param error 运行时错误枚举
- * @return 致命错误返回 true（ProtocolViolation/FlowControlViolation）
+ * @return 致命错误返回 true（kProtocolViolation/kFlowControlViolation）
  */
 inline bool http2_is_connection_fatal(Http2RuntimeError error) {
     switch (error) {
-        case Http2RuntimeError::ProtocolViolation:
-        case Http2RuntimeError::FlowControlViolation:
+        case Http2RuntimeError::kProtocolViolation:
+        case Http2RuntimeError::kFlowControlViolation:
             return true;
-        case Http2RuntimeError::StreamClosed:
-        case Http2RuntimeError::StreamReset:
-        case Http2RuntimeError::Timeout:
-        case Http2RuntimeError::PeerClosed:
-        case Http2RuntimeError::IoError:
+        case Http2RuntimeError::kStreamClosed:
+        case Http2RuntimeError::kStreamReset:
+        case Http2RuntimeError::kTimeout:
+        case Http2RuntimeError::kPeerClosed:
+        case Http2RuntimeError::kIoError:
             return false;
     }
     return false;

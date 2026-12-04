@@ -129,7 +129,7 @@ int main() {
         galay::utils::CircuitBreaker breaker(config);
         print_result(measure("closed execute failure", iterations, [&](std::size_t) {
             auto result = breaker.execute([]() -> ExpectedInt {
-                return std::unexpected(galay::utils::CircuitBreakerError::Open);
+                return std::unexpected(galay::utils::CircuitBreakerError::kOpen);
             });
             return result.has_value() ? 1u : 0u;
         }));
@@ -199,7 +199,7 @@ int main() {
             iterationsPerThread,
             [&](std::size_t, std::size_t) {
                 auto result = breaker.execute([]() -> ExpectedInt {
-                    return std::unexpected(galay::utils::CircuitBreakerError::Open);
+                    return std::unexpected(galay::utils::CircuitBreakerError::kOpen);
                 });
                 return result.has_value() ? 1u : 0u;
             }));

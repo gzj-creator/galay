@@ -134,7 +134,7 @@ void test_len_enc_string_overflow()
     try {
         auto result = read_len_enc_string(buf.data(), buf.size(), consumed);
         assert(!result.has_value());
-        assert(result.error() == ParseError::BufferOverflow);
+        assert(result.error() == ParseError::kBufferOverflow);
         assert(consumed == 0);
     } catch (...) {
         assert(false && "readLenEncString must return BufferOverflow instead of throwing on overflow");
@@ -167,7 +167,7 @@ void test_len_enc_string_view_borrows_packet_buffer()
     consumed = 0;
     auto overflow_result = read_len_enc_string_view(overflow.data(), overflow.size(), consumed);
     assert(!overflow_result.has_value());
-    assert(overflow_result.error() == ParseError::BufferOverflow);
+    assert(overflow_result.error() == ParseError::kBufferOverflow);
     assert(consumed == 0);
 
     std::string incomplete;
@@ -176,7 +176,7 @@ void test_len_enc_string_view_borrows_packet_buffer()
     consumed = 0;
     auto incomplete_result = read_len_enc_string_view(incomplete.data(), incomplete.size(), consumed);
     assert(!incomplete_result.has_value());
-    assert(incomplete_result.error() == ParseError::Incomplete);
+    assert(incomplete_result.error() == ParseError::kIncomplete);
     assert(consumed == 0);
 
     std::cout << "  PASSED" << std::endl;
@@ -237,7 +237,7 @@ void test_packet_header()
     // 不完整的包头
     auto incomplete = parser.parse_header(header.data(), 2);
     assert(!incomplete.has_value());
-    assert(incomplete.error() == ParseError::Incomplete);
+    assert(incomplete.error() == ParseError::kIncomplete);
 
     std::cout << "  PASSED" << std::endl;
 }
@@ -478,22 +478,22 @@ void test_auth_switch_request_parse()
     invalid[0] = '\0';
     auto invalid_result = parser.parse_auth_switch_request(invalid.data(), invalid.size());
     assert(!invalid_result.has_value());
-    assert(invalid_result.error() == ParseError::InvalidType);
+    assert(invalid_result.error() == ParseError::kInvalidType);
 
     const std::string empty_payload;
     auto empty_result = parser.parse_auth_switch_request(empty_payload.data(), empty_payload.size());
     assert(!empty_result.has_value());
-    assert(empty_result.error() == ParseError::Incomplete);
+    assert(empty_result.error() == ParseError::kIncomplete);
 
     const std::string marker_only(1, static_cast<char>(0xFE));
     auto marker_only_result = parser.parse_auth_switch_request(marker_only.data(), marker_only.size());
     assert(!marker_only_result.has_value());
-    assert(marker_only_result.error() == ParseError::Incomplete);
+    assert(marker_only_result.error() == ParseError::kIncomplete);
 
     const std::string incomplete = std::string(1, static_cast<char>(0xFE)) + "mysql_native_password";
     auto incomplete_result = parser.parse_auth_switch_request(incomplete.data(), incomplete.size());
     assert(!incomplete_result.has_value());
-    assert(incomplete_result.error() == ParseError::Incomplete);
+    assert(incomplete_result.error() == ParseError::kIncomplete);
 
     std::cout << "  PASSED" << std::endl;
 }

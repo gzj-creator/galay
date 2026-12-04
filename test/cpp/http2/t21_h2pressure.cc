@@ -131,7 +131,7 @@ void stress_window_updates()
 
     auto overflow = flow.apply_connection_window_update(2147483647u - kDefaultInitialWindowSize + 1u);
     assert(!overflow.has_value());
-    assert(overflow.error() == H2FlowControlError::WindowOverflow);
+    assert(overflow.error() == H2FlowControlError::kWindowOverflow);
 }
 
 void stress_goaway_existing_streams()

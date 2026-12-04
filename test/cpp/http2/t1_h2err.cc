@@ -10,16 +10,16 @@
 using namespace galay::http2;
 
 int main() {
-    Http2RuntimeError err = Http2RuntimeError::ProtocolViolation;
+    Http2RuntimeError err = Http2RuntimeError::kProtocolViolation;
     std::string err_text = http2_runtime_error_to_string(err);
     assert(!err_text.empty());
 
-    assert(http2_is_connection_fatal(Http2RuntimeError::ProtocolViolation));
-    assert(http2_is_connection_fatal(Http2RuntimeError::FlowControlViolation));
-    assert(!http2_is_connection_fatal(Http2RuntimeError::StreamReset));
-    assert(!http2_is_connection_fatal(Http2RuntimeError::StreamClosed));
-    assert(!http2_is_connection_fatal(Http2RuntimeError::Timeout));
-    assert(!http2_is_connection_fatal(Http2RuntimeError::PeerClosed));
+    assert(http2_is_connection_fatal(Http2RuntimeError::kProtocolViolation));
+    assert(http2_is_connection_fatal(Http2RuntimeError::kFlowControlViolation));
+    assert(!http2_is_connection_fatal(Http2RuntimeError::kStreamReset));
+    assert(!http2_is_connection_fatal(Http2RuntimeError::kStreamClosed));
+    assert(!http2_is_connection_fatal(Http2RuntimeError::kTimeout));
+    assert(!http2_is_connection_fatal(Http2RuntimeError::kPeerClosed));
 
     H2CoreError protocol_error{
         .kind = H2CoreError::Kind::Protocol,

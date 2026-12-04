@@ -455,7 +455,7 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
     size_t consumed = 0;
     auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
     if (!pkt) {
-        if (pkt.error() == protocol::ParseError::Incomplete) {
+        if (pkt.error() == protocol::ParseError::kIncomplete) {
             return false;
         }
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse handshake packet"));
@@ -542,7 +542,7 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
         size_t consumed = 0;
         auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
-            if (pkt.error() == protocol::ParseError::Incomplete) {
+            if (pkt.error() == protocol::ParseError::kIncomplete) {
                 return false;
             }
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse auth response packet"));
@@ -839,7 +839,7 @@ std::expected<bool, MysqlError> MysqlQueryAwaitable<Strategy>::Machine::try_pars
         size_t consumed = 0;
         auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
-            if (pkt.error() == protocol::ParseError::Incomplete) {
+            if (pkt.error() == protocol::ParseError::kIncomplete) {
                 return false;
             }
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Parse query packet failed"));
@@ -1160,7 +1160,7 @@ std::expected<bool, MysqlError> MysqlPrepareAwaitable<Strategy>::Machine::try_pa
         size_t consumed = 0;
         auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
-            if (pkt.error() == protocol::ParseError::Incomplete) {
+            if (pkt.error() == protocol::ParseError::kIncomplete) {
                 return false;
             }
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Parse prepare packet failed"));
@@ -1445,7 +1445,7 @@ std::expected<bool, MysqlError> MysqlStmtExecuteAwaitable<Strategy>::Machine::tr
         size_t consumed = 0;
         auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
-            if (pkt.error() == protocol::ParseError::Incomplete) {
+            if (pkt.error() == protocol::ParseError::kIncomplete) {
                 return false;
             }
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Parse stmt-execute packet failed"));
@@ -1895,7 +1895,7 @@ std::expected<bool, MysqlError> MysqlPipelineAwaitable<Strategy>::Machine::try_p
         size_t consumed = 0;
         auto pkt = m_state.client->parser().extract_packet(data, len, consumed);
         if (!pkt) {
-            if (pkt.error() == protocol::ParseError::Incomplete) {
+            if (pkt.error() == protocol::ParseError::kIncomplete) {
                 return false;
             }
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Parse pipeline packet failed"));

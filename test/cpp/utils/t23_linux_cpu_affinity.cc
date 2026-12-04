@@ -116,7 +116,7 @@ int main()
     }
     queryError = ESRCH;
     const auto missing = galay::utils::Process::cpu_affinity(123);
-    if (missing || missing.error() != galay::utils::ProcessAffinityError::NotFound) {
+    if (missing || missing.error() != galay::utils::ProcessAffinityError::kNotFound) {
         return 1;
     }
     queryError = 0;

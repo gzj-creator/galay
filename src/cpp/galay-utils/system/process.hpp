@@ -73,10 +73,10 @@ struct ExitStatus {
  * @brief 进程优先级操作错误
  */
 enum class ProcessPriorityError {
-    InvalidPriority, ///< 优先级超出支持范围
-    PermissionDenied, ///< 当前进程没有权限修改目标进程优先级
-    NotFound, ///< 目标进程不存在
-    SystemError ///< 其他系统错误
+    kInvalidPriority, ///< 优先级超出支持范围
+    kPermissionDenied, ///< 当前进程没有权限修改目标进程优先级
+    kNotFound, ///< 目标进程不存在
+    kSystemError ///< 其他系统错误
 };
 
 /**
@@ -86,13 +86,13 @@ enum class ProcessPriorityError {
  */
 inline constexpr const char* process_priority_error_string(ProcessPriorityError error) noexcept {
     switch (error) {
-    case ProcessPriorityError::InvalidPriority:
+    case ProcessPriorityError::kInvalidPriority:
         return "invalid priority";
-    case ProcessPriorityError::PermissionDenied:
+    case ProcessPriorityError::kPermissionDenied:
         return "permission denied";
-    case ProcessPriorityError::NotFound:
+    case ProcessPriorityError::kNotFound:
         return "process not found";
-    case ProcessPriorityError::SystemError:
+    case ProcessPriorityError::kSystemError:
         return "system error";
     }
     return "unknown process priority error";
@@ -102,12 +102,12 @@ inline constexpr const char* process_priority_error_string(ProcessPriorityError 
  * @brief 进程 CPU 亲和性操作错误
  */
 enum class ProcessAffinityError {
-    EmptyCpuSet, ///< CPU 集合为空
-    InvalidCpu, ///< CPU ID 超出当前系统支持范围
-    PermissionDenied, ///< 当前进程没有权限修改目标进程亲和性
-    NotFound, ///< 目标进程不存在
-    Unsupported, ///< 当前平台不支持进程级 CPU 亲和性
-    SystemError ///< 其他系统错误
+    kEmptyCpuSet, ///< CPU 集合为空
+    kInvalidCpu, ///< CPU ID 超出当前系统支持范围
+    kPermissionDenied, ///< 当前进程没有权限修改目标进程亲和性
+    kNotFound, ///< 目标进程不存在
+    kUnsupported, ///< 当前平台不支持进程级 CPU 亲和性
+    kSystemError ///< 其他系统错误
 };
 
 /**
@@ -117,17 +117,17 @@ enum class ProcessAffinityError {
  */
 inline constexpr const char* process_affinity_error_string(ProcessAffinityError error) noexcept {
     switch (error) {
-    case ProcessAffinityError::EmptyCpuSet:
+    case ProcessAffinityError::kEmptyCpuSet:
         return "empty cpu set";
-    case ProcessAffinityError::InvalidCpu:
+    case ProcessAffinityError::kInvalidCpu:
         return "invalid cpu";
-    case ProcessAffinityError::PermissionDenied:
+    case ProcessAffinityError::kPermissionDenied:
         return "permission denied";
-    case ProcessAffinityError::NotFound:
+    case ProcessAffinityError::kNotFound:
         return "process not found";
-    case ProcessAffinityError::Unsupported:
+    case ProcessAffinityError::kUnsupported:
         return "unsupported";
-    case ProcessAffinityError::SystemError:
+    case ProcessAffinityError::kSystemError:
         return "system error";
     }
     return "unknown process affinity error";
@@ -212,7 +212,7 @@ public:
             return std::unexpected(priority_error_from_windows(priorityError));
         }
         if (closeResult == 0) {
-            return std::unexpected(ProcessPriorityError::SystemError);
+            return std::unexpected(ProcessPriorityError::kSystemError);
         }
 
         switch (priorityClass) {
@@ -229,7 +229,7 @@ public:
         case REALTIME_PRIORITY_CLASS:
             return -20;
         default:
-            return std::unexpected(ProcessPriorityError::SystemError);
+            return std::unexpected(ProcessPriorityError::kSystemError);
         }
 #else
         errno = 0;
@@ -259,7 +259,7 @@ public:
      */
     [[nodiscard]] static std::expected<void, ProcessPriorityError> set_priority(ProcessId pid, int value) {
         if (value < -20 || value > 19) {
-            return std::unexpected(ProcessPriorityError::InvalidPriority);
+            return std::unexpected(ProcessPriorityError::kInvalidPriority);
         }
 
 #if defined(_WIN32)
@@ -290,7 +290,7 @@ public:
             return std::unexpected(priority_error_from_windows(setError));
         }
         if (closeResult == 0) {
-            return std::unexpected(ProcessPriorityError::SystemError);
+            return std::unexpected(ProcessPriorityError::kSystemError);
         }
         return {};
 #else
@@ -333,7 +333,7 @@ public:
             return std::unexpected(affinity_error_from_windows(getError));
         }
         if (closeResult == 0) {
-            return std::unexpected(ProcessAffinityError::SystemError);
+            return std::unexpected(ProcessAffinityError::kSystemError);
         }
 
         std::vector<unsigned int> cpus;
@@ -351,7 +351,7 @@ public:
         return std::move(*cpus);
 #else
         (void)pid;
-        return std::unexpected(ProcessAffinityError::Unsupported);
+        return std::unexpected(ProcessAffinityError::kUnsupported);
 #endif
     }
 
@@ -384,7 +384,7 @@ public:
         DWORD_PTR processMask = 0;
         for (unsigned int cpu : *normalized) {
             if (cpu >= sizeof(DWORD_PTR) * 8U) {
-                return std::unexpected(ProcessAffinityError::InvalidCpu);
+                return std::unexpected(ProcessAffinityError::kInvalidCpu);
             }
             processMask |= (static_cast<DWORD_PTR>(1) << cpu);
         }
@@ -401,7 +401,7 @@ public:
             return std::unexpected(affinity_error_from_windows(setError));
         }
         if (closeResult == 0) {
-            return std::unexpected(ProcessAffinityError::SystemError);
+            return std::unexpected(ProcessAffinityError::kSystemError);
         }
         return {};
 #elif defined(__linux__)
@@ -412,7 +412,7 @@ public:
         return {};
 #else
         (void)pid;
-        return std::unexpected(ProcessAffinityError::Unsupported);
+        return std::unexpected(ProcessAffinityError::kUnsupported);
 #endif
     }
 
@@ -670,7 +670,7 @@ private:
     static std::expected<std::vector<unsigned int>, ProcessAffinityError>
     normalize_cpu_set(std::span<const unsigned int> cpus) {
         if (cpus.empty()) {
-            return std::unexpected(ProcessAffinityError::EmptyCpuSet);
+            return std::unexpected(ProcessAffinityError::kEmptyCpuSet);
         }
 
         std::vector<unsigned int> normalized(cpus.begin(), cpus.end());
@@ -684,26 +684,26 @@ private:
     static ProcessPriorityError priority_error_from_windows(DWORD error) {
         switch (error) {
         case ERROR_ACCESS_DENIED:
-            return ProcessPriorityError::PermissionDenied;
+            return ProcessPriorityError::kPermissionDenied;
         case ERROR_INVALID_PARAMETER:
         case ERROR_NOT_FOUND:
         case ERROR_INVALID_HANDLE:
-            return ProcessPriorityError::NotFound;
+            return ProcessPriorityError::kNotFound;
         default:
-            return ProcessPriorityError::SystemError;
+            return ProcessPriorityError::kSystemError;
         }
     }
 
     static ProcessAffinityError affinity_error_from_windows(DWORD error) {
         switch (error) {
         case ERROR_ACCESS_DENIED:
-            return ProcessAffinityError::PermissionDenied;
+            return ProcessAffinityError::kPermissionDenied;
         case ERROR_INVALID_PARAMETER:
         case ERROR_NOT_FOUND:
         case ERROR_INVALID_HANDLE:
-            return ProcessAffinityError::NotFound;
+            return ProcessAffinityError::kNotFound;
         default:
-            return ProcessAffinityError::SystemError;
+            return ProcessAffinityError::kSystemError;
         }
     }
 #else
@@ -711,13 +711,13 @@ private:
         switch (error) {
         case EACCES:
         case EPERM:
-            return ProcessPriorityError::PermissionDenied;
+            return ProcessPriorityError::kPermissionDenied;
         case ESRCH:
-            return ProcessPriorityError::NotFound;
+            return ProcessPriorityError::kNotFound;
         case EINVAL:
-            return ProcessPriorityError::InvalidPriority;
+            return ProcessPriorityError::kInvalidPriority;
         default:
-            return ProcessPriorityError::SystemError;
+            return ProcessPriorityError::kSystemError;
         }
     }
 
@@ -725,13 +725,13 @@ private:
         switch (error) {
         case EACCES:
         case EPERM:
-            return ProcessAffinityError::PermissionDenied;
+            return ProcessAffinityError::kPermissionDenied;
         case ESRCH:
-            return ProcessAffinityError::NotFound;
+            return ProcessAffinityError::kNotFound;
         case EINVAL:
-            return ProcessAffinityError::InvalidCpu;
+            return ProcessAffinityError::kInvalidCpu;
         default:
-            return ProcessAffinityError::SystemError;
+            return ProcessAffinityError::kSystemError;
         }
     }
 #endif

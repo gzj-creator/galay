@@ -55,7 +55,7 @@ void test_authentication_request_boundaries()
 
     md5_request.pop_back();
     parsed = parser.parse_authentication_request(md5_request.data(), md5_request.size());
-    require(!parsed && parsed.error() == ParseError::InvalidLength,
+    require(!parsed && parsed.error() == ParseError::kInvalidLength,
             "MD5 authentication request requires exactly four salt bytes");
 
     std::string cleartext_request;
@@ -69,7 +69,7 @@ void test_authentication_request_boundaries()
     cleartext_request.push_back('\0');
     parsed = parser.parse_authentication_request(cleartext_request.data(),
                                                cleartext_request.size());
-    require(!parsed && parsed.error() == ParseError::InvalidLength,
+    require(!parsed && parsed.error() == ParseError::kInvalidLength,
             "cleartext authentication request must not contain extra bytes");
 }
 

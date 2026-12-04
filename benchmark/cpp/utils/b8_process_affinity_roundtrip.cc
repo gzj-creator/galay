@@ -19,7 +19,7 @@ int main(int argc, char** argv) {
 
     auto original = galay::utils::Process::cpu_affinity();
     if (!original.has_value()) {
-        if (original.error() == galay::utils::ProcessAffinityError::Unsupported) {
+        if (original.error() == galay::utils::ProcessAffinityError::kUnsupported) {
             std::cout << "[SKIP] process affinity unsupported\n";
             return 125;
         }

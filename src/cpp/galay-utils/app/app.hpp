@@ -77,11 +77,11 @@ public:
         }
 
         const CliError& error = parsed.error();
-        if (error.code == CliErrorCode::HelpRequested) {
+        if (error.code == CliErrorCode::kHelpRequested) {
             selected().print_help(out);
             return 0;
         }
-        if (error.code == CliErrorCode::VersionRequested) {
+        if (error.code == CliErrorCode::kVersionRequested) {
             out << error.source << '\n';
             out.flush();
             return 0;

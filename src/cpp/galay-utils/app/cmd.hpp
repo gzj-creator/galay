@@ -267,7 +267,7 @@ Cmd::handle_long(std::string_view token, int argc, const char* const* argv, int&
     }
 
     if (body == "help") {
-        return std::unexpected(make_cli_error(CliErrorCode::HelpRequested, m_name));
+        return std::unexpected(make_cli_error(CliErrorCode::kHelpRequested, m_name));
     }
     ArgBase* option = find_long(body);
     bool negated = false;
@@ -279,14 +279,14 @@ Cmd::handle_long(std::string_view token, int argc, const char* const* argv, int&
         }
     }
     if (option == nullptr) {
-        return std::unexpected(make_cli_error(CliErrorCode::UnknownOption, std::string("--").append(body)));
+        return std::unexpected(make_cli_error(CliErrorCode::kUnknownOption, std::string("--").append(body)));
     }
 
     if (option == m_versionOption) {
         if (negated) {
-            return std::unexpected(make_cli_error(CliErrorCode::UnknownOption, std::string("--no-").append(body)));
+            return std::unexpected(make_cli_error(CliErrorCode::kUnknownOption, std::string("--no-").append(body)));
         }
-        return std::unexpected(make_cli_error(CliErrorCode::VersionRequested, m_versionText));
+        return std::unexpected(make_cli_error(CliErrorCode::kVersionRequested, m_versionText));
     }
 
     const std::string reported = std::string("--").append(option->name());
@@ -294,21 +294,21 @@ Cmd::handle_long(std::string_view token, int argc, const char* const* argv, int&
     if (option->is_flag() && !hasInlineValue) {
         auto assigned = option->assign_flag(negated);
         if (!assigned) {
-            return std::unexpected(make_cli_error(CliErrorCode::InvalidValue, reported, std::move(assigned.error())));
+            return std::unexpected(make_cli_error(CliErrorCode::kInvalidValue, reported, std::move(assigned.error())));
         }
         return {};
     }
 
     if (!hasInlineValue) {
         if (index + 1 >= argc) {
-            return std::unexpected(make_cli_error(CliErrorCode::MissingValue, reported));
+            return std::unexpected(make_cli_error(CliErrorCode::kMissingValue, reported));
         }
         inlineValue = argv[++index];
     }
 
     auto assigned = option->assign(inlineValue);
     if (!assigned) {
-        const auto code = assigned.error() == "not in choices" ? CliErrorCode::NotInChoices : CliErrorCode::InvalidValue;
+        const auto code = assigned.error() == "not in choices" ? CliErrorCode::kNotInChoices : CliErrorCode::kInvalidValue;
         return std::unexpected(make_cli_error(code, reported, std::string(inlineValue)));
     }
     return {};
@@ -320,17 +320,17 @@ Cmd::handle_short(std::string_view token, int argc, const char* const* argv, int
         const char letter = token[i];
         if (letter == 'h') {
             if (find_short('h') == nullptr) {
-                return std::unexpected(make_cli_error(CliErrorCode::HelpRequested, m_name));
+                return std::unexpected(make_cli_error(CliErrorCode::kHelpRequested, m_name));
             }
         }
 
         ArgBase* option = find_short(letter);
         if (option == nullptr) {
-            return std::unexpected(make_cli_error(CliErrorCode::UnknownOption, std::string("-").append(1, letter)));
+            return std::unexpected(make_cli_error(CliErrorCode::kUnknownOption, std::string("-").append(1, letter)));
         }
 
         if (option == m_versionOption) {
-            return std::unexpected(make_cli_error(CliErrorCode::VersionRequested, m_versionText));
+            return std::unexpected(make_cli_error(CliErrorCode::kVersionRequested, m_versionText));
         }
 
         const std::string reported = std::string("-").append(1, letter);
@@ -338,7 +338,7 @@ Cmd::handle_short(std::string_view token, int argc, const char* const* argv, int
         if (option->is_flag()) {
             auto assigned = option->assign_flag(false);
             if (!assigned) {
-                return std::unexpected(make_cli_error(CliErrorCode::InvalidValue, reported, std::move(assigned.error())));
+                return std::unexpected(make_cli_error(CliErrorCode::kInvalidValue, reported, std::move(assigned.error())));
             }
             continue;
         }
@@ -350,12 +350,12 @@ Cmd::handle_short(std::string_view token, int argc, const char* const* argv, int
         } else if (index + 1 < argc) {
             value = argv[++index];
         } else {
-            return std::unexpected(make_cli_error(CliErrorCode::MissingValue, reported));
+            return std::unexpected(make_cli_error(CliErrorCode::kMissingValue, reported));
         }
 
         auto assigned = option->assign(value);
         if (!assigned) {
-            const auto code = assigned.error() == "not in choices" ? CliErrorCode::NotInChoices : CliErrorCode::InvalidValue;
+            const auto code = assigned.error() == "not in choices" ? CliErrorCode::kNotInChoices : CliErrorCode::kInvalidValue;
             return std::unexpected(make_cli_error(code, reported, std::string(value)));
         }
     }
@@ -371,7 +371,7 @@ inline std::expected<void, CliError> Cmd::accept_positional(std::string_view tok
         }
         auto assigned = target->assign(token);
         if (!assigned) {
-            const auto code = assigned.error() == "not in choices" ? CliErrorCode::NotInChoices : CliErrorCode::InvalidValue;
+            const auto code = assigned.error() == "not in choices" ? CliErrorCode::kNotInChoices : CliErrorCode::kInvalidValue;
             return std::unexpected(make_cli_error(code, target->name(), std::string(token)));
         }
         if (!target->is_multi()) {
@@ -413,12 +413,12 @@ inline std::expected<void, CliError> Cmd::check_required() const {
     for (const auto& option : m_options) {
         if (option->is_required() && !option->is_set()) {
             return std::unexpected(
-                make_cli_error(CliErrorCode::MissingRequired, std::string("--").append(option->name())));
+                make_cli_error(CliErrorCode::kMissingRequired, std::string("--").append(option->name())));
         }
     }
     for (const auto& positional : m_positionals) {
         if (positional->is_required() && !positional->is_set()) {
-            return std::unexpected(make_cli_error(CliErrorCode::MissingRequired, positional->name()));
+            return std::unexpected(make_cli_error(CliErrorCode::kMissingRequired, positional->name()));
         }
     }
     return {};
@@ -472,7 +472,7 @@ inline std::expected<void, CliError> Cmd::parse(int argc, const char* const* arg
                 return sub->parse(argc, argv, i + 1);
             }
             if (m_positionalCursor >= m_positionals.size()) {
-                return std::unexpected(make_cli_error(CliErrorCode::UnknownSubcommand, std::string(token)));
+                return std::unexpected(make_cli_error(CliErrorCode::kUnknownSubcommand, std::string(token)));
             }
         }
 

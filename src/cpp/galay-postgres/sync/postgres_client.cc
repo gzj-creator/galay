@@ -589,7 +589,7 @@ PostgresClient::try_extract_message()
                                              m_parse_scratch);
     auto view = m_parser.extract_message(bytes.data(), bytes.size());
     if (!view) {
-        if (view.error() == protocol::ParseError::Incomplete) {
+        if (view.error() == protocol::ParseError::kIncomplete) {
             return std::optional<Message>{};
         }
         return std::unexpected(protocol_error("Malformed PostgreSQL message frame"));

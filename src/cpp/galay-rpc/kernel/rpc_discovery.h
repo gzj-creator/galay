@@ -84,14 +84,14 @@ inline ServiceEndpoint to_service_endpoint(const RpcEndpointInfo& endpoint) {
  */
 struct DiscoveryError {
     enum Code {
-        OK = 0,             ///< 成功
-        NOT_FOUND,          ///< 未找到
-        CONNECTION_ERROR,   ///< 连接错误
-        LOCK_TIMEOUT,       ///< 锁超时
-        INTERNAL_ERROR      ///< 内部错误
+        kOk = 0,            ///< 成功
+        kNotFound,          ///< 未找到
+        kConnectionError,   ///< 连接错误
+        kLockTimeout,       ///< 锁超时
+        kInternalError      ///< 内部错误
     };
 
-    Code code = OK;         ///< 错误码
+    Code code = kOk;        ///< 错误码
     std::string message;    ///< 错误消息
 
     DiscoveryError() = default;
@@ -104,7 +104,7 @@ struct DiscoveryError {
 
     /// @brief 判断是否成功
     /// @return 满足所检查条件时返回 true，否则返回 false
-    bool is_ok() const { return code == OK; }
+    bool is_ok() const { return code == kOk; }
     /// @brief 判断是否存在错误
     /// @return 存在错误时返回 true，否则返回 false
     explicit operator bool() const { return !is_ok(); }
@@ -199,7 +199,7 @@ public:
     std::expected<void, DiscoveryError> deregister_service(const ServiceEndpoint& endpoint) {
         auto it = m_services.find(endpoint.service_name);
         if (it == m_services.end()) {
-            return std::unexpected(DiscoveryError(DiscoveryError::NOT_FOUND, "Service not found"));
+            return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "Service not found"));
         }
 
         auto& endpoints = it->second;
@@ -209,7 +209,7 @@ public:
             });
 
         if (ep_it == endpoints.end()) {
-            return std::unexpected(DiscoveryError(DiscoveryError::NOT_FOUND, "Instance not found"));
+            return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "Instance not found"));
         }
 
         ServiceEndpoint removed = *ep_it;
@@ -318,7 +318,7 @@ public:
     Task<void> register_service_async(const ServiceEndpoint& endpoint) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::LOCK_TIMEOUT, "Lock timeout");
+            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
             co_return;
         }
 
@@ -345,13 +345,13 @@ public:
     Task<void> deregister_service_async(const ServiceEndpoint& endpoint) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::LOCK_TIMEOUT, "Lock timeout");
+            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
             co_return;
         }
 
         auto it = m_services.find(endpoint.service_name);
         if (it == m_services.end()) {
-            m_last_error = DiscoveryError(DiscoveryError::NOT_FOUND, "Service not found");
+            m_last_error = DiscoveryError(DiscoveryError::kNotFound, "Service not found");
             m_mutex.unlock();
             co_return;
         }
@@ -363,7 +363,7 @@ public:
             });
 
         if (ep_it == endpoints.end()) {
-            m_last_error = DiscoveryError(DiscoveryError::NOT_FOUND, "Instance not found");
+            m_last_error = DiscoveryError(DiscoveryError::kNotFound, "Instance not found");
             m_mutex.unlock();
             co_return;
         }
@@ -392,7 +392,7 @@ public:
     Task<void> discover_service_async(const std::string& service_name) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::LOCK_TIMEOUT, "Lock timeout");
+            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
             m_last_endpoints.clear();
             co_return;
         }
@@ -418,7 +418,7 @@ public:
     Task<void> watch_service_async(const std::string& service_name, ServiceWatchCallback callback) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::LOCK_TIMEOUT, "Lock timeout");
+            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
             co_return;
         }
 
@@ -436,7 +436,7 @@ public:
     Task<void> unwatch_service_async(const std::string& service_name) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::LOCK_TIMEOUT, "Lock timeout");
+            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
             co_return;
         }
 
@@ -504,7 +504,7 @@ public:
 
         auto& endpoints = result.value();
         if (endpoints.empty()) {
-            return std::unexpected(DiscoveryError(DiscoveryError::NOT_FOUND, "No available instance"));
+            return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "No available instance"));
         }
 
         if (!m_selector.has_value() || !same_endpoints(m_selector_endpoints, endpoints)) {
@@ -515,7 +515,7 @@ public:
         auto selected = m_selector->select();
 
         if (!selected) {
-            return std::unexpected(DiscoveryError(DiscoveryError::NOT_FOUND, "No available instance"));
+            return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "No available instance"));
         }
 
         return *selected;

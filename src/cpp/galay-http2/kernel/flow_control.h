@@ -27,9 +27,9 @@ inline constexpr int64_t kH2MaxFlowControlWindow = 0x7fffffff; ///< RFC 允许�
  */
 enum class H2FlowControlError
 {
-    WindowOverflow,    ///< 窗口更新超过 HTTP/2 最大窗口
-    UnknownStream,     ///< 操作的 stream 尚未登记
-    InsufficientWindow ///< 消耗窗口超过当前可用窗口
+    kWindowOverflow,    ///< 窗口更新超过 HTTP/2 最大窗口
+    kUnknownStream,     ///< 操作的 stream 尚未登记
+    kInsufficientWindow ///< 消耗窗口超过当前可用窗口
 };
 
 /**

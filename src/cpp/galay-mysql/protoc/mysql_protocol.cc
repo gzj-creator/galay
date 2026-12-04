@@ -90,7 +90,7 @@ void write_len_enc_string(std::string& buf, std::string_view str)
 
 std::expected<uint64_t, ParseError> read_len_enc_int(const char* data, size_t len, size_t& consumed)
 {
-    if (len < 1) return std::unexpected(ParseError::Incomplete);
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
 
     uint8_t first = static_cast<uint8_t>(data[0]);
     if (first < 0xFB) {
@@ -101,19 +101,19 @@ std::expected<uint64_t, ParseError> read_len_enc_int(const char* data, size_t le
         consumed = 1;
         return static_cast<uint64_t>(0xFB);
     } else if (first == 0xFC) {
-        if (len < 3) return std::unexpected(ParseError::Incomplete);
+        if (len < 3) return std::unexpected(ParseError::kIncomplete);
         consumed = 3;
         return read_uint16(data + 1);
     } else if (first == 0xFD) {
-        if (len < 4) return std::unexpected(ParseError::Incomplete);
+        if (len < 4) return std::unexpected(ParseError::kIncomplete);
         consumed = 4;
         return read_uint24(data + 1);
     } else if (first == 0xFE) {
-        if (len < 9) return std::unexpected(ParseError::Incomplete);
+        if (len < 9) return std::unexpected(ParseError::kIncomplete);
         consumed = 9;
         return read_uint64(data + 1);
     }
-    return std::unexpected(ParseError::InvalidFormat);
+    return std::unexpected(ParseError::kInvalidFormat);
 }
 
 std::expected<std::string, ParseError> read_len_enc_string(const char* data, size_t len, size_t& consumed)
@@ -133,13 +133,13 @@ std::expected<std::string_view, ParseError> read_len_enc_string_view(const char*
 
     uint64_t str_len = int_result.value();
     if (str_len > std::numeric_limits<size_t>::max()) {
-        return std::unexpected(ParseError::BufferOverflow);
+        return std::unexpected(ParseError::kBufferOverflow);
     }
     const size_t str_size = static_cast<size_t>(str_len);
     if (str_size > std::numeric_limits<size_t>::max() - int_consumed) {
-        return std::unexpected(ParseError::BufferOverflow);
+        return std::unexpected(ParseError::kBufferOverflow);
     }
-    if (str_size > len - int_consumed) return std::unexpected(ParseError::Incomplete);
+    if (str_size > len - int_consumed) return std::unexpected(ParseError::kIncomplete);
 
     consumed = int_consumed + str_size;
     return std::string_view(data + int_consumed, str_size);
@@ -148,7 +148,7 @@ std::expected<std::string_view, ParseError> read_len_enc_string_view(const char*
 std::expected<std::string, ParseError> read_null_term_string(const char* data, size_t len, size_t& consumed)
 {
     const char* end = static_cast<const char*>(memchr(data, '\0', len));
-    if (!end) return std::unexpected(ParseError::Incomplete);
+    if (!end) return std::unexpected(ParseError::kIncomplete);
 
     size_t str_len = end - data;
     consumed = str_len + 1; // 包含null终止符
@@ -160,7 +160,7 @@ std::expected<std::string, ParseError> read_null_term_string(const char* data, s
 std::expected<PacketHeader, ParseError> MysqlParser::parse_header(const char* data, size_t len)
 {
     if (len < MYSQL_PACKET_HEADER_SIZE) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     PacketHeader header;
@@ -177,7 +177,7 @@ MysqlParser::extract_packet(const char* data, size_t len, size_t& consumed)
 
     auto& header = header_result.value();
     size_t total = MYSQL_PACKET_HEADER_SIZE + header.length;
-    if (len < total) return std::unexpected(ParseError::Incomplete);
+    if (len < total) return std::unexpected(ParseError::kIncomplete);
 
     consumed = total;
     return PacketView{
@@ -190,7 +190,7 @@ MysqlParser::extract_packet(const char* data, size_t len, size_t& consumed)
 std::expected<HandshakeV10, ParseError>
 MysqlParser::parse_handshake(const char* data, size_t len)
 {
-    if (len < 1) return std::unexpected(ParseError::Incomplete);
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
 
     HandshakeV10 hs;
     size_t pos = 0;
@@ -198,7 +198,7 @@ MysqlParser::parse_handshake(const char* data, size_t len)
     // protocol_version
     hs.protocol_version = static_cast<uint8_t>(data[pos++]);
     if (hs.protocol_version != 10) {
-        return std::unexpected(ParseError::InvalidFormat);
+        return std::unexpected(ParseError::kInvalidFormat);
     }
 
     // server_version (null-terminated)
@@ -209,21 +209,21 @@ MysqlParser::parse_handshake(const char* data, size_t len)
     pos += consumed;
 
     // connection_id (4 bytes)
-    if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
     hs.connection_id = read_uint32(data + pos);
     pos += 4;
 
     // auth_plugin_data_part_1 (8 bytes)
-    if (pos + 8 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
     hs.auth_plugin_data.assign(data + pos, 8);
     pos += 8;
 
     // filler (1 byte, 0x00)
-    if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
     pos += 1;
 
     // capability_flags_lower (2 bytes)
-    if (pos + 2 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.capability_flags = read_uint16(data + pos);
     pos += 2;
 
@@ -236,27 +236,27 @@ MysqlParser::parse_handshake(const char* data, size_t len)
     hs.character_set = static_cast<uint8_t>(data[pos++]);
 
     // status_flags (2 bytes)
-    if (pos + 2 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.status_flags = read_uint16(data + pos);
     pos += 2;
 
     // capability_flags_upper (2 bytes)
-    if (pos + 2 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.capability_flags |= (static_cast<uint32_t>(read_uint16(data + pos)) << 16);
     pos += 2;
 
     // auth_plugin_data_len or 0x00 (1 byte)
-    if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
     uint8_t auth_plugin_data_len = static_cast<uint8_t>(data[pos++]);
 
     // reserved (10 bytes, all 0x00)
-    if (pos + 10 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 10 > len) return std::unexpected(ParseError::kIncomplete);
     pos += 10;
 
     // auth_plugin_data_part_2 (if CLIENT_SECURE_CONNECTION)
     if (hs.capability_flags & CLIENT_SECURE_CONNECTION) {
         size_t part2_len = std::max(13, static_cast<int>(auth_plugin_data_len) - 8);
-        if (pos + part2_len > len) return std::unexpected(ParseError::Incomplete);
+        if (pos + part2_len > len) return std::unexpected(ParseError::kIncomplete);
         // 追加到auth_plugin_data，去掉末尾的null
         size_t actual_len = part2_len;
         if (actual_len > 0 && data[pos + actual_len - 1] == '\0') {
@@ -281,9 +281,9 @@ MysqlParser::parse_handshake(const char* data, size_t len)
 std::expected<AuthSwitchRequest, ParseError>
 MysqlParser::parse_auth_switch_request(const char* data, size_t len)
 {
-    if (len < 2) return std::unexpected(ParseError::Incomplete);
+    if (len < 2) return std::unexpected(ParseError::kIncomplete);
     if (static_cast<uint8_t>(data[0]) != 0xFE) {
-        return std::unexpected(ParseError::InvalidType);
+        return std::unexpected(ParseError::kInvalidType);
     }
 
     size_t consumed = 0;
@@ -320,7 +320,7 @@ ResponseType MysqlParser::identify_response(uint8_t first_byte, uint32_t payload
 std::expected<OkPacket, ParseError>
 MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
 {
-    if (len < 1) return std::unexpected(ParseError::Incomplete);
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
 
     OkPacket ok;
     size_t pos = 1; // 跳过0x00标识字节
@@ -340,7 +340,7 @@ MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
 
     // status_flags + warnings (if CLIENT_PROTOCOL_41)
     if (capabilities & CLIENT_PROTOCOL_41) {
-        if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+        if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
         ok.status_flags = read_uint16(data + pos);
         pos += 2;
         ok.warnings = read_uint16(data + pos);
@@ -358,7 +358,7 @@ MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
 std::expected<ErrPacket, ParseError>
 MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
 {
-    if (len < 3) return std::unexpected(ParseError::Incomplete);
+    if (len < 3) return std::unexpected(ParseError::kIncomplete);
 
     ErrPacket err;
     size_t pos = 1; // 跳过0xFF标识字节
@@ -369,7 +369,7 @@ MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
 
     // sql_state_marker + sql_state (if CLIENT_PROTOCOL_41)
     if (capabilities & CLIENT_PROTOCOL_41) {
-        if (pos + 6 > len) return std::unexpected(ParseError::Incomplete);
+        if (pos + 6 > len) return std::unexpected(ParseError::kIncomplete);
         pos += 1; // '#' marker
         err.sql_state.assign(data + pos, 5);
         pos += 5;
@@ -386,7 +386,7 @@ MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
 std::expected<EofPacket, ParseError>
 MysqlParser::parse_eof(const char* data, size_t len)
 {
-    if (len < 1) return std::unexpected(ParseError::Incomplete);
+    if (len < 1) return std::unexpected(ParseError::kIncomplete);
 
     EofPacket eof;
     size_t pos = 1; // 跳过0xFE标识字节
@@ -445,10 +445,10 @@ MysqlParser::parse_column_definition(const char* data, size_t len)
     pos += consumed;
 
     // fixed-length fields (0x0c length prefix)
-    if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
     pos += 1; // skip length of fixed-length fields (0x0c)
 
-    if (pos + 12 > len) return std::unexpected(ParseError::Incomplete);
+    if (pos + 12 > len) return std::unexpected(ParseError::kIncomplete);
     col.character_set = read_uint16(data + pos); pos += 2;
     col.column_length = read_uint32(data + pos); pos += 4;
     col.column_type = static_cast<uint8_t>(data[pos]); pos += 1;
@@ -467,7 +467,7 @@ MysqlParser::parse_text_row(const char* data, size_t len, size_t column_count)
     size_t pos = 0;
 
     for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) return std::unexpected(ParseError::Incomplete);
+        if (pos >= len) return std::unexpected(ParseError::kIncomplete);
 
         if (static_cast<uint8_t>(data[pos]) == 0xFB) {
             // NULL
@@ -494,7 +494,7 @@ MysqlParser::parse_text_row_view(const char* data, size_t len, size_t column_cou
     size_t pos = 0;
 
     for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) return std::unexpected(ParseError::Incomplete);
+        if (pos >= len) return std::unexpected(ParseError::kIncomplete);
 
         if (static_cast<uint8_t>(data[pos]) == 0xFB) {
             // NULL
@@ -518,10 +518,10 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
     const size_t column_count = fields.size();
     const size_t null_bitmap_len = (column_count + 7 + 2) / 8;
     if (len < 1 + null_bitmap_len) {
-        return std::unexpected(ParseError::Incomplete);
+        return std::unexpected(ParseError::kIncomplete);
     }
     if (static_cast<uint8_t>(data[0]) != 0x00) {
-        return std::unexpected(ParseError::InvalidFormat);
+        return std::unexpected(ParseError::kInvalidFormat);
     }
 
     const auto* null_bitmap = reinterpret_cast<const uint8_t*>(data + 1);
@@ -555,7 +555,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
             break;
 
         case MysqlFieldType::TINY: {
-            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
             const uint8_t raw = static_cast<uint8_t>(data[pos++]);
             if (is_unsigned) {
                 row.emplace_back(std::to_string(static_cast<unsigned int>(raw)));
@@ -567,7 +567,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
 
         case MysqlFieldType::SHORT:
         case MysqlFieldType::YEAR: {
-            if (pos + 2 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
             const uint16_t raw = read_uint16(data + pos);
             pos += 2;
             if (is_unsigned || type == MysqlFieldType::YEAR) {
@@ -580,7 +580,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
 
         case MysqlFieldType::LONG:
         case MysqlFieldType::INT24: {
-            if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
             const uint32_t raw = read_uint32(data + pos);
             pos += 4;
             if (is_unsigned) {
@@ -592,7 +592,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
         }
 
         case MysqlFieldType::LONGLONG: {
-            if (pos + 8 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
             const uint64_t raw = read_uint64(data + pos);
             pos += 8;
             if (is_unsigned) {
@@ -604,7 +604,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
         }
 
         case MysqlFieldType::FLOAT: {
-            if (pos + 4 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
             const uint32_t bits = read_uint32(data + pos);
             pos += 4;
             float val = 0.0f;
@@ -614,7 +614,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
         }
 
         case MysqlFieldType::DOUBLE: {
-            if (pos + 8 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
             const uint64_t bits = read_uint64(data + pos);
             pos += 8;
             double val = 0.0;
@@ -626,9 +626,9 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
         case MysqlFieldType::DATE:
         case MysqlFieldType::DATETIME:
         case MysqlFieldType::TIMESTAMP: {
-            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
             const uint8_t dlen = static_cast<uint8_t>(data[pos++]);
-            if (pos + dlen > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + dlen > len) return std::unexpected(ParseError::kIncomplete);
             char buf[64];
             int n = 0;
             if (dlen == 0) {
@@ -655,7 +655,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
                     n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u", year, month, day);
                 }
             } else {
-                return std::unexpected(ParseError::InvalidFormat);
+                return std::unexpected(ParseError::kInvalidFormat);
             }
             pos += dlen;
             row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
@@ -663,9 +663,9 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
         }
 
         case MysqlFieldType::TIME: {
-            if (pos + 1 > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
             const uint8_t tlen = static_cast<uint8_t>(data[pos++]);
-            if (pos + tlen > len) return std::unexpected(ParseError::Incomplete);
+            if (pos + tlen > len) return std::unexpected(ParseError::kIncomplete);
             char buf[64];
             int n = 0;
             if (tlen == 0) {
@@ -690,7 +690,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
                                       minute, second);
                 }
             } else {
-                return std::unexpected(ParseError::InvalidFormat);
+                return std::unexpected(ParseError::kInvalidFormat);
             }
             pos += tlen;
             row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
@@ -715,7 +715,7 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
 std::expected<StmtPrepareOkPacket, ParseError>
 MysqlParser::parse_stmt_prepare_ok(const char* data, size_t len)
 {
-    if (len < 12) return std::unexpected(ParseError::Incomplete);
+    if (len < 12) return std::unexpected(ParseError::kIncomplete);
 
     StmtPrepareOkPacket pkt;
     size_t pos = 1; // 跳过0x00标识字节

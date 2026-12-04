@@ -62,11 +62,11 @@ enum class AuthRequestKind : uint32_t
 
 enum class ParseError
 {
-    Incomplete,
-    InvalidFormat,
-    InvalidType,
-    InvalidLength,
-    BufferOverflow,
+    kIncomplete,
+    kInvalidFormat,
+    kInvalidType,
+    kInvalidLength,
+    kBufferOverflow,
 };
 
 struct MessageHeader

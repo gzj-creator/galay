@@ -151,7 +151,7 @@ peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch)
     }
     auto message = client.parser().extract_message(bytes.data(), bytes.size());
     if (!message) {
-        if (message.error() == protocol::ParseError::Incomplete) {
+        if (message.error() == protocol::ParseError::kIncomplete) {
             return std::optional<protocol::MessageView>{};
         }
         return std::unexpected(protocol_error("Malformed PostgreSQL message frame"));

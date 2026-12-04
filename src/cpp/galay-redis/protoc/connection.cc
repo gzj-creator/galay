@@ -201,7 +201,7 @@ namespace galay::redis::protocol
                 auto parse_result = m_parser.parse(buffer.data(), buffer.size());
                 if (parse_result) {
                     return std::move(parse_result->second);
-                } else if (parse_result.error() != ParseError::Incomplete) {
+                } else if (parse_result.error() != ParseError::kIncomplete) {
                     return std::unexpected(RedisError(RedisErrorType::kParse,
                         "Failed to parse response"));
                 }

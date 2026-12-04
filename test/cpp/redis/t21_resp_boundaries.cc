@@ -159,16 +159,16 @@ bool test_string_reply_ownership()
 
 bool test_string_parse_errors()
 {
-    if (!expect_fast_parse_error("+QUEUED", ParseError::Incomplete, "simple string missing crlf")) {
+    if (!expect_fast_parse_error("+QUEUED", ParseError::kIncomplete, "simple string missing crlf")) {
         return false;
     }
-    if (!expect_fast_parse_error("$3\r\nab\r\n", ParseError::Incomplete, "bulk string truncated payload")) {
+    if (!expect_fast_parse_error("$3\r\nab\r\n", ParseError::kIncomplete, "bulk string truncated payload")) {
         return false;
     }
-    if (!expect_fast_parse_error("$3\r\nabcxx", ParseError::InvalidFormat, "bulk string invalid trailer")) {
+    if (!expect_fast_parse_error("$3\r\nabcxx", ParseError::kInvalidFormat, "bulk string invalid trailer")) {
         return false;
     }
-    if (!expect_fast_parse_error("$-2\r\n", ParseError::InvalidLength, "bulk string invalid negative length")) {
+    if (!expect_fast_parse_error("$-2\r\n", ParseError::kInvalidLength, "bulk string invalid negative length")) {
         return false;
     }
 
@@ -178,7 +178,7 @@ bool test_string_parse_errors()
         std::cerr << "parseFast null output parsed unexpectedly\n";
         return false;
     }
-    if (parsed.error() != ParseError::InvalidFormat) {
+    if (parsed.error() != ParseError::kInvalidFormat) {
         std::cerr << "parseFast null output returned unexpected error\n";
         return false;
     }
@@ -188,15 +188,15 @@ bool test_string_parse_errors()
 
 bool test_bulk_length_boundaries()
 {
-    if (!expect_parse_error("$5\r\nabc\r\n", ParseError::Incomplete, "bulk len greater than remaining")) {
+    if (!expect_parse_error("$5\r\nabc\r\n", ParseError::kIncomplete, "bulk len greater than remaining")) {
         return false;
     }
     if (!expect_parse_error("$9223372036854775807\r\nx\r\n",
-                          ParseError::InvalidLength,
+                          ParseError::kInvalidLength,
                           "bulk len far above upper bound")) {
         return false;
     }
-    if (!expect_parse_error("$536870913\r\n", ParseError::InvalidLength, "bulk len upper bound")) {
+    if (!expect_parse_error("$536870913\r\n", ParseError::kInvalidLength, "bulk len upper bound")) {
         return false;
     }
     return true;
@@ -204,22 +204,22 @@ bool test_bulk_length_boundaries()
 
 bool test_aggregate_length_boundaries()
 {
-    if (!expect_parse_error("*536870913\r\n", ParseError::InvalidLength, "array len upper bound")) {
+    if (!expect_parse_error("*536870913\r\n", ParseError::kInvalidLength, "array len upper bound")) {
         return false;
     }
-    if (!expect_parse_error("%268435457\r\n", ParseError::InvalidLength, "map len upper bound")) {
+    if (!expect_parse_error("%268435457\r\n", ParseError::kInvalidLength, "map len upper bound")) {
         return false;
     }
-    if (!expect_parse_error("~536870913\r\n", ParseError::InvalidLength, "set len upper bound")) {
+    if (!expect_parse_error("~536870913\r\n", ParseError::kInvalidLength, "set len upper bound")) {
         return false;
     }
-    if (!expect_parse_error("*2\r\n:1\r\n", ParseError::Incomplete, "array len greater than remaining")) {
+    if (!expect_parse_error("*2\r\n:1\r\n", ParseError::kIncomplete, "array len greater than remaining")) {
         return false;
     }
-    if (!expect_parse_error("%1\r\n+key\r\n", ParseError::Incomplete, "map value missing")) {
+    if (!expect_parse_error("%1\r\n+key\r\n", ParseError::kIncomplete, "map value missing")) {
         return false;
     }
-    if (!expect_parse_error("~2\r\n+a\r\n", ParseError::Incomplete, "set len greater than remaining")) {
+    if (!expect_parse_error("~2\r\n+a\r\n", ParseError::kIncomplete, "set len greater than remaining")) {
         return false;
     }
     return true;
@@ -239,10 +239,10 @@ bool test_double_parse_boundaries()
         std::cerr << "double parse returned wrong value\n";
         return false;
     }
-    if (!expect_fast_parse_error(",1.2x\r\n", ParseError::InvalidFormat, "double trailing garbage")) {
+    if (!expect_fast_parse_error(",1.2x\r\n", ParseError::kInvalidFormat, "double trailing garbage")) {
         return false;
     }
-    if (!expect_fast_parse_error(",1e999999\r\n", ParseError::InvalidFormat, "double out of range")) {
+    if (!expect_fast_parse_error(",1e999999\r\n", ParseError::kInvalidFormat, "double out of range")) {
         return false;
     }
 

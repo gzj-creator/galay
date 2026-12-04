@@ -259,14 +259,14 @@ namespace galay::redis::protocol
     std::expected<int64_t, ParseError> RespParser::parse_integer_value(const char* data, size_t length)
     {
         if (length == 0) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         int64_t result = 0;
         const char* begin = data;
         const char* end = data + length;
         auto [ptr, ec] = std::from_chars(begin, end, result);
         if (ec != std::errc() || ptr != end) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         return result;
     }
@@ -286,10 +286,10 @@ namespace galay::redis::protocol
     RespParser::parse_fast(const char* data, size_t length, RedisReply* out)
     {
         if (out == nullptr) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         if (length < 1) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         char type_marker = data[0];
@@ -321,7 +321,7 @@ namespace galay::redis::protocol
             case '!':  // BlobError (RESP3)
                 return parse_bulk_string_fast(data, length, out);
             default:
-                return std::unexpected(ParseError::InvalidType);
+                return std::unexpected(ParseError::kInvalidType);
         }
     }
 
@@ -336,7 +336,7 @@ namespace galay::redis::protocol
 
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         out->assign_string(RespType::SimpleString, data + 1, *crlf_pos - 1);
@@ -348,7 +348,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         out->assign_string(RespType::Error, data + 1, *crlf_pos - 1);
@@ -360,7 +360,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         auto int_result = parse_integer_value(data + 1, *crlf_pos - 1);
@@ -377,7 +377,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
@@ -391,26 +391,26 @@ namespace galay::redis::protocol
             return *crlf_pos + 2;
         }
         if (str_len < 0) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         if (str_len > kMaxRespBulkLength) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
 
         size_t content_start = *crlf_pos + 2;
         const size_t str_size = static_cast<size_t>(str_len);
         if (add_would_overflow(content_start, str_size)) {
-            return std::unexpected(ParseError::BufferOverflow);
+            return std::unexpected(ParseError::kBufferOverflow);
         }
         size_t content_end = content_start + str_size;
         if (add_would_overflow(content_end, 2)) {
-            return std::unexpected(ParseError::BufferOverflow);
+            return std::unexpected(ParseError::kBufferOverflow);
         }
         if (str_size > length - content_start || content_end + 2 > length) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         if (data[content_end] != '\r' || data[content_end + 1] != '\n') {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
 
         out->assign_string(RespType::BulkString, data + content_start, str_size);
@@ -422,7 +422,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
@@ -436,10 +436,10 @@ namespace galay::redis::protocol
             return *crlf_pos + 2;
         }
         if (array_len < 0) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         if (array_len > kMaxRespAggregateLength) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
 
         std::vector<RedisReply> elements;
@@ -448,7 +448,7 @@ namespace galay::redis::protocol
 
         for (int64_t i = 0; i < array_len; ++i) {
             if (offset >= length) {
-                return std::unexpected(ParseError::Incomplete);
+                return std::unexpected(ParseError::kIncomplete);
             }
             RedisReply element;
             auto elem_consumed = parse_fast(data + offset, length - offset, &element);
@@ -468,14 +468,14 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
         // 当前 libc++ 未提供 std::from_chars(double)（重载被删除），故用 strtod 解析；
         // strtod 需要 NUL 结尾缓冲区，这里限制文本长度并拷贝到栈缓冲。
         constexpr size_t kMaxRespDoubleTextLength = 127;
         const size_t double_text_length = *crlf_pos - 1;
         if (double_text_length == 0 || double_text_length > kMaxRespDoubleTextLength) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         std::array<char, kMaxRespDoubleTextLength + 1> number_text{};
         std::memcpy(number_text.data(), data + 1, double_text_length);
@@ -486,7 +486,7 @@ namespace galay::redis::protocol
         const double value = std::strtod(number_text.data(), &parsed_end);
         if (errno == ERANGE ||
             parsed_end != number_text.data() + double_text_length) {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
 
         *out = RedisReply(RespType::Double, value);
@@ -497,7 +497,7 @@ namespace galay::redis::protocol
     RespParser::parse_boolean_fast(const char* data, size_t length, RedisReply* out)
     {
         if (length < 4) {  // #t\r\n or #f\r\n
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         bool value;
@@ -506,10 +506,10 @@ namespace galay::redis::protocol
         } else if (data[1] == 'f') {
             value = false;
         } else {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
         if (data[2] != '\r' || data[3] != '\n') {
-            return std::unexpected(ParseError::InvalidFormat);
+            return std::unexpected(ParseError::kInvalidFormat);
         }
 
         *out = RedisReply(RespType::Boolean, value);
@@ -521,7 +521,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
@@ -531,10 +531,10 @@ namespace galay::redis::protocol
 
         int64_t map_size = *len_result;
         if (map_size < 0) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         if (map_size > kMaxRespMapPairs) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
 
         std::vector<std::pair<RedisReply, RedisReply>> map_data;
@@ -543,7 +543,7 @@ namespace galay::redis::protocol
 
         for (int64_t i = 0; i < map_size; ++i) {
             if (offset >= length) {
-                return std::unexpected(ParseError::Incomplete);
+                return std::unexpected(ParseError::kIncomplete);
             }
             RedisReply key_reply;
             auto key_consumed = parse_fast(data + offset, length - offset, &key_reply);
@@ -553,7 +553,7 @@ namespace galay::redis::protocol
             offset += key_consumed.value();
 
             if (offset >= length) {
-                return std::unexpected(ParseError::Incomplete);
+                return std::unexpected(ParseError::kIncomplete);
             }
             RedisReply value_reply;
             auto value_consumed = parse_fast(data + offset, length - offset, &value_reply);
@@ -573,7 +573,7 @@ namespace galay::redis::protocol
     {
         auto crlf_pos = find_crlf(data, length, 1);
         if (!crlf_pos) {
-            return std::unexpected(ParseError::Incomplete);
+            return std::unexpected(ParseError::kIncomplete);
         }
 
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
@@ -583,10 +583,10 @@ namespace galay::redis::protocol
 
         int64_t set_size = *len_result;
         if (set_size < 0) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
         if (set_size > kMaxRespAggregateLength) {
-            return std::unexpected(ParseError::InvalidLength);
+            return std::unexpected(ParseError::kInvalidLength);
         }
 
         std::vector<RedisReply> set_data;
@@ -595,7 +595,7 @@ namespace galay::redis::protocol
 
         for (int64_t i = 0; i < set_size; ++i) {
             if (offset >= length) {
-                return std::unexpected(ParseError::Incomplete);
+                return std::unexpected(ParseError::kIncomplete);
             }
             RedisReply element;
             auto elem_consumed = parse_fast(data + offset, length - offset, &element);

@@ -570,7 +570,7 @@ std::expected<std::optional<MysqlClient::Packet>, MysqlError> MysqlClient::try_e
     size_t consumed = 0;
     auto packet = m_parser.extract_packet(linear.data(), linear.size(), consumed);
     if (!packet) {
-        if (packet.error() == protocol::ParseError::Incomplete) {
+        if (packet.error() == protocol::ParseError::kIncomplete) {
             return std::optional<Packet>{};
         }
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse MySQL packet"));

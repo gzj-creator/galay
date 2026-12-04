@@ -50,7 +50,7 @@ void test_big_endian_helpers_and_c_string()
 
     consumed = 99;
     auto incomplete = read_c_string("alpha", 5, consumed);
-    require(!incomplete && incomplete.error() == ParseError::Incomplete,
+    require(!incomplete && incomplete.error() == ParseError::kIncomplete,
             "unterminated CString must be incomplete");
     require(consumed == 99, "failed CString parse must not change consumed");
 }
@@ -68,7 +68,7 @@ void test_message_extraction_boundaries()
 
     for (size_t length = 0; length < query.size(); ++length) {
         auto partial = parser.extract_message(query.data(), length);
-        require(!partial && partial.error() == ParseError::Incomplete,
+        require(!partial && partial.error() == ParseError::kIncomplete,
                 "every truncated message prefix must be incomplete");
     }
 
@@ -82,12 +82,12 @@ void test_message_extraction_boundaries()
 
     const std::string invalid_short("Q\0\0\0\3", 5);
     auto invalid = parser.extract_message(invalid_short.data(), invalid_short.size());
-    require(!invalid && invalid.error() == ParseError::InvalidLength,
+    require(!invalid && invalid.error() == ParseError::kInvalidLength,
             "length words smaller than four must be rejected");
 
     const std::string invalid_signed("Q\x80\0\0\0", 5);
     invalid = parser.extract_message(invalid_signed.data(), invalid_signed.size());
-    require(!invalid && invalid.error() == ParseError::InvalidLength,
+    require(!invalid && invalid.error() == ParseError::kInvalidLength,
             "protocol lengths above INT32_MAX must be rejected");
 }
 
@@ -153,7 +153,7 @@ void test_authentication_and_error_parsing()
     std::string unknown_auth;
     write_int32(unknown_auth, 999);
     auto auth = parser.parse_authentication_request(unknown_auth.data(), unknown_auth.size());
-    require(!auth && auth.error() == ParseError::InvalidType,
+    require(!auth && auth.error() == ParseError::kInvalidType,
             "unknown authentication request kinds must fail");
 
     std::string sasl;
@@ -178,7 +178,7 @@ void test_authentication_and_error_parsing()
     missing_list_terminator.append("SCRAM-SHA-256");
     auth = parser.parse_authentication_request(missing_list_terminator.data(),
                                              missing_list_terminator.size());
-    require(!auth && auth.error() == ParseError::Incomplete,
+    require(!auth && auth.error() == ParseError::kIncomplete,
             "unterminated mechanism list must fail");
 
     std::string error;
@@ -198,7 +198,7 @@ void test_authentication_and_error_parsing()
 
     error.pop_back();
     fields = parser.parse_error_response(error.data(), error.size());
-    require(!fields && fields.error() == ParseError::Incomplete,
+    require(!fields && fields.error() == ParseError::kIncomplete,
             "ErrorResponse requires its final zero byte");
 
     std::string duplicate_error;
@@ -206,12 +206,12 @@ void test_authentication_and_error_parsing()
     duplicate_error.push_back('M'); append_c_string(duplicate_error, "second");
     duplicate_error.push_back('\0');
     fields = parser.parse_error_response(duplicate_error.data(), duplicate_error.size());
-    require(!fields && fields.error() == ParseError::InvalidFormat,
+    require(!fields && fields.error() == ParseError::kInvalidFormat,
             "duplicate ErrorResponse fields must fail");
 
     const std::string trailing_error("Mmessage\0\0x", 11);
     fields = parser.parse_error_response(trailing_error.data(), trailing_error.size());
-    require(!fields && fields.error() == ParseError::InvalidFormat,
+    require(!fields && fields.error() == ParseError::kInvalidFormat,
             "ErrorResponse bytes after the final terminator must fail");
 }
 
@@ -244,13 +244,13 @@ void test_rows_and_metadata_parsing()
     std::string invalid_description = description;
     invalid_description.back() = '\2';
     columns = parser.parse_row_description(invalid_description.data(), invalid_description.size());
-    require(!columns && columns.error() == ParseError::InvalidFormat,
+    require(!columns && columns.error() == ParseError::kInvalidFormat,
             "RowDescription must reject unknown format codes");
 
     invalid_description = description;
     invalid_description.push_back('\0');
     columns = parser.parse_row_description(invalid_description.data(), invalid_description.size());
-    require(!columns && columns.error() == ParseError::InvalidLength,
+    require(!columns && columns.error() == ParseError::kInvalidLength,
             "RowDescription trailing bytes must fail");
 
     constexpr std::string_view binary_value("before\0after", 12);
@@ -287,18 +287,18 @@ void test_rows_and_metadata_parsing()
         require(!view && view.error() == error && !owned && owned.error() == error, message);
     };
     for (size_t length = 0; length < data_row.size(); ++length) {
-        require_data_row_error(std::string_view(data_row.data(), length), ParseError::Incomplete,
+        require_data_row_error(std::string_view(data_row.data(), length), ParseError::kIncomplete,
                                "truncated DataRow must be incomplete");
     }
 
     std::string invalid_length;
     write_int16(invalid_length, 1);
     write_int32(invalid_length, std::bit_cast<uint32_t>(int32_t{-2}));
-    require_data_row_error(invalid_length, ParseError::InvalidLength,
+    require_data_row_error(invalid_length, ParseError::kInvalidLength,
                            "negative DataRow lengths other than -1 must fail");
 
     data_row.push_back('\0');
-    require_data_row_error(data_row, ParseError::InvalidLength, "DataRow trailing bytes must fail");
+    require_data_row_error(data_row, ParseError::kInvalidLength, "DataRow trailing bytes must fail");
 
     const std::string empty_row(2, '\0');
     row_view = parser.parse_data_row_view(empty_row.data(), empty_row.size());
@@ -306,7 +306,7 @@ void test_rows_and_metadata_parsing()
     require(row_view && row_view->empty() && row && row->empty(), "zero-column DataRow must parse");
 
     const std::string negative_count(2, '\xff');
-    require_data_row_error(negative_count, ParseError::InvalidLength,
+    require_data_row_error(negative_count, ParseError::kInvalidLength,
                            "negative DataRow column count must fail");
 }
 
@@ -329,7 +329,7 @@ void test_completion_and_session_metadata()
             "ReadyForQuery transaction status mismatch");
     const char invalid_ready = 'X';
     ready_info = parser.parse_ready_for_query(&invalid_ready, 1);
-    require(!ready_info && ready_info.error() == ParseError::InvalidFormat,
+    require(!ready_info && ready_info.error() == ParseError::kInvalidFormat,
             "invalid transaction status must fail");
 
     std::string status;
@@ -341,17 +341,17 @@ void test_completion_and_session_metadata()
 
     const std::string empty_status("\0value\0", 7);
     parameter = parser.parse_parameter_status(empty_status.data(), empty_status.size());
-    require(!parameter && parameter.error() == ParseError::InvalidFormat,
+    require(!parameter && parameter.error() == ParseError::kInvalidFormat,
             "ParameterStatus must reject an empty name");
 
     const std::string truncated_status("name\0value", 10);
     parameter = parser.parse_parameter_status(truncated_status.data(), truncated_status.size());
-    require(!parameter && parameter.error() == ParseError::Incomplete,
+    require(!parameter && parameter.error() == ParseError::kIncomplete,
             "ParameterStatus must reject an unterminated value");
 
     const std::string trailing_status("name\0value\0x", 12);
     parameter = parser.parse_parameter_status(trailing_status.data(), trailing_status.size());
-    require(!parameter && parameter.error() == ParseError::InvalidFormat,
+    require(!parameter && parameter.error() == ParseError::kInvalidFormat,
             "ParameterStatus trailing bytes must fail");
 
     std::string key_data;
@@ -362,11 +362,11 @@ void test_completion_and_session_metadata()
                 backend->secret_key == 0xa0b0c0d0,
             "BackendKeyData parse mismatch");
     backend = parser.parse_backend_key_data(key_data.data(), key_data.size() - 1);
-    require(!backend && backend.error() == ParseError::Incomplete,
+    require(!backend && backend.error() == ParseError::kIncomplete,
             "truncated BackendKeyData must be incomplete");
     key_data.push_back('\0');
     backend = parser.parse_backend_key_data(key_data.data(), key_data.size());
-    require(!backend && backend.error() == ParseError::InvalidLength,
+    require(!backend && backend.error() == ParseError::kInvalidLength,
             "BackendKeyData trailing bytes must fail");
 }
 
@@ -529,12 +529,12 @@ void test_extended_query_wire_vectors_and_boundaries()
     write_int32(malformed_parameter_description, 23);
     auto truncated = parser.parse_parameter_description(malformed_parameter_description.data(),
                                                       malformed_parameter_description.size());
-    require(!truncated && truncated.error() == ParseError::Incomplete,
+    require(!truncated && truncated.error() == ParseError::kIncomplete,
             "truncated ParameterDescription must be incomplete");
     malformed_parameter_description.append(5, '\0');
     auto oversized = parser.parse_parameter_description(malformed_parameter_description.data(),
                                                       malformed_parameter_description.size());
-    require(!oversized && oversized.error() == ParseError::InvalidLength,
+    require(!oversized && oversized.error() == ParseError::kInvalidLength,
             "ParameterDescription trailing bytes must fail");
 
     require(parser.parse_close_complete(nullptr, 0).has_value(),

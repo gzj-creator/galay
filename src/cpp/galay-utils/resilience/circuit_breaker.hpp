@@ -28,12 +28,12 @@ namespace galay::utils {
 enum class CircuitState : int { Closed = 0, Open = 1, HalfOpen = 2 };
 
 /// 熔断器自身产生的错误类型
-enum class CircuitBreakerError { Open };
+enum class CircuitBreakerError { kOpen };
 
 /**
  * @brief 熔断器执行接口接受的 expected-like 结果类型
  * @details 结果类型需要提供 value_type、error_type 和 has_value()，可直接适配
- *          std::expected<T, E>。execute() 在熔断打开时会构造 CircuitBreakerError::Open，
+ *          std::expected<T, E>。execute() 在熔断打开时会构造 CircuitBreakerError::kOpen，
  *          因此其 error_type 还需要能从 CircuitBreakerError 构造。
  */
 template<typename T>
@@ -239,7 +239,7 @@ public:
      * @tparam F 无参可调用对象类型，返回值需要满足 CircuitBreakerExpected，
      *           且 error_type 可从 CircuitBreakerError 构造
      * @param f 待执行的函数；熔断器允许请求时才会调用
-     * @return 函数返回的结果；熔断打开时返回包含 CircuitBreakerError::Open 的失败结果
+     * @return 函数返回的结果；熔断打开时返回包含 CircuitBreakerError::kOpen 的失败结果
      * @details 不捕获异常，也不通过异常判断失败。返回结果 has_value() 为 true 时记录成功，
      *          否则记录失败并原样返回失败结果。error_type 需可从 CircuitBreakerError 构造。
      */
@@ -359,7 +359,7 @@ private:
     template<detail::CircuitBreakerOpenExpected Result>
     static Result make_open_result() {
         using Error = typename std::remove_cvref_t<Result>::error_type;
-        return std::unexpected<Error>{Error{CircuitBreakerError::Open}};
+        return std::unexpected<Error>{Error{CircuitBreakerError::kOpen}};
     }
 
     static CircuitBreakerConfig normalize_config(CircuitBreakerConfig config) {
