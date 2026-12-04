@@ -356,13 +356,13 @@ public:
 };
 
 /**
- * @brief iovec 游标，用于跟踪 writev 的发送进度
- * @details 管理 iovec 数组的发送状态，支持按字节推进游标，
- *          实现 writev 的部分写入后继续发送。
+ * @brief iovec 游标，用于跟踪 writev 的发送进度（内置 4 段栈上 SBO，常见 1–4 段零堆分配）
  */
 class IoVecCursor {
 public:
-    IoVecCursor() = default;
+    static constexpr size_t kInlineCapacity = 4;
+
+    IoVecCursor() noexcept = default;
 
     explicit IoVecCursor(const std::vector<struct iovec>& iovecs) {
         reset(iovecs);
@@ -373,22 +373,31 @@ public:
     }
 
     void reset(const std::vector<struct iovec>& iovecs) {
-        m_iovecs = iovecs;
-        normalize();
+        clear();
+        reserve(iovecs.size());
+        for (const auto& seg : iovecs) {
+            append(seg);
+        }
     }
 
     void reset(std::vector<struct iovec>&& iovecs) {
-        m_iovecs = std::move(iovecs);
-        normalize();
+        if (iovecs.size() <= kInlineCapacity) {
+            clear();
+            for (const auto& seg : iovecs) {
+                append(seg);
+            }
+            return;
+        }
+        m_using_overflow = true;
+        m_overflow = std::move(iovecs);
+        normalize_overflow();
     }
 
     template<size_t N>
     void reset(const std::array<struct iovec, N>& iovecs, size_t count) {
-        m_iovecs.clear();
-        m_index = 0;
-        m_remaining_bytes = 0;
+        clear();
         const size_t bounded = std::min(count, N);
-        m_iovecs.reserve(bounded);
+        reserve(bounded);
         for (size_t i = 0; i < bounded; ++i) {
             append(iovecs[i]);
         }
@@ -398,18 +407,19 @@ public:
         if (empty()) {
             return nullptr;
         }
-        return m_iovecs.data() + m_index;
+        return raw_data() + m_index;
     }
 
     [[nodiscard]] struct iovec* data() noexcept {
         if (empty()) {
             return nullptr;
         }
-        return m_iovecs.data() + m_index;
+        return raw_data() + m_index;
     }
 
     [[nodiscard]] size_t count() const noexcept {
-        return m_index >= m_iovecs.size() ? 0 : (m_iovecs.size() - m_index);
+        const size_t total = total_size();
+        return m_index >= total ? 0 : (total - m_index);
     }
 
     [[nodiscard]] bool empty() const noexcept {
@@ -421,24 +431,43 @@ public:
     }
 
     void clear() noexcept {
-        m_iovecs.clear();
+        if (m_using_overflow) {
+            m_overflow.clear();
+            m_using_overflow = false;
+        }
+        m_inline_size = 0;
         m_index = 0;
         m_remaining_bytes = 0;
     }
 
     void reserve(size_t capacity) {
-        m_iovecs.reserve(capacity);
+        if (capacity <= kInlineCapacity && !m_using_overflow) {
+            return;
+        }
+        promote_to_overflow(capacity);
     }
 
     void append(const struct iovec& seg) {
         if (seg.iov_len == 0) {
             return;
         }
-        if (m_index >= m_iovecs.size()) {
-            m_iovecs.clear();
+        if (m_index >= total_size()) {
+            m_inline_size = 0;
+            if (m_using_overflow) {
+                m_overflow.clear();
+                m_using_overflow = false;
+            }
             m_index = 0;
         }
-        m_iovecs.push_back(seg);
+        if (!m_using_overflow) {
+            if (m_inline_size < kInlineCapacity) {
+                m_inline[m_inline_size++] = seg;
+                m_remaining_bytes += seg.iov_len;
+                return;
+            }
+            promote_to_overflow(kInlineCapacity * 2);
+        }
+        m_overflow.push_back(seg);
         m_remaining_bytes += seg.iov_len;
     }
 
@@ -449,9 +478,11 @@ public:
 
         size_t to_advance = std::min(bytes, m_remaining_bytes);
         size_t remaining = to_advance;
+        struct iovec* buf = raw_data();
+        const size_t total = total_size();
 
-        while (remaining > 0 && m_index < m_iovecs.size()) {
-            auto& seg = m_iovecs[m_index];
+        while (remaining > 0 && m_index < total) {
+            auto& seg = buf[m_index];
             if (remaining < seg.iov_len) {
                 seg.iov_base = static_cast<char*>(seg.iov_base) + remaining;
                 seg.iov_len -= remaining;
@@ -468,9 +499,8 @@ public:
         m_remaining_bytes -= advanced;
         skip_leading_empty();
 
-        if (m_index >= m_iovecs.size()) {
-            m_iovecs.clear();
-            m_index = 0;
+        if (m_index >= total_size()) {
+            clear();
         }
 
         return advanced;
@@ -481,39 +511,72 @@ public:
         if (empty()) {
             return;
         }
-        out.insert(out.end(), m_iovecs.begin() + static_cast<std::ptrdiff_t>(m_index), m_iovecs.end());
+        const struct iovec* start = data();
+        out.assign(start, start + count());
     }
 
 private:
-    void normalize() {
+    [[nodiscard]] size_t total_size() const noexcept {
+        return m_using_overflow ? m_overflow.size() : m_inline_size;
+    }
+
+    [[nodiscard]] const struct iovec* raw_data() const noexcept {
+        return m_using_overflow ? m_overflow.data() : m_inline.data();
+    }
+
+    [[nodiscard]] struct iovec* raw_data() noexcept {
+        return m_using_overflow ? m_overflow.data() : m_inline.data();
+    }
+
+    void promote_to_overflow(size_t capacity) {
+        if (m_using_overflow) {
+            m_overflow.reserve(capacity);
+            return;
+        }
+        m_overflow.clear();
+        m_overflow.reserve(std::max(capacity, m_inline_size));
+        for (size_t i = m_index; i < m_inline_size; ++i) {
+            if (m_inline[i].iov_len > 0) {
+                m_overflow.push_back(m_inline[i]);
+            }
+        }
+        m_inline_size = 0;
+        m_index = 0;
+        m_using_overflow = true;
+    }
+
+    void normalize_overflow() noexcept {
         size_t write_index = 0;
         m_remaining_bytes = 0;
-
-        for (size_t read_index = 0; read_index < m_iovecs.size(); ++read_index) {
-            const auto& seg = m_iovecs[read_index];
+        for (size_t read_index = 0; read_index < m_overflow.size(); ++read_index) {
+            const auto& seg = m_overflow[read_index];
             if (seg.iov_len == 0) {
                 continue;
             }
             if (write_index != read_index) {
-                m_iovecs[write_index] = seg;
+                m_overflow[write_index] = seg;
             }
             m_remaining_bytes += seg.iov_len;
             ++write_index;
         }
-
-        m_iovecs.resize(write_index);
+        m_overflow.resize(write_index);
         m_index = 0;
     }
 
-    void skip_leading_empty() {
-        while (m_index < m_iovecs.size() && m_iovecs[m_index].iov_len == 0) {
+    void skip_leading_empty() noexcept {
+        const struct iovec* buf = raw_data();
+        const size_t total = total_size();
+        while (m_index < total && buf[m_index].iov_len == 0) {
             ++m_index;
         }
     }
 
-    std::vector<struct iovec> m_iovecs;
+    std::array<struct iovec, kInlineCapacity> m_inline{};
+    std::vector<struct iovec> m_overflow{};
+    size_t m_inline_size = 0;
     size_t m_index = 0;
     size_t m_remaining_bytes = 0;
+    bool m_using_overflow = false;
 };
 
 using IoVecWriteState = IoVecCursor;

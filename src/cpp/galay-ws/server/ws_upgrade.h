@@ -9,8 +9,11 @@
 #include "../../galay-http/protoc/http_request.h"
 #include "../../galay-http/protoc/http_response.h"
 #include "../../galay-http/builder/http_builder.h"
-#include <string>
+#include <functional>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 
 namespace galay::websocket
 {
@@ -34,18 +37,16 @@ struct WsUpgradeResult
 class WsUpgrade
 {
 public:
+    using SubprotocolSelector = std::function<std::string(std::span<const std::string_view>)>;
+
     /**
      * @brief 验证并处理 WebSocket 升级请求
      * @param request HTTP 请求
+     * @param selector 可选的子协议协商回调；传入空回调时若客户端请求多个逗号分隔子协议则按 RFC 6455 仅选取首个非空项
      * @return WsUpgradeResult 升级结果
-     *
-     * @details 验证以下内容：
-     * - Connection: Upgrade
-     * - Upgrade: websocket
-     * - Sec-WebSocket-Version: 13
-     * - Sec-WebSocket-Key 存在
      */
-    static WsUpgradeResult handle_upgrade(HttpRequest& request);
+    static WsUpgradeResult handle_upgrade(HttpRequest& request,
+                                         const SubprotocolSelector& selector = {});
 
     /**
      * @brief 生成 Sec-WebSocket-Accept 值

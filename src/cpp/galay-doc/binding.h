@@ -241,6 +241,15 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                             error_ = binding_detail::invalid("path parameters cannot be optional");
                             return;
                         }
+                        std::optional<ApiError> omitted_default_error;
+                        if constexpr (reflect::is_optional_v<Value> && std::is_default_constructible_v<Input>) {
+                            const Input default_probe{};
+                            if (auto checked = binding_detail::validate_member(
+                                    descriptor, descriptor.get(default_probe), true);
+                                !checked) {
+                                omitted_default_error = std::move(checked.error());
+                            }
+                        }
                         members_.push_back(MemberBinding{
                             source, name, field_name,
                             [descriptor, source, name, field_name]() -> ApiResult<Parameter> {
@@ -251,10 +260,14 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                                 return Parameter{source, name, field_name, schema->description,
                                     source == ParameterSource::path || !reflect::is_optional_v<Value>, std::move(*schema)};
                             },
-                            [descriptor, name](Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
+                            [descriptor, name, omitted_default_error = std::move(omitted_default_error)](
+                                Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
                                 if (!text) {
                                     if constexpr (reflect::is_optional_v<Value>) {
-                                        return binding_detail::validate_member(descriptor, descriptor.get(input), true);
+                                        if (omitted_default_error) {
+                                            return std::unexpected(*omitted_default_error);
+                                        }
+                                        return {};
                                     }
                                     return std::unexpected(binding_detail::bad_request("missing parameter '" + name + "'"));
                                 }
@@ -333,9 +346,35 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
             }
         }
 
+        std::vector<std::pair<std::string, ApiError>> body_default_errors;
+        if constexpr (reflect::StaticReflectable<Input>) {
+            if (plan.body_schema.has_value()) {
+                const Input default_probe{};
+                reflect::for_each_field(default_probe, [&](const auto& descriptor, const auto& object) {
+                    using Value = std::remove_cvref_t<decltype(descriptor.get(object))>;
+                    if constexpr (reflect::is_optional_v<Value>) {
+                        const bool is_body_field = std::none_of(
+                            members_.begin(), members_.end(), [&descriptor](const auto& member) {
+                                return member.field_name == descriptor.name;
+                            });
+                        if (is_body_field) {
+                            if (auto checked = binding_detail::validate_member(
+                                    descriptor, descriptor.get(object), true);
+                                !checked) {
+                                body_default_errors.emplace_back(
+                                    std::string(descriptor.name), std::move(checked.error()));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+
         auto runtime_members = members_;
         for (auto& member : runtime_members) member.describe = {};
-        plan.decode = [members = std::move(runtime_members), has_body = plan.body_schema.has_value(),
+        plan.decode = [members = std::move(runtime_members),
+                       body_default_errors = std::move(body_default_errors),
+                       has_body = plan.body_schema.has_value(),
                        required = plan.body_required](http::HttpRequest& request) -> ApiResult<Input> {
             Input input{};
             if constexpr (reflect::StaticReflectable<Input>) {
@@ -383,16 +422,11 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                     if (auto decoded = json::decode_fields_into(*body, input, selected, options); !decoded) {
                         return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
                     }
-                    ApiResult<void> defaults;
-                    reflect::for_each_field(input, [&](const auto& descriptor, const auto& object) {
-                        using Value = std::remove_cvref_t<decltype(descriptor.get(object))>;
-                        if constexpr (reflect::is_optional_v<Value>) {
-                            if (defaults && selected(descriptor) && !body->contains(descriptor.name)) {
-                                defaults = binding_detail::validate_member(descriptor, descriptor.get(object), true);
-                            }
+                    for (const auto& [field_name, err] : body_default_errors) {
+                        if (!body->contains(field_name)) {
+                            return std::unexpected(err);
                         }
-                    });
-                    if (!defaults) return std::unexpected(std::move(defaults.error()));
+                    }
                 }
                 if (auto checked = binding_detail::stable_descriptors(input); !checked) {
                     return std::unexpected(std::move(checked.error()));

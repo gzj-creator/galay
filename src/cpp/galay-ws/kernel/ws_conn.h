@@ -91,7 +91,8 @@ struct WsEchoMachine {
                   WsWriterSetting writer_setting,
                   std::string& message,
                   WsOpcode& opcode,
-                  bool preserve_message = true)
+                  bool preserve_message = true,
+                  bool loop_until_close = false)
         : m_conn(conn)
         , m_reader_setting(reader_setting)
         , m_read_state(conn->m_ring_buffer,
@@ -104,7 +105,8 @@ struct WsEchoMachine {
         , m_writer(resolve_writer_setting(conn, writer_setting), conn->m_socket)
         , m_message(&message)
         , m_opcode(&opcode)
-        , m_preserve_message(preserve_message) {}
+        , m_preserve_message(preserve_message)
+        , m_loop_until_close(loop_until_close) {}
 
 private:
     WsEchoMachine(const WsEchoMachine&) = delete;
@@ -158,7 +160,11 @@ public:
                 (m_direct_send.use_cursor() && m_direct_send.cursor.empty())) {
                 m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                 m_direct_send.reset();
-                m_result = true;
+                if (m_loop_until_close) {
+                    finish_loop_message();
+                } else {
+                    m_result = true;
+                }
             }
             return;
         }
@@ -174,7 +180,11 @@ public:
         }
 
         if (m_writer.get_remaining_bytes() == 0) {
-            m_result = true;
+            if (m_loop_until_close && !m_close_after_send) {
+                finish_loop_message();
+            } else {
+                m_result = true;
+            }
             return;
         }
 
@@ -238,6 +248,22 @@ private:
             return advance_write();
         }
 
+        if (m_loop_until_close) {
+            if (*m_opcode == WsOpcode::Ping) {
+                m_writer.prepare_send_frame(WsFrameParser::create_pong_frame(*m_message));
+                m_stage = Stage::kWrite;
+                return advance_write();
+            }
+            if (*m_opcode == WsOpcode::Close) {
+                m_writer.prepare_send_frame(WsFrameParser::create_close_frame(WsCloseCode::Normal));
+                m_close_after_send = true;
+                m_stage = Stage::kWrite;
+                return advance_write();
+            }
+            finish_loop_message();
+            return advance_read();
+        }
+
         ++m_conn->m_echo_counters.composite_fallbacks;
         m_result = true;
         return MachineAction<result_type>::complete(true);
@@ -249,6 +275,10 @@ private:
                 if (m_direct_send.sent_bytes >= m_direct_send.total_bytes) {
                     m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                     m_direct_send.reset();
+                    if (m_loop_until_close) {
+                        finish_loop_message();
+                        return advance_read();
+                    }
                     m_result = true;
                     return MachineAction<result_type>::complete(true);
                 }
@@ -263,6 +293,10 @@ private:
             if (m_direct_send.cursor.empty()) {
                 m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                 m_direct_send.reset();
+                if (m_loop_until_close) {
+                    finish_loop_message();
+                    return advance_read();
+                }
                 m_result = true;
                 return MachineAction<result_type>::complete(true);
             }
@@ -273,6 +307,10 @@ private:
         }
 
         if (m_writer.get_remaining_bytes() == 0) {
+            if (m_loop_until_close && !m_close_after_send) {
+                finish_loop_message();
+                return advance_read();
+            }
             m_result = true;
             return MachineAction<result_type>::complete(true);
         }
@@ -350,6 +388,13 @@ private:
         return true;
     }
 
+    void finish_loop_message() {
+        m_close_after_send = false;
+        m_writer.reset_pending_state();
+        m_stage = Stage::kRead;
+        m_read_state.reset_for_next_message();
+    }
+
     WsConnImpl<SocketType>* m_conn;
     WsReaderSetting m_reader_setting;
     WsMessageReadState m_read_state;
@@ -357,6 +402,8 @@ private:
     std::string* m_message;
     WsOpcode* m_opcode;
     bool m_preserve_message = true;
+    bool m_loop_until_close = false;
+    bool m_close_after_send = false;
     DirectSendState m_direct_send;
     struct iovec m_direct_iovec{};
     Stage m_stage = Stage::kRead;
@@ -1217,17 +1264,20 @@ public:
         }
     }
 
-#ifdef GALAY_SSL_FEATURE_ENABLED
     auto echo_loop_consume(const WsReaderSetting& reader_setting = WsReaderSetting(),
                          WsWriterSetting writer_setting = WsWriterSetting::by_server()) {
         ++m_echo_counters.composite_awaitables_started;
         using ResultType = std::expected<bool, WsError>;
         if constexpr (is_ssl_socket_v<SocketType>) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
             return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
                        &m_socket,
                        detail::WsSslEchoLoopMachine<SocketType>(this, reader_setting, writer_setting))
                 .build();
+#else
+            static_assert(!sizeof(SocketType), "SSL support is disabled");
+#endif
         } else {
             return AwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
@@ -1237,11 +1287,11 @@ public:
                            writer_setting,
                            m_loop_message_scratch,
                            m_loop_opcode_scratch,
-                           false))
+                           false,
+                           true))
                 .build();
         }
     }
-#endif
 
     /**
      * @brief 是否为服务器端连接

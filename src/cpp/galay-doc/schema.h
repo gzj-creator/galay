@@ -152,6 +152,24 @@ bool same_fields(const Static& stable, const Runtime& current) {
     }
 }
 
+template<class T, class... Seen>
+constexpr bool needs_instance_contract_walk() {
+    using U = std::remove_cvref_t<T>;
+    if constexpr ((std::same_as<U, Seen> || ...) || sizeof...(Seen) >= 128) {
+        return false;
+    } else if constexpr (reflect::is_optional_v<U>) {
+        return needs_instance_contract_walk<typename reflect::is_optional<U>::value_type, Seen..., U>();
+    } else if constexpr (Sequence<U>::value) {
+        return needs_instance_contract_walk<typename Sequence<U>::element, Seen..., U>();
+    } else if constexpr (StringMap<U>::value) {
+        return needs_instance_contract_walk<typename StringMap<U>::mapped, Seen..., U>();
+    } else if constexpr (reflect::StaticReflectable<U>) {
+        return true;
+    } else {
+        return false;
+    }
+}
+
 // 这里只检查描述符是否稳定，不检查业务值或 codec，也不会构造 Schema。
 template<class T, class... Seen>
 ApiResult<void> contract(const T* value) {
@@ -166,7 +184,7 @@ ApiResult<void> contract(const T* value) {
     } else if constexpr (Sequence<U>::value) {
         using Member = typename Sequence<U>::element;
         if (auto checked = contract<Member, Seen..., U>(nullptr); !checked) return checked;
-        if constexpr (!std::same_as<Member, bool>) {
+        if constexpr (!std::same_as<Member, bool> && needs_instance_contract_walk<Member, Seen..., U>()) {
             if (value) for (const auto& item : *value) {
                 if (auto checked = contract<Member, Seen..., U>(std::addressof(item)); !checked) return checked;
             }
@@ -174,8 +192,10 @@ ApiResult<void> contract(const T* value) {
     } else if constexpr (StringMap<U>::value) {
         using Member = typename StringMap<U>::mapped;
         if (auto checked = contract<Member, Seen..., U>(nullptr); !checked) return checked;
-        if (value) for (const auto& entry : *value) {
-            if (auto checked = contract<Member, Seen..., U>(std::addressof(entry.second)); !checked) return checked;
+        if constexpr (needs_instance_contract_walk<Member, Seen..., U>()) {
+            if (value) for (const auto& entry : *value) {
+                if (auto checked = contract<Member, Seen..., U>(std::addressof(entry.second)); !checked) return checked;
+            }
         }
     } else if constexpr (reflect::StaticReflectable<U>) {
         if constexpr (std::is_default_constructible_v<U>) {

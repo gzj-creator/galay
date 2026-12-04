@@ -14,17 +14,25 @@ HttpClientTransport::HttpClientTransport(kernel::Runtime& runtime, McpHttpClient
 }
 
 HttpClientTransport::ConnectAwaitable HttpClientTransport::connect() {
+    m_session.reset();
+    m_defaultHeaders.clear();
+    m_connected = false;
     return m_httpClient->connect(m_serverUrl);
 }
 
 HttpClientTransport::ConnectAwaitable HttpClientTransport::connect(std::string url) {
     m_serverUrl = std::move(url);
+    m_session.reset();
+    m_defaultHeaders.clear();
+    m_connected = false;
     return m_httpClient->connect(m_serverUrl);
 }
 
 HttpClientTransport::CloseAwaitable HttpClientTransport::disconnect_async() {
     m_initialized = false;
     m_connected = false;
+    m_session.reset();
+    m_defaultHeaders.clear();
     return m_httpClient->close();
 }
 
@@ -233,6 +241,8 @@ galay::kernel::Task<void> HttpClientTransport::send_request(std::string_view met
     std::string requestBody = protocol::make_json_rpc_request_body(requestId, method, params_view);
 
     if (!m_connected.load()) {
+        m_session.reset();
+        m_defaultHeaders.clear();
         auto connectResult = co_await m_httpClient->connect(m_serverUrl);
         if (!connectResult) {
             MCP_LOG_ERROR("[http_client]", "connect failed url={} error={}",
@@ -246,32 +256,37 @@ galay::kernel::Task<void> HttpClientTransport::send_request(std::string_view met
         m_connected = true;
     }
 
-    auto sessionResult = m_httpClient->get_session();
-    if (!sessionResult) {
-        m_connected = false;
-        MCP_LOG_ERROR("[http_client]", "session create failed method={} id={} error={}",
-                      method,
-                      requestId,
-                      sessionResult.error().message());
-        result = std::unexpected(McpError::connection_error(
-            std::string(sessionResult.error().message())));
-        co_return;
+    if (!m_session) {
+        auto sessionResult = m_httpClient->get_session();
+        if (!sessionResult) {
+            m_connected = false;
+            MCP_LOG_ERROR("[http_client]", "session create failed method={} id={} error={}",
+                          method,
+                          requestId,
+                          sessionResult.error().message());
+            result = std::unexpected(McpError::connection_error(
+                std::string(sessionResult.error().message())));
+            co_return;
+        }
+        m_session = std::move(sessionResult.value());
+        m_defaultHeaders = {
+            {"Host", m_httpClient->url().host + ":" + std::to_string(m_httpClient->url().port)},
+            {"Content-Type", "application/json"}
+        };
     }
 
-    auto awaitable = sessionResult.value()->post(
+    auto awaitable = m_session->post(
         m_httpClient->url().path,
         requestBody,
         "application/json",
-        {
-            {"Host", m_httpClient->url().host + ":" + std::to_string(m_httpClient->url().port)},
-            {"Content-Type", "application/json"}
-        }
+        m_defaultHeaders
     );
 
     while (true) {
         auto httpResult = co_await awaitable;
         if (!httpResult) {
             m_connected = false;
+            m_session.reset();
             MCP_LOG_ERROR("[http_client]", "request failed method={} id={} error={}",
                           method,
                           requestId,
@@ -288,6 +303,7 @@ galay::kernel::Task<void> HttpClientTransport::send_request(std::string_view met
         auto response = std::move(httpResult.value().value());
         if (response.header().is_connection_close() || !response.header().is_keep_alive()) {
             m_connected = false;
+            m_session.reset();
         }
 
         if (response.header().code() != http::HttpStatusCode::OK_200) {

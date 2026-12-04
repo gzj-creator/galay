@@ -1,5 +1,6 @@
 #include "ws_helper.h"
 
+#include <cstring>
 #include <random>
 
 namespace galay::websocket
@@ -9,12 +10,9 @@ namespace {
 
 void fill_masking_key(uint8_t masking_key[4])
 {
-    thread_local static std::random_device rd;
-    thread_local static std::mt19937 gen(rd());
-    std::uniform_int_distribution<> dis(0, 255);
-    for (int i = 0; i < 4; ++i) {
-        masking_key[i] = static_cast<uint8_t>(dis(gen));
-    }
+    thread_local static std::mt19937 gen{std::random_device{}()};
+    const uint32_t word = gen();
+    std::memcpy(masking_key, &word, 4);
 }
 
 } // namespace

@@ -4,11 +4,14 @@
  */
 
 #include "ws_upgrade.h"
+#include "../../galay-utils/crypto/sha1.hpp"
 #include "../../galay-utils/encoding/base64.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 namespace galay::websocket
 {
@@ -55,106 +58,44 @@ bool is_web_socket_key16_byte_base64(std::string_view key)
     return true;
 }
 
-} // namespace
-
-static void sha1(const unsigned char* data, size_t length, unsigned char* hash)
+std::vector<std::string_view> split_subprotocol_tokens(std::string_view raw)
 {
-    // 初始化哈希值
-    uint32_t h0 = 0x67452301;
-    uint32_t h1 = 0xEFCDAB89;
-    uint32_t h2 = 0x98BADCFE;
-    uint32_t h3 = 0x10325476;
-    uint32_t h4 = 0xC3D2E1F0;
-
-    // 预处理消息
-    size_t ml = length * 8;
-    size_t padded_length = ((length + 8) / 64 + 1) * 64;
-    unsigned char* padded = new unsigned char[padded_length]();
-    std::memcpy(padded, data, length);
-    padded[length] = 0x80;
-
-    // 添加长度（大端序）
-    for (int i = 0; i < 8; i++) {
-        padded[padded_length - 1 - i] = (ml >> (i * 8)) & 0xFF;
-    }
-
-    // 处理每个 512 位块
-    for (size_t chunk = 0; chunk < padded_length; chunk += 64) {
-        uint32_t w[80];
-
-        // 将块分成 16 个 32 位大端字
-        for (int i = 0; i < 16; i++) {
-            w[i] = (padded[chunk + i * 4] << 24) |
-                   (padded[chunk + i * 4 + 1] << 16) |
-                   (padded[chunk + i * 4 + 2] << 8) |
-                   (padded[chunk + i * 4 + 3]);
+    std::vector<std::string_view> tokens;
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t comma = raw.find(',', pos);
+        const size_t end = (comma == std::string_view::npos) ? raw.size() : comma;
+        const std::string_view token = trim_ascii(raw.substr(pos, end - pos));
+        if (!token.empty()) {
+            tokens.push_back(token);
         }
-
-        // 扩展到 80 个字
-        for (int i = 16; i < 80; i++) {
-            uint32_t temp = w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16];
-            w[i] = (temp << 1) | (temp >> 31);
+        if (comma == std::string_view::npos) {
+            break;
         }
-
-        uint32_t a = h0, b = h1, c = h2, d = h3, e = h4;
-
-        // 主循环
-        for (int i = 0; i < 80; i++) {
-            uint32_t f, k;
-            if (i < 20) {
-                f = (b & c) | ((~b) & d);
-                k = 0x5A827999;
-            } else if (i < 40) {
-                f = b ^ c ^ d;
-                k = 0x6ED9EBA1;
-            } else if (i < 60) {
-                f = (b & c) | (b & d) | (c & d);
-                k = 0x8F1BBCDC;
-            } else {
-                f = b ^ c ^ d;
-                k = 0xCA62C1D6;
-            }
-
-            uint32_t temp = ((a << 5) | (a >> 27)) + f + e + k + w[i];
-            e = d;
-            d = c;
-            c = (b << 30) | (b >> 2);
-            b = a;
-            a = temp;
-        }
-
-        h0 += a;
-        h1 += b;
-        h2 += c;
-        h3 += d;
-        h4 += e;
+        pos = comma + 1;
     }
-
-    delete[] padded;
-
-    // 输出哈希值（大端序）
-    for (int i = 0; i < 4; i++) {
-        hash[i] = (h0 >> (24 - i * 8)) & 0xFF;
-        hash[i + 4] = (h1 >> (24 - i * 8)) & 0xFF;
-        hash[i + 8] = (h2 >> (24 - i * 8)) & 0xFF;
-        hash[i + 12] = (h3 >> (24 - i * 8)) & 0xFF;
-        hash[i + 16] = (h4 >> (24 - i * 8)) & 0xFF;
-    }
+    return tokens;
 }
+
+} // namespace
 
 std::string WsUpgrade::generate_accept_key(const std::string& key)
 {
-    // 1. 拼接 key 和魔术字符串
-    std::string combined = key + WEBSOCKET_MAGIC_STRING;
-
-    // 2. 计算 SHA-1 哈希
-    unsigned char hash[20];
-    sha1(reinterpret_cast<const unsigned char*>(combined.c_str()),
-         combined.length(),
-         hash);
-
-    // 3. 使用 galay-utils 的 Base64 编码
-    return Base64Util::base64_encode(hash, 20);
+    constexpr std::string_view kMagic(WEBSOCKET_MAGIC_STRING, 36);
+    std::array<uint8_t, 20> digest{};
+    if (key.size() <= 92) {
+        std::array<uint8_t, 128> buf{};
+        std::memcpy(buf.data(), key.data(), key.size());
+        std::memcpy(buf.data() + key.size(), kMagic.data(), kMagic.size());
+        digest = SHA1::hash(buf.data(), key.size() + kMagic.size());
+    } else {
+        std::string combined;
+        combined.reserve(key.size() + kMagic.size());
+        combined.append(key);
+        combined.append(kMagic);
+        digest = SHA1::hash(reinterpret_cast<const uint8_t*>(combined.data()), combined.size());
+    }
+    return Base64Util::base64_encode(digest.data(), digest.size());
 }
 
 std::pair<bool, std::string> WsUpgrade::validate_upgrade_request(HttpRequest& request)
@@ -230,7 +171,8 @@ HttpResponse WsUpgrade::create_upgrade_response(
     return response;
 }
 
-WsUpgradeResult WsUpgrade::handle_upgrade(HttpRequest& request)
+WsUpgradeResult WsUpgrade::handle_upgrade(HttpRequest& request,
+                                         const SubprotocolSelector& selector)
 {
     WsUpgradeResult result;
 
@@ -255,11 +197,16 @@ WsUpgradeResult WsUpgrade::handle_upgrade(HttpRequest& request)
     // 生成 Sec-WebSocket-Accept
     std::string accept_key = generate_accept_key(std::string(trimmed_key));
 
-    // 检查是否有子协议请求
+    // RFC 6455 §4.2.2：绝不能将逗号分隔的多候选子协议原样回显
     std::string subprotocol;
     if (request.header().header_pairs().has_key("Sec-WebSocket-Protocol")) {
-        subprotocol = request.header().header_pairs().get_value("Sec-WebSocket-Protocol");
-        // TODO: 验证子协议是否支持
+        const std::string raw_proto = request.header().header_pairs().get_value("Sec-WebSocket-Protocol");
+        const auto candidates = split_subprotocol_tokens(raw_proto);
+        if (selector) {
+            subprotocol = selector(candidates);
+        } else if (!candidates.empty()) {
+            subprotocol.assign(candidates.front().data(), candidates.front().size());
+        }
     }
 
     // 创建 101 响应

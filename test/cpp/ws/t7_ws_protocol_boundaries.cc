@@ -238,6 +238,24 @@ void test_upgrade_key_must_decode_to16_bytes()
     auto malformed_key = parse_upgrade_request("!!!!");
     auto malformed_result = WsUpgrade::handle_upgrade(malformed_key);
     check(!malformed_result.success, "malformed upgrade key should fail");
+
+    auto multi_proto = parse_upgrade_request("dGhlIHNhbXBsZSBub25jZQ==");
+    (void)multi_proto.header().header_pairs().add_header_pair("Sec-WebSocket-Protocol", "graphql-ws, chat, json");
+    auto default_proto_res = WsUpgrade::handle_upgrade(multi_proto);
+    check(default_proto_res.success &&
+              default_proto_res.response.header().header_pairs().get_value("Sec-WebSocket-Protocol") == "graphql-ws",
+          "default upgrade must select a single subprotocol token rather than echoing comma list");
+    auto custom_proto_res = WsUpgrade::handle_upgrade(
+        multi_proto,
+        [](std::span<const std::string_view> candidates) -> std::string {
+            for (auto c : candidates) {
+                if (c == "chat") return std::string(c);
+            }
+            return {};
+        });
+    check(custom_proto_res.success &&
+              custom_proto_res.response.header().header_pairs().get_value("Sec-WebSocket-Protocol") == "chat",
+          "custom subprotocol selector should pick matching candidate");
 }
 
 void test_unaligned_mask_round_trip()

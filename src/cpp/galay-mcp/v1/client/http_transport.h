@@ -6,6 +6,7 @@
 #include "../../../galay-http/client/http_client.h"
 
 #include <atomic>
+#include <map>
 #include <memory>
 
 namespace galay::mcp::detail {
@@ -52,6 +53,8 @@ private:
 private:
     kernel::Runtime* m_runtime;
     std::unique_ptr<http::HttpClient> m_httpClient;
+    std::unique_ptr<http::HttpSession> m_session;
+    std::map<std::string, std::string> m_defaultHeaders;
     std::string m_serverUrl;
     std::string m_clientName;
     std::string m_clientVersion;
