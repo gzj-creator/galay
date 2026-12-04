@@ -190,12 +190,33 @@ private:
 /**
  * @brief sleep() 返回的 Awaitable；将调用者挂起一段时长
  *
- * @details 在 IOScheduler owner 线程上直接挂入当前调度器的本地时间轮（默认 1µs tick），
- * 零跨线程唤醒开销；其他线程或 ParallelScheduler 上回退到全局 TimerScheduler。
+ * @details 在 IOScheduler owner 线程上直接使用内联定时器零分配挂入当前调度器的本地时间轮
+ * （默认 1µs tick），零堆分配、零共享引用计数、零跨线程唤醒开销；
+ * 其他线程或 ParallelScheduler 上回退到全局 TimerScheduler。
  */
 struct SleepAwaitable
 {
+    class InlineSleepTimer final : public Timer
+    {
+    public:
+        InlineSleepTimer() noexcept
+            : Timer(std::chrono::nanoseconds(0)) {}
+
+        void set_waker(Waker waker) noexcept { m_waker = std::move(waker); }
+
+        void handle_timeout() override {
+            Waker waker = std::move(m_waker);
+            Timer::handle_timeout();
+            waker.wake_up();
+        }
+
+    private:
+        Waker m_waker;
+    };
+
     uint64_t m_delay_ns = 0;
+    InlineSleepTimer m_inline_timer{};
+    bool m_use_inline = false;
 
     template<concepts::ChronoDuration Duration>
     explicit SleepAwaitable(Duration duration) noexcept
@@ -204,8 +225,26 @@ struct SleepAwaitable
                 0,
                 std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()))) {}
 
-    SleepAwaitable(SleepAwaitable&&) noexcept = default;
-    SleepAwaitable& operator=(SleepAwaitable&&) noexcept = default;
+    SleepAwaitable(SleepAwaitable&& other) noexcept
+        : m_delay_ns(other.m_delay_ns)
+        , m_use_inline(false) {}
+
+    SleepAwaitable& operator=(SleepAwaitable&& other) noexcept {
+        if (this != &other) {
+            if (m_use_inline && m_inline_timer.is_linked_in_wheel_owner()) [[unlikely]] {
+                m_inline_timer.cancel();
+            }
+            m_delay_ns = other.m_delay_ns;
+            m_use_inline = false;
+        }
+        return *this;
+    }
+
+    ~SleepAwaitable() {
+        if (m_use_inline && m_inline_timer.is_linked_in_wheel_owner()) [[unlikely]] {
+            m_inline_timer.cancel();
+        }
+    }
 
     bool await_ready() const noexcept { return m_delay_ns == 0; }
 
@@ -213,12 +252,15 @@ struct SleepAwaitable
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         Waker waker(handle);
         Scheduler* scheduler = waker.get_scheduler();
-        auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
         if (scheduler != nullptr &&
             scheduler->type() == kIOScheduler &&
             detail::current_scheduler() == scheduler) {
-            return scheduler->add_timer(std::move(timer));
+            m_inline_timer.reset_inline_owner(m_delay_ns);
+            m_inline_timer.set_waker(std::move(waker));
+            m_use_inline = true;
+            return scheduler->add_raw_timer(&m_inline_timer);
         }
+        auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
         return TimerScheduler::get_instance()->add_timer(std::move(timer));
     }
 

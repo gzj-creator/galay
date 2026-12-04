@@ -456,12 +456,7 @@ int KqueueReactor::add_recv_from(IOController* controller) {
     if (awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
-    auto* entry = registration_entry_for_controller(controller);
-    if (entry == nullptr) return -1;
-    struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_READ, EV_ADD | EV_CLEAR, 0, 0,
-           encode_event_token(controller->m_handle.fd, entry->generation));
-    return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+    return update_simple_interest(controller, IOController::READ, true);
 }
 
 int KqueueReactor::add_send_to(IOController* controller) {
@@ -470,12 +465,7 @@ int KqueueReactor::add_send_to(IOController* controller) {
     if (awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
-    auto* entry = registration_entry_for_controller(controller);
-    if (entry == nullptr) return -1;
-    struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
-           encode_event_token(controller->m_handle.fd, entry->generation));
-    return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+    return update_simple_interest(controller, IOController::WRITE, true);
 }
 
 int KqueueReactor::add_file_watch(IOController* controller) {
@@ -504,12 +494,7 @@ int KqueueReactor::add_send_file(IOController* controller) {
     if (awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
-    auto* entry = registration_entry_for_controller(controller);
-    if (entry == nullptr) return -1;
-    struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_WRITE, EV_ADD | EV_CLEAR, 0, 0,
-           encode_event_token(controller->m_handle.fd, entry->generation));
-    return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+    return update_simple_interest(controller, IOController::WRITE, true);
 }
 
 int KqueueReactor::add_sequence(IOController* controller) {
@@ -638,7 +623,8 @@ void KqueueReactor::process_event(struct kevent& ev) {
         controller->remove_awaitable(event_type);
         const bool uses_persistent_interest =
             event_type == ACCEPT || event_type == RECV || event_type == READV ||
-            event_type == SEND || event_type == WRITEV;
+            event_type == SEND || event_type == WRITEV || event_type == RECVFROM ||
+            event_type == SENDTO || event_type == SENDFILE;
         if (!uses_persistent_interest) {
             delete_one_shot_registration(controller->m_handle.fd, filter);
         }
@@ -796,8 +782,6 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
         return 0;
     }
 
-    struct kevent evs[4];
-    int ev_count = 0;
     const int fd = controller->m_handle.fd;
     RegistrationEntry* entry = nullptr;
     if (to_add != 0) {
@@ -813,13 +797,15 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
             (slot == IOController::WRITE && (flags & EV_ADD) != 0) ? NOTE_LOWAT : 0;
         const intptr_t data =
             (slot == IOController::WRITE && (flags & EV_ADD) != 0) ? 1 : 0;
-        EV_SET(&evs[ev_count++],
+        struct kevent change;
+        EV_SET(&change,
                fd,
                filter,
                flags,
                fflags,
                data,
                (flags & EV_ADD) != 0 ? encode_event_token(fd, entry->generation) : nullptr);
+        m_pending_changes.push_back(change);
     };
 
     if (sequence_mask_uses_slot(to_delete, IOController::READ)) {
@@ -835,11 +821,11 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
         append_change(IOController::WRITE, EV_ADD | EV_CLEAR);
     }
 
-    const int ret = kevent(m_kqueue_fd, evs, ev_count, nullptr, 0, nullptr);
-    if (ret == 0) {
-        controller->m_sequence_armed_mask = desired_mask;
+    controller->m_sequence_armed_mask = desired_mask;
+    if (m_pending_changes.size() >= BATCH_THRESHOLD) {
+        return flush_pending_changes();
     }
-    return ret;
+    return 0;
 }
 
 }  // namespace galay::kernel

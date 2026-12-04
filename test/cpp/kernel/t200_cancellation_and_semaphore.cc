@@ -181,6 +181,40 @@ int main()
         }
     }
 
+    // 5. Multi-scheduler lock-free intrusive AsyncSemaphore stress & inline SleepAwaitable
+    {
+        static_assert(sizeof(AsyncSemaphore) == sizeof(void*),
+                      "Intrusive lock-free AsyncSemaphore should fit in a single atomic word");
+        Runtime mt_runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+        if (!mt_runtime.start()) {
+            std::cerr << "mt_runtime start failed\n";
+            return 1;
+        }
+        AsyncSemaphore mt_sem(3);
+        std::atomic<int> mt_in_flight{0};
+        std::atomic<int> mt_peak{0};
+        std::atomic<int> mt_completed{0};
+        for (int i = 0; i < 48; ++i) {
+            if (!mt_runtime.spawn_io(semaphore_worker(&mt_sem, &mt_in_flight, &mt_peak, &mt_completed))) {
+                std::cerr << "spawn mt semaphore_worker failed\n";
+                mt_runtime.stop();
+                return 1;
+            }
+        }
+        for (int i = 0; i < 600 && mt_completed.load(std::memory_order_acquire) < 48; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        mt_runtime.stop();
+        if (mt_completed.load(std::memory_order_acquire) != 48 ||
+            mt_peak.load(std::memory_order_acquire) > 3 ||
+            mt_sem.available_permits() != 3) {
+            std::cerr << "Multi-scheduler AsyncSemaphore stress failed: completed="
+                      << mt_completed.load() << " peak=" << mt_peak.load()
+                      << " avail=" << mt_sem.available_permits() << "\n";
+            return 1;
+        }
+    }
+
     std::cout << "T200-CancellationAndSemaphore PASS\n";
     return 0;
 }

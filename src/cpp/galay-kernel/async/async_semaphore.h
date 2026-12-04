@@ -1,13 +1,13 @@
 /**
  * @file async_semaphore.h
- * @brief 无锁异步计数信号量（AsyncSemaphore / AsyncSemaphoreGuard）
+ * @brief 零分配无锁异步计数信号量（AsyncSemaphore / AsyncSemaphoreGuard）
  * @author galay-kernel
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供零阻塞锁、协程友好的异步计数信号量：
- * - 许可充足时 `await_ready()` 无锁 CAS 直接扣减（零挂起、零堆分配）；
- * - 许可耗尽时入队无锁等待队列，并做二次校验避免丢唤醒竞争；
- * - `release(n)` 优先直接移交许可给等待协程，剩余许可原子归还计数器。
+ * @details 基于单原子状态字 + 协程帧内联侵入式等待链表实现：
+ * - 许可充足时 `await_ready()` 单次 CAS 直接扣减（零挂起、零堆分配）；
+ * - 许可耗尽时将内联于 `AcquireAwaitable` 的 `Waiter` 无锁压栈，全程零堆分配；
+ * - `release(n)` 通过整链原子摘除避免 ABA/UAF，按 FIFO 顺序公平唤醒等待协程。
  */
 
 #ifndef GALAY_KERNEL_ASYNC_SEMAPHORE_H
@@ -16,10 +16,10 @@
 #include "../core/waker.h"
 
 #include <atomic>
-#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <coroutine>
 #include <cstddef>
-#include <memory>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <utility>
 
@@ -75,11 +75,12 @@ private:
 class AsyncSemaphore
 {
 public:
-    struct Waiter
+    struct alignas(alignof(void*)) Waiter
     {
         Waker waker{};
-        std::atomic<bool> completed{false};
+        Waiter* next = nullptr;
     };
+    static_assert(alignof(Waiter) >= 2, "Waiter alignment must keep bit 0 clear for permit tagging");
 
     class AcquireAwaitable
     {
@@ -89,34 +90,62 @@ public:
         {
         }
 
+        AcquireAwaitable(AcquireAwaitable&& other) noexcept
+            : m_sem(other.m_sem)
+        {
+        }
+
+        AcquireAwaitable& operator=(AcquireAwaitable&& other) noexcept
+        {
+            if (this != &other) {
+                m_sem = other.m_sem;
+            }
+            return *this;
+        }
+
+        AcquireAwaitable(const AcquireAwaitable&) = delete;
+        AcquireAwaitable& operator=(const AcquireAwaitable&) = delete;
+
         bool await_ready() noexcept
         {
             return m_sem->try_acquire(1);
         }
 
         template <typename Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle)
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
         {
-            auto waiter = std::make_shared<Waiter>();
-            waiter->waker = Waker(handle);
-            m_sem->enqueue_waiter(waiter);
-
-            // Re-check permits after enqueueing to close the acquire/release race window.
-            if (m_sem->try_acquire(1)) {
-                if (!waiter->completed.exchange(true, std::memory_order_acq_rel)) {
-                    // Claimed permit directly; cancel queued waiter without suspending.
-                    return false;
+            m_waiter.waker = Waker(handle);
+            uintptr_t state = m_sem->m_state.load(std::memory_order_acquire);
+            for (;;) {
+                if ((state & kPermitTag) != 0u) {
+                    const size_t current = static_cast<size_t>(state >> 1);
+                    const uintptr_t next = encode_permits(current - 1);
+                    if (m_sem->m_state.compare_exchange_weak(
+                            state,
+                            next,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        m_waiter.waker = Waker();
+                        return false;
+                    }
+                    continue;
                 }
-                // Another thread already handed a permit to this waiter; return the extra permit.
-                m_sem->release(1);
+                m_waiter.next = reinterpret_cast<Waiter*>(state);
+                if (m_sem->m_state.compare_exchange_weak(
+                        state,
+                        reinterpret_cast<uintptr_t>(&m_waiter),
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    return true;
+                }
             }
-            return true;
         }
 
         void await_resume() const noexcept {}
 
     private:
         AsyncSemaphore* m_sem;
+        Waiter m_waiter{};
     };
 
     class AcquireGuardAwaitable
@@ -131,7 +160,7 @@ public:
         bool await_ready() noexcept { return m_inner.await_ready(); }
 
         template <typename Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle)
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
         {
             return m_inner.await_suspend(handle);
         }
@@ -148,7 +177,7 @@ public:
     };
 
     explicit AsyncSemaphore(size_t initial_permits) noexcept
-        : m_permits(initial_permits)
+        : m_state(encode_permits(initial_permits))
     {
     }
 
@@ -160,11 +189,15 @@ public:
         if (permits == 0) {
             return true;
         }
-        size_t current = m_permits.load(std::memory_order_acquire);
-        while (current >= permits) {
-            if (m_permits.compare_exchange_weak(
-                    current,
-                    current - permits,
+        uintptr_t state = m_state.load(std::memory_order_acquire);
+        while ((state & kPermitTag) != 0u) {
+            const size_t current = static_cast<size_t>(state >> 1);
+            if (current < permits) {
+                return false;
+            }
+            if (m_state.compare_exchange_weak(
+                    state,
+                    encode_permits(current - permits),
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
                 return true;
@@ -198,56 +231,161 @@ public:
         }
 
         size_t remaining = permits;
-        while (remaining > 0) {
-            std::shared_ptr<Waiter> waiter;
-            if (!m_waiters.try_dequeue(waiter)) {
+        Waiter* detached = nullptr;
+        Waiter* to_wake_head = nullptr;
+        Waiter* to_wake_tail = nullptr;
+
+        auto enqueue_wake = [&](Waiter* waiter) noexcept {
+            waiter->next = nullptr;
+            if (to_wake_tail == nullptr) {
+                to_wake_head = waiter;
+                to_wake_tail = waiter;
+            } else {
+                to_wake_tail->next = waiter;
+                to_wake_tail = waiter;
+            }
+        };
+
+        for (;;) {
+            while (remaining > 0 && detached != nullptr) {
+                Waiter* waiter = detached;
+                detached = waiter->next;
+                --remaining;
+                enqueue_wake(waiter);
+            }
+
+            if (remaining == 0 && detached == nullptr) {
                 break;
             }
-            if (waiter && !waiter->completed.exchange(true, std::memory_order_acq_rel)) {
-                --remaining;
-                waiter->waker.wake_up();
+
+            if (remaining > 0) {
+                uintptr_t state = m_state.load(std::memory_order_acquire);
+                for (;;) {
+                    if (state == 0u || (state & kPermitTag) != 0u) {
+                        const size_t current = (state & kPermitTag) != 0u
+                            ? static_cast<size_t>(state >> 1)
+                            : 0u;
+                        const size_t clamped = remaining > (kMaxPermits - current)
+                            ? kMaxPermits
+                            : current + remaining;
+                        if (m_state.compare_exchange_weak(
+                                state,
+                                encode_permits(clamped),
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            remaining = 0;
+                            break;
+                        }
+                        continue;
+                    }
+                    if (m_state.compare_exchange_weak(
+                            state,
+                            0u,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        // Reverse LIFO stack into FIFO order for fair wakeup.
+                        Waiter* cur = reinterpret_cast<Waiter*>(state);
+                        while (cur != nullptr) {
+                            Waiter* next = cur->next;
+                            cur->next = detached;
+                            detached = cur;
+                            cur = next;
+                        }
+                        break;
+                    }
+                }
+                if (remaining == 0 && detached == nullptr) {
+                    break;
+                }
+                continue;
+            }
+
+            // Re-link leftover detached waiters (reverse back to LIFO to preserve FIFO order).
+            Waiter* relink_head = nullptr;
+            Waiter* relink_tail = nullptr;
+            {
+                Waiter* cur = detached;
+                while (cur != nullptr) {
+                    Waiter* next = cur->next;
+                    if (relink_head == nullptr) {
+                        relink_tail = cur;
+                    }
+                    cur->next = relink_head;
+                    relink_head = cur;
+                    cur = next;
+                }
+                detached = nullptr;
+            }
+
+            uintptr_t state = m_state.load(std::memory_order_acquire);
+            for (;;) {
+                if ((state & kPermitTag) != 0u) {
+                    if (m_state.compare_exchange_weak(
+                            state,
+                            0u,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        const size_t added = static_cast<size_t>(state >> 1);
+                        remaining = added > (kMaxPermits - remaining)
+                            ? kMaxPermits
+                            : remaining + added;
+                        Waiter* cur = relink_head;
+                        while (cur != nullptr) {
+                            Waiter* next = cur->next;
+                            cur->next = detached;
+                            detached = cur;
+                            cur = next;
+                        }
+                        break;
+                    }
+                    continue;
+                }
+                relink_tail->next = reinterpret_cast<Waiter*>(state);
+                if (m_state.compare_exchange_weak(
+                        state,
+                        reinterpret_cast<uintptr_t>(relink_head),
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    break;
+                }
+            }
+            if (remaining == 0 && detached == nullptr) {
+                break;
             }
         }
 
-        if (remaining > 0) {
-            m_permits.fetch_add(remaining, std::memory_order_acq_rel);
-            // Close race where a waiter enqueued just before fetch_add.
-            drain_waiters_from_permits();
+        while (to_wake_head != nullptr) {
+            Waiter* waiter = to_wake_head;
+            to_wake_head = waiter->next;
+            Waker waker = std::move(waiter->waker);
+            waker.wake_up();
         }
     }
 
     [[nodiscard]] size_t available_permits() const noexcept
     {
-        return m_permits.load(std::memory_order_acquire);
+        const uintptr_t state = m_state.load(std::memory_order_acquire);
+        return (state & kPermitTag) != 0u ? static_cast<size_t>(state >> 1) : 0u;
     }
 
 private:
-    void enqueue_waiter(std::shared_ptr<Waiter> waiter)
-    {
-        (void)m_waiters.enqueue(std::move(waiter));
-    }
+    static constexpr uintptr_t kPermitTag = 1u;
+    static constexpr size_t kMaxPermits =
+        static_cast<size_t>(std::numeric_limits<uintptr_t>::max() >> 1);
 
-    void drain_waiters_from_permits() noexcept
+    static constexpr uintptr_t encode_permits(size_t permits) noexcept
     {
-        while (try_acquire(1)) {
-            std::shared_ptr<Waiter> waiter;
-            bool handed_off = false;
-            while (m_waiters.try_dequeue(waiter)) {
-                if (waiter && !waiter->completed.exchange(true, std::memory_order_acq_rel)) {
-                    waiter->waker.wake_up();
-                    handed_off = true;
-                    break;
-                }
-            }
-            if (!handed_off) {
-                m_permits.fetch_add(1, std::memory_order_acq_rel);
-                return;
-            }
+        if (permits == 0) {
+            return 0u;
         }
+        const size_t clamped = permits > kMaxPermits ? kMaxPermits : permits;
+        return (static_cast<uintptr_t>(clamped) << 1) | kPermitTag;
     }
 
-    std::atomic<size_t> m_permits;
-    moodycamel::ConcurrentQueue<std::shared_ptr<Waiter>> m_waiters;
+    // 0: no permits & no waiters
+    // bit 0 == 1: (state >> 1) available permits, no waiters
+    // bit 0 == 0 && != 0: head pointer of intrusive LIFO Waiter stack
+    std::atomic<uintptr_t> m_state;
 };
 
 inline void AsyncSemaphoreGuard::release() noexcept

@@ -41,13 +41,17 @@ using namespace galay::kernel;
  */
 AioCommitAwaitable::AioCommitAwaitable(IOController* controller,
                                        io_context_t aio_ctx, int event_fd,
-                                       std::vector<struct iocb*>&& pending_ptrs, size_t pending_count)
+                                       std::vector<struct iocb>&& pending_cbs)
     : m_controller(controller)
     , m_aio_ctx(aio_ctx)
     , m_event_fd(event_fd)
-    , m_pending_ptrs(std::move(pending_ptrs))
-    , m_pending_count(pending_count)
+    , m_pending_cbs(std::move(pending_cbs))
+    , m_pending_count(m_pending_cbs.size())
 {
+    m_pending_ptrs.reserve(m_pending_count);
+    for (auto& cb : m_pending_cbs) {
+        m_pending_ptrs.push_back(&cb);
+    }
 }
 
 /**
@@ -241,18 +245,10 @@ void AsyncAio::pre_write_batch(const std::vector<std::tuple<const char*, size_t,
  */
 AioCommitAwaitable AsyncAio::commit()
 {
-    // 更新指针数组
     m_pending_ptrs.clear();
-    m_pending_ptrs.reserve(m_pending_cbs.size());
-    for (auto& cb : m_pending_cbs) {
-        m_pending_ptrs.push_back(&cb);
-    }
-
-    size_t pending_count = m_pending_ptrs.size();
-
-    // 移动 pending_ptrs 的所有权给 awaitable，避免生命周期问题
-    std::vector<struct iocb*> ptrs_copy = m_pending_ptrs;
-    return AioCommitAwaitable(m_controller.get(), m_aio_ctx, m_event_fd, std::move(ptrs_copy), pending_count);
+    std::vector<struct iocb> committed_cbs = std::move(m_pending_cbs);
+    m_pending_cbs.clear();
+    return AioCommitAwaitable(m_controller.get(), m_aio_ctx, m_event_fd, std::move(committed_cbs));
 }
 
 /**

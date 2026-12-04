@@ -58,12 +58,11 @@ struct AioCommitAwaitable {
      * @param controller 关联的 IO 控制器
      * @param aio_ctx libaio 上下文
      * @param event_fd 用于完成通知的 eventfd
-     * @param pending_ptrs 本次待提交的 iocb 指针集合，所有权转移到等待体
-     * @param pending_count 本次实际需要提交的操作数
+     * @param pending_cbs 本次待提交的 iocb 对象集合，所有权转移到等待体以防挂起期悬垂
      */
     AioCommitAwaitable(galay::kernel::IOController* controller,
                        io_context_t aio_ctx, int event_fd,
-                       std::vector<struct iocb*>&& pending_ptrs, size_t pending_count);
+                       std::vector<struct iocb>&& pending_cbs);
 
     AioCommitAwaitable(AioCommitAwaitable&&) noexcept = default;
     AioCommitAwaitable& operator=(AioCommitAwaitable&&) noexcept = default;
@@ -101,7 +100,8 @@ public:
     galay::kernel::IOController* m_controller;  ///< 关联的 IO 控制器
     io_context_t m_aio_ctx;  ///< libaio 上下文
     int m_event_fd;  ///< 完成通知用 eventfd
-    std::vector<struct iocb*> m_pending_ptrs;  ///< 待提交 iocb 指针集合，等待体拥有其生命周期
+    std::vector<struct iocb> m_pending_cbs;  ///< 本次提交独占拥有的 iocb 数组，避免 AsyncAio 扩容导致内核指针悬垂
+    std::vector<struct iocb*> m_pending_ptrs;  ///< 指向 m_pending_cbs 的提交指针集合
     size_t m_pending_count;  ///< 本次需要提交的操作数
     galay::kernel::Waker m_waker;  ///< 完成后恢复提交协程的唤醒器
     std::vector<ssize_t> m_results;  ///< 每个 iocb 对应的原始返回值
