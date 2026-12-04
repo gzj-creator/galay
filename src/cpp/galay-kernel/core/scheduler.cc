@@ -89,6 +89,48 @@ bool schedule_ready_entry_on_scheduler(Scheduler* scheduler, ReadyEntry& entry) 
     return scheduler->schedule_ready_entry(entry);
 }
 
+std::expected<void, IOError> parallel_scheduler_start(Scheduler* scheduler)
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::start(
+        static_cast<ParallelScheduler*>(scheduler));
+}
+
+void parallel_scheduler_stop(Scheduler* scheduler)
+{
+    SchedulerBase<ParallelScheduler, kParallelScheduler>::stop(
+        static_cast<ParallelScheduler*>(scheduler));
+}
+
+bool parallel_scheduler_schedule(Scheduler* scheduler, TaskRef task) noexcept
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule(
+        static_cast<ParallelScheduler*>(scheduler), std::move(task));
+}
+
+bool parallel_scheduler_schedule_resume(Scheduler* scheduler, TaskRef task) noexcept
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_resume(
+        static_cast<ParallelScheduler*>(scheduler), std::move(task));
+}
+
+bool parallel_scheduler_schedule_deferred(Scheduler* scheduler, TaskRef task) noexcept
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_deferred(
+        static_cast<ParallelScheduler*>(scheduler), std::move(task));
+}
+
+bool parallel_scheduler_schedule_immediately(Scheduler* scheduler, TaskRef task) noexcept
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_immediately(
+        static_cast<ParallelScheduler*>(scheduler), std::move(task));
+}
+
+bool parallel_scheduler_add_timer(Scheduler* scheduler, Timer::ptr timer)
+{
+    return SchedulerBase<ParallelScheduler, kParallelScheduler>::add_timer(
+        static_cast<ParallelScheduler*>(scheduler), std::move(timer));
+}
+
 } // namespace detail
 
 /**

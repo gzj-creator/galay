@@ -65,42 +65,22 @@ ResumeToken ResumeToken::from_non_owning_c_coroutine(void* state) noexcept
 
 ResumeToken::ResumeToken(const ResumeToken& other) noexcept
 {
-    copy_from(other);
-}
-
-ResumeToken::ResumeToken(ResumeToken&& other) noexcept
-    : m_encoded(other.m_encoded)
-{
-    other.m_encoded = 0;
-}
-
-ResumeToken::~ResumeToken()
-{
-    release();
+    if (other.m_encoded != 0) {
+        copy_from(other);
+    }
 }
 
 ResumeToken& ResumeToken::operator=(const ResumeToken& other) noexcept
 {
     if (this != &other) {
-        release();
-        copy_from(other);
+        if (m_encoded != 0) {
+            release();
+        }
+        if (other.m_encoded != 0) {
+            copy_from(other);
+        }
     }
     return *this;
-}
-
-ResumeToken& ResumeToken::operator=(ResumeToken&& other) noexcept
-{
-    if (this != &other) {
-        release();
-        m_encoded = other.m_encoded;
-        other.m_encoded = 0;
-    }
-    return *this;
-}
-
-bool ResumeToken::is_valid() const noexcept
-{
-    return m_encoded != 0;
 }
 
 Scheduler* ResumeToken::scheduler() const noexcept
@@ -203,42 +183,4 @@ uintptr_t ResumeToken::encode(Kind kind, void* state) noexcept
 
 }  // namespace detail
 
-/**
- * @brief 构造持有给定任务引用的 Waker
- *
- * @param task  此 Waker 将恢复的协程任务
- */
-Waker::Waker(TaskRef task) noexcept
-    : m_token(detail::ResumeToken(std::move(task)))
-{
-}
-
-Waker::Waker(detail::ResumeToken token) noexcept
-    : m_token(std::move(token))
-{
-}
-
-/**
- * @brief 查找持有任务关联的调度器
- *
- * @return 所属 Scheduler 指针，若任务未绑定则返回 nullptr
- */
-Scheduler* Waker::get_scheduler() noexcept
-{
-    return m_token.scheduler();
-}
-
-/**
- * @brief 请求在所属调度器上恢复持有任务
- *
- * @return 无返回值
- * @details 调用 detail::request_task_resume，原子地将任务标记为已入队并通过
- * owner scheduler 的无分配 resume admission 提交。若任务已入队、无效或已
- * 完成，请求被静默忽略。
- */
-void Waker::wake_up() noexcept
-{
-    (void)m_token.request_resume();
-}
-
-}
+} // namespace galay::kernel

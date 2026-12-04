@@ -22,11 +22,52 @@
 #include <optional>
 
 #if defined(__linux__)
+#include <climits>
+#include <linux/futex.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
 #endif
 
 namespace galay::kernel
 {
+
+namespace
+{
+
+#if defined(__linux__)
+void timer_futex_wake(std::atomic<uint32_t>& word, int count) noexcept
+{
+    const long rc = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word),
+                              FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
+    (void)rc; // 无等待者时返回 0 属预期行为
+}
+
+void timer_futex_wait_until_steady(std::atomic<uint32_t>& word,
+                                   uint32_t expected,
+                                   uint64_t wake_ns,
+                                   bool has_deadline) noexcept
+{
+    struct timespec ts{};
+    struct timespec* ts_ptr = nullptr;
+    if (has_deadline) {
+        const uint64_t now_ns = detail::steady_now_ns();
+        if (wake_ns <= now_ns) {
+            return;
+        }
+        const uint64_t delta_ns = wake_ns - now_ns;
+        ts.tv_sec = static_cast<time_t>(delta_ns / 1'000'000'000ULL);
+        ts.tv_nsec = static_cast<long>(delta_ns % 1'000'000'000ULL);
+        ts_ptr = &ts;
+    }
+    const long rc = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word),
+                              FUTEX_WAIT_PRIVATE, expected, ts_ptr, nullptr, 0);
+    (void)rc; // 超时、伪唤醒或值已变更均回到主循环重新推进时间轮
+}
+#endif
+
+} // namespace
 
 namespace detail {
 
@@ -227,11 +268,8 @@ TimerScheduler::start(const std::optional<TimerSchedulerConfig>& config,
         return std::unexpected(TimerSchedulerError(TimerSchedulerErrorCode::kInvalidConfig));
     }
     m_timerManager.set_tick_duration(effective.tick_ns);
-    {
-        const std::lock_guard wake_lock(m_wake_mutex);
-        m_stopFlag.store(false, std::memory_order_release);
-        m_wake_requested = false;
-    }
+    m_stopFlag.store(false, std::memory_order_release);
+    m_wake_seq.store(0, std::memory_order_release);
     m_planned_wake_ns.store(kAwake, std::memory_order_relaxed);
 
     std::promise<std::expected<void, TimerSchedulerError>> thread_ready;
@@ -276,11 +314,13 @@ void TimerScheduler::stop()
         return;
     }
     m_running.store(false, std::memory_order_release);
-    {
-        const std::lock_guard wake_lock(m_wake_mutex);
-        m_stopFlag.store(true, std::memory_order_release);
-    }
-    m_wake_cv.notify_all();
+    m_stopFlag.store(true, std::memory_order_release);
+    m_wake_seq.fetch_or(1u, std::memory_order_release);
+#if defined(__linux__)
+    timer_futex_wake(m_wake_seq, INT_MAX);
+#else
+    m_wake_sem.release();
+#endif
 
     // 等待线程结束
     if (m_thread.joinable()) {
@@ -300,11 +340,14 @@ void TimerScheduler::wake_if_earlier(uint64_t deadline_ns) noexcept
     if (deadline_ns >= m_planned_wake_ns.load(std::memory_order_relaxed)) {
         return;
     }
-    {
-        const std::lock_guard wake_lock(m_wake_mutex);
-        m_wake_requested = true;
+    const uint32_t prev = m_wake_seq.fetch_or(1u, std::memory_order_release);
+    if ((prev & 1u) == 0u) {
+#if defined(__linux__)
+        timer_futex_wake(m_wake_seq, 1);
+#else
+        m_wake_sem.release();
+#endif
     }
-    m_wake_cv.notify_one();
 }
 
 /**
@@ -384,30 +427,37 @@ uint64_t TimerScheduler::next_wake_ns() const noexcept
  */
 void TimerScheduler::timer_loop()
 {
-    const auto ready = [this]() {
-        return m_wake_requested || m_stopFlag.load(std::memory_order_acquire);
-    };
-
     while (!m_stopFlag.load(std::memory_order_acquire)) {
+        uint32_t cur = m_wake_seq.load(std::memory_order_relaxed);
+        uint32_t expected_seq = 0;
+        do {
+            expected_seq = ((cur >> 1) + 1u) << 1;
+        } while (!m_wake_seq.compare_exchange_weak(
+            cur, expected_seq, std::memory_order_acq_rel, std::memory_order_relaxed));
+
         m_timerManager.tick();
         const uint64_t wake_ns = next_wake_ns();
 
-        std::unique_lock wake_lock(m_wake_mutex);
-        // 先发布计划唤醒时刻，再检查待处理队列；与 wake_if_earlier() 的“入队 → 比较”配对。
+        // 先发布计划唤醒时刻，再检查待处理队列与唤醒计数；与 wake_if_earlier() 的“入队 → 比较”配对。
         m_planned_wake_ns.store(wake_ns, std::memory_order_relaxed);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        if (m_timerManager.pending_size() == 0 && !ready()) {
+        if (m_timerManager.pending_size() == 0 &&
+            !m_stopFlag.load(std::memory_order_acquire) &&
+            m_wake_seq.load(std::memory_order_acquire) == expected_seq) {
+#if defined(__linux__)
+            timer_futex_wait_until_steady(
+                m_wake_seq, expected_seq, wake_ns, wake_ns != kNoDeadline);
+#else
             if (wake_ns == kNoDeadline) {
-                m_wake_cv.wait(wake_lock, ready);
+                m_wake_sem.acquire();
             } else {
                 const std::chrono::steady_clock::time_point deadline{
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::nanoseconds(wake_ns))};
-                // 超时与被唤醒都回到循环开头推进时间轮，返回值无需区分。
-                (void)m_wake_cv.wait_until(wake_lock, deadline, ready);
+                (void)m_wake_sem.try_acquire_until(deadline);
             }
+#endif
         }
-        m_wake_requested = false;
         m_planned_wake_ns.store(kAwake, std::memory_order_relaxed);
     }
 

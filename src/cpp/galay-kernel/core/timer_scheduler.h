@@ -33,11 +33,11 @@
 #include <array>
 #include <thread>
 #include <atomic>
-#include <condition_variable>
 #include <cstdint>
 #include <expected>
 #include <mutex>
 #include <optional>
+#include <semaphore>
 #include <span>
 #include <string_view>
 #include <system_error>
@@ -336,9 +336,10 @@ private:
     std::atomic<int32_t> m_bound_cpu{-1};           ///< 忙轮询线程绑定的核，-1 表示未绑定
     std::thread m_thread;                           ///< 定时轮线程
     ThreadSafeTimerManager m_timerManager{GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS};  ///< 线程安全定时轮管理器
-    std::mutex m_wake_mutex;
-    std::condition_variable m_wake_cv;
-    bool m_wake_requested = false;                  ///< 提交方请求提前唤醒；受 m_wake_mutex 保护
+    std::atomic<uint32_t> m_wake_seq{0};            ///< 低位为待唤醒合并标志，高 31 位为唤醒代数
+#if !defined(__linux__)
+    std::binary_semaphore m_wake_sem{0};
+#endif
     std::atomic<uint64_t> m_planned_wake_ns{kAwake}; ///< 定时器线程计划醒来的 steady-clock 纳秒
     std::atomic<bool> m_running{false};             ///< 运行状态
     std::atomic<bool> m_stopFlag{false};            ///< 停止标志

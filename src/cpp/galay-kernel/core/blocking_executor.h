@@ -19,14 +19,13 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <concepts>
 #include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <functional>
-#include <mutex>
 #include <new>
+#include <semaphore>
 #include <string_view>
 #include <type_traits>
 #include <utility>
@@ -227,11 +226,11 @@ private:
     alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_workerCount{0};
     std::atomic<size_t> m_idleWorkers{0};
     std::atomic<size_t> m_activeSubmits{0};
+    std::atomic<uint32_t> m_wake_seq{0};
     std::atomic<bool> m_stopping{false};
-
-    std::mutex m_parkMutex;
-    std::condition_variable m_taskCv;
-    std::condition_variable m_shutdownCv;
+#if !defined(__linux__)
+    std::counting_semaphore<> m_wake_sem{0};
+#endif
 };
 
 }  // namespace galay::kernel

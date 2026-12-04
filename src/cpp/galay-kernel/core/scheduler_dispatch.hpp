@@ -11,17 +11,26 @@
 
 namespace galay::kernel {
 
+namespace detail {
+std::expected<void, IOError> parallel_scheduler_start(Scheduler* scheduler);
+void parallel_scheduler_stop(Scheduler* scheduler);
+bool parallel_scheduler_schedule(Scheduler* scheduler, TaskRef task) noexcept;
+bool parallel_scheduler_schedule_resume(Scheduler* scheduler, TaskRef task) noexcept;
+bool parallel_scheduler_schedule_deferred(Scheduler* scheduler, TaskRef task) noexcept;
+bool parallel_scheduler_schedule_immediately(Scheduler* scheduler, TaskRef task) noexcept;
+bool parallel_scheduler_add_timer(Scheduler* scheduler, Timer::ptr timer);
+} // namespace detail
+
 inline std::expected<void, IOError> Scheduler::start()
 {
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->start(this); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::start(
             static_cast<IOSchedulerBackend*>(this));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::start(
-        static_cast<ParallelScheduler*>(this));
+    return detail::parallel_scheduler_start(this);
 }
 
 inline void Scheduler::stop()
@@ -29,11 +38,10 @@ inline void Scheduler::stop()
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { m_test_hooks->stop(this); return; }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         SchedulerBase<IOSchedulerBackend, kIOScheduler>::stop(static_cast<IOSchedulerBackend*>(this));
     } else {
-        SchedulerBase<ParallelScheduler, kParallelScheduler>::stop(
-            static_cast<ParallelScheduler*>(this));
+        detail::parallel_scheduler_stop(this);
     }
 }
 
@@ -42,12 +50,11 @@ inline bool Scheduler::schedule(TaskRef task) noexcept
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->schedule(this, std::move(task)); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::schedule(
             static_cast<IOSchedulerBackend*>(this), std::move(task));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule(
-        static_cast<ParallelScheduler*>(this), std::move(task));
+    return detail::parallel_scheduler_schedule(this, std::move(task));
 }
 
 inline bool Scheduler::schedule_resume(TaskRef task) noexcept
@@ -55,12 +62,11 @@ inline bool Scheduler::schedule_resume(TaskRef task) noexcept
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->schedule_resume(this, std::move(task)); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::schedule_resume(
             static_cast<IOSchedulerBackend*>(this), std::move(task));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_resume(
-        static_cast<ParallelScheduler*>(this), std::move(task));
+    return detail::parallel_scheduler_schedule_resume(this, std::move(task));
 }
 
 inline bool Scheduler::schedule_deferred(TaskRef task) noexcept
@@ -68,12 +74,11 @@ inline bool Scheduler::schedule_deferred(TaskRef task) noexcept
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->schedule_deferred(this, std::move(task)); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::schedule_deferred(
             static_cast<IOSchedulerBackend*>(this), std::move(task));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_deferred(
-        static_cast<ParallelScheduler*>(this), std::move(task));
+    return detail::parallel_scheduler_schedule_deferred(this, std::move(task));
 }
 
 inline bool Scheduler::schedule_immediately(TaskRef task) noexcept
@@ -81,12 +86,11 @@ inline bool Scheduler::schedule_immediately(TaskRef task) noexcept
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->schedule_immediately(this, std::move(task)); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::schedule_immediately(
             static_cast<IOSchedulerBackend*>(this), std::move(task));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::schedule_immediately(
-        static_cast<ParallelScheduler*>(this), std::move(task));
+    return detail::parallel_scheduler_schedule_immediately(this, std::move(task));
 }
 
 inline bool Scheduler::schedule_ready_entry(detail::ReadyEntry& entry) noexcept
@@ -104,12 +108,11 @@ inline bool Scheduler::add_timer(Timer::ptr timer)
 #ifdef GALAY_KERNEL_TEST_SCHEDULER
     if (m_test_hooks) { return m_test_hooks->add_timer(this, std::move(timer)); }
 #endif
-    if (m_type == kIOScheduler) {
+    if (m_type == kIOScheduler) [[likely]] {
         return SchedulerBase<IOSchedulerBackend, kIOScheduler>::add_timer(
             static_cast<IOSchedulerBackend*>(this), std::move(timer));
     }
-    return SchedulerBase<ParallelScheduler, kParallelScheduler>::add_timer(
-        static_cast<ParallelScheduler*>(this), std::move(timer));
+    return detail::parallel_scheduler_add_timer(this, std::move(timer));
 }
 
 inline bool Scheduler::add_raw_timer(Timer* timer)

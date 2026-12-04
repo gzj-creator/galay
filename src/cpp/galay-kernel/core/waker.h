@@ -86,13 +86,32 @@ public:
     static ResumeToken from_non_owning_c_coroutine(void* state) noexcept;
 
     ResumeToken(const ResumeToken& other) noexcept;
-    ResumeToken(ResumeToken&& other) noexcept;
-    ~ResumeToken();
+    ResumeToken(ResumeToken&& other) noexcept
+        : m_encoded(other.m_encoded)
+    {
+        other.m_encoded = 0;
+    }
+    ~ResumeToken()
+    {
+        if (m_encoded != 0) [[unlikely]] {
+            release();
+        }
+    }
 
     ResumeToken& operator=(const ResumeToken& other) noexcept;
-    ResumeToken& operator=(ResumeToken&& other) noexcept;
+    ResumeToken& operator=(ResumeToken&& other) noexcept
+    {
+        if (this != &other) {
+            if (m_encoded != 0) [[unlikely]] {
+                release();
+            }
+            m_encoded = other.m_encoded;
+            other.m_encoded = 0;
+        }
+        return *this;
+    }
 
-    bool is_valid() const noexcept;
+    bool is_valid() const noexcept { return m_encoded != 0; }
     Scheduler* scheduler() const noexcept;
     bool request_resume() noexcept;
 
@@ -129,12 +148,18 @@ public:
      * @brief 以任务引用构造唤醒器
      * @param task 协程任务
      */
-    explicit Waker(TaskRef task) noexcept;
+    explicit Waker(TaskRef task) noexcept
+        : m_token(detail::ResumeToken(std::move(task)))
+    {
+    }
     /**
      * @brief 以语言中立恢复 token 构造唤醒器
      * @param token 操作令牌
      */
-    explicit Waker(detail::ResumeToken token) noexcept;
+    explicit Waker(detail::ResumeToken token) noexcept
+        : m_token(std::move(token))
+    {
+    }
     template <typename Promise>
     requires requires(const Promise& promise) {
         { promise.task_ref_view() } -> std::same_as<const TaskRef&>;
@@ -170,7 +195,10 @@ public:
      * @brief 返回关联任务的所属调度器；无任务时返回 nullptr
      * @return Scheduler* 指针
      */
-    Scheduler* get_scheduler() noexcept;
+    Scheduler* get_scheduler() noexcept
+    {
+        return m_token.is_valid() ? m_token.scheduler() : nullptr;
+    }
 
     /**
      * @brief 通过 owner scheduler 的无分配入口请求恢复关联任务。
@@ -178,7 +206,12 @@ public:
      * @note 重复请求、无效 token 或已完成任务是安全 no-op。有效 waiter 要求其
      *       owner scheduler 仍在运行；停止 scheduler 前必须先结束所有异步等待。
      */
-    void wake_up() noexcept;
+    void wake_up() noexcept
+    {
+        if (m_token.is_valid()) {
+            (void)m_token.request_resume();
+        }
+    }
 
 private:
     detail::ResumeToken m_token;  ///< 被唤醒的目标 token
