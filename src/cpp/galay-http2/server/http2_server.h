@@ -28,6 +28,7 @@
 #include "../../galay-http/builder/http_builder.h"
 #include "../../galay-http/plugin/common/defn.h"
 #include "../../galay-http/server/server_listener.h"
+#include "../../galay-kernel/async/async_byte_stream.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/runtime.h"
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -64,7 +65,7 @@ using namespace galay::async;
 using namespace galay::kernel;
 using ::galay::utils::RingBuffer;
 
-template<typename SocketType>
+template<galay::async::HandleBackedAsyncByteStream SocketType>
 inline Task<void> run_default_http1_fallback_loop(const char* log_tag,
                                               galay::http::HttpConnImpl<SocketType>&& conn,
                                               galay::http::server_detail::ServerConnections::Scope& connection_scope) {
@@ -299,12 +300,16 @@ using Http1FallbackHandler = std::function<Task<void>(
     galay::http::HttpConnImpl<AsyncTcpSocket>, galay::http::HttpRequestHeader)>;
 
 /**
- * @brief h2c 服务器 (HTTP/2 over cleartext)
+ * @brief 基于 HandleBackedAsyncByteStream 的 HTTP/2 服务端 CRTP 公共基类（零虚函数开销）
+ * @tparam Derived 具体服务端派生类型（H2cServer / H2Server）
+ * @tparam SocketType 底层异步字节流套接字类型
+ * @tparam ConfigType 服务端配置结构体类型
  */
-class H2cServer
+template<typename Derived, galay::async::HandleBackedAsyncByteStream SocketType, typename ConfigType>
+class Http2ServerBase
 {
 public:
-    explicit H2cServer(const H2cServerConfig& config = H2cServerConfig())
+    explicit Http2ServerBase(const ConfigType& config)
         : m_runtime(RuntimeBuilder().io_scheduler_count(config.io_scheduler_count)
                                    .parallel_scheduler_count(config.parallel_scheduler_count)
                                    .apply_affinity(config.affinity)
@@ -315,20 +320,21 @@ public:
         , m_running(false)
     {
     }
-    
-    ~H2cServer() {
-        stop();
-    }
-    
-    H2cServer(const H2cServer&) = delete;
-    H2cServer& operator=(const H2cServer&) = delete;
 
-    H2cServer(const H2cServerConfig& config, galay::http::HttpRouter&& router) : H2cServer(config)
+    Http2ServerBase(const ConfigType& config, galay::http::HttpRouter&& router)
+        : Http2ServerBase(config)
     {
         m_stream_handler = [routes = std::make_shared<galay::http::HttpRouter>(std::move(router))](Http2Stream::ptr stream) {
             return server_detail::execute_http2_route(routes, std::move(stream));
         };
     }
+
+    ~Http2ServerBase() {
+        stop();
+    }
+
+    Http2ServerBase(const Http2ServerBase&) = delete;
+    Http2ServerBase& operator=(const Http2ServerBase&) = delete;
 
     api::ApiResult<void> start() {
         if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
@@ -347,19 +353,19 @@ public:
         if (m_running.load()) return;
         m_stream_handler = std::move(handler);
         m_active_conn_handler = nullptr;
-        if (!start_internal()) HTTP_LOG_ERROR("[h2c] [start-fail]", "error={}", m_start_error);
+        if (!start_internal()) {
+            HTTP_LOG_ERROR("[http2] [start-fail]", "transport={} error={}", Derived::kLogTag, m_start_error);
+        }
     }
 
     void start(Http2ActiveConnHandler handler) {
         if (m_running.load()) return;
         m_active_conn_handler = std::move(handler);
-        if (!start_internal()) HTTP_LOG_ERROR("[h2c] [start-fail]", "error={}", m_start_error);
+        if (!start_internal()) {
+            HTTP_LOG_ERROR("[http2] [start-fail]", "transport={} error={}", Derived::kLogTag, m_start_error);
+        }
     }
 
-    void set_http1_fallback(Http1FallbackHandler handler) {
-        m_http1_fallback = std::move(handler);
-    }
-    
     void stop() {
         if (!m_running.load()) {
             stop_started_plugins();
@@ -368,16 +374,16 @@ public:
         }
 
         m_running.store(false);
-        HTTP_LOG_INFO("[h2c] [server] [stopping]", "port={}", m_config.port);
+        HTTP_LOG_INFO("[http2] [server] [stopping]", "transport={} port={}", Derived::kLogTag, m_config.port);
 
         stop_started_plugins();
         galay::http::server_detail::close_listeners(m_runtime, m_listeners);
         m_connections.stop(m_runtime);
         m_runtime.stop();
         m_listeners.clear();
-        HTTP_LOG_INFO("[h2c] [server] [stopped]", "port={}", m_config.port);
+        HTTP_LOG_INFO("[http2] [server] [stopped]", "transport={} port={}", Derived::kLogTag, m_config.port);
     }
-    
+
     bool is_running() const {
         return m_running.load();
     }
@@ -385,7 +391,7 @@ public:
     const std::string& start_error() const noexcept { return m_start_error; }
 
     /**
-     * @brief 检查至少一个 h2c listener 是否已完成 bind/listen。
+     * @brief 检查至少一个 HTTP/2 listener 是否已完成 bind/listen。
      * @return 服务器正在运行且已有 listener 可接受连接时返回 true。
      * @note 该查询无锁、不阻塞，供启动编排和测试等待可观测就绪状态。
      */
@@ -393,38 +399,30 @@ public:
         return m_running.load(std::memory_order_acquire) &&
                m_listening_loop_count.load(std::memory_order_acquire) > 0;
     }
-    
+
     Runtime& get_runtime() {
         return m_runtime;
     }
 
     /**
-     * @brief 注册 h2c accept 后、HTTP/2 协议处理前执行的插件。
+     * @brief 注册 accept 后、HTTP/2 协议处理前执行的插件。
      * @param plugin 由 server 接管生命周期的插件实例。
      * @return 注册成功返回 true；服务器已启动或 plugin 为空时返回 false。
-     * @details
-     * - 必须在 start(...) 前调用，启动后不允许修改插件列表。
-     * - `start()` 在 runtime 启动后、accept loop 投递前按注册顺序调用。
-     * - `stop()` 在 runtime 停止前按注册反序调用。
-     * - `handle()` 返回 false 时停止后续插件，并跳过当前连接的 HTTP/2 处理。
      */
-    bool add_accept_plugin(std::unique_ptr<galay::http::plugin::AcceptPlugin<AsyncTcpSocket>> plugin) {
+    bool add_accept_plugin(std::unique_ptr<galay::http::plugin::AcceptPlugin<SocketType>> plugin) {
         if (m_running.load() || !plugin) {
             return false;
         }
-
         m_accept_plugins.push_back(std::move(plugin));
         return true;
     }
 
-private:
+protected:
+    Derived& derived() noexcept { return static_cast<Derived&>(*this); }
+    const Derived& derived() const noexcept { return static_cast<const Derived&>(*this); }
+
     /**
      * @brief 将 server 拥有的 root task 绑定到当前 Runtime 后提交到指定调度器。
-     * @param scheduler 执行异步操作的 IO 调度器
-     * @param task 协程任务
-     * @return 任务提交成功时返回 true，否则返回 false
-     * @details HTTP/2 静态文件异步读取依赖 `RuntimeHandle::current()` 派生
-     *          blocking task；server 直接使用裸 scheduler 投递 root task 时必须显式绑定。
      */
     template <typename T>
     bool schedule_runtime_task(Scheduler* scheduler, Task<T> task) {
@@ -437,24 +435,56 @@ private:
         return scheduler->schedule(std::move(task_ref));
     }
 
+    Task<void> close_conn_with_scope(Http2ConnImpl<SocketType>& conn,
+                                     galay::http::server_detail::ServerConnections::Scope& connection_scope) {
+        connection_scope.release_handle();
+        auto close_result = co_await conn.close();
+        if (!close_result) {
+            HTTP_LOG_WARN("[http2] [close-fail]",
+                          "transport={} error={}",
+                          Derived::kLogTag,
+                          close_result.error().message());
+        }
+        co_return;
+    }
+
+    Task<void> run_http2_stream_manager(Http2ConnImpl<SocketType>& conn,
+                                        galay::http::server_detail::ServerConnections::Scope& connection_scope) {
+        conn.init_stream_manager();
+        auto* mgr = conn.stream_manager();
+        HTTP_LOG_DEBUG("[h2] [stream-mgr]", "starting");
+        if (m_active_conn_handler) {
+            co_await mgr->start(m_active_conn_handler);
+        } else {
+            co_await mgr->start(m_stream_handler);
+        }
+        HTTP_LOG_DEBUG("[h2] [stream-mgr]", "stopped");
+        co_await close_conn_with_scope(conn, connection_scope);
+        co_return;
+    }
+
     bool start_internal() {
         if (m_running.load()) {
             m_start_error = "server is already running";
-            HTTP_LOG_WARN("[h2c] [server]", "already running");
+            HTTP_LOG_WARN("[http2] [server]", "transport={} already running", Derived::kLogTag);
             return false;
         }
         m_start_error.clear();
         if (!m_stream_handler && !m_active_conn_handler) {
             m_start_error = "missing HTTP/2 stream handler";
-            HTTP_LOG_ERROR("[h2c] [handler]", "missing");
+            HTTP_LOG_ERROR("[http2] [handler]", "transport={} missing", Derived::kLogTag);
+            return false;
+        }
+        if (!derived().prepare_transport()) {
             return false;
         }
 
         auto runtime_start = m_runtime.start();
         if (!runtime_start.has_value()) {
             m_start_error = "runtime: " + std::string(runtime_start.error().message());
-            HTTP_LOG_ERROR("[h2c] [runtime-start-fail]",
-                           "error={}",
+            HTTP_LOG_ERROR("[http2] [runtime-start-fail]",
+                           "transport={} error={}",
+                           Derived::kLogTag,
                            runtime_start.error().message());
             return false;
         }
@@ -490,19 +520,19 @@ private:
             m_listeners.push_back(std::move(*listener));
         }
         m_running.store(true);
-        HTTP_LOG_INFO("[server] [listen] [h2c]",
-                      "host={} port={}",
+        HTTP_LOG_INFO("[server] [listen]",
+                      "transport={} host={} port={}",
+                      Derived::kLogTag,
                       m_config.host,
                       m_config.port);
 
-        // Spawn one server_loop per IO scheduler with SO_REUSEPORT
-        for (size_t i = 0; i < io_scheduler_count; i++) {
+        for (size_t i = 0; i < io_scheduler_count; ++i) {
             auto* scheduler = m_runtime.get_io_scheduler(i);
             if (scheduler) {
                 auto loop = server_loop(scheduler, &m_listeners[i]);
                 if (!schedule_runtime_task(scheduler, std::move(loop))) {
                     m_start_error = "failed to schedule server loop " + std::to_string(i);
-                    HTTP_LOG_ERROR("[h2c] [schedule-fail]", "server-loop");
+                    HTTP_LOG_ERROR("[http2] [schedule-fail]", "transport={} server-loop", Derived::kLogTag);
                     m_running.store(false);
                     stop_started_plugins();
                     galay::http::server_detail::close_listeners(m_runtime, m_listeners);
@@ -520,43 +550,41 @@ private:
     Task<void> server_loop(IOScheduler* scheduler, AsyncTcpSocket* listener_socket) {
         if (!listener_socket) co_return;
         auto& listener = *listener_socket;
-        // 阶段 1：注册 server_loop 退出守卫，确保循环结束时扣减运行计数
         struct LoopExitGuard {
-            H2cServer* server;
+            Http2ServerBase* server;
             ~LoopExitGuard() {
                 server->m_listening_loop_count.fetch_sub(1, std::memory_order_acq_rel);
             }
         } guard{this};
         m_listening_loop_count.fetch_add(1, std::memory_order_release);
 
-        // 阶段 8：主 accept 循环，运行期间持续等待新连接
         while (m_running.load()) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
-
-            // 阶段 9：处理 accept 失败，服务器仍运行时记录错误并继续循环
             if (!accept_result) {
                 if (m_running.load()) {
                     HTTP_LOG_ERROR("[accept] [fail]",
-                                   "error={}",
+                                   "transport={} error={}",
+                                   Derived::kLogTag,
                                    accept_result.error().message());
                 }
                 continue;
             }
 
-            HTTP_LOG_INFO("[connect] [h2c]",
-                          "ip={} port={}",
+            HTTP_LOG_INFO("[connect]",
+                          "transport={} ip={} port={}",
+                          Derived::kLogTag,
                           client_host.ip(),
                           client_host.port());
 
-            // 阶段 10：根据 accept 得到的句柄构造 TCP 客户端 socket
-            AsyncTcpSocket client_socket(*accept_result);
-            // 阶段 11：配置客户端 socket 为非阻塞模式
+            SocketType client_socket = derived().make_client_socket(*accept_result);
             auto nonblock_result = client_socket.option().handle_non_block();
             if (!nonblock_result) {
                 HTTP_LOG_ERROR("[socket] [nonblock-fail] [client]",
-                               "error={}",
+                               "transport={} error={}",
+                               Derived::kLogTag,
                                nonblock_result.error().message());
+                (void)co_await client_socket.close(); // 忽略异常清理关闭结果
                 continue;
             }
             if (m_config.tcp_no_delay) {
@@ -566,7 +594,6 @@ private:
                 }
             }
 
-            // 阶段 12：执行 accept plugin，允许插件在协议检测前拦截连接
             auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
             bool continuing = continuing_result.value_or(false);
             if (!continuing) {
@@ -579,11 +606,12 @@ private:
                 continue;
             }
 
-            // 阶段 13：把 h2c 连接处理任务轮询分发到 IO 调度器，避免 loopback
-            // SO_REUSEPORT 哈希倾斜时所有连接集中在单个 accept scheduler。
             auto* target_scheduler = m_runtime.get_next_io_scheduler();
-            if (!schedule_runtime_task(target_scheduler, handle_connection(std::move(client_socket)))) {
-                HTTP_LOG_ERROR("[h2c] [schedule-fail]", "handle-connection");
+            if (target_scheduler == nullptr) {
+                target_scheduler = scheduler;
+            }
+            if (!schedule_runtime_task(target_scheduler, derived().handle_connection(std::move(client_socket)))) {
+                HTTP_LOG_ERROR("[http2] [schedule-fail]", "transport={} handle-connection", Derived::kLogTag);
                 auto close_result = co_await client_socket.close();
                 if (!close_result) {
                     HTTP_LOG_WARN("[socket] [close-fail] [client]",
@@ -595,7 +623,96 @@ private:
 
         co_return;
     }
-    
+
+    bool start_plugins() {
+        m_started_plugin_count = 0;
+        for (auto& plugin : m_accept_plugins) {
+            if (!plugin->start(m_runtime)) {
+                HTTP_LOG_ERROR("[accept-plugin] [start-fail]", "error=start returned false");
+                stop_started_plugins();
+                return false;
+            }
+            ++m_started_plugin_count;
+        }
+        return true;
+    }
+
+    void stop_started_plugins() noexcept {
+        while (m_started_plugin_count > 0) {
+            --m_started_plugin_count;
+            m_accept_plugins[m_started_plugin_count]->stop();
+        }
+    }
+
+    Task<bool> run_accept_plugins(SocketType& client_socket, const Host& client_host) {
+        for (auto& plugin : m_accept_plugins) {
+            auto plugin_result = co_await plugin->handle(get_runtime(), client_socket, client_host);
+            if (!plugin_result) {
+                HTTP_LOG_ERROR("[accept-plugin] [task-fail]",
+                               "error={}",
+                               plugin_result.error().message());
+                co_return false;
+            }
+            if (!plugin_result.value()) {
+                co_return false;
+            }
+        }
+        co_return true;
+    }
+
+    Runtime m_runtime;
+    ConfigType m_config;
+    Http2ConnectionHandler m_stream_handler;
+    Http2ActiveConnHandler m_active_conn_handler;
+    std::vector<std::unique_ptr<galay::http::plugin::AcceptPlugin<SocketType>>> m_accept_plugins;
+    std::size_t m_started_plugin_count = 0;
+    std::atomic<bool> m_running;
+    std::atomic<size_t> m_listening_loop_count{0};
+    std::vector<AsyncTcpSocket> m_listeners;
+    galay::http::server_detail::ServerConnections m_connections;
+    std::string m_start_error;
+    bool m_start_attempted = false;
+};
+
+/**
+ * @brief h2c 服务器 (HTTP/2 over cleartext)
+ */
+class H2cServer : public Http2ServerBase<H2cServer, AsyncTcpSocket, H2cServerConfig>
+{
+    using Base = Http2ServerBase<H2cServer, AsyncTcpSocket, H2cServerConfig>;
+    friend Base;
+
+public:
+    static constexpr const char* kLogTag = "[h2c]";
+
+    explicit H2cServer(const H2cServerConfig& config = H2cServerConfig())
+        : Base(config)
+    {
+    }
+
+    H2cServer(const H2cServerConfig& config, galay::http::HttpRouter&& router)
+        : Base(config, std::move(router))
+    {
+    }
+
+    ~H2cServer() {
+        stop();
+    }
+
+    H2cServer(const H2cServer&) = delete;
+    H2cServer& operator=(const H2cServer&) = delete;
+
+    void set_http1_fallback(Http1FallbackHandler handler) {
+        m_http1_fallback = std::move(handler);
+    }
+
+private:
+    bool prepare_transport() noexcept { return true; }
+
+    AsyncTcpSocket make_client_socket(GHandle handle) {
+        return AsyncTcpSocket(handle);
+    }
+
     /**
      * @brief 处理新连接
      * @param socket 底层 socket
@@ -617,13 +734,7 @@ private:
         // 配置本地设置
         auto local_settings = Http2Conn::make_settings_frame_from_config(m_config);
         if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
-            connection_scope.release_handle();
-            auto close_result = co_await conn.close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[h2c] [close-fail]",
-                              "error={}",
-                              close_result.error().message());
-            }
+            co_await close_conn_with_scope(conn, connection_scope);
             co_return;
         }
         conn.runtime_config().from(m_config);
@@ -640,33 +751,11 @@ private:
                     upgrade_request.header_pairs().get_value("HTTP2-Settings"));
                 if (!decoded.has_value() ||
                     conn.apply_peer_settings(*decoded) != Http2ErrorCode::kNoError) {
-                    connection_scope.release_handle();
-                    auto close_result = co_await conn.close();
-                    if (!close_result) {
-                        HTTP_LOG_WARN("[h2c] [close-fail]",
-                                      "error={}",
-                                      close_result.error().message());
-                    }
+                    co_await close_conn_with_scope(conn, connection_scope);
                     co_return;
                 }
             }
-            // 初始化 StreamManager 并启动帧分发循环
-            conn.init_stream_manager();
-            auto* mgr = conn.stream_manager();
-            HTTP_LOG_DEBUG("[h2] [stream-mgr]", "starting");
-            if (m_active_conn_handler) {
-                co_await mgr->start(m_active_conn_handler);
-            } else {
-                co_await mgr->start(m_stream_handler);
-            }
-            HTTP_LOG_DEBUG("[h2] [stream-mgr]", "stopped");
-            connection_scope.release_handle();
-            auto close_result = co_await conn.close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[h2c] [close-fail]",
-                              "error={}",
-                              close_result.error().message());
-            }
+            co_await run_http2_stream_manager(conn, connection_scope);
             break;
         }
         case DetectedProtocol::Http1:
@@ -674,13 +763,7 @@ private:
             break;
         default:
             HTTP_LOG_ERROR("[protocol] [detect-fail]", "h2c unknown");
-            connection_scope.release_handle();
-            auto close_result = co_await conn.close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[h2c] [close-fail]",
-                              "error={}",
-                              close_result.error().message());
-            }
+            co_await close_conn_with_scope(conn, connection_scope);
             break;
         }
 
@@ -702,10 +785,6 @@ private:
 
     /**
      * @brief 检测协议类型并完成初始握手
-     * @param conn HTTP/2 连接
-     * @param protocol 输出协议类型
-     * @param upgrade_request 输出首个 HTTP/1.1 请求头（Upgrade/Http1 路径）
-     * @return 执行该操作的协程任务，完成后无结果值
      */
     Task<void> detect_protocol(Http2ConnImpl<AsyncTcpSocket>& conn,
                               DetectedProtocol& protocol,
@@ -869,57 +948,7 @@ private:
         co_return;
     }
 
-    bool start_plugins() {
-        m_started_plugin_count = 0;
-        for (auto& plugin : m_accept_plugins) {
-            if (!plugin->start(m_runtime)) {
-                HTTP_LOG_ERROR("[accept-plugin] [start-fail]", "error=start returned false");
-                stop_started_plugins();
-                return false;
-            }
-            ++m_started_plugin_count;
-        }
-        return true;
-    }
-
-    void stop_started_plugins() noexcept {
-        while (m_started_plugin_count > 0) {
-            --m_started_plugin_count;
-            m_accept_plugins[m_started_plugin_count]->stop();
-        }
-    }
-
-    Task<bool> run_accept_plugins(AsyncTcpSocket& client_socket, const Host& client_host) {
-        for (auto& plugin : m_accept_plugins) {
-            auto plugin_result = co_await plugin->handle(get_runtime(), client_socket, client_host);
-            if (!plugin_result) {
-                HTTP_LOG_ERROR("[accept-plugin] [task-fail]",
-                               "error={}",
-                               plugin_result.error().message());
-                co_return false;
-            }
-            if (!plugin_result.value()) {
-                co_return false;
-            }
-        }
-        co_return true;
-    }
-
-
-private:
-    Runtime m_runtime;
-    H2cServerConfig m_config;
-    Http2ConnectionHandler m_stream_handler;
-    Http2ActiveConnHandler m_active_conn_handler;
     Http1FallbackHandler m_http1_fallback;
-    std::vector<std::unique_ptr<galay::http::plugin::AcceptPlugin<AsyncTcpSocket>>> m_accept_plugins;
-    std::size_t m_started_plugin_count = 0;
-    std::atomic<bool> m_running;
-    std::atomic<size_t> m_listening_loop_count{0};
-    std::vector<AsyncTcpSocket> m_listeners;
-    galay::http::server_detail::ServerConnections m_connections;
-    std::string m_start_error;
-    bool m_start_attempted = false;
 };
 
 template<bool EnableDocs>
@@ -1066,204 +1095,46 @@ private:
 /**
  * @brief h2 服务器 (HTTP/2 over TLS)
  */
-class H2Server
+class H2Server : public Http2ServerBase<H2Server, galay::ssl::SslSocket, H2ServerConfig>
 {
+    using Base = Http2ServerBase<H2Server, galay::ssl::SslSocket, H2ServerConfig>;
+    friend Base;
+
 public:
+    static constexpr const char* kLogTag = "[h2]";
+
     explicit H2Server(const H2ServerConfig& config = H2ServerConfig())
-        : m_runtime(RuntimeBuilder().io_scheduler_count(config.io_scheduler_count)
-                                   .parallel_scheduler_count(config.parallel_scheduler_count)
-                                   .apply_affinity(config.affinity)
-                                   .build())
-        , m_config(config)
-        , m_stream_handler(config.stream_handler)
-        , m_active_conn_handler(config.active_conn_handler)
-        , m_running(false)
+        : Base(config)
+        , m_ssl_ctx(galay::ssl::SslMethod::TLS_Server)
+    {
+    }
+
+    H2Server(const H2ServerConfig& config, galay::http::HttpRouter&& router)
+        : Base(config, std::move(router))
         , m_ssl_ctx(galay::ssl::SslMethod::TLS_Server)
     {
     }
 
     ~H2Server() {
+        // 先于 m_ssl_ctx 析构停止运行中的协程和连接
         stop();
     }
 
     H2Server(const H2Server&) = delete;
     H2Server& operator=(const H2Server&) = delete;
 
-    H2Server(const H2ServerConfig& config, galay::http::HttpRouter&& router) : H2Server(config)
-    {
-        m_stream_handler = [routes = std::make_shared<galay::http::HttpRouter>(std::move(router))](Http2Stream::ptr stream) {
-            return server_detail::execute_http2_route(routes, std::move(stream));
-        };
-    }
-
-    api::ApiResult<void> start() {
-        if (m_running.load()) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server is already running", 409});
-        if (m_start_attempted) return std::unexpected(api::ApiError{api::ApiErrorCode::kServerError,
-            "server has already attempted to start", 409});
-        m_start_attempted = true;
-        if (!start_internal()) {
-            stop();
-            return std::unexpected(api::ApiError{api::ApiErrorCode::kTransportError, m_start_error, 500});
-        }
-        return {};
-    }
-
-    void start(Http2ConnectionHandler handler) {
-        if (m_running.load()) return;
-        m_stream_handler = std::move(handler);
-        m_active_conn_handler = nullptr;
-        if (!start_internal()) HTTP_LOG_ERROR("[h2] [start-fail]", "error={}", m_start_error);
-    }
-
-    void start(Http2ActiveConnHandler handler) {
-        if (m_running.load()) return;
-        m_active_conn_handler = std::move(handler);
-        if (!start_internal()) HTTP_LOG_ERROR("[h2] [start-fail]", "error={}", m_start_error);
-    }
-
     void set_http1_fallback(
         std::function<Task<void>(galay::http::HttpConnImpl<galay::ssl::SslSocket>)> handler) {
         m_http1_fallback = std::move(handler);
     }
 
-    void stop() {
-        if (!m_running.load()) {
-            stop_started_plugins();
-            m_listeners.clear();
-            return;
-        }
-
-        m_running.store(false);
-        stop_started_plugins();
-        galay::http::server_detail::close_listeners(m_runtime, m_listeners);
-        m_connections.stop(m_runtime);
-        m_runtime.stop();
-        m_listeners.clear();
-    }
-
-    bool is_running() const {
-        return m_running.load();
-    }
-
-    const std::string& start_error() const noexcept { return m_start_error; }
-
-    bool is_ready() const {
-        return m_running.load(std::memory_order_acquire) &&
-               m_listening_loop_count.load(std::memory_order_acquire) > 0;
-    }
-
-    Runtime& get_runtime() {
-        return m_runtime;
-    }
-
-    /**
-     * @brief 注册 h2 accept 后、TLS 握手前执行的插件。
-     * @param plugin 由 server 接管生命周期的插件实例。
-     * @return 注册成功返回 true；服务器已启动或 plugin 为空时返回 false。
-     * @details
-     * - 必须在 start(...) 前调用，启动后不允许修改插件列表。
-     * - `start()` 在 runtime 启动后、accept loop 投递前按注册顺序调用。
-     * - `stop()` 在 runtime 停止前按注册反序调用。
-     * - `handle()` 返回 false 时停止后续插件，并跳过当前连接的 TLS/HTTP/2 处理。
-     */
-    bool add_accept_plugin(std::unique_ptr<galay::http::plugin::AcceptPlugin<galay::ssl::SslSocket>> plugin) {
-        if (m_running.load() || !plugin) {
-            return false;
-        }
-
-        m_accept_plugins.push_back(std::move(plugin));
-        return true;
-    }
-
 private:
-
-    /**
-     * @brief 将 TLS server 拥有的 root task 绑定到当前 Runtime 后提交。
-     * @param scheduler 执行异步操作的 IO 调度器
-     * @param task 协程任务
-     * @return 任务提交成功时返回 true，否则返回 false
-     */
-    template <typename T>
-    bool schedule_runtime_task(Scheduler* scheduler, Task<T> task) {
-        if (scheduler == nullptr || !task.is_valid()) {
-            return false;
-        }
-        TaskRef task_ref = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
-        galay::kernel::detail::set_task_runtime(task_ref, &m_runtime);
-        galay::kernel::detail::set_task_scheduler(task_ref, scheduler);
-        return scheduler->schedule(std::move(task_ref));
+    bool prepare_transport() {
+        return init_ssl_context();
     }
 
-
-    bool start_internal() {
-        if (m_running.load()) {
-            m_start_error = "server is already running";
-            return false;
-        }
-        m_start_error.clear();
-        if (!m_stream_handler && !m_active_conn_handler) {
-            m_start_error = "missing HTTP/2 stream handler";
-            return false;
-        }
-        if (!init_ssl_context()) {
-            return false;
-        }
-
-        auto runtime_start = m_runtime.start();
-        if (!runtime_start.has_value()) {
-            m_start_error = "runtime: " + std::string(runtime_start.error().message());
-            HTTP_LOG_ERROR("[h2] [runtime-start-fail]",
-                           "error={}",
-                           runtime_start.error().message());
-            return false;
-        }
-        m_connections.start(m_runtime);
-        if (!start_plugins()) {
-            m_start_error = "accept plugin failed to start";
-            m_connections.stop(m_runtime);
-            m_runtime.stop();
-            return false;
-        }
-        const size_t io_scheduler_count = m_runtime.get_io_scheduler_count();
-        if (io_scheduler_count == 0) {
-            m_start_error = "server requires at least one IO scheduler";
-            stop_started_plugins();
-            m_connections.stop(m_runtime);
-            m_runtime.stop();
-            return false;
-        }
-        m_listeners.reserve(io_scheduler_count);
-        for (size_t i = 0; i < io_scheduler_count; ++i) {
-            auto listener = galay::http::server_detail::create_listener(m_config.host, m_config.port, m_config.backlog);
-            if (!listener) {
-                m_start_error = "listen " + m_config.host + ":" + std::to_string(m_config.port) + ": " + listener.error().message();
-                stop_started_plugins();
-                m_connections.stop(m_runtime);
-                m_runtime.stop();
-                m_listeners.clear();
-                return false;
-            }
-            m_listeners.push_back(std::move(*listener));
-        }
-        m_running.store(true);
-        for (size_t i = 0; i < io_scheduler_count; i++) {
-            auto* scheduler = m_runtime.get_io_scheduler(i);
-            if (scheduler) {
-                auto loop = server_loop(scheduler, &m_listeners[i]);
-                if (!schedule_runtime_task(scheduler, std::move(loop))) {
-                    m_start_error = "failed to schedule server loop " + std::to_string(i);
-                    m_running.store(false);
-                    stop_started_plugins();
-                    galay::http::server_detail::close_listeners(m_runtime, m_listeners);
-                    m_connections.stop(m_runtime);
-                    m_runtime.stop();
-                    m_listeners.clear();
-                    return false;
-                }
-            }
-        }
-        return true;
+    galay::ssl::SslSocket make_client_socket(GHandle handle) {
+        return galay::ssl::SslSocket(&m_ssl_ctx, handle);
     }
 
     bool init_ssl_context() {
@@ -1316,76 +1187,6 @@ private:
         }
 
         return true;
-    }
-
-    Task<void> server_loop(IOScheduler* scheduler, AsyncTcpSocket* listener_socket) {
-        if (!listener_socket) co_return;
-        auto& listener = *listener_socket;
-        // 阶段 1：注册 server_loop 退出守卫，确保循环结束时扣减运行计数
-        struct LoopExitGuard {
-            H2Server* server;
-            ~LoopExitGuard() {
-                server->m_listening_loop_count.fetch_sub(1, std::memory_order_acq_rel);
-            }
-        } guard{this};
-
-        m_listening_loop_count.fetch_add(1, std::memory_order_release);
-
-        // 阶段 8：主 accept 循环，运行期间持续等待新连接
-        while (m_running.load()) {
-            Host client_host;
-            auto accept_result = co_await listener.accept(&client_host);
-            // 阶段 9：处理 accept 失败，服务器仍运行时继续循环
-            if (!accept_result) {
-                if (m_running.load()) {
-                }
-                continue;
-            }
-
-            // 阶段 10：根据 accept 得到的句柄构造 SSL 客户端 socket
-            galay::ssl::SslSocket client_socket(&m_ssl_ctx, *accept_result);
-            // 阶段 11：配置客户端 socket 的非阻塞与 TCP_NODELAY 选项
-            auto nonblock_result = client_socket.option().handle_non_block();
-            if (!nonblock_result) {
-                continue;
-            }
-            if (m_config.tcp_no_delay) {
-                auto nodelay_result = client_socket.option().handle_tcp_no_delay();
-                if (!nodelay_result) {
-                    HTTP_LOG_DEBUG("[socket] [nodelay]", "failed to set TCP_NODELAY");
-                }
-            }
-
-            // 阶段 12：执行 accept plugin，允许插件在 TLS 握手前拦截连接
-            auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
-            bool continuing = continuing_result.value_or(false);
-            if (!continuing) {
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail] [client]",
-                                  "error={}",
-                                  close_result.error().message());
-                }
-                continue;
-            }
-
-            // 阶段 13：选择连接处理调度器，默认回退到当前 IO 调度器
-            auto* target_scheduler = m_runtime.get_next_io_scheduler();
-            if (target_scheduler == nullptr) {
-                target_scheduler = scheduler;
-            }
-            // 阶段 14：投递 TLS HTTP/2 连接处理任务，投递失败时关闭客户端 socket
-            if (!schedule_runtime_task(target_scheduler, handle_connection(std::move(client_socket)))) {
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail] [client]",
-                                  "error={}",
-                                  close_result.error().message());
-                }
-            }
-        }
-
-        co_return;
     }
 
     Task<void> read_connection_preface(galay::ssl::SslSocket& socket,
@@ -1452,43 +1253,18 @@ private:
         auto local_settings =
             Http2ConnImpl<galay::ssl::SslSocket>::make_settings_frame_from_config(m_config);
         if (conn.apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
-            connection_scope.release_handle();
-            auto close_result = co_await conn.close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[h2] [close-fail]",
-                              "error={}",
-                              close_result.error().message());
-            }
+            co_await close_conn_with_scope(conn, connection_scope);
             co_return;
         }
         conn.runtime_config().from(m_config);
 
         auto settings_result = co_await conn.send_settings();
         if (!settings_result) {
-            connection_scope.release_handle();
-            auto close_result = co_await conn.close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[h2] [close-fail]",
-                              "error={}",
-                              close_result.error().message());
-            }
+            co_await close_conn_with_scope(conn, connection_scope);
             co_return;
         }
 
-        conn.init_stream_manager();
-        auto* mgr = conn.stream_manager();
-        if (m_active_conn_handler) {
-            co_await mgr->start(m_active_conn_handler);
-        } else {
-            co_await mgr->start(m_stream_handler);
-        }
-        connection_scope.release_handle();
-        auto close_result = co_await conn.close();
-        if (!close_result) {
-            HTTP_LOG_WARN("[h2] [close-fail]",
-                          "error={}",
-                          close_result.error().message());
-        }
+        co_await run_http2_stream_manager(conn, connection_scope);
         co_return;
     }
 
@@ -1504,57 +1280,8 @@ private:
         co_return;
     }
 
-    bool start_plugins() {
-        m_started_plugin_count = 0;
-        for (auto& plugin : m_accept_plugins) {
-            if (!plugin->start(m_runtime)) {
-                HTTP_LOG_ERROR("[accept-plugin] [start-fail]", "error=start returned false");
-                stop_started_plugins();
-                return false;
-            }
-            ++m_started_plugin_count;
-        }
-        return true;
-    }
-
-    void stop_started_plugins() noexcept {
-        while (m_started_plugin_count > 0) {
-            --m_started_plugin_count;
-            m_accept_plugins[m_started_plugin_count]->stop();
-        }
-    }
-
-    Task<bool> run_accept_plugins(galay::ssl::SslSocket& client_socket, const Host& client_host) {
-        for (auto& plugin : m_accept_plugins) {
-            auto plugin_result = co_await plugin->handle(get_runtime(), client_socket, client_host);
-            if (!plugin_result) {
-                HTTP_LOG_ERROR("[accept-plugin] [task-fail]",
-                               "error={}",
-                               plugin_result.error().message());
-                co_return false;
-            }
-            if (!plugin_result.value()) {
-                co_return false;
-            }
-        }
-        co_return true;
-    }
-
-private:
-    Runtime m_runtime;
-    H2ServerConfig m_config;
-    Http2ConnectionHandler m_stream_handler;
-    Http2ActiveConnHandler m_active_conn_handler;
     std::function<Task<void>(galay::http::HttpConnImpl<galay::ssl::SslSocket>)> m_http1_fallback;
-    std::vector<std::unique_ptr<galay::http::plugin::AcceptPlugin<galay::ssl::SslSocket>>> m_accept_plugins;
-    std::size_t m_started_plugin_count = 0;
-    std::atomic<bool> m_running;
-    std::atomic<size_t> m_listening_loop_count{0};
-    std::vector<AsyncTcpSocket> m_listeners;
-    galay::http::server_detail::ServerConnections m_connections;
-    std::string m_start_error;
     galay::ssl::SslContext m_ssl_ctx;
-    bool m_start_attempted = false;
 };
 
 template<bool EnableDocs>
