@@ -412,18 +412,29 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                         }
                     }
                     const json::ParseOptions options{.unknown_fields = json::UnknownFieldPolicy::reject};
-                    auto body = json::parse(absent ? std::string_view("{}") : std::string_view(request.body_str()), options);
-                    if (!body) return std::unexpected(binding_detail::bad_request(std::move(body.error())));
-                    const auto selected = [&members](const auto& descriptor) {
-                        return std::none_of(members.begin(), members.end(), [&descriptor](const auto& member) {
-                            return member.field_name == descriptor.name;
-                        });
-                    };
-                    if (auto decoded = json::decode_fields_into(*body, input, selected, options); !decoded) {
-                        return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
+                    std::optional<json::Json> parsed_body;
+                    if (!absent) {
+                        auto body = json::parse_borrowed(std::string_view(request.body_str()), options);
+                        if (!body) return std::unexpected(binding_detail::bad_request(std::move(body.error())));
+                        parsed_body.emplace(std::move(*body));
+                    }
+                    const json::Json& body_ref = absent ? json::empty_object() : *parsed_body;
+                    if (members.empty()) {
+                        if (auto decoded = json::decode_fields_into(body_ref, input, json::detail::AllFields{}, options); !decoded) {
+                            return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
+                        }
+                    } else {
+                        const auto selected = [&members](const auto& descriptor) {
+                            return std::none_of(members.begin(), members.end(), [&descriptor](const auto& member) {
+                                return member.field_name == descriptor.name;
+                            });
+                        };
+                        if (auto decoded = json::decode_fields_into(body_ref, input, selected, options); !decoded) {
+                            return std::unexpected(binding_detail::bad_request(std::move(decoded.error())));
+                        }
                     }
                     for (const auto& [field_name, err] : body_default_errors) {
-                        if (!body->contains(field_name)) {
+                        if (!body_ref.contains(field_name)) {
                             return std::unexpected(err);
                         }
                     }

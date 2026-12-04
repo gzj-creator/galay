@@ -132,26 +132,39 @@ std::expected<std::string, McpError> make_request_params(const RequestMeta& meta
     if (!result) return std::unexpected(McpError::invalid_params(result.error()));
     return std::move(*result);
 }
+namespace {
+struct InboundEnvelopeHeader {
+    std::string version{JSONRPC_VERSION};
+    std::optional<RequestId> id;
+    std::optional<std::string> method;
+};
+constexpr auto reflect_fields(std::type_identity<InboundEnvelopeHeader>) {
+    return std::make_tuple(
+        json::make_field("jsonrpc", &InboundEnvelopeHeader::version),
+        json::make_field("id", &InboundEnvelopeHeader::id, json::FieldPolicy{.omit_empty = true, .reject_null = true}),
+        json::make_field("method", &InboundEnvelopeHeader::method, json::FieldPolicy{.omit_empty = true}));
+}
+} // namespace
+
 std::expected<ParsedRequest, McpError> parse_request(std::string_view body) {
     auto document = json::parse(body);
     if (!document) return std::unexpected(McpError::parse_error(document.error()));
-    auto fields = json::decode<EnvelopeFields>(*document);
+    auto fields = json::decode<InboundEnvelopeHeader>(*document);
     if (!fields || fields->version != JSONRPC_VERSION || !fields->id || !fields->method)
         return std::unexpected(McpError::invalid_request(fields ? "missing or invalid envelope" : fields.error()));
-    if (!fields->params) return std::unexpected(McpError::invalid_params("missing params"));
-    auto params = json::deserialize<json::Json>(*fields->params);
-    if (!params) return std::unexpected(McpError::invalid_params(params.error()));
-    auto meta = json::decode_member<RequestMeta>(*params, "_meta");
+    auto params = document->slice("params");
+    if (!params.valid()) return std::unexpected(McpError::invalid_params("missing params"));
+    auto meta = json::decode_member<RequestMeta>(params, "_meta");
     if (!meta) return std::unexpected(McpError::invalid_params(meta.error()));
     ParsedRequest parsed;
-    parsed.request = {std::move(*fields->id), std::move(*fields->method), std::move(*params), std::move(*meta)};
+    parsed.request = {std::move(*fields->id), std::move(*fields->method), std::move(params), std::move(*meta)};
     return parsed;
 }
 std::expected<ParsedResult, McpError> parse_result(std::string_view body) {
-    auto type = json::deserialize_member<std::string>(body, "resultType");
-    if (!type) return std::unexpected(McpError::invalid_response(type.error()));
-    auto result = json::deserialize<json::Json>(body);
+    auto result = json::parse(body);
     if (!result) return std::unexpected(McpError::parse_error(result.error()));
+    auto type = json::decode_member<std::string>(*result, "resultType");
+    if (!type) return std::unexpected(McpError::invalid_response(type.error()));
     ParsedResult parsed;
     parsed.result.typeName = std::move(*type);
     parsed.result.type = parsed.result.typeName == "complete" ? ResultType::Complete :
@@ -203,26 +216,26 @@ std::string GetPromptResult::encode() const {
 std::expected<ParsedResponse, McpError> parse_response(std::string_view body) {
     auto document = json::parse(body);
     if (!document) return std::unexpected(McpError::parse_error(document.error()));
-    auto fields = json::decode<EnvelopeFields>(*document);
+    auto fields = json::decode<InboundEnvelopeHeader>(*document);
     if (!fields || fields->version != JSONRPC_VERSION)
         return std::unexpected(McpError::invalid_response(fields ? "missing or invalid jsonrpc" : fields.error()));
-    if (fields->result.has_value() == fields->error.has_value())
+    auto result_slice = document->slice("result");
+    auto error_slice = document->slice("error");
+    if (result_slice.valid() == error_slice.valid())
         return std::unexpected(McpError::invalid_response("response must contain exactly one of result or error"));
     ParsedResponse parsed;
     if (fields->id) parsed.response.id = std::move(*fields->id);
-    parsed.response.hasResult = fields->result.has_value();
-    parsed.response.hasError = fields->error.has_value();
-    if (fields->result) {
+    parsed.response.hasResult = result_slice.valid();
+    parsed.response.hasError = error_slice.valid();
+    if (result_slice.valid()) {
         if (!fields->id) return std::unexpected(McpError::invalid_response("result response missing id"));
-        auto result = parse_result(*fields->result);
-        if (!result) return std::unexpected(result.error());
-        parsed.response.result = std::move(result->result.result);
+        auto type = json::decode_member<std::string>(result_slice, "resultType");
+        if (!type) return std::unexpected(McpError::invalid_response(type.error()));
+        parsed.response.result = std::move(result_slice);
     } else {
-        auto error = json::deserialize<galay::mcp::JsonRpcError>(*fields->error);
+        auto error = json::decode<galay::mcp::JsonRpcError>(error_slice);
         if (!error) return std::unexpected(McpError::invalid_response(error.error()));
-        auto value = json::deserialize<json::Json>(*fields->error);
-        if (!value) return std::unexpected(McpError::invalid_response(value.error()));
-        parsed.response.error = std::move(*value);
+        parsed.response.error = std::move(error_slice);
     }
     return parsed;
 }
