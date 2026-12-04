@@ -48,6 +48,9 @@
 #if __has_include("../../galay-http/protoc/http_error.h")
 #include "../../galay-http/protoc/http_error.h"
 #endif
+#if __has_include("../../galay-http/protoc/http_fast.h")
+#include "../../galay-http/protoc/http_fast.h"
+#endif
 #if __has_include("../../galay-http/protoc/http_header.h")
 #include "../../galay-http/protoc/http_header.h"
 #endif
@@ -68,6 +71,12 @@
 #endif
 #if __has_include("../../galay-http/protoc/route_params.h")
 #include "../../galay-http/protoc/route_params.h"
+#endif
+#if __has_include("../../galay-http/server/http_policy.h")
+#include "../../galay-http/server/http_policy.h"
+#endif
+#if __has_include("../../galay-kernel/async/async_byte_stream.h")
+#include "../../galay-kernel/async/async_byte_stream.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"

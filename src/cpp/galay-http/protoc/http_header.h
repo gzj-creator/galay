@@ -229,6 +229,14 @@ namespace galay::http {
         void set_common_header(CommonHeaderIndex idx, std::string value);
 
         /**
+         * @brief 以 string_view 设置常见头部字段（零临时字符串分配）
+         * @param idx 常见头部索引
+         * @param value 头部值视图
+         * @return 无返回值
+         */
+        void set_common_header_view(CommonHeaderIndex idx, std::string_view value);
+
+        /**
          * @brief 获取常见头部字段值（fast-path）
          * @param idx 常见头部索引
          * @return 头部值的 string_view
@@ -489,6 +497,8 @@ namespace galay::http {
         bool m_hasContentLength = false;                      ///< 是否已经见过 Content-Length
     };
 
+    class HttpResponse;
+
     /**
      * @brief HTTP 响应头
      * @details 封装状态行（版本、状态码）与头部字段，支持增量解析。
@@ -513,6 +523,12 @@ namespace galay::http {
         HttpResponseHeader clone() const;
 
         friend class HttpResponse;
+        friend std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
+            const char* data,
+            size_t len,
+            size_t max_body_size,
+            HttpMethod request_method,
+            HttpResponse& out);
 
         /**
          * @brief 获取 HTTP 版本的可变引用

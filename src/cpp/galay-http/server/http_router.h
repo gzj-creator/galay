@@ -456,7 +456,11 @@ private:
                                       size_t fileSize,
                                       const std::string& mimeType,
                                       const StaticFileSetting& config,
-                                      std::time_t lastModified = 0);
+                                      std::time_t lastModified = 0,
+                                      uint64_t inode = 0,
+                                      int64_t lastModifiedNsec = 0,
+                                      std::time_t statusChanged = 0,
+                                      int64_t statusChangedNsec = 0);
 
     /**
      * @brief 发送单个 Range 响应（206 Partial Content）

@@ -1062,7 +1062,11 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
                                  fileSize,
                                  mimeType,
                                  config,
-                                 metadata.last_modified);
+                                 metadata.last_modified,
+                                 metadata.inode,
+                                 metadata.last_modified_nsec,
+                                 metadata.status_changed,
+                                 metadata.status_changed_nsec);
         co_return;
     };
 }
@@ -1179,7 +1183,11 @@ HttpRouteHandler HttpRouter::create_single_file_handler(const std::string& fileP
                                  fileSize,
                                  mimeType,
                                  config,
-                                 metadata.last_modified);
+                                 metadata.last_modified,
+                                 metadata.inode,
+                                 metadata.last_modified_nsec,
+                                 metadata.status_changed,
+                                 metadata.status_changed_nsec);
         co_return;
     };
 }
@@ -1515,9 +1523,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                        size_t fileSize,
                                        const std::string& mimeType,
                                        const StaticFileSetting& config,
-                                       std::time_t lastModified)
+                                       std::time_t lastModified,
+                                       uint64_t inode,
+                                       int64_t lastModifiedNsec,
+                                       std::time_t statusChanged,
+                                       int64_t statusChangedNsec)
 {
-    // 生成稳定 ETag（mtime + size + inode/路径哈希）
+    // 生成稳定 ETag（mtime + size + inode，优先复用 inspect 结果避免 IO 线程阻塞 stat）
     if (lastModified == 0) {
         // fallback: 使用当前时间，避免空值
         lastModified = std::time(nullptr);
@@ -1526,7 +1538,9 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
     const bool enableEtag = config.is_enable_e_tag();
     std::string etag;
     if (enableEtag) {
-        etag = ETagGenerator::generate_strong(filePath, fileSize, lastModified);
+        etag = (inode != 0)
+            ? ETagGenerator::format_strong(inode, fileSize, lastModified)
+            : ETagGenerator::generate_strong(filePath, fileSize, lastModified);
     }
     std::string lastModifiedStr = ETagGenerator::format_http_date(lastModified);
 
@@ -1663,7 +1677,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
 
     switch (mode) {
         case FileTransferMode::MEMORY: {
-            auto awaited_read = co_await StaticFileReader::read_all(filePath, fileSize);
+            auto awaited_read = co_await StaticFileReader::read_all(filePath,
+                                                                    fileSize,
+                                                                    inode,
+                                                                    lastModified,
+                                                                    lastModifiedNsec,
+                                                                    statusChanged,
+                                                                    statusChangedNsec);
             if (!awaited_read.has_value()) {
                 HTTP_LOG_ERROR("[file] [async-read-await-fail]",
                                "path={} error={}",

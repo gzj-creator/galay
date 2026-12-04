@@ -331,7 +331,7 @@ public:
      */
     void start(HttpConnHandler handler) {
         if (m_running.load()) return;
-        m_use_fast_tcp_route_loop = false;
+        m_use_fast_route_loop = false;
         m_handler = std::move(handler);
         if (!start_internal()) HTTP_LOG_ERROR("[server] [start-fail]", "error={}", m_start_error);
     }
@@ -346,195 +346,17 @@ public:
      * - 进行路由匹配和缺省 404 响应
      * - 在循环结束后关闭连接
      *
-     * 连接 handler 使用明文 HttpConn；request/fast handler 同时支持 HTTP 和 HTTPS。
+     * 连接 handler 使用明文 HttpConn；request/fast handler 同时支持 HTTP 和 HTTPS，
+     * 且 HTTP 与 HTTPS 共用零拷贝 `parse_http1_request_fast` 与连接级复用缓冲池。
      */
     void start(HttpRouter&& router) {
         if (m_running.load()) return;
         m_router = std::move(router);
-
-        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-            m_use_fast_tcp_route_loop = true;
-            m_handler = [this](HttpConnImpl<SocketType> conn) -> Task<void> {
-                co_await handle_tcp_route_connection(std::move(conn.m_socket), std::nullopt);
-                co_return;
-            };
-        } else {
-            m_use_fast_tcp_route_loop = false;
-            m_handler = [this, drain_connections = !m_router->has_connection_handlers()](HttpConnImpl<SocketType> conn) -> Task<void> {
-                std::optional<server_detail::ServerConnections::Scope> connection_scope;
-                if (drain_connections) {
-                    auto tracked = co_await m_connections.attach(conn.get_socket().handle().fd);
-                    if (!tracked) {
-                        HTTP_LOG_WARN("[server] [connection-track-fail]", "error={}", tracked.error().message());
-                        auto close_result = co_await conn.close();
-                        if (!close_result && close_result.error().code() != kClosed) {
-                            HTTP_LOG_WARN("[socket] [close-fail]",
-                                          "context=connection-track-fail error={}",
-                                          close_result.error().message());
-                        }
-                        co_return;
-                    }
-                    connection_scope.emplace(std::move(*tracked));
-                }
-                bool keep_alive = true;
-                size_t handled_requests = 0;
-                HttpReaderSetting reader_setting;
-                reader_setting.set_max_header_size(m_config.policy.request_limits.max_header_size);
-                reader_setting.set_max_header_count(m_config.policy.request_limits.max_header_count);
-                reader_setting.set_max_header_line_size(m_config.policy.request_limits.max_header_line_size);
-                reader_setting.set_max_uri_size(m_config.policy.request_limits.max_uri_size);
-                reader_setting.set_max_body_size(m_config.policy.request_limits.max_body_size);
-                HttpWriterSetting writer_setting;
-                writer_setting.set_send_timeout(
-                    static_cast<int>(m_config.policy.timeouts.response_write_timeout.count()));
-                conn.set_default_writer_setting(writer_setting);
-
-                auto reader = conn.get_reader(reader_setting);
-                auto writer = conn.get_writer();
-                HttpRequest request;
-
-                while (keep_alive) {
-                    const bool waiting_for_initial_request = handled_requests == 0;
-                    const auto read_timeout = waiting_for_initial_request
-                        ? m_config.policy.timeouts.request_header_timeout
-                        : m_config.policy.keep_alive.keep_alive_idle_timeout;
-                    request.reset();
-                    auto read_result = co_await reader.get_request(request)
-                        .timeout(read_timeout)
-                        .body_timeout(m_config.policy.timeouts.request_body_timeout);
-
-                    if (!read_result) {
-                        const auto& error = read_result.error();
-                        const bool is_disconnect_like = error.code() == kConnectionClose;
-                        const bool is_timeout_like =
-                            error.code() == kRecvTimeOut ||
-                            error.code() == kSendTimeOut ||
-                            error.code() == kRequestTimeOut;
-
-                        if (is_disconnect_like) {
-                            HTTP_LOG_DEBUG("[recv] [disconnect]", "code={}", static_cast<int>(error.code()));
-                        } else if (is_timeout_like) {
-                            HTTP_LOG_WARN("[recv] [timeout]", "code={} msg={}", static_cast<int>(error.code()), error.message());
-                        } else {
-                            HTTP_LOG_ERROR("[recv] [fail]", "code={} msg={}", static_cast<int>(error.code()), error.message());
-                        }
-
-                        const bool should_send_timeout_response =
-                            is_timeout_like && waiting_for_initial_request;
-
-                        if ((!is_disconnect_like && !is_timeout_like) || should_send_timeout_response) {
-                            auto response = HttpHelper::default_http_response(error.to_http_status_code());
-                            (void)response.header().header_pairs().add_header_pair("Connection", "close");
-                            auto write_result = co_await writer.send_response(response);
-                            if (!write_result) {
-                                HTTP_LOG_ERROR("[send] [fail]", "code={} msg={}",
-                                              static_cast<int>(write_result.error().code()),
-                                              write_result.error().message());
-                            }
-                        }
-                        break;
-                    }
-
-                    keep_alive = m_config.policy.keep_alive.enabled &&
-                                 request.header().is_keep_alive() &&
-                                 !request.header().is_connection_close();
-                    ++handled_requests;
-                    if (m_config.policy.keep_alive.max_requests_per_connection > 0 &&
-                        handled_requests >= m_config.policy.keep_alive.max_requests_per_connection) {
-                        keep_alive = false;
-                    }
-
-                    const bool head = request.header().method() == HttpMethod::HEAD;
-                    auto match = m_router->find_handler(request.header().method(), request.header().uri());
-                    request.set_route_params(std::move(match.params));
-
-                    if (!match.request_handler && !match.fast_handler) {
-                        auto response = Http1_1ResponseBuilder()
-                            .status(HttpStatusCode::NotFound_404)
-                            .header("Content-Type", "text/plain")
-                            .body("404 Not Found")
-                            .build_move();
-                        auto result = co_await writer.send_response(response);
-                        if (!result) {
-                            HTTP_LOG_ERROR("[send] [fail]", "code={} msg={}", static_cast<int>(result.error().code()), result.error().message());
-                        }
-                        if (!keep_alive) {
-                            break;
-                        }
-                        continue;
-                    }
-
-                    if (match.fast_handler) {
-                        HttpRequestView req_view;
-                        auto& hdr = request.header();
-                        req_view.populate_from(hdr.method(),
-                                               hdr.version(),
-                                               hdr.uri(),
-                                               request.body_str(),
-                                               hdr.is_keep_alive(),
-                                               hdr.is_connection_close(),
-                                               hdr.is_chunked());
-                        hdr.header_pairs().for_each_header(
-                            [&req_view](std::string_view key, std::string_view value) {
-                                req_view.mutable_headers().add(key, value);
-                            });
-                        for (const auto& [k, v] : request.route_params()) {
-                            req_view.mutable_route_params().emplace(k, v);
-                        }
-                        std::string raw_out;
-                        HttpResponseWriter resp_writer(raw_out, keep_alive, head);
-                        (*match.fast_handler)(req_view, resp_writer);
-                        if (!resp_writer.is_committed()) {
-                            resp_writer.finish();
-                        }
-                        if (resp_writer.wants_close()) {
-                            keep_alive = false;
-                        }
-                        const auto sent = co_await writer.send(std::move(raw_out));
-                        if (!sent || !*sent) {
-                            HTTP_LOG_ERROR("[send] [fail]", "error={}",
-                                sent ? "HTTP writer returned false" : sent.error().message());
-                            break;
-                        }
-                    } else if (match.request_handler) {
-                        auto handled = co_await (*match.request_handler)(std::move(request));
-                        if (!handled || !*handled) {
-                            HTTP_LOG_ERROR("[route] [handler-fail]", "error={}",
-                                handled ? handled->error().message() : std::string(handled.error().message()));
-                            break;
-                        }
-                        auto response = std::move(**handled);
-                        const auto connection_header = response.header().header_pairs().add_header_pair(
-                            "Connection", keep_alive ? "keep-alive" : "close");
-                        if (connection_header != kNoError) {
-                            HTTP_LOG_ERROR("[route] [header-fail]", "code={}", static_cast<int>(connection_header));
-                            break;
-                        }
-                        const auto sent = head || response.header().code() == HttpStatusCode::NoContent_204
-                            ? co_await writer.send(response.header().to_string())
-                            : co_await writer.send_response(std::move(response));
-                        if (!sent || !*sent) {
-                            HTTP_LOG_ERROR("[send] [fail]", "error={}",
-                                sent ? "HTTP writer returned false" : sent.error().message());
-                            break;
-                        }
-                    }
-
-                    if (!keep_alive) {
-                        break;
-                    }
-                }
-
-                if (connection_scope) connection_scope->release_handle();
-                auto close_result = co_await conn.close();
-                if (!close_result) {
-                    HTTP_LOG_ERROR("[socket] [close-fail]",
-                                  "context=route-connection error={}",
-                                  close_result.error().message());
-                }
-                co_return;
-            };
-        }
+        m_use_fast_route_loop = true;
+        m_handler = [this](HttpConnImpl<SocketType> conn) -> Task<void> {
+            co_await handle_route_connection(std::move(conn.m_socket), std::nullopt);
+            co_return;
+        };
 
         if (!start_internal()) HTTP_LOG_ERROR("[server] [start-fail]", "error={}", m_start_error);
     }
@@ -620,13 +442,15 @@ protected:
         return scheduler->schedule(std::move(task_ref));
     }
 
-    Task<void> handle_tcp_route_connection(AsyncTcpSocket socket,
-                                           std::optional<size_t> lane_index)
-        requires std::is_same_v<SocketType, AsyncTcpSocket>
+    Task<void> handle_route_connection(
+        SocketType socket,
+        std::optional<size_t> lane_index,
+        std::optional<server_detail::ServerConnections::Scope> existing_scope = std::nullopt)
+        requires galay::async::HandleBackedAsyncByteStream<SocketType>
     {
         const bool drain_connections = !m_router->has_connection_handlers();
-        std::optional<server_detail::ServerConnections::Scope> connection_scope;
-        if (drain_connections) {
+        std::optional<server_detail::ServerConnections::Scope> connection_scope = std::move(existing_scope);
+        if (drain_connections && !connection_scope.has_value()) {
             auto tracked = lane_index.has_value()
                 ? m_connections.attach_sync(*lane_index, socket.handle().fd)
                 : co_await m_connections.attach(socket.handle().fd);
@@ -658,9 +482,6 @@ protected:
                              (limits.max_header_size > 0 ? limits.max_header_size : 65536) +
                              (limits.max_body_size > 0 ? limits.max_body_size : 1024 * 1024) + 4096);
 
-        HttpWriterSetting writer_setting;
-        writer_setting.set_send_timeout(static_cast<int>(timeouts.response_write_timeout.count()));
-
         HttpRequestView req_view;
         RouteParamsView route_params_view;
         HttpRequest owned_request;
@@ -677,35 +498,48 @@ protected:
             }
             size_t sent_total = 0;
             const size_t total = write_buf.size();
-            const int fd = socket.handle().fd;
-            int send_flags = MSG_DONTWAIT;
+            if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+                const int fd = socket.handle().fd;
+                int send_flags = MSG_DONTWAIT;
 #if defined(MSG_NOSIGNAL)
-            send_flags |= MSG_NOSIGNAL;
+                send_flags |= MSG_NOSIGNAL;
 #endif
-            while (sent_total < total) {
-                const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
-                if (n > 0) {
-                    sent_total += static_cast<size_t>(n);
-                    continue;
-                }
-                if (n < 0 && errno == EINTR) {
-                    continue;
-                }
-                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                    while (sent_total < total) {
-                        auto send_res = co_await socket.send(
-                            write_buf.data() + sent_total, total - sent_total)
-                            .timeout(timeouts.response_write_timeout);
-                        if (!send_res || send_res.value() == 0) {
-                            write_buf.clear();
-                            co_return false;
-                        }
-                        sent_total += send_res.value();
+                while (sent_total < total) {
+                    const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
+                    if (n > 0) {
+                        sent_total += static_cast<size_t>(n);
+                        continue;
                     }
-                    break;
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        while (sent_total < total) {
+                            auto send_res = co_await socket.send(
+                                write_buf.data() + sent_total, total - sent_total)
+                                .timeout(timeouts.response_write_timeout);
+                            if (!send_res || send_res.value() == 0) {
+                                write_buf.clear();
+                                co_return false;
+                            }
+                            sent_total += send_res.value();
+                        }
+                        break;
+                    }
+                    write_buf.clear();
+                    co_return false;
                 }
-                write_buf.clear();
-                co_return false;
+            } else {
+                while (sent_total < total) {
+                    auto send_res = co_await socket.send(
+                        write_buf.data() + sent_total, total - sent_total)
+                        .timeout(timeouts.response_write_timeout);
+                    if (!send_res || send_res.value() == 0) {
+                        write_buf.clear();
+                        co_return false;
+                    }
+                    sent_total += send_res.value();
+                }
             }
             write_buf.clear();
             co_return true;
@@ -787,60 +621,64 @@ protected:
                     continue;
                 }
 
-                // Path 3: Legacy HttpRouteHandler(HttpConn&, HttpRequest) or fallback proxy
-                HttpRouteHandler* conn_handler = (entry != nullptr && entry->handler)
-                    ? &entry->handler
-                    : (entry == nullptr && m_router->has_fallback_proxy()
-                           ? m_router->fallback_proxy_handler()
-                           : nullptr);
-                if (conn_handler != nullptr) {
-                    if (!write_buf.empty()) {
-                        const auto flushed = co_await flush_write_buffer();
-                        if (!flushed || !*flushed) {
-                            write_failed = true;
+                // Path 3: Legacy HttpRouteHandler(HttpConn&, HttpRequest) or fallback proxy (plain TCP only)
+                if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+                    HttpRouteHandler* conn_handler = (entry != nullptr && entry->handler)
+                        ? &entry->handler
+                        : (entry == nullptr && m_router->has_fallback_proxy()
+                               ? m_router->fallback_proxy_handler()
+                               : nullptr);
+                    if (conn_handler != nullptr) {
+                        if (!write_buf.empty()) {
+                            const auto flushed = co_await flush_write_buffer();
+                            if (!flushed || !*flushed) {
+                                write_failed = true;
+                                break;
+                            }
+                        }
+                        HttpWriterSetting writer_setting;
+                        writer_setting.set_send_timeout(static_cast<int>(timeouts.response_write_timeout.count()));
+                        owned_request.populate_from_view(req_view, route_params_view);
+                        HttpConnImpl<AsyncTcpSocket> conn(std::move(socket));
+                        conn.set_default_writer_setting(writer_setting);
+                        if (read_pos < read_len) {
+                            const size_t rem = read_len - read_pos;
+                            const size_t copied = conn.ring_buffer().try_write_batch(read_buf.data() + read_pos, rem);
+                            read_pos += copied;
+                        }
+                        const auto handled = co_await (*conn_handler)(conn, std::move(owned_request));
+                        socket = std::move(conn.m_socket);
+                        if (socket.handle() == GHandle::invalid()) {
+                            // Socket ownership was transferred (e.g. WebSocket/h2c upgrade).
+                            if (connection_scope) connection_scope->release_handle();
+                            co_return;
+                        }
+                        if (!handled) {
+                            HTTP_LOG_ERROR("[route] [handler-task-fail]", "error={}", handled.error().message());
+                            keep_alive = false;
                             break;
                         }
-                    }
-                    owned_request.populate_from_view(req_view, route_params_view);
-                    HttpConnImpl<AsyncTcpSocket> conn(std::move(socket));
-                    conn.set_default_writer_setting(writer_setting);
-                    if (read_pos < read_len) {
-                        const size_t rem = read_len - read_pos;
-                        const size_t copied = conn.ring_buffer().try_write_batch(read_buf.data() + read_pos, rem);
-                        read_pos += copied;
-                    }
-                    const auto handled = co_await (*conn_handler)(conn, std::move(owned_request));
-                    socket = std::move(conn.m_socket);
-                    if (socket.handle() == GHandle::invalid()) {
-                        // Socket ownership was transferred (e.g. WebSocket/h2c upgrade).
-                        if (connection_scope) connection_scope->release_handle();
-                        co_return;
-                    }
-                    if (!handled) {
-                        HTTP_LOG_ERROR("[route] [handler-task-fail]", "error={}", handled.error().message());
-                        keep_alive = false;
-                        break;
-                    }
-                    if (conn.ring_buffer().readable() > 0) {
-                        const size_t rb_avail = conn.ring_buffer().readable();
-                        if (read_pos == read_len) {
-                            read_pos = 0;
-                            read_len = 0;
-                        }
-                        if (read_buf.size() - read_len < rb_avail) {
-                            if (read_pos > 0) {
-                                std::memmove(read_buf.data(), read_buf.data() + read_pos, read_len - read_pos);
-                                read_len -= read_pos;
+                        if (conn.ring_buffer().readable() > 0) {
+                            const size_t rb_avail = conn.ring_buffer().readable();
+                            if (read_pos == read_len) {
                                 read_pos = 0;
+                                read_len = 0;
                             }
                             if (read_buf.size() - read_len < rb_avail) {
-                                read_buf.resize(read_len + rb_avail);
+                                if (read_pos > 0) {
+                                    std::memmove(read_buf.data(), read_buf.data() + read_pos, read_len - read_pos);
+                                    read_len -= read_pos;
+                                    read_pos = 0;
+                                }
+                                if (read_buf.size() - read_len < rb_avail) {
+                                    read_buf.resize(read_len + rb_avail);
+                                }
                             }
+                            const size_t drained = conn.ring_buffer().try_read_batch(read_buf.data() + read_len, rb_avail);
+                            read_len += drained;
                         }
-                        const size_t drained = conn.ring_buffer().try_read_batch(read_buf.data() + read_len, rb_avail);
-                        read_len += drained;
+                        continue;
                     }
-                    continue;
                 }
 
                 // Path 4: 404 Not Found
@@ -852,40 +690,53 @@ protected:
                 break;
             }
 
-            // Flush all responses generated in this batch (1 or N pipelined responses) in one syscall!
+            // Flush all responses generated in this batch (1 or N pipelined responses) in one syscall/TLS record batch!
             if (!write_buf.empty()) {
                 size_t sent_total = 0;
                 const size_t total = write_buf.size();
-                const int fd = socket.handle().fd;
-                int send_flags = MSG_DONTWAIT;
-#if defined(MSG_NOSIGNAL)
-                send_flags |= MSG_NOSIGNAL;
-#endif
                 bool ok = true;
-                while (sent_total < total) {
-                    const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
-                    if (n > 0) {
-                        sent_total += static_cast<size_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        while (sent_total < total) {
-                            auto send_res = co_await socket.send(
-                                write_buf.data() + sent_total, total - sent_total)
-                                .timeout(timeouts.response_write_timeout);
-                            if (!send_res || send_res.value() == 0) {
-                                ok = false;
-                                break;
-                            }
-                            sent_total += send_res.value();
+                if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+                    const int fd = socket.handle().fd;
+                    int send_flags = MSG_DONTWAIT;
+#if defined(MSG_NOSIGNAL)
+                    send_flags |= MSG_NOSIGNAL;
+#endif
+                    while (sent_total < total) {
+                        const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
+                        if (n > 0) {
+                            sent_total += static_cast<size_t>(n);
+                            continue;
                         }
+                        if (n < 0 && errno == EINTR) {
+                            continue;
+                        }
+                        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                            while (sent_total < total) {
+                                auto send_res = co_await socket.send(
+                                    write_buf.data() + sent_total, total - sent_total)
+                                    .timeout(timeouts.response_write_timeout);
+                                if (!send_res || send_res.value() == 0) {
+                                    ok = false;
+                                    break;
+                                }
+                                sent_total += send_res.value();
+                            }
+                            break;
+                        }
+                        ok = false;
                         break;
                     }
-                    ok = false;
-                    break;
+                } else {
+                    while (sent_total < total) {
+                        auto send_res = co_await socket.send(
+                            write_buf.data() + sent_total, total - sent_total)
+                            .timeout(timeouts.response_write_timeout);
+                        if (!send_res || send_res.value() == 0) {
+                            ok = false;
+                            break;
+                        }
+                        sent_total += send_res.value();
+                    }
                 }
                 write_buf.clear();
                 if (!ok) {
@@ -927,15 +778,22 @@ protected:
                        ? timeouts.request_header_timeout
                        : ka_policy.keep_alive_idle_timeout);
 
-            // Uses socket.recv -> hits io_uring multishot recv + provided buffer ring on Linux!
+            // Uses socket.recv -> hits io_uring multishot recv on TCP, direct plaintext decrypt into read_buf on SSL!
             auto recv_result = co_await socket.recv(
                 read_buf.data() + read_len, read_buf.size() - read_len)
                 .timeout(read_timeout);
 
             if (!recv_result) {
-                const auto& io_err = recv_result.error();
-                const bool is_timeout = IOError::contains(io_err.code(), kTimeout);
-                const bool is_disconnect = IOError::contains(io_err.code(), kDisconnectError);
+                const auto& err = recv_result.error();
+                bool is_timeout = false;
+                bool is_disconnect = false;
+                if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+                    is_timeout = IOError::contains(err.code(), kTimeout);
+                    is_disconnect = IOError::contains(err.code(), kDisconnectError);
+                } else {
+                    is_timeout = (err.code() == galay::ssl::SslErrorCode::kTimeout);
+                    is_disconnect = (err.code() == galay::ssl::SslErrorCode::kPeerClosed);
+                }
                 if (is_timeout) {
                     if (waiting_for_initial_request) {
                         auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
@@ -943,7 +801,7 @@ protected:
                         (void)co_await flush_write_buffer();
                     }
                 } else if (!is_disconnect) {
-                    HTTP_LOG_DEBUG("[recv] [fail]", "error={}", io_err.message());
+                    HTTP_LOG_DEBUG("[recv] [fail]", "error={}", err.message());
                 }
                 break;
             }
@@ -1131,9 +989,9 @@ protected:
 #endif
 
             if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-                if (m_use_fast_tcp_route_loop) {
+                if (m_use_fast_route_loop) {
                     if (!schedule_runtime_task(target_scheduler,
-                                               handle_tcp_route_connection(std::move(client_socket), target_lane_index))) {
+                                               handle_route_connection(std::move(client_socket), target_lane_index))) {
                         HTTP_LOG_ERROR("[runtime] [schedule-fail]", "context=route-connection-handler");
                     }
                     continue;
@@ -1212,7 +1070,7 @@ protected:
     std::atomic<bool> m_running;            ///< 运行状态标志
     std::atomic<size_t> m_next_worker{0};   ///< 跨核连接分发轮询计数（macOS/BSD 使用）
     bool m_start_attempted = false;
-    bool m_use_fast_tcp_route_loop = false;
+    bool m_use_fast_route_loop = false;
 };
 
 // 类型别名 - HTTP (AsyncTcpSocket)
@@ -1509,9 +1367,15 @@ private:
         }
 
 
-        // 创建连接并调用处理器
+        if (this->m_use_fast_route_loop) {
+            // Directly enter unified zero-copy pipelined route loop, avoiding per-connection 64 KiB RingBuffer allocation
+            // and reusing the already-attached connection scope without an extra attach hop.
+            co_await this->handle_route_connection(std::move(socket), std::nullopt, std::move(connection_scope));
+            co_return;
+        }
+
+        // 创建连接并调用自定义连接处理器
         HttpConnImpl<galay::ssl::SslSocket> conn(std::move(socket));
-        // The route handler attaches its own scope on the same IO owner.
         if (connection_scope) connection_scope->release_handle();
         co_await m_handler(std::move(conn));
         co_return;

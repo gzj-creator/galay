@@ -20,11 +20,13 @@
 #include <fcntl.h>
 #include <functional>
 #include <limits>
+#include <list>
 #include <memory>
 #include <filesystem>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 
 namespace galay::http
@@ -235,39 +237,169 @@ StaticFileMetadataResult inspect_blocking(const std::string& filePath)
                                           canonical_error.value()));
     }
 
-    std::error_code regular_error;
-    if (!fs::is_regular_file(canonical_path, regular_error) || regular_error) {
-        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
-                                          0,
-                                          0,
-                                          regular_error ? regular_error.value() : EINVAL));
-    }
-
-    std::error_code size_error;
-    const uintmax_t raw_size = fs::file_size(canonical_path, size_error);
-    if (size_error || raw_size > std::numeric_limits<size_t>::max()) {
-        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
-                                          0,
-                                          0,
-                                          size_error ? size_error.value() : EOVERFLOW));
-    }
-
-    std::time_t last_modified = 0;
-    struct stat metadata;
-    if (::stat(canonical_path.c_str(), &metadata) == 0) {
-        last_modified = metadata.st_mtime;
-    } else {
+    struct stat metadata{};
+    if (::stat(canonical_path.c_str(), &metadata) != 0) {
         return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
                                           0,
                                           0,
                                           errno));
     }
+    if (!S_ISREG(metadata.st_mode)) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
+                                          0,
+                                          0,
+                                          EINVAL));
+    }
+    if (metadata.st_size < 0 ||
+        static_cast<uintmax_t>(metadata.st_size) > std::numeric_limits<size_t>::max()) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kMetadataFailed,
+                                          0,
+                                          0,
+                                          EOVERFLOW));
+    }
+
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    const int64_t mtime_nsec = static_cast<int64_t>(metadata.st_mtimespec.tv_nsec);
+    const int64_t ctime_nsec = static_cast<int64_t>(metadata.st_ctimespec.tv_nsec);
+#else
+    const int64_t mtime_nsec = static_cast<int64_t>(metadata.st_mtim.tv_nsec);
+    const int64_t ctime_nsec = static_cast<int64_t>(metadata.st_ctim.tv_nsec);
+#endif
 
     return StaticFileMetadata{
         .canonical_path = canonical_path.string(),
-        .file_size = static_cast<size_t>(raw_size),
-        .last_modified = last_modified,
+        .file_size = static_cast<size_t>(metadata.st_size),
+        .last_modified = metadata.st_mtime,
+        .last_modified_nsec = mtime_nsec,
+        .status_changed = metadata.st_ctime,
+        .status_changed_nsec = ctime_nsec,
+        .inode = static_cast<uint64_t>(metadata.st_ino),
     };
+}
+
+#if !defined(USE_IOURING)
+StaticFileReadResult open_and_read_blocking(const std::string& filePath,
+                                            size_t offset,
+                                            size_t length)
+{
+    if (length == 0) {
+        return std::string{};
+    }
+    auto offset_result = checked_offset(offset, length);
+    if (!offset_result.has_value()) {
+        return std::unexpected(offset_result.error());
+    }
+
+    galay::kernel::FileDescriptor descriptor;
+    auto opened = descriptor.open(filePath.c_str(), O_RDONLY | O_CLOEXEC);
+    if (!opened.has_value()) {
+        return std::unexpected(make_error(StaticFileReadErrorCode::kOpenFailed,
+                                          length,
+                                          0,
+                                          static_cast<int>(opened.error().code() >> 32)));
+    }
+    return read_descriptor_blocking(descriptor.get(), offset, length);
+}
+#endif
+
+// Bounded per-IO-thread small-file body cache, strictly validated against fresh stat metadata
+// (inode + file_size + mtime sec/nsec + ctime sec/nsec) so updates are immediately reflected.
+struct SmallFileCacheEntry
+{
+    std::string key;
+    std::string content;
+    uint64_t inode = 0;
+    size_t file_size = 0;
+    std::time_t mtime_sec = 0;
+    int64_t mtime_nsec = 0;
+    std::time_t ctime_sec = 0;
+    int64_t ctime_nsec = 0;
+};
+
+class ThreadLocalSmallFileCache
+{
+public:
+    static constexpr size_t kMaxFileSize = 64 * 1024;
+    static constexpr size_t kMaxEntries = 256;
+    static constexpr size_t kMaxTotalBytes = 8 * 1024 * 1024;
+
+    const std::string* find_valid(const std::string& path,
+                                  size_t file_size,
+                                  uint64_t inode,
+                                  std::time_t mtime_sec,
+                                  int64_t mtime_nsec,
+                                  std::time_t ctime_sec,
+                                  int64_t ctime_nsec) noexcept
+    {
+        auto it = m_index.find(path);
+        if (it == m_index.end()) {
+            return nullptr;
+        }
+        auto list_it = it->second;
+        if (list_it->inode != inode ||
+            list_it->file_size != file_size ||
+            list_it->mtime_sec != mtime_sec ||
+            list_it->mtime_nsec != mtime_nsec ||
+            list_it->ctime_sec != ctime_sec ||
+            list_it->ctime_nsec != ctime_nsec) {
+            m_total_bytes -= list_it->content.size();
+            m_lru.erase(list_it);
+            m_index.erase(it);
+            return nullptr;
+        }
+        if (list_it != m_lru.begin()) {
+            m_lru.splice(m_lru.begin(), m_lru, list_it);
+        }
+        return &list_it->content;
+    }
+
+    void put(const std::string& path,
+             const std::string& content,
+             uint64_t inode,
+             std::time_t mtime_sec,
+             int64_t mtime_nsec,
+             std::time_t ctime_sec,
+             int64_t ctime_nsec)
+    {
+        if (content.size() > kMaxFileSize) {
+            return;
+        }
+        if (auto it = m_index.find(path); it != m_index.end()) {
+            m_total_bytes -= it->second->content.size();
+            m_lru.erase(it->second);
+            m_index.erase(it);
+        }
+        while (!m_lru.empty() &&
+               (m_lru.size() >= kMaxEntries || m_total_bytes + content.size() > kMaxTotalBytes)) {
+            const auto& back = m_lru.back();
+            m_total_bytes -= back.content.size();
+            m_index.erase(back.key);
+            m_lru.pop_back();
+        }
+        m_lru.push_front(SmallFileCacheEntry{
+            .key = path,
+            .content = content,
+            .inode = inode,
+            .file_size = content.size(),
+            .mtime_sec = mtime_sec,
+            .mtime_nsec = mtime_nsec,
+            .ctime_sec = ctime_sec,
+            .ctime_nsec = ctime_nsec,
+        });
+        m_index.emplace(m_lru.front().key, m_lru.begin());
+        m_total_bytes += content.size();
+    }
+
+private:
+    std::list<SmallFileCacheEntry> m_lru;
+    std::unordered_map<std::string, std::list<SmallFileCacheEntry>::iterator> m_index;
+    size_t m_total_bytes = 0;
+};
+
+ThreadLocalSmallFileCache& small_file_cache() noexcept
+{
+    thread_local ThreadLocalSmallFileCache cache;
+    return cache;
 }
 
 StaticFileDescriptorResult open_for_sendfile_blocking(const std::string& filePath)
@@ -333,9 +465,41 @@ galay::kernel::Task<StaticFileSessionResult> StaticFileReader::open(
 
 galay::kernel::Task<StaticFileReadResult> StaticFileReader::read_all(
     const std::string& filePath,
-    size_t fileSize)
+    size_t fileSize,
+    uint64_t inode,
+    std::time_t lastModified,
+    int64_t lastModifiedNsec,
+    std::time_t statusChanged,
+    int64_t statusChangedNsec)
 {
-    return read_at(filePath, 0, fileSize);
+    if (fileSize == 0) {
+        co_return std::string{};
+    }
+
+    const bool cacheable = (inode != 0 && fileSize <= ThreadLocalSmallFileCache::kMaxFileSize);
+    if (cacheable) {
+        if (const std::string* hit = small_file_cache().find_valid(
+                filePath, fileSize, inode, lastModified, lastModifiedNsec, statusChanged, statusChangedNsec);
+            hit != nullptr) {
+            co_return *hit;
+        }
+    }
+
+    auto read_task = co_await read_at(filePath, 0, fileSize);
+    if (!read_task.has_value()) {
+        co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed, fileSize));
+    }
+    StaticFileReadResult result = std::move(read_task.value());
+    if (cacheable && result.has_value()) {
+        small_file_cache().put(filePath,
+                               result.value(),
+                               inode,
+                               lastModified,
+                               lastModifiedNsec,
+                               statusChanged,
+                               statusChangedNsec);
+    }
+    co_return std::move(result);
 }
 
 galay::kernel::Task<StaticFileReadResult> StaticFileReader::read_at(
@@ -343,6 +507,24 @@ galay::kernel::Task<StaticFileReadResult> StaticFileReader::read_at(
     size_t offset,
     size_t length)
 {
+    if (length == 0) {
+        co_return std::string{};
+    }
+    auto offset_result = checked_offset(offset, length);
+    if (!offset_result.has_value()) {
+        co_return std::unexpected(offset_result.error());
+    }
+
+#if !defined(USE_IOURING)
+    auto result = co_await run_blocking_operation([filePath, offset, length]() {
+        return open_and_read_blocking(filePath, offset, length);
+    });
+    if (!result.has_value()) {
+        co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed,
+                                            length));
+    }
+    co_return std::move(result.value());
+#else
     auto opened = co_await open(filePath);
     if (!opened.has_value()) {
         co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed,
@@ -360,6 +542,7 @@ galay::kernel::Task<StaticFileReadResult> StaticFileReader::read_at(
                                             length));
     }
     co_return std::move(result.value());
+#endif
 }
 
 galay::kernel::Task<StaticFileReadResult> StaticFileSession::read_at(size_t offset,

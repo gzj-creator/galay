@@ -246,6 +246,146 @@ bool test_security_and_chunked_and_populate()
     return true;
 }
 
+bool test_response_fast_parser()
+{
+    using namespace galay::http;
+
+    // 1. Standard 200 OK with Content-Length
+    const std::string_view resp1 =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Type: application/json\r\n"
+        "X-Request-Id: req-42\r\n"
+        "Content-Length: 13\r\n"
+        "\r\n"
+        "{\"ok\":\"true\"}";
+    HttpResponse out;
+    auto [e1, n1] = parse_http1_response_fast(resp1.data(), resp1.size(), 1024, HttpMethod::GET, out);
+    if (!require(e1 == kNoError && n1 == resp1.size() && out.is_complete(),
+                 "fast response 200 parse failed") ||
+        !require(out.header().version() == HttpVersion::HttpVersion_1_1, "version mismatch") ||
+        !require(out.header().code() == HttpStatusCode::OK_200, "status mismatch") ||
+        !require(out.header().header_pairs().get_value("content-type") == "application/json",
+                 "content-type mismatch") ||
+        !require(out.header().header_pairs().get_value("x-request-id") == "req-42",
+                 "custom header mismatch") ||
+        !require(out.body_str() == "{\"ok\":\"true\"}", "body mismatch")) {
+        return false;
+    }
+
+    // 2. HEAD response suppresses body even with non-zero Content-Length
+    const std::string_view resp_head =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 999\r\n"
+        "\r\n";
+    HttpResponse head_out;
+    auto [e2, n2] = parse_http1_response_fast(
+        resp_head.data(), resp_head.size(), 1024, HttpMethod::HEAD, head_out);
+    if (!require(e2 == kNoError && n2 == resp_head.size() && head_out.is_complete() &&
+                 head_out.body_str().empty(),
+                 "HEAD fast response parse failed")) {
+        return false;
+    }
+
+    // 3. Complete chunked response decoded in one pass
+    const std::string_view resp_chunked =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\nhello\r\n"
+        "6\r\n world\r\n"
+        "0\r\n\r\n";
+    HttpResponse chunk_out;
+    auto [e3, n3] = parse_http1_response_fast(
+        resp_chunked.data(), resp_chunked.size(), 1024, HttpMethod::GET, chunk_out);
+    if (!require(e3 == kNoError && n3 == resp_chunked.size() && chunk_out.is_complete(),
+                 "chunked fast response parse failed") ||
+        !require(chunk_out.body_str() == "hello world", "chunked fast response body mismatch") ||
+        !require(!chunk_out.header().is_chunked(), "transfer-encoding should be removed after full decode")) {
+        return false;
+    }
+
+    // 4. Partial large Content-Length body commits header and streams remaining bytes via from_io_vec
+    const std::string_view part1 =
+        "HTTP/1.1 200 OK\r\n"
+        "Content-Length: 10\r\n"
+        "\r\n"
+        "0123";
+    const std::string_view part2 = "456789";
+    HttpResponse stream_out;
+    auto [e4a, n4a] = parse_http1_response_fast(
+        part1.data(), part1.size(), 1024, HttpMethod::GET, stream_out);
+    if (!require(e4a == kNoError && n4a == part1.size() &&
+                 stream_out.is_header_parsed() && !stream_out.is_complete(),
+                 "partial body fast parse should commit header and partial body")) {
+        return false;
+    }
+    std::vector<iovec> tail_iov{{const_cast<char*>(part2.data()), part2.size()}};
+    auto [e4b, n4b] = stream_out.from_io_vec(tail_iov, 1024, HttpMethod::GET);
+    if (!require(e4b == kNoError && static_cast<size_t>(n4b) == part2.size() &&
+                 stream_out.is_complete() && stream_out.body_str() == "0123456789",
+                 "incremental body continuation after fast header parse failed")) {
+        return false;
+    }
+
+    // 5. Partial chunked body commits header and completes via incremental from_io_vec
+    const std::string_view cpart1 =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "\r\n"
+        "5\r\nhel";
+    const std::string_view cpart2 = "5\r\nhello\r\n0\r\n\r\n";
+    HttpResponse cstream_out;
+    auto [e5a, n5a] = parse_http1_response_fast(
+        cpart1.data(), cpart1.size(), 1024, HttpMethod::GET, cstream_out);
+    const size_t expected_hdr = cpart1.find("\r\n\r\n") + 4;
+    if (!require(e5a == kNoError && n5a == expected_hdr &&
+                 cstream_out.is_header_parsed() && !cstream_out.is_complete(),
+                 "partial chunked fast parse should commit only header")) {
+        return false;
+    }
+    std::vector<iovec> ctail_iov{{const_cast<char*>(cpart2.data()), cpart2.size()}};
+    auto [e5b, n5b] = cstream_out.from_io_vec(ctail_iov, 1024, HttpMethod::GET);
+    if (!require(e5b == kNoError && static_cast<size_t>(n5b) == cpart2.size() &&
+                 cstream_out.is_complete() && cstream_out.body_str() == "hello",
+                 "incremental chunked continuation after fast header parse failed")) {
+        return false;
+    }
+
+    // 6. Incomplete header must not mutate `out`
+    const std::string_view incomplete = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n";
+    HttpResponse inc_out;
+    auto [e6, n6] = parse_http1_response_fast(
+        incomplete.data(), incomplete.size(), 1024, HttpMethod::GET, inc_out);
+    if (!require(e6 == kIncomplete && n6 == 0 && !inc_out.is_header_parsed(),
+                 "incomplete header must return kIncomplete without mutating out")) {
+        return false;
+    }
+
+    // 7. Error cases: invalid version, invalid code, max_body_size overflow, duplicate CL
+    const std::string_view bad_ver = "HTTP/9.9 200 OK\r\n\r\n";
+    auto [e7, n7] = parse_http1_response_fast(bad_ver.data(), bad_ver.size(), 1024, HttpMethod::GET, inc_out);
+    if (!require(e7 == kVersionNotSupport && n7 == 0, "invalid version mismatch")) {
+        return false;
+    }
+    const std::string_view bad_code = "HTTP/1.1 abc OK\r\n\r\n";
+    auto [e8, n8] = parse_http1_response_fast(bad_code.data(), bad_code.size(), 1024, HttpMethod::GET, inc_out);
+    if (!require(e8 == kHttpCodeInvalid && n8 == 0, "invalid status code mismatch")) {
+        return false;
+    }
+    const std::string_view too_big = "HTTP/1.1 200 OK\r\nContent-Length: 2048\r\n\r\n";
+    auto [e9, n9] = parse_http1_response_fast(too_big.data(), too_big.size(), 1024, HttpMethod::GET, inc_out);
+    if (!require(e9 == kRequestEntityTooLarge && n9 == 0, "max_body_size overflow mismatch")) {
+        return false;
+    }
+    const std::string_view dup_cl = "HTTP/1.1 200 OK\r\nContent-Length: 3\r\nContent-Length: 3\r\n\r\nabc";
+    auto [e10, n10] = parse_http1_response_fast(dup_cl.data(), dup_cl.size(), 1024, HttpMethod::GET, inc_out);
+    if (!require(e10 == kBadRequest && n10 == 0, "duplicate Content-Length mismatch")) {
+        return false;
+    }
+
+    return true;
+}
+
 } // namespace
 
 void* operator new(std::size_t size) { return tracked_alloc(size); }
@@ -257,7 +397,9 @@ void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
 
 int main()
 {
-    if (!test_zero_allocation_hot_path() || !test_security_and_chunked_and_populate()) {
+    if (!test_zero_allocation_hot_path() ||
+        !test_security_and_chunked_and_populate() ||
+        !test_response_fast_parser()) {
         return 1;
     }
     std::cout << "T90-HttpFastPath PASS\n";

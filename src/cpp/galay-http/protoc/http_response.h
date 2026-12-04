@@ -133,12 +133,24 @@ public:
     bool is_complete() const;
 
     /**
+     * @brief 检查响应头是否已完成解析
+     * @return 响应头解析完成返回 true
+     */
+    bool is_header_parsed() const noexcept { return m_headerParsed; }
+
+    /**
      * @brief 重置解析状态
      * @return 无返回值
      */
     void reset();
 
 private:
+    friend std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
+        const char* data,
+        size_t len,
+        size_t max_body_size,
+        HttpMethod request_method,
+        HttpResponse& out);
     HttpResponse(const HttpResponse&) = delete;
     HttpResponse& operator=(const HttpResponse&) = delete;
 

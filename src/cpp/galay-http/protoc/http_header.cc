@@ -625,6 +625,19 @@ namespace galay::http
         }
     }
 
+    void HeaderPair::set_common_header_view(CommonHeaderIndex idx, std::string_view value)
+    {
+        const size_t i = static_cast<size_t>(idx);
+
+        if (m_commonHeaderPresent.test(i)) {
+            m_commonHeaders[i].append(", ", 2);
+            m_commonHeaders[i].append(value.data(), value.size());
+        } else {
+            m_commonHeaders[i].assign(value.data(), value.size());
+            m_commonHeaderPresent.set(i);
+        }
+    }
+
     std::string_view HeaderPair::get_common_header(CommonHeaderIndex idx) const
     {
         const size_t i = static_cast<size_t>(idx);

@@ -59,8 +59,35 @@ int main()
     auto metadata = std::move(metadata_task.value());
     if (!check(metadata.has_value(), "metadata result failed") ||
         !check(metadata->file_size == content.size(), "metadata size mismatch") ||
+        !check(metadata->inode != 0, "metadata inode should be populated") ||
         !check(metadata->canonical_path == std::filesystem::canonical(path).string(),
                "metadata canonical path mismatch")) {
+        runtime.stop();
+        std::filesystem::remove(path);
+        return 1;
+    }
+
+    // Exercise metadata-validated small-file cache (miss -> populate -> hit)
+    auto cached_miss_task = runtime.block_on_io(
+        galay::http::StaticFileReader::read_all(metadata->canonical_path,
+                                                metadata->file_size,
+                                                metadata->inode,
+                                                metadata->last_modified,
+                                                metadata->last_modified_nsec,
+                                                metadata->status_changed,
+                                                metadata->status_changed_nsec));
+    auto cached_hit_task = runtime.block_on_io(
+        galay::http::StaticFileReader::read_all(metadata->canonical_path,
+                                                metadata->file_size,
+                                                metadata->inode,
+                                                metadata->last_modified,
+                                                metadata->last_modified_nsec,
+                                                metadata->status_changed,
+                                                metadata->status_changed_nsec));
+    if (!check(cached_miss_task.has_value() && cached_miss_task->has_value() &&
+               cached_miss_task->value() == content, "cached miss readAll content mismatch") ||
+        !check(cached_hit_task.has_value() && cached_hit_task->has_value() &&
+               cached_hit_task->value() == content, "cached hit readAll content mismatch")) {
         runtime.stop();
         std::filesystem::remove(path);
         return 1;

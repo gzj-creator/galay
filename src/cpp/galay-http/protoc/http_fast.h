@@ -1039,6 +1039,284 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     return {kNoError, header_length + out.m_content_length};
 }
 
+/**
+ * @brief 从连续读缓冲区高速单遍解析 HTTP/1.1 响应（跳过逐字符状态机与临时解析字符串）
+ * @details
+ * - 头部未完整时返回 `{kIncomplete, 0}` 且不修改 `out`
+ * - 头部完整时立即提交响应头，并尽可能在单遍中完成定长正文或完整 chunked 正文解析
+ * - 对超出当前缓冲的大正文或未收齐的 chunked 正文，返回已消费的字节数并置位 `is_header_parsed()`，
+ *   调用方后续可无缝通过 `HttpResponse::from_io_vec` 继续增量读取剩余正文
+ */
+inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
+    const char* data,
+    size_t len,
+    size_t max_body_size,
+    HttpMethod request_method,
+    HttpResponse& out)
+{
+    if (len == 0) {
+        return {kIncomplete, 0};
+    }
+
+    const char* p = data;
+    const char* const end = data + len;
+
+    // 1. HTTP version
+    HttpVersion version = HttpVersion::HttpVersion_Unknown;
+    if (len >= 9 && std::memcmp(p, "HTTP/1.1 ", 9) == 0) {
+        version = HttpVersion::HttpVersion_1_1;
+        p += 9;
+    } else if (len >= 9 && std::memcmp(p, "HTTP/1.0 ", 9) == 0) {
+        version = HttpVersion::HttpVersion_1_0;
+        p += 9;
+    } else {
+        const char* sp = static_cast<const char*>(std::memchr(p, ' ', static_cast<size_t>(end - p)));
+        if (sp == nullptr) {
+            if (std::memchr(p, '\r', len) != nullptr || std::memchr(p, '\n', len) != nullptr) {
+                return {kBadRequest, 0};
+            }
+            if (len > 16) {
+                return {kVersionNotSupport, 0};
+            }
+            return {kIncomplete, 0};
+        }
+        const size_t vlen = static_cast<size_t>(sp - p);
+        if (vlen == 0 ||
+            std::memchr(p, '\r', vlen) != nullptr ||
+            std::memchr(p, '\n', vlen) != nullptr) {
+            return {kBadRequest, 0};
+        }
+        version = string_to_http_version(std::string_view(p, vlen));
+        if (version != HttpVersion::HttpVersion_1_0 && version != HttpVersion::HttpVersion_1_1) {
+            return {kVersionNotSupport, 0};
+        }
+        p = sp + 1;
+    }
+
+    while (p < end && *p == ' ') {
+        ++p;
+    }
+    if (p >= end) {
+        return {kIncomplete, 0};
+    }
+    if (*p == '\r' || *p == '\n') {
+        return {kBadRequest, 0};
+    }
+
+    // 2. Status code & optional reason phrase
+    const char* const line_cr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(end - p)));
+    if (line_cr == nullptr) {
+        if (std::memchr(p, '\n', static_cast<size_t>(end - p)) != nullptr) {
+            return {kBadRequest, 0};
+        }
+        return {kIncomplete, 0};
+    }
+    if (line_cr + 1 >= end) {
+        return {kIncomplete, 0};
+    }
+    if (line_cr[1] != '\n') {
+        return {kBadRequest, 0};
+    }
+    if (std::memchr(p, '\n', static_cast<size_t>(line_cr - p)) != nullptr) {
+        return {kBadRequest, 0};
+    }
+
+    const char* code_end = static_cast<const char*>(std::memchr(p, ' ', static_cast<size_t>(line_cr - p)));
+    if (code_end == nullptr) {
+        code_end = line_cr;
+    }
+    if (code_end == p) {
+        return {kHttpCodeInvalid, 0};
+    }
+    int status_int = 0;
+    const auto [code_ptr, code_ec] = std::from_chars(p, code_end, status_int);
+    if (code_ec != std::errc{} || code_ptr != code_end) {
+        return {kHttpCodeInvalid, 0};
+    }
+
+    // 3. Headers scan into stack buffer first (zero mutation to `out` if incomplete!)
+    struct ScannedHeader {
+        std::string_view key;
+        std::string_view value;
+        CommonHeaderIndex common;
+    };
+    std::array<ScannedHeader, 32> inline_headers{};
+    std::vector<ScannedHeader> overflow_headers;
+    size_t inline_count = 0;
+
+    bool is_chunked = false;
+    bool has_content_length = false;
+    bool duplicate_content_length = false;
+    std::string_view content_length_sv;
+
+    p = line_cr + 2;
+    while (true) {
+        if (p >= end) {
+            return {kIncomplete, 0};
+        }
+        if (*p == '\r') {
+            if (p + 1 >= end) {
+                return {kIncomplete, 0};
+            }
+            if (p[1] != '\n') {
+                return {kBadRequest, 0};
+            }
+            p += 2;
+            break;
+        }
+        if (*p == '\n') {
+            return {kBadRequest, 0};
+        }
+
+        const char* hcr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(end - p)));
+        if (hcr == nullptr) {
+            return {kIncomplete, 0};
+        }
+        if (hcr + 1 >= end) {
+            return {kIncomplete, 0};
+        }
+        if (hcr[1] != '\n') {
+            return {kBadRequest, 0};
+        }
+
+        const char* colon = static_cast<const char*>(std::memchr(p, ':', static_cast<size_t>(hcr - p)));
+        if (colon == nullptr) {
+            return {kBadRequest, 0};
+        }
+        const size_t key_len = static_cast<size_t>(colon - p);
+        if (key_len == 0 || key_len > 256 || std::memchr(p, '\n', key_len) != nullptr) {
+            return {kBadRequest, 0};
+        }
+
+        const char* val_begin = colon + 1;
+        while (val_begin < hcr && *val_begin == ' ') {
+            ++val_begin;
+        }
+        const std::string_view key_sv(p, key_len);
+        const std::string_view val_sv(val_begin, static_cast<size_t>(hcr - val_begin));
+        const CommonHeaderIndex common = fast_detail::match_common_header_icase(key_sv);
+
+        if (common == CommonHeaderIndex::ContentLength) {
+            if (has_content_length) {
+                duplicate_content_length = true;
+            } else {
+                has_content_length = true;
+                content_length_sv = val_sv;
+            }
+        } else if (key_len == 17 && fast_detail::equals_lower_literal(key_sv, "transfer-encoding")) {
+            if (fast_detail::contains_token_icase(val_sv, "chunked")) {
+                is_chunked = true;
+            }
+        }
+
+        if (inline_count < inline_headers.size()) {
+            inline_headers[inline_count++] = ScannedHeader{key_sv, val_sv, common};
+        } else {
+            overflow_headers.push_back(ScannedHeader{key_sv, val_sv, common});
+        }
+
+        p = hcr + 2;
+    }
+
+    const size_t header_length = static_cast<size_t>(p - data);
+    const bool body_suppressed = (request_method == HttpMethod::HEAD);
+
+    size_t content_length = 0;
+    if (!body_suppressed && !is_chunked && has_content_length && !content_length_sv.empty()) {
+        if (duplicate_content_length) {
+            return {kBadRequest, 0};
+        }
+        const auto parsed_len = fast_detail::parse_decimal_size_strict(content_length_sv);
+        if (!parsed_len.has_value()) {
+            return {kBadRequest, 0};
+        }
+        content_length = *parsed_len;
+        if (max_body_size != 0 && content_length > max_body_size) {
+            return {kRequestEntityTooLarge, 0};
+        }
+    }
+
+    // 4. Commit parsed header to `out`
+    out.reset();
+    out.m_header.m_version = version;
+    out.m_header.m_code = static_cast<HttpStatusCode>(status_int);
+    out.m_header.m_parseState = ResponseParseState::Done;
+    out.m_header.m_parsedBytes = header_length;
+    out.m_headerLength = header_length;
+    out.m_headerParsed = true;
+    out.m_body_suppressed = body_suppressed;
+
+    auto& pairs = out.m_header.m_headerPairs;
+    const bool server_mode = (pairs.mode() == HeaderPair::Mode::ServerSide);
+    auto store_header = [&](const ScannedHeader& h) {
+        if (server_mode && h.common != CommonHeaderIndex::NotCommon) {
+            pairs.set_common_header_view(h.common, h.value);
+        } else {
+            (void)pairs.add_header_pair(h.key, h.value);
+        }
+    };
+    for (size_t i = 0; i < inline_count; ++i) {
+        store_header(inline_headers[i]);
+    }
+    for (const auto& h : overflow_headers) {
+        store_header(h);
+    }
+
+    if (body_suppressed) {
+        return {kNoError, header_length};
+    }
+
+    // 5. Body
+    const size_t avail_body = static_cast<size_t>(end - p);
+    if (is_chunked) {
+        if (avail_body == 0) {
+            return {kNoError, header_length};
+        }
+        size_t chunk_consumed = 0;
+        const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous(
+            p, avail_body, max_body_size, out.m_body, chunk_consumed);
+        if (chunk_err == kNoError) {
+            (void)pairs.remove_header_pair("transfer-encoding");
+            char len_buf[32];
+            const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), out.m_body.size());
+            if (ec == std::errc{}) {
+                const std::string_view len_sv(len_buf, static_cast<size_t>(ptr - len_buf));
+                if (server_mode) {
+                    pairs.set_common_header_view(CommonHeaderIndex::ContentLength, len_sv);
+                } else {
+                    (void)pairs.add_header_pair("content-length", len_sv);
+                }
+            }
+            out.m_contentLength = out.m_body.size();
+            out.m_bodyParsed = out.m_contentLength;
+            return {kNoError, header_length + chunk_consumed};
+        }
+        if (chunk_err == kIncomplete) {
+            // Keep parsed header committed; caller will resume incremental chunk parsing via from_io_vec.
+            out.m_body.clear();
+            return {kNoError, header_length};
+        }
+        return {chunk_err, 0};
+    }
+
+    out.m_contentLength = content_length;
+    if (content_length == 0) {
+        return {kNoError, header_length};
+    }
+
+    if (avail_body >= content_length) {
+        out.m_body.assign(p, content_length);
+        out.m_bodyParsed = content_length;
+        return {kNoError, header_length + content_length};
+    }
+
+    constexpr size_t kInitialBodyReserveLimit = 64 * 1024;
+    out.m_body.reserve(std::min(content_length, kInitialBodyReserveLimit));
+    out.m_body.assign(p, avail_body);
+    out.m_bodyParsed = avail_body;
+    return {kNoError, header_length + avail_body};
+}
+
 struct HttpBodyCaptureTag {};
 
 /**

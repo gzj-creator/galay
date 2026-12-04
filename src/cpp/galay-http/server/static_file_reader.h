@@ -55,6 +55,10 @@ struct StaticFileMetadata
     std::string canonical_path;
     size_t file_size = 0;
     std::time_t last_modified = 0;
+    int64_t last_modified_nsec = 0;
+    std::time_t status_changed = 0;
+    int64_t status_changed_nsec = 0;
+    uint64_t inode = 0;
 };
 
 using StaticFileMetadataResult = std::expected<StaticFileMetadata, StaticFileReadError>;
@@ -114,12 +118,24 @@ public:
 
     /**
      * Read exactly file_size bytes starting at offset zero.
+     * When `inode != 0`, uses a bounded thread-local small-file cache validated
+     * against `(inode, fileSize, lastModified, lastModifiedNsec, statusChanged, statusChangedNsec)`.
      * @param filePath 文件路径
      * @param fileSize 文件字节数
+     * @param inode 可选文件 inode（来自 StaticFileReader::inspect）
+     * @param lastModified 可选文件修改时间秒
+     * @param lastModifiedNsec 可选文件修改时间纳秒
+     * @param statusChanged 可选文件状态变更时间秒
+     * @param statusChangedNsec 可选文件状态变更时间纳秒
      * @return 协程任务，完成后返回 StaticFileReadResult 结果
      */
     static galay::kernel::Task<StaticFileReadResult> read_all(const std::string& filePath,
-                                                             size_t fileSize);
+                                                             size_t fileSize,
+                                                             uint64_t inode = 0,
+                                                             std::time_t lastModified = 0,
+                                                             int64_t lastModifiedNsec = 0,
+                                                             std::time_t statusChanged = 0,
+                                                             int64_t statusChangedNsec = 0);
 
     /**
      * Read exactly length bytes at the supplied file offset.

@@ -62,6 +62,7 @@ struct SslSendAwaitable : public SslStateMachineAwaitable<detail::SslSingleSendM
     using Base::await_ready;
     using Base::await_resume;
     using Base::await_suspend;
+    using Base::timeout;
 };
 
 /**
@@ -82,6 +83,7 @@ struct SslHandshakeAwaitable : public SslStateMachineAwaitable<detail::SslSingle
     using Base::await_ready;
     using Base::await_resume;
     using Base::await_suspend;
+    using Base::timeout;
 };
 
 /**
@@ -102,6 +104,7 @@ struct SslShutdownAwaitable : public SslStateMachineAwaitable<detail::SslSingleS
     using Base::await_ready;
     using Base::await_resume;
     using Base::await_suspend;
+    using Base::timeout;
 };
 
 } // namespace galay::ssl
