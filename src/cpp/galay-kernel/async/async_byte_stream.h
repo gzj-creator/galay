@@ -22,7 +22,7 @@
 namespace galay::async
 {
 
-namespace detail
+namespace byte_stream_detail
 {
 
 template<typename T>
@@ -46,7 +46,7 @@ concept ByteStreamAwaitable = requires(Awaitable&& awaitable) {
     { awaitable.await_resume() } -> ExpectedOfValue<ExpectedValue>;
 };
 
-} // namespace detail
+} // namespace byte_stream_detail
 
 /**
  * @brief 统一异步字节流概念（零虚函数分发）
@@ -59,9 +59,9 @@ template<typename Stream>
 concept AsyncByteStream =
     std::movable<Stream> &&
     requires(Stream& stream, char* read_buf, const char* write_buf, size_t len) {
-        { stream.recv(read_buf, len) } -> detail::ByteStreamAwaitable<size_t>;
-        { stream.send(write_buf, len) } -> detail::ByteStreamAwaitable<size_t>;
-        { stream.close() } -> detail::ByteStreamAwaitable<void>;
+        { stream.recv(read_buf, len) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.send(write_buf, len) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.close() } -> byte_stream_detail::ByteStreamAwaitable<void>;
     };
 
 /**
