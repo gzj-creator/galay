@@ -64,6 +64,14 @@ public:
     [[nodiscard]] std::expected<std::vector<std::optional<std::string_view>>, ParseError>
     parse_data_row_view(const char* data, size_t length) const;
 
+    /**
+     * Parses a DataRow into a caller-owned vector to avoid per-row heap allocations.
+     */
+    [[nodiscard]] std::expected<void, ParseError>
+    parse_data_row_view_into(const char* data,
+                             size_t length,
+                             std::vector<std::optional<std::string_view>>& out) const;
+
     [[nodiscard]] std::expected<CommandCompleteInfo, ParseError>
     parse_command_complete(const char* data, size_t length) const;
     [[nodiscard]] std::expected<ReadyForQueryInfo, ParseError>
@@ -109,6 +117,9 @@ public:
         std::string_view statement_name,
         std::span<const std::optional<std::string>> parameters) const;
     [[nodiscard]] std::string encode_bind_describe_execute_sync(
+        std::string_view statement_name,
+        std::span<const std::optional<std::string_view>> parameters) const;
+    [[nodiscard]] std::string encode_bind_execute_sync(
         std::string_view statement_name,
         std::span<const std::optional<std::string_view>> parameters) const;
     [[nodiscard]] std::string encode_describe_statement(std::string_view statement_name) const;

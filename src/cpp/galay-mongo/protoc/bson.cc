@@ -404,19 +404,8 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
     case MongoValueType::ObjectId: {
         out.push_back(static_cast<char>(BsonType::ObjectId));
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        // decode 24-char hex string back to 12 raw bytes
-        const auto& oid_hex = value.to_string();
-        for (size_t i = 0; i + 1 < oid_hex.size(); i += 2) {
-            auto hi = static_cast<uint8_t>(oid_hex[i]);
-            auto lo = static_cast<uint8_t>(oid_hex[i + 1]);
-            auto hex_to_nibble = [](uint8_t c) -> uint8_t {
-                if (c >= '0' && c <= '9') return c - '0';
-                if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
-                if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
-                return 0;
-            };
-            out.push_back(static_cast<char>((hex_to_nibble(hi) << 4) | hex_to_nibble(lo)));
-        }
+        const auto& bytes = value.to_object_id_bytes();
+        out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
         break;
     }
     case MongoValueType::DateTime:
@@ -508,17 +497,10 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         if (pos + 12 > len) {
             return std::unexpected("BSON ObjectId out of range");
         }
-        // encode 12 raw bytes as 24-char hex string
-        static constexpr char hex_chars[] = "0123456789abcdef";
-        std::string oid;
-        oid.reserve(24);
-        for (size_t i = 0; i < 12; ++i) {
-            const auto byte = static_cast<uint8_t>(data[pos + i]);
-            oid.push_back(hex_chars[byte >> 4]);
-            oid.push_back(hex_chars[byte & 0x0F]);
-        }
+        MongoValue::ObjectIdBytes oid{};
+        std::memcpy(oid.data(), data + pos, oid.size());
         pos += 12;
-        return MongoValue::from_object_id(std::move(oid));
+        return MongoValue::from_object_id_bytes(oid);
     }
     case BsonType::Bool: {
         if (pos + 1 > len) {

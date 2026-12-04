@@ -15,12 +15,14 @@
 #ifndef GALAY_MONGO_VALUE_H
 #define GALAY_MONGO_VALUE_H
 
+#include <array>
 #include <cstdint>
 #include <expected>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -59,7 +61,8 @@ enum class MongoValueType : uint8_t
 class MongoValue
 {
 public:
-    using Binary = std::vector<uint8_t>;  ///< 二进制数据类型
+    using Binary = std::vector<uint8_t>;          ///< 二进制数据类型
+    using ObjectIdBytes = std::array<uint8_t, 12>; ///< 内联 12 字节 BSON ObjectId（零堆分配）
 
     MongoValue();                       ///< 构造 Null 值
     MongoValue(std::nullptr_t);         ///< 构造 Null 值
@@ -128,7 +131,14 @@ public:
      * @param oid 24 字符的十六进制 ObjectId 字符串
      * @return 成功时返回类型为 ObjectId 的 MongoValue；失败时返回错误描述
      */
-    static std::expected<MongoValue, std::string> from_object_id(std::string oid);
+    static std::expected<MongoValue, std::string> from_object_id(std::string_view oid);
+
+    /**
+     * @brief 从原始 12 字节直接创建内联 ObjectId 值（零堆分配）
+     * @param bytes 12 字节 ObjectId 原始字节
+     * @return 类型为 ObjectId 的 MongoValue
+     */
+    static MongoValue from_object_id_bytes(const ObjectIdBytes& bytes) noexcept;
 
     /**
      * @brief 从毫秒时间戳创建 DateTime 值
@@ -269,6 +279,18 @@ public:
      * @return 数组的只读引用
      */
     const MongoArray& to_array() const;
+
+    /**
+     * @brief 提取 12 字节 ObjectId 原始字节引用（零分配）
+     * @return 12 字节只读引用；非 ObjectId 类型返回全零常量引用
+     */
+    const ObjectIdBytes& to_object_id_bytes() const noexcept;
+
+    /**
+     * @brief 按需格式化 ObjectId 为 24 字符小写十六进制字符串
+     * @return 24 字符十六进制字符串；非 ObjectId 类型返回空串
+     */
+    std::string to_object_id_hex() const;
     /// @}
 
     /// @name 可变引用访问（类型不匹配时行为未定义）
@@ -300,19 +322,20 @@ private:
                                  std::string,
                                  Binary,
                                  DocumentPtr,
-                                 ArrayPtr>;
+                                 ArrayPtr,
+                                 ObjectIdBytes>;
 
     Storage m_storage;                              ///< 值存储
-    MongoValueType m_type_tag = MongoValueType::Null; ///< 类型标签
+    MongoValueType m_type_tag = MongoValueType::Null; ///< 类型标签（用于区分 DateTime/Timestamp）
 
     struct ObjectIdTag {};    ///< ObjectId 构造标签
     struct DateTimeTag {};    ///< DateTime 构造标签
     struct TimestampTag {};   ///< Timestamp 构造标签
     /**
      * @brief ObjectId 内部构造
-     * @param oid 对象标识符
+     * @param oid 12 字节对象标识符
      */
-    MongoValue(ObjectIdTag, std::string oid);
+    MongoValue(ObjectIdTag, ObjectIdBytes oid) noexcept;
     /**
      * @brief DateTime 内部构造
      * @param millis 时间，单位为毫秒
@@ -326,6 +349,7 @@ private:
 
     static const std::string kEmptyString;   ///< 空字符串常量（类型不匹配时返回）
     static const Binary kEmptyBinary;        ///< 空 Binary 常量（类型不匹配时返回）
+    static const ObjectIdBytes kEmptyObjectId; ///< 全零 ObjectId 常量（类型不匹配时返回）
 };
 
 /**

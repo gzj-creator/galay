@@ -377,7 +377,58 @@ parse_data_row_values(const char* data, size_t length)
 std::expected<std::vector<std::optional<std::string_view>>, ParseError>
 PostgresParser::parse_data_row_view(const char* data, size_t length) const
 {
-    return parse_data_row_values<std::string_view>(data, length);
+    std::vector<std::optional<std::string_view>> values;
+    auto parsed = parse_data_row_view_into(data, length, values);
+    if (!parsed) {
+        return std::unexpected(parsed.error());
+    }
+    return values;
+}
+
+std::expected<void, ParseError>
+PostgresParser::parse_data_row_view_into(
+    const char* data,
+    size_t length,
+    std::vector<std::optional<std::string_view>>& out) const
+{
+    if (length < 2) {
+        return std::unexpected(ParseError::Incomplete);
+    }
+    const int16_t signed_count = read_signed_int16(data);
+    if (signed_count < 0) {
+        return std::unexpected(ParseError::InvalidLength);
+    }
+    const size_t count = static_cast<size_t>(signed_count);
+    if (count > (length - 2) / 4) {
+        return std::unexpected(ParseError::Incomplete);
+    }
+
+    out.clear();
+    out.resize(count);
+    size_t position = 2;
+    for (size_t index = 0; index < count; ++index) {
+        if (length - position < 4) {
+            return std::unexpected(ParseError::Incomplete);
+        }
+        const int32_t value_length = read_signed_int32(data + position);
+        position += 4;
+        if (value_length == -1) {
+            continue;
+        }
+        if (value_length < -1) {
+            return std::unexpected(ParseError::InvalidLength);
+        }
+        const size_t value_size = static_cast<size_t>(value_length);
+        if (value_size > length - position) {
+            return std::unexpected(ParseError::Incomplete);
+        }
+        out[index].emplace(data + position, value_size);
+        position += value_size;
+    }
+    if (position != length) {
+        return std::unexpected(ParseError::InvalidLength);
+    }
+    return {};
 }
 
 std::expected<PostgresRow, ParseError>
@@ -707,6 +758,23 @@ std::string PostgresEncoder::encode_bind_describe_execute_sync(
         kMsgSync,     0, 0, 0, 4,
     };
     packet.append(kDescribeExecuteSyncTail, sizeof(kDescribeExecuteSyncTail));
+    return packet;
+}
+
+std::string PostgresEncoder::encode_bind_execute_sync(
+    std::string_view statement_name,
+    std::span<const std::optional<std::string_view>> parameters) const
+{
+    std::string packet = encode_bind({}, statement_name, parameters);
+    if (packet.empty()) {
+        return {};
+    }
+    // Static wire tail: Execute("", 0) (10B) + Sync() (5B) = 15 bytes (skips DescribePortal).
+    static constexpr char kExecuteSyncTail[15] = {
+        kMsgExecute,  0, 0, 0, 9, 0, 0, 0, 0, 0,
+        kMsgSync,     0, 0, 0, 4,
+    };
+    packet.append(kExecuteSyncTail, sizeof(kExecuteSyncTail));
     return packet;
 }
 

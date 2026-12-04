@@ -16,5 +16,6 @@ cc_library(
     deps = [
         "//src/cpp/galay-kernel:galay-kernel",
         "//src/cpp/galay-utils:galay-utils",
+        "//thirdparty/concurrentqueue:concurrentqueue",
     ],
 )

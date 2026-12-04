@@ -122,6 +122,13 @@ public:
                              std::span<const std::optional<std::string>> params);
     ExecuteAwaitable execute(std::string_view name,
                              std::span<const std::optional<std::string_view>> params);
+    ExecuteAwaitable execute_view(std::string_view name,
+                                  std::span<const std::optional<std::string>> params,
+                                  RowViewCallback on_row);
+    ExecuteAwaitable execute_view(std::string_view name,
+                                  std::span<const std::optional<std::string_view>> params,
+                                  RowViewCallback on_row);
+    PipelineAwaitable close_prepared(std::string_view name);
 
     QueryAwaitable begin_transaction();
     QueryAwaitable commit();
@@ -146,14 +153,38 @@ public:
     protocol::PostgresParser& parser() noexcept { return m_parser; }
     protocol::PostgresEncoder& encoder() noexcept { return m_encoder; }
     std::string& parse_scratch() noexcept { return m_parse_scratch; }
+    std::vector<std::optional<std::string_view>>& row_view_scratch() noexcept { return m_row_view_scratch; }
     const AsyncPostgresConfig& async_config() const noexcept { return m_config; }
 
     void set_transaction_status(char status) noexcept { m_transaction_status = status; }
     void set_server_parameter(std::string name, std::string value);
     void set_backend_key_data(protocol::BackendKeyDataInfo data) noexcept;
-    void set_closed(bool closed) noexcept { m_is_closed = closed; }
+    void set_closed(bool closed) noexcept
+    {
+        m_is_closed = closed;
+        if (closed) {
+            m_prepared_fields.clear();
+        }
+    }
+
+    void cache_prepared_fields(std::string_view name, std::span<const PostgresField> fields);
+    void erase_prepared_fields(std::string_view name) noexcept;
+    [[nodiscard]] const std::vector<PostgresField>* find_prepared_fields(std::string_view name) const noexcept;
 
 private:
+    struct TransparentStringHash
+    {
+        using is_transparent = void;
+        size_t operator()(std::string_view value) const noexcept
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+        size_t operator()(const std::string& value) const noexcept
+        {
+            return std::hash<std::string_view>{}(value);
+        }
+    };
+
     friend class details::PostgresConnectAwaitable<Strategy>;
     friend class details::PostgresQueryAwaitable<Strategy>;
     friend class details::PostgresPrepareAwaitable<Strategy>;
@@ -163,7 +194,9 @@ private:
     galay::async::AsyncTcpSocket m_socket;
     RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
     std::string m_parse_scratch;
+    std::vector<std::optional<std::string_view>> m_row_view_scratch;
     std::unordered_map<std::string, std::string> m_server_parameters;
+    std::unordered_map<std::string, std::vector<PostgresField>, TransparentStringHash, std::equal_to<>> m_prepared_fields;
     AsyncPostgresConfig m_config;
     std::optional<protocol::BackendKeyDataInfo> m_backend_key_data;
     galay::kernel::IOScheduler* m_scheduler = nullptr;

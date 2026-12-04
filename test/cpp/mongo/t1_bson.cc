@@ -141,8 +141,28 @@ bool test_bson_boundaries()
     if (!valid_oid.has_value()) {
         return fail_case("ObjectId must accept 24-character hex input: " + valid_oid.error());
     }
-    if (!valid_oid->is_object_id() || valid_oid->to_string() != "0123456789abcdefABCDEF12") {
-        return fail_case("ObjectId expected value mismatch");
+    if (!valid_oid->is_object_id() || valid_oid->is_string() ||
+        valid_oid->to_object_id_hex() != "0123456789abcdefabcdef12" ||
+        valid_oid->to_object_id_bytes()[0] != 0x01 ||
+        valid_oid->to_object_id_bytes()[11] != 0x12) {
+        return fail_case("ObjectId expected inline 12-byte value mismatch");
+    }
+    MongoDocument oid_doc;
+    oid_doc.append("_id", std::move(*valid_oid));
+    auto encoded_oid_doc = BsonCodec::encode_document(oid_doc);
+    if (!encoded_oid_doc) {
+        return fail_case("ObjectId BSON encode failed: " + encoded_oid_doc.error());
+    }
+    size_t oid_consumed = 0;
+    auto decoded_oid_doc = BsonCodec::decode_document(
+        encoded_oid_doc->data(), encoded_oid_doc->size(), oid_consumed);
+    if (!decoded_oid_doc || oid_consumed != encoded_oid_doc->size()) {
+        return fail_case("ObjectId BSON decode failed");
+    }
+    const MongoValue* decoded_id = decoded_oid_doc->find("_id");
+    if (decoded_id == nullptr || !decoded_id->is_object_id() ||
+        decoded_id->to_object_id_hex() != "0123456789abcdefabcdef12") {
+        return fail_case("ObjectId BSON round-trip mismatch");
     }
 
     MongoDocument invalid_key_doc;

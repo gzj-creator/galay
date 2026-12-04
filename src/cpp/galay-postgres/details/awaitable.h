@@ -266,7 +266,8 @@ public:
 
     PostgresExecuteAwaitable(AsyncPostgresClient<Strategy>& client,
                              std::string_view name,
-                             std::span<const std::optional<std::string_view>> params);
+                             std::span<const std::optional<std::string_view>> params,
+                             PostgresRowViewCallback row_view_callback = {});
     PostgresExecuteAwaitable(PostgresExecuteAwaitable&&) noexcept = default;
     PostgresExecuteAwaitable& operator=(PostgresExecuteAwaitable&&) noexcept = default;
     PostgresExecuteAwaitable(const PostgresExecuteAwaitable&) = delete;
@@ -281,7 +282,8 @@ private:
     {
         SharedState(AsyncPostgresClient<Strategy>& client,
                     std::string_view name,
-                    std::span<const std::optional<std::string_view>> params);
+                    std::span<const std::optional<std::string_view>> params,
+                    PostgresRowViewCallback row_view_callback = {});
 
         AsyncPostgresClient<Strategy>* client = nullptr;
         std::string encoded_cmd;

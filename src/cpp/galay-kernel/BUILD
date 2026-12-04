@@ -36,5 +36,6 @@ cc_library(
     }),
     deps = [
         "//src/cpp/galay-utils:galay-utils",
+        "//thirdparty/concurrentqueue:concurrentqueue",
     ],
 )

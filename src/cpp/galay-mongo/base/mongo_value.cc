@@ -9,19 +9,27 @@ namespace galay::mongo
 namespace
 {
 
-bool is_hex_object_id(std::string_view oid) noexcept
+int hex_nibble(char ch) noexcept
+{
+    const auto c = static_cast<unsigned char>(ch);
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+bool parse_hex_object_id(std::string_view oid, MongoValue::ObjectIdBytes& out) noexcept
 {
     if (oid.size() != 24) {
         return false;
     }
-    for (const char ch : oid) {
-        const auto c = static_cast<unsigned char>(ch);
-        if ((c >= '0' && c <= '9') ||
-            (c >= 'a' && c <= 'f') ||
-            (c >= 'A' && c <= 'F')) {
-            continue;
+    for (size_t i = 0; i < 12; ++i) {
+        const int hi = hex_nibble(oid[i * 2]);
+        const int lo = hex_nibble(oid[i * 2 + 1]);
+        if (hi < 0 || lo < 0) {
+            return false;
         }
-        return false;
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
     }
     return true;
 }
@@ -30,6 +38,7 @@ bool is_hex_object_id(std::string_view oid) noexcept
 
 const std::string MongoValue::kEmptyString{};
 const MongoValue::Binary MongoValue::kEmptyBinary{};
+const MongoValue::ObjectIdBytes MongoValue::kEmptyObjectId{};
 
 MongoValue::MongoValue()
     : m_storage(nullptr)
@@ -86,8 +95,8 @@ MongoValue::MongoValue(MongoArray value)
 {
 }
 
-MongoValue::MongoValue(ObjectIdTag, std::string oid)
-    : m_storage(std::move(oid))
+MongoValue::MongoValue(ObjectIdTag, ObjectIdBytes oid) noexcept
+    : m_storage(oid)
     , m_type_tag(MongoValueType::ObjectId)
 {
 }
@@ -104,12 +113,18 @@ MongoValue::MongoValue(TimestampTag, uint64_t ts)
 {
 }
 
-std::expected<MongoValue, std::string> MongoValue::from_object_id(std::string oid)
+std::expected<MongoValue, std::string> MongoValue::from_object_id(std::string_view oid)
 {
-    if (!is_hex_object_id(oid)) {
+    ObjectIdBytes bytes{};
+    if (!parse_hex_object_id(oid, bytes)) {
         return std::unexpected("ObjectId must be a 24-character hex string");
     }
-    return MongoValue(ObjectIdTag{}, std::move(oid));
+    return MongoValue(ObjectIdTag{}, bytes);
+}
+
+MongoValue MongoValue::from_object_id_bytes(const ObjectIdBytes& bytes) noexcept
+{
+    return MongoValue(ObjectIdTag{}, bytes);
 }
 
 MongoValue MongoValue::from_date_time(int64_t millis)
@@ -144,7 +159,7 @@ MongoValue MongoValue::clone() const
     case MongoValueType::Array:
         return MongoValue(to_array().clone());
     case MongoValueType::ObjectId:
-        return MongoValue(ObjectIdTag{}, std::get<std::string>(m_storage));
+        return MongoValue(ObjectIdTag{}, std::get<ObjectIdBytes>(m_storage));
     case MongoValueType::DateTime:
         return MongoValue(DateTimeTag{}, std::get<int64_t>(m_storage));
     case MongoValueType::Timestamp:
@@ -155,7 +170,7 @@ MongoValue MongoValue::clone() const
 
 MongoValueType MongoValue::type() const
 {
-    if (m_type_tag == MongoValueType::ObjectId) return MongoValueType::ObjectId;
+    if (std::holds_alternative<ObjectIdBytes>(m_storage)) return MongoValueType::ObjectId;
     if (m_type_tag == MongoValueType::DateTime) return MongoValueType::DateTime;
     if (m_type_tag == MongoValueType::Timestamp) return MongoValueType::Timestamp;
     if (std::holds_alternative<std::nullptr_t>(m_storage)) return MongoValueType::Null;
@@ -178,7 +193,7 @@ bool MongoValue::is_string() const { return std::holds_alternative<std::string>(
 bool MongoValue::is_binary() const { return std::holds_alternative<Binary>(m_storage); }
 bool MongoValue::is_document() const { return std::holds_alternative<DocumentPtr>(m_storage); }
 bool MongoValue::is_array() const { return std::holds_alternative<ArrayPtr>(m_storage); }
-bool MongoValue::is_object_id() const { return m_type_tag == MongoValueType::ObjectId; }
+bool MongoValue::is_object_id() const { return std::holds_alternative<ObjectIdBytes>(m_storage); }
 bool MongoValue::is_date_time() const { return m_type_tag == MongoValueType::DateTime; }
 bool MongoValue::is_timestamp() const { return m_type_tag == MongoValueType::Timestamp; }
 
@@ -248,6 +263,29 @@ const MongoArray& MongoValue::to_array() const
     }
     static const MongoArray kEmptyArray;
     return kEmptyArray;
+}
+
+const MongoValue::ObjectIdBytes& MongoValue::to_object_id_bytes() const noexcept
+{
+    if (is_object_id()) {
+        return std::get<ObjectIdBytes>(m_storage);
+    }
+    return kEmptyObjectId;
+}
+
+std::string MongoValue::to_object_id_hex() const
+{
+    if (!is_object_id()) {
+        return {};
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    const auto& bytes = std::get<ObjectIdBytes>(m_storage);
+    std::string out(24, '\0');
+    for (size_t i = 0; i < 12; ++i) {
+        out[i * 2] = kHex[bytes[i] >> 4];
+        out[i * 2 + 1] = kHex[bytes[i] & 0x0F];
+    }
+    return out;
 }
 
 MongoDocument& MongoValue::as_document()

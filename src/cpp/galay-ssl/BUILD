@@ -13,6 +13,7 @@ cc_library(
     strip_include_prefix = ".",
     include_prefix = "galay/cpp/galay-ssl",
     copts = ["-std=c++23"],
+    defines = ["GALAY_SSL_FEATURE_ENABLED"],
     linkopts = ["-lssl", "-lcrypto"],
     deps = [
         "//src/cpp/galay-kernel:galay-kernel",

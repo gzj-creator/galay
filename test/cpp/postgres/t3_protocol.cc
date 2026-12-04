@@ -613,6 +613,44 @@ void test_command_builder_boundaries()
     auto invalid_release = invalid.release();
     require(invalid_release.encoded.empty() && invalid.empty(),
             "releasing an invalid builder must clear it without partial output");
+
+    // Verify encode_bind_execute_sync omits DescribePortal (7B shorter than encode_bind_describe_execute_sync)
+    PostgresEncoder encoder;
+    PostgresParser parser;
+    const std::string with_describe = encoder.encode_bind_describe_execute_sync("find_one", parameters);
+    const std::string without_describe = encoder.encode_bind_execute_sync("find_one", parameters);
+    require(!without_describe.empty() && with_describe.size() == without_describe.size() + 7,
+            "encode_bind_execute_sync must omit the 7-byte DescribePortal frame");
+    auto first_msg = parser.extract_message(without_describe.data(), without_describe.size());
+    require(first_msg && first_msg->type == kMsgBind, "first frame must be Bind");
+    auto second_msg = parser.extract_message(
+        without_describe.data() + first_msg->consumed,
+        without_describe.size() - first_msg->consumed);
+    require(second_msg && second_msg->type == kMsgExecute,
+            "second frame must be Execute without DescribePortal");
+    auto third_msg = parser.extract_message(
+        without_describe.data() + first_msg->consumed + second_msg->consumed,
+        without_describe.size() - first_msg->consumed - second_msg->consumed);
+    require(third_msg && third_msg->type == kMsgSync &&
+                first_msg->consumed + second_msg->consumed + third_msg->consumed == without_describe.size(),
+            "third frame must be Sync");
+
+    // Verify parse_data_row_view_into reuses caller vector capacity across rows
+    std::string data_row_payload;
+    data_row_payload.push_back(0);
+    data_row_payload.push_back(2);
+    // col 0: "abc" (len 3)
+    data_row_payload.append("\0\0\0\x03""abc", 7);
+    // col 1: NULL (len -1)
+    data_row_payload.append("\xff\xff\xff\xff", 4);
+    std::vector<std::optional<std::string_view>> scratch;
+    scratch.reserve(8);
+    const auto* initial_buf = scratch.data();
+    require(parser.parse_data_row_view_into(data_row_payload.data(), data_row_payload.size(), scratch).has_value(),
+            "parse_data_row_view_into must parse valid DataRow");
+    require(scratch.size() == 2 && scratch[0] == "abc" && !scratch[1].has_value() &&
+                scratch.data() == initial_buf,
+            "parse_data_row_view_into must reuse vector capacity and match fields");
 }
 
 } // namespace

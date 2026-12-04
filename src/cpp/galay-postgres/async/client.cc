@@ -72,7 +72,9 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
     , m_parse_scratch(std::move(other.m_parse_scratch))
+    , m_row_view_scratch(std::move(other.m_row_view_scratch))
     , m_server_parameters(std::move(other.m_server_parameters))
+    , m_prepared_fields(std::move(other.m_prepared_fields))
     , m_config(std::move(other.m_config))
     , m_backend_key_data(std::move(other.m_backend_key_data))
     , m_scheduler(other.m_scheduler)
@@ -97,7 +99,9 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_socket = std::move(other.m_socket);
     m_ring_buffer = std::move(other.m_ring_buffer);
     m_parse_scratch = std::move(other.m_parse_scratch);
+    m_row_view_scratch = std::move(other.m_row_view_scratch);
     m_server_parameters = std::move(other.m_server_parameters);
+    m_prepared_fields = std::move(other.m_prepared_fields);
     m_config = std::move(other.m_config);
     m_backend_key_data = std::move(other.m_backend_key_data);
     m_scheduler = other.m_scheduler;
@@ -213,6 +217,80 @@ AsyncPostgresClient<Strategy>::execute(
 }
 
 template<RingBufferBackendStrategy Strategy>
+typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
+AsyncPostgresClient<Strategy>::execute_view(
+    std::string_view name,
+    std::span<const std::optional<std::string>> params,
+    RowViewCallback on_row)
+{
+    std::vector<std::optional<std::string_view>> views;
+    views.reserve(params.size());
+    for (const auto& param : params) {
+        if (param.has_value()) {
+            views.emplace_back(*param);
+        } else {
+            views.push_back(std::nullopt);
+        }
+    }
+    return ExecuteAwaitable(*this, name, views, std::move(on_row));
+}
+
+template<RingBufferBackendStrategy Strategy>
+typename AsyncPostgresClient<Strategy>::ExecuteAwaitable
+AsyncPostgresClient<Strategy>::execute_view(
+    std::string_view name,
+    std::span<const std::optional<std::string_view>> params,
+    RowViewCallback on_row)
+{
+    return ExecuteAwaitable(*this, name, params, std::move(on_row));
+}
+
+template<RingBufferBackendStrategy Strategy>
+typename AsyncPostgresClient<Strategy>::PipelineAwaitable
+AsyncPostgresClient<Strategy>::close_prepared(std::string_view name)
+{
+    erase_prepared_fields(name);
+    protocol::PostgresCommandBuilder builder;
+    builder.reserve(2, protocol::kMessageHeaderSize + name.size() + 2 + protocol::kMessageHeaderSize);
+    builder.append_close_statement(name);
+    builder.append_sync();
+    return batch(builder.commands());
+}
+
+template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::cache_prepared_fields(
+    std::string_view name,
+    std::span<const PostgresField> fields)
+{
+    std::vector<PostgresField> copy;
+    copy.reserve(fields.size());
+    for (const auto& field : fields) {
+        copy.push_back(field.clone());
+    }
+    if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
+        it->second = std::move(copy);
+    } else {
+        m_prepared_fields.emplace(std::string(name), std::move(copy));
+    }
+}
+
+template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::erase_prepared_fields(std::string_view name) noexcept
+{
+    if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
+        m_prepared_fields.erase(it);
+    }
+}
+
+template<RingBufferBackendStrategy Strategy>
+const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_fields(
+    std::string_view name) const noexcept
+{
+    const auto it = m_prepared_fields.find(name);
+    return it == m_prepared_fields.end() ? nullptr : &it->second;
+}
+
+template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::QueryAwaitable
 AsyncPostgresClient<Strategy>::begin_transaction()
 {
@@ -284,7 +362,7 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
     }
 
     auto close_result = co_await m_socket.close();
-    m_is_closed = true;
+    set_closed(true);
     if (!close_result && !first_error.has_value()) {
         first_error.emplace(PostgresErrorType::kConnection, close_result.error().message());
     }

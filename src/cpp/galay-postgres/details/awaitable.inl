@@ -695,13 +695,14 @@ PostgresQueryAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         }
         case protocol::kMsgDataRow: {
             if (m_state.row_view_callback) {
-                auto row_view = m_state.client->parser().parse_data_row_view(
-                    message.payload, message.payload_len);
-                if (!row_view || (m_state.result_set.field_count() != 0 &&
-                                  row_view->size() != m_state.result_set.field_count())) {
+                auto& row_view = m_state.client->row_view_scratch();
+                auto parsed = m_state.client->parser().parse_data_row_view_into(
+                    message.payload, message.payload_len, row_view);
+                if (!parsed || (m_state.result_set.field_count() != 0 &&
+                                row_view.size() != m_state.result_set.field_count())) {
                     return std::unexpected(detail::protocol_error("Malformed DataRow"));
                 }
-                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(*row_view));
+                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(row_view));
             } else {
                 auto row = m_state.client->parser().parse_data_row(message.payload,
                                                                  message.payload_len);
@@ -1035,6 +1036,8 @@ PostgresPrepareAwaitable<Strategy>::Machine::parse_from_ring_buffer()
             if (m_state.pending_error.has_value()) {
                 m_state.result = std::unexpected(std::move(*m_state.pending_error));
             } else {
+                m_state.client->cache_prepared_fields(
+                    m_state.prepare_result.statement_name, m_state.prepare_result.fields);
                 m_state.result = std::optional<PrepareResult>(
                     std::move(m_state.prepare_result));
             }
@@ -1127,10 +1130,11 @@ template<RingBufferBackendStrategy Strategy>
 PostgresExecuteAwaitable<Strategy>::PostgresExecuteAwaitable(
     AsyncPostgresClient<Strategy>& client,
     std::string_view name,
-    std::span<const std::optional<std::string_view>> params)
+    std::span<const std::optional<std::string_view>> params,
+    PostgresRowViewCallback row_view_callback)
     : m_inner(galay::kernel::AwaitableBuilder<Result>::from_state_machine(
                   client.socket().controller(),
-                  Machine(SharedState(client, name, params)))
+                  Machine(SharedState(client, name, params, std::move(row_view_callback))))
                   .build())
 {
 }
@@ -1145,8 +1149,10 @@ template<RingBufferBackendStrategy Strategy>
 PostgresExecuteAwaitable<Strategy>::SharedState::SharedState(
     AsyncPostgresClient<Strategy>& client_in,
     std::string_view name,
-    std::span<const std::optional<std::string_view>> params)
+    std::span<const std::optional<std::string_view>> params,
+    PostgresRowViewCallback row_view_callback_in)
     : client(&client_in)
+    , row_view_callback(std::move(row_view_callback_in))
 {
     if (client->is_closed()) {
         result = std::unexpected(PostgresError(PostgresErrorType::kConnectionClosed,
@@ -1155,14 +1161,21 @@ PostgresExecuteAwaitable<Strategy>::SharedState::SharedState(
         return;
     }
 
-    encoded_cmd = client->encoder().encode_bind_describe_execute_sync(name, params);
+    if (const auto* cached_fields = client->find_prepared_fields(name); cached_fields != nullptr) {
+        encoded_cmd = client->encoder().encode_bind_execute_sync(name, params);
+        for (const auto& field : *cached_fields) {
+            result_set.add_field(field.clone());
+        }
+    } else {
+        encoded_cmd = client->encoder().encode_bind_describe_execute_sync(name, params);
+    }
     if (encoded_cmd.empty()) {
         result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                                "Invalid PostgreSQL prepared execution"));
         phase = Phase::Invalid;
         return;
     }
-    if (client->async_config().result_row_reserve_hint != 0) {
+    if (!row_view_callback && client->async_config().result_row_reserve_hint != 0) {
         result_set.reserve_rows(client->async_config().result_row_reserve_hint);
     }
 }
@@ -1234,13 +1247,14 @@ PostgresExecuteAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         }
         case protocol::kMsgDataRow: {
             if (m_state.row_view_callback) {
-                auto row_view = m_state.client->parser().parse_data_row_view(
-                    message.payload, message.payload_len);
-                if (!row_view || (m_state.result_set.field_count() != 0 &&
-                                  row_view->size() != m_state.result_set.field_count())) {
+                auto& row_view = m_state.client->row_view_scratch();
+                auto parsed = m_state.client->parser().parse_data_row_view_into(
+                    message.payload, message.payload_len, row_view);
+                if (!parsed || (m_state.result_set.field_count() != 0 &&
+                                row_view.size() != m_state.result_set.field_count())) {
                     return std::unexpected(detail::protocol_error("Malformed DataRow"));
                 }
-                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(*row_view));
+                m_state.row_view_callback(std::span<const std::optional<std::string_view>>(row_view));
             } else {
                 auto row = m_state.client->parser().parse_data_row(message.payload,
                                                                  message.payload_len);
