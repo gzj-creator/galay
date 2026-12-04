@@ -129,6 +129,9 @@
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
 #endif
+#if __has_include("../../galay-kernel/async/async_mutex.h")
+#include "../../galay-kernel/async/async_mutex.h"
+#endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
 #endif

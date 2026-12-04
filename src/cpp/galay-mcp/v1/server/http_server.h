@@ -17,7 +17,10 @@
 #include "../../common/mcp_policy.h"
 #include "../../../galay-http/server/http_server.h"
 #include "../../../galay-http/server/http_router.h"
+#include "../../../galay-kernel/async/async_mutex.h"
+#include <chrono>
 #include <functional>
+#include <string_view>
 #include <unordered_map>
 #include <memory>
 #include <atomic>
@@ -155,20 +158,36 @@ private:
      * @brief 发送JSON响应（协程）
      * @param conn HTTP连接
      * @param responseJson 响应JSON字符串
+     * @param status_code HTTP 状态码
+     * @param session_id 可选 Mcp-Session-Id 响应头
      * @return 协程任务
      */
     galay::kernel::Task<void> send_json_response(http::HttpConn& conn,
                                                  const std::string& responseJson,
-                                                 int status_code = 200);
+                                                 int status_code = 200,
+                                                 std::string_view session_id = {});
 
     /**
      * @brief 处理JSON-RPC请求（协程）
      * @param requestBody 请求体
+     * @param requestSessionId 请求携带的 Mcp-Session-Id
      * @param responseJson [out] 响应JSON
-     * @param connectionInitialized [out] 连接初始化状态
+     * @param responseStatus [in,out] HTTP 状态码
+     * @param responseSessionId [out] 需要下发的 Mcp-Session-Id
+     * @param connectionInitialized [in,out] 连接初始化状态（非严格会话模式使用）
      * @return 协程任务
      */
-    galay::kernel::Task<void> process_request(const std::string& requestBody, std::string& responseJson, bool& connectionInitialized);
+    galay::kernel::Task<void> process_request(const std::string& requestBody,
+                                              std::string_view requestSessionId,
+                                              std::string& responseJson,
+                                              int& responseStatus,
+                                              std::string& responseSessionId,
+                                              bool& connectionInitialized);
+
+    /**
+     * @brief 处理 DELETE /mcp 会话销毁请求（协程）
+     */
+    galay::kernel::Task<void> handle_delete_session(http::HttpConn& conn, http::HttpRequest& req);
 
     /**
      * @brief 处理initialize方法
@@ -346,9 +365,19 @@ private:
     bool m_toolsCacheDirty; ///< 工具列表缓存脏标志
     bool m_resourcesCacheDirty; ///< 资源列表缓存脏标志
     bool m_promptsCacheDirty; ///< 提示列表缓存脏标志
+    struct HttpSessionRecord {
+        std::chrono::steady_clock::time_point created_at;
+        std::chrono::steady_clock::time_point last_active_at;
+    };
+
+    bool is_session_expired(const HttpSessionRecord& record,
+                            std::chrono::steady_clock::time_point now) const noexcept;
+
     std::atomic<bool> m_running; ///< 服务器运行状态
     std::atomic<bool> m_initialized; ///< 初始化状态
     std::atomic<std::size_t> m_inFlightRequests{0}; ///< 当前在途请求数
+    galay::kernel::AsyncMutex m_sessionsMutex; ///< 异步会话表互斥锁（不阻塞 IO 线程）
+    std::unordered_map<std::string, HttpSessionRecord> m_sessions; ///< 活跃 HTTP 会话表
 };
 
 } // namespace galay::mcp

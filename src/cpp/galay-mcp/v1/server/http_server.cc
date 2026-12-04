@@ -1,11 +1,58 @@
 #include "http_server.h"
 #include "../../common/mcp_log.h"
 #include "../../common/protocol_utils.h"
+#include <array>
+#include <cstdint>
+#include <random>
 #include <utility>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
 
 namespace galay::mcp {
 
 namespace {
+
+std::string generate_session_id() {
+    std::array<uint8_t, 16> bytes{};
+    bool filled = false;
+#if defined(__linux__)
+    const ssize_t n = ::getrandom(bytes.data(), bytes.size(), 0);
+    filled = (n == static_cast<ssize_t>(bytes.size()));
+#endif
+    if (!filled) {
+        std::random_device rd;
+        for (std::size_t i = 0; i < bytes.size(); i += 4) {
+            const uint32_t v = rd();
+            bytes[i] = static_cast<uint8_t>(v & 0xFFU);
+            bytes[i + 1] = static_cast<uint8_t>((v >> 8) & 0xFFU);
+            bytes[i + 2] = static_cast<uint8_t>((v >> 16) & 0xFFU);
+            bytes[i + 3] = static_cast<uint8_t>((v >> 24) & 0xFFU);
+        }
+    }
+    static constexpr char kHex[] = "0123456789abcdef";
+    std::string out;
+    out.resize(bytes.size() * 2);
+    for (std::size_t i = 0; i < bytes.size(); ++i) {
+        out[i * 2] = kHex[(bytes[i] >> 4) & 0x0FU];
+        out[i * 2 + 1] = kHex[bytes[i] & 0x0FU];
+    }
+    return out;
+}
+
+class AsyncMutexGuard {
+public:
+    explicit AsyncMutexGuard(galay::kernel::AsyncMutex* mutex) noexcept : m_mutex(mutex) {}
+    ~AsyncMutexGuard() {
+        if (m_mutex != nullptr) {
+            m_mutex->unlock();
+        }
+    }
+    AsyncMutexGuard(const AsyncMutexGuard&) = delete;
+    AsyncMutexGuard& operator=(const AsyncMutexGuard&) = delete;
+private:
+    galay::kernel::AsyncMutex* m_mutex;
+};
 
 class InFlightLease {
 public:
@@ -205,8 +252,18 @@ void McpHttpServer::start() {
                     }
                 }
 
+                if (nextReq.header().method() == http::HttpMethod::DELETE) {
+                    co_await serverPtr->handle_delete_session(conn, nextReq);
+                    continue;
+                }
                 co_await serverPtr->handle_http_request(conn, nextReq, connectionInitialized, keepAliveRequests);
             }
+        });
+
+    m_router->add_handler<http::HttpMethod::DELETE>("/mcp",
+        [serverPtr](http::HttpConn& conn, http::HttpRequest req) -> galay::kernel::Task<void> {
+            co_await serverPtr->handle_delete_session(conn, req);
+            co_return;
         });
 
     http::HttpServerConfig config;
@@ -247,7 +304,21 @@ void McpHttpServer::stop() {
         m_httpServer->stop();
         m_httpServer.reset();
     }
+    m_sessions.clear();
     m_router.reset();
+}
+
+bool McpHttpServer::is_session_expired(const HttpSessionRecord& record,
+                                       std::chrono::steady_clock::time_point now) const noexcept {
+    if (m_policy.session.idle_timeout > std::chrono::milliseconds::zero() &&
+        (now - record.last_active_at) > m_policy.session.idle_timeout) {
+        return true;
+    }
+    if (m_policy.session.max_age > std::chrono::milliseconds::zero() &&
+        (now - record.created_at) > m_policy.session.max_age) {
+        return true;
+    }
+    return false;
 }
 
 bool McpHttpServer::is_running() const {
@@ -260,6 +331,7 @@ galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& con
                                                              std::size_t& keepAliveRequests) {
     const std::string& requestBody = req.body_str();
     std::string responseJson;
+    std::string responseSessionId;
     int responseStatus = 200;
     ++keepAliveRequests;
 
@@ -293,7 +365,11 @@ galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& con
                                                  overload.message(),
                                                  overload.details());
         } else {
-            co_await process_request(requestBody, responseJson, connectionInitialized);
+            const std::string requestSessionId = m_policy.session.strict_http_sessions
+                ? req.header().header_pairs().get_value("Mcp-Session-Id")
+                : std::string{};
+            co_await process_request(requestBody, requestSessionId, responseJson,
+                                     responseStatus, responseSessionId, connectionInitialized);
         }
     }
 
@@ -301,20 +377,79 @@ galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& con
         responseJson = create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                              "Payload too large", "");
     }
-    co_await send_json_response(conn, responseJson, responseStatus);
+    co_await send_json_response(conn, responseJson, responseStatus, responseSessionId);
+    co_return;
+}
+
+galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& conn, http::HttpRequest& req) {
+    if (m_policy.http_auth.enabled()) {
+        const std::string auth_header = req.header().header_pairs().get_value("Authorization");
+        auto auth_result = m_policy.http_auth.validate(auth_header);
+        if (!auth_result) {
+            co_await send_json_response(conn,
+                                        create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                              auth_result.error().message(), ""),
+                                        401);
+            co_return;
+        }
+    }
+    if (!m_policy.session.strict_http_sessions) {
+        co_await send_json_response(conn,
+                                    create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                          "Sessions not enabled", ""),
+                                    404);
+        co_return;
+    }
+    const std::string sessionId = req.header().header_pairs().get_value("Mcp-Session-Id");
+    if (sessionId.empty()) {
+        co_await send_json_response(conn,
+                                    create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                          "Missing Mcp-Session-Id header", ""),
+                                    400);
+        co_return;
+    }
+
+    bool removed = false;
+    {
+        auto locked = co_await m_sessionsMutex.lock();
+        if (!locked) {
+            co_await send_json_response(conn,
+                                        create_error_response(0, ErrorCodes::INTERNAL_ERROR,
+                                                              "Session lock failed", ""),
+                                        500);
+            co_return;
+        }
+        AsyncMutexGuard guard(&m_sessionsMutex);
+        const auto now = std::chrono::steady_clock::now();
+        auto it = m_sessions.find(sessionId);
+        if (it != m_sessions.end()) {
+            removed = !is_session_expired(it->second, now);
+            m_sessions.erase(it);
+        }
+    }
+
+    if (!removed) {
+        co_await send_json_response(conn,
+                                    create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                                          "Session not found or expired", ""),
+                                    404);
+        co_return;
+    }
+    co_await send_json_response(conn, empty_object_string(), 200);
     co_return;
 }
 
 galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn,
                                                             const std::string& responseJson,
-                                                            int status_code) {
+                                                            int status_code,
+                                                            std::string_view session_id) {
     std::string wireBytes;
     const std::string serverHeader = m_serverName + "/" + m_serverVersion;
     const std::string contentLength = std::to_string(responseJson.size());
     const std::string_view reason = http::http_status_code_to_string_view(
         static_cast<http::HttpStatusCode>(status_code));
     const std::string_view reasonText = reason.empty() ? std::string_view("Error") : reason;
-    wireBytes.reserve(serverHeader.size() + contentLength.size() + responseJson.size() + 96);
+    wireBytes.reserve(serverHeader.size() + contentLength.size() + responseJson.size() + session_id.size() + 120);
     wireBytes += "HTTP/1.1 ";
     wireBytes += std::to_string(status_code);
     wireBytes.push_back(' ');
@@ -322,6 +457,10 @@ galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn
     wireBytes += "\r\n";
     wireBytes += "Server: ";
     wireBytes += serverHeader;
+    if (!session_id.empty()) {
+        wireBytes += "\r\nMcp-Session-Id: ";
+        wireBytes.append(session_id.data(), session_id.size());
+    }
     wireBytes += "\r\nContent-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ";
     wireBytes += contentLength;
     wireBytes += "\r\n\r\n";
@@ -337,7 +476,12 @@ galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn
     co_return;
 }
 
-galay::kernel::Task<void> McpHttpServer::process_request(const std::string& requestBody, std::string& responseJson, bool& connectionInitialized) {
+galay::kernel::Task<void> McpHttpServer::process_request(const std::string& requestBody,
+                                                         std::string_view requestSessionId,
+                                                         std::string& responseJson,
+                                                         int& responseStatus,
+                                                         std::string& responseSessionId,
+                                                         bool& connectionInitialized) {
     auto parsed = parse_json_rpc_request(requestBody);
     if (!parsed) {
         MCP_LOG_WARN("[http_server]", "json-rpc request parse failed error={}",
@@ -352,20 +496,90 @@ galay::kernel::Task<void> McpHttpServer::process_request(const std::string& requ
     const JsonRpcRequestView& request = parsed.value().request;
     const std::string& method = request.method;
 
+    bool strictInitialized = false;
+    bool& effectiveInitialized = m_policy.session.strict_http_sessions
+        ? strictInitialized
+        : connectionInitialized;
+
+    if (m_policy.session.strict_http_sessions) {
+        if (method == Methods::INITIALIZE) {
+            responseJson = handle_initialize(request, strictInitialized);
+            if (strictInitialized) {
+                std::string newSessionId = generate_session_id();
+                auto locked = co_await m_sessionsMutex.lock();
+                if (!locked) {
+                    responseStatus = 500;
+                    responseJson = create_error_response(request.id.value_or(0),
+                                                         ErrorCodes::INTERNAL_ERROR,
+                                                         "Session lock failed", "");
+                    co_return;
+                }
+                AsyncMutexGuard guard(&m_sessionsMutex);
+                const auto now = std::chrono::steady_clock::now();
+                if (m_sessions.size() >= 64) {
+                    for (auto it = m_sessions.begin(); it != m_sessions.end(); ) {
+                        if (is_session_expired(it->second, now)) {
+                            it = m_sessions.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
+                m_sessions.emplace(newSessionId, HttpSessionRecord{now, now});
+                responseSessionId = std::move(newSessionId);
+            }
+            co_return;
+        }
+
+        if (requestSessionId.empty()) {
+            responseStatus = 400;
+            responseJson = create_error_response(request.id.value_or(0),
+                                                 ErrorCodes::INVALID_REQUEST,
+                                                 "Missing Mcp-Session-Id header", "");
+            co_return;
+        }
+
+        {
+            auto locked = co_await m_sessionsMutex.lock();
+            if (!locked) {
+                responseStatus = 500;
+                responseJson = create_error_response(request.id.value_or(0),
+                                                     ErrorCodes::INTERNAL_ERROR,
+                                                     "Session lock failed", "");
+                co_return;
+            }
+            AsyncMutexGuard guard(&m_sessionsMutex);
+            const auto now = std::chrono::steady_clock::now();
+            auto it = m_sessions.find(std::string(requestSessionId));
+            if (it == m_sessions.end() || is_session_expired(it->second, now)) {
+                if (it != m_sessions.end()) {
+                    m_sessions.erase(it);
+                }
+                responseStatus = 404;
+                responseJson = create_error_response(request.id.value_or(0),
+                                                     ErrorCodes::INVALID_REQUEST,
+                                                     "Session not found or expired", "");
+                co_return;
+            }
+            it->second.last_active_at = now;
+        }
+        strictInitialized = true;
+    }
+
     if (method == Methods::INITIALIZE) {
-        responseJson = handle_initialize(request, connectionInitialized);
+        responseJson = handle_initialize(request, effectiveInitialized);
     } else if (method == Methods::TOOLS_LIST) {
-        responseJson = handle_tools_list(request, connectionInitialized);
+        responseJson = handle_tools_list(request, effectiveInitialized);
     } else if (method == Methods::TOOLS_CALL) {
-        co_await handle_tools_call(request, responseJson, connectionInitialized);
+        co_await handle_tools_call(request, responseJson, effectiveInitialized);
     } else if (method == Methods::RESOURCES_LIST) {
-        responseJson = handle_resources_list(request, connectionInitialized);
+        responseJson = handle_resources_list(request, effectiveInitialized);
     } else if (method == Methods::RESOURCES_READ) {
-        co_await handle_resources_read(request, responseJson, connectionInitialized);
+        co_await handle_resources_read(request, responseJson, effectiveInitialized);
     } else if (method == Methods::PROMPTS_LIST) {
-        responseJson = handle_prompts_list(request, connectionInitialized);
+        responseJson = handle_prompts_list(request, effectiveInitialized);
     } else if (method == Methods::PROMPTS_GET) {
-        co_await handle_prompts_get(request, responseJson, connectionInitialized);
+        co_await handle_prompts_get(request, responseJson, effectiveInitialized);
     } else if (method == Methods::PING) {
         responseJson = handle_ping(request);
     } else {

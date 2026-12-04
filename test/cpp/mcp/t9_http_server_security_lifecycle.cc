@@ -143,17 +143,58 @@ std::string read_http_response(int fd)
     }
 }
 
-std::string make_post(std::string_view body, std::string_view connection = "keep-alive")
+std::string make_request(std::string_view method,
+                         std::string_view body,
+                         std::string_view connection = "keep-alive",
+                         std::string_view sessionId = {})
 {
     std::string request;
-    request.reserve(body.size() + 160);
-    request += "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: ";
+    request.reserve(body.size() + sessionId.size() + 200);
+    request.append(method.data(), method.size());
+    request += " /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nConnection: ";
     request += connection;
+    if (!sessionId.empty()) {
+        request += "\r\nMcp-Session-Id: ";
+        request.append(sessionId.data(), sessionId.size());
+    }
     request += "\r\nContent-Length: ";
     request += std::to_string(body.size());
     request += "\r\n\r\n";
     request.append(body.data(), body.size());
     return request;
+}
+
+std::string make_post(std::string_view body, std::string_view connection = "keep-alive")
+{
+    return make_request("POST", body, connection);
+}
+
+std::string extract_header(std::string_view response, std::string_view headerName)
+{
+    const auto headerEnd = response.find("\r\n\r\n");
+    const auto headerBlock = headerEnd == std::string_view::npos
+        ? response
+        : response.substr(0, headerEnd);
+    const std::string needle = std::string(headerName) + ": ";
+    const auto pos = headerBlock.find(needle);
+    if (pos == std::string_view::npos) {
+        return {};
+    }
+    const auto valueStart = pos + needle.size();
+    const auto lineEnd = headerBlock.find("\r\n", valueStart);
+    return std::string(headerBlock.substr(valueStart, lineEnd - valueStart));
+}
+
+std::string send_raw_once(uint16_t port, const std::string& request)
+{
+    const int fd = connect_with_retry(port);
+    if (fd < 0) {
+        throw std::runtime_error("connect failed");
+    }
+    send_all(fd, request);
+    const auto response = read_http_response(fd);
+    ::close(fd);
+    return response;
 }
 
 std::string body_of(std::string_view response)
@@ -399,6 +440,143 @@ int main()
         }
         if (!require(afterReleaseResp.find("\"result\"") != std::string::npos,
                      "v1 server did not release in-flight lease after completion")) {
+            return 1;
+        }
+    }
+
+    {
+        const uint16_t sessionPort = pick_free_port();
+        galay::mcp::McpHttpServer sessionServer("127.0.0.1", sessionPort, 1, 1);
+        galay::mcp::McpProductionPolicy sessionPolicy;
+        sessionPolicy.session.strict_http_sessions = true;
+        sessionPolicy.session.idle_timeout = std::chrono::milliseconds(150);
+        sessionPolicy.session.max_age = std::chrono::milliseconds(320);
+        sessionServer.set_production_policy(sessionPolicy);
+
+        std::thread sessionThread([&sessionServer] { sessionServer.start(); });
+        auto stopSessionServer = [&] {
+            sessionServer.stop();
+            sessionThread.join();
+        };
+
+        if (!require(wait_until_listening(sessionPort), "v1 strict-session server did not start")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        const std::string listBody = R"({"jsonrpc":"2.0","id":201,"method":"tools/list","params":{}})";
+
+        // 1. Missing Mcp-Session-Id -> 400 Bad Request
+        const auto missingResp = send_raw_once(sessionPort, make_request("POST", listBody, "close"));
+        if (!require(missingResp.find("HTTP/1.1 400 Bad Request\r\n") != std::string::npos &&
+                         missingResp.find("Missing Mcp-Session-Id header") != std::string::npos,
+                     "strict session mode must reject missing Mcp-Session-Id with HTTP 400")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 2. Unknown Mcp-Session-Id -> 404 Not Found
+        const auto unknownResp =
+            send_raw_once(sessionPort, make_request("POST", listBody, "close", "deadbeef0000"));
+        if (!require(unknownResp.find("HTTP/1.1 404 Not Found\r\n") != std::string::npos &&
+                         unknownResp.find("Session not found or expired") != std::string::npos,
+                     "strict session mode must reject unknown Mcp-Session-Id with HTTP 404")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 3. initialize issues 32-hex Mcp-Session-Id header
+        const auto initRaw =
+            send_raw_once(sessionPort, make_request("POST", initialize_body(200), "close"));
+        const auto sessionId = extract_header(initRaw, "Mcp-Session-Id");
+        if (!require(initRaw.find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         sessionId.size() == 32,
+                     "strict session initialize must return HTTP 200 with 32-char Mcp-Session-Id")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 4. Separate TCP connection with valid Mcp-Session-Id succeeds
+        const auto validListResp =
+            send_raw_once(sessionPort, make_request("POST", listBody, "close", sessionId));
+        if (!require(validListResp.find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         validListResp.find("\"tools\"") != std::string::npos,
+                     "strict session mode must authorize subsequent connection carrying valid Mcp-Session-Id")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 5. Idle timeout expiry -> 404 Not Found
+        std::this_thread::sleep_for(std::chrono::milliseconds(190));
+        const auto idleExpiredResp =
+            send_raw_once(sessionPort, make_request("POST", listBody, "close", sessionId));
+        if (!require(idleExpiredResp.find("HTTP/1.1 404 Not Found\r\n") != std::string::npos &&
+                         idleExpiredResp.find("Session not found or expired") != std::string::npos,
+                     "strict session must expire after idle_timeout")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 6. DELETE /mcp terminates session immediately
+        const auto initDelRaw =
+            send_raw_once(sessionPort, make_request("POST", initialize_body(202), "close"));
+        const auto delSessionId = extract_header(initDelRaw, "Mcp-Session-Id");
+        if (!require(delSessionId.size() == 32 && delSessionId != sessionId,
+                     "second strict session initialize must allocate a distinct Mcp-Session-Id")) {
+            stopSessionServer();
+            return 1;
+        }
+        const auto delResp =
+            send_raw_once(sessionPort, make_request("DELETE", "", "close", delSessionId));
+        if (!require(delResp.find("HTTP/1.1 200 OK\r\n") != std::string::npos,
+                     "DELETE /mcp with valid Mcp-Session-Id must return HTTP 200")) {
+            stopSessionServer();
+            return 1;
+        }
+        const auto afterDelResp =
+            send_raw_once(sessionPort, make_request("POST", listBody, "close", delSessionId));
+        if (!require(afterDelResp.find("HTTP/1.1 404 Not Found\r\n") != std::string::npos,
+                     "session deleted by DELETE /mcp must subsequently return HTTP 404")) {
+            stopSessionServer();
+            return 1;
+        }
+        const auto secondDelResp =
+            send_raw_once(sessionPort, make_request("DELETE", "", "close", delSessionId));
+        if (!require(secondDelResp.find("HTTP/1.1 404 Not Found\r\n") != std::string::npos,
+                     "repeated DELETE /mcp for already-removed session must return HTTP 404")) {
+            stopSessionServer();
+            return 1;
+        }
+
+        // 7. max_age expiry even when actively kept alive below idle_timeout
+        const auto initMaxAgeRaw =
+            send_raw_once(sessionPort, make_request("POST", initialize_body(203), "close"));
+        const auto maxAgeSessionId = extract_header(initMaxAgeRaw, "Mcp-Session-Id");
+        if (!require(maxAgeSessionId.size() == 32,
+                     "third strict session initialize must return Mcp-Session-Id")) {
+            stopSessionServer();
+            return 1;
+        }
+        bool sawActiveOk = false;
+        bool sawMaxAgeExpired = false;
+        for (int attempt = 0; attempt < 12; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const auto pingResp =
+                send_raw_once(sessionPort, make_request("POST", listBody, "close", maxAgeSessionId));
+            if (pingResp.find("HTTP/1.1 200 OK\r\n") != std::string::npos) {
+                sawActiveOk = true;
+            } else if (pingResp.find("HTTP/1.1 404 Not Found\r\n") != std::string::npos) {
+                sawMaxAgeExpired = true;
+                break;
+            } else {
+                stopSessionServer();
+                return require(false, "unexpected response status during max_age polling") ? 0 : 1;
+            }
+        }
+        stopSessionServer();
+
+        if (!require(sawActiveOk && sawMaxAgeExpired,
+                     "strict session must remain valid before max_age and expire once max_age elapses")) {
             return 1;
         }
     }
