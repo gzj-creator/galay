@@ -31,6 +31,7 @@ struct Ipv4RouterStats {
     uint64_t arp_learned = 0;
     uint64_t arp_replied = 0;
     uint64_t icmp_replied = 0;
+    uint64_t icmp_port_unreachable_replied = 0;
     uint64_t udp_delivered = 0;
     uint64_t udp_unbound = 0;
     uint64_t tcp_delivered = 0;
@@ -69,6 +70,9 @@ std::expected<void, DpdkError> reply_arp(QueueContext& context, Mbuf& packet, co
 /// @brief 复用入站 mbuf 构造 ICMPv4 回显应答，保留标识、序号和载荷。
 std::expected<void, DpdkError> reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                           const net::IcmpEcho& echo);
+/// @brief 针对发往本机未监听单播 UDP 端口的报文回复 ICMPv4 Port Unreachable（Type 3 Code 3，RFC 792）。
+std::expected<void, DpdkError> reply_icmp_port_unreachable(QueueContext& context, const Mbuf& packet,
+                                                           const Ipv4Ingress& ingress);
 } // namespace detail
 
 /// @brief 两阶段批处理 TCP 处理器契约：单帧仅入栈，批次末尾统一合并交付事件与按配额发包。
@@ -276,6 +280,14 @@ private:
             ++m_stats.udp_delivered;
         } else {
             ++m_stats.udp_unbound;
+            // RFC 1122 §3.2.2：仅对单播目标生成 ICMP Port Unreachable，禁止回复组播/广播。
+            if (ingress.destination_mac == m_mac && ingress.ip.destination() == m_address) {
+                if (detail::reply_icmp_port_unreachable(context, packet, ingress)) {
+                    ++m_stats.icmp_port_unreachable_replied;
+                } else {
+                    ++m_stats.response_errors;
+                }
+            }
         }
     }
 

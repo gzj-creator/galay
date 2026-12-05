@@ -186,6 +186,40 @@ int main() {
               udp2 && udp2->source_port() == 7004 && udp2->destination_port() == 7005 &&
               udp2->payload().size() == 4 && udp2->payload()[0] == std::byte{'Z'});
     }
+    // 验证发往未监听单播 UDP 端口触发 ICMPv4 Port Unreachable（Type 3 Code 3，RFC 792）
+    {
+        constexpr uint16_t kUnboundPort = 54321;
+        auto unbound_pkt = peer->allocate(0, 14 + 20 + 8 + 4);
+        CHECK(unbound_pkt);
+        auto frame = unbound_pkt->data();
+        frame[42] = std::byte{'P'};
+        frame[43] = std::byte{'I'};
+        frame[44] = std::byte{'N'};
+        frame[45] = std::byte{'G'};
+        CHECK(udp::write_udp(frame.subspan(34), {fixture::kPeerPort, kUnboundPort},
+                             fixture::kPeerIp, fixture::kLocalIp, false));
+        CHECK(net::write_ipv4(frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                  .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        CHECK(peer->send(std::move(*unbound_pkt)) && peer->flush().sent == 1);
+        const auto polled = loop.poll_once();
+        CHECK(polled.received == 1 && polled.tx.sent == 1);
+        CHECK(router.stats().udp_unbound == 1 && router.stats().icmp_port_unreachable_replied == 1);
+
+        std::array<dpdk::Mbuf, 1> icmp_rx;
+        CHECK(peer->receive(icmp_rx) == 1);
+        const auto eth = net::parse_ethernet(icmp_rx[0].data());
+        CHECK(eth && eth->destination() == fixture::kPeerMac && eth->ether_type() == net::kEtherTypeIpv4);
+        const auto ip = net::parse_ipv4(eth->payload(), false);
+        CHECK(ip && ip->source() == fixture::kLocalIp && ip->destination() == fixture::kPeerIp &&
+              ip->protocol() == net::kIpProtocolIcmp);
+        const auto unreach = net::parse_icmp_dest_unreachable(ip->payload());
+        CHECK(unreach && unreach->code == net::IcmpDestUnreachableCode::kPortUnreachable);
+        // RFC 792: 引用原始 IPv4 头（20B）+ 原始 UDP 头前 8 字节（总计 28 字节）
+        CHECK(unreach->quoted.size() == 28);
+        CHECK(net::read_be16(unreach->quoted, 20) == fixture::kPeerPort);
+        CHECK(net::read_be16(unreach->quoted, 22) == kUnboundPort);
+    }
     // 验证 UdpEndpoint 高频 bind/unbind 墓碑清理不会触发指数级扩容
     {
         struct NoopUdp {

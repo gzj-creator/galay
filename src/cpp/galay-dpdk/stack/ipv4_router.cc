@@ -3,6 +3,7 @@
  */
 #include "ipv4_router.h"
 
+#include <algorithm>
 #include <cstring>
 #include <rte_ethdev.h>
 
@@ -195,6 +196,61 @@ std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& p
     }
     packet.set_tx_offload(0, 0, 0);
     return context.send(std::move(packet));
+}
+
+std::expected<void, DpdkError> detail::reply_icmp_port_unreachable(QueueContext& context, const Mbuf& packet,
+                                                                   const Ipv4Ingress& ingress) {
+    constexpr size_t l2_length = net::EthernetView::kHeaderLength;
+    constexpr size_t l3_length = net::Ipv4View::kMinHeaderLength;
+    constexpr size_t icmp_header_length = net::IcmpDestUnreachable::kHeaderLength;
+    constexpr size_t quoted_l4_bytes = 8;
+
+    const auto source = ingress.ip.destination();
+    const auto destination = ingress.ip.source();
+    if (source[0] >= 224 || (ingress.destination_mac[0] & 1) != 0 ||
+        destination[0] == 0 || destination[0] >= 224) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (!packet.is_contiguous()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const auto original_frame = packet.data();
+    const size_t orig_ip_header_len = ingress.ip.header_length();
+    const size_t orig_payload_quote = std::min(quoted_l4_bytes, ingress.ip.payload().size());
+    const size_t quoted_len = orig_ip_header_len + orig_payload_quote;
+    if (original_frame.size() < l2_length + quoted_len) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+
+    const size_t total_len = l2_length + l3_length + icmp_header_length + quoted_len;
+    if (l3_length + icmp_header_length + quoted_len > static_cast<size_t>(context.mtu())) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
+    }
+
+    auto reply = context.allocate(0, total_len);
+    if (!reply) {
+        return std::unexpected(reply.error());
+    }
+    auto out = reply->data();
+    // memcpy 返回目标地址，不报告错误。
+    static_cast<void>(std::memcpy(out.data() + l2_length + l3_length + icmp_header_length,
+                                  original_frame.data() + l2_length, quoted_len));
+    const net::Ipv4Spec ip_spec{
+        .source = source,
+        .destination = destination,
+        .protocol = net::kIpProtocolIcmp,
+        .dont_fragment = true,
+    };
+    const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
+    if (!net::write_icmp_dest_unreachable(out.subspan(l2_length + l3_length),
+                                          net::IcmpDestUnreachableCode::kPortUnreachable) ||
+        !net::write_ipv4(out.subspan(l2_length), ip_spec, offload_ip) ||
+        !net::write_ethernet(out, ingress.source_mac, ingress.destination_mac, net::kEtherTypeIpv4)) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
+    }
+    const uint64_t flags = offload_ip ? (RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_IP_CKSUM) : 0;
+    reply->set_tx_offload(flags, static_cast<uint16_t>(l2_length), static_cast<uint16_t>(l3_length));
+    return context.send(std::move(*reply));
 }
 
 } // namespace galay::dpdk::stack

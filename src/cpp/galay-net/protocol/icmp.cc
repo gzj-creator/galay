@@ -39,4 +39,43 @@ std::expected<size_t, ParseError> write_icmp_echo(std::span<std::byte> out, Icmp
     return out.size();
 }
 
+std::expected<IcmpDestUnreachable, ParseError>
+parse_icmp_dest_unreachable(std::span<const std::byte> message) noexcept {
+    if (message.size() < IcmpDestUnreachable::kHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(message.size())});
+    }
+    if (read_u8(message, 0) != IcmpDestUnreachable::kType) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadIcmpHeader, read_be16(message, 0)});
+    }
+    const auto raw_code = read_u8(message, 1);
+    if (raw_code > static_cast<uint8_t>(IcmpDestUnreachableCode::kPortUnreachable)) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadIcmpHeader, read_be16(message, 0)});
+    }
+    if (internet_checksum(message) != 0) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadChecksum, 2});
+    }
+    return IcmpDestUnreachable{
+        static_cast<IcmpDestUnreachableCode>(raw_code),
+        message.subspan(IcmpDestUnreachable::kHeaderLength),
+    };
+}
+
+std::expected<size_t, ParseError>
+write_icmp_dest_unreachable(std::span<std::byte> out, IcmpDestUnreachableCode code) noexcept {
+    if (out.size() < IcmpDestUnreachable::kHeaderLength) {
+        return std::unexpected(ParseError{ParseErrorCode::kTruncated, static_cast<uint32_t>(out.size())});
+    }
+    const auto raw_code = static_cast<uint8_t>(code);
+    if (raw_code > static_cast<uint8_t>(IcmpDestUnreachableCode::kPortUnreachable)) {
+        return std::unexpected(ParseError{ParseErrorCode::kBadIcmpHeader, raw_code});
+    }
+    out[0] = static_cast<std::byte>(IcmpDestUnreachable::kType);
+    out[1] = static_cast<std::byte>(raw_code);
+    write_be16(out, 2, 0);
+    write_be16(out, 4, 0);
+    write_be16(out, 6, 0);
+    write_be16(out, 2, internet_checksum(out));
+    return out.size();
+}
+
 } // namespace galay::net
