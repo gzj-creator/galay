@@ -201,6 +201,27 @@
 #if __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
 #include "../../galay-kernel/parallel/parallel_scheduler.h"
 #endif
+#if __has_include("../../galay-ssl/async/awaitable.h")
+#include "../../galay-ssl/async/awaitable.h"
+#endif
+#if __has_include("../../galay-ssl/async/ssl_await.h")
+#include "../../galay-ssl/async/ssl_await.h"
+#endif
+#if __has_include("../../galay-ssl/async/ssl_socket.h")
+#include "../../galay-ssl/async/ssl_socket.h"
+#endif
+#if __has_include("../../galay-ssl/common/defn.hpp")
+#include "../../galay-ssl/common/defn.hpp"
+#endif
+#if __has_include("../../galay-ssl/common/error.h")
+#include "../../galay-ssl/common/error.h"
+#endif
+#if __has_include("../../galay-ssl/ssl/ssl_context.h")
+#include "../../galay-ssl/ssl/ssl_context.h"
+#endif
+#if __has_include("../../galay-ssl/ssl/ssl_engine.h")
+#include "../../galay-ssl/ssl/ssl_engine.h"
+#endif
 #if __has_include("../../galay-utils/buffer/ring_buffer.hpp")
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #endif
@@ -339,6 +360,15 @@
 #endif
 #if __has_include(<new>)
 #include <new>
+#endif
+#if __has_include(<openssl/err.h>)
+#include <openssl/err.h>
+#endif
+#if __has_include(<openssl/ssl.h>)
+#include <openssl/ssl.h>
+#endif
+#if __has_include(<openssl/x509.h>)
+#include <openssl/x509.h>
 #endif
 #if __has_include(<optional>)
 #include <optional>

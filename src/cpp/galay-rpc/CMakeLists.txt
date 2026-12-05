@@ -14,6 +14,11 @@ target_link_libraries(galay-rpc
         galay::utils
 )
 
+if(GALAY_SSL_FEATURE_ENABLED)
+    target_link_libraries(galay-rpc PUBLIC galay::ssl)
+    galay_apply_cpp_module_macros(galay-rpc)
+endif()
+
 if(GALAY_RPC_ENABLE_ETCD)
     if(NOT TARGET galay::etcd)
         message(FATAL_ERROR "GALAY_RPC_ENABLE_ETCD requires the canonical target galay::etcd")
@@ -71,6 +76,10 @@ if(GALAY_RPC_CPP23_MODULES_EFFECTIVE)
                 galay::kernel
                 galay::utils
         )
+        if(GALAY_SSL_FEATURE_ENABLED)
+            target_link_libraries(galay-rpc-cpp23-modules PUBLIC galay::ssl)
+            galay_apply_cpp_module_macros(galay-rpc-cpp23-modules)
+        endif()
         if(GALAY_RPC_ENABLE_ETCD)
             target_link_libraries(galay-rpc-cpp23-modules PUBLIC galay::etcd)
             galay_apply_cpp_module_macros(galay-rpc-cpp23-modules)

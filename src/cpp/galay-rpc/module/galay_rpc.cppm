@@ -29,11 +29,11 @@ export extern "C++" {
 #include "../kernel/rpc_reconnect.h"
 #include "../kernel/rpc_managed_client.h"
 #include "../kernel/rpc_interceptor.h"
-#include "../kernel/rpc_tls.h"
 #include "../kernel/rpc_service.h"
 #include "../kernel/rpc_server.h"
 #include "../kernel/streamsvc.h"
 #include "../kernel/rpc_client.h"
 #include "../kernel/rpc_stream.h"
+#include "../kernel/rpc_tls.h"
 #include "../kernel/rpc_discovery.h"
 }
