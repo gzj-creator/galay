@@ -2,12 +2,12 @@
  * @file cancellation_token.h
  * @brief 无锁协作式取消令牌（CancellationSource / CancellationToken / CancellationRegistration）
  * @author galay-kernel
- * @version 1.1.0
+ * @version 1.2.0
  *
  * @details 提供零阻塞锁、协程友好的协作式取消原语：
  * - 单原子字编码取消哨兵与等待者/回调 Treiber 栈，无丢唤醒竞争；
- * - 支持 RAII 反注册句柄 `CancellationRegistration` 与惰性无锁压缩回收，避免长生命周期父令牌下
- *   `create_linked()` / `register_callback()` / 提前销毁 `cancelled()` 造成节点无限累积或悬挂唤醒；
+ * - 支持 RAII 反注册句柄 `CancellationRegistration`（并发回调执行中安全等待完成）与惰性无锁压缩回收，
+ *   避免长生命周期父令牌下 `create_linked()` / `register_callback()` / 提前销毁 `cancelled()` 造成节点无限累积或悬挂唤醒；
  * - 遵守无异常与无阻塞锁工程准则。
  */
 
@@ -23,6 +23,7 @@
 #include <functional>
 #include <memory>
 #include <new>
+#include <thread>
 #include <utility>
 
 namespace galay::kernel
@@ -33,10 +34,15 @@ namespace detail
 
 struct CancellationNode
 {
+    static constexpr uint8_t kActive = 0;
+    static constexpr uint8_t kExecuting = 1;
+    static constexpr uint8_t kInactive = 2;
+
     CancellationNode* next = nullptr;
     Waker waker{};
     std::function<void()> callback{};
-    std::atomic<bool> active{true};
+    std::atomic<uint8_t> state{kActive};
+    std::atomic<std::thread::id> executing_thread{};
     std::atomic<uint32_t> refs{1};
 
     void retain() noexcept
@@ -63,6 +69,7 @@ public:
     ~CancellationState()
     {
         unregister_parent();
+        wait_compaction();
         uintptr_t head = m_head.exchange(kCancelledSentinel, std::memory_order_acq_rel);
         if (head == kCancelledSentinel) {
             return;
@@ -70,7 +77,12 @@ public:
         auto* node = reinterpret_cast<CancellationNode*>(head);
         while (node != nullptr) {
             auto* next = node->next;
-            if (node->active.exchange(false, std::memory_order_acq_rel)) {
+            uint8_t expected = CancellationNode::kActive;
+            if (node->state.compare_exchange_strong(
+                    expected,
+                    CancellationNode::kInactive,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
                 node->callback = {};
                 node->waker = {};
             }
@@ -87,12 +99,15 @@ public:
     bool cancel() noexcept
     {
         unregister_parent();
+        wait_compaction();
         uintptr_t head = m_head.exchange(kCancelledSentinel, std::memory_order_acq_rel);
         if (head == kCancelledSentinel) {
             return false;
         }
         m_dead_count.store(0, std::memory_order_relaxed);
         drain_and_fire(reinterpret_cast<CancellationNode*>(head));
+        // 若压缩线程在交换 m_head 前已摘取局部链表，等待其触发完存活回调后再返回。
+        wait_compaction();
         return true;
     }
 
@@ -115,13 +130,26 @@ public:
         }
     }
 
-    /// @brief 反注册指定节点；立即释放其捕获的回调/Waker，并在死节点达到阈值时无锁压缩回收
+    /// @brief 反注册指定节点；若回调正由其他线程执行则等待其结束，避免回调捕获悬垂
     void unregister(CancellationNode* node) noexcept
     {
         if (node == nullptr) {
             return;
         }
-        if (!node->active.exchange(false, std::memory_order_acq_rel)) {
+        uint8_t expected = CancellationNode::kActive;
+        if (!node->state.compare_exchange_strong(
+                expected,
+                CancellationNode::kInactive,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            if (expected == CancellationNode::kExecuting &&
+                node->executing_thread.load(std::memory_order_acquire) !=
+                    std::this_thread::get_id()) {
+                while (node->state.load(std::memory_order_acquire) ==
+                       CancellationNode::kExecuting) {
+                    node->state.wait(CancellationNode::kExecuting, std::memory_order_acquire);
+                }
+            }
             return;
         }
         node->callback = {};
@@ -138,6 +166,15 @@ public:
         m_parent_node.store(parent_node, std::memory_order_release);
     }
 
+    void clear_parent_unpushed() noexcept
+    {
+        auto* parent_node = m_parent_node.exchange(nullptr, std::memory_order_acq_rel);
+        m_parent_state.reset();
+        if (parent_node != nullptr) {
+            CancellationNode::release(parent_node);
+        }
+    }
+
 private:
     void unregister_parent() noexcept
     {
@@ -149,6 +186,26 @@ private:
             }
             CancellationNode::release(parent_node);
         }
+    }
+
+    void wait_compaction() noexcept
+    {
+        if (!m_compacting.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (m_compacting_thread.load(std::memory_order_acquire) == std::this_thread::get_id()) {
+            return;
+        }
+        while (m_compacting.load(std::memory_order_acquire)) {
+            m_compacting.wait(true, std::memory_order_acquire);
+        }
+    }
+
+    void finish_compaction() noexcept
+    {
+        m_compacting_thread.store(std::thread::id{}, std::memory_order_release);
+        m_compacting.store(false, std::memory_order_release);
+        m_compacting.notify_all();
     }
 
     static void drain_and_fire(CancellationNode* head) noexcept
@@ -165,13 +222,24 @@ private:
         curr = prev;
         while (curr != nullptr) {
             auto* next = curr->next;
-            if (curr->active.exchange(false, std::memory_order_acq_rel)) {
+            uint8_t expected = CancellationNode::kActive;
+            if (curr->state.compare_exchange_strong(
+                    expected,
+                    CancellationNode::kExecuting,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                curr->executing_thread.store(std::this_thread::get_id(),
+                                             std::memory_order_release);
                 auto cb = std::move(curr->callback);
                 auto waker = std::move(curr->waker);
                 if (cb) {
                     cb();
+                    cb = {};
                 }
                 waker.wake_up();
+                waker = {};
+                curr->state.store(CancellationNode::kInactive, std::memory_order_release);
+                curr->state.notify_all();
             }
             CancellationNode::release(curr);
             curr = next;
@@ -181,6 +249,12 @@ private:
     void try_compact() noexcept
     {
         if (m_compacting.exchange(true, std::memory_order_acq_rel)) {
+            return;
+        }
+        m_compacting_thread.store(std::this_thread::get_id(), std::memory_order_release);
+
+        if (is_cancelled()) {
+            finish_compaction();
             return;
         }
 
@@ -196,17 +270,17 @@ private:
         }
 
         if (head == 0 || head == kCancelledSentinel) {
-            m_compacting.store(false, std::memory_order_release);
+            finish_compaction();
             return;
         }
 
-        // Reverse detached stack so re-pushing preserves original FIFO order.
+        // 逆序恢复原始入栈顺序，重新压回时保持 FIFO 公平性。
         CancellationNode* reversed = nullptr;
         size_t reclaimed = 0;
         auto* curr = reinterpret_cast<CancellationNode*>(head);
         while (curr != nullptr) {
             auto* next = curr->next;
-            if (!curr->active.load(std::memory_order_acquire)) {
+            if (curr->state.load(std::memory_order_acquire) != CancellationNode::kActive) {
                 CancellationNode::release(curr);
                 ++reclaimed;
             } else {
@@ -227,7 +301,7 @@ private:
             }
         }
 
-        // Re-push surviving active nodes; if cancel() raced concurrently, fire them immediately.
+        // 将存活节点压回栈；若期间发生并发 cancel()，在释放压缩标记前直接触发这些回调。
         CancellationNode* cancelled_survivors = nullptr;
         curr = reversed;
         while (curr != nullptr) {
@@ -239,16 +313,17 @@ private:
             curr = next;
         }
 
-        m_compacting.store(false, std::memory_order_release);
-
         if (cancelled_survivors != nullptr) {
             drain_and_fire(cancelled_survivors);
         }
+
+        finish_compaction();
     }
 
     std::atomic<uintptr_t> m_head{0};
     std::atomic<size_t> m_dead_count{0};
     std::atomic<bool> m_compacting{false};
+    std::atomic<std::thread::id> m_compacting_thread{};
     std::shared_ptr<CancellationState> m_parent_state{};
     std::atomic<CancellationNode*> m_parent_node{nullptr};
 };
@@ -366,13 +441,14 @@ public:
             return false;
         }
         node->waker = Waker(handle);
-        node->retain(); // 1 ref for m_state stack, 1 ref for m_registration
-        if (!m_state->push_node(node)) {
-            detail::CancellationNode::release(node);
+        node->retain(); // 1 份引用归栈，1 份引用归 m_registration
+        auto state = m_state;
+        m_registration = CancellationRegistration(state, node);
+        if (!state->push_node(node)) {
+            m_registration.detach();
             detail::CancellationNode::release(node);
             return false;
         }
-        m_registration = CancellationRegistration(m_state, node);
         return true;
     }
 
@@ -426,7 +502,7 @@ public:
             return {};
         }
         node->callback = std::move(callback);
-        node->retain(); // 1 ref for stack, 1 ref for CancellationRegistration
+        node->retain(); // 1 份引用归栈，1 份引用归 CancellationRegistration
         if (!m_state->push_node(node)) {
             auto cb = std::move(node->callback);
             detail::CancellationNode::release(node);
@@ -499,7 +575,9 @@ public:
             return child;
         }
         if (parent.m_state->is_cancelled()) {
-            (void)child.m_state->cancel();
+            if (!child.m_state->is_cancelled() && !child.m_state->cancel()) {
+                child.m_state.reset();
+            }
             return child;
         }
         std::weak_ptr<detail::CancellationState> weak_child = child.m_state;
@@ -508,18 +586,22 @@ public:
             return child;
         }
         node->callback = [weak_child = std::move(weak_child)]() noexcept {
-            if (auto locked = weak_child.lock()) {
-                (void)locked->cancel();
+            if (auto locked = weak_child.lock(); locked && !locked->is_cancelled()) {
+                if (!locked->cancel() && !locked->is_cancelled()) {
+                    locked.reset();
+                }
             }
         };
-        node->retain(); // 1 ref for parent stack, 1 ref for child->m_parent_node
+        node->retain(); // 1 份引用归父栈，1 份引用归 child->m_parent_node
+        child.m_state->bind_parent(parent.m_state, node);
         if (!parent.m_state->push_node(node)) {
+            child.m_state->clear_parent_unpushed();
             detail::CancellationNode::release(node);
-            detail::CancellationNode::release(node);
-            (void)child.m_state->cancel();
+            if (!child.m_state->is_cancelled() && !child.m_state->cancel()) {
+                child.m_state.reset();
+            }
             return child;
         }
-        child.m_state->bind_parent(parent.m_state, node);
         return child;
     }
 

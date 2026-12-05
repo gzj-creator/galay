@@ -2626,6 +2626,33 @@ private:
             const bool end_stream = frame_view.end_stream();
             if (end_headers) {
                 auto payload = frame_view.payload();
+                const bool has_static =
+                    end_stream &&
+                    (!m_conn.runtime_config().static_file_mounts.empty() ||
+                     !m_conn.runtime_config().static_routes.empty());
+                if (has_static) {
+                    HpackDecoder::RequestTargetView target_view{};
+                    auto indexed_target = m_conn.decoder().try_decode_indexed_request_target(
+                        reinterpret_cast<const uint8_t*>(payload.data()),
+                        payload.size(),
+                        target_view);
+                    if (!indexed_target) {
+                        enqueue_goaway_action(indexed_target.error());
+                        return true;
+                    }
+                    if (*indexed_target &&
+                        (try_send_static_response(stream_id, target_view.method, target_view.path) ||
+                         (!m_conn.runtime_config().static_file_mounts.empty() &&
+                          try_send_static_file(stream_id,
+                                               target_view.method,
+                                               target_view.path,
+                                               target_view.if_none_match,
+                                               target_view.range)))) {
+                        m_conn.set_last_peer_stream_id(stream_id);
+                        return true;
+                    }
+                }
+
                 auto fields = m_conn.decoder().decode(
                     reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
                 if (!fields) {
@@ -2633,9 +2660,7 @@ private:
                     return true;
                 }
 
-                if (end_stream &&
-                    (!m_conn.runtime_config().static_file_mounts.empty() ||
-                     !m_conn.runtime_config().static_routes.empty())) {
+                if (has_static) {
                     std::string_view method;
                     std::string_view path;
                     std::string_view if_none_match;

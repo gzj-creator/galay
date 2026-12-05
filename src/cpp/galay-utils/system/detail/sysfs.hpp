@@ -118,8 +118,7 @@ parse_system_ids(std::string_view text, unsigned limit, bool allowEmpty = false)
         }
     }
     std::sort(ids.begin(), ids.end());
-    // erase returns a successor iterator; normalization needs no further iteration.
-    (void)ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
     return ids;
 }
 
@@ -146,8 +145,7 @@ read_system_text(const std::string& path)
         if (bytes == 0) {
             break;
         }
-        // append returns this same string, with no separate result to consume.
-        (void)text.append(buffer, static_cast<std::size_t>(bytes));
+        text.append(buffer, static_cast<std::size_t>(bytes));
     }
     // Always check close; a read failure takes precedence over cleanup failure.
     if (close(fd) != 0 && !error) {

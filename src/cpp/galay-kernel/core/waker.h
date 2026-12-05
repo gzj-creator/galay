@@ -114,6 +114,7 @@ public:
     bool is_valid() const noexcept { return m_encoded != 0; }
     Scheduler* scheduler() const noexcept;
     bool request_resume() noexcept;
+    void wake() noexcept;
 
 private:
     enum class Kind : uintptr_t {
@@ -201,6 +202,14 @@ public:
     }
 
     /**
+     * @brief 清空内部恢复 token 并释放所持有的任务引用
+     */
+    void reset() noexcept
+    {
+        m_token = detail::ResumeToken{};
+    }
+
+    /**
      * @brief 通过 owner scheduler 的无分配入口请求恢复关联任务。
      * @return 无返回值
      * @note 重复请求、无效 token 或已完成任务是安全 no-op。有效 waiter 要求其
@@ -209,7 +218,7 @@ public:
     void wake_up() noexcept
     {
         if (m_token.is_valid()) {
-            (void)m_token.request_resume();
+            m_token.wake();
         }
     }
 

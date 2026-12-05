@@ -584,7 +584,12 @@ protected:
                                "transport={} error={}",
                                Derived::kLogTag,
                                nonblock_result.error().message());
-                (void)co_await client_socket.close(); // 忽略异常清理关闭结果
+                auto close_result = co_await client_socket.close();
+                if (!close_result) {
+                    HTTP_LOG_WARN("[socket] [close-fail] [client]",
+                                  "error={}",
+                                  close_result.error().message());
+                }
                 continue;
             }
             if (m_config.tcp_no_delay) {

@@ -377,16 +377,52 @@ public:
      * @brief 关闭连接
      * @return 异步操作等待体，通过 co_await 取得结果
      */
-    auto close() { m_is_closed = true; clear_tls(); return m_socket.close(); }
+    auto close()
+    {
+        m_is_closed = true;
+        m_in_transaction = false;
+        clear_tls();
+        return m_socket.close();
+    }
     /**
      * @brief 检查连接是否已关闭
      * @return 满足所检查条件时返回 true，否则返回 false
      */
-    bool is_closed() const { return m_is_closed; }
+    [[nodiscard]] bool is_closed() const noexcept;
     /**
      * @brief 检查当前连接是否已完成 TLS 升级
      */
     [[nodiscard]] bool is_tls_active() const noexcept;
+    /**
+     * @brief 检查对端是否已发送 TLS close_notify
+     */
+    [[nodiscard]] bool is_tls_peer_closed() const noexcept;
+    /**
+     * @brief 设置连接关闭状态
+     */
+    void set_closed(bool closed) noexcept
+    {
+        m_is_closed = closed;
+        if (closed) {
+            m_in_transaction = false;
+            clear_tls();
+        }
+    }
+    /**
+     * @brief 检查连接当前是否处于未提交事务中
+     */
+    [[nodiscard]] bool in_transaction() const noexcept { return m_in_transaction; }
+    /**
+     * @brief 设置事务状态标志
+     */
+    void set_in_transaction(bool in_tx) noexcept { m_in_transaction = in_tx; }
+    /**
+     * @brief 根据服务端返回状态位同步事务标志
+     */
+    void update_status_flags(uint16_t status_flags) noexcept
+    {
+        m_in_transaction = (status_flags & protocol::SERVER_STATUS_IN_TRANS) != 0;
+    }
 
     struct TlsState;
     [[nodiscard]] std::expected<void, MysqlError> init_tls(const MysqlConfig& config);
@@ -458,6 +494,7 @@ private:
     protocol::MysqlParser m_parser;                 ///< 协议解析器
     protocol::MysqlEncoder m_encoder;               ///< 协议编码器
     std::unique_ptr<TlsState> m_tls;                ///< 可选 TLS 传输状态
+    bool m_in_transaction = false;                  ///< 当前连接是否处于活跃事务中
     bool m_is_closed = false;                       ///< 是否已关闭
 
 };
@@ -502,13 +539,21 @@ public:
     MysqlTransactionGuard& operator=(MysqlTransactionGuard&& other) noexcept
     {
         if (this != &other) {
+            if (m_active && m_client != nullptr) {
+                m_client->set_closed(true);
+            }
             m_client = std::exchange(other.m_client, nullptr);
             m_active = std::exchange(other.m_active, false);
         }
         return *this;
     }
 
-    ~MysqlTransactionGuard() = default;
+    ~MysqlTransactionGuard()
+    {
+        if (m_active && m_client != nullptr) {
+            m_client->set_closed(true);
+        }
+    }
 
     [[nodiscard]] bool is_active() const noexcept { return m_active; }
 
@@ -603,13 +648,17 @@ auto with_transaction(AsyncMysqlClient<Strategy>& client, Fn fn)
     auto body_res = co_await fn(client);
     if (!body_res) {
         auto rb = co_await client.rollback();
-        (void)rb; // 业务协程调度异常时尝试回滚，保留原始错误
+        if (!rb || !rb->has_value()) {
+            client.set_closed(true);
+        }
         co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction callback task failed"));
     }
     if (!body_res->has_value()) {
         auto err = std::move(body_res->error());
         auto rb = co_await client.rollback();
-        (void)rb; // 回滚结果不覆盖原始业务/查询错误
+        if (!rb || !rb->has_value()) {
+            client.set_closed(true);
+        }
         co_return std::unexpected(std::move(err));
     }
 

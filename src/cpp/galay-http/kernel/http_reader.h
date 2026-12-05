@@ -431,41 +431,54 @@ struct HttpResponseReadState {
      * @return 解析完成返回 true，数据不足返回 false
      */
     bool parse_from_ring_buffer() {
-        auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
-        if (read_iovecs.empty()) {
-            return false;
-        }
+        while (true) {
+            auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+            if (read_iovecs.empty()) {
+                return false;
+            }
 
-        if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) {
-            return false;
-        }
+            if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) {
+                return false;
+            }
 
-        auto [error_code, consumed] =
-            m_response->from_io_vec(m_parse_iovecs, m_setting->get_max_body_size());
-        if (consumed > 0) {
-            m_ring_buffer->consume(consumed);
-        }
+            auto [error_code, consumed] =
+                m_response->from_io_vec(m_parse_iovecs, m_setting->get_max_body_size());
+            if (consumed > 0) {
+                m_ring_buffer->consume(static_cast<size_t>(consumed));
+            }
 
-        if (check_body_limit_exceeded(m_response->header(), m_response->body_str())) {
+            if (check_body_limit_exceeded(m_response->header(), m_response->body_str())) {
+                return true;
+            }
+
+            if (!m_response->header().is_header_complete() &&
+                m_total_received >= m_setting->get_max_header_size()) {
+                set_parse_error(HttpError(kHeaderTooLarge));
+                return true;
+            }
+
+            if (error_code == kHeaderInComplete || error_code == kIncomplete) {
+                return false;
+            }
+
+            if (error_code != kNoError) {
+                set_parse_error(HttpError(error_code));
+                return true;
+            }
+
+            if (!m_response->is_complete()) {
+                return false;
+            }
+
+            const int status_int = static_cast<int>(m_response->header().code());
+            if (status_int >= 100 && status_int < 200 && status_int != 101) {
+                m_response->reset();
+                m_total_received = m_ring_buffer->readable();
+                continue;
+            }
+
             return true;
         }
-
-        if (!m_response->header().is_header_complete() &&
-            m_total_received >= m_setting->get_max_header_size()) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return true;
-        }
-
-        if (error_code == kHeaderInComplete || error_code == kIncomplete) {
-            return false;
-        }
-
-        if (error_code != kNoError) {
-            set_parse_error(HttpError(error_code));
-            return true;
-        }
-
-        return m_response->is_complete();
     }
 
     bool check_body_limit_exceeded(HttpResponseHeader& header, const std::string& body) {

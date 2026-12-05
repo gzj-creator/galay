@@ -12,8 +12,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <exception>
 #include <fcntl.h>
+#include <limits>
 #include <netdb.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -32,21 +32,7 @@ using namespace internal;
 namespace
 {
 
-bool contains_ascii_ignore_case(std::string_view value, std::string_view needle)
-{
-    if (needle.empty()) {
-        return true;
-    }
-    if (needle.size() > value.size()) {
-        return false;
-    }
-    for (size_t i = 0; i + needle.size() <= value.size(); ++i) {
-        if (equals_ascii_ignore_case(value.substr(i, needle.size()), needle)) {
-            return true;
-        }
-    }
-    return false;
-}
+constexpr size_t kMaxChunkedBodyBytes = 64 * 1024 * 1024;
 
 void append_unsigned_decimal(std::string& out, size_t value)
 {
@@ -330,7 +316,7 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
     ChunkDecodeResult result;
     size_t pos = 0;
     std::string decoded;
-    decoded.reserve(raw.size());
+    decoded.reserve(std::min(raw.size(), kMaxChunkedBodyBytes));
 
     auto make_error = [](const std::string& message) {
         ChunkDecodeResult res;
@@ -342,6 +328,9 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
     while (true) {
         const size_t line_end = raw.find("\r\n", pos);
         if (line_end == std::string_view::npos) {
+            if (raw.size() - pos > kMaxChunkedBodyBytes) {
+                return make_error("chunk size line exceeds maximum size");
+            }
             return result;
         }
 
@@ -366,8 +355,20 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
 
         pos = line_end + 2;
         if (chunk_size == 0) {
+            if (raw.size() < pos + 2) {
+                return result;
+            }
+            if (raw.compare(pos, 2, "\r\n") == 0) {
+                result.state = ChunkDecodeState::Complete;
+                result.body = std::move(decoded);
+                result.consumed = pos + 2;
+                return result;
+            }
             const size_t trailer_end = raw.find("\r\n\r\n", pos);
             if (trailer_end == std::string_view::npos) {
+                if (raw.size() - pos > kMaxChunkedBodyBytes) {
+                    return make_error("chunk trailer exceeds maximum size");
+                }
                 return result;
             }
             result.state = ChunkDecodeState::Complete;
@@ -379,9 +380,15 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
         if (chunk_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - 2)) {
             return make_error("chunk size overflows buffer bounds");
         }
+        if (chunk_size > kMaxChunkedBodyBytes) {
+            return make_error("chunk size exceeds maximum limit");
+        }
         const size_t body_size = static_cast<size_t>(chunk_size);
         if (pos > std::numeric_limits<size_t>::max() - body_size - 2) {
             return make_error("chunk size overflows buffer bounds");
+        }
+        if (decoded.size() > kMaxChunkedBodyBytes - body_size) {
+            return make_error("chunked body exceeds maximum limit");
         }
         if (raw.size() < pos + body_size + 2) {
             return result;
@@ -848,12 +855,17 @@ std::expected<std::string, EtcdError> EtcdClient::post_json_internal(
         return std::unexpected(response_result.error());
     }
 
-    if (response_result->connection_close) {
-        ETCD_LOG_DEBUG("[sync] [request]", "server closed connection path={} status={}",
+    if (response_result->connection_close || !m_network_config.keepalive) {
+        ETCD_LOG_DEBUG("[sync] [request]", "closing non-keepalive connection path={} status={}",
                        api_path,
                        response_result->status_code);
         if (m_socket_fd >= 0) {
-            (void)::close(m_socket_fd);
+            if (::close(m_socket_fd) != 0) {
+                ETCD_LOG_DEBUG("[sync] [request]",
+                               "close non-keepalive socket failed path={} errno={}",
+                               api_path,
+                               errno);
+            }
             m_socket_fd = -1;
         }
         m_connected = false;

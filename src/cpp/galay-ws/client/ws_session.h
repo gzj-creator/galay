@@ -773,8 +773,10 @@ public:
         : m_socket(socket)
         , m_url(url)
         , m_ring_buffer(ring_buffer_size)
+        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_writer_setting(writer_setting)
         , m_reader(m_ring_buffer, reader_setting, socket, false, true)  // is_server=false, use_mask=true (客户端)
-        , m_writer(writer_setting, socket)
+        , m_writer(writer_setting, socket, m_write_mutex)
         , m_upgraded(false)
     {
     }
@@ -852,8 +854,13 @@ public:
         WsOpcode& opcode,
         const WsHeartbeatConfig& heartbeat)
     {
-        return WsConnImpl<SocketType>::read_ws_message_with_heartbeat(
-            m_reader, m_writer, message, opcode, heartbeat);
+        WsWriterImpl<SocketType> control_writer(m_writer_setting, m_socket, m_write_mutex);
+        auto res = co_await WsConnImpl<SocketType>::read_ws_message_with_heartbeat(
+            m_reader, control_writer, message, opcode, heartbeat);
+        if (!res) {
+            co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
+        }
+        co_return std::move(*res);
     }
 
     // 便捷方法：接收帧
@@ -871,6 +878,8 @@ private:
     SocketType& m_socket;
     const WsUrl& m_url;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
+    std::shared_ptr<galay::kernel::AsyncMutex> m_write_mutex;
+    WsWriterSetting m_writer_setting;
     WsReaderImpl<SocketType> m_reader;
     WsWriterImpl<SocketType> m_writer;
     bool m_upgraded;

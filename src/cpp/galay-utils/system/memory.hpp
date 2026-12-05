@@ -109,7 +109,8 @@ public:
      * @brief 锁定当前进程虚拟内存页（mlockall），防止运行期触发 Swap 换出或重复缺页。
      * @details flags 必须至少包含 kCurrent 或 kFuture；macOS 不支持 kOnFault，传入时返回 operation_not_supported。
      */
-    [[nodiscard]] static std::expected<void, std::error_code> lock_all(MemoryLockFlag flags)
+    [[nodiscard]] static std::expected<void, std::error_code>
+    lock_all([[maybe_unused]] MemoryLockFlag flags)
     {
 #if defined(__linux__) || defined(__APPLE__)
         constexpr std::uint32_t kAllKnownFlags =
@@ -141,7 +142,6 @@ public:
         }
         return {};
 #else
-        (void)flags;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -165,7 +165,8 @@ public:
      * @brief 在进程级禁用或恢复透明大页（Linux prctl PR_SET_THP_DISABLE），防止 khugepaged 合并阻塞。
      * @details 只影响调用后新建的匿名映射，不影响显式 hugetlbfs 大页。
      */
-    [[nodiscard]] static std::expected<void, std::error_code> set_thp_disabled(bool disabled = true)
+    [[nodiscard]] static std::expected<void, std::error_code>
+    set_thp_disabled([[maybe_unused]] bool disabled = true)
     {
 #if defined(__linux__) && defined(PR_SET_THP_DISABLE)
         if (::prctl(PR_SET_THP_DISABLE, disabled ? 1UL : 0UL, 0UL, 0UL, 0UL) != 0) {
@@ -173,7 +174,6 @@ public:
         }
         return {};
 #else
-        (void)disabled;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -270,7 +270,8 @@ public:
 
 private:
     [[nodiscard]] static std::expected<void, std::error_code>
-    set_native_numa_policy(int native_mode, std::span<const unsigned> nodes)
+    set_native_numa_policy([[maybe_unused]] int native_mode,
+                           [[maybe_unused]] std::span<const unsigned> nodes)
     {
 #if defined(__linux__)
         const int mode = native_mode & ~MPOL_MODE_FLAGS;
@@ -303,8 +304,6 @@ private:
         }
         return {};
 #else
-        (void)native_mode;
-        (void)nodes;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -343,7 +342,9 @@ public:
     NumaThreadGuard& operator=(NumaThreadGuard&& other) noexcept
     {
         if (this != &other) {
-            (void)restore();
+            if (const auto res = restore(); !res) {
+                m_last_restore_error = res.error();
+            }
             m_owner = other.m_owner;
             m_cpu_guard = std::move(other.m_cpu_guard);
             m_previous_policy = std::move(other.m_previous_policy);
@@ -355,8 +356,9 @@ public:
 
     ~NumaThreadGuard()
     {
-        // 析构函数无法传播恢复错误码。
-        (void)restore();
+        if (const auto res = restore(); !res) {
+            m_last_restore_error = res.error();
+        }
     }
 
     [[nodiscard]] bool active() const noexcept { return m_cpu_guard.active() || m_policy_active; }
@@ -407,11 +409,13 @@ private:
     CpuAffinityGuard m_cpu_guard{};
     Memory::PolicyState m_previous_policy{};
     std::optional<unsigned> m_node{};
+    std::error_code m_last_restore_error{};
     bool m_policy_active = false;
 };
 
 inline std::expected<NumaThreadGuard, std::error_code>
-Memory::bind_current_thread_to_node(std::optional<unsigned> node, bool physical_only)
+Memory::bind_current_thread_to_node([[maybe_unused]] std::optional<unsigned> node,
+                                    [[maybe_unused]] bool physical_only)
 {
 #if defined(__linux__)
     if (!node.has_value()) {
@@ -440,14 +444,12 @@ Memory::bind_current_thread_to_node(std::optional<unsigned> node, bool physical_
     const auto applied = set_numa_policy(Policy::Bind, std::span{&target_node, 1});
     if (!applied) {
         // 内存策略绑定失败时立即回滚 CPU 绑定与核认领，保证事务原子性。
-        (void)cpu_guard->restore();
-        return std::unexpected(applied.error());
+        const auto rollback = cpu_guard->restore();
+        return std::unexpected(applied ? rollback.error() : applied.error());
     }
     return NumaThreadGuard{std::this_thread::get_id(), std::move(*cpu_guard),
                            std::move(*saved_policy), target_node, true};
 #else
-    (void)node;
-    (void)physical_only;
     return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
 }

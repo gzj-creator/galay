@@ -140,11 +140,14 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
 class H2StaticFileCache {
 public:
     explicit H2StaticFileCache(H2StaticFileConfig config);
+    ~H2StaticFileCache();
+
+    H2StaticFileCache(const H2StaticFileCache&) = delete;
+    H2StaticFileCache& operator=(const H2StaticFileCache&) = delete;
 
     H2StaticFileLookup lookup(const H2StaticFileRequest& request);
     std::optional<H2StaticFileFastLookup> lookup_fast200(std::string_view request_path);
 
-private:
     struct Entry {
         std::filesystem::path file_path;
         std::string etag;
@@ -159,21 +162,9 @@ private:
         bool body_cacheable = false;
     };
 
-    struct TransparentStringHash {
-        using is_transparent = void;
-        size_t operator()(std::string_view sv) const noexcept {
-            return std::hash<std::string_view>{}(sv);
-        }
-    };
-
-    struct CacheSnapshot {
-        std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> request_path_cache;
-        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> entries;
-        std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> negative_paths;
-    };
-
-    // 返回共享只读缓存项快照，多线程 IO 调度器并发访问无锁且无悬垂风险。
-    std::shared_ptr<const Entry> find_or_load_entry(std::string_view request_path);
+private:
+    // 返回当前 worker 线程本地缓存项指针，多线程 IO 调度器并发访问无锁且无跨核竞争。
+    const Entry* find_or_load_entry(std::string_view request_path);
     std::filesystem::path normalize_request_path(std::string_view request_path) const;
     bool is_inside_root(const std::filesystem::path& path) const;
     H2StaticFileLookup make_not_found() const;
@@ -182,7 +173,7 @@ private:
 
     H2StaticFileConfig m_config;
     std::filesystem::path m_root;
-    std::atomic<std::shared_ptr<const CacheSnapshot>> m_snapshot;
+    uint64_t m_cache_id = 0;
 };
 
 } // namespace galay::http2

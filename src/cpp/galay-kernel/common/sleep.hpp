@@ -203,11 +203,18 @@ struct SleepAwaitable
             : Timer(std::chrono::nanoseconds(0)) {}
 
         void set_waker(Waker waker) noexcept { m_waker = std::move(waker); }
+        Waker take_waker() noexcept { return std::move(m_waker); }
 
         void handle_timeout() override {
             Waker waker = std::move(m_waker);
             Timer::handle_timeout();
             waker.wake_up();
+        }
+
+        void on_wheel_clear() noexcept override {
+            // 先搬移到栈变量再重置，避免释放 TaskRef 销毁协程帧后继续写成员
+            Waker detached = std::move(m_waker);
+            detached.reset();
         }
 
     private:
@@ -234,6 +241,7 @@ struct SleepAwaitable
             if (m_use_inline && m_inline_timer.is_linked_in_wheel_owner()) [[unlikely]] {
                 m_inline_timer.cancel();
             }
+            m_inline_timer.set_waker(Waker{});
             m_delay_ns = other.m_delay_ns;
             m_use_inline = false;
         }
@@ -258,13 +266,25 @@ struct SleepAwaitable
             m_inline_timer.reset_inline_owner(m_delay_ns);
             m_inline_timer.set_waker(std::move(waker));
             m_use_inline = true;
-            return scheduler->add_raw_timer(&m_inline_timer);
+            if (scheduler->add_raw_timer(&m_inline_timer)) {
+                return true;
+            }
+            waker = m_inline_timer.take_waker();
+            m_use_inline = false;
+            auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
+            return scheduler->add_timer(std::move(timer));
         }
         auto timer = SleepTimer::create(std::chrono::nanoseconds(m_delay_ns), std::move(waker));
+        if (scheduler != nullptr) {
+            return scheduler->add_timer(std::move(timer));
+        }
         return TimerScheduler::get_instance()->add_timer(std::move(timer));
     }
 
-    void await_resume() const noexcept {}
+    void await_resume() noexcept {
+        m_inline_timer.set_waker(Waker{});
+        m_use_inline = false;
+    }
 
 private:
     SleepAwaitable(const SleepAwaitable&) = delete;

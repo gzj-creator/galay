@@ -13,7 +13,6 @@
 #include <charconv>
 #include <cmath>
 #include <cstring>
-#include <exception>
 #include <limits>
 #include <optional>
 #include <span>
@@ -802,6 +801,28 @@ struct AsyncMongoClientInternals
         }
     };
 
+    static void mark_closed(AsyncMongoClient& client) noexcept
+    {
+        client.m_is_closed = true;
+        client.m_ring_buffer.clear();
+        client.m_decode_scratch.clear();
+    }
+
+    static void copy_ring_prefix(
+        const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring,
+        char* dst,
+        size_t len) noexcept
+    {
+        struct iovec iovecs[2];
+        const size_t count = ring.get_read_iovecs(iovecs, 2);
+        size_t copied = 0;
+        for (size_t i = 0; i < count && copied < len; ++i) {
+            const size_t chunk = std::min(iovecs[i].iov_len, len - copied);
+            std::memcpy(dst + copied, iovecs[i].iov_base, chunk);
+            copied += chunk;
+        }
+    }
+
     static Task<std::expected<size_t, IOError>> writev_once(AsyncMongoClient& client,
                                                            std::array<struct iovec, 3>& iovecs,
                                                            size_t count)
@@ -884,8 +905,66 @@ struct AsyncMongoClientInternals
                 std::string_view no_space_message)
     {
         while (true) {
+            if (client.m_ring_buffer.readable() >= 16) {
+                char header_bytes[16]{};
+                copy_ring_prefix(client.m_ring_buffer, header_bytes, sizeof(header_bytes));
+                const int32_t frame_len = read_int32_le(header_bytes);
+                if (frame_len < 16) {
+                    mark_closed(client);
+                    co_return std::unexpected(MongoError(
+                        MongoErrorType::kProtocol,
+                        "Invalid Mongo message length in response"));
+                }
+                if (static_cast<size_t>(frame_len) > kAsyncMaxMessageSize) {
+                    mark_closed(client);
+                    co_return std::unexpected(MongoError(
+                        MongoErrorType::kProtocol,
+                        "Mongo message exceeds max supported size"));
+                }
+
+                const size_t frame_size = static_cast<size_t>(frame_len);
+                if (frame_size > client.m_ring_buffer.capacity()) {
+                    std::vector<char> large_frame(frame_size);
+                    const size_t buffered = std::min(client.m_ring_buffer.readable(), frame_size);
+                    if (buffered > 0) {
+                        copy_ring_prefix(client.m_ring_buffer, large_frame.data(), buffered);
+                        client.m_ring_buffer.consume(buffered);
+                    }
+
+                    size_t got = buffered;
+                    while (got < frame_size) {
+                        std::array<struct iovec, 2> direct_iovecs{};
+                        direct_iovecs[0].iov_base = large_frame.data() + got;
+                        direct_iovecs[0].iov_len = frame_size - got;
+                        auto read_result = flatten_io_task_result(
+                            co_await readv_once(client, direct_iovecs, 1),
+                            io_error_type);
+                        if (!read_result.has_value()) {
+                            mark_closed(client);
+                            co_return std::unexpected(std::move(read_result.error()));
+                        }
+                        if (read_result.value() == 0) {
+                            mark_closed(client);
+                            co_return std::unexpected(
+                                MongoError(MongoErrorType::kConnectionClosed,
+                                           std::string(closed_message)));
+                        }
+                        got += read_result.value();
+                    }
+
+                    auto decoded = protocol::MongoProtocol::decode_message(
+                        large_frame.data(), large_frame.size());
+                    if (!decoded) {
+                        mark_closed(client);
+                        co_return std::unexpected(std::move(decoded.error()));
+                    }
+                    co_return std::move(decoded.value());
+                }
+            }
+
             auto message_or_err = try_parse_message(client);
             if (!message_or_err) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(message_or_err.error()));
             }
             if (message_or_err->has_value()) {
@@ -895,6 +974,7 @@ struct AsyncMongoClientInternals
             struct iovec read_iovecs[2];
             const size_t count = client.m_ring_buffer.get_write_iovecs(read_iovecs, 2);
             if (count == 0) {
+                mark_closed(client);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kRecv, std::string(no_space_message)));
             }
@@ -908,9 +988,11 @@ struct AsyncMongoClientInternals
                 co_await readv_once(client, borrowed_iovecs, count),
                 io_error_type);
             if (!read_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(read_result.error()));
             }
             if (read_result.value() == 0) {
+                mark_closed(client);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
@@ -936,6 +1018,7 @@ struct AsyncMongoClientInternals
         while (sent < total_len) {
             fill_send_iovecs_from_segments(iovecs, segments, sent);
             if (iovecs.empty()) {
+                mark_closed(client);
                 co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "sendSegments produced empty iovecs"));
             }
@@ -949,9 +1032,11 @@ struct AsyncMongoClientInternals
                 co_await writev_once(client, borrowed_iovecs, iovecs.size()),
                 io_error_type);
             if (!write_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(write_result.error()));
             }
             if (write_result.value() == 0) {
+                mark_closed(client);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
@@ -976,8 +1061,7 @@ struct AsyncMongoClientInternals
             config.port = config.seeds.front().port;
         }
 
-        client.m_ring_buffer.clear();
-        client.m_decode_scratch.clear();
+        mark_closed(client);
 
         ConnectFlowState state(client, std::move(config));
         auto init_result = state.initialize();
@@ -989,6 +1073,7 @@ struct AsyncMongoClientInternals
             co_await connect_socket(client, state.config),
             MongoErrorType::kConnection);
         if (!connect_result.has_value()) {
+            mark_closed(client);
             co_return std::unexpected(std::move(connect_result.error()));
         }
 
@@ -1004,6 +1089,7 @@ struct AsyncMongoClientInternals
                     "Connection closed during connect/auth request send"),
                 MongoErrorType::kSend);
             if (!send_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(send_result.error()));
             }
 
@@ -1015,11 +1101,13 @@ struct AsyncMongoClientInternals
                     "No writable ring buffer space while receiving connect/auth reply"),
                 MongoErrorType::kRecv);
             if (!message_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(message_result.error()));
             }
 
             MongoReply reply(std::move(message_result->body));
             if (!reply.ok()) {
+                mark_closed(client);
                 co_return std::unexpected(make_server_error(
                     std::move(reply),
                     "Mongo connect/auth command failed"));
@@ -1027,6 +1115,7 @@ struct AsyncMongoClientInternals
 
             auto next_result = state.handle_reply(std::move(reply));
             if (!next_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(next_result.error()));
             }
             if (next_result.value()) {
@@ -1049,6 +1138,10 @@ struct AsyncMongoClientInternals
                                          std::string database,
                                          MongoDocument command)
     {
+        if (database.empty()) {
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                                 "database name must not be empty"));
+        }
         if (client.m_is_closed) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
@@ -1120,9 +1213,11 @@ struct AsyncMongoClientInternals
                 "No writable ring buffer space while receiving command reply"),
             MongoErrorType::kRecv);
         if (!message_result.has_value()) {
+            mark_closed(client);
             co_return std::unexpected(std::move(message_result.error()));
         }
         if (message_result->header.response_to != request_id) {
+            mark_closed(client);
             co_return std::unexpected(MongoError(
                 MongoErrorType::kProtocol,
                 "Response responseTo does not match sent requestId"));
@@ -1140,6 +1235,10 @@ struct AsyncMongoClientInternals
                                            std::string database,
                                            std::span<const MongoDocument> commands)
     {
+        if (database.empty()) {
+            co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                                 "database name must not be empty"));
+        }
         if (client.m_is_closed) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
@@ -1193,11 +1292,13 @@ struct AsyncMongoClientInternals
                     "No writable ring buffer space while receiving pipeline replies"),
                 MongoErrorType::kRecv);
             if (!message_result.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(std::move(message_result.error()));
             }
 
             const int32_t response_to = message_result->header.response_to;
             if (response_to <= 0) {
+                mark_closed(client);
                 co_return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                      "Pipeline response has invalid responseTo"));
             }
@@ -1205,6 +1306,7 @@ struct AsyncMongoClientInternals
             const int64_t index_i64 =
                 static_cast<int64_t>(response_to) - static_cast<int64_t>(first_request_id);
             if (index_i64 < 0 || index_i64 >= static_cast<int64_t>(responses.size())) {
+                mark_closed(client);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline responseTo does not match any in-flight requestId"));
@@ -1212,11 +1314,13 @@ struct AsyncMongoClientInternals
 
             auto& slot = responses[static_cast<size_t>(index_i64)];
             if (slot.request_id != response_to) {
+                mark_closed(client);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline responseTo does not map to expected requestId"));
             }
             if (slot.reply.has_value() || slot.error.has_value()) {
+                mark_closed(client);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline received duplicate response for the same requestId"));
@@ -1295,10 +1399,6 @@ AsyncMongoClient::AsyncMongoClient(AsyncMongoClient&& other) noexcept
 AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
 {
     if (this != &other) {
-        if (!m_is_closed) {
-            m_is_closed = true;
-            m_socket.close();
-        }
         m_is_closed = other.m_is_closed;
         m_config = std::move(other.m_config);
         m_socket = std::move(other.m_socket);

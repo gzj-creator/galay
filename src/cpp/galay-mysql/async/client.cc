@@ -29,8 +29,10 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
     , m_tls(std::move(other.m_tls))
+    , m_in_transaction(other.m_in_transaction)
     , m_is_closed(other.m_is_closed)
 {
+    other.m_in_transaction = false;
     other.m_is_closed = true;
 }
 
@@ -47,16 +49,30 @@ AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClie
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);
         m_tls = std::move(other.m_tls);
+        m_in_transaction = other.m_in_transaction;
         m_is_closed = other.m_is_closed;
+        other.m_in_transaction = false;
         other.m_is_closed = true;
     }
     return *this;
 }
 
 template<RingBufferBackendStrategy Strategy>
+bool AsyncMysqlClient<Strategy>::is_closed() const noexcept
+{
+    return m_is_closed || is_tls_peer_closed();
+}
+
+template<RingBufferBackendStrategy Strategy>
 bool AsyncMysqlClient<Strategy>::is_tls_active() const noexcept
 {
     return m_tls != nullptr && m_tls->active;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncMysqlClient<Strategy>::is_tls_peer_closed() const noexcept
+{
+    return m_tls != nullptr && m_tls->peer_closed;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -67,7 +83,7 @@ void AsyncMysqlClient<Strategy>::clear_tls() noexcept
 
 template<RingBufferBackendStrategy Strategy>
 std::expected<void, MysqlError>
-AsyncMysqlClient<Strategy>::init_tls(const MysqlConfig& config)
+AsyncMysqlClient<Strategy>::init_tls([[maybe_unused]] const MysqlConfig& config)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     auto state = std::make_unique<TlsState>();
@@ -132,7 +148,7 @@ AsyncMysqlClient<Strategy>::init_tls(const MysqlConfig& config)
             }
         }
     } else if (!config.ssl_server_name.empty()) {
-        if (auto sni = state->engine.set_hostname(config.ssl_server_name); !sni) {
+        if (auto sni = state->engine.set_sni_hostname(config.ssl_server_name); !sni) {
             return std::unexpected(MysqlError(
                 MysqlErrorType::kConnection,
                 "Failed to set MySQL TLS SNI: " + sni.error().message()));
@@ -142,7 +158,6 @@ AsyncMysqlClient<Strategy>::init_tls(const MysqlConfig& config)
     m_tls = std::move(state);
     return {};
 #else
-    (void)config;
     return std::unexpected(MysqlError(
         MysqlErrorType::kConnection,
         "MySQL TLS requested but galay-ssl is not enabled in this build"));
@@ -152,6 +167,9 @@ AsyncMysqlClient<Strategy>::init_tls(const MysqlConfig& config)
 template<RingBufferBackendStrategy Strategy>
 MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(MysqlConfig config)
 {
+    if (m_socket.handle() == GHandle::invalid()) {
+        m_socket = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
+    }
     return MysqlConnectAwaitable<Strategy>(*this, std::move(config));
 }
 

@@ -11,17 +11,9 @@
 #include <cctype>
 #include <cerrno>
 #include <charconv>
-#include <climits>
-#include <cstring>
-#include <exception>
 #include <fcntl.h>
 #include <limits>
-#include <netdb.h>
-#include <netinet/tcp.h>
-#include <poll.h>
 #include <sys/socket.h>
-#include <sys/time.h>
-#include <sys/types.h>
 #include <unistd.h>
 #include <utility>
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
@@ -35,6 +27,7 @@ namespace
 {
 
 constexpr size_t kMaxWatchHeaderBytes = 64 * 1024;
+constexpr size_t kMaxChunkedBodyBytes = 64 * 1024 * 1024;
 
 size_t configured_endpoint_count(const EtcdConfig& config)
 {
@@ -129,156 +122,6 @@ std::string_view trim_leading_slash(std::string_view path)
     return path;
 }
 
-bool is_timeout_errno(int error_number)
-{
-    return error_number == EAGAIN || error_number == EWOULDBLOCK || error_number == ETIMEDOUT;
-}
-
-EtcdError make_errno_error(EtcdErrorType type, const std::string& action, int error_number)
-{
-    return EtcdError(
-        type,
-        action + ": " + std::string(std::strerror(error_number)));
-}
-
-bool set_socket_blocking(int fd, bool blocking)
-{
-    int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags < 0) {
-        return false;
-    }
-
-    if (blocking) {
-        flags &= ~O_NONBLOCK;
-    } else {
-        flags |= O_NONBLOCK;
-    }
-    return ::fcntl(fd, F_SETFL, flags) == 0;
-}
-
-EtcdVoidResult connect_with_timeout(
-    int fd,
-    const sockaddr* address,
-    socklen_t address_len,
-    std::chrono::milliseconds timeout)
-{
-    if (timeout.count() < 0) {
-        if (::connect(fd, address, address_len) == 0) {
-            return {};
-        }
-        const int error_number = errno;
-        if (is_timeout_errno(error_number)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", error_number));
-        }
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", error_number));
-    }
-
-    if (!set_socket_blocking(fd, false)) {
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "set nonblocking for connect failed", errno));
-    }
-
-    if (::connect(fd, address, address_len) == 0) {
-        if (!set_socket_blocking(fd, true)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "restore blocking mode failed", errno));
-        }
-        return {};
-    }
-
-    if (errno != EINPROGRESS) {
-        const int error_number = errno;
-        (void)set_socket_blocking(fd, true);
-        if (is_timeout_errno(error_number)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", error_number));
-        }
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", error_number));
-    }
-
-    pollfd pfd{};
-    pfd.fd = fd;
-    pfd.events = POLLOUT;
-
-    const int timeout_ms = timeout.count() > static_cast<long long>(INT_MAX)
-        ? INT_MAX
-        : static_cast<int>(std::max<long long>(0, timeout.count()));
-
-    int poll_result = 0;
-    do {
-        poll_result = ::poll(&pfd, 1, timeout_ms);
-    } while (poll_result < 0 && errno == EINTR);
-
-    if (poll_result == 0) {
-        (void)set_socket_blocking(fd, true);
-        return std::unexpected(EtcdError(EtcdErrorType::kTimeout, "connect timeout"));
-    }
-    if (poll_result < 0) {
-        const int error_number = errno;
-        (void)set_socket_blocking(fd, true);
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "poll connect failed", error_number));
-    }
-
-    int socket_error = 0;
-    socklen_t socket_error_len = sizeof(socket_error);
-    if (::getsockopt(fd, SOL_SOCKET, SO_ERROR, &socket_error, &socket_error_len) != 0) {
-        const int error_number = errno;
-        (void)set_socket_blocking(fd, true);
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "getsockopt connect failed", error_number));
-    }
-
-    if (!set_socket_blocking(fd, true)) {
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "restore blocking mode failed", errno));
-    }
-
-    if (socket_error != 0) {
-        if (is_timeout_errno(socket_error)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "connect timeout", socket_error));
-        }
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "connect failed", socket_error));
-    }
-
-    return {};
-}
-
-EtcdVoidResult send_all(int fd, std::string_view payload)
-{
-    size_t sent = 0;
-    while (sent < payload.size()) {
-        const char* begin = payload.data() + sent;
-        const size_t remaining = payload.size() - sent;
-        const ssize_t sent_now = ::send(fd, begin, remaining, 0);
-        if (sent_now > 0) {
-            sent += static_cast<size_t>(sent_now);
-            continue;
-        }
-        if (sent_now == 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::kSend, "send returned zero"));
-        }
-        if (errno == EINTR) {
-            continue;
-        }
-        if (is_timeout_errno(errno)) {
-            return std::unexpected(make_errno_error(EtcdErrorType::kTimeout, "send timeout", errno));
-        }
-        return std::unexpected(make_errno_error(EtcdErrorType::kSend, "send failed", errno));
-    }
-    return {};
-}
-
-EtcdVoidResult set_socket_timeouts(int fd, std::chrono::milliseconds timeout)
-{
-    timeval tv{};
-    const auto total_ms = timeout.count();
-    tv.tv_sec = static_cast<decltype(tv.tv_sec)>(total_ms / 1000);
-    tv.tv_usec = static_cast<decltype(tv.tv_usec)>((total_ms % 1000) * 1000);
-
-    if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0) {
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "setsockopt SO_SNDTIMEO failed", errno));
-    }
-    if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
-        return std::unexpected(make_errno_error(EtcdErrorType::kConnection, "setsockopt SO_RCVTIMEO failed", errno));
-    }
-    return {};
-}
-
 struct ParsedHttpHeaders
 {
     std::optional<size_t> content_length = std::nullopt;
@@ -371,12 +214,24 @@ class ChunkStreamDecoder
 public:
     bool append(std::string_view encoded, std::string& decoded, std::string& error)
     {
+        if (m_complete) {
+            return true;
+        }
+        if (encoded.size() > kMaxChunkedBodyBytes ||
+            m_buffer.size() > kMaxChunkedBodyBytes - encoded.size()) {
+            error = "chunk buffer exceeds maximum limit";
+            return false;
+        }
         m_buffer.append(encoded.data(), encoded.size());
 
-        while (true) {
+        while (!m_complete) {
             if (m_state == State::ReadSize) {
                 const size_t line_end = m_buffer.find("\r\n");
                 if (line_end == std::string::npos) {
+                    if (m_buffer.size() > kMaxWatchHeaderBytes) {
+                        error = "chunk size line too large";
+                        return false;
+                    }
                     return true;
                 }
 
@@ -404,6 +259,10 @@ public:
                     error = "chunk size overflows buffer bounds";
                     return false;
                 }
+                if (chunk_size > kMaxChunkedBodyBytes) {
+                    error = "chunk size exceeds maximum limit";
+                    return false;
+                }
 
                 m_buffer.erase(0, line_end + 2);
                 m_expected_size = static_cast<size_t>(chunk_size);
@@ -414,6 +273,10 @@ public:
             if (m_state == State::ReadData) {
                 if (m_buffer.size() < m_expected_size + 2) {
                     return true;
+                }
+                if (decoded.size() > kMaxChunkedBodyBytes - m_expected_size) {
+                    error = "decoded chunk exceeds maximum limit";
+                    return false;
                 }
                 decoded.append(m_buffer.data(), m_expected_size);
                 if (m_buffer.compare(m_expected_size, 2, "\r\n") != 0) {
@@ -426,14 +289,27 @@ public:
                 continue;
             }
 
+            if (m_buffer.size() < 2) {
+                return true;
+            }
+            if (m_buffer.compare(0, 2, "\r\n") == 0) {
+                m_complete = true;
+                m_buffer.erase(0, 2);
+                return true;
+            }
             const size_t trailer_end = m_buffer.find("\r\n\r\n");
             if (trailer_end == std::string::npos) {
+                if (m_buffer.size() > kMaxWatchHeaderBytes) {
+                    error = "chunk trailer too large";
+                    return false;
+                }
                 return true;
             }
             m_complete = true;
             m_buffer.erase(0, trailer_end + 4);
             return true;
         }
+        return true;
     }
 
     bool complete() const noexcept
@@ -857,7 +733,9 @@ EtcdBoolResult AsyncEtcdClient::watch(const std::string& key,
             if (scheduler == nullptr || !handler) {
                 return;
             }
-            (void)galay::kernel::schedule_task(scheduler, handler(std::move(response)));
+            if (!galay::kernel::schedule_task(scheduler, handler(std::move(response)))) {
+                ETCD_LOG_WARN("[async] [watch]", "schedule watch task handler failed");
+            }
         });
 }
 
@@ -963,20 +841,44 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                       key_name, watch_options.prefix, target_host.ip(), target_host.port());
 
         int64_t next_start_revision = watch_options.start_revision.value_or(0);
+        bool unrecoverable_cancel = false;
         auto tracked_on_event = [&](EtcdWatchResponse response) {
-            int64_t max_rev = response.header_revision;
-            for (const auto& ev : response.events) {
-                if (ev.kv.mod_revision > max_rev) {
-                    max_rev = ev.kv.mod_revision;
+            if (!response.events.empty()) {
+                int64_t max_mod_rev = 0;
+                for (const auto& ev : response.events) {
+                    if (ev.kv.mod_revision > max_mod_rev) {
+                        max_mod_rev = ev.kv.mod_revision;
+                    }
                 }
+                if (max_mod_rev > 0) {
+                    next_start_revision = std::max(next_start_revision, max_mod_rev + 1);
+                }
+            } else if (response.created) {
+                if (next_start_revision == 0 && response.header_revision > 0) {
+                    next_start_revision = response.header_revision + 1;
+                }
+            } else if (!response.canceled &&
+                       response.compact_revision == 0 &&
+                       response.header_revision > 0) {
+                next_start_revision = std::max(next_start_revision, response.header_revision + 1);
             }
-            if (max_rev > 0) {
-                next_start_revision = std::max(next_start_revision, max_rev + 1);
-            }
+
             if (response.compact_revision > 0) {
                 next_start_revision = std::max(next_start_revision, response.compact_revision);
             }
+            if (response.canceled && response.compact_revision == 0) {
+                unrecoverable_cancel = true;
+            }
             on_event(std::move(response));
+        };
+
+        auto release_worker_fd = [&]() noexcept {
+            const int owned_fd = worker_state->fd.exchange(-1, std::memory_order_acq_rel);
+            if (owned_fd >= 0) {
+                if (::close(owned_fd) != 0 && errno != EBADF) {
+                    ETCD_LOG_DEBUG("[async] [watch]", "close duplicated watch fd failed errno={}", errno);
+                }
+            }
         };
 
         auto build_watch_http_request = [&]() -> std::expected<std::string, EtcdError> {
@@ -1065,9 +967,24 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                 continue;
             }
 
-            worker_state->fd.store(socket.handle().fd, std::memory_order_release);
+            const int watch_shutdown_fd = ::fcntl(socket.handle().fd, F_DUPFD_CLOEXEC, 0);
+            if (watch_shutdown_fd < 0) {
+                ETCD_LOG_ERROR("[async] [watch]", "dup watch fd failed key={} errno={}",
+                               key_name, errno);
+                auto close_res = co_await socket.close();
+                if (!close_res) {
+                    ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
+                }
+                if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+                    break;
+                }
+                co_await sleep_backoff();
+                continue;
+            }
+
+            worker_state->fd.store(watch_shutdown_fd, std::memory_order_release);
             if (worker_state->stop.load(std::memory_order_acquire)) {
-                worker_state->fd.store(-1, std::memory_order_release);
+                release_worker_fd();
                 auto close_res = co_await socket.close();
                 if (!close_res) {
                     ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
@@ -1078,7 +995,9 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
             bool send_ok = true;
             size_t sent = 0;
             while (sent < watch_request.size() && !worker_state->stop.load(std::memory_order_acquire)) {
-                auto send_res = co_await socket.send(watch_request.data() + sent, watch_request.size() - sent);
+                auto send_res = co_await socket
+                                    .send(watch_request.data() + sent, watch_request.size() - sent)
+                                    .timeout(connect_timeout);
                 if (!send_res || send_res.value() == 0) {
                     ETCD_LOG_ERROR("[async] [watch]", "send watch request failed key={}", key_name);
                     send_ok = false;
@@ -1095,9 +1014,12 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                 std::string line_buffer;
                 ChunkStreamDecoder chunked_decoder;
                 size_t remaining_content_length = 0;
+                bool body_error = false;
+                bool peer_eof = false;
 
                 auto process_body = [&](std::string_view chunk) -> bool {
                     if (!headers.has_value()) {
+                        body_error = true;
                         return false;
                     }
 
@@ -1105,16 +1027,22 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                         std::string decoded;
                         std::string chunk_error;
                         if (!chunked_decoder.append(chunk, decoded, chunk_error)) {
+                            body_error = true;
                             return false;
                         }
                         if (!decoded.empty()) {
+                            if (decoded.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
+                                body_error = true;
+                                return false;
+                            }
                             line_buffer.append(decoded);
                             EtcdError dispatch_error(EtcdErrorType::kSuccess);
                             if (!dispatch_watch_lines(line_buffer, tracked_on_event, &dispatch_error)) {
+                                body_error = true;
                                 return false;
                             }
                         }
-                        return !chunked_decoder.complete();
+                        return !chunked_decoder.complete() && !unrecoverable_cancel;
                     }
 
                     std::string_view to_append = chunk;
@@ -1124,18 +1052,27 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                         remaining_content_length -= take;
                     }
                     if (!to_append.empty()) {
+                        if (to_append.size() > kMaxChunkedBodyBytes - line_buffer.size()) {
+                            body_error = true;
+                            return false;
+                        }
                         line_buffer.append(to_append.data(), to_append.size());
                         EtcdError dispatch_error(EtcdErrorType::kSuccess);
                         if (!dispatch_watch_lines(line_buffer, tracked_on_event, &dispatch_error)) {
+                            body_error = true;
                             return false;
                         }
+                    }
+                    if (unrecoverable_cancel) {
+                        return false;
                     }
                     return !headers->content_length.has_value() || remaining_content_length > 0;
                 };
 
-                while (!worker_state->stop.load(std::memory_order_acquire)) {
+                while (!worker_state->stop.load(std::memory_order_acquire) && !unrecoverable_cancel) {
                     auto recv_res = co_await socket.recv(buffer.data(), buffer.size());
                     if (!recv_res) {
+                        body_error = true;
                         if (!worker_state->stop.load(std::memory_order_acquire)) {
                             ETCD_LOG_ERROR("[async] [watch]", "recv failed key={} error={}",
                                            key_name, recv_res.error().message());
@@ -1144,6 +1081,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                     }
                     const size_t recv_bytes = recv_res.value();
                     if (recv_bytes == 0) {
+                        peer_eof = true;
                         ETCD_LOG_INFO("[async] [watch]", "worker peer closed key={}", key_name);
                         break;
                     }
@@ -1152,6 +1090,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                     if (!headers.has_value()) {
                         raw_header.append(incoming.data(), incoming.size());
                         if (raw_header.size() > kMaxWatchHeaderBytes) {
+                            body_error = true;
                             ETCD_LOG_WARN("[async] [watch]", "watch response header too large key={} bytes={}",
                                           key_name, raw_header.size());
                             break;
@@ -1163,17 +1102,25 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
 
                         auto parsed_headers = parse_http_headers(std::string_view(raw_header.data(), header_end));
                         if (!parsed_headers.has_value()) {
+                            body_error = true;
                             ETCD_LOG_WARN("[async] [watch]", "parse response header failed key={} error={}",
                                           key_name, parsed_headers.error().message());
                             break;
                         }
                         headers = parsed_headers.value();
                         if (headers->status_code < 200 || headers->status_code >= 300) {
+                            body_error = true;
                             ETCD_LOG_WARN("[async] [watch]", "unexpected http status key={} status={}",
                                           key_name, headers->status_code);
                             break;
                         }
                         if (headers->content_length.has_value()) {
+                            if (headers->content_length.value() > kMaxChunkedBodyBytes) {
+                                body_error = true;
+                                ETCD_LOG_WARN("[async] [watch]", "watch content-length too large key={} bytes={}",
+                                              key_name, headers->content_length.value());
+                                break;
+                            }
                             remaining_content_length = headers->content_length.value();
                         }
 
@@ -1184,6 +1131,8 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                             if (!process_body(initial_body)) {
                                 break;
                             }
+                        } else if (headers->content_length.has_value() && remaining_content_length == 0) {
+                            break;
                         }
                         raw_header.clear();
                         continue;
@@ -1195,20 +1144,36 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                     }
                 }
 
-                if (!line_buffer.empty()) {
+                const bool body_complete =
+                    headers.has_value() &&
+                    !body_error &&
+                    !worker_state->stop.load(std::memory_order_acquire) &&
+                    (headers->chunked
+                         ? chunked_decoder.complete()
+                         : (headers->content_length.has_value()
+                                ? remaining_content_length == 0
+                                : peer_eof));
+                if (body_complete && !line_buffer.empty()) {
                     line_buffer.push_back('\n');
                     EtcdError dispatch_error(EtcdErrorType::kSuccess);
-                    (void)dispatch_watch_lines(line_buffer, tracked_on_event, &dispatch_error);
+                    if (!dispatch_watch_lines(line_buffer, tracked_on_event, &dispatch_error)) {
+                        ETCD_LOG_WARN("[async] [watch]",
+                                      "trailing watch line parse failed key={} error={}",
+                                      key_name,
+                                      dispatch_error.message());
+                    }
                 }
             }
 
-            worker_state->fd.store(-1, std::memory_order_release);
+            release_worker_fd();
             auto close_res = co_await socket.close();
             if (!close_res) {
                 ETCD_LOG_DEBUG("[async] [watch]", "close failed key={}", key_name);
             }
 
-            if (!watch_options.auto_reconnect || worker_state->stop.load(std::memory_order_acquire)) {
+            if (unrecoverable_cancel ||
+                !watch_options.auto_reconnect ||
+                worker_state->stop.load(std::memory_order_acquire)) {
                 break;
             }
             co_await sleep_backoff();
@@ -1251,8 +1216,11 @@ void AsyncEtcdClient::stop_watch_workers()
                 do {
                     rc = ::shutdown(fd, SHUT_RDWR);
                 } while (rc < 0 && errno == EINTR);
-                if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+                if (rc < 0 && errno != ENOTCONN) {
                     ETCD_LOG_DEBUG("[async] [watch]", "shutdown watch fd failed errno={}", errno);
+                }
+                if (::close(fd) != 0 && errno != EBADF) {
+                    ETCD_LOG_DEBUG("[async] [watch]", "close watch shutdown fd failed errno={}", errno);
                 }
             }
         }

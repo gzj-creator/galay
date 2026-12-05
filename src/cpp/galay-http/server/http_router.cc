@@ -12,6 +12,7 @@
 #include <expected>
 #include <set>
 #include <cctype>
+#include <cerrno>
 #include <memory>
 #include <unordered_map>
 #include <vector>
@@ -37,6 +38,45 @@ struct PooledProxyClient {
 constexpr size_t kProxyMaxIdleConnectionsPerUpstream = 32;
 constexpr size_t kProxyRawRelayBufferSize = 16 * 1024;
 thread_local std::unordered_map<std::string, std::vector<PooledProxyClient>> g_proxyClientPools;
+
+bool is_pooled_proxy_entry_clean_and_alive(HttpClient& client, HttpSession* session) noexcept {
+    if (session == nullptr || session->get_ring_buffer().readable() != 0) {
+        return false;
+    }
+    auto sock_res = client.socket();
+    if (!sock_res) {
+        return false;
+    }
+    const int fd = sock_res->get().handle().fd;
+    if (fd < 0) {
+        return false;
+    }
+    char probe = 0;
+    const ssize_t peeked = ::recv(fd, &probe, 1, MSG_PEEK | MSG_DONTWAIT);
+    return peeked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+}
+
+Task<PooledProxyClient> acquire_pooled_proxy_client(const std::string& pool_key) {
+    auto& pool = g_proxyClientPools[pool_key];
+    while (!pool.empty()) {
+        PooledProxyClient candidate = std::move(pool.back());
+        pool.pop_back();
+        if (candidate.client &&
+            is_pooled_proxy_entry_clean_and_alive(*candidate.client, candidate.session.get())) {
+            co_return candidate;
+        }
+        candidate.session.reset();
+        if (candidate.client) {
+            auto close_result = co_await candidate.client->close();
+            if (!close_result) {
+                HTTP_LOG_WARN("[proxy] [client-close-fail]",
+                              "context=discard-stale-pool-entry error={}",
+                              close_result.error().message());
+            }
+        }
+    }
+    co_return PooledProxyClient{};
+}
 
 std::string to_lower_ascii(std::string value) {
     std::transform(value.begin(), value.end(), value.begin(),
@@ -1323,14 +1363,13 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             co_return;
         }
         
-        auto& pool = g_proxyClientPools[pool_key];
         std::unique_ptr<HttpClient> client;
         std::unique_ptr<HttpSession> session;
         bool borrowed_from_pool = false;
-        if (!pool.empty()) {
-            client = std::move(pool.back().client);
-            session = std::move(pool.back().session);
-            pool.pop_back();
+        if (auto pooled_entry = co_await acquire_pooled_proxy_client(pool_key);
+            pooled_entry.has_value() && pooled_entry->client) {
+            client = std::move(pooled_entry->client);
+            session = std::move(pooled_entry->session);
             borrowed_from_pool = true;
         }
 
@@ -1484,7 +1523,20 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
         }
 
+        const int upstream_status = static_cast<int>(upstream_response.header().code());
+        const bool body_suppressed_response =
+            (req.header().method() == HttpMethod::HEAD) ||
+            (upstream_status >= 100 && upstream_status < 200) ||
+            upstream_status == 204 ||
+            upstream_status == 304;
+        const bool has_explicit_framing =
+            body_suppressed_response ||
+            upstream_response.header().is_chunked() ||
+            upstream_response.header().header_pairs().has_key("content-length");
         bool keep_upstream = downstream_ok &&
+                             session != nullptr &&
+                             session->get_ring_buffer().readable() == 0 &&
+                             has_explicit_framing &&
                              upstream_response.header().is_keep_alive() &&
                              !upstream_response.header().is_connection_close();
 
@@ -1530,8 +1582,8 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                        int64_t statusChangedNsec)
 {
     // 生成稳定 ETag（mtime + size + inode，优先复用 inspect 结果避免 IO 线程阻塞 stat）
-    if (lastModified == 0) {
-        // fallback: 使用当前时间，避免空值
+    if (lastModified < 0) {
+        // fallback: 仅在未提供有效 mtime 时使用当前时间；st_mtime == 0 (SOURCE_DATE_EPOCH=0) 属合法值
         lastModified = std::time(nullptr);
     }
 

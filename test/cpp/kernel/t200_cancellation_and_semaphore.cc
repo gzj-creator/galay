@@ -11,6 +11,7 @@
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <vector>
 
 using namespace galay::kernel;
 
@@ -21,6 +22,43 @@ Task<void> wait_for_cancel(CancellationToken token, std::atomic<int>* woken)
 {
     co_await token.cancelled();
     woken->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
+Task<void> semaphore_fifo_waiter(AsyncSemaphore* sem,
+                                 int ticket,
+                                 std::atomic<int>* queued,
+                                 std::vector<int>* wake_order,
+                                 std::atomic<int>* completed)
+{
+    queued->fetch_add(1, std::memory_order_acq_rel);
+    co_await sem->acquire();
+    wake_order->push_back(ticket);
+    const int done = completed->fetch_add(1, std::memory_order_acq_rel) + 1;
+    if (done == 256) {
+        completed->notify_one();
+    }
+    co_return;
+}
+
+Task<void> semaphore_fifo_producer(IOScheduler* io_sched,
+                                   AsyncSemaphore* sem,
+                                   std::atomic<int>* queued,
+                                   std::vector<int>* wake_order,
+                                   std::atomic<int>* completed,
+                                   std::atomic<bool>* producer_done)
+{
+    for (int i = 0; i < 256; ++i) {
+        if (!schedule_task_immediately(
+                *io_sched,
+                semaphore_fifo_waiter(sem, i, queued, wake_order, completed))) {
+            break;
+        }
+        if ((i & 7) == 7) {
+            std::this_thread::yield();
+        }
+    }
+    producer_done->store(true, std::memory_order_release);
     co_return;
 }
 
@@ -158,7 +196,10 @@ int main()
         std::atomic<int> surviving_cb_calls{0};
         auto live_reg = long_lived_root.token().register_callback(
             [&]() noexcept { surviving_cb_calls.fetch_add(1, std::memory_order_acq_rel); });
-        (void)long_lived_root.cancel();
+        if (!long_lived_root.cancel()) {
+            std::cerr << "long_lived_root.cancel() failed\n";
+            return 1;
+        }
         if (unregistered_cb_calls.load(std::memory_order_acquire) != 0 ||
             surviving_cb_calls.load(std::memory_order_acquire) != 1) {
             std::cerr << "compaction/unregister check failed\n";
@@ -212,6 +253,157 @@ int main()
                       << mt_completed.load() << " peak=" << mt_peak.load()
                       << " avail=" << mt_sem.available_permits() << "\n";
             return 1;
+        }
+    }
+
+    // 6. CancellationRegistration::unregister() waits for concurrent in-flight callback + try_compact race
+    {
+        CancellationSource src;
+        std::atomic<bool> cb_entered{false};
+        std::atomic<bool> allow_finish{false};
+        std::atomic<bool> cb_finished{false};
+        std::atomic<bool> unregister_done{false};
+
+        auto reg = src.token().register_callback([&]() noexcept {
+            cb_entered.store(true, std::memory_order_release);
+            cb_entered.notify_all();
+            while (!allow_finish.load(std::memory_order_acquire)) {
+                std::this_thread::yield();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            cb_finished.store(true, std::memory_order_release);
+        });
+
+        std::atomic<bool> cancel_ok{false};
+        std::thread canceller([&]() {
+            cancel_ok.store(src.cancel(), std::memory_order_release);
+        });
+        cb_entered.wait(false, std::memory_order_acquire);
+
+        std::thread unregistrar([&]() {
+            reg.unregister();
+            unregister_done.store(true, std::memory_order_release);
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (unregister_done.load(std::memory_order_acquire)) {
+            std::cerr << "unregister() returned while callback was still executing\n";
+            allow_finish.store(true, std::memory_order_release);
+            unregistrar.join();
+            canceller.join();
+            return 1;
+        }
+
+        allow_finish.store(true, std::memory_order_release);
+        unregistrar.join();
+        if (!cb_finished.load(std::memory_order_acquire)) {
+            std::cerr << "unregister() did not wait for callback completion\n";
+            canceller.join();
+            return 1;
+        }
+        canceller.join();
+        if (!cancel_ok.load(std::memory_order_acquire)) {
+            std::cerr << "src.cancel() failed during concurrent unregister test\n";
+            return 1;
+        }
+
+        // Re-entrant self-unregister inside callback must not deadlock.
+        CancellationSource self_src;
+        CancellationRegistration self_reg;
+        std::atomic<int> self_calls{0};
+        self_reg = self_src.token().register_callback([&]() noexcept {
+            self_reg.unregister();
+            self_calls.fetch_add(1, std::memory_order_acq_rel);
+        });
+        if (!self_src.cancel() || self_calls.load(std::memory_order_acquire) != 1) {
+            std::cerr << "re-entrant self unregister failed\n";
+            return 1;
+        }
+
+        // Concurrent try_compact() vs cancel(): cancel() must not return before live callbacks run.
+        for (int round = 0; round < 32; ++round) {
+            CancellationSource race_src;
+            std::atomic<int> live_fired{0};
+            auto live = race_src.token().register_callback([&]() noexcept {
+                live_fired.fetch_add(1, std::memory_order_acq_rel);
+            });
+            std::vector<CancellationRegistration> ephemerals;
+            ephemerals.reserve(40);
+            for (int i = 0; i < 40; ++i) {
+                ephemerals.push_back(race_src.token().register_callback([]() noexcept {}));
+            }
+            std::atomic<bool> start_race{false};
+            std::thread compactor([&]() {
+                while (!start_race.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                }
+                ephemerals.clear();
+            });
+            start_race.store(true, std::memory_order_release);
+            const bool cancelled = race_src.cancel();
+            if (!cancelled || live_fired.load(std::memory_order_acquire) != 1) {
+                compactor.join();
+                std::cerr << "cancel() returned before compacted survivor callback fired\n";
+                return 1;
+            }
+            compactor.join();
+        }
+    }
+
+    // 7. AsyncSemaphore strict FIFO order under interleaved release(1) + concurrent newcomer acquire()
+    {
+        constexpr int kTotalWaiters = 256;
+        Runtime fifo_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!fifo_rt.start()) {
+            std::cerr << "fifo_rt start failed\n";
+            return 1;
+        }
+        IOScheduler* io_sched = fifo_rt.get_io_scheduler(0);
+        AsyncSemaphore fifo_sem(0);
+        std::atomic<int> queued{0};
+        std::atomic<int> fifo_completed{0};
+        std::atomic<bool> producer_done{false};
+        std::vector<int> wake_order;
+        wake_order.reserve(kTotalWaiters);
+
+        std::thread releaser([&]() {
+            int released = 0;
+            while (released < kTotalWaiters) {
+                const bool done = producer_done.load(std::memory_order_acquire);
+                const int cur_queued = queued.load(std::memory_order_acquire);
+                if ((!done && cur_queued - released >= 4) || (done && released < cur_queued)) {
+                    fifo_sem.release(1);
+                    ++released;
+                } else {
+                    std::this_thread::yield();
+                }
+            }
+        });
+
+        if (!fifo_rt.spawn_io(semaphore_fifo_producer(
+                io_sched, &fifo_sem, &queued, &wake_order, &fifo_completed, &producer_done))) {
+            producer_done.store(true, std::memory_order_release);
+            releaser.join();
+            fifo_rt.stop();
+            std::cerr << "spawn semaphore_fifo_producer failed\n";
+            return 1;
+        }
+
+        releaser.join();
+        for (int i = 0; i < 400 && fifo_completed.load(std::memory_order_acquire) < kTotalWaiters; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        fifo_rt.stop();
+
+        if (static_cast<int>(wake_order.size()) != kTotalWaiters) {
+            std::cerr << "FIFO semaphore wake count mismatch: " << wake_order.size() << "\n";
+            return 1;
+        }
+        for (int i = 0; i < kTotalWaiters; ++i) {
+            if (wake_order[static_cast<size_t>(i)] != i) {
+                std::cerr << "AsyncSemaphore violated FIFO order at index " << i
+                          << ": got ticket " << wake_order[static_cast<size_t>(i)] << "\n";
+                return 1;
+            }
         }
     }
 

@@ -110,11 +110,18 @@ public:
     size_t pending_encrypted_output() const;
 
     /**
-     * @brief 设置 SNI 主机名
-     * @param hostname 服务器主机名
+     * @brief 设置 SNI 与对端主机名/IP 证书校验目标
+     * @param hostname 服务器域名或 IP 字面量（IP 字面量自动走 IP-SAN 校验且不发送非法 SNI）
      * @return 成功返回 void，失败返回 SslError
      */
     std::expected<void, SslError> set_hostname(const std::string& hostname);
+
+    /**
+     * @brief 仅设置 TLS SNI 扩展主机名（不开启 X.509 主机名校验，IP 字面量自动忽略）
+     * @param hostname 服务器域名
+     * @return 成功返回 void，失败返回 SslError
+     */
+    std::expected<void, SslError> set_sni_hostname(const std::string& hostname);
 
     /**
      * @brief 设置为客户端模式

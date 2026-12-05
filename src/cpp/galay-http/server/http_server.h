@@ -672,22 +672,42 @@ protected:
                         }
                         if (conn.ring_buffer().readable() > 0) {
                             const size_t rb_avail = conn.ring_buffer().readable();
-                            if (read_pos == read_len) {
+                            const size_t tail_len = read_len - read_pos;
+                            if (tail_len == 0) {
                                 read_pos = 0;
-                                read_len = 0;
-                            }
-                            if (read_buf.size() - read_len < rb_avail) {
-                                if (read_pos > 0) {
-                                    std::memmove(read_buf.data(), read_buf.data() + read_pos, read_len - read_pos);
-                                    read_len -= read_pos;
-                                    read_pos = 0;
+                                if (read_buf.size() < rb_avail) {
+                                    read_buf.resize(rb_avail);
                                 }
-                                if (read_buf.size() - read_len < rb_avail) {
-                                    read_buf.resize(read_len + rb_avail);
+                                read_len = conn.ring_buffer().try_read_batch(read_buf.data(), rb_avail);
+                            } else if (read_pos >= rb_avail) {
+                                const size_t head_start = read_pos - rb_avail;
+                                const size_t drained = conn.ring_buffer().try_read_batch(
+                                    read_buf.data() + head_start, rb_avail);
+                                if (drained < rb_avail) {
+                                    std::memmove(read_buf.data() + (read_pos - drained),
+                                                 read_buf.data() + head_start,
+                                                 drained);
                                 }
+                                read_pos -= drained;
+                            } else {
+                                if (read_buf.size() < rb_avail + tail_len) {
+                                    if (read_pos > 0) {
+                                        std::memmove(read_buf.data(), read_buf.data() + read_pos, tail_len);
+                                        read_pos = 0;
+                                    }
+                                    read_buf.resize(rb_avail + tail_len);
+                                }
+                                std::memmove(read_buf.data() + rb_avail, read_buf.data() + read_pos, tail_len);
+                                const size_t drained = conn.ring_buffer().try_read_batch(
+                                    read_buf.data(), rb_avail);
+                                if (drained < rb_avail) {
+                                    std::memmove(read_buf.data() + drained,
+                                                 read_buf.data() + rb_avail,
+                                                 tail_len);
+                                }
+                                read_pos = 0;
+                                read_len = drained + tail_len;
                             }
-                            const size_t drained = conn.ring_buffer().try_read_batch(read_buf.data() + read_len, rb_avail);
-                            read_len += drained;
                         }
                         continue;
                     }

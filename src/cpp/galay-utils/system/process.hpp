@@ -317,7 +317,8 @@ public:
      * @return 目标进程允许运行的零基 CPU ID 列表；失败返回具体错误
      * @note Linux 使用动态 mask；枚举完整 CPU ID，不能用 CPU::count() 作为 ID 上界。
      */
-    [[nodiscard]] static std::expected<std::vector<unsigned int>, ProcessAffinityError> cpu_affinity(ProcessId pid) {
+    [[nodiscard]] static std::expected<std::vector<unsigned int>, ProcessAffinityError>
+    cpu_affinity([[maybe_unused]] ProcessId pid) {
 #if defined(_WIN32)
         HANDLE hProcess = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
         if (!hProcess) {
@@ -350,7 +351,6 @@ public:
         }
         return std::move(*cpus);
 #else
-        (void)pid;
         return std::unexpected(ProcessAffinityError::kUnsupported);
 #endif
     }
@@ -374,7 +374,7 @@ public:
      *       online/cpuset 交集。Windows 设置进程 mask；不支持的平台返回 Unsupported。
      */
     [[nodiscard]] static std::expected<void, ProcessAffinityError>
-    set_cpu_affinity(ProcessId pid, std::span<const unsigned int> cpus) {
+    set_cpu_affinity([[maybe_unused]] ProcessId pid, std::span<const unsigned int> cpus) {
         auto normalized = normalize_cpu_set(cpus);
         if (!normalized.has_value()) {
             return std::unexpected(normalized.error());
@@ -411,7 +411,6 @@ public:
         }
         return {};
 #else
-        (void)pid;
         return std::unexpected(ProcessAffinityError::kUnsupported);
 #endif
     }

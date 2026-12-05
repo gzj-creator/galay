@@ -272,9 +272,15 @@ public:
         }
         m_shutdown = true;
         RpcError error(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down");
-        for (auto& [_, bucket] : m_buckets) {
+        for (auto& bucket_pair : m_buckets) {
+            auto& bucket = bucket_pair.second;
             for (auto& waiter : bucket.waiters) {
-                (void)waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)));
+                if (!waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)))) {
+                    RPC_LOG_DEBUG("[pool] [shutdown] [waiter-already-done]",
+                                  "host={} port={}",
+                                  bucket.endpoint.host,
+                                  bucket.endpoint.port);
+                }
             }
             bucket.waiters.clear();
             bucket.connections.clear();
@@ -466,7 +472,12 @@ private:
             }
             auto waiter = std::move(bucket.waiters.front());
             bucket.waiters.pop_front();
-            (void)waiter->waiter.notify(RpcPoolAcquireResult(std::move(*lease)));
+            if (!waiter->waiter.notify(RpcPoolAcquireResult(std::move(*lease)))) {
+                RPC_LOG_DEBUG("[pool] [wake] [waiter-already-done]",
+                              "host={} port={}",
+                              bucket.endpoint.host,
+                              bucket.endpoint.port);
+            }
         }
     }
 

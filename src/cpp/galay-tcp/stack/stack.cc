@@ -298,8 +298,9 @@ void TcpStack::remove(Control& connection, TcpErrorCode error) {
         connection.tx_next = kInvalidSlot;
     }
     m_timers.cancel(connection.timer);
-    event(connection, error == TcpErrorCode::kNone ? TcpEventType::kClosed : TcpEventType::kError, {}, error);
-    static_cast<void>(m_flow_map.erase(flow));
+    if (m_flow_map.erase(flow)) {
+        event(connection, error == TcpErrorCode::kNone ? TcpEventType::kClosed : TcpEventType::kError, {}, error);
+    }
     m_pool.release(slot);
 }
 
@@ -607,9 +608,11 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
     if (ack == connection.send_unacknowledged) {
         // SACK 记分牌检测到丢包（即使在 RTO 恢复期间也能继续检测二次丢包！）
         if (connection.sack && connection.lost_bytes > 0) {
-            static_cast<void>(connection.congestion.enter_sack_recovery(
-                connection.send_next - ack, connection.send_next));
-            enqueue_tx_ready(connection);
+            if (connection.congestion.enter_sack_recovery(
+                    connection.send_next - ack, connection.send_next) ||
+                connection.congestion.in_recovery()) {
+                enqueue_tx_ready(connection);
+            }
         } else if (!connection.flight.empty() && !connection.flight.front().payload.empty() &&
                    previous_window != 0 && connection.send_window != 0 &&
                    (new_sack || previous_window == connection.send_window) &&

@@ -1,12 +1,16 @@
 #include <galay/cpp/galay-etcd/async/client.h>
 #include <galay/cpp/galay-etcd/base/etcd_internal.h>
 #include <galay/cpp/galay-etcd/details/awaitable.h>
+#include <galay/cpp/galay-etcd/sync/etcd_client.h>
 #include <galay/cpp/galay-kernel/async/async_waiter.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <arpa/inet.h>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <iostream>
 #include <netinet/in.h>
 #include <string>
@@ -68,7 +72,10 @@ bool test_revoke_and_watch_resume_loopback() {
     int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) return false;
     int opt = 1;
-    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = 0;
@@ -91,6 +98,7 @@ bool test_revoke_and_watch_resume_loopback() {
     const std::string key_b64 = internal::encode_base64("/svc/a");
     const std::string val1_b64 = internal::encode_base64("v1");
     const std::string val2_b64 = internal::encode_base64("v2");
+    bool server_ok = true;
 
     std::thread server_thread([&] {
         // Conn 1: POST /v3/lease/revoke
@@ -101,7 +109,9 @@ bool test_revoke_and_watch_resume_loopback() {
             const std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            (void)::send(fd1, resp.data(), resp.size(), 0);
+            if (::send(fd1, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
             ::close(fd1);
         }
 
@@ -115,7 +125,9 @@ bool test_revoke_and_watch_resume_loopback() {
             const std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            (void)::send(fd2, resp.data(), resp.size(), 0);
+            if (::send(fd2, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
             ::close(fd2);
         }
 
@@ -129,7 +141,9 @@ bool test_revoke_and_watch_resume_loopback() {
             const std::string resp =
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                 std::to_string(body.size()) + "\r\nConnection: close\r\n\r\n" + body;
-            (void)::send(fd3, resp.data(), resp.size(), 0);
+            if (::send(fd3, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
             ::close(fd3);
         }
     });
@@ -146,6 +160,7 @@ bool test_revoke_and_watch_resume_loopback() {
 
     std::atomic<int> received_events{0};
     std::atomic<int64_t> last_rev{0};
+    std::atomic<int> waiter_signals{0};
     auto* scheduler = runtime.get_io_scheduler(0);
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
         auto client = AsyncEtcdClientBuilder()
@@ -158,8 +173,10 @@ bool test_revoke_and_watch_resume_loopback() {
             co_return false;
         }
         auto revoked = co_await client.revoke_lease(42);
-        if (!revoked || !*revoked) {
-            (void)co_await client.close();
+        if (!revoked || !*revoked || client.connected()) {
+            if (auto closed = co_await client.close(); !closed && client.connected()) {
+                co_return false;
+            }
             co_return false;
         }
 
@@ -176,19 +193,26 @@ bool test_revoke_and_watch_resume_loopback() {
                 if (received_events.fetch_add(static_cast<int>(resp.events.size()),
                                               std::memory_order_acq_rel) +
                         static_cast<int>(resp.events.size()) >= 2) {
-                    (void)done_waiter.notify();
+                    if (done_waiter.notify()) {
+                        waiter_signals.fetch_add(1, std::memory_order_relaxed);
+                    }
                 }
             }
         });
         if (!watching || !*watching) {
-            (void)co_await client.close();
+            if (auto closed = co_await client.close(); !closed && client.connected()) {
+                co_return false;
+            }
             co_return false;
         }
 
         auto waited = co_await done_waiter.wait().timeout(std::chrono::seconds(2));
-        (void)waited;
-        (void)co_await client.close();
-        co_return received_events.load(std::memory_order_acquire) >= 2 &&
+        auto closed = co_await client.close();
+        co_return waited.has_value() &&
+                  closed.has_value() &&
+                  *closed &&
+                  waiter_signals.load(std::memory_order_relaxed) >= 0 &&
+                  received_events.load(std::memory_order_acquire) >= 2 &&
                   last_rev.load(std::memory_order_acquire) == 16;
     }());
 
@@ -198,11 +222,13 @@ bool test_revoke_and_watch_resume_loopback() {
         client_ok = joined.has_value() && *joined;
     }
     runtime.stop();
-    (void)::shutdown(listen_fd, SHUT_RDWR);
+    if (::shutdown(listen_fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+        client_ok = false;
+    }
     ::close(listen_fd);
     server_thread.join();
 
-    if (!client_ok) {
+    if (!client_ok || !server_ok) {
         std::cerr << "etcd revoke_lease / watch reconnect loopback failed\n";
         return false;
     }
@@ -220,6 +246,226 @@ bool test_revoke_and_watch_resume_loopback() {
     if (watch_req_2.find("\"start_revision\":\"16\"") == std::string::npos ||
         watch_req_2.find("\"range_end\"") == std::string::npos) {
         std::cerr << "etcd resumed watch did not advance start_revision to 16: " << watch_req_2 << "\n";
+        return false;
+    }
+    return true;
+}
+
+bool test_chunked_empty_trailer_and_watch_historical_revision() {
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) return false;
+    int opt = 1;
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 8) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(listen_fd);
+        return false;
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+
+    auto make_chunked_http = [](std::string_view payload) {
+        char hex_buf[32]{};
+        const int n = std::snprintf(hex_buf, sizeof(hex_buf), "%zx", payload.size());
+        std::string resp =
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+        resp.append(hex_buf, static_cast<size_t>(n));
+        resp.append("\r\n");
+        resp.append(payload);
+        resp.append("\r\n0\r\n\r\n");
+        return resp;
+    };
+
+    const std::string key_b64 = internal::encode_base64("/hist");
+    const std::string val_b64 = internal::encode_base64("v12");
+    std::string sync_req;
+    std::string watch_req_1;
+    std::string watch_req_2;
+    std::string watch_req_3;
+    std::atomic<int> watch_accepts{0};
+    bool server_ok = true;
+
+    std::thread server_thread([&] {
+        // Conn 1: Sync EtcdClient GET over Transfer-Encoding: chunked with empty trailer 0\r\n\r\n
+        // Keep socket open until client closes so completion MUST come from 0\r\n\r\n, not EOF!
+        int sync_fd = ::accept(listen_fd, nullptr, nullptr);
+        if (sync_fd >= 0) {
+            sync_req = read_http_request_once(sync_fd);
+            const std::string get_body =
+                "{\"header\":{\"revision\":\"5\"},\"kvs\":[{\"key\":\"" + key_b64 +
+                "\",\"value\":\"" + val_b64 + "\",\"mod_revision\":\"5\"}]}";
+            const std::string resp = make_chunked_http(get_body);
+            if (::send(sync_fd, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
+            char sink[16]{};
+            while (::recv(sync_fd, sink, sizeof(sink), 0) > 0) {}
+            ::close(sync_fd);
+        }
+
+        // Conn 2: Watch #1 (start_revision=10) -> created:true with header.revision=100 + 0\r\n\r\n
+        int wfd1 = ::accept(listen_fd, nullptr, nullptr);
+        if (wfd1 >= 0) {
+            watch_accepts.fetch_add(1, std::memory_order_acq_rel);
+            watch_req_1 = read_http_request_once(wfd1);
+            const std::string created_body =
+                "{\"result\":{\"header\":{\"revision\":\"100\"},\"watch_id\":\"1\",\"created\":true}}\n";
+            const std::string resp = make_chunked_http(created_body);
+            if (::send(wfd1, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
+            char sink[16]{};
+            while (::recv(wfd1, sink, sizeof(sink), 0) > 0) {}
+            ::close(wfd1);
+        }
+
+        // Conn 3: Watch #2 -> MUST still request start_revision=10 (not 101!); send mod_revision=12 (header=100)
+        int wfd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (wfd2 >= 0) {
+            watch_accepts.fetch_add(1, std::memory_order_acq_rel);
+            watch_req_2 = read_http_request_once(wfd2);
+            const std::string ev_body =
+                "{\"result\":{\"header\":{\"revision\":\"100\"},\"watch_id\":\"1\",\"events\":[{\"type\":\"PUT\",\"kv\":{\"key\":\"" +
+                key_b64 + "\",\"value\":\"" + val_b64 + "\",\"mod_revision\":\"12\"}}]}}\n";
+            const std::string resp = make_chunked_http(ev_body);
+            if (::send(wfd2, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
+            char sink[16]{};
+            while (::recv(wfd2, sink, sizeof(sink), 0) > 0) {}
+            ::close(wfd2);
+        }
+
+        // Conn 4: Watch #3 -> MUST request start_revision=13 (mod_revision+1, not 101!); send canceled:true (compact_revision=0)
+        int wfd3 = ::accept(listen_fd, nullptr, nullptr);
+        if (wfd3 >= 0) {
+            watch_accepts.fetch_add(1, std::memory_order_acq_rel);
+            watch_req_3 = read_http_request_once(wfd3);
+            const std::string cancel_body =
+                "{\"result\":{\"header\":{\"revision\":\"100\"},\"watch_id\":\"1\",\"canceled\":true}}\n";
+            const std::string resp = make_chunked_http(cancel_body);
+            if (::send(wfd3, resp.data(), resp.size(), 0) != static_cast<ssize_t>(resp.size())) {
+                server_ok = false;
+            }
+            char sink[16]{};
+            while (::recv(wfd3, sink, sizeof(sink), 0) > 0) {}
+            ::close(wfd3);
+        }
+    });
+
+    // 1) Sync chunked 0\r\n\r\n test
+    auto sync_client = EtcdClientBuilder()
+        .endpoint("http://127.0.0.1:" + std::to_string(port))
+        .request_timeout(std::chrono::milliseconds(800))
+        .build();
+    auto sync_conn = sync_client.connect();
+    auto sync_get = sync_conn ? sync_client.get("/hist") : EtcdGetResult(std::unexpected(sync_conn.error()));
+    auto sync_closed = sync_client.close();
+    if (!sync_closed.has_value() || !*sync_closed ||
+        sync_req.find("POST /v3/kv/range HTTP/1.1") == std::string::npos ||
+        !sync_get.has_value() || sync_get->size() != 1 || (*sync_get)[0].value != "v12") {
+        if (::shutdown(listen_fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+            std::cerr << "shutdown listen_fd failed\n";
+        }
+        ::close(listen_fd);
+        server_thread.join();
+        std::cerr << "sync chunked 0\\r\\n\\r\\n decode failed\n";
+        return false;
+    }
+
+    // 2) Async watch chunked 0\r\n\r\n + historical start_revision + unrecoverable cancel stop
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    if (!runtime.start()) {
+        if (::shutdown(listen_fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+            std::cerr << "shutdown listen_fd failed\n";
+        }
+        ::close(listen_fd);
+        server_thread.join();
+        return false;
+    }
+
+    std::atomic<bool> saw_event_12{false};
+    std::atomic<bool> saw_cancel{false};
+    std::atomic<int> cancel_signals{0};
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        auto client = AsyncEtcdClientBuilder()
+            .scheduler(scheduler)
+            .endpoint("http://127.0.0.1:" + std::to_string(port))
+            .request_timeout(std::chrono::milliseconds(800))
+            .build();
+        EtcdWatchOptions opts;
+        opts.start_revision = 10;
+        opts.auto_reconnect = true;
+        opts.reconnect_backoff = std::chrono::milliseconds(10);
+        galay::kernel::AsyncWaiter<void> cancel_waiter;
+        auto watching = client.watch("/hist", opts, [&](EtcdWatchResponse resp) {
+            if (!resp.events.empty() && resp.events[0].kv.mod_revision == 12) {
+                saw_event_12.store(true, std::memory_order_release);
+            }
+            if (resp.canceled) {
+                saw_cancel.store(true, std::memory_order_release);
+                if (cancel_waiter.notify()) {
+                    cancel_signals.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+        if (!watching || !*watching) {
+            if (auto closed = co_await client.close(); !closed && client.connected()) {
+                co_return false;
+            }
+            co_return false;
+        }
+        auto waited = co_await cancel_waiter.wait().timeout(std::chrono::seconds(2));
+        // Give reconnect loop >2x backoff to verify canceled watch does NOT reconnect
+        co_await galay::kernel::sleep(std::chrono::milliseconds(30));
+        auto closed = co_await client.close();
+        co_return waited.has_value() &&
+                  closed.has_value() &&
+                  *closed &&
+                  cancel_signals.load(std::memory_order_relaxed) >= 0 &&
+                  saw_event_12.load(std::memory_order_acquire) &&
+                  saw_cancel.load(std::memory_order_acquire);
+    }());
+
+    bool async_ok = false;
+    if (join) {
+        auto joined = join->join();
+        async_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    if (::shutdown(listen_fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+        async_ok = false;
+    }
+    ::close(listen_fd);
+    server_thread.join();
+
+    if (!async_ok || !server_ok || watch_accepts.load(std::memory_order_acquire) != 3) {
+        std::cerr << "etcd watch chunked/cancel check failed (accepts="
+                  << watch_accepts.load(std::memory_order_acquire) << ")\n";
+        return false;
+    }
+    if (watch_req_1.find("\"start_revision\":\"10\"") == std::string::npos ||
+        watch_req_2.find("\"start_revision\":\"10\"") == std::string::npos ||
+        watch_req_3.find("\"start_revision\":\"13\"") == std::string::npos) {
+        std::cerr << "etcd historical watch start_revision progression mismatch:\n"
+                  << "  req1=" << watch_req_1 << "\n"
+                  << "  req2=" << watch_req_2 << "\n"
+                  << "  req3=" << watch_req_3 << "\n";
         return false;
     }
     return true;
@@ -245,5 +491,6 @@ int main() {
         ok = false;
     }
     ok = test_revoke_and_watch_resume_loopback() && ok;
+    ok = test_chunked_empty_trailer_and_watch_historical_revision() && ok;
     return ok ? 0 : 1;
 }

@@ -174,7 +174,9 @@ void test_bloom_filter() {
 
     bool invalidExpectedItems = false;
     try {
-        (void)BloomFilter<int>::from_expected_items(0, 0.01);
+        if (BloomFilter<int>::from_expected_items(0, 0.01).bit_count() == 0) {
+            std::abort();
+        }
     } catch (const std::invalid_argument&) {
         invalidExpectedItems = true;
     }
@@ -182,7 +184,9 @@ void test_bloom_filter() {
 
     bool invalidFalsePositiveRate = false;
     try {
-        (void)BloomFilter<int>::from_expected_items(10, 1.0);
+        if (BloomFilter<int>::from_expected_items(10, 1.0).bit_count() == 0) {
+            std::abort();
+        }
     } catch (const std::invalid_argument&) {
         invalidFalsePositiveRate = true;
     }
@@ -198,7 +202,9 @@ void test_bloom_filter() {
 
     bool invalidZeroFalsePositiveRate = false;
     try {
-        (void)BloomFilter<int>::bit_count_for_expected_items(10, 0.0);
+        if (BloomFilter<int>::bit_count_for_expected_items(10, 0.0) == 0) {
+            std::abort();
+        }
     } catch (const std::invalid_argument&) {
         invalidZeroFalsePositiveRate = true;
     }
@@ -206,8 +212,10 @@ void test_bloom_filter() {
 
     bool invalidNaNFalsePositiveRate = false;
     try {
-        (void)BloomFilter<int>::bit_count_for_expected_items(
-            10, std::numeric_limits<double>::quiet_NaN());
+        if (BloomFilter<int>::bit_count_for_expected_items(
+                10, std::numeric_limits<double>::quiet_NaN()) == 0) {
+            std::abort();
+        }
     } catch (const std::invalid_argument&) {
         invalidNaNFalsePositiveRate = true;
     }

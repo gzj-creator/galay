@@ -184,6 +184,51 @@ bool verify_io_local_sleep_granularity()
     return true;
 }
 
+galay::kernel::Task<void> uncompleted_inline_sleep_task(std::shared_ptr<int> probe,
+                                                        std::atomic<bool>* entered)
+{
+    entered->store(true, std::memory_order_release);
+    entered->notify_one();
+    co_await galay::kernel::sleep(std::chrono::hours(1));
+    if (!probe || *probe != 77) {
+        co_return;
+    }
+    co_return;
+}
+
+bool verify_wheel_clear_releases_inline_sleep_waker()
+{
+    auto probe = std::make_shared<int>(77);
+    {
+        galay::kernel::IOScheduler scheduler;
+        if (!scheduler.start()) {
+            std::cerr << "[T208] failed to start IOScheduler for wheel clear test\n";
+            return false;
+        }
+        std::atomic<bool> entered{false};
+        if (!galay::kernel::schedule_task(scheduler, uncompleted_inline_sleep_task(probe, &entered))) {
+            scheduler.stop();
+            std::cerr << "[T208] failed to schedule uncompleted_inline_sleep_task\n";
+            return false;
+        }
+        entered.wait(false, std::memory_order_acquire);
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        if (probe.use_count() != 2) {
+            scheduler.stop();
+            std::cerr << "[T208] expected sleeping frame to hold probe ref (use_count=2), got "
+                      << probe.use_count() << "\n";
+            return false;
+        }
+        scheduler.stop();
+    }
+    if (probe.use_count() != 1) {
+        std::cerr << "[T208] TimingWheelTimerManager::clear() leaked InlineSleepTimer Waker TaskRef, use_count="
+                  << probe.use_count() << "\n";
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 void* operator new(std::size_t size)
@@ -241,6 +286,9 @@ int main()
         return 1;
     }
     if (!verify_io_local_sleep_granularity()) {
+        return 1;
+    }
+    if (!verify_wheel_clear_releases_inline_sleep_waker()) {
         return 1;
     }
     std::cout << "T208-TimerCancelMemory PASS\n";

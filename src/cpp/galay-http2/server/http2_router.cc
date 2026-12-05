@@ -132,9 +132,24 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
         if (match.fast_handler) {
             http::HttpRequestView req_view;
             auto& hdr = request->header();
+            std::string reconstructed_target;
+            std::string_view raw_target = stream->request().path;
+            const std::size_t qpos = raw_target.find('?');
+            const std::string_view raw_path_part =
+                (qpos == std::string_view::npos) ? raw_target : raw_target.substr(0, qpos);
+            if (raw_path_part != hdr.uri()) {
+                if (qpos == std::string_view::npos) {
+                    raw_target = hdr.uri();
+                } else {
+                    reconstructed_target.reserve(hdr.uri().size() + (raw_target.size() - qpos));
+                    reconstructed_target.append(hdr.uri());
+                    reconstructed_target.append(raw_target.substr(qpos));
+                    raw_target = reconstructed_target;
+                }
+            }
             req_view.populate_from(hdr.method(),
                                    hdr.version(),
-                                   hdr.uri(),
+                                   raw_target,
                                    request->body_str(),
                                    true,
                                    false,

@@ -314,9 +314,10 @@ public:
      */
     void seed(uint64_t seed_value) {
         m_seed_value.store(seed_value, std::memory_order_relaxed);
+        m_seed_thread_counter.store(0, std::memory_order_relaxed);
         m_has_explicit_seed.store(true, std::memory_order_relaxed);
-        m_epoch.fetch_add(1, std::memory_order_release);
-        (void)tls_generator();
+        m_epoch.fetch_add(1, std::memory_order_acq_rel);
+        sync_current_thread();
     }
 
     /**
@@ -324,8 +325,8 @@ public:
      */
     void reseed() {
         m_has_explicit_seed.store(false, std::memory_order_relaxed);
-        m_epoch.fetch_add(1, std::memory_order_release);
-        (void)tls_generator();
+        m_epoch.fetch_add(1, std::memory_order_acq_rel);
+        sync_current_thread();
     }
 
 private:
@@ -334,17 +335,33 @@ private:
         uint64_t observed_epoch{0};
     };
 
-    RandomGenerator& tls_generator() {
+    static TlsState& tls_state() {
         thread_local TlsState state{};
+        return state;
+    }
+
+    void sync_tls_state(TlsState& state) {
         const uint64_t target_epoch = m_epoch.load(std::memory_order_acquire);
         if (state.observed_epoch != target_epoch) {
             state.observed_epoch = target_epoch;
             if (m_has_explicit_seed.load(std::memory_order_acquire)) {
-                state.generator.seed(m_seed_value.load(std::memory_order_acquire));
+                const uint64_t val = m_seed_value.load(std::memory_order_acquire);
+                const uint64_t idx = m_seed_thread_counter.fetch_add(1, std::memory_order_relaxed);
+                const uint64_t salted = (idx > 0) ? (val ^ (idx * 0x9e3779b97f4a7c15ULL)) : val;
+                state.generator.seed(salted);
             } else {
                 state.generator.reseed();
             }
         }
+    }
+
+    void sync_current_thread() {
+        sync_tls_state(tls_state());
+    }
+
+    RandomGenerator& tls_generator() {
+        TlsState& state = tls_state();
+        sync_tls_state(state);
         return state.generator;
     }
 
@@ -356,6 +373,7 @@ private:
 
     std::atomic<uint64_t> m_epoch{0};
     std::atomic<uint64_t> m_seed_value{0};
+    std::atomic<uint64_t> m_seed_thread_counter{0};
     std::atomic<bool> m_has_explicit_seed{false};
 };
 

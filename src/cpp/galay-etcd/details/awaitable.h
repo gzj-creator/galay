@@ -10,6 +10,7 @@
 
 #include "../async/client.h"
 
+#include <concepts>
 #include <variant>
 
 namespace galay::etcd::details

@@ -5,6 +5,8 @@
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
 #include "udp_server.h"
 
+#include <algorithm>
+
 namespace net = galay::net;
 namespace udp = galay::udp;
 namespace arp = galay::arp;
@@ -185,6 +187,165 @@ int main() {
         CHECK(eth2 && eth2->destination() == bcast_mac && ip2 && ip2->destination() == bcast_ip &&
               udp2 && udp2->source_port() == 7004 && udp2->destination_port() == 7005 &&
               udp2->payload().size() == 4 && udp2->payload()[0] == std::byte{'Z'});
+
+        // 验证共享引用 (refcnt > 1) 的 mbuf 调用 send_udp(Mbuf&&) 时安全回退拷贝，绝不破坏原缓冲 headroom，并正确释放移动句柄引用
+        auto shared_mbuf = local->allocate(64, 4);
+        CHECK(shared_mbuf);
+        shared_mbuf->headroom().back() = std::byte{0xa5};
+        shared_mbuf->data()[0] = std::byte{'S'};
+        shared_mbuf->data()[1] = std::byte{'H'};
+        shared_mbuf->data()[2] = std::byte{'R'};
+        shared_mbuf->data()[3] = std::byte{'D'};
+        auto keeper = shared_mbuf->retain();
+        CHECK(rte_mbuf_refcnt_read(keeper.raw()) == 2);
+        CHECK(stack::send_udp(*local, resolver, 7010, bcast_ip, 7011, std::move(*shared_mbuf)));
+        CHECK(!*shared_mbuf && rte_mbuf_refcnt_read(keeper.raw()) == 1);
+        CHECK(keeper.data().size() == 4 && keeper.data()[0] == std::byte{'S'} &&
+              keeper.headroom().back() == std::byte{0xa5});
+        CHECK(local->flush().sent == 1);
+        std::array<dpdk::Mbuf, 1> shared_rx;
+        CHECK(peer->receive(shared_rx) == 1 && shared_rx[0].raw() != keeper.raw());
+        const auto shared_ip = net::parse_ipv4(shared_rx[0].data().subspan(14), false);
+        const auto shared_udp = shared_ip
+            ? galay::udp::parse_udp(shared_ip->payload(), shared_ip->source(), shared_ip->destination(), false)
+            : std::unexpected(shared_ip.error());
+        CHECK(shared_udp && shared_udp->payload().size() == 4 && shared_udp->payload()[3] == std::byte{'D'});
+
+        // 验证零拷贝快速路径遭遇 kTxQueueFull 失败时无损回滚 prepend 头部，重试发送绝不双重封装头部
+        {
+            auto tiny_tx = dpdk::QueueContext::create(*port, 0, 1);
+            CHECK(tiny_tx);
+            auto filler = tiny_tx->allocate(0, 60);
+            CHECK(filler && tiny_tx->send(std::move(*filler)) && tiny_tx->tx_is_full());
+
+            auto retry_mbuf = tiny_tx->allocate(64, 4);
+            CHECK(retry_mbuf);
+            const void* retry_raw = retry_mbuf->raw();
+            retry_mbuf->data()[0] = std::byte{'R'};
+            retry_mbuf->data()[1] = std::byte{'T'};
+            retry_mbuf->data()[2] = std::byte{'R'};
+            retry_mbuf->data()[3] = std::byte{'Y'};
+
+            const auto blocked = stack::send_udp(*tiny_tx, resolver, 7012, bcast_ip, 7013, std::move(*retry_mbuf));
+            CHECK(!blocked && blocked.error().code() == dpdk::DpdkErrorCode::kTxQueueFull);
+            CHECK(*retry_mbuf && retry_mbuf->packet_length() == 4 &&
+                  retry_mbuf->data().size() == 4 && retry_mbuf->data()[0] == std::byte{'R'});
+
+            CHECK(tiny_tx->flush().sent == 1);
+            std::array<dpdk::Mbuf, 1> filler_rx;
+            CHECK(peer->receive(filler_rx) == 1);
+
+            CHECK(stack::send_udp(*tiny_tx, resolver, 7012, bcast_ip, 7013, std::move(*retry_mbuf)));
+            CHECK(!*retry_mbuf && tiny_tx->flush().sent == 1);
+            std::array<dpdk::Mbuf, 1> retried_rx;
+            CHECK(peer->receive(retried_rx) == 1 && retried_rx[0].raw() == retry_raw);
+            const auto retried_ip = net::parse_ipv4(retried_rx[0].data().subspan(14), false);
+            const auto retried_udp = retried_ip
+                ? galay::udp::parse_udp(retried_ip->payload(), retried_ip->source(), retried_ip->destination(), false)
+                : std::unexpected(retried_ip.error());
+            CHECK(retried_udp && retried_udp->length() == 12 && retried_udp->payload().size() == 4 &&
+                  retried_udp->payload()[0] == std::byte{'R'} && retried_udp->payload()[3] == std::byte{'Y'});
+        }
+    }
+    // 验证 RFC 1122 §4.1.3.6 IP 层尾部填充：带填充报文强制走软件 UDP 校验和，且 reply_udp 裁剪填充不回显为载荷
+    {
+        // 1) 构造 14B Eth + 20B IPv4 (tot_len=36, 含 16B IP 载荷) + 10B UDP (8B 头 + 2B 'O','K') + 6B IP 填充
+        auto bad_padded = peer->allocate(0, 14 + 20 + 16);
+        CHECK(bad_padded);
+        auto bad_frame = bad_padded->data();
+        std::ranges::fill(bad_frame.subspan(44), std::byte{0xee});
+        bad_frame[42] = std::byte{'O'};
+        bad_frame[43] = std::byte{'K'};
+        CHECK(udp::write_udp(bad_frame.subspan(34, 10), {fixture::kPeerPort, fixture::kEchoPort},
+                             fixture::kPeerIp, fixture::kLocalIp, false) == 10);
+        CHECK(net::write_ipv4(bad_frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                      .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(bad_frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        // 篡改 UDP 载荷并伪造硬件 RX L4 GOOD，验证存在 IP 尾部填充时路由器强制回退软件校验并拒绝坏包
+        bad_frame[43] ^= std::byte{0xff};
+        bad_padded->raw()->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD;
+        const uint64_t bad_cksum_before = router.stats().bad_checksum;
+        CHECK(peer->send(std::move(*bad_padded)) && peer->flush().sent == 1);
+        CHECK(loop.poll_once().tx.sent == 0);
+        CHECK(router.stats().bad_checksum == bad_cksum_before + 1);
+
+        // 2) 发送合法的带 RFC 1122 尾部填充 UDP 包至回显端口，验证应答严格裁剪尾部填充
+        auto ok_padded = peer->allocate(0, 14 + 20 + 16);
+        CHECK(ok_padded);
+        auto ok_frame = ok_padded->data();
+        std::ranges::fill(ok_frame.subspan(44), std::byte{0xee});
+        ok_frame[42] = std::byte{'O'};
+        ok_frame[43] = std::byte{'K'};
+        CHECK(udp::write_udp(ok_frame.subspan(34, 10), {fixture::kPeerPort, fixture::kEchoPort},
+                             fixture::kPeerIp, fixture::kLocalIp, false) == 10);
+        CHECK(net::write_ipv4(ok_frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                     .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(ok_frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        CHECK(peer->send(std::move(*ok_padded)) && peer->flush().sent == 1);
+        const auto padded_polled = loop.poll_once();
+        CHECK(padded_polled.received == 1 && padded_polled.tx.sent == 1);
+        std::array<dpdk::Mbuf, 1> padded_reply;
+        CHECK(peer->receive(padded_reply) == 1);
+        const auto rep_eth = net::parse_ethernet(padded_reply[0].data());
+        const auto rep_ip = rep_eth ? net::parse_ipv4(rep_eth->payload(), false) : std::unexpected(rep_eth.error());
+        const auto rep_udp = rep_ip
+            ? udp::parse_udp(rep_ip->payload(), rep_ip->source(), rep_ip->destination(), false)
+            : std::unexpected(rep_ip.error());
+        CHECK(rep_ip && rep_ip->total_length() == 30);
+        CHECK(rep_udp && rep_udp->length() == 10 && rep_udp->payload().size() == 2 &&
+              rep_udp->payload()[0] == std::byte{'O'} && rep_udp->payload()[1] == std::byte{'K'});
+    }
+    // 验证 ArpResolver::transmit 在待发队列未排空时严格保持 FIFO 顺序，以及 ICMP Unreachable 独立守卫
+    {
+        constexpr net::Ipv4Address kTargetIp{192, 0, 2, 77};
+        auto fifo_tx = dpdk::QueueContext::create(*port, 0, 2);
+        CHECK(fifo_tx);
+        stack::ArpResolver fifo_arp{fixture::kLocalIp, fixture::kLocalMac, rte_get_tsc_hz()};
+
+        auto p1 = fifo_tx->allocate(0, 60);
+        auto p2 = fifo_tx->allocate(0, 60);
+        auto p3 = fifo_tx->allocate(0, 60);
+        CHECK(p1 && p2 && p3);
+        p1->data()[42] = std::byte{1};
+        p2->data()[42] = std::byte{2};
+        p3->data()[42] = std::byte{3};
+        CHECK(fifo_arp.transmit(*fifo_tx, kTargetIp, std::move(*p1)));
+        CHECK(fifo_arp.transmit(*fifo_tx, kTargetIp, std::move(*p2)));
+        CHECK(fifo_tx->flush().sent == 1);
+        std::array<dpdk::Mbuf, 1> arp_req;
+        CHECK(peer->receive(arp_req) == 1);
+
+        // 先占满 1 个 TX 槽，使 learn() 仅能冲刷 p1，而 p2 仍留在 m_pending
+        auto dummy = fifo_tx->allocate(0, 60);
+        CHECK(dummy);
+        dummy->data()[42] = std::byte{0};
+        CHECK(fifo_tx->send(std::move(*dummy)));
+        CHECK(fifo_arp.learn(*fifo_tx, kTargetIp, fixture::kPeerMac));
+        CHECK(fifo_tx->flush().sent == 2);
+        std::array<dpdk::Mbuf, 2> first_batch;
+        CHECK(peer->receive(first_batch) == 2 && first_batch[1].data()[42] == std::byte{1});
+
+        // 此时邻居表已命中但 p2 仍在 m_pending：新到达的 p3 必须排在 p2 之后发出！
+        CHECK(fifo_arp.transmit(*fifo_tx, kTargetIp, std::move(*p3)));
+        CHECK(fifo_tx->flush().sent == 2);
+        std::array<dpdk::Mbuf, 2> second_batch;
+        CHECK(peer->receive(second_batch) == 2);
+        CHECK(second_batch[0].data()[42] == std::byte{2} && second_batch[1].data()[42] == std::byte{3});
+
+        // 独立调用 reply_icmp_port_unreachable 时拒绝 127.x.x.x 回环源地址
+        auto lo_pkt = peer->allocate(0, 14 + 20 + 8);
+        CHECK(lo_pkt);
+        auto lo_frame = lo_pkt->data();
+        CHECK(udp::write_udp(lo_frame.subspan(34), {1234, 5678},
+                             net::Ipv4Address{127, 0, 0, 1}, fixture::kLocalIp, false));
+        CHECK(net::write_ipv4(lo_frame.subspan(14), {.source = {127, 0, 0, 1}, .destination = fixture::kLocalIp,
+                                                     .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(lo_frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        const auto lo_ip = net::parse_ipv4(lo_frame.subspan(14), false);
+        CHECK(lo_ip);
+        const auto lo_res = stack::detail::reply_icmp_port_unreachable(
+            *local, *lo_pkt, stack::Ipv4Ingress{fixture::kPeerMac, fixture::kLocalMac, *lo_ip});
+        CHECK(!lo_res && lo_res.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
     }
     // 验证发往未监听单播 UDP 端口触发 ICMPv4 Port Unreachable（Type 3 Code 3，RFC 792）
     {
@@ -223,7 +384,9 @@ int main() {
     // 验证 UdpEndpoint 高频 bind/unbind 墓碑清理不会触发指数级扩容
     {
         struct NoopUdp {
-            void on_udp(dpdk::QueueContext&, dpdk::Mbuf&, const stack::UdpDatagram&) {}
+            void on_udp([[maybe_unused]] dpdk::QueueContext& ctx,
+                        [[maybe_unused]] dpdk::Mbuf& pkt,
+                        [[maybe_unused]] const stack::UdpDatagram& dg) {}
         } noop;
         stack::UdpEndpoint<NoopUdp> ep;
         for (uint16_t iter = 0; iter < 512; ++iter) {

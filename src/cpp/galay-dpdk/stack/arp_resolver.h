@@ -105,6 +105,10 @@ public:
     uint64_t broadcast_drops() const noexcept { return m_broadcast_drops; }
     /// @brief 累计在待发队列中超时并释放的报文数，不包含入队被拒绝的报文。
     uint64_t pending_drops() const noexcept { return m_pending_drops; }
+    /// @brief 累计后台单播预刷新请求未能入队的次数。
+    uint64_t refresh_drops() const noexcept { return m_refresh_drops; }
+    /// @brief 累计通过上层双向确认成功续期邻居的次数。
+    uint64_t reachable_confirmations() const noexcept { return m_reachable_confirmations; }
 
 private:
     struct Pending {
@@ -136,6 +140,8 @@ private:
     std::vector<SolicitTracker> m_solicitations;
     uint64_t m_broadcast_drops = 0;
     uint64_t m_pending_drops = 0;
+    uint64_t m_refresh_drops = 0;
+    uint64_t m_reachable_confirmations = 0;
 };
 
 } // namespace galay::dpdk::stack

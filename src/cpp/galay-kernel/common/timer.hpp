@@ -92,6 +92,12 @@ public:
     }
 
     /**
+     * @brief 时间轮清空销毁时调用，供帧内联裸定时器释放自引用 Waker
+     * @return 无返回值
+     */
+    virtual void on_wheel_clear() noexcept {}
+
+    /**
      * @brief 检查定时器是否已完成
      * @return 若定时器已触发并完成则返回 true
      */

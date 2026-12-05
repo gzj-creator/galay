@@ -10,29 +10,41 @@
 namespace galay::dpdk::stack {
 namespace {
 
+bool is_exclusively_writable(const Mbuf& packet) noexcept {
+    const rte_mbuf* raw = packet.raw();
+    return raw != nullptr &&
+           RTE_MBUF_DIRECT(raw) &&
+           rte_mbuf_refcnt_read(raw) == 1 &&
+           (!RTE_MBUF_HAS_EXTBUF(raw) ||
+            (raw->shinfo != nullptr && rte_mbuf_ext_refcnt_read(raw->shinfo) == 1));
+}
+
 /** @brief 复用连续入站帧，交换源和目的地址并改写为无选项 IPv4 应答头。
  *  @return 成功返回裁剪后的可写传输层范围，供调用方改写协议头。
  *  @note ingress 必须借用该 packet；原报文视图在改写后不能再用。
  */
 std::expected<std::span<std::byte>, DpdkError>
-prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, bool offload_ip) {
+prepare_reply(Mbuf& packet, const Ipv4Ingress& ingress, size_t transport_length, bool offload_ip) {
     constexpr size_t ethernet_size = net::EthernetView::kHeaderLength;
     constexpr size_t header_size = net::Ipv4View::kMinHeaderLength;
     constexpr size_t prefix = ethernet_size + header_size;
-    const auto payload = ingress.ip.payload();
+    const auto ip_payload = ingress.ip.payload();
+    if (!is_exclusively_writable(packet) || transport_length > ip_payload.size()) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    const auto payload = ip_payload.first(transport_length);
     const net::Ipv4Spec spec{.source = ingress.ip.destination(), .destination = ingress.ip.source(),
                         .protocol = ingress.ip.protocol(), .dont_fragment = true};
     auto frame = packet.data();
     const size_t input_prefix = ethernet_size + ingress.ip.header_length();
     const auto size = prefix + payload.size();
-    if (!packet.is_contiguous() || frame.size() < input_prefix || payload.size() > frame.size() - input_prefix ||
-        payload.data() != frame.data() + input_prefix) {
+    if (!packet.is_contiguous() || frame.size() < input_prefix || ip_payload.size() > frame.size() - input_prefix ||
+        ip_payload.data() != frame.data() + input_prefix) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
-    // 应答使用无选项 IPv4 头；原头较长时前移载荷，随后裁掉多余尾部字节。
+    // 应答使用无选项 IPv4 头；原头较长时前移载荷，随后裁掉多余尾部字节（含二层与 RFC 1122 填充）。
     if (payload.data() != frame.data() + prefix && !payload.empty()) {
-        // memmove 返回目标地址，不报告错误。
-        static_cast<void>(std::memmove(frame.data() + prefix, payload.data(), payload.size()));
+        std::memmove(frame.data() + prefix, payload.data(), payload.size());
     }
     const auto trimmed = packet.trim(frame.size() - size);
     if (!trimmed) {
@@ -58,7 +70,7 @@ reply_udp(QueueContext& context, Mbuf& packet, const UdpDatagram& datagram) {
     const udp::UdpSpec spec{datagram.udp.destination_port(), datagram.udp.source_port()};
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_udp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_UDP_CKSUM) != 0;
-    auto transport = prepare_reply(packet, datagram.ingress, offload_ip);
+    auto transport = prepare_reply(packet, datagram.ingress, datagram.udp.length(), offload_ip);
     if (!transport) {
         return std::unexpected(transport.error());
     }
@@ -143,9 +155,8 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
         return std::unexpected(packet.error());
     }
     if (!payload.empty()) {
-        // memcpy 返回目标地址，不报告错误。
-        static_cast<void>(std::memcpy(packet->data().data() + l2_length + l3_length + l4_length,
-                                      payload.data(), payload.size()));
+        std::memcpy(packet->data().data() + l2_length + l3_length + l4_length,
+                    payload.data(), payload.size());
     }
     return encode_and_send_udp_packet(context, arp, source_port, destination, destination_port, std::move(*packet));
 }
@@ -166,15 +177,45 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
     if (context.mtu() < l3_length + l4_length || payload_size > static_cast<size_t>(context.mtu()) - l3_length - l4_length) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
     }
-    auto prepended = payload_packet.prepend_span(headers_length);
-    if (!prepended) {
-        return send_udp(context, arp, source_port, destination, destination_port, payload_packet.data());
+    if (is_exclusively_writable(payload_packet)) {
+        auto prepended = payload_packet.prepend_span(headers_length);
+        if (prepended) {
+            auto sent = encode_and_send_udp_packet(
+                context, arp, source_port, destination, destination_port, std::move(payload_packet));
+            if (!sent) {
+                if (!payload_packet.adjust_head(headers_length)) {
+                    payload_packet = Mbuf{};
+                }
+            }
+            return sent;
+        }
     }
-    return encode_and_send_udp_packet(context, arp, source_port, destination, destination_port, std::move(payload_packet));
+    auto copied = send_udp(context, arp, source_port, destination, destination_port, payload_packet.data());
+    if (copied) {
+        payload_packet = Mbuf{};
+    }
+    return copied;
 }
 
 std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& packet, const arp::ArpMessage& request,
                                                net::Ipv4Address address, net::MacAddress mac) {
+    if (!is_exclusively_writable(packet) || !packet.is_contiguous()) {
+        auto fresh = context.allocate_header(0, net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize);
+        if (!fresh) {
+            fresh = context.allocate(0, net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize);
+        }
+        if (!fresh) {
+            return std::unexpected(fresh.error());
+        }
+        auto frame = fresh->data();
+        if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
+            !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
+                            {arp::ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
+        }
+        fresh->set_tx_offload(0, 0, 0);
+        return context.send(std::move(*fresh));
+    }
     auto frame = packet.data();
     if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
         !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
@@ -187,7 +228,7 @@ std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& pa
 
 std::expected<void, DpdkError> detail::reply_icmp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress,
                                                  const net::IcmpEcho& echo) {
-    auto transport = prepare_reply(packet, ingress, false);
+    auto transport = prepare_reply(packet, ingress, ingress.ip.payload().size(), false);
     if (!transport) {
         return std::unexpected(transport.error());
     }
@@ -207,8 +248,12 @@ std::expected<void, DpdkError> detail::reply_icmp_port_unreachable(QueueContext&
 
     const auto source = ingress.ip.destination();
     const auto destination = ingress.ip.source();
-    if (source[0] >= 224 || (ingress.destination_mac[0] & 1) != 0 ||
-        destination[0] == 0 || destination[0] >= 224) {
+    if (ingress.ip.fragment_offset() != 0 ||
+        ingress.ip.protocol() == net::kIpProtocolIcmp ||
+        source[0] == 0 || source[0] == 127 || source[0] >= 224 ||
+        (ingress.destination_mac[0] & 1) != 0 ||
+        destination[0] == 0 || destination[0] == 127 || destination[0] >= 224 ||
+        (ingress.source_mac[0] & 1) != 0 || ingress.source_mac == net::MacAddress{}) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     if (!packet.is_contiguous()) {
@@ -227,14 +272,16 @@ std::expected<void, DpdkError> detail::reply_icmp_port_unreachable(QueueContext&
         return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EMSGSIZE});
     }
 
-    auto reply = context.allocate(0, total_len);
+    auto reply = context.allocate_header(0, total_len);
+    if (!reply) {
+        reply = context.allocate(0, total_len);
+    }
     if (!reply) {
         return std::unexpected(reply.error());
     }
     auto out = reply->data();
-    // memcpy 返回目标地址，不报告错误。
-    static_cast<void>(std::memcpy(out.data() + l2_length + l3_length + icmp_header_length,
-                                  original_frame.data() + l2_length, quoted_len));
+    std::memcpy(out.data() + l2_length + l3_length + icmp_header_length,
+                original_frame.data() + l2_length, quoted_len);
     const net::Ipv4Spec ip_spec{
         .source = source,
         .destination = destination,

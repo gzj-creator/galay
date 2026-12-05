@@ -2,6 +2,7 @@
 
 #include <iostream>
 #include <cassert>
+#include <cstdlib>
 #include <array>
 #include <thread>
 #include <chrono>

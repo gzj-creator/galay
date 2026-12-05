@@ -51,45 +51,65 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
         return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "etcd client is not connected"));
     }
 
+    AsyncEtcdClient* const owner = m_ctx->owner;
+    auto reset_connection = [this, owner]() {
+        m_ctx.reset();
+        owner->m_http_session.reset();
+        owner->m_socket.reset();
+        owner->m_connected = false;
+    };
+
     auto response_result = std::visit(
         [](auto& inner) { return inner.await_resume(); },
         m_ctx->awaitable);
     if (!response_result.has_value()) {
         const auto mapped = map_http_error(response_result.error());
-        m_ctx->owner->set_error(mapped);
+        reset_connection();
+        owner->set_error(mapped);
         ETCD_LOG_ERROR("[async] [request]", "http request failed endpoint={} error={}",
-                       m_ctx->owner->m_config.endpoint,
+                       owner->m_config.endpoint,
                        mapped.message());
         return std::unexpected(mapped);
     }
 
     if (!response_result->has_value()) {
         EtcdError error(EtcdErrorType::kInternal, "http response incomplete");
-        m_ctx->owner->set_error(error);
+        reset_connection();
+        owner->set_error(error);
         ETCD_LOG_ERROR("[async] [request]", "http response incomplete endpoint={}",
-                       m_ctx->owner->m_config.endpoint);
+                       owner->m_config.endpoint);
         return std::unexpected(error);
     }
 
     auto response = std::move(response_result->value());
     const int status_code = static_cast<int>(response.header().code());
     const std::string response_body = response.get_body_str();
+    const bool keep_alive =
+        owner->m_network_config.keepalive &&
+        response.header().is_keep_alive() &&
+        !response.header().is_connection_close();
+    if (!keep_alive) {
+        ETCD_LOG_DEBUG("[async] [request]", "closing non-keepalive connection endpoint={} status={}",
+                       owner->m_config.endpoint,
+                       status_code);
+        reset_connection();
+    }
 
     if (status_code < 200 || status_code >= 300) {
         EtcdError error(
             EtcdErrorType::kServer,
             "HTTP status=" + std::to_string(status_code) +
             ", body=" + response_body);
-        m_ctx->owner->set_error(error);
+        owner->set_error(error);
         ETCD_LOG_WARN("[async] [request]", "unexpected http status endpoint={} status={} body_size={}",
-                      m_ctx->owner->m_config.endpoint,
+                      owner->m_config.endpoint,
                       status_code,
                       response_body.size());
         return std::unexpected(error);
     }
 
     ETCD_LOG_DEBUG("[async] [request]", "request completed endpoint={} status={} body_size={}",
-                   m_ctx->owner->m_config.endpoint,
+                   owner->m_config.endpoint,
                    status_code,
                    response_body.size());
 

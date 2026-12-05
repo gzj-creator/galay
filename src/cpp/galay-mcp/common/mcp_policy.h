@@ -53,6 +53,7 @@ struct McpTimeoutPolicy {
 struct McpSessionPolicy {
     std::chrono::milliseconds idle_timeout{0}; ///< 会话空闲超时，0表示禁用
     std::chrono::milliseconds max_age{0}; ///< 会话最大生命周期，0表示禁用
+    std::size_t max_sessions = 4096; ///< 最大活跃HTTP会话数，0表示不限制
     bool strict_http_sessions = false; ///< true时要求initialize后使用显式session id
 };
 

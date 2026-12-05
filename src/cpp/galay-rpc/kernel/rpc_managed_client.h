@@ -262,15 +262,29 @@ public:
             first_error = pool_result.error();
         }
         RpcError closed_err(RpcErrorCode::kConnectionClosed, "RPC managed client closed");
-        for (auto& [lease_id, entry] : entries) {
+        for (auto& entry_pair : entries) {
+            auto& entry = entry_pair.second;
             if (!entry) {
                 continue;
             }
+            entry->closing = true;
             notify_connect_waiters(*entry, std::unexpected(closed_err));
-            if (!entry->client || entry->closing) {
+            if (entry->close_claimed) {
                 continue;
             }
-            entry->closing = true;
+            entry->close_claimed = true;
+            if (entry->connecting) {
+                auto done_waiter = std::make_shared<AsyncWaiter<void>>();
+                entry->connect_done_waiters.push_back(done_waiter);
+                auto wait_res = co_await done_waiter->wait();
+                if (!wait_res.has_value() && !first_error.has_value()) {
+                    first_error.emplace(
+                        RpcError::from(wait_res.error(), RpcErrorCode::kInternalError));
+                }
+            }
+            if (!entry->client) {
+                continue;
+            }
             auto close_result = co_await entry->client->close();
             if (!close_result.has_value()) {
                 if (!first_error.has_value()) {
@@ -406,10 +420,14 @@ private:
             co_return RpcManagedCallResult(std::unexpected(acquire_result->error()));
         }
         auto lease = std::move(acquire_result->value());
-        const uint64_t lease_id = lease.id();
+        uint64_t lease_id = lease.id();
 
         std::shared_ptr<ClientEntry> entry;
-        if (auto it = m_clients.find(lease_id); it != m_clients.end() && it->second) {
+        for (size_t lease_attempt = 0; lease_attempt < 2 && !entry; ++lease_attempt) {
+            auto it = m_clients.find(lease_id);
+            if (it == m_clients.end() || !it->second) {
+                break;
+            }
             if (it->second->connecting) {
                 entry = it->second;
                 auto waiter = std::make_shared<ConnectWaiter>();
@@ -435,30 +453,81 @@ private:
                     }
                     co_return RpcManagedCallResult(std::unexpected(std::move(primary_error)));
                 }
-            } else if (!it->second->closing && it->second->client && it->second->client->is_connected()) {
+                break;
+            }
+            if (!it->second->closing && it->second->client && it->second->client->is_connected()) {
                 entry = it->second;
-            } else {
-                auto stale_entry = std::move(it->second);
-                m_clients.erase(it);
-                if (stale_entry->client && !stale_entry->closing) {
-                    stale_entry->closing = true;
-                    auto stale_close = co_await stale_entry->client->close();
-                    if (!stale_close.has_value() ||
-                        (!stale_close->has_value() && stale_close->error().code() != kClosed)) {
-                        RPC_LOG_WARN("[managed-client] [stale-close-failed]", "lease_id={}", lease_id);
-                    }
+                break;
+            }
+
+            auto stale_entry = std::move(it->second);
+            m_clients.erase(it);
+            if (stale_entry->client && !stale_entry->closing && !stale_entry->close_claimed) {
+                stale_entry->closing = true;
+                stale_entry->close_claimed = true;
+                auto stale_close = co_await stale_entry->client->close();
+                if (!stale_close.has_value() ||
+                    (!stale_close->has_value() && stale_close->error().code() != kClosed)) {
+                    RPC_LOG_WARN("[managed-client] [stale-close-failed]", "lease_id={}", lease_id);
                 }
             }
+
+            // 标记旧逻辑连接损坏并归还，重新申请全新 lease_id，防止在途共租协程退场时误淘汰新连接。
+            lease.mark_broken();
+            auto stale_release_result = m_pool.release(std::move(lease));
+            if (!stale_release_result.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(stale_release_result.error()));
+            }
+            auto reacquire_result = co_await m_pool.acquire(endpoint);
+            if (!reacquire_result.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, reacquire_result.error().message())));
+            }
+            if (!reacquire_result->has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(reacquire_result->error()));
+            }
+            lease = std::move(reacquire_result->value());
+            lease_id = lease.id();
         }
 
         if (!entry) {
+            auto* owner_sched = co_await detail::CurrentSchedulerAwaitable{};
+            if (owner_sched == nullptr) {
+                owner_sched = galay::kernel::detail::current_scheduler();
+            }
             entry = std::make_shared<ClientEntry>();
             entry->client = std::make_shared<RpcClient>(m_config.client);
+            entry->owner_scheduler = owner_sched;
             entry->connecting = true;
             m_clients[lease_id] = entry;
 
             auto connect_result = co_await entry->client->connect(endpoint.host, endpoint.port);
             entry->connecting = false;
+            notify_connect_done_waiters(*entry);
+
+            if (entry->closing) {
+                if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second == entry) {
+                    m_clients.erase(cur);
+                }
+                RpcError closed_error(RpcErrorCode::kConnectionClosed, "RPC managed client closed during connect");
+                notify_connect_waiters(*entry, std::unexpected(closed_error));
+                if (entry->client && !entry->close_claimed) {
+                    entry->close_claimed = true;
+                    auto close_result = co_await entry->client->close();
+                    if (!close_result.has_value() ||
+                        (!close_result->has_value() && close_result->error().code() != kClosed)) {
+                        RPC_LOG_WARN("[managed-client] [connect-abort-close-failed]", "lease_id={}", lease_id);
+                    }
+                }
+                lease.mark_broken();
+                auto release_result = m_pool.release(std::move(lease));
+                if (!release_result.has_value()) {
+                    co_return RpcManagedCallResult(std::unexpected(
+                        combine_cleanup_error(closed_error, release_result.error())));
+                }
+                co_return RpcManagedCallResult(std::unexpected(std::move(closed_error)));
+            }
+
             if (!connect_result.has_value() || !connect_result->has_value()) {
                 if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second == entry) {
                     m_clients.erase(cur);
@@ -493,8 +562,9 @@ private:
                 m_clients.erase(cur);
             }
             std::optional<RpcError> close_error;
-            if (!entry->closing) {
+            if (!entry->closing && !entry->close_claimed) {
                 entry->closing = true;
+                entry->close_claimed = true;
                 auto close_result = co_await client->close();
                 if (!close_result.has_value()) {
                     close_error.emplace(RpcErrorCode::kInternalError, close_result.error().message());
@@ -541,18 +611,35 @@ private:
 
     struct ClientEntry {
         std::shared_ptr<RpcClient> client;
+        galay::kernel::Scheduler* owner_scheduler = nullptr;
         std::vector<std::shared_ptr<ConnectWaiter>> connect_waiters;
+        std::vector<std::shared_ptr<AsyncWaiter<void>>> connect_done_waiters;
         bool connecting = false;
         bool closing = false;
+        bool close_claimed = false;
     };
+
+    static void notify_connect_done_waiters(ClientEntry& entry) {
+        auto waiters = std::move(entry.connect_done_waiters);
+        entry.connect_done_waiters.clear();
+        for (auto& waiter : waiters) {
+            if (waiter && !waiter->notify()) {
+                RPC_LOG_DEBUG("[managed-client] [connect-done] [already-notified]",
+                              "state={}",
+                              1);
+            }
+        }
+    }
 
     static void notify_connect_waiters(ClientEntry& entry,
                                        const std::expected<void, RpcError>& result) {
         auto waiters = std::move(entry.connect_waiters);
         entry.connect_waiters.clear();
         for (auto& waiter : waiters) {
-            if (waiter) {
-                (void)waiter->notify(result);
+            if (waiter && !waiter->notify(result)) {
+                RPC_LOG_DEBUG("[managed-client] [connect-waiter] [already-notified]",
+                              "ok={}",
+                              result.has_value() ? 1 : 0);
             }
         }
     }
@@ -597,14 +684,24 @@ private:
             if (!entry) {
                 continue;
             }
+            entry->closing = true;
             notify_connect_waiters(*entry, std::unexpected(closed_err));
-            if (!runtime.has_value() || !entry->client || entry->closing) {
+            if (entry->connecting || !entry->client || entry->close_claimed) {
+                // 若连接尚在建立中，connect 返回后会观察到 entry->closing 并自行完成关闭。
                 continue;
             }
-            entry->closing = true;
-            auto scheduled = runtime->spawn_io(close_client_detached(std::move(entry->client)));
-            if (!scheduled.has_value()) {
-                RPC_LOG_WARN("[managed-client] [shutdown-spawn-failed]", "lease_id={}", lease_id);
+            entry->close_claimed = true;
+            if (entry->owner_scheduler != nullptr) {
+                if (!galay::kernel::schedule_task(
+                        entry->owner_scheduler, close_client_detached(std::move(entry->client)))) {
+                    RPC_LOG_WARN("[managed-client] [shutdown-schedule-owner-failed]",
+                                 "lease_id={}", lease_id);
+                }
+            } else if (runtime.has_value()) {
+                auto scheduled = runtime->spawn_io(close_client_detached(std::move(entry->client)));
+                if (!scheduled.has_value()) {
+                    RPC_LOG_WARN("[managed-client] [shutdown-spawn-failed]", "lease_id={}", lease_id);
+                }
             }
         }
     }

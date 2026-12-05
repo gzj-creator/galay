@@ -3,16 +3,23 @@
  * @brief 验证零拷贝 HTTP/1.1 快速解析器、零分配路由视图与直写响应器
  */
 
+#include <galay/cpp/galay-http/kernel/http_reader.h>
 #include <galay/cpp/galay-http/protoc/http_fast.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
+#include <galay/cpp/galay-http/server/http_etag.h>
 #include <galay/cpp/galay-http/server/http_router.h>
 
 #include <cassert>
 #include <cstdlib>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <new>
 #include <string>
 #include <string_view>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -381,6 +388,168 @@ bool test_response_fast_parser()
     auto [e10, n10] = parse_http1_response_fast(dup_cl.data(), dup_cl.size(), 1024, HttpMethod::GET, inc_out);
     if (!require(e10 == kBadRequest && n10 == 0, "duplicate Content-Length mismatch")) {
         return false;
+    }
+
+    // 8. 304 Not Modified and 204 No Content with non-zero Content-Length must suppress body (RFC 9112 §6.3)
+    const std::string_view resp_304 =
+        "HTTP/1.1 304 Not Modified\r\n"
+        "ETag: \"v1\"\r\n"
+        "Content-Length: 4096\r\n"
+        "\r\n";
+    HttpResponse out_304_fast;
+    auto [e11, n11] = parse_http1_response_fast(
+        resp_304.data(), resp_304.size(), 8192, HttpMethod::GET, out_304_fast);
+    if (!require(e11 == kNoError && n11 == resp_304.size() &&
+                 out_304_fast.is_complete() && out_304_fast.body_str().empty(),
+                 "304 Not Modified with Content-Length: 4096 must complete immediately in fast parser")) {
+        return false;
+    }
+    HttpResponse out_304_inc;
+    std::vector<iovec> iov_304{{const_cast<char*>(resp_304.data()), resp_304.size()}};
+    auto [e11b, n11b] = out_304_inc.from_io_vec(iov_304, 8192, HttpMethod::GET);
+    if (!require(e11b == kNoError && static_cast<size_t>(n11b) == resp_304.size() &&
+                 out_304_inc.is_complete() && out_304_inc.body_str().empty(),
+                 "304 Not Modified with Content-Length: 4096 must complete immediately in from_io_vec")) {
+        return false;
+    }
+
+    const std::string_view resp_204 =
+        "HTTP/1.1 204 No Content\r\n"
+        "Content-Length: 128\r\n"
+        "\r\n";
+    HttpResponse out_204;
+    auto [e12, n12] = parse_http1_response_fast(
+        resp_204.data(), resp_204.size(), 1024, HttpMethod::GET, out_204);
+    if (!require(e12 == kNoError && n12 == resp_204.size() &&
+                 out_204.is_complete() && out_204.body_str().empty(),
+                 "204 No Content must suppress body")) {
+        return false;
+    }
+
+    // 9. Interim 100 Continue skipped before final 200 OK, while 101 Switching Protocols returns immediately
+    {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+        const std::string_view interim_and_final =
+            "HTTP/1.1 100 Continue\r\n\r\n"
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 4\r\n"
+            "\r\n"
+            "done";
+        if (!require(rb.try_write_batch(interim_and_final.data(), interim_and_final.size()) ==
+                         interim_and_final.size(),
+                     "ring buffer write for 100 Continue + 200 OK failed")) {
+            return false;
+        }
+        HttpReaderSetting reader_setting;
+        HttpResponse final_resp;
+        galay::http::detail::HttpResponseReadState read_state(rb, reader_setting, final_resp);
+        if (!require(read_state.parse_from_ring_buffer(), "100 Continue + 200 OK should complete in ring buffer")) {
+            return false;
+        }
+        auto read_res = read_state.take_result();
+        if (!require(read_res.has_value() && *read_res &&
+                     final_resp.header().code() == HttpStatusCode::OK_200 &&
+                     final_resp.body_str() == "done",
+                     "HttpResponseReadState must skip 100 Continue and return final 200 OK")) {
+            return false;
+        }
+
+        const std::string_view switching =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "\r\n";
+        if (!require(rb.try_write_batch(switching.data(), switching.size()) == switching.size(),
+                     "ring buffer write for 101 Switching Protocols failed")) {
+            return false;
+        }
+        HttpResponse ws_resp;
+        galay::http::detail::HttpResponseReadState ws_state(rb, reader_setting, ws_resp);
+        if (!require(ws_state.parse_from_ring_buffer(), "101 Switching Protocols must not wait for next response")) {
+            return false;
+        }
+        auto ws_res = ws_state.take_result();
+        if (!require(ws_res.has_value() && *ws_res &&
+                     ws_resp.header().code() == HttpStatusCode::SwitchingProtocol_101,
+                     "101 Switching Protocols must be returned directly")) {
+            return false;
+        }
+    }
+
+    // 10. Framing validation: reject empty Content-Length and reject Transfer-Encoding + Content-Length
+    const std::string_view empty_cl = "HTTP/1.1 200 OK\r\nContent-Length: \r\n\r\n";
+    HttpResponse bad_out;
+    auto [e13, n13] = parse_http1_response_fast(
+        empty_cl.data(), empty_cl.size(), 1024, HttpMethod::GET, bad_out);
+    if (!require(e13 == kBadRequest && n13 == 0, "empty Content-Length must return kBadRequest")) {
+        return false;
+    }
+
+    const std::string_view te_and_cl =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Content-Length: 5\r\n"
+        "\r\n"
+        "5\r\nhello\r\n0\r\n\r\n";
+    auto [e14, n14] = parse_http1_response_fast(
+        te_and_cl.data(), te_and_cl.size(), 1024, HttpMethod::GET, bad_out);
+    if (!require(e14 == kBadRequest && n14 == 0,
+                 "response with both Transfer-Encoding and Content-Length must return kBadRequest")) {
+        return false;
+    }
+
+    // 11. Multi-Cookie joining uses "; " and ETag/date handles st_mtime == 0
+    {
+        const std::string_view multi_cookie_req =
+            "GET /profile HTTP/1.1\r\n"
+            "Host: localhost\r\n"
+            "Cookie: sid=alpha\r\n"
+            "Cookie: theme=dark\r\n"
+            "\r\n";
+        HttpRequestLimits limits;
+        HttpRequestView req_view;
+        RouteParamsView route_params;
+        std::string decode_scratch;
+        std::string chunk_scratch;
+        bool header_done = false;
+        auto [ec, nc] = parse_http1_request_fast(
+            multi_cookie_req.data(), multi_cookie_req.size(),
+            limits, req_view, decode_scratch, chunk_scratch, header_done);
+        if (!require(ec == kNoError && nc == multi_cookie_req.size(), "multi-cookie fast request parse failed")) {
+            return false;
+        }
+        HttpRequest populated;
+        populated.populate_from_view(req_view, route_params);
+        if (!require(populated.header().header_pairs().get_value("cookie") == "sid=alpha; theme=dark",
+                     "populate_from_view must join multiple Cookie headers with '; '")) {
+            return false;
+        }
+
+        if (!require(ETagGenerator::format_http_date(0) == "Thu, 01 Jan 1970 00:00:00 GMT",
+                     "format_http_date(0) must format Unix epoch cleanly")) {
+            return false;
+        }
+        const auto epoch_file = std::filesystem::temp_directory_path() /
+            ("galay-epoch-etag-" + std::to_string(static_cast<long long>(::getpid())) + ".txt");
+        {
+            std::ofstream ofs(epoch_file, std::ios::binary);
+            ofs << "epoch-data";
+        }
+        timespec ts[2]{};
+        ts[0].tv_sec = 0;
+        ts[0].tv_nsec = 0;
+        ts[1].tv_sec = 0;
+        ts[1].tv_nsec = 0;
+        const int utime_rc = ::utimensat(AT_FDCWD, epoch_file.c_str(), ts, 0);
+        struct stat epoch_st{};
+        const int stat_rc = ::stat(epoch_file.c_str(), &epoch_st);
+        const std::string etag = ETagGenerator::generate(epoch_file.string());
+        std::filesystem::remove(epoch_file);
+        if (!require(utime_rc == 0 && stat_rc == 0 && epoch_st.st_mtime == 0 &&
+                     !etag.empty() && etag != "\"\"" && etag.find("-0\"") != std::string::npos,
+                     "st_mtime == 0 (SOURCE_DATE_EPOCH=0) must be treated as valid")) {
+            return false;
+        }
     }
 
     return true;

@@ -1,5 +1,6 @@
 #include "client.h"
 #include "../../common/mcp_base.h"
+#include "../../common/mcp_log.h"
 
 #include "../../../galay-http/builder/http_builder.h"
 #include "../../../galay-kernel/core/runtime.h"
@@ -364,11 +365,32 @@ kernel::Task<void> McpHttpClient::request(std::string method,
         auto received = co_await response;
         if (!received) {
             m_session.reset();
+            if (auto old_socket = m_client.release_socket()) {
+                auto closed = co_await old_socket->close();
+                if (!closed &&
+                    closed.error().code() != kernel::kNotReady &&
+                    closed.error().code() != kernel::kClosed) {
+                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
+                                  closed.error().message());
+                }
+            }
             result = std::unexpected(McpError::connection_error(std::string(received.error().message())));
             co_return;
         }
         if (!received.value()) continue;
         auto value = std::move(received.value().value());
+        if (value.header().is_connection_close() || !value.header().is_keep_alive()) {
+            m_session.reset();
+            if (auto old_socket = m_client.release_socket()) {
+                auto closed = co_await old_socket->close();
+                if (!closed &&
+                    closed.error().code() != kernel::kNotReady &&
+                    closed.error().code() != kernel::kClosed) {
+                    MCP_LOG_DEBUG("[v2_http_client]", "socket close failed error={}",
+                                  closed.error().message());
+                }
+            }
+        }
         if (value.header().code() != http::HttpStatusCode::OK_200) {
             auto rpcError = parse_rpc_result(value.get_body_str(), id);
             if (!rpcError) {

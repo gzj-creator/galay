@@ -14,6 +14,7 @@
 
 #include "awaitable.h"
 #include "../async/async_aio.h"
+#include "../common/log_macro.h"
 
 #include <sys/eventfd.h>
 #include <sys/inotify.h>
@@ -764,8 +765,15 @@ int EpollReactor::process_sequence(IOEventType type, IOController* controller) {
 }
 
 void EpollReactor::sync_events(IOController* controller) {
-    if (controller != nullptr && (static_cast<uint32_t>(controller->m_type) & SEQUENCE) != 0) {
-        (void)detail::sync_sequence_interest_mask(controller);
+    if (controller != nullptr) {
+        if ((static_cast<uint32_t>(controller->m_type) & SEQUENCE) != 0) {
+            if (detail::sync_sequence_interest_mask(controller) == 0) {
+                controller->m_type = static_cast<IOEventType>(
+                    static_cast<uint32_t>(controller->m_type) & ~static_cast<uint32_t>(SEQUENCE));
+            }
+        } else {
+            controller->m_sequence_interest_mask = 0;
+        }
     }
     const uint32_t events = build_events(controller);
     if (apply_events(controller, events) < 0) {
@@ -823,10 +831,20 @@ void EpollReactor::process_event(struct epoll_event& ev) {
 
     const uint32_t t = static_cast<uint32_t>(controller->m_type);
     bool events_synced = false;
+    const auto flush_after_completion = [this]() {
+        const int flush_ret = flush_pending_changes();
+        if (flush_ret < 0) {
+            const int err = -flush_ret;
+            if (err != ENOENT && err != EBADF) {
+                GALAY_KERNEL_LOG_WARN("[epoll] [flush]",
+                                      "flush_pending_changes failed errno={}", err);
+            }
+        }
+    };
     const auto complete_one_shot = [this, controller, &events_synced](auto* awaitable,
-                                                      IOEventType event_type) -> bool {
+                                                      IOEventType event_type) {
         if (awaitable == nullptr || !awaitable->handle_complete(controller->m_handle)) {
-            return false;
+            return;
         }
 
         Waker waker = std::move(awaitable->m_waker);
@@ -836,7 +854,6 @@ void EpollReactor::process_event(struct epoll_event& ev) {
         sync_events(controller);
         events_synced = true;
         waker.wake_up();
-        return true;
     };
 
     if (ev.events & EPOLLIN) {
@@ -852,11 +869,11 @@ void EpollReactor::process_event(struct epoll_event& ev) {
             }
             return; // 恢复可能内联销毁 controller。
         } else if (t & RECV) {
-            (void)complete_one_shot(controller->get_awaitable<RecvAwaitable>(), RECV);
+            complete_one_shot(controller->get_awaitable<RecvAwaitable>(), RECV);
         } else if (t & READV) {
-            (void)complete_one_shot(controller->get_awaitable<ReadvAwaitable>(), READV);
+            complete_one_shot(controller->get_awaitable<ReadvAwaitable>(), READV);
         } else if (t & RECVFROM) {
-            (void)complete_one_shot(controller->get_awaitable<RecvFromAwaitable>(), RECVFROM);
+            complete_one_shot(controller->get_awaitable<RecvFromAwaitable>(), RECVFROM);
         } else if (t & FILEREAD) {
             auto* aio_awaitable =
                 static_cast<galay::async::AioCommitAwaitable*>(controller->m_awaitable[IOController::READ]);
@@ -907,7 +924,7 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                 }
                 controller->remove_awaitable(FILEREAD);
                 sync_events(controller);
-                (void)flush_pending_changes();
+                flush_after_completion();
                 aio_awaitable->m_waker.wake_up();
                 return;
             }
@@ -971,7 +988,7 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                 awaitable->cancel_bound_timeout_timer();
                 controller->remove_awaitable(FILEWATCH);
                 sync_events(controller);
-                (void)flush_pending_changes();
+                flush_after_completion();
                 awaitable->m_waker.wake_up();
                 return;
             }
@@ -990,17 +1007,17 @@ void EpollReactor::process_event(struct epoll_event& ev) {
     const uint32_t after_read_type = static_cast<uint32_t>(controller->m_type);
     if (ev.events & EPOLLOUT) {
         if (after_read_type & CONNECT) {
-            (void)complete_one_shot(controller->get_awaitable<ConnectAwaitable>(), CONNECT);
+            complete_one_shot(controller->get_awaitable<ConnectAwaitable>(), CONNECT);
         } else if (after_read_type & SEND) {
-            (void)complete_one_shot(controller->get_awaitable<SendAwaitable>(), SEND);
+            complete_one_shot(controller->get_awaitable<SendAwaitable>(), SEND);
         } else if (after_read_type & WRITEV) {
-            (void)complete_one_shot(controller->get_awaitable<WritevAwaitable>(), WRITEV);
+            complete_one_shot(controller->get_awaitable<WritevAwaitable>(), WRITEV);
         } else if (after_read_type & SENDTO) {
-            (void)complete_one_shot(controller->get_awaitable<SendToAwaitable>(), SENDTO);
+            complete_one_shot(controller->get_awaitable<SendToAwaitable>(), SENDTO);
         } else if (after_read_type & FILEWRITE) {
-            (void)complete_one_shot(controller->get_awaitable<FileWriteAwaitable>(), FILEWRITE);
+            complete_one_shot(controller->get_awaitable<FileWriteAwaitable>(), FILEWRITE);
         } else if (after_read_type & SENDFILE) {
-            (void)complete_one_shot(controller->get_awaitable<SendFileAwaitable>(), SENDFILE);
+            complete_one_shot(controller->get_awaitable<SendFileAwaitable>(), SENDFILE);
         }
     }
 
@@ -1014,7 +1031,7 @@ void EpollReactor::process_event(struct epoll_event& ev) {
     }
 
     if (static_cast<uint32_t>(controller->m_type) & SEQUENCE) {
-        const auto dispatch_owner = [this, controller](SequenceAwaitableBase* owner) -> bool {
+        const auto dispatch_owner = [this, controller, &flush_after_completion](SequenceAwaitableBase* owner) -> bool {
             if (owner == nullptr) {
                 return false;
             }
@@ -1022,9 +1039,8 @@ void EpollReactor::process_event(struct epoll_event& ev) {
             const auto progress = owner->on_active_event(controller->m_handle);
             if (progress == SequenceProgress::kCompleted) {
                 owner->on_completed();
-                (void)detail::sync_sequence_interest_mask(controller);
                 sync_events(controller);
-                (void)flush_pending_changes();
+                flush_after_completion();
                 owner->m_waker.wake_up();
                 return true;
             }
@@ -1032,9 +1048,8 @@ void EpollReactor::process_event(struct epoll_event& ev) {
             const int ret = add_sequence(controller);
             if (ret == kImmediateReady) {
                 owner->on_completed();
-                (void)detail::sync_sequence_interest_mask(controller);
                 sync_events(controller);
-                (void)flush_pending_changes();
+                flush_after_completion();
                 owner->m_waker.wake_up();
                 return true;
             } else if (ret < 0) {
@@ -1043,9 +1058,8 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                     : static_cast<uint32_t>(errno);
                 detail::store_backend_error(m_last_error_code, kNotReady, sys);
                 owner->on_completed();
-                (void)detail::sync_sequence_interest_mask(controller);
                 sync_events(controller);
-                (void)flush_pending_changes();
+                flush_after_completion();
                 owner->m_waker.wake_up();
                 return true;
             }

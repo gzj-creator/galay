@@ -84,6 +84,7 @@ Connection& Connection::operator=(Connection&& other) noexcept
         m_socket_fd = other.m_socket_fd;
         m_connected = other.m_connected;
         m_recv_ring = std::move(other.m_recv_ring);
+        m_decode_buffer = std::move(other.m_decode_buffer);
 
         other.m_socket_fd = -1;
         other.m_connected = false;

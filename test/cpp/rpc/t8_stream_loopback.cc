@@ -56,7 +56,10 @@ public:
             }
 
             if (msg.message_type() == RpcMessageType::STREAM_END) {
-                (void)co_await stream.send_end();
+                auto end_res = co_await stream.send_end();
+                if (!end_res.has_value()) {
+                    co_return;
+                }
                 co_return;
             }
 
@@ -64,7 +67,10 @@ public:
                 co_return;
             }
 
-            (void)co_await stream.send_cancel();
+            auto cancel_res = co_await stream.send_cancel();
+            if (!cancel_res.has_value()) {
+                co_return;
+            }
             co_return;
         }
     }
@@ -348,7 +354,12 @@ int main()
             co_return;
         }
         auto unary_res = co_await unary_client.call("StreamLoopbackService", "ping", "unified-ok");
-        (void)co_await unary_client.close();
+        auto close_res = co_await unary_client.close();
+        if (!close_res.has_value() || !close_res->has_value()) {
+            fail(unified_state, "unified unary client close failed");
+            unified_state.done = true;
+            co_return;
+        }
         if (!unary_res.has_value() || !unary_res.value().has_value() ||
             !unary_res.value().value().has_value()) {
             fail(unified_state, "unified unary call failed on single-port RpcServer");

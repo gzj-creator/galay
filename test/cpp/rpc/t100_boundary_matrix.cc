@@ -75,26 +75,23 @@ int main()
     }
 
     RpcCallOptions lifetime_options;
-    auto client_task = stream_client.call(std::string("LifetimeService"),
-                                          std::string("Echo"),
-                                          std::string("payload"),
-                                          lifetime_options);
-    (void)client_task;
+    [[maybe_unused]] auto client_task = stream_client.call(std::string("LifetimeService"),
+                                                           std::string("Echo"),
+                                                           std::string("payload"),
+                                                           lifetime_options);
     const char borrowed_payload[] = "borrowed";
-    auto client_buffer_task = stream_client.call(std::string("LifetimeService"),
-                                                 std::string("Echo"),
-                                                 borrowed_payload,
-                                                 sizeof(borrowed_payload) - 1,
-                                                 RpcCallOptions{});
-    (void)client_buffer_task;
+    [[maybe_unused]] auto client_buffer_task = stream_client.call(std::string("LifetimeService"),
+                                                                  std::string("Echo"),
+                                                                  borrowed_payload,
+                                                                  sizeof(borrowed_payload) - 1,
+                                                                  RpcCallOptions{});
 
     RpcStaticDiscovery lifetime_discovery;
     RpcManagedClient managed_client(lifetime_discovery);
-    auto managed_task = managed_client.call(std::string("LifetimeService"),
-                                            std::string("Echo"),
-                                            std::string("payload"),
-                                            RpcCallOptions{});
-    (void)managed_task;
+    [[maybe_unused]] auto managed_task = managed_client.call(std::string("LifetimeService"),
+                                                             std::string("Echo"),
+                                                             std::string("payload"),
+                                                             RpcCallOptions{});
 
     auto truncated = max_wire;
     truncated.resize(truncated.size() - 1);

@@ -84,7 +84,7 @@ struct TcpFlow {
 
 /// @brief 协议核心使用的主机序段字段；window 是未缩放的线路窗口值。
 struct TcpSegment {
-    TcpFlow flow;
+    TcpFlow flow{};
     uint32_t sequence = 0;
     uint32_t acknowledgement = 0;
     uint16_t window = 0;

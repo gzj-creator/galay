@@ -53,15 +53,16 @@ class CongestionControl {
 public:
     /// @brief 以协商的 MSS 与算法为新连接设定初始拥塞窗口（RFC 6928 IW10）。
     void reset(uint16_t mss, CongestionAlgorithm algorithm = CongestionAlgorithm::kNewReno) noexcept {
-        m_mss = mss;
+        m_mss = std::max<uint16_t>(mss, 1u);
         m_algorithm = algorithm;
-        m_window = std::min<uint32_t>(10u * mss, std::max<uint32_t>(2u * mss, 14600u));
+        m_window = std::min<uint32_t>(10u * m_mss, std::max<uint32_t>(2u * m_mss, 14600u));
         m_threshold = kMaxWindow;
         m_recover = 0;
         m_ack_credit = 0;
         m_cubic_wmax = 0;
         m_cubic_last_max = 0;
         m_cubic_w_est = m_window;
+        m_cubic_w_est_credit = 0;
         m_cubic_epoch_ms = 0;
         m_cubic_k_ms = 0;
         m_cubic_min_rtt_ms = 0;
@@ -71,6 +72,7 @@ public:
 
     uint32_t window() const noexcept { return m_window; }
     uint32_t threshold() const noexcept { return m_threshold; }
+    uint32_t cubic_w_est() const noexcept { return m_cubic_w_est; }
     bool in_recovery() const noexcept { return m_recovering; }
     CongestionAlgorithm algorithm() const noexcept { return m_algorithm; }
     void reset_duplicates() noexcept { m_duplicates = 0; }
@@ -182,6 +184,7 @@ private:
                 static_cast<uint32_t>((static_cast<uint64_t>(base) * kCubicBetaScale) >> kScaleShift);
             m_threshold = std::max<uint32_t>(reduced, 2u * m_mss);
             m_cubic_w_est = m_threshold;
+            m_cubic_w_est_credit = 0;
             m_cubic_epoch_ms = 0;
             return;
         }
@@ -192,6 +195,7 @@ private:
         if (m_cubic_epoch_ms == 0) {
             m_cubic_epoch_ms = now_ms == 0 ? 1u : now_ms;
             m_cubic_w_est = m_window;
+            m_cubic_w_est_credit = 0;
             if (m_cubic_wmax <= m_window) {
                 m_cubic_wmax = m_window;
                 m_cubic_k_ms = 0;
@@ -203,11 +207,17 @@ private:
             }
         }
 
-        // TCP-friendly window estimate W_est (RFC 9438 §4.3)
-        const uint64_t est_inc =
-            (static_cast<uint64_t>(bytes) * kCubicAlphaScale * m_mss) /
-            (std::max<uint64_t>(m_window, m_mss) << kScaleShift);
-        m_cubic_w_est = std::min<uint32_t>(kMaxWindow, m_cubic_w_est + static_cast<uint32_t>(est_inc));
+        // TCP-friendly window estimate W_est (RFC 9438 §4.3): accumulate credit against (cwnd << kScaleShift)
+        // so single-MSS ACKs at multi-MiB cwnd never truncate integer division to zero.
+        m_cubic_w_est_credit += static_cast<uint64_t>(bytes) * kCubicAlphaScale;
+        const uint64_t est_denom = std::max<uint64_t>(m_window, m_mss) << kScaleShift;
+        if (m_cubic_w_est_credit >= est_denom) {
+            const uint64_t est_segs = m_cubic_w_est_credit / est_denom;
+            m_cubic_w_est_credit %= est_denom;
+            const uint64_t est_inc = est_segs * m_mss;
+            m_cubic_w_est = static_cast<uint32_t>(
+                std::min<uint64_t>(kMaxWindow, static_cast<uint64_t>(m_cubic_w_est) + est_inc));
+        }
 
         const uint64_t effective_now = now_ms == 0 ? m_cubic_epoch_ms : now_ms;
         const uint64_t elapsed_ms = effective_now > m_cubic_epoch_ms ? (effective_now - m_cubic_epoch_ms) : 0u;
@@ -221,7 +231,7 @@ private:
         const uint64_t delta_segs =
             static_cast<uint64_t>((dt_cubed * kCubicCScale) / (1024ULL * 1000000000ULL));
 #else
-        const uint64_t dt_10ms = dt_ms / 10u;
+        const uint64_t dt_10ms = std::min<uint64_t>(dt_ms / 10u, 35000ULL);
         const uint64_t delta_segs = (dt_10ms * dt_10ms * dt_10ms * kCubicCScale) / (1024ULL * 1000000ULL);
 #endif
         const uint64_t delta_bytes = std::min<uint64_t>(delta_segs * m_mss, kMaxWindow);
@@ -247,12 +257,8 @@ private:
                 m_window = static_cast<uint32_t>(std::min<uint64_t>(kMaxWindow, m_window + steps * m_mss));
             }
         } else {
-            // Concave hold near W_max: slow probing (1 MSS per 100*cwnd).
-            const uint64_t hold_threshold = static_cast<uint64_t>(m_window) * 100u;
-            if (m_ack_credit >= hold_threshold) {
-                m_ack_credit -= hold_threshold;
-                m_window = std::min<uint32_t>(kMaxWindow, m_window + m_mss);
-            }
+            // Cap plateau credit to 1 cwnd so hoarded plateau credit cannot burst when crossing K.
+            m_ack_credit = std::min<uint64_t>(m_ack_credit, m_window);
         }
     }
 
@@ -265,6 +271,7 @@ private:
     uint32_t m_cubic_wmax = 0;
     uint32_t m_cubic_last_max = 0;
     uint32_t m_cubic_w_est = 5360;
+    uint64_t m_cubic_w_est_credit = 0;
     uint64_t m_cubic_epoch_ms = 0;
     uint64_t m_cubic_k_ms = 0;
     uint32_t m_cubic_min_rtt_ms = 0;

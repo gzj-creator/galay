@@ -603,6 +603,21 @@ private:
      * @param waiter 等待节点
      * @return 节点已在队列中或成功入队时返回 true，入队失败时返回 false
      */
+    void enqueue_waiter_nonnull(WaiterQueue& waiters,
+                                std::atomic<size_t>& waiterCount,
+                                Waiter& waiter) noexcept
+    {
+        bool expected = false;
+        if (!waiter.queued.compare_exchange_strong(expected,
+                                                   true,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            return;
+        }
+        waiterCount.fetch_add(1, std::memory_order_seq_cst);
+        waiters.enqueue_nonnull(waiter);
+    }
+
     bool enqueue_waiter(WaiterQueue& waiters,
                         std::atomic<size_t>& waiterCount,
                         const WaiterPtr& waiter) noexcept
@@ -610,20 +625,8 @@ private:
         if (!waiter) {
             return false;
         }
-        bool expected = false;
-        if (!waiter->queued.compare_exchange_strong(expected,
-                                                    true,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
-            return true;
-        }
-        waiterCount.fetch_add(1, std::memory_order_seq_cst);
-        if (waiters.enqueue(waiter)) {
-            return true;
-        }
-        waiterCount.fetch_sub(1, std::memory_order_acq_rel);
-        waiter->queued.store(false, std::memory_order_release);
-        return false;
+        enqueue_waiter_nonnull(waiters, waiterCount, *waiter);
+        return true;
     }
 
     /**
@@ -836,8 +839,8 @@ private:
             const auto start = timeoutTimer->try_begin_operation();
             if (start == TimeoutTimer::OperationStart::kBusy) {
                 if (waiter->state.load(std::memory_order_acquire) ==
-                        channel_detail::ChannelWaiterState::kWaiting &&
-                    enqueue_waiter(m_sendWaiters, m_sendWaiterCount, waiter)) {
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    enqueue_waiter_nonnull(m_sendWaiters, m_sendWaiterCount, *waiter);
                     return BoundedWaiterProgress::kWaiting;
                 }
                 return BoundedWaiterProgress::kSkipped;
@@ -917,15 +920,7 @@ private:
             return BoundedWaiterProgress::kCompleted;
         }
 
-        if (!enqueue_waiter(m_sendWaiters, m_sendWaiterCount, waiter)) {
-            const bool committed =
-                !timeoutOperationStarted || timeoutTimer->commit_operation();
-            waiter->state.store(committed ? channel_detail::ChannelWaiterState::kFailed
-                                          : channel_detail::ChannelWaiterState::kCancelled,
-                                std::memory_order_release);
-            append_deferred_wake(wakeHead, wakeTail, waiter, false);
-            return BoundedWaiterProgress::kCompleted;
-        }
+        enqueue_waiter_nonnull(m_sendWaiters, m_sendWaiterCount, *waiter);
         waiter->state.store(channel_detail::ChannelWaiterState::kWaiting, std::memory_order_release);
 
         if (!timeoutOperationStarted) {
@@ -972,8 +967,8 @@ private:
             const auto start = timeoutTimer->try_begin_operation();
             if (start == TimeoutTimer::OperationStart::kBusy) {
                 if (waiter->state.load(std::memory_order_acquire) ==
-                        channel_detail::ChannelWaiterState::kWaiting &&
-                    enqueue_waiter(m_recvWaiters, m_recvWaiterCount, waiter)) {
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    enqueue_waiter_nonnull(m_recvWaiters, m_recvWaiterCount, *waiter);
                     return BoundedWaiterProgress::kWaiting;
                 }
                 return BoundedWaiterProgress::kSkipped;
@@ -1036,15 +1031,7 @@ private:
             return BoundedWaiterProgress::kCompleted;
         }
 
-        if (!enqueue_waiter(m_recvWaiters, m_recvWaiterCount, waiter)) {
-            const bool committed =
-                !timeoutOperationStarted || timeoutTimer->commit_operation();
-            waiter->state.store(committed ? channel_detail::ChannelWaiterState::kFailed
-                                          : channel_detail::ChannelWaiterState::kCancelled,
-                                std::memory_order_release);
-            append_deferred_wake(wakeHead, wakeTail, waiter, false);
-            return BoundedWaiterProgress::kCompleted;
-        }
+        enqueue_waiter_nonnull(m_recvWaiters, m_recvWaiterCount, *waiter);
         waiter->state.store(channel_detail::ChannelWaiterState::kWaiting, std::memory_order_release);
 
         if (!timeoutOperationStarted) {
@@ -1166,11 +1153,11 @@ private:
         std::atomic<size_t> m_recvWaiterCount{0};
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<size_t> m_sendWaiterCount{0};
-    const size_t m_capacity;
+    alignas(::galay::utils::kCacheLineSize) const size_t m_capacity;
     const size_t m_mask;
     std::vector<Slot> m_slots;
-    WaiterQueue m_recvWaiters;
-    WaiterQueue m_sendWaiters;
+    alignas(::galay::utils::kCacheLineSize) WaiterQueue m_recvWaiters;
+    alignas(::galay::utils::kCacheLineSize) WaiterQueue m_sendWaiters;
 };
 
 
@@ -1250,12 +1237,9 @@ inline bool BoundedSendAwaitable<T>::await_suspend(
         m_waiter = m_inlineWaiter.emplace(Waker(handle));
     }
     m_waiter->value.emplace(std::move(m_value));
-    if (!channel->enqueue_waiter(channel->m_sendWaiters,
-                                 channel->m_sendWaiterCount,
-                                 m_waiter)) {
-        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
-        return false;
-    }
+    channel->enqueue_waiter_nonnull(channel->m_sendWaiters,
+                                    channel->m_sendWaiterCount,
+                                    *m_waiter);
     channel->synchronize_send_waiter_path();
     if (channel->m_sendWaiterCount.load(std::memory_order_seq_cst) != 0) {
         channel->request_pump(BoundedChannel<T>::kSendWork);
@@ -1358,12 +1342,9 @@ inline bool BoundedRecvAwaitable<T>::await_suspend(
     } else {
         m_waiter = m_inlineWaiter.emplace(Waker(handle));
     }
-    if (!channel->enqueue_waiter(channel->m_recvWaiters,
-                                 channel->m_recvWaiterCount,
-                                 m_waiter)) {
-        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
-        return false;
-    }
+    channel->enqueue_waiter_nonnull(channel->m_recvWaiters,
+                                    channel->m_recvWaiterCount,
+                                    *m_waiter);
     channel->synchronize_recv_waiter_path();
     if (channel->m_recvWaiterCount.load(std::memory_order_seq_cst) != 0) {
         channel->request_pump(BoundedChannel<T>::kRecvWork);
@@ -1472,12 +1453,9 @@ inline bool BoundedRecvBatchAwaitable<T>::await_suspend(
     } else {
         m_waiter = m_inlineWaiter.emplace(Waker(handle));
     }
-    if (!channel->enqueue_waiter(channel->m_recvWaiters,
-                                 channel->m_recvWaiterCount,
-                                 m_waiter)) {
-        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
-        return false;
-    }
+    channel->enqueue_waiter_nonnull(channel->m_recvWaiters,
+                                    channel->m_recvWaiterCount,
+                                    *m_waiter);
     channel->synchronize_recv_waiter_path();
     if (channel->m_recvWaiterCount.load(std::memory_order_seq_cst) != 0) {
         channel->request_pump(BoundedChannel<T>::kRecvWork);

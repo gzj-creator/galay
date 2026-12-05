@@ -187,8 +187,9 @@ int main()
                                 "MCP-Protocol-Version: 2026-07-28\r\n"
                                 "Mcp-Method: server/discover\r\n");
     if (!require(valid.find("200 OK") != std::string::npos &&
+                     valid.find("Connection: close\r\n") != std::string::npos &&
                      body(valid).find("supportedVersions") != std::string::npos,
-                 "valid v2 HTTP discover request failed")) {
+                 "valid v2 HTTP discover request failed or did not echo Connection: close")) {
         server.stop(); serverThread.join(); return 1;
     }
 
@@ -345,7 +346,9 @@ int main()
 
         if (!require(enteredFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
                      "v2 hold tool did not enter handler")) {
-            (void)releaseGate.notify(true);
+            if (!releaseGate.notify(true)) {
+                std::cerr << "failed to notify releaseGate on timeout\n";
+            }
             holdClient.join();
             capServer.stop(); capThread.join();
             server.stop(); serverThread.join(); return 1;
@@ -356,7 +359,7 @@ int main()
             "MCP-Protocol-Version: 2026-07-28\r\n"
             "Mcp-Method: server/discover\r\n");
 
-        (void)releaseGate.notify(true);
+        const bool gateReleased = releaseGate.notify(true);
         holdClient.join();
 
         const auto recovered = exchange(capPort, discover,
@@ -372,7 +375,8 @@ int main()
                      "v2 HTTP server must reject excess in-flight requests with HTTP 503")) {
             server.stop(); serverThread.join(); return 1;
         }
-        if (!require(holdResponse.find("200 OK") != std::string::npos &&
+        if (!require(gateReleased &&
+                         holdResponse.find("200 OK") != std::string::npos &&
                          holdResponse.find("released") != std::string::npos,
                      "v2 held request did not complete after gate release")) {
             server.stop(); serverThread.join(); return 1;

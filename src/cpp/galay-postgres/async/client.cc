@@ -122,9 +122,21 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
 }
 
 template<RingBufferBackendStrategy Strategy>
+bool AsyncPostgresClient<Strategy>::is_closed() const noexcept
+{
+    return m_is_closed || is_tls_peer_closed();
+}
+
+template<RingBufferBackendStrategy Strategy>
 bool AsyncPostgresClient<Strategy>::is_tls_active() const noexcept
 {
     return m_tls != nullptr && m_tls->active;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncPostgresClient<Strategy>::is_tls_peer_closed() const noexcept
+{
+    return m_tls != nullptr && m_tls->peer_closed;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -135,7 +147,7 @@ void AsyncPostgresClient<Strategy>::clear_tls() noexcept
 
 template<RingBufferBackendStrategy Strategy>
 std::expected<void, PostgresError>
-AsyncPostgresClient<Strategy>::init_tls(const PostgresConfig& config)
+AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& config)
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     auto state = std::make_unique<TlsState>();
@@ -201,7 +213,7 @@ AsyncPostgresClient<Strategy>::init_tls(const PostgresConfig& config)
             }
         }
     } else if (!config.ssl_server_name.empty()) {
-        if (auto sni = state->engine.set_hostname(config.ssl_server_name); !sni) {
+        if (auto sni = state->engine.set_sni_hostname(config.ssl_server_name); !sni) {
             return std::unexpected(PostgresError(
                 PostgresErrorType::kConnection,
                 "Failed to set PostgreSQL TLS SNI: " + sni.error().message()));
@@ -211,7 +223,6 @@ AsyncPostgresClient<Strategy>::init_tls(const PostgresConfig& config)
     m_tls = std::move(state);
     return {};
 #else
-    (void)config;
     return std::unexpected(PostgresError(
         PostgresErrorType::kConnection,
         "PostgreSQL TLS requested but galay-ssl is not enabled in this build"));
@@ -222,6 +233,9 @@ template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::ConnectAwaitable
 AsyncPostgresClient<Strategy>::connect(PostgresConfig config)
 {
+    if (m_socket.handle() == GHandle::invalid()) {
+        m_socket = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
+    }
     return ConnectAwaitable(*this, std::move(config));
 }
 
@@ -364,6 +378,9 @@ void AsyncPostgresClient<Strategy>::cache_prepared_fields(
     std::string_view name,
     std::span<const PostgresField> fields)
 {
+    if (name.empty()) {
+        return;
+    }
     std::vector<PostgresField> copy;
     copy.reserve(fields.size());
     for (const auto& field : fields) {
@@ -379,6 +396,9 @@ void AsyncPostgresClient<Strategy>::cache_prepared_fields(
 template<RingBufferBackendStrategy Strategy>
 void AsyncPostgresClient<Strategy>::erase_prepared_fields(std::string_view name) noexcept
 {
+    if (name.empty()) {
+        return;
+    }
     if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
         m_prepared_fields.erase(it);
     }
@@ -388,6 +408,9 @@ template<RingBufferBackendStrategy Strategy>
 const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_fields(
     std::string_view name) const noexcept
 {
+    if (name.empty()) {
+        return nullptr;
+    }
     const auto it = m_prepared_fields.find(name);
     return it == m_prepared_fields.end() ? nullptr : &it->second;
 }
@@ -425,10 +448,13 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
     }
 
     std::optional<PostgresError> first_error;
-    std::string terminate = m_encoder.encode_terminate();
-    if (auto enc = details::detail::encrypt_outbound(*this, terminate); !enc) {
-        first_error.emplace(std::move(enc.error()));
-        terminate.clear();
+    std::string terminate;
+    if (!is_tls_peer_closed()) {
+        terminate = m_encoder.encode_terminate();
+        if (auto enc = details::detail::encrypt_outbound(*this, terminate); !enc) {
+            first_error.emplace(std::move(enc.error()));
+            terminate.clear();
+        }
     }
     size_t sent = 0;
     while (sent < terminate.size()) {

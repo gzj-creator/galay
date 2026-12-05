@@ -528,7 +528,8 @@ namespace galay::http {
             size_t len,
             size_t max_body_size,
             HttpMethod request_method,
-            HttpResponse& out);
+            HttpResponse& out,
+            size_t max_header_size);
 
         /**
          * @brief 获取 HTTP 版本的可变引用

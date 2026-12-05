@@ -37,16 +37,16 @@ private:
 
 /// @brief 写入 UDP 头所需的主机序源端口和目的端口。
 struct UdpSpec {
-    uint16_t source_port;
-    uint16_t destination_port;
+    uint16_t source_port = 0;
+    uint16_t destination_port = 0;
 };
 
-/** @brief 解析完整 IPv4 UDP 数据报，长度字段须与 datagram 的大小一致。
- *  @param datagram 不含 IPv4 头和二层填充的 UDP 头及载荷。
+/** @brief 解析 IPv4 UDP 数据报，允许存在 RFC 1122 §4.1.3.6 规定的 IP 层尾部填充字节。
+ *  @param datagram 不含 IPv4 头与二层尾部填充的传输层切片（至少覆盖 UDP 长度字段指定的范围）。
  *  @param source_address 用于伪首部校验的 IPv4 源地址。
  *  @param destination_address 用于伪首部校验的 IPv4 目的地址。
  *  @param skip_checksum 为 true 时跳过软件校验；IPv4 UDP 校验和为零时也不校验。
- *  @return 成功返回借用 datagram 的视图；失败返回长度或校验错误。
+ *  @return 成功返回按 UDP 长度字段裁剪后的视图；失败返回长度或校验错误。
  */
 std::expected<UdpView, net::ParseError>
 parse_udp(std::span<const std::byte> datagram, std::span<const uint8_t, 4> source_address,

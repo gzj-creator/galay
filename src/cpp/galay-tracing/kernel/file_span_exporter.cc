@@ -170,8 +170,7 @@ bool FileSpanExporter::force_flush(std::chrono::milliseconds) {
     return static_cast<bool>(m_out);
 }
 
-bool FileSpanExporter::shutdown(std::chrono::milliseconds timeout) {
-    static_cast<void>(timeout);
+bool FileSpanExporter::shutdown([[maybe_unused]] std::chrono::milliseconds timeout) {
     std::lock_guard lock(m_mutex);
     m_out.flush();
     m_out.close();

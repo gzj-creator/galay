@@ -108,7 +108,8 @@ void ArpResolver::flush_pending_for(QueueContext& context, net::Ipv4Address ip, 
     for (size_t index = 0; index < m_pending.size(); ++index) {
         auto& pending = m_pending[index];
         if (pending.address == ip) {
-            if (!context.tx_is_full() && send_resolved(context, mac, std::move(pending.packet))) {
+            if (!any_remaining_for_ip && !context.tx_is_full() &&
+                send_resolved(context, mac, std::move(pending.packet))) {
                 continue;
             }
             any_remaining_for_ip = true;
@@ -145,7 +146,9 @@ bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddr
 }
 
 void ArpResolver::confirm_reachable(net::Ipv4Address destination, uint64_t now) noexcept {
-    static_cast<void>(m_table.confirm_reachable(resolve_next_hop(destination), now));
+    if (m_table.confirm_reachable(resolve_next_hop(destination), now)) {
+        ++m_reachable_confirmations;
+    }
 }
 
 std::expected<void, DpdkError>
@@ -175,8 +178,9 @@ arp::ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, net::Ipv
     const net::Ipv4Address next_hop = resolve_next_hop(destination);
     const auto status = m_table.lookup_status(next_hop, context.now_tsc());
     if (status.mac && status.should_refresh && !context.tx_is_full()) {
-        // 后台单播预刷新失败不影响当前数据包发送，到期前仍会再次尝试。
-        static_cast<void>(solicit(context, next_hop, status.mac));
+        if (!solicit(context, next_hop, status.mac)) {
+            ++m_refresh_drops;
+        }
     }
     return status;
 }
@@ -192,9 +196,21 @@ std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, net:
     }
     const auto resolved = m_table.lookup_status(next_hop, context.now_tsc());
     if (resolved.mac) {
+        if (!m_pending.empty()) {
+            flush_pending_for(context, next_hop, *resolved.mac);
+            if (std::ranges::any_of(m_pending,
+                                    [next_hop](const Pending& entry) { return entry.address == next_hop; })) {
+                if (m_pending.size() == kMaxPending) {
+                    return std::unexpected(DpdkError{DpdkErrorCode::kArpPendingFull, ENOBUFS});
+                }
+                m_pending.push_back(Pending{next_hop, std::move(packet), context.now_tsc()});
+                return {};
+            }
+        }
         if (resolved.should_refresh && context.tx_free_slots() >= 2) {
-            // 后台单播预刷新失败不影响数据帧发送。
-            static_cast<void>(solicit(context, next_hop, resolved.mac));
+            if (!solicit(context, next_hop, resolved.mac)) {
+                ++m_refresh_drops;
+            }
         }
         return send_resolved(context, *resolved.mac, std::move(packet));
     }

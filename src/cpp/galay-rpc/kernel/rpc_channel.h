@@ -506,6 +506,11 @@ public:
      * @note 创建非阻塞socket和ring buffer；不会阻塞OS线程。
      */
     Task<std::expected<void, IOError>> connect(const std::string& host, uint16_t port) {
+        auto* connect_scheduler = co_await detail::CurrentSchedulerAwaitable{};
+        if (connect_scheduler == nullptr) {
+            connect_scheduler = galay::kernel::detail::current_scheduler();
+        }
+        m_io_scheduler.store(nullptr, std::memory_order_release);
         m_socket = std::make_unique<SocketType>(IPType::IPV4);
         m_ring_buffer = std::make_unique<RingBuffer<Strategy, std::dynamic_extent>>(m_ring_buffer_size);
         auto nonblock_result = m_socket->option().handle_non_block();
@@ -529,6 +534,7 @@ public:
             m_ring_buffer.reset();
             co_return std::unexpected(connect_result.error());
         }
+        m_io_scheduler.store(connect_scheduler, std::memory_order_release);
         co_return std::expected<void, IOError>{};
     }
 
@@ -588,17 +594,27 @@ public:
         }
 
         if (!m_loops_ready.load(std::memory_order_acquire)) {
-            auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            auto* scheduler = m_io_scheduler.load(std::memory_order_acquire);
+            if (scheduler == nullptr) {
+                scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            }
             if (scheduler == nullptr) {
                 co_return RpcCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
             }
             auto loops_started = co_await ensure_loops_started(scheduler);
             if (!loops_started.has_value() || !loops_started.value()) {
+                if (m_shutdown_requested.load(std::memory_order_acquire) ||
+                    m_writer_closed.load(std::memory_order_acquire)) {
+                    co_return RpcCallResult(std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+                }
                 co_return RpcCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
             }
-        } else if (m_shutdown_requested.load(std::memory_order_acquire)) {
+        }
+        if (m_shutdown_requested.load(std::memory_order_acquire) ||
+            m_writer_closed.load(std::memory_order_acquire)) {
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
@@ -628,6 +644,12 @@ public:
         if (!reserve_result.has_value()) {
             co_return RpcCallResult(std::unexpected(reserve_result.error()));
         }
+        if (m_shutdown_requested.load(std::memory_order_acquire) ||
+            m_writer_closed.load(std::memory_order_acquire)) {
+            m_outbound_backpressure.release(outbound.reserved_bytes);
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+        }
         auto pending = outbound.pending_hint;
         // 注册在调用协程中析构；pending 的最后一个引用可能在 reader/writer 线程释放。
         RpcCancellationRegistration cancellation_registration;
@@ -652,6 +674,13 @@ public:
             m_outbound_backpressure.release(reserved_bytes);
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected call")));
+        }
+        if (m_writer_closed.load(std::memory_order_seq_cst)) {
+            drain_outbound_after_writer_exit();
+            if (!pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kConnectionClosed, "RPC channel closed")));
+            }
         }
 
         auto deadline = options.effective_deadline(RpcClock::now());
@@ -707,17 +736,27 @@ public:
         }
 
         if (!m_loops_ready.load(std::memory_order_acquire)) {
-            auto* scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            auto* scheduler = m_io_scheduler.load(std::memory_order_acquire);
+            if (scheduler == nullptr) {
+                scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            }
             if (scheduler == nullptr) {
                 co_return RpcHeartbeatResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
             }
             auto loops_started = co_await ensure_loops_started(scheduler);
             if (!loops_started.has_value() || !loops_started.value()) {
+                if (m_shutdown_requested.load(std::memory_order_acquire) ||
+                    m_writer_closed.load(std::memory_order_acquire)) {
+                    co_return RpcHeartbeatResult(std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+                }
                 co_return RpcHeartbeatResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
             }
-        } else if (m_shutdown_requested.load(std::memory_order_acquire)) {
+        }
+        if (m_shutdown_requested.load(std::memory_order_acquire) ||
+            m_writer_closed.load(std::memory_order_acquire)) {
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
@@ -734,10 +773,24 @@ public:
         if (!reserve_result.has_value()) {
             co_return RpcHeartbeatResult(std::unexpected(reserve_result.error()));
         }
-        if (!m_outbound.send(std::move(outbound))) {
+        if (m_shutdown_requested.load(std::memory_order_acquire) ||
+            m_writer_closed.load(std::memory_order_acquire)) {
             m_outbound_backpressure.release(outbound.reserved_bytes);
             co_return RpcHeartbeatResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+        }
+        const size_t reserved_bytes = outbound.reserved_bytes;
+        if (!m_outbound.send(std::move(outbound))) {
+            m_outbound_backpressure.release(reserved_bytes);
+            co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected heartbeat")));
+        }
+        if (m_writer_closed.load(std::memory_order_seq_cst)) {
+            drain_outbound_after_writer_exit();
+            if (!pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                co_return RpcHeartbeatResult(std::unexpected(
+                    RpcError(RpcErrorCode::kConnectionClosed, "RPC channel closed")));
+            }
         }
 
         auto wait_result = co_await pending->waiter.wait();
@@ -836,6 +889,11 @@ public:
     /// @brief 底层socket和RingBuffer是否已创建，可用于拒绝未连接的上层会话创建。
     /// @return socket 与环形缓冲区均已创建时返回 true，否则返回 false
     bool ready() const { return m_socket != nullptr && m_ring_buffer != nullptr; }
+    /// @brief 一元通道后台读写循环是否已启动或已完成初始化
+    bool loops_started() const noexcept {
+        return m_loops_started.load(std::memory_order_acquire) ||
+               m_loops_ready.load(std::memory_order_acquire);
+    }
 
 private:
     struct OutboundCall {
@@ -856,17 +914,44 @@ private:
         return RPC_HEADER_SIZE + request.serialized_body_size();
     }
 
-    Task<bool> ensure_loops_started(Scheduler* scheduler) {
+    Task<bool> ensure_loops_started(Scheduler* fallback_scheduler) {
         if (m_shutdown_requested.load(std::memory_order_acquire)) {
             co_return false;
         }
-        bool expected = false;
-        if (!m_loops_started.compare_exchange_strong(expected, true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
+        if (m_loops_ready.load(std::memory_order_acquire)) {
+            co_return !m_shutdown_requested.load(std::memory_order_acquire);
+        }
+
+        auto lock_res = co_await m_loops_start_mutex.lock();
+        if (!lock_res.has_value()) {
+            co_return false;
+        }
+        struct UnlockGuard {
+            AsyncMutex* mutex;
+            ~UnlockGuard() {
+                if (mutex != nullptr) {
+                    mutex->unlock();
+                }
+            }
+        } guard{&m_loops_start_mutex};
+
+        if (m_shutdown_requested.load(std::memory_order_acquire)) {
+            co_return false;
+        }
+        if (m_loops_ready.load(std::memory_order_acquire)) {
             co_return true;
         }
 
+        Scheduler* scheduler = m_io_scheduler.load(std::memory_order_acquire);
+        if (scheduler == nullptr) {
+            scheduler = fallback_scheduler;
+        }
+        if (scheduler == nullptr) {
+            co_return false;
+        }
+        m_io_scheduler.store(scheduler, std::memory_order_release);
+
+        m_loops_started.store(true, std::memory_order_release);
         m_loops_drained_waiter = std::make_shared<AsyncWaiter<void>>();
         const size_t loops_before_start = m_active_loops.fetch_add(2, std::memory_order_acq_rel);
         if (loops_before_start > std::numeric_limits<size_t>::max() - 2) {
@@ -966,90 +1051,129 @@ private:
             rejects.clear();
             size_t batch_release_count = 0;
             size_t batch_release_bytes = 0;
-            bool should_shutdown = false;
+            bool should_shutdown = m_shutdown_requested.load(std::memory_order_acquire);
+            if (!should_shutdown) {
+                for (const auto& item : batch) {
+                    if (item.shutdown) {
+                        should_shutdown = true;
+                        break;
+                    }
+                }
+            }
 
             // writer_loop 和 reader_loop 始终调度在同一个单线程 IOScheduler 上，
             // 且此处无 co_await 挂起点，直接访问 m_state / m_pending_heartbeats 无需 AsyncMutex。
-            for (size_t i = 0; i < batch.size(); ++i) {
-                auto& outbound = batch[i];
-                if (outbound.shutdown) {
-                    should_shutdown = true;
-                    for (size_t j = i + 1; j < batch.size(); ++j) {
-                        if (!batch[j].shutdown && !batch[j].cleanup_pending) {
-                            ++batch_release_count;
-                            batch_release_bytes += batch[j].reserved_bytes;
-                        }
+            if (should_shutdown) {
+                const RpcError closed_err(RpcErrorCode::kConnectionClosed, "RPC channel closed");
+                for (auto& outbound : batch) {
+                    if (outbound.shutdown) {
+                        continue;
                     }
-                    break;
-                }
-                if (outbound.cleanup_pending) {
-                    if (outbound.cleanup_error.has_value()) {
-                        const bool failed = m_state.fail_pending(outbound.cleanup_request_id,
-                                                                 *outbound.cleanup_error);
-                        if (!failed) {
-                            RPC_LOG_DEBUG("[channel] [cleanup] [pending-missing]",
-                                          "request_id={}",
-                                          outbound.cleanup_request_id);
+                    if (outbound.cleanup_pending) {
+                        if (outbound.cleanup_error.has_value()) {
+                            if (!m_state.fail_pending(
+                                    outbound.cleanup_request_id, *outbound.cleanup_error)) {
+                                RPC_LOG_DEBUG("[channel] [cleanup] [pending-missing]",
+                                              "request_id={}",
+                                              outbound.cleanup_request_id);
+                            }
                         }
+                        continue;
                     }
-                    continue;
-                }
-                if (outbound.heartbeat) {
                     ++batch_release_count;
                     batch_release_bytes += outbound.reserved_bytes;
-                    const bool inserted = register_heartbeat_locked(outbound.heartbeat_id,
-                                                                    outbound.heartbeat_pending);
-                    if (!inserted) {
+                    if (outbound.heartbeat) {
                         rejects.push_back(ImmediateReject{
                             nullptr,
                             std::move(outbound.heartbeat_pending),
-                            RpcError(RpcErrorCode::kInvalidRequest, "Duplicate RPC heartbeat id")
+                            closed_err
+                        });
+                    } else if (outbound.pending_hint &&
+                               !outbound.pending_hint->completed.load(std::memory_order_acquire)) {
+                        rejects.push_back(ImmediateReject{
+                            std::move(outbound.pending_hint),
+                            nullptr,
+                            closed_err
+                        });
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < batch.size(); ++i) {
+                    auto& outbound = batch[i];
+                    if (outbound.cleanup_pending) {
+                        if (outbound.cleanup_error.has_value()) {
+                            const bool failed = m_state.fail_pending(outbound.cleanup_request_id,
+                                                                     *outbound.cleanup_error);
+                            if (!failed) {
+                                RPC_LOG_DEBUG("[channel] [cleanup] [pending-missing]",
+                                              "request_id={}",
+                                              outbound.cleanup_request_id);
+                            }
+                        }
+                        continue;
+                    }
+                    if (outbound.heartbeat) {
+                        ++batch_release_count;
+                        batch_release_bytes += outbound.reserved_bytes;
+                        const bool inserted = register_heartbeat_locked(outbound.heartbeat_id,
+                                                                        outbound.heartbeat_pending);
+                        if (!inserted) {
+                            rejects.push_back(ImmediateReject{
+                                nullptr,
+                                std::move(outbound.heartbeat_pending),
+                                RpcError(RpcErrorCode::kInvalidRequest, "Duplicate RPC heartbeat id")
+                            });
+                            continue;
+                        }
+                        const size_t base = write_buf.size();
+                        write_buf.resize(base + RPC_HEADER_SIZE);
+                        RpcHeader hb_header;
+                        hb_header.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
+                        hb_header.m_request_id = outbound.heartbeat_id;
+                        hb_header.m_body_length = 0;
+                        hb_header.serialize(write_buf.data() + base);
+                        in_flight_writes.push_back(InFlightWrite{outbound.heartbeat_id, true});
+                        continue;
+                    }
+
+                    ++batch_release_count;
+                    batch_release_bytes += outbound.reserved_bytes;
+                    if (outbound.pending_hint->completed.load(std::memory_order_acquire)) {
+                        continue;
+                    }
+
+                    auto valid = outbound.request.validate_for_write();
+                    if (!valid.has_value()) {
+                        rejects.push_back(ImmediateReject{
+                            std::move(outbound.pending_hint),
+                            nullptr,
+                            valid.error()
                         });
                         continue;
                     }
-                    const size_t base = write_buf.size();
-                    write_buf.resize(base + RPC_HEADER_SIZE);
-                    RpcHeader hb_header;
-                    hb_header.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
-                    hb_header.m_request_id = outbound.heartbeat_id;
-                    hb_header.m_body_length = 0;
-                    hb_header.serialize(write_buf.data() + base);
-                    in_flight_writes.push_back(InFlightWrite{outbound.heartbeat_id, true});
-                    continue;
-                }
 
-                ++batch_release_count;
-                batch_release_bytes += outbound.reserved_bytes;
-                if (outbound.pending_hint->completed.load(std::memory_order_acquire)) {
-                    continue;
-                }
+                    auto registered = m_state.register_pending(outbound.pending_hint);
+                    if (!registered.has_value()) {
+                        rejects.push_back(ImmediateReject{
+                            std::move(outbound.pending_hint),
+                            nullptr,
+                            registered.error()
+                        });
+                        continue;
+                    }
 
-                auto valid = outbound.request.validate_for_write();
-                if (!valid.has_value()) {
-                    rejects.push_back(ImmediateReject{
-                        std::move(outbound.pending_hint),
-                        nullptr,
-                        valid.error()
-                    });
-                    continue;
+                    auto appended = outbound.request.append_serialized(write_buf);
+                    if (!appended.has_value()) {
+                        if (!m_state.fail_pending(
+                                outbound.request.request_id(), appended.error())) {
+                            RPC_LOG_DEBUG("[channel] [encode] [pending-already-completed]",
+                                          "request_id={}",
+                                          outbound.request.request_id());
+                        }
+                        continue;
+                    }
+                    in_flight_writes.push_back(InFlightWrite{outbound.request.request_id(), false});
                 }
-
-                auto registered = m_state.register_pending(outbound.pending_hint);
-                if (!registered.has_value()) {
-                    rejects.push_back(ImmediateReject{
-                        std::move(outbound.pending_hint),
-                        nullptr,
-                        registered.error()
-                    });
-                    continue;
-                }
-
-                auto appended = outbound.request.append_serialized(write_buf);
-                if (!appended.has_value()) {
-                    (void)m_state.fail_pending(outbound.request.request_id(), appended.error());
-                    continue;
-                }
-                in_flight_writes.push_back(InFlightWrite{outbound.request.request_id(), false});
             }
 
             m_pending_count.store(m_state.pending_count(), std::memory_order_release);
@@ -1113,6 +1237,7 @@ private:
                         }
                     }
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                    m_peer_closed.store(true, std::memory_order_release);
                     request_shutdown();
                     break;
                 }
@@ -1124,6 +1249,13 @@ private:
                 break;
             }
         }
+
+        m_writer_closed.store(true, std::memory_order_seq_cst);
+        drain_outbound_after_writer_exit();
+        const RpcError exit_error = m_peer_closed.load(std::memory_order_acquire)
+            ? RpcError(RpcErrorCode::kConnectionClosed, "Connection closed")
+            : RpcError(RpcErrorCode::kUnavailable, "RPC channel closed");
+        fail_all_waiters_locked(exit_error);
         co_return;
     }
 
@@ -1332,6 +1464,7 @@ private:
             }
 
             if (fatal_error.has_value()) {
+                m_peer_closed.store(true, std::memory_order_release);
                 fail_all_waiters_locked(*fatal_error);
                 request_shutdown();
                 break;
@@ -1343,6 +1476,7 @@ private:
             std::array<struct iovec, 2> write_iovecs{};
             const size_t write_iov_count = m_ring_buffer->get_write_iovecs(write_iovecs);
             if (write_iov_count == 0) {
+                m_peer_closed.store(true, std::memory_order_release);
                 fail_all_waiters_locked(RpcError(RpcErrorCode::kInternalError, "No writable ring buffer space"));
                 request_shutdown();
                 break;
@@ -1354,6 +1488,7 @@ private:
                 if (m_shutdown_requested.load(std::memory_order_acquire)) {
                     break;
                 }
+                m_peer_closed.store(true, std::memory_order_release);
                 fail_all_waiters_locked(detail::map_rpc_read_error(read_result.error()));
                 request_shutdown();
                 break;
@@ -1363,6 +1498,7 @@ private:
                 if (m_shutdown_requested.load(std::memory_order_acquire)) {
                     break;
                 }
+                m_peer_closed.store(true, std::memory_order_release);
                 fail_all_waiters_locked(RpcError(RpcErrorCode::kConnectionClosed, "Connection closed"));
                 request_shutdown();
                 break;
@@ -1377,8 +1513,8 @@ private:
 
     bool register_heartbeat_locked(uint32_t request_id,
                                    std::shared_ptr<RpcChannelPendingHeartbeat> pending) {
-        for (const auto& [id, _] : m_pending_heartbeats) {
-            if (id == request_id) {
+        for (const auto& entry : m_pending_heartbeats) {
+            if (entry.first == request_id) {
                 return false;
             }
         }
@@ -1439,7 +1575,8 @@ private:
         auto pending = std::move(m_pending_heartbeats);
         m_pending_heartbeats.clear();
         size_t notified_count = 0;
-        for (auto& [_, heartbeat] : pending) {
+        for (auto& entry : pending) {
+            auto& heartbeat = entry.second;
             if (!heartbeat->completed.exchange(true, std::memory_order_acq_rel)) {
                 const bool notified = heartbeat->waiter.notify(
                     RpcHeartbeatResult(std::unexpected(error)));
@@ -1478,6 +1615,9 @@ private:
     }
 
     void request_pending_cleanup(uint32_t request_id, RpcError error) {
+        if (m_writer_closed.load(std::memory_order_acquire)) {
+            return;
+        }
         OutboundCall cleanup;
         cleanup.cleanup_pending = true;
         cleanup.cleanup_request_id = request_id;
@@ -1486,6 +1626,68 @@ private:
             RPC_LOG_WARN("[channel] [cleanup] [enqueue-failed]",
                          "request_id={}",
                          request_id);
+        }
+    }
+
+    void reject_outbound_item(OutboundCall& item, const RpcError& error) noexcept {
+        if (item.shutdown || item.cleanup_pending) {
+            return;
+        }
+        m_outbound_backpressure.release(item.reserved_bytes);
+        if (item.heartbeat) {
+            if (item.heartbeat_pending &&
+                !item.heartbeat_pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                if (!item.heartbeat_pending->waiter.notify(
+                        RpcHeartbeatResult(std::unexpected(error)))) {
+                    RPC_LOG_DEBUG("[channel] [drain] [heartbeat-already-notified]",
+                                  "heartbeat_id={}",
+                                  item.heartbeat_id);
+                }
+            }
+            return;
+        }
+        if (item.pending_hint &&
+            !item.pending_hint->completed.exchange(true, std::memory_order_acq_rel)) {
+            if (!item.pending_hint->waiter.notify(
+                    RpcCallResult(std::unexpected(error)))) {
+                RPC_LOG_DEBUG("[channel] [drain] [call-already-notified]",
+                              "request_id={}",
+                              item.pending_hint->request_id);
+            }
+        }
+    }
+
+    void drain_outbound_after_writer_exit() noexcept {
+        // 仅在 m_writer_closed 发布后调用；无锁认领唯一消费者身份（0->1，重入标记 1->2），
+        // 严格维持 UnboundedChannel::try_recv() 的单消费者前置条件。
+        uint32_t state = m_drain_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == 0) {
+                if (m_drain_state.compare_exchange_weak(
+                        state, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    break;
+                }
+            } else if (state == 1) {
+                if (m_drain_state.compare_exchange_weak(
+                        state, 2, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
+            } else {
+                return;
+            }
+        }
+
+        const RpcError closed_err(RpcErrorCode::kConnectionClosed, "RPC channel closed");
+        for (;;) {
+            while (auto item = m_outbound.try_recv()) {
+                reject_outbound_item(*item, closed_err);
+            }
+            uint32_t expected = 1;
+            if (m_drain_state.compare_exchange_strong(
+                    expected, 0, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
+            m_drain_state.store(1, std::memory_order_release);
         }
     }
 
@@ -1507,7 +1709,11 @@ private:
                              loops_before_sub);
             } else if (loops_before_sub == 1 && m_channel.m_loops_drained_waiter != nullptr) {
                 // 全部后台循环均已退出，发布一次性完成事件唤醒 close()
-                (void)m_channel.m_loops_drained_waiter->notify();
+                if (!m_channel.m_loops_drained_waiter->notify()) {
+                    RPC_LOG_DEBUG("[channel] [loops] [drained-notify-duplicate]",
+                                  "remaining={}",
+                                  0);
+                }
             }
         }
 
@@ -1528,13 +1734,18 @@ private:
     galay::mpsc::UnboundedChannel<OutboundCall> m_outbound;      ///< 线程安全出站队列
     std::vector<std::pair<uint32_t, std::shared_ptr<RpcChannelPendingHeartbeat>>> m_pending_heartbeats;  ///< heartbeat等待表
     std::shared_ptr<AsyncWaiter<void>> m_loops_drained_waiter;  ///< 后台loop排空事件等待器
+    AsyncMutex m_loops_start_mutex;            ///< 串行化后台读写循环启动过程
+    std::atomic<Scheduler*> m_io_scheduler{nullptr};  ///< connect() 绑定的所属 IO 调度器
     size_t m_ring_buffer_size;                 ///< ring buffer大小
     std::atomic<size_t> m_pending_count{0};    ///< 无锁诊断用pending数量快照
     std::atomic<uint32_t> m_request_id{0};     ///< 请求ID生成器
+    std::atomic<uint32_t> m_drain_state{0};    ///< writer退出后单消费者排空状态机
     std::atomic<size_t> m_active_loops{0};      ///< 仍在访问通道状态的后台loop数量
     std::atomic<bool> m_loops_started{false};  ///< reader/writer loop启动认领标志
     std::atomic<bool> m_loops_ready{false};    ///< reader/writer loop已完成调度就绪标志
     std::atomic<bool> m_shutdown_requested{false};  ///< 是否请求关闭
+    std::atomic<bool> m_writer_closed{false};  ///< writer_loop 是否已退出
+    std::atomic<bool> m_peer_closed{false};    ///< 是否因对端关闭或传输异常退出
     bool m_tcp_no_delay = true;                ///< 是否为连接 socket 启用 TCP_NODELAY
 };
 

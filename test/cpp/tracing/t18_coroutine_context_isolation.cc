@@ -2,9 +2,11 @@
 #include <galay/cpp/galay-kernel/core/task.h>
 #include <galay/cpp/galay-kernel/core/when_all.hpp>
 #include <galay/cpp/galay-tracing/context/context_storage.h>
+#include <galay/cpp/galay-tracing/kernel/span_guard.h>
 
 #include <atomic>
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 
@@ -109,6 +111,78 @@ Task<void> verify_when_all_and_spawn_inheritance() {
     co_return;
 }
 
+inline void require_true(bool cond) {
+    if (!cond) {
+        std::abort();
+    }
+}
+
+Task<void> nested_child_span_task(TraceId expected_trace, SpanId expected_parent) {
+    auto inherited = galay::tracing::current_context();
+    require_true(inherited.has_value());
+    require_true(inherited->trace_id() == expected_trace);
+    require_true(inherited->span_id() == expected_parent);
+
+    {
+        [[maybe_unused]] auto child_guard = galay::tracing::start_span("coro-subtask-span");
+        const auto child_ctx = galay::tracing::current_context();
+        require_true(child_ctx.has_value());
+        require_true(child_ctx->trace_id() == expected_trace);
+        require_true(child_ctx->parent_span_id().has_value());
+        require_true(*child_ctx->parent_span_id() == expected_parent);
+        co_yield true;
+        require_true(galay::tracing::current_context() == child_ctx);
+    }
+
+    auto restored = galay::tracing::current_context();
+    require_true(restored.has_value());
+    require_true(restored->trace_id() == expected_trace);
+    require_true(restored->span_id() == expected_parent);
+    co_return;
+}
+
+Task<void> verify_nested_span_guard_in_coroutine() {
+    require_true(!galay::tracing::current_context().has_value());
+
+    // 循环超过 t_contextPool 缓存上限（64），回归验证 pop_context_state 不会双重释放或形成自环
+    for (int iter = 0; iter < 96; ++iter) {
+        [[maybe_unused]] auto root_guard = galay::tracing::start_span("coro-root");
+        const auto root_ctx = galay::tracing::current_context();
+        require_true(root_ctx.has_value());
+
+        {
+            [[maybe_unused]] auto child_guard = galay::tracing::start_span("coro-child");
+            const auto child_ctx = galay::tracing::current_context();
+            require_true(child_ctx.has_value());
+            require_true(child_ctx->trace_id() == root_ctx->trace_id());
+            require_true(child_ctx->parent_span_id().has_value());
+            require_true(*child_ctx->parent_span_id() == root_ctx->span_id());
+
+            co_yield true;
+            require_true(galay::tracing::current_context() == child_ctx);
+
+            {
+                [[maybe_unused]] auto grandchild_guard = galay::tracing::start_span("coro-grandchild");
+                const auto grandchild_ctx = galay::tracing::current_context();
+                require_true(grandchild_ctx.has_value());
+                require_true(grandchild_ctx->trace_id() == root_ctx->trace_id());
+                require_true(*grandchild_ctx->parent_span_id() == child_ctx->span_id());
+                auto sub = co_await nested_child_span_task(
+                    grandchild_ctx->trace_id(), grandchild_ctx->span_id());
+                require_true(sub.has_value());
+                require_true(galay::tracing::current_context() == grandchild_ctx);
+            }
+
+            require_true(galay::tracing::current_context() == child_ctx);
+        }
+
+        require_true(galay::tracing::current_context() == root_ctx);
+    }
+
+    require_true(!galay::tracing::current_context().has_value());
+    co_return;
+}
+
 } // namespace
 
 int main() {
@@ -133,6 +207,9 @@ int main() {
 
     auto rv = runtime.block_on_io(verify_when_all_and_spawn_inheritance());
     assert(rv.has_value());
+
+    auto rn = runtime.block_on_io(verify_nested_span_guard_in_coroutine());
+    require_true(rn.has_value());
 
     // 主线程未受协程上下文影响
     assert(!galay::tracing::current_context().has_value());

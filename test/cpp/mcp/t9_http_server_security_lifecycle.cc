@@ -21,6 +21,7 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -183,6 +184,35 @@ std::string extract_header(std::string_view response, std::string_view headerNam
     const auto valueStart = pos + needle.size();
     const auto lineEnd = headerBlock.find("\r\n", valueStart);
     return std::string(headerBlock.substr(valueStart, lineEnd - valueStart));
+}
+
+std::vector<std::string> read_pipelined_responses(int fd, std::size_t count)
+{
+    std::vector<std::string> responses;
+    responses.reserve(count);
+    std::string pending;
+    char buffer[4096];
+    while (responses.size() < count) {
+        const auto headerEnd = pending.find("\r\n\r\n");
+        if (headerEnd != std::string::npos) {
+            const auto bodyLen = content_length(std::string_view(pending).substr(0, headerEnd + 2));
+            if (!bodyLen.has_value()) {
+                throw std::runtime_error("missing Content-Length in pipelined response");
+            }
+            const std::size_t total = headerEnd + 4 + *bodyLen;
+            if (pending.size() >= total) {
+                responses.push_back(pending.substr(0, total));
+                pending.erase(0, total);
+                continue;
+            }
+        }
+        const ssize_t n = ::recv(fd, buffer, sizeof(buffer), 0);
+        if (n <= 0) {
+            throw std::runtime_error(std::string("pipelined recv failed: ") + std::strerror(errno));
+        }
+        pending.append(buffer, static_cast<std::size_t>(n));
+    }
+    return responses;
 }
 
 std::string send_raw_once(uint16_t port, const std::string& request)
@@ -397,12 +427,21 @@ int main()
             return 1;
         }
         send_all(holdFd, make_post(initialize_body(101)));
-        (void)read_http_response(holdFd);
+        const auto holdInitResp = read_http_response(holdFd);
+        if (!require(holdInitResp.find("\"result\"") != std::string::npos,
+                     "v1 in-flight hold initialize failed")) {
+            ::close(holdFd);
+            capServer.stop();
+            capThread.join();
+            return 1;
+        }
         send_all(holdFd, make_post(R"({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"hold","arguments":{}}})"));
 
         if (!require(enteredFuture.wait_for(std::chrono::seconds(5)) == std::future_status::ready,
                      "v1 hold tool did not enter handler")) {
-            (void)releaseGate.notify(true);
+            if (!releaseGate.notify(true)) {
+                std::cerr << "releaseGate notify failed during hold timeout cleanup\n";
+            }
             ::close(holdFd);
             capServer.stop();
             capThread.join();
@@ -411,7 +450,9 @@ int main()
 
         const int overflowFd = connect_with_retry(capPort);
         if (!require(overflowFd >= 0, "v1 in-flight overflow connect failed")) {
-            (void)releaseGate.notify(true);
+            if (!releaseGate.notify(true)) {
+                std::cerr << "releaseGate notify failed during overflow cleanup\n";
+            }
             ::close(holdFd);
             capServer.stop();
             capThread.join();
@@ -421,7 +462,7 @@ int main()
         const auto overflowResp = read_http_response(overflowFd);
         ::close(overflowFd);
 
-        (void)releaseGate.notify(true);
+        const bool gateNotified = releaseGate.notify(true);
         const auto holdResp = read_http_response(holdFd);
         ::close(holdFd);
 
@@ -434,7 +475,7 @@ int main()
                      "v1 HTTP server must reject excess in-flight requests with HTTP 503")) {
             return 1;
         }
-        if (!require(holdResp.find("released") != std::string::npos,
+        if (!require(gateNotified && holdResp.find("released") != std::string::npos,
                      "v1 held request did not complete after gate release")) {
             return 1;
         }
@@ -577,6 +618,89 @@ int main()
 
         if (!require(sawActiveOk && sawMaxAgeExpired,
                      "strict session must remain valid before max_age and expire once max_age elapses")) {
+            return 1;
+        }
+    }
+
+    // Strict-session max_sessions cap + expired-session purge + pipelined POST/DELETE + Connection: close
+    {
+        const uint16_t pipePort = pick_free_port();
+        galay::mcp::McpHttpServer pipeServer("127.0.0.1", pipePort, 1, 1);
+        galay::mcp::McpProductionPolicy pipePolicy;
+        pipePolicy.session.strict_http_sessions = true;
+        pipePolicy.session.max_sessions = 2;
+        pipePolicy.session.idle_timeout = std::chrono::milliseconds(140);
+        pipeServer.set_production_policy(pipePolicy);
+
+        std::thread pipeThread([&pipeServer] { pipeServer.start(); });
+        auto stopPipeServer = [&] {
+            pipeServer.stop();
+            pipeThread.join();
+        };
+
+        if (!require(wait_until_listening(pipePort), "v1 max_sessions/pipeline server did not start")) {
+            stopPipeServer();
+            return 1;
+        }
+
+        const auto s1Raw = send_raw_once(pipePort, make_request("POST", initialize_body(301), "close"));
+        const auto s2Raw = send_raw_once(pipePort, make_request("POST", initialize_body(302), "close"));
+        const auto s1Id = extract_header(s1Raw, "Mcp-Session-Id");
+        const auto s2Id = extract_header(s2Raw, "Mcp-Session-Id");
+        if (!require(s1Id.size() == 32 && s2Id.size() == 32 &&
+                         extract_header(s1Raw, "Connection") == "close",
+                     "strict session initialize with Connection: close must echo Connection: close and allocate sessions")) {
+            stopPipeServer();
+            return 1;
+        }
+
+        const auto s3Overflow = send_raw_once(pipePort, make_request("POST", initialize_body(303), "close"));
+        if (!require(s3Overflow.find("HTTP/1.1 503 Service Unavailable\r\n") != std::string::npos &&
+                         s3Overflow.find("Too many active sessions") != std::string::npos,
+                     "exceeding McpSessionPolicy::max_sessions must return HTTP 503")) {
+            stopPipeServer();
+            return 1;
+        }
+
+        // Wait for idle_timeout so expired sessions are purged when allocating a new session
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        const auto s4Raw = send_raw_once(pipePort, make_request("POST", initialize_body(304), "close"));
+        const auto s4Id = extract_header(s4Raw, "Mcp-Session-Id");
+        if (!require(s4Raw.find("HTTP/1.1 200 OK\r\n") != std::string::npos && s4Id.size() == 32,
+                     "McpHttpServer must purge expired sessions before enforcing max_sessions")) {
+            stopPipeServer();
+            return 1;
+        }
+
+        // Pipelined POST (padded > 64 KiB to also exercise HttpServer Path 3 ring_buffer + tail ordering) + DELETE + POST
+        const int pipeFd = connect_with_retry(pipePort);
+        if (!require(pipeFd >= 0, "pipelined MCP connect failed")) {
+            stopPipeServer();
+            return 1;
+        }
+        const std::string paddedListBody =
+            std::string(R"({"jsonrpc":"2.0","id":305,"method":"tools/list","params":{}})") +
+            std::string(68 * 1024, ' ');
+        const std::string plainListBody = R"({"jsonrpc":"2.0","id":306,"method":"tools/list","params":{}})";
+        std::string pipelinedWire;
+        pipelinedWire += make_request("POST", paddedListBody, "keep-alive", s4Id);
+        pipelinedWire += make_request("DELETE", "", "keep-alive", s4Id);
+        pipelinedWire += make_request("POST", plainListBody, "close", s4Id);
+        send_all(pipeFd, pipelinedWire);
+
+        const auto pipeResps = read_pipelined_responses(pipeFd, 3);
+        ::close(pipeFd);
+        stopPipeServer();
+
+        if (!require(pipeResps.size() == 3 &&
+                         pipeResps[0].find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         pipeResps[0].find("\"tools\"") != std::string::npos &&
+                         extract_header(pipeResps[0], "Connection") == "keep-alive" &&
+                         pipeResps[1].find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         extract_header(pipeResps[1], "Connection") == "keep-alive" &&
+                         pipeResps[2].find("HTTP/1.1 404 Not Found\r\n") != std::string::npos &&
+                         extract_header(pipeResps[2], "Connection") == "close",
+                     "pipelined POST /mcp + DELETE /mcp + POST /mcp failed or returned wrong Connection headers")) {
             return 1;
         }
     }

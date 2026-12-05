@@ -11,6 +11,7 @@
 
 #include "async_tcp.h"
 #include "../common/defn.hpp"
+#include "../common/log_macro.h"
 #include <fcntl.h>
 #include <unistd.h>
 #include <cerrno>
@@ -68,7 +69,10 @@ void AsyncTcpSocket::release_shared_ownership() noexcept
         return;
     }
     if (m_controller.use_count() == 1 && m_controller->m_handle != GHandle::invalid()) {
-        (void)galay_close(m_controller->m_handle.fd);
+        const int fd = m_controller->m_handle.fd;
+        if (galay_close(fd) != 0) {
+            GALAY_KERNEL_LOG_WARN("[tcp] [close]", "close fd={} failed errno={}", fd, errno);
+        }
         m_controller->m_handle = GHandle::invalid();
     }
     m_controller.reset();
@@ -125,13 +129,17 @@ std::expected<GHandle, IOError> AsyncTcpSocket::open_handle(IPType type)
 #if !(defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC))
     if (::fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
         const int saved_errno = errno;
-        (void)::close(fd); // rollback on error
+        if (::close(fd) != 0) {
+            return std::unexpected(IOError(kDisconnectError, errno));
+        }
         return std::unexpected(IOError(kOpenFailed, saved_errno));
     }
     auto non_block = HandleOption(GHandle{.fd = fd}).handle_non_block();
     if (!non_block) {
         const auto option_error = non_block.error();
-        (void)::close(fd); // rollback on error
+        if (::close(fd) != 0) {
+            return std::unexpected(IOError(kDisconnectError, errno));
+        }
         return std::unexpected(option_error);
     }
 #endif

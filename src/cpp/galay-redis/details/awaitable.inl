@@ -86,6 +86,9 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::set_error(RedisError error) noexcept
     {
+        if (m_state.client != nullptr && detail::invalidates_redis_connection(error)) {
+            m_state.client->set_closed(true);
+        }
         m_state.result = std::unexpected(std::move(error));
         m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Invalid;
     }
@@ -93,6 +96,9 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::set_send_error(const IOError& io_error) noexcept
     {
+        if (m_state.client != nullptr && detail::invalidates_redis_connection(io_error)) {
+            m_state.client->set_closed(true);
+        }
         set_error(detail::map_io_error_to_redis_error(
             io_error,
             RedisErrorType::kSend));
@@ -101,6 +107,9 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisExchangeMachine<Strategy>::set_recv_error(const IOError& io_error) noexcept
     {
+        if (m_state.client != nullptr && detail::invalidates_redis_connection(io_error)) {
+            m_state.client->set_closed(true);
+        }
         set_error(detail::map_io_error_to_redis_error(
             io_error,
             RedisErrorType::kRecv));
@@ -131,7 +140,9 @@
             m_state.client->parse_buffer(),
             m_state.expected_replies,
             m_state.values,
-            parse_error);
+            parse_error,
+            m_state.recv_only,
+            &m_state.client->push_handler());
         if (parse_error) {
             return std::unexpected(RedisError(
                 RedisErrorType::kParse,
@@ -277,6 +288,9 @@
     template<RingBufferBackendStrategy Strategy>
     void detail::RedisConnectMachine<Strategy>::set_error(RedisError error) noexcept
     {
+        if (m_state.client != nullptr) {
+            m_state.client->set_closed(true);
+        }
         m_state.result = std::unexpected(std::move(error));
         m_state.phase = RedisConnectSharedState<Strategy>::Phase::Invalid;
     }
@@ -375,7 +389,9 @@
             m_state.client->parse_buffer(),
             1,
             m_state.values,
-            parse_error);
+            parse_error,
+            false,
+            &m_state.client->push_handler());
 
         if (parse_error) {
             return std::unexpected(RedisError(
@@ -407,6 +423,8 @@
         if (prepare_next_command()) {
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
+            m_state.client->set_closed(false);
+            m_state.client->set_connected(true);
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
             m_state.result = RedisVoidResult{};
         }
@@ -481,6 +499,8 @@
         if (prepare_next_command()) {
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
+            m_state.client->set_closed(false);
+            m_state.client->set_connected(true);
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
             m_state.result = RedisVoidResult{};
         }

@@ -10,8 +10,7 @@ int main()
     config.endpoint = "http://127.0.0.1:2379";
     config.prefix = "/galay/test";
 
-    galay::rpc::EtcdServiceRegistry registry(config);
-    (void)registry;
+    [[maybe_unused]] galay::rpc::EtcdServiceRegistry registry(config);
 
     galay::rpc::FakeEtcdServiceRegistry fake(config.prefix);
     galay::rpc::RpcEndpointInfo endpoint;

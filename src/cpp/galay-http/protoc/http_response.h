@@ -150,7 +150,8 @@ private:
         size_t len,
         size_t max_body_size,
         HttpMethod request_method,
-        HttpResponse& out);
+        HttpResponse& out,
+        size_t max_header_size);
     HttpResponse(const HttpResponse&) = delete;
     HttpResponse& operator=(const HttpResponse&) = delete;
 

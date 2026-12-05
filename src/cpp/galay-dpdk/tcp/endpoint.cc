@@ -144,8 +144,8 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
         return std::unexpected(packet.error());
     }
     auto frame = packet->data();
-    if (!galay::tcp::encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp) ||
-        !net::write_ipv4(frame.subspan(l2_length), ip, offload_ip) ||
+    if (!galay::tcp::encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp || use_tso) ||
+        !net::write_ipv4(frame.subspan(l2_length), ip, offload_ip || use_tso) ||
         !net::write_ethernet(frame, dst_mac, mac, net::kEtherTypeIpv4)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }

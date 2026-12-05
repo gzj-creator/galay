@@ -4,11 +4,14 @@
 #include <iostream>
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -97,6 +100,8 @@ class TlsEchoService : public galay::rpc::RpcService {
 public:
     TlsEchoService() : galay::rpc::RpcService("TlsEcho") {
         register_method("echo", &TlsEchoService::echo);
+        register_method("echo_meta", &TlsEchoService::echo_meta);
+        register_method("slow", &TlsEchoService::slow);
     }
 
     galay::kernel::Task<void> echo(galay::rpc::RpcContext& ctx) {
@@ -105,19 +110,60 @@ public:
         ctx.response().payload(reply.data(), reply.size());
         co_return;
     }
+
+    galay::kernel::Task<void> echo_meta(galay::rpc::RpcContext& ctx) {
+        const auto& req = ctx.request();
+        const auto trace = req.metadata().get("x-trace-id");
+        const std::string reply =
+            "meta:" + std::string(trace.value_or("missing")) + ":" +
+            std::string(req.payload().data(), req.payload().size());
+        ctx.response().payload(reply.data(), reply.size());
+        co_return;
+    }
+
+    galay::kernel::Task<void> slow(galay::rpc::RpcContext& ctx) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(200));
+        const std::string reply = "tls:slow";
+        ctx.response().payload(reply.data(), reply.size());
+        co_return;
+    }
 };
 
+struct ConcurrentCloseState {
+    std::atomic<bool> done{false};
+    std::atomic<bool> failed_as_expected{false};
+};
+
+galay::kernel::Task<void> run_inflight_slow_call(galay::rpc::RpcTlsClient* client,
+                                                 ConcurrentCloseState* state) {
+    auto resp = co_await client->call("TlsEcho", "slow", "inflight");
+    if (resp.has_value() && !resp->has_value()) {
+        state->failed_as_expected.store(true, std::memory_order_release);
+    }
+    state->done.store(true, std::memory_order_release);
+    co_return;
+}
+
+galay::kernel::Task<void> cleanup_tls_client(galay::rpc::RpcTlsClient& client) {
+    auto cl = co_await client.close();
+    if (!cl.has_value() || !cl->has_value()) {
+        std::cerr << "TLS cleanup close reported error\n";
+    }
+    co_return;
+}
+
 galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
+    // 不手动设置 sni_hostname，直接校验 127.0.0.1 IP-SAN 证书匹配且跳过非法 IP SNI 扩展
     galay::rpc::RpcTlsConfig client_tls;
     client_tls.enabled = true;
     client_tls.ca_path = ca_path;
     client_tls.verify_peer = true;
-    client_tls.sni_hostname = "localhost";
+    assert(client_tls.sni_hostname.empty());
 
     galay::rpc::RpcTlsClient client(client_tls);
     auto conn = co_await client.connect("127.0.0.1", port);
     if (!conn || !*conn) {
-        std::cerr << "TLS connect failed: "
+        std::cerr << "TLS IP-SAN connect failed: "
                   << (conn ? conn->error().message() : std::string("task failed")) << "\n";
         co_return false;
     }
@@ -126,7 +172,7 @@ galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
     if (!hb || !*hb) {
         std::cerr << "TLS heartbeat failed: "
                   << (hb ? hb->error().message() : std::string("task failed")) << "\n";
-        (void)co_await client.close();
+        co_await cleanup_tls_client(client);
         co_return false;
     }
 
@@ -137,26 +183,86 @@ galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
                             : (!*resp ? resp->error().message()
                                       : std::to_string(static_cast<int>((*resp)->error_code()))))
                   << "\n";
-        (void)co_await client.close();
+        co_await cleanup_tls_client(client);
         co_return false;
     }
     const std::string payload((*resp)->payload().data(), (*resp)->payload().size());
     if (payload != "tls:secret-payload") {
         std::cerr << "TLS echo payload mismatch: " << payload << "\n";
-        (void)co_await client.close();
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    galay::rpc::RpcCallOptions meta_opts;
+    if (!meta_opts.metadata().insert("x-trace-id", "trace-42").has_value()) {
+        std::cerr << "Failed to insert TLS call metadata\n";
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    auto meta_resp = co_await client.call("TlsEcho", "echo_meta", "hello-meta", meta_opts);
+    if (!meta_resp || !*meta_resp || !(*meta_resp)->is_ok()) {
+        std::cerr << "TLS metadata call failed\n";
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    const std::string meta_payload((*meta_resp)->payload().data(), (*meta_resp)->payload().size());
+    if (meta_payload != "meta:trace-42:hello-meta") {
+        std::cerr << "TLS metadata payload mismatch: " << meta_payload << "\n";
+        co_await cleanup_tls_client(client);
         co_return false;
     }
 
     auto missing = co_await client.call("TlsEcho", "missing", "");
     if (!missing || !*missing || (*missing)->error_code() != galay::rpc::RpcErrorCode::kMethodNotFound) {
         std::cerr << "TLS missing method call failed\n";
-        (void)co_await client.close();
+        co_await cleanup_tls_client(client);
         co_return false;
     }
 
+    galay::rpc::RpcCallOptions timeout_opts;
+    timeout_opts.timeout(std::chrono::milliseconds(30));
+    auto timed_out = co_await client.call("TlsEcho", "slow", "timeout-check", timeout_opts);
+    if (!timed_out || timed_out->has_value() ||
+        timed_out->error().code() != galay::rpc::RpcErrorCode::kDeadlineExceeded) {
+        std::cerr << "TLS timeout call did not return kDeadlineExceeded\n";
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    // 超时中断后重连并验证并发 close() 可安全唤醒并串行回收底层 SslSocket
+    auto reconn = co_await client.connect("127.0.0.1", port);
+    if (!reconn || !*reconn) {
+        std::cerr << "TLS reconnect failed: "
+                  << (reconn ? reconn->error().message() : std::string("task failed")) << "\n";
+        co_return false;
+    }
+
+    auto rt_handle = galay::kernel::RuntimeHandle::current();
+    if (!rt_handle.has_value()) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+
+    ConcurrentCloseState close_state;
+    auto inflight = rt_handle->spawn_io(run_inflight_slow_call(&client, &close_state));
+    if (!inflight.has_value()) {
+        co_await cleanup_tls_client(client);
+        co_return false;
+    }
+    co_await galay::kernel::sleep(std::chrono::milliseconds(20));
+
     auto closed = co_await client.close();
     if (!closed.has_value() || !closed->has_value()) {
-        std::cerr << "TLS close failed\n";
+        std::cerr << "TLS concurrent close failed\n";
+        co_return false;
+    }
+
+    for (int i = 0; i < 200 && !close_state.done.load(std::memory_order_acquire); ++i) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(2));
+    }
+    if (!close_state.done.load(std::memory_order_acquire) ||
+        !close_state.failed_as_expected.load(std::memory_order_acquire)) {
+        std::cerr << "In-flight TLS call did not terminate cleanly on concurrent close\n";
         co_return false;
     }
     co_return true;

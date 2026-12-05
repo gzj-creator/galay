@@ -209,7 +209,11 @@ bool RecvAwaitable::await_ready() {
         return false;
     }
     auto* scheduler = detail::current_scheduler();
-    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
         return false;
     }
 #ifdef USE_IOURING
@@ -235,7 +239,11 @@ bool SendAwaitable::await_ready() {
         return false;
     }
     auto* scheduler = detail::current_scheduler();
-    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
         return false;
     }
 #ifdef USE_IOURING
@@ -281,7 +289,11 @@ bool ReadvAwaitable::await_ready() {
         return false;
     }
     auto* scheduler = detail::current_scheduler();
-    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
         return false;
     }
 #ifdef USE_IOURING
@@ -310,7 +322,11 @@ bool WritevAwaitable::await_ready() {
         return false;
     }
     auto* scheduler = detail::current_scheduler();
-    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
         return false;
     }
 #ifdef USE_IOURING

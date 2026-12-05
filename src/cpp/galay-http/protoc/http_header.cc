@@ -480,7 +480,8 @@ namespace galay::http
             if (idx != CommonHeaderIndex::NotCommon) {
                 const size_t i = static_cast<size_t>(idx);
                 if (m_commonHeaderPresent.test(i)) {
-                    m_commonHeaders[i].append(", ", 2);
+                    const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
+                    m_commonHeaders[i].append(sep, 2);
                     m_commonHeaders[i].append(value.data(), value.size());
                 } else {
                     m_commonHeaders[i].assign(value.data(), value.size());
@@ -491,7 +492,12 @@ namespace galay::http
         }
 
         if (Entry* existing = find_uncommon_mutable(key); existing != nullptr) {
-            existing->second.assign(value.data(), value.size());
+            if (match_common_header(key) == CommonHeaderIndex::Cookie) {
+                existing->second.append("; ", 2);
+                existing->second.append(value.data(), value.size());
+            } else {
+                existing->second.assign(value.data(), value.size());
+            }
             return kNoError;
         }
         emplace_uncommon_entry(key, value);
@@ -617,7 +623,8 @@ namespace galay::http
         const size_t i = static_cast<size_t>(idx);
 
         if (m_commonHeaderPresent.test(i)) {
-            m_commonHeaders[i].append(", ", 2);
+            const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
+            m_commonHeaders[i].append(sep, 2);
             m_commonHeaders[i].append(value);
         } else {
             m_commonHeaders[i] = std::move(value);
@@ -630,7 +637,8 @@ namespace galay::http
         const size_t i = static_cast<size_t>(idx);
 
         if (m_commonHeaderPresent.test(i)) {
-            m_commonHeaders[i].append(", ", 2);
+            const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
+            m_commonHeaders[i].append(sep, 2);
             m_commonHeaders[i].append(value.data(), value.size());
         } else {
             m_commonHeaders[i].assign(value.data(), value.size());

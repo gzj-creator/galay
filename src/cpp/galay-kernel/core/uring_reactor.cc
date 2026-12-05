@@ -13,6 +13,7 @@
 #ifdef USE_IOURING
 
 #include "awaitable.h"
+#include "../common/log_macro.h"
 
 #include <sys/eventfd.h>
 #include <sys/poll.h>
@@ -164,7 +165,11 @@ struct RecvBufferPool {
         io_uring_buf_ring_init(buf_ring);
         slab = std::unique_ptr<char[]>(new (std::nothrow) char[static_cast<size_t>(ring_entries) * buffer_size]);
         if (!slab) {
-            (void)io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
+            const int free_ret = io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
+            if (free_ret < 0) {
+                GALAY_KERNEL_LOG_WARN("[uring] [buf_ring]",
+                                      "io_uring_free_buf_ring failed ret={}", free_ret);
+            }
             buf_ring = nullptr;
             return std::unexpected(IOError(kOpenFailed, ENOMEM));
         }
@@ -215,7 +220,11 @@ struct RecvBufferPool {
         active = false;
         pending_advance = 0;
         if (buf_ring != nullptr) {
-            (void)io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
+            const int free_ret = io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
+            if (free_ret < 0) {
+                GALAY_KERNEL_LOG_WARN("[uring] [buf_ring]",
+                                      "io_uring_free_buf_ring failed ret={}", free_ret);
+            }
             buf_ring = nullptr;
         }
     }
@@ -408,7 +417,7 @@ std::expected<void, IOError> IOUringReactor::start()
     }
     m_recv_buffer_pool = std::static_pointer_cast<void>(std::move(recv_pool));
 
-    bool recvmsg_opcode_supported = false;
+    [[maybe_unused]] bool recvmsg_opcode_supported = false;
     if (io_uring_probe* probe = io_uring_get_probe_ring(&m_ring); probe != nullptr) {
         m_send_zc_supported = io_uring_opcode_supported(probe, IORING_OP_SEND_ZC) != 0;
         recvmsg_opcode_supported = io_uring_opcode_supported(probe, IORING_OP_RECVMSG) != 0;
@@ -417,8 +426,6 @@ std::expected<void, IOError> IOUringReactor::start()
 
 #if GALAY_HAS_IO_URING_RECVMSG_MULTISHOT
     m_recvmsg_multishot_supported = recvmsg_opcode_supported && kernel_at_least(6, 0);
-#else
-    (void)recvmsg_opcode_supported;
 #endif
     return {};
 }
@@ -439,8 +446,8 @@ void IOUringReactor::teardown_ring() noexcept {
     // A persistent handle owns a shared_ptr back to its arena. No CQE can be
     // delivered after queue_exit(), so this is the first safe point to break
     // that cycle for requests cancelled by shutdown without a terminal CQE.
-    for (auto& [state, registration] : m_accept_registrations) {
-        (void)state;  // 避免未使用警告
+    for (auto& entry : m_accept_registrations) {
+        auto& registration = entry.second;
         if (registration.handle != nullptr && registration.handle->arena) {
             registration.handle->recycle();
         }
@@ -526,7 +533,7 @@ bool IOUringReactor::submit_accept(AcceptAwaitable& awaitable, Waker&& waker) {
     const OperationKey key{valid ? static_cast<uint32_t>(controller->m_handle.fd) : 0,
                            m_next_accept_generation};
     // emplace 返回内部可写别名；这里只构造存储，不向 adapter 暴露该别名。
-    (void)awaitable.m_operation.emplace(key, std::move(waker));
+    awaitable.m_operation.emplace(key, std::move(waker));
     const auto fail = [&](IOError error) {
         if (awaitable.select_error(CompletionReason::kBackendError, error)) {
             const auto resume = detach_accept(awaitable); // 同步继续，不调用恢复回调。
@@ -878,7 +885,7 @@ int IOUringReactor::add_close(IOController* controller) {
                 IOError(kClosed, 0))) {
             auto resume = detach_accept(*awaitable);
             // 不使用 emplace 的可写别名；仅在资源记账完成后消费局部恢复权。
-            if (resume) { (void)accept_resume.emplace(std::move(*resume)); }
+            if (resume) { accept_resume.emplace(std::move(*resume)); }
             else { detail::store_backend_error(m_last_error_code, kNotReady, EINVAL); }
         }
     }
@@ -1011,10 +1018,9 @@ std::expected<void, IOError> IOUringReactor::initialize_recv_from_buffer_pool()
     return {};
 }
 
-int IOUringReactor::submit_multishot_recv_from(IOController* controller)
+int IOUringReactor::submit_multishot_recv_from([[maybe_unused]] IOController* controller)
 {
 #if !GALAY_HAS_IO_URING_RECVMSG_MULTISHOT
-    (void)controller;
     return -EOPNOTSUPP;
 #else
     if (controller == nullptr || controller->m_handle == GHandle::invalid() ||
@@ -1833,16 +1839,21 @@ void IOUringReactor::process_recv_completion(IOController* controller,
             }
             controller->enqueue_ready_recv(std::move(chunk));
         }
-    } else if (cqe->res == 0) {
-        ReadyRecvChunk chunk;
-        chunk.kind = ReadyRecvChunk::Kind::Eof;
-        chunk.result = static_cast<size_t>(0);
-        controller->enqueue_ready_recv(std::move(chunk));
-    } else if (!transient && !buffer_exhausted && !cancelled) {
-        ReadyRecvChunk chunk;
-        chunk.kind = ReadyRecvChunk::Kind::Error;
-        chunk.result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(-cqe->res)));
-        controller->enqueue_ready_recv(std::move(chunk));
+    } else {
+        if ((cqe->flags & IORING_CQE_F_BUFFER) != 0) {
+            recycle_recv_buffer(m_recv_buffer_pool, cqe_buffer_id(cqe));
+        }
+        if (cqe->res == 0) {
+            ReadyRecvChunk chunk;
+            chunk.kind = ReadyRecvChunk::Kind::Eof;
+            chunk.result = static_cast<size_t>(0);
+            controller->enqueue_ready_recv(std::move(chunk));
+        } else if (!transient && !buffer_exhausted && !cancelled) {
+            ReadyRecvChunk chunk;
+            chunk.kind = ReadyRecvChunk::Kind::Error;
+            chunk.result = std::unexpected(IOError(kRecvFailed, static_cast<uint32_t>(-cqe->res)));
+            controller->enqueue_ready_recv(std::move(chunk));
+        }
     }
 
     if (base != nullptr && !cancelled && !controller->m_recv_result_assigned) {
@@ -1892,7 +1903,12 @@ void IOUringReactor::process_recv_completion(IOController* controller,
                     if (ret < 0) {
                         io_uring_cqe err_cqe{};
                         err_cqe.res = ret;
-                        (void)sequence->on_active_event(&err_cqe, controller->m_handle);
+                        const auto err_progress =
+                            sequence->on_active_event(&err_cqe, controller->m_handle);
+                        if (err_progress != SequenceProgress::kCompleted) {
+                            detail::store_backend_error(
+                                m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+                        }
                         sequence->on_completed();
                         sequence->m_waker.wake_up();
                     }
@@ -1945,23 +1961,24 @@ void IOUringReactor::process_recv_completion(IOController* controller,
         if (ret < 0) {
             io_uring_cqe err_cqe{};
             err_cqe.res = ret;
-            (void)sequence->on_active_event(&err_cqe, controller->m_handle);
+            const auto err_progress = sequence->on_active_event(&err_cqe, controller->m_handle);
+            if (err_progress != SequenceProgress::kCompleted) {
+                detail::store_backend_error(
+                    m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+            }
             sequence->on_completed();
             sequence->m_waker.wake_up();
         }
     }
 }
 
-void IOUringReactor::process_recv_from_completion(IOController* controller,
-                                               RecvFromAwaitable* awaitable,
-                                               SqeRequestHandle* handle,
-                                               struct io_uring_cqe* cqe)
+void IOUringReactor::process_recv_from_completion(
+    [[maybe_unused]] IOController* controller,
+    [[maybe_unused]] RecvFromAwaitable* awaitable,
+    [[maybe_unused]] SqeRequestHandle* handle,
+    [[maybe_unused]] struct io_uring_cqe* cqe)
 {
 #if !GALAY_HAS_IO_URING_RECVMSG_MULTISHOT
-    (void)controller;
-    (void)awaitable;
-    (void)handle;
-    (void)cqe;
     return;
 #else
     if (controller == nullptr || handle == nullptr || cqe == nullptr) {
@@ -1998,6 +2015,7 @@ void IOUringReactor::process_recv_from_completion(IOController* controller,
                 ? io_uring_recvmsg_validate(datagram.data, cqe->res, message)
                 : nullptr;
             if (output == nullptr || output->namelen < sizeof(sa_family_t)) {
+                datagram.release();
                 datagram.kind = ReadyRecvDatagram::Kind::Error;
                 datagram.result = std::unexpected(
                     IOError(kRecvFailed, static_cast<uint32_t>(EINVAL)));
@@ -2015,12 +2033,17 @@ void IOUringReactor::process_recv_from_completion(IOController* controller,
             }
         }
         controller->enqueue_ready_recv_from(std::move(datagram));
-    } else if (!transient && !buffer_exhausted && !cancelled && !unsupported) {
-        ReadyRecvDatagram datagram;
-        datagram.kind = ReadyRecvDatagram::Kind::Error;
-        datagram.result = std::unexpected(
-            IOError(kRecvFailed, static_cast<uint32_t>(-cqe->res)));
-        controller->enqueue_ready_recv_from(std::move(datagram));
+    } else {
+        if ((cqe->flags & IORING_CQE_F_BUFFER) != 0) {
+            recycle_recv_buffer(m_recvfrom_buffer_pool, cqe_buffer_id(cqe));
+        }
+        if (!transient && !buffer_exhausted && !cancelled && !unsupported) {
+            ReadyRecvDatagram datagram;
+            datagram.kind = ReadyRecvDatagram::Kind::Error;
+            datagram.result = std::unexpected(
+                IOError(kRecvFailed, static_cast<uint32_t>(-cqe->res)));
+            controller->enqueue_ready_recv_from(std::move(datagram));
+        }
     }
 
     if (awaitable != nullptr && !cancelled && !controller->m_recvfrom_result_assigned &&

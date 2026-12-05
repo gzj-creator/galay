@@ -232,6 +232,7 @@ public:
 
         size_t remaining = permits;
         Waiter* detached = nullptr;
+        Waiter* detached_tail = nullptr;
         Waiter* to_wake_head = nullptr;
         Waiter* to_wake_tail = nullptr;
 
@@ -246,10 +247,28 @@ public:
             }
         };
 
+        auto reverse_list = [](Waiter* head, Waiter** out_tail = nullptr) noexcept -> Waiter* {
+            if (out_tail != nullptr) {
+                *out_tail = head;
+            }
+            Waiter* prev = nullptr;
+            Waiter* cur = head;
+            while (cur != nullptr) {
+                Waiter* next = cur->next;
+                cur->next = prev;
+                prev = cur;
+                cur = next;
+            }
+            return prev;
+        };
+
         for (;;) {
             while (remaining > 0 && detached != nullptr) {
                 Waiter* waiter = detached;
                 detached = waiter->next;
+                if (detached == nullptr) {
+                    detached_tail = nullptr;
+                }
                 --remaining;
                 enqueue_wake(waiter);
             }
@@ -284,13 +303,7 @@ public:
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
                         // Reverse LIFO stack into FIFO order for fair wakeup.
-                        Waiter* cur = reinterpret_cast<Waiter*>(state);
-                        while (cur != nullptr) {
-                            Waiter* next = cur->next;
-                            cur->next = detached;
-                            detached = cur;
-                            cur = next;
-                        }
+                        detached = reverse_list(reinterpret_cast<Waiter*>(state), &detached_tail);
                         break;
                     }
                 }
@@ -300,23 +313,7 @@ public:
                 continue;
             }
 
-            // Re-link leftover detached waiters (reverse back to LIFO to preserve FIFO order).
-            Waiter* relink_head = nullptr;
-            Waiter* relink_tail = nullptr;
-            {
-                Waiter* cur = detached;
-                while (cur != nullptr) {
-                    Waiter* next = cur->next;
-                    if (relink_head == nullptr) {
-                        relink_tail = cur;
-                    }
-                    cur->next = relink_head;
-                    relink_head = cur;
-                    cur = next;
-                }
-                detached = nullptr;
-            }
-
+            // Re-link leftover FIFO waiters strictly ahead of any concurrently arrived newcomers.
             uintptr_t state = m_state.load(std::memory_order_acquire);
             for (;;) {
                 if ((state & kPermitTag) != 0u) {
@@ -329,25 +326,43 @@ public:
                         remaining = added > (kMaxPermits - remaining)
                             ? kMaxPermits
                             : remaining + added;
-                        Waiter* cur = relink_head;
-                        while (cur != nullptr) {
-                            Waiter* next = cur->next;
-                            cur->next = detached;
-                            detached = cur;
-                            cur = next;
-                        }
                         break;
                     }
                     continue;
                 }
-                relink_tail->next = reinterpret_cast<Waiter*>(state);
-                if (m_state.compare_exchange_weak(
-                        state,
+
+                if (state != 0u) {
+                    if (m_state.compare_exchange_weak(
+                            state,
+                            0u,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        Waiter* newcomer_tail = nullptr;
+                        Waiter* newcomer_fifo =
+                            reverse_list(reinterpret_cast<Waiter*>(state), &newcomer_tail);
+                        detached_tail->next = newcomer_fifo;
+                        detached_tail = newcomer_tail;
+                        state = 0u;
+                    } else {
+                        continue;
+                    }
+                }
+
+                Waiter* lifo_tail = nullptr;
+                Waiter* relink_head = reverse_list(detached, &lifo_tail);
+                uintptr_t expected_empty = 0u;
+                if (m_state.compare_exchange_strong(
+                        expected_empty,
                         reinterpret_cast<uintptr_t>(relink_head),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
+                    detached = nullptr;
+                    detached_tail = nullptr;
                     break;
                 }
+
+                detached = reverse_list(relink_head, &detached_tail);
+                state = expected_empty;
             }
             if (remaining == 0 && detached == nullptr) {
                 break;

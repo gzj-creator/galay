@@ -280,6 +280,8 @@ namespace galay::redis::protocol
     class RespParser
     {
     public:
+        static constexpr size_t kMaxRespDepth = 64;
+
         RespParser();
         ~RespParser();
 
@@ -310,6 +312,12 @@ namespace galay::redis::protocol
         void reset();
 
     private:
+        std::expected<size_t, ParseError>
+            parse_fast_impl(const char* data,
+                            size_t length,
+                            RedisReply* out,
+                            size_t depth);
+
         /**
          * @brief 解析简单字符串 (+OK\r\n)
          * @param data 输入数据
@@ -369,7 +377,8 @@ namespace galay::redis::protocol
             parse_array_fast(const char* data,
                              size_t length,
                              RedisReply* out,
-                             RespType type = RespType::Array);
+                             RespType type = RespType::Array,
+                             size_t depth = 0);
 
         /**
          * @brief 解析 RESP3 空值 (_\r\n)
@@ -409,7 +418,8 @@ namespace galay::redis::protocol
             parse_map_fast(const char* data,
                            size_t length,
                            RedisReply* out,
-                           RespType type = RespType::Map);
+                           RespType type = RespType::Map,
+                           size_t depth = 0);
 
         /**
          * @brief 解析集合 (~2\r\n...) - RESP3
@@ -419,7 +429,7 @@ namespace galay::redis::protocol
          * @return 成功时返回 size_t，失败时返回 ParseError 错误
          */
         std::expected<size_t, ParseError>
-            parse_set_fast(const char* data, size_t length, RedisReply* out);
+            parse_set_fast(const char* data, size_t length, RedisReply* out, size_t depth = 0);
 
         /**
          * @brief 查找 CRLF (\r\n) 位置

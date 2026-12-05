@@ -20,9 +20,10 @@ struct McpHttpServerTestAccess {
 
     static std::unique_ptr<Subscription> tools_subscription()
     {
+        static const RequestId req_id{std::int64_t{7}};
         SubscriptionFilter filter;
         filter.toolsListChanged = true;
-        return std::make_unique<Subscription>(7, std::move(filter));
+        return std::make_unique<Subscription>(req_id, std::move(filter));
     }
 
     static std::size_t drain(Subscription& subscription)

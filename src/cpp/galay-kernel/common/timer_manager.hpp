@@ -119,10 +119,14 @@ namespace galay::kernel
             if (m_size == 0) {
                 return;
             }
-            m_core.drain([](Timer* node) {
+            m_core.drain([this](Timer* node) {
                 release_owner(node);
                 Timer::ptr self = std::move(node->m_wheel_self);
-                (void)self;
+                if (m_size > 0) {
+                    --m_size;
+                }
+                node->on_wheel_clear();
+                self.reset();
             });
             m_size = 0;
         }
@@ -316,7 +320,7 @@ namespace galay::kernel
             release_owner(timer);
             --m_size;
             Timer::ptr keep_alive = std::move(timer->m_wheel_self);
-            (void)keep_alive;
+            keep_alive.reset();
         }
 
         void rebind_all_nodes() noexcept
@@ -347,7 +351,7 @@ namespace galay::kernel
             if (!node->done() && !node->cancelled()) {
                 node->handle_timeout();
             }
-            (void)timer;
+            timer.reset();
         }
 
         /**
@@ -360,7 +364,7 @@ namespace galay::kernel
             release_owner(node);
             Timer::ptr timer = std::move(node->m_wheel_self);
             --m_size;
-            (void)timer;
+            timer.reset();
         }
 
         /**
@@ -392,7 +396,7 @@ namespace galay::kernel
             m_core.insert(raw, expiryTick);
             raw->m_wheel_owner = this;
             raw->m_wheel_unlink = &TimingWheelTimerManager::unlink_if_owner_thread;
-            raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_relaxed);
+            raw->m_wheel_owner_tag.store(m_owner_tag, std::memory_order_release);
         }
 
         void reset()

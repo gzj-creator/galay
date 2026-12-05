@@ -181,7 +181,10 @@ bool test_async_crud_and_cursors_wire_protocol()
         return fail_case("socket failed");
     }
     int opt = 1;
-    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        ::close(listen_fd);
+        return fail_case("setsockopt failed");
+    }
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = 0;
@@ -276,7 +279,9 @@ bool test_async_crud_and_cursors_wire_protocol()
         if ((empty_ins && empty_ins->has_value()) ||
             (bad_cursor && bad_cursor->has_value()) ||
             (empty_kill && empty_kill->has_value())) {
-            (void)co_await client.close();
+            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+                co_return false;
+            }
             co_return false;
         }
 
@@ -329,11 +334,12 @@ bool test_async_crud_and_cursors_wire_protocol()
         auto r9 = co_await client.get_more("app", "users", int64_t(777), int32_t(50));
         auto r10 = co_await client.kill_cursors("app", "users", std::vector<int64_t>{777, 888});
 
-        (void)co_await client.close();
+        auto closed = co_await client.close();
         auto ok_cmd = [](const auto& res) {
             return res.has_value() && res->has_value();
         };
-        co_return ok_cmd(r1) && ok_cmd(r2) && ok_cmd(r3) && ok_cmd(r4) &&
+        co_return (closed.has_value() || client.is_closed()) &&
+                  ok_cmd(r1) && ok_cmd(r2) && ok_cmd(r3) && ok_cmd(r4) &&
                   ok_cmd(r5) && ok_cmd(r6) && ok_cmd(r7) && ok_cmd(r8) &&
                   ok_cmd(r9) && ok_cmd(r10);
     }());

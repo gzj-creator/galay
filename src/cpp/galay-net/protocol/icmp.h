@@ -24,18 +24,18 @@ enum class IcmpDestUnreachableCode : uint8_t {
 /// @brief 已校验的回显消息，标识和序号为主机序，载荷借用原消息。
 struct IcmpEcho {
     static constexpr size_t kHeaderLength = 8;
-    IcmpEchoType type;
-    uint16_t identifier;
-    uint16_t sequence;
-    std::span<const std::byte> payload;
+    IcmpEchoType type = IcmpEchoType::kReply;
+    uint16_t identifier = 0;
+    uint16_t sequence = 0;
+    std::span<const std::byte> payload{};
 };
 
 /// @brief 已校验的 ICMPv4 目标不可达消息（Type 3）；quoted 借用原 IPv4 头及前 8 字节载荷。
 struct IcmpDestUnreachable {
     static constexpr uint8_t kType = 3;
     static constexpr size_t kHeaderLength = 8;
-    IcmpDestUnreachableCode code;
-    std::span<const std::byte> quoted;
+    IcmpDestUnreachableCode code = IcmpDestUnreachableCode::kNetUnreachable;
+    std::span<const std::byte> quoted{};
 };
 
 /// @brief 校验完整 ICMPv4 回显消息的长度、类型、代码和校验和；失败返回解析错误。

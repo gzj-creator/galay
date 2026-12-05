@@ -376,7 +376,17 @@ public:
      * @return 协程任务，完成后返回 RpcHeartbeatResult 结果
      */
     Task<RpcHeartbeatResult> send_heartbeat() {
-        return m_channel->send_heartbeat();
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            co_return RpcHeartbeatResult(std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot send unary heartbeat on RpcClient after stream creation")));
+        }
+        auto hb_res = co_await m_channel->send_heartbeat();
+        if (!hb_res.has_value()) {
+            co_return RpcHeartbeatResult(std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC heartbeat")));
+        }
+        co_return std::move(hb_res.value());
     }
 
     /**
@@ -405,7 +415,7 @@ public:
     std::expected<RpcStreamImpl<SocketType, Strategy>, RpcError> create_stream(uint32_t stream_id,
                                                                                const std::string& service = {},
                                                                                const std::string& method = {}) {
-        if (!m_channel || !m_connected || !m_channel->ready()) {
+        if (!m_channel || !m_connected.load(std::memory_order_acquire) || !m_channel->ready()) {
             RPC_LOG_WARN("[client] [stream] [not-connected]",
                          "stream_id={} service={} method={}",
                          stream_id,
@@ -414,6 +424,12 @@ public:
             return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
                                             "Client is not connected"));
         }
+        if (m_channel->loops_started()) {
+            return std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot create stream on RpcClient after unary channel loops have started"));
+        }
+        m_stream_created.store(true, std::memory_order_release);
         return RpcStreamImpl<SocketType, Strategy>(m_channel->socket(), m_channel->ring_buffer(), stream_id, service, method);
     }
 
@@ -422,7 +438,8 @@ public:
      * @return 协程任务，完成后返回 std::expected<void, IOError> 结果
      */
     Task<std::expected<void, IOError>> close() {
-        m_connected = false;
+        m_connected.store(false, std::memory_order_release);
+        m_stream_created.store(false, std::memory_order_release);
         if (!m_channel) {
             co_return std::expected<void, IOError>{};
         }
@@ -470,7 +487,9 @@ public:
     /**
      * @brief 当前是否处于已连接且底层通道就绪状态
      */
-    bool is_connected() const noexcept { return m_connected && m_channel && m_channel->ready(); }
+    bool is_connected() const noexcept {
+        return m_connected.load(std::memory_order_acquire) && m_channel && m_channel->ready();
+    }
 
 private:
     static std::vector<char> copy_payload(const char* payload, size_t payload_len) {
@@ -486,12 +505,22 @@ private:
                                                        bool end_of_stream,
                                                        std::vector<char> payload,
                                                        RpcCallOptions options) {
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            co_return RpcCallResult(std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation")));
+        }
         if (auto reconnect_result = co_await ensure_connected_for_next_call(); !reconnect_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::kUnavailable, "Failed to schedule RPC reconnect")));
         } else if (!reconnect_result.value().has_value()) {
             co_return RpcCallResult(std::unexpected(
                 RpcError::from(reconnect_result.value().error(), RpcErrorCode::kUnavailable)));
+        }
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            co_return RpcCallResult(std::unexpected(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation")));
         }
         auto call_result = co_await m_channel->call_with_mode_owned(std::move(service),
                                                                     std::move(method),
@@ -530,11 +559,12 @@ private:
                 }
                 m_channel.reset();
             }
+            m_stream_created.store(false, std::memory_order_release);
             auto channel = make_channel();
             auto task_result = co_await channel->connect(m_host, m_port);
             if (!task_result.has_value()) {
                 last_error = std::unexpected(IOError(kConnectFailed, 0));
-                m_connected = false;
+                m_connected.store(false, std::memory_order_release);
                 if (attempt + 1 < attempts && m_reconnect_policy.backoff.count() > 0) {
                     co_await sleep(m_reconnect_policy.backoff);
                 }
@@ -544,12 +574,13 @@ private:
             auto result = std::move(task_result.value());
             if (result.has_value()) {
                 m_channel = std::move(channel);
-                m_connected = true;
+                m_stream_created.store(false, std::memory_order_release);
+                m_connected.store(true, std::memory_order_release);
                 co_return std::move(result);
             }
 
             last_error = std::unexpected(result.error());
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
             if (attempt + 1 < attempts && m_reconnect_policy.backoff.count() > 0) {
                 co_await sleep(m_reconnect_policy.backoff);
             }
@@ -558,7 +589,26 @@ private:
     }
 
     Task<std::expected<void, IOError>> ensure_connected_for_next_call() {
-        if (m_connected) {
+        if (m_connected.load(std::memory_order_acquire)) {
+            co_return std::expected<void, IOError>{};
+        }
+        if (!m_has_endpoint || m_reconnect_policy.max_attempts <= 1) {
+            co_return std::unexpected(IOError(kConnectFailed, 0));
+        }
+        auto lock_res = co_await m_connect_mutex.lock();
+        if (!lock_res.has_value()) {
+            co_return std::unexpected(lock_res.error());
+        }
+        struct UnlockGuard {
+            AsyncMutex* mutex;
+            ~UnlockGuard() {
+                if (mutex != nullptr) {
+                    mutex->unlock();
+                }
+            }
+        } guard{&m_connect_mutex};
+
+        if (m_connected.load(std::memory_order_acquire)) {
             co_return std::expected<void, IOError>{};
         }
         if (!m_has_endpoint || m_reconnect_policy.max_attempts <= 1) {
@@ -577,18 +627,20 @@ private:
         }
         const auto code = result.error().code();
         if (code == RpcErrorCode::kConnectionClosed || code == RpcErrorCode::kUnavailable) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
         }
     }
 
     std::unique_ptr<RpcChannelImpl<SocketType, Strategy>> m_channel;  ///< 一元RPC连接通道
     RpcClientConfig m_config;                     ///< 客户端配置
+    AsyncMutex m_connect_mutex;                   ///< 串行化自动重连避免并发替换通道
     std::atomic<uint32_t> m_stream_id;            ///< 自增流ID
     RpcReconnectPolicy m_reconnect_policy;        ///< opt-in重连策略
     std::string m_host;                            ///< 最近一次连接地址
     uint16_t m_port = 0;                           ///< 最近一次连接端口
     bool m_has_endpoint = false;                   ///< 是否已有可重连端点
-    bool m_connected = false;                      ///< 最近一次连接是否成功
+    std::atomic<bool> m_connected{false};          ///< 最近一次连接是否成功
+    std::atomic<bool> m_stream_created{false};     ///< 当前连接是否已创建流会话
 };
 
 /// @brief RPC调用等待体类型别名（AsyncTcpSocket）

@@ -768,30 +768,65 @@ inline std::expected<std::string, EtcdError> build_watch_request_body(
 
     std::string body;
     auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("create_request");
-    (void)writer.start_object();
-    (void)writer.key("key");
-    (void)writer.string(encode_base64(key));
+    auto check_step = [](json::result<void> step) -> std::optional<EtcdError> {
+        if (!step.has_value()) {
+            return EtcdError(EtcdErrorType::kInternal, "encode watch request body: " + step.error());
+        }
+        return std::nullopt;
+    };
+    if (auto err = check_step(writer.start_object())) {
+        return std::unexpected(std::move(*err));
+    }
+    if (auto err = check_step(writer.key("create_request"))) {
+        return std::unexpected(std::move(*err));
+    }
+    if (auto err = check_step(writer.start_object())) {
+        return std::unexpected(std::move(*err));
+    }
+    if (auto err = check_step(writer.key("key"))) {
+        return std::unexpected(std::move(*err));
+    }
+    if (auto err = check_step(writer.string(encode_base64(key)))) {
+        return std::unexpected(std::move(*err));
+    }
     if (options.prefix) {
-        (void)writer.key("range_end");
-        (void)writer.string(encode_base64(make_prefix_range_end(std::string(key))));
+        if (auto err = check_step(writer.key("range_end"))) {
+            return std::unexpected(std::move(*err));
+        }
+        if (auto err = check_step(writer.string(encode_base64(make_prefix_range_end(std::string(key)))))) {
+            return std::unexpected(std::move(*err));
+        }
     }
     if (options.start_revision.has_value()) {
-        (void)writer.key("start_revision");
-        (void)writer.string(std::to_string(options.start_revision.value()));
+        if (auto err = check_step(writer.key("start_revision"))) {
+            return std::unexpected(std::move(*err));
+        }
+        if (auto err = check_step(writer.string(std::to_string(options.start_revision.value())))) {
+            return std::unexpected(std::move(*err));
+        }
     }
     if (options.prev_kv) {
-        (void)writer.key("prev_kv");
-        (void)writer.boolean(true);
+        if (auto err = check_step(writer.key("prev_kv"))) {
+            return std::unexpected(std::move(*err));
+        }
+        if (auto err = check_step(writer.boolean(true))) {
+            return std::unexpected(std::move(*err));
+        }
     }
     if (options.progress_notify) {
-        (void)writer.key("progress_notify");
-        (void)writer.boolean(true);
+        if (auto err = check_step(writer.key("progress_notify"))) {
+            return std::unexpected(std::move(*err));
+        }
+        if (auto err = check_step(writer.boolean(true))) {
+            return std::unexpected(std::move(*err));
+        }
     }
-    (void)writer.end_object();
-    (void)writer.end_object();
+    if (auto err = check_step(writer.end_object())) {
+        return std::unexpected(std::move(*err));
+    }
+    if (auto err = check_step(writer.end_object())) {
+        return std::unexpected(std::move(*err));
+    }
     if (auto done = writer.finish(); !done.has_value()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode watch request body: " + done.error()));
     }

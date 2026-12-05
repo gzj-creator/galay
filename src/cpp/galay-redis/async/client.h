@@ -24,6 +24,7 @@
 #include "../../galay-ssl/async/ssl_socket.h"
 #endif
 #include <concepts>
+#include <functional>
 #include <memory>
 #include <string>
 #include <expected>
@@ -494,6 +495,7 @@ namespace galay::redis
          * @return 该操作已禁用，不可调用
          */
         RedisExchangeOperationFor<Strategy> batch_borrowed(std::string&& encoded, size_t expected_replies) = delete;
+        RedisExchangeOperationFor<Strategy> make_error_exchange(RedisError error);
 
         // ======================== 连接管理 ========================
 
@@ -527,18 +529,34 @@ namespace galay::redis
          * @return const AsyncRedisConfig& 引用
          */
         const AsyncRedisConfig& async_config() const { return m_config; }
+        using PushHandler = std::function<void(RedisValue)>;
+
+        void set_push_handler(PushHandler handler) { m_push_handler = std::move(handler); }
+        [[nodiscard]] const PushHandler& push_handler() const noexcept { return m_push_handler; }
+
         /**
          * @brief 设置关闭状态
          * @param closed 是否已关闭
          * @return 无返回值
          */
-        void set_closed(bool closed) { m_is_closed = closed; }
+        void set_closed(bool closed)
+        {
+            m_is_closed = closed;
+            if (closed) {
+                m_is_connected = false;
+            }
+        }
+
+        void set_connected(bool connected) noexcept { m_is_connected = connected; }
+        [[nodiscard]] bool is_connected() const noexcept { return m_is_connected && !m_is_closed; }
 
         /**
          * @brief 关闭连接
          * @return 关闭操作等待体
          */
         auto close() {
+            m_is_closed = true;
+            m_is_connected = false;
             return m_socket.close();
         }
 
@@ -556,7 +574,9 @@ namespace galay::redis
         AsyncRedisConfig m_config;                            ///< 异步配置
         galay::utils::RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer; ///< 接收环形缓冲区
         std::string m_parse_buffer;                           ///< 可复用的解析拼接缓冲区
+        PushHandler m_push_handler;                           ///< RESP3 主动推送回调
         IOScheduler* m_scheduler;                             ///< IO 调度器
+        bool m_is_connected = false;                          ///< 是否已完成建连握手
         bool m_is_closed = false;                             ///< 连接关闭标志
         protocol::RespParser m_parser;                        ///< RESP 协议解析器
     };
@@ -635,6 +655,9 @@ namespace galay::redis
          * @return 命令交换操作等待体
          */
         detail::RedissExchangeOperation batch(std::span<const RedisCommandView> commands);
+        detail::RedissExchangeOperation make_error_exchange(RedisError error);
+        void set_push_handler(std::function<void(RedisValue)> handler);
+        [[nodiscard]] bool is_connected() const;
 
         /**
          * @brief 获取异步配置

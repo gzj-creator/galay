@@ -28,6 +28,7 @@
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
 #include "../utils/runtime_compat.h"
+#include "rpc_call.h"
 #include "rpc_interceptor.h"
 #include "rpc_server.h"
 #include "rpc_service.h"
@@ -40,7 +41,9 @@
 
 #include <array>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
+#include <type_traits>
 #include <netinet/in.h>
 #include <sys/socket.h>
 #endif
@@ -80,12 +83,71 @@ inline bool rpc_tls_compiled() noexcept
 namespace tls_detail
 {
 
+inline std::optional<std::chrono::milliseconds>
+remaining_timeout_ms(const std::optional<RpcClock::time_point>& deadline) noexcept
+{
+    if (!deadline.has_value()) {
+        return std::nullopt;
+    }
+    const auto now = RpcClock::now();
+    if (now >= *deadline) {
+        return std::chrono::milliseconds(0);
+    }
+    const auto diff = *deadline - now;
+    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(diff);
+    if (ms.count() == 0 && diff.count() > 0) {
+        ms = std::chrono::milliseconds(1);
+    }
+    return ms;
+}
+
+template<typename ErrT>
+inline bool is_stream_timeout_error(const ErrT& err) noexcept
+{
+    using CleanErr = std::remove_cvref_t<ErrT>;
+    if constexpr (std::is_same_v<CleanErr, galay::ssl::SslError>) {
+        return err.code() == galay::ssl::SslErrorCode::kTimeout ||
+               err.code() == galay::ssl::SslErrorCode::kHandshakeTimeout;
+    } else if constexpr (std::is_same_v<CleanErr, galay::kernel::IOError>) {
+        return galay::kernel::IOError::contains(err.code(), galay::kernel::kTimeout);
+    } else {
+        return false;
+    }
+}
+
 template<galay::async::AsyncByteStream Stream>
 inline galay::kernel::Task<std::expected<void, RpcError>>
-read_exact(Stream& stream, char* dst, size_t len)
+read_exact(Stream& stream,
+           char* dst,
+           size_t len,
+           std::optional<RpcClock::time_point> deadline = std::nullopt)
 {
     size_t received = 0;
     while (received < len) {
+        if (deadline.has_value()) {
+            const auto rem = remaining_timeout_ms(deadline);
+            if (rem->count() <= 0) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
+            }
+            if constexpr (requires { stream.recv(dst + received, len - received).timeout(*rem); }) {
+                auto r = co_await stream.recv(dst + received, len - received).timeout(*rem);
+                if (!r.has_value()) {
+                    if (is_stream_timeout_error(r.error())) {
+                        co_return std::unexpected(
+                            RpcError(RpcErrorCode::kDeadlineExceeded, r.error().message()));
+                    }
+                    co_return std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, r.error().message()));
+                }
+                if (*r == 0) {
+                    co_return std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "TLS peer closed connection"));
+                }
+                received += *r;
+                continue;
+            }
+        }
         auto r = co_await stream.recv(dst + received, len - received);
         if (!r.has_value()) {
             co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, r.error().message()));
@@ -100,10 +162,37 @@ read_exact(Stream& stream, char* dst, size_t len)
 
 template<galay::async::AsyncByteStream Stream>
 inline galay::kernel::Task<std::expected<void, RpcError>>
-write_exact(Stream& stream, const char* src, size_t len)
+write_exact(Stream& stream,
+            const char* src,
+            size_t len,
+            std::optional<RpcClock::time_point> deadline = std::nullopt)
 {
     size_t sent = 0;
     while (sent < len) {
+        if (deadline.has_value()) {
+            const auto rem = remaining_timeout_ms(deadline);
+            if (rem->count() <= 0) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
+            }
+            if constexpr (requires { stream.send(src + sent, len - sent).timeout(*rem); }) {
+                auto w = co_await stream.send(src + sent, len - sent).timeout(*rem);
+                if (!w.has_value()) {
+                    if (is_stream_timeout_error(w.error())) {
+                        co_return std::unexpected(
+                            RpcError(RpcErrorCode::kDeadlineExceeded, w.error().message()));
+                    }
+                    co_return std::unexpected(
+                        RpcError(RpcErrorCode::kInternalError, w.error().message()));
+                }
+                if (*w == 0) {
+                    co_return std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "TLS write returned zero bytes"));
+                }
+                sent += *w;
+                continue;
+            }
+        }
         auto w = co_await stream.send(src + sent, len - sent);
         if (!w.has_value()) {
             co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, w.error().message()));
@@ -166,10 +255,48 @@ make_tls_context(galay::ssl::SslMethod method, const RpcTlsConfig& tls_cfg)
         ctx.disable_session_cache();
     }
     if (tls_cfg.enable_ktls) {
-        // kTLS 属内核加速选项，不支持的平台静默回退至用户态 OpenSSL
-        (void)ctx.enable_ktls(true);
+        if (auto ktls_res = ctx.enable_ktls(true); !ktls_res) {
+            RPC_LOG_DEBUG("[tls] [ktls] [fallback]",
+                          "reason={}",
+                          ktls_res.error().message());
+        }
     }
     return ctx;
+}
+
+inline galay::kernel::Task<void>
+close_ssl_socket_logged(galay::ssl::SslSocket& sock, const char* stage, bool send_close_notify)
+{
+    if (send_close_notify) {
+        auto sd_res = co_await sock.shutdown();
+        if (!sd_res) {
+            RPC_LOG_DEBUG("[tls] [shutdown] [skip]",
+                          "stage={} reason={}",
+                          stage,
+                          sd_res.error().message());
+        }
+    }
+    auto cl_res = co_await sock.close();
+    if (!cl_res) {
+        RPC_LOG_DEBUG("[tls] [close] [fail]",
+                      "stage={} reason={}",
+                      stage,
+                      cl_res.error().message());
+    }
+    co_return;
+}
+
+inline galay::kernel::Task<void>
+close_tcp_socket_logged(galay::async::AsyncTcpSocket& sock, const char* stage)
+{
+    auto cl_res = co_await sock.close();
+    if (!cl_res) {
+        RPC_LOG_DEBUG("[tls] [tcp-close] [fail]",
+                      "stage={} reason={}",
+                      stage,
+                      cl_res.error().message());
+    }
+    co_return;
 }
 
 } // namespace tls_detail
@@ -206,9 +333,22 @@ public:
             co_return std::unexpected(ctx_res.error());
         }
 
-        // 先销毁旧 socket，再替换 SslContext，保持 SslContext 生命周期覆盖所有 SslSocket
-        m_socket.reset();
-        m_connected = false;
+        m_connected.store(false, std::memory_order_release);
+        abort_raw_socket();
+
+        auto lock_res = co_await m_io_mutex.lock();
+        if (!lock_res) {
+            co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
+        }
+        UnlockGuard guard{&m_io_mutex};
+
+        // 先安全关闭并销毁旧 socket，再替换 SslContext，保持 SslContext 生命周期覆盖所有 SslSocket
+        m_connected.store(false, std::memory_order_release);
+        m_raw_fd.store(-1, std::memory_order_release);
+        if (m_socket) {
+            co_await tls_detail::close_ssl_socket_logged(*m_socket, "reconnect-cleanup", true);
+            m_socket.reset();
+        }
         m_ssl_ctx.emplace(std::move(*ctx_res));
 
         auto sock = std::make_unique<galay::ssl::SslSocket>(&*m_ssl_ctx, galay::kernel::IPType::IPV4);
@@ -216,62 +356,99 @@ public:
             co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, "Failed to create SslSocket"));
         }
         if (auto r = sock->option().handle_non_block(); !r) {
+            co_await tls_detail::close_ssl_socket_logged(*sock, "client-nonblock", false);
             co_return std::unexpected(RpcError::from(r.error()));
         }
         if (m_tcp_no_delay) {
             if (auto r = sock->option().handle_tcp_no_delay(); !r) {
+                co_await tls_detail::close_ssl_socket_logged(*sock, "client-nodelay", false);
                 co_return std::unexpected(RpcError::from(r.error()));
             }
         }
         const std::string& sni = m_tls_config.sni_hostname.empty() ? host : m_tls_config.sni_hostname;
         if (!sni.empty()) {
             if (auto r = sock->set_hostname(sni); !r) {
+                co_await tls_detail::close_ssl_socket_logged(*sock, "client-hostname", false);
                 co_return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, r.error().message()));
             }
         }
 
+        m_raw_fd.store(sock->handle().fd, std::memory_order_release);
         galay::kernel::Host target(galay::kernel::IPType::IPV4, host, port);
         auto conn_res = co_await sock->connect(target);
         if (!conn_res) {
-            (void)co_await sock->close();
+            m_raw_fd.store(-1, std::memory_order_release);
+            co_await tls_detail::close_ssl_socket_logged(*sock, "client-connect", false);
             co_return std::unexpected(RpcError::from(conn_res.error(), RpcErrorCode::kUnavailable));
         }
         auto hs_res = co_await sock->handshake();
         if (!hs_res) {
-            (void)co_await sock->close();
+            m_raw_fd.store(-1, std::memory_order_release);
+            co_await tls_detail::close_ssl_socket_logged(*sock, "client-handshake", false);
             co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                                "TLS handshake failed: " + hs_res.error().message()));
         }
 
+        m_raw_fd.store(sock->handle().fd, std::memory_order_release);
         m_socket = std::move(sock);
-        m_connected = true;
+        m_connected.store(true, std::memory_order_release);
         co_return std::expected<void, RpcError>{};
     }
 
     /**
-     * @brief 发起一元加密 RPC 调用
+     * @brief 发起一元加密 RPC 调用（支持 metadata、timeout/deadline 与取消令牌）
      */
     galay::kernel::Task<std::expected<RpcResponse, RpcError>>
-    call(std::string service, std::string method, std::string payload)
+    call(std::string service,
+         std::string method,
+         std::string payload,
+         const RpcCallOptions& options = {})
     {
-        if (!m_connected || !m_socket) {
+        const auto cancel_token = options.cancellation_token();
+        if (cancel_token.has_value() && cancel_token->cancelled()) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC call cancelled"));
+        }
+
+        const auto deadline = options.effective_deadline(RpcClock::now());
+        if (deadline.has_value() && RpcClock::now() >= *deadline) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
+        }
+
+        if (!m_connected.load(std::memory_order_acquire) || !m_socket) {
             co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client not connected"));
         }
 
-        auto lock_res = co_await m_io_mutex.lock();
-        if (!lock_res) {
-            co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
-        }
-        struct UnlockGuard {
-            galay::kernel::AsyncMutex* mutex;
-            ~UnlockGuard() {
-                if (mutex != nullptr) {
-                    mutex->unlock();
-                }
+        if (deadline.has_value()) {
+            const auto rem = tls_detail::remaining_timeout_ms(deadline);
+            if (rem->count() <= 0) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
             }
-        } guard{&m_io_mutex};
+            auto lock_res = co_await m_io_mutex.lock().timeout(*rem);
+            if (!lock_res) {
+                if (tls_detail::is_stream_timeout_error(lock_res.error())) {
+                    co_return std::unexpected(
+                        RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call timed out waiting for I/O lock"));
+                }
+                co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
+            }
+        } else {
+            auto lock_res = co_await m_io_mutex.lock();
+            if (!lock_res) {
+                co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
+            }
+        }
+        UnlockGuard guard{&m_io_mutex};
 
-        if (!m_connected || !m_socket) {
+        if (cancel_token.has_value() && cancel_token->cancelled()) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC call cancelled"));
+        }
+        if (deadline.has_value() && RpcClock::now() >= *deadline) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
+        }
+        if (!m_connected.load(std::memory_order_acquire) || !m_socket) {
             co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client closed"));
         }
 
@@ -282,6 +459,7 @@ public:
         request.end_of_stream(true);
         request.service_name(std::move(service));
         request.method_name(std::move(method));
+        request.metadata() = options.metadata();
         request.payload(payload.data(), payload.size());
 
         std::vector<char> wire;
@@ -289,45 +467,64 @@ public:
             co_return std::unexpected(enc.error());
         }
 
-        auto wr = co_await tls_detail::write_exact(*m_socket, wire.data(), wire.size());
+        bool cancelled_during_io = false;
+        RpcCancellationRegistration cancel_reg;
+        if (cancel_token.has_value()) {
+            cancel_reg = cancel_token->register_callback([this, &cancelled_during_io]() noexcept {
+                cancelled_during_io = true;
+                m_connected.store(false, std::memory_order_release);
+                abort_raw_socket();
+            });
+            if (cancelled_during_io) {
+                co_return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC call cancelled"));
+            }
+        }
+
+        auto fail_io = [&](RpcError fallback) -> std::unexpected<RpcError> {
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
+            if (cancelled_during_io || (cancel_token.has_value() && cancel_token->cancelled())) {
+                return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC call cancelled"));
+            }
+            return std::unexpected(std::move(fallback));
+        };
+
+        auto wr = co_await tls_detail::write_exact(*m_socket, wire.data(), wire.size(), deadline);
         if (!wr.has_value()) {
-            m_connected = false;
-            co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, "TLS write task failed"));
+            co_return fail_io(RpcError(RpcErrorCode::kInternalError, "TLS write task failed"));
         }
         if (!wr->has_value()) {
-            m_connected = false;
-            co_return std::unexpected(wr->error());
+            co_return fail_io(wr->error());
         }
 
         char header_buf[RPC_HEADER_SIZE];
-        auto hr = co_await tls_detail::read_exact(*m_socket, header_buf, RPC_HEADER_SIZE);
+        auto hr = co_await tls_detail::read_exact(*m_socket, header_buf, RPC_HEADER_SIZE, deadline);
         if (!hr.has_value()) {
-            m_connected = false;
-            co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, "TLS header read task failed"));
+            co_return fail_io(RpcError(RpcErrorCode::kInternalError, "TLS header read task failed"));
         }
         if (!hr->has_value()) {
-            m_connected = false;
-            co_return std::unexpected(hr->error());
+            co_return fail_io(hr->error());
         }
 
         RpcHeader header;
         if (!header.deserialize(header_buf) ||
             header.m_type != static_cast<uint8_t>(RpcMessageType::RESPONSE)) {
-            m_connected = false;
-            co_return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Invalid TLS RPC response header"));
+            co_return fail_io(RpcError(RpcErrorCode::kInvalidResponse, "Invalid TLS RPC response header"));
         }
 
         std::vector<char> body(header.m_body_length);
         if (header.m_body_length > 0) {
-            auto br = co_await tls_detail::read_exact(*m_socket, body.data(), body.size());
+            auto br = co_await tls_detail::read_exact(*m_socket, body.data(), body.size(), deadline);
             if (!br.has_value()) {
-                m_connected = false;
-                co_return std::unexpected(RpcError(RpcErrorCode::kInternalError, "TLS body read task failed"));
+                co_return fail_io(RpcError(RpcErrorCode::kInternalError, "TLS body read task failed"));
             }
             if (!br->has_value()) {
-                m_connected = false;
-                co_return std::unexpected(br->error());
+                co_return fail_io(br->error());
             }
+        }
+        cancel_reg.deactivate();
+        if (cancelled_during_io) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kCancelled, "TLS RPC call cancelled"));
         }
 
         RpcResponse response;
@@ -335,11 +532,13 @@ public:
         response.call_mode(rpc_decode_call_mode(header.m_flags));
         response.end_of_stream(rpc_is_end_stream(header.m_flags));
         if (!response.deserialize_body(body.data(), body.size())) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
             co_return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Malformed TLS RPC response body"));
         }
         if (response.request_id() != req_id) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
             co_return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Mismatched TLS RPC request id"));
         }
         co_return response;
@@ -350,7 +549,7 @@ public:
      */
     galay::kernel::Task<std::expected<void, RpcError>> send_heartbeat()
     {
-        if (!m_connected || !m_socket) {
+        if (!m_connected.load(std::memory_order_acquire) || !m_socket) {
             co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client not connected"));
         }
 
@@ -358,20 +557,18 @@ public:
         if (!lock_res) {
             co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
         }
-        struct UnlockGuard {
-            galay::kernel::AsyncMutex* mutex;
-            ~UnlockGuard() {
-                if (mutex != nullptr) {
-                    mutex->unlock();
-                }
-            }
-        } guard{&m_io_mutex};
+        UnlockGuard guard{&m_io_mutex};
+
+        if (!m_connected.load(std::memory_order_acquire) || !m_socket) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client closed"));
+        }
 
         const uint32_t hb_id = m_next_request_id.fetch_add(1, std::memory_order_relaxed);
         auto frame = rpc_build_heartbeat_frame(hb_id);
         auto wr = co_await tls_detail::write_exact(*m_socket, frame.data(), frame.size());
         if (!wr.has_value() || !wr->has_value()) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
             co_return std::unexpected(wr.has_value() ? wr->error()
                                                      : RpcError(RpcErrorCode::kInternalError, "TLS heartbeat write failed"));
         }
@@ -379,7 +576,8 @@ public:
         char header_buf[RPC_HEADER_SIZE];
         auto hr = co_await tls_detail::read_exact(*m_socket, header_buf, RPC_HEADER_SIZE);
         if (!hr.has_value() || !hr->has_value()) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
             co_return std::unexpected(hr.has_value() ? hr->error()
                                                      : RpcError(RpcErrorCode::kInternalError, "TLS heartbeat read failed"));
         }
@@ -387,7 +585,8 @@ public:
         if (!header.deserialize(header_buf) ||
             header.m_type != static_cast<uint8_t>(RpcMessageType::HEARTBEAT) ||
             header.m_request_id != hb_id) {
-            m_connected = false;
+            m_connected.store(false, std::memory_order_release);
+            abort_raw_socket();
             co_return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Invalid TLS heartbeat pong"));
         }
         co_return std::expected<void, RpcError>{};
@@ -398,12 +597,25 @@ public:
      */
     galay::kernel::Task<std::expected<void, RpcError>> close()
     {
-        m_connected = false;
+        m_connected.store(false, std::memory_order_release);
+        abort_raw_socket();
+
+        auto lock_res = co_await m_io_mutex.lock();
+        if (!lock_res) {
+            co_return std::unexpected(RpcError::from(lock_res.error(), RpcErrorCode::kInternalError));
+        }
+        UnlockGuard guard{&m_io_mutex};
+
+        m_connected.store(false, std::memory_order_release);
+        m_raw_fd.store(-1, std::memory_order_release);
         if (!m_socket) {
             co_return std::expected<void, RpcError>{};
         }
-        // 关闭阶段对端可能已先关闭，忽略 shutdown 错误继续关闭 fd
-        (void)co_await m_socket->shutdown();
+        if (auto sd_res = co_await m_socket->shutdown(); !sd_res) {
+            RPC_LOG_DEBUG("[tls] [client-close] [shutdown-skip]",
+                          "reason={}",
+                          sd_res.error().message());
+        }
         auto close_res = co_await m_socket->close();
         m_socket.reset();
         if (!close_res) {
@@ -412,10 +624,39 @@ public:
         co_return std::expected<void, RpcError>{};
     }
 
-    [[nodiscard]] bool is_connected() const noexcept { return m_connected && m_socket != nullptr; }
+    [[nodiscard]] bool is_connected() const noexcept
+    {
+        return m_connected.load(std::memory_order_acquire) && m_socket != nullptr;
+    }
     [[nodiscard]] const galay::ssl::SslSocket* socket() const noexcept { return m_socket.get(); }
 
 private:
+    struct UnlockGuard {
+        galay::kernel::AsyncMutex* mutex;
+        ~UnlockGuard() {
+            if (mutex != nullptr) {
+                mutex->unlock();
+            }
+        }
+    };
+
+    void abort_raw_socket() noexcept
+    {
+        const int fd = m_raw_fd.load(std::memory_order_acquire);
+        if (fd >= 0) {
+            int rc = 0;
+            do {
+                rc = ::shutdown(fd, SHUT_RDWR);
+            } while (rc < 0 && errno == EINTR);
+            if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+                RPC_LOG_DEBUG("[tls] [client-abort] [shutdown-fail]",
+                              "fd={} errno={}",
+                              fd,
+                              errno);
+            }
+        }
+    }
+
     RpcTlsConfig m_tls_config;
     bool m_tcp_no_delay = true;
     // m_ssl_ctx 必须先于 m_socket 声明，确保 m_socket 先析构
@@ -423,7 +664,8 @@ private:
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
     galay::kernel::AsyncMutex m_io_mutex;
     std::atomic<uint32_t> m_next_request_id{1};
-    bool m_connected = false;
+    std::atomic<int> m_raw_fd{-1};
+    std::atomic<bool> m_connected{false};
 };
 
 /**
@@ -593,7 +835,12 @@ private:
                 do {
                     rc = ::shutdown(fd, SHUT_RDWR);
                 } while (rc < 0 && errno == EINTR);
-                (void)rc; // 停机唤醒 accept 时忽略已关闭错误
+                if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+                    RPC_LOG_DEBUG("[tls-server] [shutdown-listener] [fail]",
+                                  "fd={} errno={}",
+                                  fd,
+                                  errno);
+                }
             }
         }
         m_listener_fds.clear();
@@ -611,10 +858,10 @@ private:
             if (scheduler == nullptr ||
                 !galay::kernel::schedule_task(scheduler, handle_tls_connection(*acc))) {
                 galay::async::AsyncTcpSocket fallback(*acc);
-                (void)co_await fallback.close();
+                co_await tls_detail::close_tcp_socket_logged(fallback, "accept-schedule-fail");
             }
         }
-        (void)co_await listener.close();
+        co_await tls_detail::close_tcp_socket_logged(listener, "accept-loop-exit");
         co_return;
     }
 
@@ -623,17 +870,27 @@ private:
         galay::ssl::SslSocket sock(&*m_ssl_ctx, accepted_handle);
         if (!sock.is_valid()) {
             galay::async::AsyncTcpSocket fallback(accepted_handle);
-            (void)co_await fallback.close();
+            co_await tls_detail::close_tcp_socket_logged(fallback, "ssl-socket-invalid");
             co_return;
         }
-        (void)sock.option().handle_non_block();
+        if (auto non_block_res = sock.option().handle_non_block(); !non_block_res) {
+            RPC_LOG_WARN("[tls-server] [nonblock] [fail]",
+                         "error={}",
+                         non_block_res.error().message());
+            co_await tls_detail::close_ssl_socket_logged(sock, "server-nonblock", false);
+            co_return;
+        }
         if (m_config.tcp_no_delay) {
-            (void)sock.option().handle_tcp_no_delay();
+            if (auto nodelay_res = sock.option().handle_tcp_no_delay(); !nodelay_res) {
+                RPC_LOG_WARN("[tls-server] [nodelay] [fail]",
+                             "error={}",
+                             nodelay_res.error().message());
+            }
         }
 
         auto hs = co_await sock.handshake();
         if (!hs) {
-            (void)co_await sock.close();
+            co_await tls_detail::close_ssl_socket_logged(sock, "server-handshake", false);
             co_return;
         }
 
@@ -720,8 +977,7 @@ private:
             }
         }
 
-        (void)co_await sock.shutdown();
-        (void)co_await sock.close();
+        co_await tls_detail::close_ssl_socket_logged(sock, "server-conn-exit", true);
         co_return;
     }
 

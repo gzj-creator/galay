@@ -146,9 +146,9 @@ private:
         kStopping,
     };
     struct Subscription {
-        explicit Subscription(RequestId requestId, SubscriptionFilter acceptedFilter)
+        explicit Subscription(const RequestId& requestId, SubscriptionFilter acceptedFilter)
             : events(256)
-            , id(std::move(requestId))
+            , id(requestId)
             , filter(std::move(acceptedFilter))
         {
         }
@@ -176,8 +176,11 @@ private:
 
     galay::kernel::Task<void> process(http::HttpConn& conn, http::HttpRequest& request);
     galay::kernel::Task<void> listen(http::HttpConn& conn,
-                                     const ParsedRequest& request);
-    galay::kernel::Task<void> send_response(http::HttpConn& conn, const HttpResult& result);
+                                     const ParsedRequest& request,
+                                     bool keep_alive = true);
+    galay::kernel::Task<void> send_response(http::HttpConn& conn,
+                                            const HttpResult& result,
+                                            bool keep_alive = true);
     galay::kernel::Task<HttpResult> dispatch(const ParsedRequest& request);
     HttpResult error(const std::optional<RequestId>& id, int code, std::string_view message,
                      std::optional<std::string_view> data = std::nullopt,

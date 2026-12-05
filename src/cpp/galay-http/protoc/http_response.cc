@@ -96,35 +96,40 @@ namespace galay::http
             header_bytes = header_consumed;
             newly_consumed = header_consumed;
             m_headerParsed = true;
-            m_body_suppressed = request_method == HttpMethod::HEAD;
+            const int status_int = static_cast<int>(m_header.code());
+            m_body_suppressed = (request_method == HttpMethod::HEAD) ||
+                                (status_int >= 100 && status_int < 200) ||
+                                status_int == 204 ||
+                                status_int == 304;
+            const auto* te = detail::get_header_value_ptr_loose(m_header.header_pairs(), "transfer-encoding");
+            const auto* content_length = detail::get_header_value_ptr_loose(m_header.header_pairs(), "content-length");
+            if (te != nullptr) {
+                if (content_length != nullptr) {
+                    return {kBadRequest, -1};
+                }
+                is_chunked = detail::header_value_contains_token(*te, "chunked");
+            }
+            if (content_length != nullptr) {
+                auto parsed_length = detail::parse_size_t_strict(*content_length);
+                if (!parsed_length.has_value()) {
+                    return {kBadRequest, -1};
+                }
+                if (!m_body_suppressed) {
+                    m_contentLength = parsed_length.value();
+                    if (max_body_size != 0 && m_contentLength > max_body_size) {
+                        return {kRequestEntityTooLarge, -1};
+                    }
+                }
+            }
             if (m_body_suppressed) {
                 return {kNoError, newly_consumed};
-            }
-            if (const auto* te = detail::get_header_value_ptr_loose(m_header.header_pairs(), "transfer-encoding");
-                te != nullptr) {
-                is_chunked = detail::header_value_contains_token(*te, "chunked");
             }
 
             if (is_chunked) {
                 // chunked body 继续往下解析
             } else {
-                // header解析完成，获取Content-Length
-                const auto* content_length = detail::get_header_value_ptr_loose(m_header.header_pairs(), "content-length");
-                if (content_length == nullptr || content_length->empty()) {
+                if (content_length == nullptr || m_contentLength == 0) {
                     // 没有body，解析完成
-                    return {kNoError, newly_consumed};
-                }
-
-                auto parsed_length = detail::parse_size_t_strict(*content_length);
-                if (!parsed_length.has_value()) {
-                    return {kBadRequest, -1};
-                }
-                m_contentLength = parsed_length.value();
-                if (max_body_size != 0 && m_contentLength > max_body_size) {
-                    return {kRequestEntityTooLarge, -1};
-                }
-
-                if (m_contentLength == 0) {
                     return {kNoError, newly_consumed};
                 }
                 constexpr size_t kInitialBodyReserveLimit = 64 * 1024;
@@ -158,7 +163,12 @@ namespace galay::http
 
             if (chunk_result.value().first) {
                 detail::remove_header_pair_loose(m_header.header_pairs(), "transfer-encoding");
-                m_header.header_pairs().add_header_pair("content-length", std::to_string(m_body.size()));
+                detail::remove_header_pair_loose(m_header.header_pairs(), "content-length");
+                const HttpErrorCode cl_err =
+                    m_header.header_pairs().add_header_pair("content-length", std::to_string(m_body.size()));
+                if (cl_err != kNoError) {
+                    return {cl_err, -1};
+                }
                 m_contentLength = m_body.size();
                 m_bodyParsed = m_contentLength;
             }

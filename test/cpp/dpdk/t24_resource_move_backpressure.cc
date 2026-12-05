@@ -168,12 +168,14 @@ int main() {
         CHECK(net::read_octets<6>(delivered[0].data(), 0) == peer_mac);
     }
 
-    // 4. 验证 SourcePortPool O(1) 分配与拉模式大流零 ENOBUFS 丢段。
+    // 4. 验证 SourcePortPool O(1) 分配、无 TSO 端口自动钳位 max_tso_size=0 与拉模式大流零 ENOBUFS 丢段。
     auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+    client_cfg.max_tso_size = 32768;
     auto server_cfg = fixture::tcp_config(fixture::kServerIp);
     auto client_stack = tcp::TcpStack::create(client_cfg);
     auto server_stack = tcp::TcpStack::create(server_cfg);
     CHECK(client_stack && server_stack && server_stack->listen({.port = fixture::kServerPort}));
+    CHECK(client_stack->config().max_tso_size == 32768);
     auto port_pool = dpdk::tcp::SourcePortPool::create(bundle->local_port, 0, fixture::kClientIp,
                                                  fixture::kServerIp, fixture::kServerPort, {50000, 50015});
     CHECK(port_pool && port_pool->capacity() == 16);
@@ -184,6 +186,21 @@ int main() {
     auto client_ep = dpdk::tcp::TcpEndpoint<EchoApp>::create(bundle->local_ctx, *client_stack, local_mac, client_app, real_hz, 0, &bundle->local_port);
     auto server_ep = dpdk::tcp::TcpEndpoint<EchoApp>::create(bundle->peer_ctx, *server_stack, peer_mac, server_app, real_hz, 0, &bundle->peer_port);
     CHECK(client_ep && server_ep);
+    CHECK(client_stack->config().max_tso_size == 0);
+
+    // 验证 attach_payload_chain 清除源 mbuf 遗留卸载标志且正确挂载切片
+    {
+        auto direct_src = bundle->local_ctx.allocate(0, 128);
+        CHECK(direct_src);
+        direct_src->raw()->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_GOOD | RTE_MBUF_F_TX_IPV4 | RTE_MBUF_F_TX_TCP_SEG;
+        direct_src->raw()->tx_offload = 0x123456;
+        auto attached = bundle->local_ctx.attach_payload_chain(54, direct_src->raw(), direct_src->data().subspan(16, 64));
+        CHECK(attached && attached->segment_count() == 2 && attached->packet_length() == 54 + 64);
+        const rte_mbuf* indirect_seg = attached->raw()->next;
+        CHECK(indirect_seg != nullptr);
+        CHECK((indirect_seg->ol_flags & ~(RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL)) == 0);
+        CHECK(indirect_seg->tx_offload == 0);
+    }
     stack::Ipv4Router client_router{*client_ep};
     stack::Ipv4Router server_router{*server_ep};
     dpdk::PollLoop client_loop{client_router, bundle->local_ctx};
@@ -193,16 +210,16 @@ int main() {
     CHECK(cid);
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while ((!client_app.id || !server_app.id) && std::chrono::steady_clock::now() < deadline) {
-        static_cast<void>(client_loop.poll_once());
-        static_cast<void>(server_loop.poll_once());
+        CHECK(client_loop.poll_once().tx.pending <= 32);
+        CHECK(server_loop.poll_once().tx.pending <= 32);
     }
     CHECK(client_app.id && server_app.id);
 
     std::vector<std::byte> bulk(65536, std::byte{0x3c});
     CHECK(client_stack->send(*cid, bulk) == bulk.size());
     while (server_app.received < bulk.size() && std::chrono::steady_clock::now() < deadline) {
-        static_cast<void>(client_loop.poll_once());
-        static_cast<void>(server_loop.poll_once());
+        CHECK(client_loop.poll_once().tx.pending <= 32);
+        CHECK(server_loop.poll_once().tx.pending <= 32);
     }
     CHECK(server_app.received == bulk.size());
     CHECK(client_ep->stats().tx_errors == 0 && server_ep->stats().tx_errors == 0);

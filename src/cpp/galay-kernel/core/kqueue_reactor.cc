@@ -13,7 +13,9 @@
 #ifdef USE_KQUEUE
 
 #include "awaitable.h"
+#include "../common/log_macro.h"
 
+#include <algorithm>
 #include <cerrno>
 #include <expected>
 
@@ -544,28 +546,80 @@ int KqueueReactor::flush_pending_changes() {
     if (m_pending_changes.empty()) {
         return 0;
     }
-    while (true) {
-        const int ret = kevent(m_kqueue_fd, m_pending_changes.data(),
-                               static_cast<int>(m_pending_changes.size()),
-                               nullptr, 0, nullptr);
-        if (ret >= 0) {
-            m_pending_changes.clear();
-            return 0;
+    int first_error = 0;
+#ifdef EV_RECEIPT
+    std::array<struct kevent, BATCH_THRESHOLD> receipts{};
+    const struct timespec zero_timeout{0, 0};
+    size_t offset = 0;
+    while (offset < m_pending_changes.size()) {
+        const size_t chunk = std::min(BATCH_THRESHOLD, m_pending_changes.size() - offset);
+        for (size_t i = 0; i < chunk; ++i) {
+            m_pending_changes[offset + i].flags =
+                static_cast<uint16_t>(m_pending_changes[offset + i].flags | EV_RECEIPT);
         }
-        if (errno == EINTR) {
-            continue;
+        const int ret = kevent(m_kqueue_fd,
+                               m_pending_changes.data() + offset,
+                               static_cast<int>(chunk),
+                               receipts.data(),
+                               static_cast<int>(chunk),
+                               &zero_timeout);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            first_error = errno;
+            break;
         }
-        const uint32_t sys = static_cast<uint32_t>(errno);
-        detail::store_backend_error(m_last_error_code, kNotReady, sys);
+        for (int i = 0; i < ret; ++i) {
+            const auto& receipt = receipts[static_cast<size_t>(i)];
+            if ((receipt.flags & EV_ERROR) != 0 &&
+                receipt.data != 0 &&
+                receipt.data != ENOENT &&
+                first_error == 0) {
+                first_error = static_cast<int>(receipt.data);
+            }
+        }
+        offset += chunk;
+    }
+#else
+    const struct timespec zero_timeout{0, 0};
+    size_t index = 0;
+    while (index < m_pending_changes.size()) {
+        const int ret = kevent(m_kqueue_fd,
+                               &m_pending_changes[index],
+                               1,
+                               nullptr,
+                               0,
+                               &zero_timeout);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            if (errno != ENOENT && first_error == 0) {
+                first_error = errno;
+            }
+        }
+        ++index;
+    }
+#endif
+    m_pending_changes.clear();
+    if (first_error != 0) {
+        detail::store_backend_error(
+            m_last_error_code, kNotReady, static_cast<uint32_t>(first_error));
         return -1;
     }
+    return 0;
 }
 
 void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_coordinator) {
-    // 合并 changelist 与 eventlist 为单次 kevent 系统调用，减少内核往返。
-    const struct kevent* changelist = m_pending_changes.empty() ? nullptr : m_pending_changes.data();
-    const int nchanges = static_cast<int>(m_pending_changes.size());
-    const int nev = kevent(m_kqueue_fd, changelist, nchanges,
+    // 先以零超时 EV_RECEIPT 提交待生效变更，避免阻塞等待期间被 EINTR 中断导致已生效变更重放。
+    if (!m_pending_changes.empty()) {
+        if (flush_pending_changes() < 0) {
+            GALAY_KERNEL_LOG_WARN("[kqueue] [flush]",
+                                  "flush_pending_changes failed before poll");
+        }
+    }
+    const int nev = kevent(m_kqueue_fd, nullptr, 0,
                            m_events.data(), m_max_events, &timeout);
     if (nev < 0) {
         if (errno == EINTR) {
@@ -575,7 +629,6 @@ void KqueueReactor::poll(const struct timespec& timeout, WakeCoordinator& wake_c
             m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
         return;
     }
-    m_pending_changes.clear();
 
     for (int i = 0; i < nev; ++i) {
         struct kevent& ev = m_events[i];

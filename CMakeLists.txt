@@ -188,10 +188,12 @@ function(galay_install_native_cpp23_module_target target module_dir)
     endif()
 endfunction()
 
+set(_galay_main_export_has_cxx_modules OFF)
 foreach(_galay_mod IN LISTS _galay_cpp23_module_targets)
     string(TOUPPER "${_galay_mod}" _galay_mod_upper)
     if(TARGET "galay-${_galay_mod}" AND GALAY_${_galay_mod_upper}_CPP23_MODULES_EFFECTIVE)
         galay_install_native_cpp23_module_target("galay-${_galay_mod}" "galay-${_galay_mod}")
+        set(_galay_main_export_has_cxx_modules ON)
     endif()
 endforeach()
 
@@ -209,11 +211,20 @@ if(TARGET galay-dpdk)
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
         )
     endif()
-    install(EXPORT galayDpdkTargets
-        NAMESPACE galay::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
-        FILE galayDpdkTargets.cmake
-    )
+    if(GALAY_INSTALL_CPP23_MODULE_INTERFACES AND GALAY_DPDK_CPP23_MODULES_EFFECTIVE)
+        install(EXPORT galayDpdkTargets
+            NAMESPACE galay::
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
+            FILE galayDpdkTargets.cmake
+            CXX_MODULES_DIRECTORY cxx-modules-dpdk
+        )
+    else()
+        install(EXPORT galayDpdkTargets
+            NAMESPACE galay::
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
+            FILE galayDpdkTargets.cmake
+        )
+    endif()
 endif()
 
 # A CMake generator may be unable to build C++ module file sets while mcpp can
@@ -360,10 +371,7 @@ write_basic_package_version_file(
     COMPATIBILITY SameMajorVersion
 )
 
-if(GALAY_INSTALL_CPP23_MODULE_INTERFACES AND
-   (GALAY_KERNEL_CPP23_MODULES_EFFECTIVE OR
-    GALAY_RPC_CPP23_MODULES_EFFECTIVE OR
-    GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE))
+if(GALAY_INSTALL_CPP23_MODULE_INTERFACES AND _galay_main_export_has_cxx_modules)
     install(EXPORT galayTargets
         NAMESPACE galay::
         DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay

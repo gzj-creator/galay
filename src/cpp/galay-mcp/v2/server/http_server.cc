@@ -1,5 +1,6 @@
 #include "http_server.h"
 #include "../common/http_headers.h"
+#include "../../common/mcp_log.h"
 
 #include <charconv>
 #include <chrono>
@@ -481,7 +482,8 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         if (it == m_tools.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
         handler = it->second.handler;
         std::expected<std::string, McpError> value;
-        co_await handler(arguments.value(), value);
+        auto call_status = co_await handler(arguments.value(), value);
+        if (!call_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
         if (!value) co_return error(id, value.error());
         co_return HttpResult{200, make_result_response(id, ToolCallResult::text(value.value()).encode())};
     }
@@ -496,7 +498,8 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         reader = it->second.reader;
         mimeType = it->second.resource.mimeType;
         std::expected<std::string, McpError> value;
-        co_await reader(uri.value(), value);
+        auto read_status = co_await reader(uri.value(), value);
+        if (!read_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
         if (!value) co_return error(id, value.error());
         co_return HttpResult{200, make_result_response(id, ReadResourceResult::text(uri.value(), value.value(), mimeType).encode())};
     }
@@ -511,7 +514,8 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
         if (it == m_prompts.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
         getter = it->second.getter;
         std::expected<std::string, McpError> value;
-        co_await getter(name.value(), arguments.value(), value);
+        auto prompt_status = co_await getter(name.value(), arguments.value(), value);
+        if (!prompt_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
         if (!value) co_return error(id, value.error());
         co_return HttpResult{200, make_result_response(id, prompt_result(value.value()))};
     }
@@ -589,17 +593,24 @@ void McpHttpServer::close_subscriptions()
 
 galay::kernel::Task<void> McpHttpServer::listen(
     http::HttpConn& conn,
-    const ParsedRequest& request)
+    const ParsedRequest& request,
+    bool keep_alive)
 {
     auto params = object_params(request);
     if (!params) {
-        co_await send_response(conn, error(request.request.id, params.error()));
+        auto sent = co_await send_response(conn, error(request.request.id, params.error()), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     auto requested = json::decode_member<SubscriptionFilter>(*params, "notifications")
         .transform_error([](const std::string& message) { return McpError::invalid_params(message); });
     if (!requested) {
-        co_await send_response(conn, error(request.request.id, requested.error()));
+        auto sent = co_await send_response(conn, error(request.request.id, requested.error()), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
 
@@ -610,14 +621,20 @@ galay::kernel::Task<void> McpHttpServer::listen(
     auto state = std::unique_ptr<Subscription>(new (std::nothrow) Subscription{
         request.request.id, accepted_filter(requested.value())});
     if (!state) {
-        co_await send_response(conn, error(request.request.id,
-            McpError::overload("subscription allocation failed")));
+        auto sent = co_await send_response(conn, error(request.request.id,
+            McpError::overload("subscription allocation failed")), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     auto* subscription = state.get();
     auto submitted = submit_registration(std::move(state));
     if (!submitted) {
-        co_await send_response(conn, error(request.request.id, submitted.error()));
+        auto sent = co_await send_response(conn, error(request.request.id, submitted.error()), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     const auto registered = co_await subscription->registered.wait();
@@ -631,14 +648,16 @@ galay::kernel::Task<void> McpHttpServer::listen(
     http::HttpResponseHeader header;
     header.version() = http::HttpVersion::HttpVersion_1_1;
     header.code() = http::HttpStatusCode::OK_200;
-    header.header_pairs().add_header_pair("Content-Type", "text/event-stream");
-    header.header_pairs().add_header_pair("Cache-Control", "no-cache");
-    header.header_pairs().add_header_pair("Transfer-Encoding", "chunked");
-    header.header_pairs().add_header_pair("Connection", "close");
-    header.header_pairs().add_header_pair("X-Accel-Buffering", "no");
+    const bool headers_ok =
+        header.header_pairs().add_header_pair("Content-Type", "text/event-stream") == http::kNoError &&
+        header.header_pairs().add_header_pair("Cache-Control", "no-cache") == http::kNoError &&
+        header.header_pairs().add_header_pair("Transfer-Encoding", "chunked") == http::kNoError &&
+        header.header_pairs().add_header_pair("Connection", "close") == http::kNoError &&
+        header.header_pairs().add_header_pair("X-Accel-Buffering", "no") == http::kNoError;
     auto writer = conn.get_writer();
 
     do {
+        if (!headers_ok) break;
         auto sendHeader = co_await writer.send_header(std::move(header));
         if (!sendHeader || !sendHeader.value()) break;
         const auto acknowledged = encode_sse_event(
@@ -675,7 +694,10 @@ galay::kernel::Task<void> McpHttpServer::listen(
     } while (false);
     // SSE stream advertised Connection: close; close socket before returning to HttpServer loop.
     auto closeResult = co_await conn.close();
-    (void)closeResult;
+    if (!closeResult) {
+        MCP_LOG_DEBUG("[v2_http_server]", "SSE connection close failed error={}",
+                      closeResult.error().message());
+    }
     // Last node access: the owner may reclaim it as soon as finished is visible.
     // The operation lease keeps the server alive through wake_owner().
     subscription->finished.store(true, std::memory_order_release);
@@ -683,7 +705,8 @@ galay::kernel::Task<void> McpHttpServer::listen(
 }
 
 galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
-                                                      const HttpResult& result)
+                                                      const HttpResult& result,
+                                                      bool keep_alive)
 {
     const std::string body = result.body;
     const std::string_view reason = http::http_status_code_to_string_view(
@@ -697,14 +720,26 @@ galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
     wire.append(reasonText.data(), reasonText.size());
     wire += "\r\n";
     wire += "Server: " + m_serverName + "/" + m_serverVersion + "\r\n";
-    wire += "Content-Type: application/json\r\nConnection: keep-alive\r\nContent-Length: ";
+    wire += "Content-Type: application/json\r\nConnection: ";
+    wire += keep_alive ? "keep-alive" : "close";
+    wire += "\r\nContent-Length: ";
     wire += std::to_string(body.size());
     wire += "\r\n\r\n";
     wire += body;
     auto writer = conn.get_writer();
     while (true) {
         auto sent = co_await writer.send(std::move(wire));
-        if (!sent || sent.value()) break;
+        if (!sent) {
+            MCP_LOG_DEBUG("[v2_http_server]", "response send failed error={}",
+                          sent.error().message());
+            auto close_res = co_await conn.close();
+            if (!close_res) {
+                MCP_LOG_DEBUG("[v2_http_server]", "socket close after send failure failed error={}",
+                              close_res.error().message());
+            }
+            break;
+        }
+        if (sent.value()) break;
     }
     co_return;
 }
@@ -712,52 +747,75 @@ galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
 galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
                                                  http::HttpRequest& request)
 {
+    const bool keep_alive = request.header().is_keep_alive() && !request.header().is_connection_close();
     if (!valid_origin(request)) {
-        co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
-                                         "Invalid Origin", std::nullopt, 403));
+        auto sent = co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
+                                         "Invalid Origin", std::nullopt, 403), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     if (m_policy.http_auth.enabled()) {
         const std::string auth_header = request.header().header_pairs().get_value("Authorization");
         auto auth_result = m_policy.http_auth.validate(auth_header);
         if (!auth_result) {
-            co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
-                                             auth_result.error().message(), std::nullopt, 401));
+            auto sent = co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
+                                             auth_result.error().message(), std::nullopt, 401), keep_alive);
+            if (!sent) {
+                MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+            }
             co_return;
         }
     }
     auto inFlight = InFlightLease::try_acquire(
         m_inFlightRequests, m_policy.transport.max_in_flight_requests);
     if (!inFlight) {
-        co_await send_response(conn, error(std::nullopt,
-            McpError::overload("Too many in-flight requests"), 503));
+        auto sent = co_await send_response(conn, error(std::nullopt,
+            McpError::overload("Too many in-flight requests"), 503), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     auto parsed = parse_request(request.body_str());
     if (!parsed) {
-        co_await send_response(conn, error(std::nullopt, parsed.error()));
+        auto sent = co_await send_response(conn, error(std::nullopt, parsed.error()), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     auto headerValidation = validate_headers(request, parsed.value());
     if (!headerValidation) {
-        co_await send_response(conn, error(parsed->request.id,
+        auto sent = co_await send_response(conn, error(parsed->request.id,
                                          ErrorCodes::HEADER_MISMATCH,
                                          "Header mismatch",
                                          headerValidation.error().details(),
-                                         400));
+                                         400), keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     if (parsed->request.meta.protocolVersion != MCP_VERSION) {
-        co_await send_response(conn, HttpResult{
+        auto sent = co_await send_response(conn, HttpResult{
             400, make_unsupported_protocol_version_response(
                      parsed->request.id,
                      parsed->request.meta.protocolVersion,
-                     {MCP_VERSION})});
+                     {MCP_VERSION})}, keep_alive);
+        if (!sent) {
+            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+        }
         co_return;
     }
     if (parsed->request.method == Methods::SUBSCRIPTIONS_LISTEN) {
         inFlight.release();
-        co_await listen(conn, parsed.value());
+        auto listen_status = co_await listen(conn, parsed.value(), keep_alive);
+        if (!listen_status) {
+            MCP_LOG_WARN("[v2_http_server]", "listen task failed error={}",
+                         listen_status.error().message());
+        }
         co_return;
     }
     auto dispatched = co_await dispatch(parsed.value());
@@ -770,7 +828,10 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
     if (result.body.size() > m_policy.transport.max_response_bytes) {
         result = error(std::nullopt, ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400);
     }
-    co_await send_response(conn, result);
+    auto sent = co_await send_response(conn, result, keep_alive);
+    if (!sent) {
+        MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
+    }
 }
 
 void McpHttpServer::start()
@@ -802,12 +863,21 @@ void McpHttpServer::start()
     auto* server = this;
     router.add_handler<http::HttpMethod::POST>("/mcp",
         [server](http::HttpConn& conn, http::HttpRequest request) -> galay::kernel::Task<void> {
+            const bool keep_alive = request.header().is_keep_alive() && !request.header().is_connection_close();
             if (request.body_str().size() > server->m_policy.transport.max_http_body_bytes) {
-                co_await server->send_response(conn, server->error(std::nullopt,
-                    ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400));
+                auto sent = co_await server->send_response(conn, server->error(std::nullopt,
+                    ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400), keep_alive);
+                if (!sent) {
+                    MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}",
+                                 sent.error().message());
+                }
                 co_return;
             }
-            co_await server->process(conn, request);
+            auto proc_status = co_await server->process(conn, request);
+            if (!proc_status) {
+                MCP_LOG_ERROR("[v2_http_server]", "POST /mcp handler task failed error={}",
+                              proc_status.error().message());
+            }
         });
     m_httpServer.start(std::move(router));
     if (!m_httpServer.is_running()) {

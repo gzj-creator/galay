@@ -134,6 +134,10 @@ bool run_resume_admission_scenario() {
         std::cerr << "[T97] dedicated resume queue should contain admitted tasks\n";
         return false;
     }
+    if (worker.has_pending_normal_injected()) {
+        std::cerr << "[T97] resume-only admission must not flag normal_inject_outstanding\n";
+        return false;
+    }
 
     const size_t drained = worker.drain_injected();
     if (drained != kResumeCount) {

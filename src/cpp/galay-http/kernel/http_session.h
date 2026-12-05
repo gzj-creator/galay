@@ -97,21 +97,63 @@ struct HttpSessionState {
      * @return 解析完成返回 true
      */
     bool parse_from_ring_buffer() {
-        auto read_iovecs = borrow_read_iovecs(m_session->get_ring_buffer());
-        if (read_iovecs.empty()) {
-            return false;
-        }
+        while (true) {
+            auto read_iovecs = borrow_read_iovecs(m_session->get_ring_buffer());
+            if (read_iovecs.empty()) {
+                return false;
+            }
 
-        // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM)
-        if (!m_response.is_header_parsed() && read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
-            auto [error_code, consumed] = parse_http1_response_fast(
-                static_cast<const char*>(read_iovecs[0].iov_base),
-                read_iovecs[0].iov_len,
-                m_session->get_reader_setting().get_max_body_size(),
-                m_request.header().method(),
-                m_response);
+            // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM)
+            if (!m_response.is_header_parsed() && read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
+                auto [error_code, consumed] = parse_http1_response_fast(
+                    static_cast<const char*>(read_iovecs[0].iov_base),
+                    read_iovecs[0].iov_len,
+                    m_session->get_reader_setting().get_max_body_size(),
+                    m_request.header().method(),
+                    m_response,
+                    m_session->get_reader_setting().get_max_header_size());
+                if (consumed > 0) {
+                    m_session->get_ring_buffer().consume(consumed);
+                }
+
+                if (error_code == kHeaderInComplete || error_code == kIncomplete) {
+                    if (m_total_received >= m_session->get_reader_setting().get_max_header_size() &&
+                        !m_response.is_complete()) {
+                        set_parse_error(HttpError(kHeaderTooLarge));
+                        return true;
+                    }
+                    return false;
+                }
+
+                if (error_code != kNoError) {
+                    set_parse_error(HttpError(error_code));
+                    return true;
+                }
+
+                if (!m_response.is_complete()) {
+                    return false;
+                }
+
+                const int status_int = static_cast<int>(m_response.header().code());
+                if (status_int >= 100 && status_int < 200 && status_int != 101) {
+                    m_response.reset();
+                    m_total_received = m_session->get_ring_buffer().readable();
+                    continue;
+                }
+
+                m_response_value = std::optional<HttpResponse>(std::move(m_response));
+                return true;
+            }
+
+            if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) {
+                return false;
+            }
+
+            auto [error_code, consumed] =
+                m_response.from_io_vec(m_parse_iovecs, m_session->get_reader_setting().get_max_body_size(),
+                                       m_request.header().method());
             if (consumed > 0) {
-                m_session->get_ring_buffer().consume(consumed);
+                m_session->get_ring_buffer().consume(static_cast<size_t>(consumed));
             }
 
             if (error_code == kHeaderInComplete || error_code == kIncomplete) {
@@ -132,41 +174,16 @@ struct HttpSessionState {
                 return false;
             }
 
+            const int status_int = static_cast<int>(m_response.header().code());
+            if (status_int >= 100 && status_int < 200 && status_int != 101) {
+                m_response.reset();
+                m_total_received = m_session->get_ring_buffer().readable();
+                continue;
+            }
+
             m_response_value = std::optional<HttpResponse>(std::move(m_response));
             return true;
         }
-
-        if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) {
-            return false;
-        }
-
-        auto [error_code, consumed] =
-            m_response.from_io_vec(m_parse_iovecs, m_session->get_reader_setting().get_max_body_size(),
-                                   m_request.header().method());
-        if (consumed > 0) {
-            m_session->get_ring_buffer().consume(static_cast<size_t>(consumed));
-        }
-
-        if (error_code == kHeaderInComplete || error_code == kIncomplete) {
-            if (m_total_received >= m_session->get_reader_setting().get_max_header_size() &&
-                !m_response.is_complete()) {
-                set_parse_error(HttpError(kHeaderTooLarge));
-                return true;
-            }
-            return false;
-        }
-
-        if (error_code != kNoError) {
-            set_parse_error(HttpError(error_code));
-            return true;
-        }
-
-        if (!m_response.is_complete()) {
-            return false;
-        }
-
-        m_response_value = std::optional<HttpResponse>(std::move(m_response));
-        return true;
     }
 
     bool prepare_recv_window() { ///< 准备 TCP 接收窗口

@@ -10,6 +10,7 @@
 
 #include "runtime.h"
 #include "timer_scheduler.h"
+#include "../common/log_macro.h"
 #include <thread>
 
 #if defined(__APPLE__) || defined(__FreeBSD__)
@@ -249,11 +250,21 @@ void Runtime::apply_affinity_config()
     if (affinity.mode == RuntimeAffinityConfig::Mode::Sequential) {
         uint32_t cpu = 0;
         for (size_t i = 0; i < affinity.seq_io_count && i < m_io_schedulers.size(); ++i) {
-            m_io_schedulers[i]->set_affinity(cpu % cpuCount);
+            const uint32_t target_cpu = cpu % cpuCount;
+            if (!m_io_schedulers[i]->set_affinity(target_cpu)) {
+                GALAY_KERNEL_LOG_WARN("[runtime] [affinity]",
+                                      "io scheduler {} set_affinity cpu={} failed",
+                                      i, target_cpu);
+            }
             ++cpu;
         }
         for (size_t i = 0; i < affinity.seq_parallel_count && i < m_parallel_schedulers.size(); ++i) {
-            m_parallel_schedulers[i]->set_affinity(cpu % cpuCount);
+            const uint32_t target_cpu = cpu % cpuCount;
+            if (!m_parallel_schedulers[i]->set_affinity(target_cpu)) {
+                GALAY_KERNEL_LOG_WARN("[runtime] [affinity]",
+                                      "parallel scheduler {} set_affinity cpu={} failed",
+                                      i, target_cpu);
+            }
             ++cpu;
         }
         return;
@@ -265,10 +276,20 @@ void Runtime::apply_affinity_config()
     }
 
     for (size_t i = 0; i < m_io_schedulers.size(); ++i) {
-        m_io_schedulers[i]->set_affinity(affinity.custom_io_cpus[i]);
+        const uint32_t target_cpu = affinity.custom_io_cpus[i];
+        if (!m_io_schedulers[i]->set_affinity(target_cpu)) {
+            GALAY_KERNEL_LOG_WARN("[runtime] [affinity]",
+                                  "io scheduler {} set_affinity cpu={} failed",
+                                  i, target_cpu);
+        }
     }
     for (size_t i = 0; i < m_parallel_schedulers.size(); ++i) {
-        m_parallel_schedulers[i]->set_affinity(affinity.custom_parallel_cpus[i]);
+        const uint32_t target_cpu = affinity.custom_parallel_cpus[i];
+        if (!m_parallel_schedulers[i]->set_affinity(target_cpu)) {
+            GALAY_KERNEL_LOG_WARN("[runtime] [affinity]",
+                                  "parallel scheduler {} set_affinity cpu={} failed",
+                                  i, target_cpu);
+        }
     }
 }
 

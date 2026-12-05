@@ -199,8 +199,7 @@ std::expected<size_t, net::ParseError> encode_segment(std::span<std::byte> out, 
     }
     const auto bytes = segment.payload.bytes();
     if (!bytes.empty()) {
-        // memcpy 返回目标地址，不报告错误。
-        static_cast<void>(std::memcpy(out.data() + prefix, bytes.data(), bytes.size()));
+        std::memcpy(out.data() + prefix, bytes.data(), bytes.size());
     }
     const TcpSpec spec{
         .source_port = segment.flow.local_port,
@@ -211,7 +210,7 @@ std::expected<size_t, net::ParseError> encode_segment(std::span<std::byte> out, 
         .window = segment.window,
         .options = std::span{options}.first(option_size),
     };
-    const auto mode = segment.gso_mss > 0 ? TcpChecksumMode::kHardwareTso
+    const auto mode = (skip_checksum && segment.gso_mss > 0) ? TcpChecksumMode::kHardwareTso
                     : (skip_checksum ? TcpChecksumMode::kHardwareChecksum : TcpChecksumMode::kSoftware);
     const uint32_t payload_sum = mode == TcpChecksumMode::kSoftware ? net::internet_checksum_sum(bytes) : 0;
     const auto written = write_tcp_header(out.first(prefix), spec, bytes.size(), payload_sum,

@@ -20,8 +20,7 @@ size_t count_open_fds() {
 #endif
     size_t count = 0;
     std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(fd_dir, ec)) {
-        (void)entry;
+    for ([[maybe_unused]] const auto& entry : std::filesystem::directory_iterator(fd_dir, ec)) {
         ++count;
     }
     return count;

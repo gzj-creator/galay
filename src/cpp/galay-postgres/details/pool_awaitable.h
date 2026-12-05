@@ -7,6 +7,7 @@
 #define GALAY_POSTGRES_DETAILS_POOL_AWAITABLE_H
 
 #include "../async/conn_pool.h"
+#include "../base/postgres_log.h"
 
 namespace galay::postgres::detail
 {
@@ -22,19 +23,71 @@ struct PostgresPoolAwaitableTraits
     using Error = PostgresError;
     using TaskRef = galay::kernel::TaskRef;
 
+    static galay::kernel::Task<void> reconnect_trampoline(std::shared_ptr<Waiter> waiter)
+    {
+        if (waiter != nullptr && waiter->run_reconnect != nullptr) {
+            waiter->run_reconnect(*waiter);
+        }
+        co_return;
+    }
+
+    template <typename SchedulerPtr>
+    static bool dispatch_reconnect_trampoline(void* raw_scheduler,
+                                              std::shared_ptr<Waiter> waiter)
+    {
+        auto* scheduler = static_cast<SchedulerPtr>(raw_scheduler);
+        if (scheduler == nullptr || waiter == nullptr) {
+            return false;
+        }
+        if constexpr (requires {
+            { galay::kernel::schedule_task(scheduler, reconnect_trampoline(std::move(waiter))) }
+                -> std::convertible_to<bool>;
+        }) {
+            return galay::kernel::schedule_task(scheduler, reconnect_trampoline(std::move(waiter)));
+        } else if constexpr (requires {
+            { galay::kernel::schedule_task(*scheduler, reconnect_trampoline(std::move(waiter))) }
+                -> std::convertible_to<bool>;
+        }) {
+            return galay::kernel::schedule_task(*scheduler, reconnect_trampoline(std::move(waiter)));
+        } else {
+            auto* io_scheduler = static_cast<galay::kernel::IOScheduler*>(scheduler);
+            return galay::kernel::schedule_task(
+                io_scheduler, reconnect_trampoline(std::move(waiter)));
+        }
+    }
+
     /**
      * @brief 创建绑定当前协程唤醒器的 Postgres 等待节点。
      * @tparam Promise 协程 promise 类型。
+     * @param pool 目标连接池引用。
      * @param handle 当前协程句柄。
+     * @param awaitable 当前获取等待体指针。
+     * @param runner 所属调度器上执行的重连启动函数。
      * @return 连接池等待节点。
      */
     template <typename Promise>
     static std::shared_ptr<Waiter> make_waiter(
+        Pool& pool,
         std::coroutine_handle<Promise> handle,
         void* awaitable = nullptr,
-        typename Waiter::ReconnectStarter starter = nullptr)
+        typename Waiter::ReconnectRunner runner = nullptr)
     {
-        return std::make_shared<Waiter>(galay::kernel::Waker(handle), awaitable, starter);
+        auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
+        if (belong_sched != nullptr) {
+            using BelongSchedulerPtr = decltype(belong_sched);
+            return std::make_shared<Waiter>(
+                galay::kernel::Waker(handle),
+                awaitable,
+                static_cast<void*>(belong_sched),
+                runner,
+                &dispatch_reconnect_trampoline<BelongSchedulerPtr>);
+        }
+        return std::make_shared<Waiter>(
+            galay::kernel::Waker(handle),
+            awaitable,
+            static_cast<void*>(pool.m_scheduler),
+            runner,
+            &dispatch_reconnect_trampoline<galay::kernel::IOScheduler*>);
     }
 
     static Client* try_acquire(Pool& pool) { return pool.try_acquire(); }
@@ -48,8 +101,7 @@ struct PostgresPoolAwaitableTraits
 
     static bool has_idle_connection(Pool& pool) noexcept
     {
-        return pool.m_idle_connections.load(std::memory_order_acquire) > 0 ||
-               pool.m_disconnected_clients.size_approx() > 0;
+        return pool.has_available_slot();
     }
 
     static bool wake_one_waiter(Pool& pool) { return pool.wake_one_waiter(); }
@@ -64,11 +116,34 @@ struct PostgresPoolAwaitableTraits
         return waiter.client.load(std::memory_order_acquire);
     }
 
+    static bool waiter_needs_reconnect(Waiter& waiter) noexcept
+    {
+        return waiter.needs_reconnect.load(std::memory_order_acquire);
+    }
+
+    static void* waiter_awaitable(Waiter& waiter) noexcept
+    {
+        return waiter.awaitable;
+    }
+
+    static std::atomic<galay::utils::detail::PoolWaiterPhase>&
+    waiter_phase(Waiter& waiter) noexcept
+    {
+        return waiter.phase;
+    }
+
+    static void wake_waiter(Waiter& waiter) noexcept
+    {
+        waiter.waker.wake_up();
+    }
+
     /** @brief Postgres 建连失败时把客户端槽位放回可重建队列，并尝试唤醒后续等待者。 */
     static void on_connect_failure(Pool& pool, Client* client)
     {
         pool.recycle_disconnected(client);
-        (void)pool.wake_one_waiter();
+        if (pool.wake_one_waiter()) {
+            POSTGRES_LOG_TRACE("[pool]", "Reassigned PostgreSQL slot after connect failure");
+        }
     }
 
     /**

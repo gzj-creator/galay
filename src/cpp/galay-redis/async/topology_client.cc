@@ -269,6 +269,11 @@ namespace galay::redis
         bool prefer_read)
     {
         RedisClient<>* client = prefer_read ? choose_read_client() : ensure_master();
+        if (client == nullptr) {
+            return ensure_master()->make_error_exchange(
+                RedisError(RedisErrorType::kConnection,
+                           "No replica available for ReplicaOnly policy"));
+        }
         return client->batch(commands);
     }
 
@@ -425,7 +430,10 @@ namespace galay::redis
             if (!sentinel.client) {
                 continue;
             }
-            if (!sentinel.connected) {
+            if (sentinel.client->is_connected()) {
+                sentinel.connected = true;
+            } else {
+                sentinel.connected = false;
                 auto connect_result = co_await connect_to_address(sentinel.client.get(), sentinel.address);
                 if (!connect_result) {
                     continue;
@@ -448,6 +456,9 @@ namespace galay::redis
         auto master_reply = co_await selected->client->command(
             encode_command("SENTINEL", master_query_args));
         if (!master_reply) {
+            if (is_retryable_connection_error(master_reply.error())) {
+                selected->connected = false;
+            }
             co_return std::unexpected(master_reply.error());
         }
         if (!master_reply.value().has_value()) {
@@ -530,23 +541,43 @@ namespace galay::redis
                 }
             }
 
-            if (is_master_target && !m_master_connected) {
-                auto connect_result = co_await connect_to_address(ensure_master(), m_master_address);
-                if (!connect_result) {
-                    final_result = std::unexpected(connect_result.error());
+            if (is_master_target) {
+                if (ensure_master()->is_connected()) {
+                    m_master_connected = true;
                 } else {
+                    m_master_connected = false;
+                    auto connect_result = co_await connect_to_address(ensure_master(), m_master_address);
+                    if (!connect_result) {
+                        final_result = std::unexpected(connect_result.error());
+                        if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                            auto refresh_result = co_await refresh_from_sentinel();
+                            if (refresh_result) {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     m_master_connected = true;
                 }
-            } else if (!is_master_target &&
-                       replica_index != static_cast<size_t>(-1) &&
+            } else if (replica_index != static_cast<size_t>(-1) &&
                        replica_index < m_replica_addresses.size() &&
-                       replica_index < m_replica_connected.size() &&
-                       !m_replica_connected[replica_index]) {
-                const auto& addr = m_replica_addresses[replica_index];
-                auto connect_result = co_await connect_to_address(target, addr);
-                if (!connect_result) {
-                    final_result = std::unexpected(connect_result.error());
+                       replica_index < m_replica_connected.size()) {
+                if (target->is_connected()) {
+                    m_replica_connected[replica_index] = true;
                 } else {
+                    m_replica_connected[replica_index] = false;
+                    const auto& addr = m_replica_addresses[replica_index];
+                    auto connect_result = co_await connect_to_address(target, addr);
+                    if (!connect_result) {
+                        final_result = std::unexpected(connect_result.error());
+                        if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                            auto refresh_result = co_await refresh_from_sentinel();
+                            if (refresh_result) {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     m_replica_connected[replica_index] = true;
                 }
             }
@@ -565,13 +596,18 @@ namespace galay::redis
                                                          "Empty response from redis command"));
             }
 
-            if (!final_result.has_value() &&
-                is_retryable_connection_error(final_result.error()) &&
-                !m_sentinels.empty() &&
-                (attempt + 1) < max_attempts) {
-                auto refresh_result = co_await refresh_from_sentinel();
-                if (refresh_result) {
-                    continue;
+            if (is_retryable_connection_error(final_result.error())) {
+                if (is_master_target) {
+                    m_master_connected = false;
+                } else if (replica_index != static_cast<size_t>(-1) &&
+                           replica_index < m_replica_connected.size()) {
+                    m_replica_connected[replica_index] = false;
+                }
+                if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                    auto refresh_result = co_await refresh_from_sentinel();
+                    if (refresh_result) {
+                        continue;
+                    }
                 }
             }
             break;
@@ -892,7 +928,10 @@ namespace galay::redis
                 RedisError(RedisErrorType::kConnection, "No valid cluster client"));
         }
 
-        if (!seed->connected) {
+        if (seed->client->is_connected()) {
+            seed->connected = true;
+        } else {
+            seed->connected = false;
             auto connect_result = co_await connect_to_address(seed->client.get(), seed->address);
             if (!connect_result) {
                 co_return std::unexpected(connect_result.error());
@@ -903,6 +942,9 @@ namespace galay::redis
         RedisCommandBuilder command_builder;
         auto slots_result = co_await seed->client->command(command_builder.cluster_slots());
         if (!slots_result) {
+            if (!seed->client->is_connected()) {
+                seed->connected = false;
+            }
             co_return std::unexpected(slots_result.error());
         }
         if (!slots_result.value().has_value()) {
@@ -956,7 +998,10 @@ namespace galay::redis
                     RedisError(RedisErrorType::kConnection, "No target cluster node"));
             }
 
-            if (!target->connected) {
+            if (target->client->is_connected()) {
+                target->connected = true;
+            } else {
+                target->connected = false;
                 auto connect_result = co_await connect_to_address(target->client.get(), target->address);
                 if (!connect_result) {
                     co_return std::unexpected(connect_result.error());
@@ -966,6 +1011,9 @@ namespace galay::redis
 
             auto exec_result = co_await target->client->command(encode_command(cmd, args));
             if (!exec_result) {
+                if (!target->client->is_connected()) {
+                    target->connected = false;
+                }
                 co_return std::unexpected(exec_result.error());
             }
             if (!exec_result.value().has_value() || exec_result.value()->empty()) {
@@ -986,7 +1034,10 @@ namespace galay::redis
                                                      "Redirect target node unavailable"));
             }
 
-            if (!redirect_node->connected) {
+            if (redirect_node->client->is_connected()) {
+                redirect_node->connected = true;
+            } else {
+                redirect_node->connected = false;
                 auto connect_result = co_await connect_to_address(redirect_node->client.get(),
                                                                 redirect_node->address);
                 if (!connect_result) {
@@ -1018,6 +1069,9 @@ namespace galay::redis
 
                 auto asking_result = co_await redirect_node->client->batch(asking_builder.commands());
                 if (!asking_result) {
+                    if (!redirect_node->client->is_connected()) {
+                        redirect_node->connected = false;
+                    }
                     co_return std::unexpected(asking_result.error());
                 }
                 if (!asking_result.value().has_value() || asking_result.value()->size() < 2) {
@@ -1133,6 +1187,11 @@ namespace galay::redis
         bool prefer_read)
     {
         RedissClient* client = prefer_read ? choose_read_client() : ensure_master();
+        if (client == nullptr) {
+            return ensure_master()->make_error_exchange(
+                RedisError(RedisErrorType::kConnection,
+                           "No TLS replica available for ReplicaOnly policy"));
+        }
         return client->batch(commands);
     }
 
@@ -1279,7 +1338,10 @@ namespace galay::redis
             if (!sentinel.client) {
                 continue;
             }
-            if (!sentinel.connected) {
+            if (sentinel.client->is_connected()) {
+                sentinel.connected = true;
+            } else {
+                sentinel.connected = false;
                 auto connect_result = co_await connect_to_address(sentinel.client.get(), sentinel.address);
                 if (!connect_result) {
                     continue;
@@ -1302,6 +1364,9 @@ namespace galay::redis
         auto master_reply = co_await selected->client->command(
             encode_command("SENTINEL", master_query_args));
         if (!master_reply) {
+            if (is_retryable_connection_error(master_reply.error())) {
+                selected->connected = false;
+            }
             co_return std::unexpected(master_reply.error());
         }
         if (!master_reply.value().has_value()) {
@@ -1384,23 +1449,43 @@ namespace galay::redis
                 }
             }
 
-            if (is_master_target && !m_master_connected) {
-                auto connect_result = co_await connect_to_address(ensure_master(), m_master_address);
-                if (!connect_result) {
-                    final_result = std::unexpected(connect_result.error());
+            if (is_master_target) {
+                if (ensure_master()->is_connected()) {
+                    m_master_connected = true;
                 } else {
+                    m_master_connected = false;
+                    auto connect_result = co_await connect_to_address(ensure_master(), m_master_address);
+                    if (!connect_result) {
+                        final_result = std::unexpected(connect_result.error());
+                        if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                            auto refresh_result = co_await refresh_from_sentinel();
+                            if (refresh_result) {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     m_master_connected = true;
                 }
-            } else if (!is_master_target &&
-                       replica_index != static_cast<size_t>(-1) &&
+            } else if (replica_index != static_cast<size_t>(-1) &&
                        replica_index < m_replica_addresses.size() &&
-                       replica_index < m_replica_connected.size() &&
-                       !m_replica_connected[replica_index]) {
-                const auto& addr = m_replica_addresses[replica_index];
-                auto connect_result = co_await connect_to_address(target, addr);
-                if (!connect_result) {
-                    final_result = std::unexpected(connect_result.error());
+                       replica_index < m_replica_connected.size()) {
+                if (target->is_connected()) {
+                    m_replica_connected[replica_index] = true;
                 } else {
+                    m_replica_connected[replica_index] = false;
+                    const auto& addr = m_replica_addresses[replica_index];
+                    auto connect_result = co_await connect_to_address(target, addr);
+                    if (!connect_result) {
+                        final_result = std::unexpected(connect_result.error());
+                        if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                            auto refresh_result = co_await refresh_from_sentinel();
+                            if (refresh_result) {
+                                continue;
+                            }
+                        }
+                        break;
+                    }
                     m_replica_connected[replica_index] = true;
                 }
             }
@@ -1419,13 +1504,18 @@ namespace galay::redis
                                                          "Empty response from TLS redis command"));
             }
 
-            if (!final_result.has_value() &&
-                is_retryable_connection_error(final_result.error()) &&
-                !m_sentinels.empty() &&
-                (attempt + 1) < max_attempts) {
-                auto refresh_result = co_await refresh_from_sentinel();
-                if (refresh_result) {
-                    continue;
+            if (is_retryable_connection_error(final_result.error())) {
+                if (is_master_target) {
+                    m_master_connected = false;
+                } else if (replica_index != static_cast<size_t>(-1) &&
+                           replica_index < m_replica_connected.size()) {
+                    m_replica_connected[replica_index] = false;
+                }
+                if (!m_sentinels.empty() && (attempt + 1) < max_attempts) {
+                    auto refresh_result = co_await refresh_from_sentinel();
+                    if (refresh_result) {
+                        continue;
+                    }
                 }
             }
             break;
@@ -1749,7 +1839,10 @@ namespace galay::redis
                 RedisError(RedisErrorType::kConnection, "No valid TLS cluster client"));
         }
 
-        if (!seed->connected) {
+        if (seed->client->is_connected()) {
+            seed->connected = true;
+        } else {
+            seed->connected = false;
             auto connect_result = co_await connect_to_address(seed->client.get(), seed->address);
             if (!connect_result) {
                 co_return std::unexpected(connect_result.error());
@@ -1760,6 +1853,9 @@ namespace galay::redis
         RedisCommandBuilder command_builder;
         auto slots_result = co_await seed->client->command(command_builder.cluster_slots());
         if (!slots_result) {
+            if (!seed->client->is_connected()) {
+                seed->connected = false;
+            }
             co_return std::unexpected(slots_result.error());
         }
         if (!slots_result.value().has_value()) {
@@ -1813,7 +1909,10 @@ namespace galay::redis
                     RedisError(RedisErrorType::kConnection, "No target TLS cluster node"));
             }
 
-            if (!target->connected) {
+            if (target->client->is_connected()) {
+                target->connected = true;
+            } else {
+                target->connected = false;
                 auto connect_result = co_await connect_to_address(target->client.get(), target->address);
                 if (!connect_result) {
                     co_return std::unexpected(connect_result.error());
@@ -1823,6 +1922,9 @@ namespace galay::redis
 
             auto exec_result = co_await target->client->command(encode_command(cmd, args));
             if (!exec_result) {
+                if (!target->client->is_connected()) {
+                    target->connected = false;
+                }
                 co_return std::unexpected(exec_result.error());
             }
             if (!exec_result.value().has_value() || exec_result.value()->empty()) {
@@ -1843,7 +1945,10 @@ namespace galay::redis
                                                      "TLS redirect target node unavailable"));
             }
 
-            if (!redirect_node->connected) {
+            if (redirect_node->client->is_connected()) {
+                redirect_node->connected = true;
+            } else {
+                redirect_node->connected = false;
                 auto connect_result = co_await connect_to_address(redirect_node->client.get(),
                                                                 redirect_node->address);
                 if (!connect_result) {
@@ -1875,6 +1980,9 @@ namespace galay::redis
 
                 auto asking_result = co_await redirect_node->client->batch(asking_builder.commands());
                 if (!asking_result) {
+                    if (!redirect_node->client->is_connected()) {
+                        redirect_node->connected = false;
+                    }
                     co_return std::unexpected(asking_result.error());
                 }
                 if (!asking_result.value().has_value() || asking_result.value()->size() < 2) {

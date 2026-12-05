@@ -9,6 +9,7 @@ export module galay.tcp;
 export import galay.net;
 
 export namespace galay::tcp {
+using ::galay::tcp::CongestionAlgorithm;
 using ::galay::tcp::ConnectionId;
 using ::galay::tcp::ConnectionInfo;
 using ::galay::tcp::EventSink;

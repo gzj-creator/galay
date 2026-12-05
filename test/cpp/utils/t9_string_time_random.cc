@@ -216,6 +216,23 @@ void test_random() {
     rng.seed(12345);
     assert(firstInt == rng.random_int(1, 1000000));
     assert(firstHex == rng.random_hex(16));
+
+    // Multi-thread salted streams after explicit seed()
+    rng.seed(99999);
+    const uint64_t mainSample = rng.random_uint64(0, std::numeric_limits<uint64_t>::max());
+    uint64_t threadSample1 = 0;
+    uint64_t threadSample2 = 0;
+    std::thread worker1([&]() {
+        threadSample1 = rng.random_uint64(0, std::numeric_limits<uint64_t>::max());
+    });
+    worker1.join();
+    std::thread worker2([&]() {
+        threadSample2 = rng.random_uint64(0, std::numeric_limits<uint64_t>::max());
+    });
+    worker2.join();
+    if (mainSample == threadSample1 || mainSample == threadSample2 || threadSample1 == threadSample2) {
+        std::abort();
+    }
     rng.reseed();
 
     // Local generator has no shared state and no internal mutex.

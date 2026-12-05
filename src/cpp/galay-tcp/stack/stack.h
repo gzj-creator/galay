@@ -29,8 +29,8 @@ enum class TcpEventType : uint8_t { kConnected, kData, kWritable, kPeerClosed, k
 
 /// @brief 一条连接事件；携带紧凑句柄及关联四元组，关闭/错误后不可继续操作连接。
 struct TcpEvent {
-    TcpEventType type;
-    ConnectionId connection;
+    TcpEventType type = TcpEventType::kConnected;
+    ConnectionId connection{};
     TcpFlow flow{};
     /// @brief kData 事件的载荷；需要跨回调保留时应移动或复制此对象，而非只保存 bytes()。
     TcpPayload data{};
@@ -162,7 +162,7 @@ public:
         m_rx_dirty_slots.clear();
     }
     void finish_rx_burst() {
-        finish_rx_burst([](net::Ipv4Address) noexcept {});
+        finish_rx_burst([]([[maybe_unused]] net::Ipv4Address peer_ip) noexcept {});
     }
 
     /// @brief 输入已解析的 TCP 段（flow 为本地视角）；小包碎片自动紧凑拷贝以释放外部缓冲区。

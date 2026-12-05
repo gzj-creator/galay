@@ -396,6 +396,66 @@ int test_cubic_congestion_control() {
     return 0;
 }
 
+int test_cubic_high_bdp_west_and_tso_software_cksum() {
+    // 1. 验证 reset(0) 钳位最小 MSS >= 1，绝不触发除零
+    tcp::detail::CongestionControl guard_cc;
+    guard_cc.reset(0, tcp::CongestionAlgorithm::kCubic);
+    CHECK(guard_cc.window() >= 2);
+    CHECK(!guard_cc.acknowledge(100, 200, 100, true, 10, 5));
+
+    // 2. 验证 cwnd > 2 MiB 时单 MSS (1460B) ACK 下 W_est 积分累加持续增长（修复原整除截断为 0 的缺陷）
+    constexpr uint16_t kMss = 1460;
+    tcp::detail::CongestionControl cubic;
+    cubic.reset(kMss, tcp::CongestionAlgorithm::kCubic);
+    uint32_t ack = 1000;
+    for (int i = 0; i < 2300; ++i) {
+        ack += kMss;
+        CHECK(!cubic.acknowledge(kMss, ack, cubic.window(), true, 100, 1));
+    }
+    const uint32_t high_peak = cubic.window();
+    CHECK(high_peak > (3u << 20));
+    CHECK(cubic.enter_sack_recovery(high_peak, ack + high_peak));
+    ack += high_peak;
+    CHECK(!cubic.acknowledge(high_peak, ack, cubic.threshold(), true, 200, 1));
+    CHECK(!cubic.in_recovery());
+    CHECK(cubic.window() > (2u << 20));
+
+    // 启动拥塞避免纪元（201ms）并保持极小时间推进（使凹区 w_cubic 仍低于 W_est），完全依赖单 MSS ACK 推动 W_est
+    ack += kMss;
+    CHECK(!cubic.acknowledge(kMss, ack, cubic.window(), true, 201, 1));
+    const uint32_t initial_w_est = cubic.cubic_w_est();
+    const uint32_t initial_cwnd = cubic.window();
+    CHECK(initial_w_est > (2u << 20));
+
+    // 投喂约 4 个 RTT 的单 MSS ACK（6500 * 1460B ~= 9.5 MiB），W_est 与 cwnd 均必须显著增长
+    for (int i = 0; i < 6500; ++i) {
+        ack += kMss;
+        CHECK(!cubic.acknowledge(kMss, ack, cubic.window(), true, 202, 1));
+    }
+    CHECK(cubic.cubic_w_est() >= initial_w_est + 2u * kMss);
+    CHECK(cubic.window() > initial_cwnd);
+
+    // 3. 验证 encode_segment 在 skip_checksum=false 且 gso_mss>0 时仍生成合法软件校验和而非半成品 TSO 伪首部
+    std::array<std::byte, 1200> payload_bytes{};
+    for (size_t i = 0; i < payload_bytes.size(); ++i) {
+        payload_bytes[i] = static_cast<std::byte>((i * 13 + 7) & 0xff);
+    }
+    tcp::TcpSegment gso_seg{
+        .flow = {fixture::kClientIp, fixture::kServerIp, 50000, 8080},
+        .sequence = 42000,
+        .acknowledgement = 9000,
+        .window = 8192,
+        .flags = {.psh = true, .ack = true},
+        .gso_mss = 536,
+        .payload = tcp::TcpPayload::borrow(payload_bytes),
+    };
+    std::vector<std::byte> wire(tcp::segment_header_length(gso_seg) + payload_bytes.size());
+    CHECK(tcp::encode_segment(wire, gso_seg, false) == wire.size());
+    const auto parsed = tcp::parse_tcp(wire, gso_seg.flow.local_address, gso_seg.flow.remote_address, false);
+    CHECK(parsed && parsed->payload().size() == payload_bytes.size());
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -406,5 +466,6 @@ int main() {
            test_pull_backpressure_and_small_packet_truesize() ||
            test_syn_cookie_and_time_wait_reuse() ||
            test_tso_partial_sack_and_single_mss_retransmit() ||
-           test_cubic_congestion_control();
+           test_cubic_congestion_control() ||
+           test_cubic_high_bdp_west_and_tso_software_cksum();
 }

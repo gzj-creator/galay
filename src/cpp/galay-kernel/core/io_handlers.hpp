@@ -68,13 +68,17 @@ inline std::pair<std::expected<GHandle, IOError>, Host> handle_accept(GHandle li
 #if !defined(__linux__)
     if (::fcntl(handle.fd, F_SETFD, FD_CLOEXEC) < 0) {
         const auto saved_errno = static_cast<uint32_t>(errno);
-        (void)galay_close(handle.fd); // rollback on error
+        if (galay_close(handle.fd) != 0) {
+            return {std::unexpected(IOError(kDisconnectError, static_cast<uint32_t>(errno))), Host{}};
+        }
         return {std::unexpected(IOError(kAcceptFailed, saved_errno)), Host{}};
     }
     auto non_block = HandleOption(handle).handle_non_block();
     if (!non_block) {
         const auto option_error = non_block.error();
-        (void)galay_close(handle.fd); // rollback on error
+        if (galay_close(handle.fd) != 0) {
+            return {std::unexpected(IOError(kDisconnectError, static_cast<uint32_t>(errno))), Host{}};
+        }
         return {std::unexpected(option_error), Host{}};
     }
 #endif

@@ -182,7 +182,9 @@ BatchSpanProcessor::BatchSpanProcessor(std::unique_ptr<SpanExporter> exporter, B
 }
 
 BatchSpanProcessor::~BatchSpanProcessor() noexcept {
-    static_cast<void>(shutdown(std::chrono::milliseconds(500)));
+    if (!shutdown(std::chrono::milliseconds(500))) {
+        TRACING_LOG_DEBUG("[batch_processor]", "destructor shutdown timed out");
+    }
     if (m_worker.joinable()) {
         m_worker.join();
     }
@@ -343,8 +345,8 @@ void BatchSpanProcessor::worker_loop() {
             if (m_queue->empty()) {
                 break;
             }
-            if (!exportedAny) {
-                static_cast<void>(m_control->wait_for(std::chrono::milliseconds(1)));
+            if (!exportedAny && m_control->wait_for(std::chrono::milliseconds(1))) {
+                continue;
             }
         }
         return ok && std::chrono::steady_clock::now() <= deadline;
@@ -401,7 +403,9 @@ void BatchSpanProcessor::worker_loop() {
             continue;
         }
 
-        static_cast<void>(drain_ready_batches(drainPartial));
+        if (!drain_ready_batches(drainPartial)) {
+            TRACING_LOG_DEBUG("[batch_processor]", "batch export reported failure during worker drain");
+        }
     }
 
     m_control->workerStopped.store(true, std::memory_order_release);

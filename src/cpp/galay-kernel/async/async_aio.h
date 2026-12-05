@@ -20,6 +20,7 @@
 #include "../core/io_scheduler.hpp"
 #include "../core/waker.h"
 #include "../common/error.h"
+#include <cerrno>
 #include <expected>
 #include <string>
 #include <vector>
@@ -300,26 +301,49 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
         return false;
     }
 
-    int ret = io_submit(m_aio_ctx, m_pending_count, m_pending_ptrs.data());
+    auto scheduler = m_waker.get_scheduler();
+    if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler) {
+        m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
+        return false;
+    }
+    if (m_controller == nullptr || !m_aio_ctx || m_event_fd < 0) {
+        m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kParamInvalid, EINVAL));
+        return false;
+    }
+
+    const int ret = io_submit(m_aio_ctx, static_cast<long>(m_pending_count), m_pending_ptrs.data());
     if (ret < 0) {
         m_result = std::unexpected(
             galay::kernel::IOError(galay::kernel::kWriteFailed, static_cast<uint32_t>(-ret)));
         return false;
     }
-
-    auto scheduler = m_waker.get_scheduler();
-    if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler) {
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, errno));
+    if (ret == 0) {
+        m_pending_count = 0;
+        m_result = std::vector<ssize_t>{};
         return false;
     }
-    auto io_scheduler = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
+    if (static_cast<size_t>(ret) < m_pending_count) {
+        m_pending_count = static_cast<size_t>(ret);
+    }
+
+    auto* io_scheduler = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
 
     m_controller->m_handle.fd = m_event_fd;
-    m_controller->fill_awaitable(FILEREAD, this);
-    if (io_scheduler->add_file_read(m_controller) < 0) {
+    if (!m_controller->fill_awaitable(FILEREAD, this)) {
         m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kReadFailed, errno));
+            galay::kernel::IOError(galay::kernel::kParamInvalid, EINVAL));
+        return false;
+    }
+    const int add_ret = io_scheduler->add_file_read(m_controller);
+    if (add_ret < 0) {
+        m_controller->remove_awaitable(FILEREAD);
+        const uint32_t sys_code = (add_ret != -1)
+            ? static_cast<uint32_t>(-add_ret)
+            : static_cast<uint32_t>(errno);
+        m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kReadFailed, sys_code));
         return false;
     }
     return true;

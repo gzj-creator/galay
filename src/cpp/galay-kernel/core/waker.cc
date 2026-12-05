@@ -9,6 +9,7 @@
 
 #include "waker.h"
 #include "scheduler.hpp"
+#include "../common/log_macro.h"
 
 namespace galay::kernel {
 
@@ -103,6 +104,29 @@ bool ResumeToken::request_resume() noexcept
     const auto* hooks = coro_hooks();
     return hooks != nullptr && hooks->request_resume != nullptr &&
         hooks->request_resume(state());
+}
+
+void ResumeToken::wake() noexcept
+{
+    if (kind() == Kind::CppTask) {
+        auto* task_state = static_cast<TaskState*>(state());
+        if (task_state == nullptr || task_state->is_done(std::memory_order_relaxed)) {
+            return;
+        }
+        const auto result = detail::request_task_resume_state_detailed(task_state);
+        if (result == detail::TaskResumeResult::kRejected &&
+            !task_state->is_done(std::memory_order_acquire)) {
+            GALAY_KERNEL_LOG_DEBUG("[waker] [resume]",
+                                   "task resume rejected by owner scheduler");
+        }
+        return;
+    }
+    const auto* hooks = coro_hooks();
+    if (hooks != nullptr && hooks->request_resume != nullptr &&
+        !hooks->request_resume(state())) {
+        GALAY_KERNEL_LOG_DEBUG("[waker] [resume]",
+                               "coroutine resume not accepted");
+    }
 }
 
 void ResumeToken::copy_from(const ResumeToken& other) noexcept

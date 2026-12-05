@@ -74,8 +74,11 @@ int main(int argc, char** argv)
     HttpResponseHeader header;
     header.version() = HttpVersion::HttpVersion_1_1;
     header.code() = HttpStatusCode::OK_200;
-    (void) header.header_pairs().add_header_pair("Content-Type", "text/plain");
-    (void) header.header_pairs().add_header_pair("Content-Length", "32");
+    if (!require(header.header_pairs().add_header_pair("Content-Type", "text/plain") == kNoError &&
+                     header.header_pairs().add_header_pair("Content-Length", "32") == kNoError,
+                 "failed to initialize benchmark response headers")) {
+        return 1;
+    }
     const std::string body = "0123456789abcdef0123456789abcdef";
     writer.m_buffer.reserve(128);
     writer.m_body_buffer.reserve(body.size());

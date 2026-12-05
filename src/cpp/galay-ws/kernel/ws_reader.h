@@ -27,6 +27,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 #include <cstring>
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -670,6 +671,18 @@ public:
     std::optional<WsError> m_ws_error;
 };
 
+struct WsFragmentProgress {
+    bool active = false;
+    WsOpcode opcode = WsOpcode::Close;
+    std::string payload;
+
+    void reset() noexcept {
+        active = false;
+        opcode = WsOpcode::Close;
+        payload.clear();
+    }
+};
+
 struct WsMessageReadState {
     using ResultType = std::expected<bool, WsError>;
 
@@ -680,7 +693,11 @@ struct WsMessageReadState {
                        bool is_server,
                        bool use_mask,
                        ControlFrameCallback control_frame_callback,
-                       bool enable_fast_path = true)
+                       bool enable_fast_path = true,
+                       WsFragmentProgress* fragment_progress = nullptr,
+                       std::string* control_message = nullptr,
+                       WsOpcode* control_opcode = nullptr,
+                       bool* is_control_frame_out = nullptr)
         : m_ring_buffer(&ring_buffer)
         , m_setting(setting)
         , m_message(&message)
@@ -688,18 +705,94 @@ struct WsMessageReadState {
         , m_is_server(is_server)
         , m_use_mask(use_mask)
         , m_control_frame_callback(std::move(control_frame_callback))
-        , m_enable_fast_path(enable_fast_path) {}
+        , m_enable_fast_path(enable_fast_path)
+        , m_fragment_progress(fragment_progress)
+        , m_control_message(control_message)
+        , m_control_opcode(control_opcode)
+        , m_is_control_frame_out(is_control_frame_out)
+    {
+        if (m_is_control_frame_out != nullptr) {
+            *m_is_control_frame_out = false;
+        }
+        if (m_fragment_progress != nullptr && m_fragment_progress->active) {
+            m_first_frame = false;
+            *m_opcode = m_fragment_progress->opcode;
+            *m_message = std::move(m_fragment_progress->payload);
+            m_fragment_progress->active = false;
+        }
+    }
 
 private:
     WsMessageReadState(const WsMessageReadState&) = delete;
     WsMessageReadState& operator=(const WsMessageReadState&) = delete;
 public:
-    WsMessageReadState(WsMessageReadState&&) noexcept = default;
-    WsMessageReadState& operator=(WsMessageReadState&&) noexcept = default;
+    WsMessageReadState(WsMessageReadState&& other) noexcept
+        : m_ring_buffer(other.m_ring_buffer)
+        , m_setting(std::move(other.m_setting))
+        , m_message(other.m_message)
+        , m_opcode(other.m_opcode)
+        , m_is_server(other.m_is_server)
+        , m_use_mask(other.m_use_mask)
+        , m_total_received(other.m_total_received)
+        , m_first_frame(std::exchange(other.m_first_frame, true))
+        , m_fast_path_frames(other.m_fast_path_frames)
+        , m_control_frame_callback(std::move(other.m_control_frame_callback))
+        , m_enable_fast_path(other.m_enable_fast_path)
+        , m_fragment_progress(std::exchange(other.m_fragment_progress, nullptr))
+        , m_control_message(std::exchange(other.m_control_message, nullptr))
+        , m_control_opcode(std::exchange(other.m_control_opcode, nullptr))
+        , m_is_control_frame_out(std::exchange(other.m_is_control_frame_out, nullptr))
+        , m_discard_fragments(other.m_discard_fragments)
+        , m_write_iovecs(std::move(other.m_write_iovecs))
+        , m_ssl_recv_scratch(std::move(other.m_ssl_recv_scratch))
+        , m_recv_staged(other.m_recv_staged)
+        , m_ws_error(std::move(other.m_ws_error)) {}
+
+    WsMessageReadState& operator=(WsMessageReadState&& other) noexcept {
+        if (this == &other) {
+            return *this;
+        }
+        stash_fragment_progress_if_needed();
+        m_ring_buffer = other.m_ring_buffer;
+        m_setting = std::move(other.m_setting);
+        m_message = other.m_message;
+        m_opcode = other.m_opcode;
+        m_is_server = other.m_is_server;
+        m_use_mask = other.m_use_mask;
+        m_total_received = other.m_total_received;
+        m_first_frame = std::exchange(other.m_first_frame, true);
+        m_fast_path_frames = other.m_fast_path_frames;
+        m_control_frame_callback = std::move(other.m_control_frame_callback);
+        m_enable_fast_path = other.m_enable_fast_path;
+        m_fragment_progress = std::exchange(other.m_fragment_progress, nullptr);
+        m_control_message = std::exchange(other.m_control_message, nullptr);
+        m_control_opcode = std::exchange(other.m_control_opcode, nullptr);
+        m_is_control_frame_out = std::exchange(other.m_is_control_frame_out, nullptr);
+        m_discard_fragments = other.m_discard_fragments;
+        m_write_iovecs = std::move(other.m_write_iovecs);
+        m_ssl_recv_scratch = std::move(other.m_ssl_recv_scratch);
+        m_recv_staged = other.m_recv_staged;
+        m_ws_error = std::move(other.m_ws_error);
+        return *this;
+    }
+
+    ~WsMessageReadState() noexcept {
+        stash_fragment_progress_if_needed();
+    }
 
     void rebind_storage(std::string& message, WsOpcode& opcode) noexcept {
         m_message = &message;
         m_opcode = &opcode;
+    }
+
+    void stash_fragment_progress_if_needed() noexcept {
+        if (m_fragment_progress != nullptr && !m_first_frame && !m_discard_fragments &&
+            m_message != nullptr && m_opcode != nullptr) {
+            m_fragment_progress->active = true;
+            m_fragment_progress->opcode = *m_opcode;
+            m_fragment_progress->payload = std::move(*m_message);
+            m_first_frame = true;
+        }
     }
 
     bool parse_from_buffer() {
@@ -720,7 +813,8 @@ public:
                         continue;
                     case WsMessageFastPathStatus::kNeedMore: {
                         const size_t buffered = m_ring_buffer->readable();
-                        if (m_message->size() + m_total_received + buffered > m_setting.max_message_size) {
+                        const size_t accumulated = m_first_frame ? 0 : m_message->size();
+                        if (accumulated + m_total_received + buffered > m_setting.max_message_size) {
                             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
                             return true;
                         }
@@ -741,7 +835,8 @@ public:
                 WsError error = parse_result.error();
                 if (error.code() == kWsIncomplete) {
                     const size_t buffered = m_ring_buffer->readable();
-                    if (m_message->size() + m_total_received + buffered > m_setting.max_message_size) {
+                    const size_t accumulated = m_first_frame ? 0 : m_message->size();
+                    if (accumulated + m_total_received + buffered > m_setting.max_message_size) {
                         set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
                         return true;
                     }
@@ -751,7 +846,9 @@ public:
                 return true;
             }
 
-            m_ring_buffer->consume(parse_result.value());
+            const size_t consumed = parse_result.value();
+            m_ring_buffer->consume(consumed);
+            m_total_received = (m_total_received > consumed) ? (m_total_received - consumed) : 0;
             if (frame.header.payload_length > m_setting.max_frame_size) {
                 set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
                 return true;
@@ -765,8 +862,21 @@ public:
                 if (m_control_frame_callback) {
                     m_control_frame_callback(frame.header.opcode, frame.payload);
                 }
-                *m_message = std::move(frame.payload);
-                *m_opcode = frame.header.opcode;
+                if (m_control_message != nullptr && m_control_opcode != nullptr) {
+                    *m_control_message = std::move(frame.payload);
+                    *m_control_opcode = frame.header.opcode;
+                    if (m_is_control_frame_out != nullptr) {
+                        *m_is_control_frame_out = true;
+                    }
+                    stash_fragment_progress_if_needed();
+                } else {
+                    stash_fragment_progress_if_needed();
+                    *m_message = std::move(frame.payload);
+                    *m_opcode = frame.header.opcode;
+                    if (m_is_control_frame_out != nullptr) {
+                        *m_is_control_frame_out = true;
+                    }
+                }
                 return true;
             }
 
@@ -800,6 +910,10 @@ public:
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return true;
                 }
+                m_first_frame = true;
+                if (m_is_control_frame_out != nullptr) {
+                    *m_is_control_frame_out = false;
+                }
                 return true;
             }
 
@@ -829,14 +943,14 @@ public:
         }
 
         const size_t payload_size = static_cast<size_t>(prefix.payload_length);
+        const bool replace_message = m_first_frame;
+        const size_t old_size = replace_message ? 0 : m_message->size();
         if (payload_size > m_setting.max_frame_size ||
             payload_size > m_setting.max_message_size ||
-            m_message->size() > m_setting.max_message_size - payload_size) {
+            old_size > m_setting.max_message_size - payload_size) {
             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
             return WsMessageFastPathStatus::kReturn;
         }
-        const bool replace_message = m_first_frame;
-        const size_t old_size = replace_message ? 0 : m_message->size();
         const size_t write_offset = old_size;
 
         m_message->resize(write_offset + payload_size);
@@ -870,6 +984,8 @@ public:
         }
 
         m_ring_buffer->consume(prefix.frame_length);
+        m_total_received =
+            (m_total_received > prefix.frame_length) ? (m_total_received - prefix.frame_length) : 0;
         ++m_fast_path_frames;
 
         if (m_message->size() > m_setting.max_message_size) {
@@ -886,6 +1002,10 @@ public:
         }
 
         if (prefix.fin) {
+            m_first_frame = true;
+            if (m_is_control_frame_out != nullptr) {
+                *m_is_control_frame_out = false;
+            }
             return WsMessageFastPathStatus::kReturn;
         }
 
@@ -921,16 +1041,34 @@ public:
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
     void set_recv_error(const IOError& io_error) {
-        m_ws_error = WsError(io_error);
+        WsError err(io_error);
+        if (err.code() != kWsTimeout) {
+            m_discard_fragments = true;
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->reset();
+            }
+        }
+        m_ws_error = std::move(err);
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_ws_error = WsError(error);
+        WsError err(error);
+        if (err.code() != kWsTimeout) {
+            m_discard_fragments = true;
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->reset();
+            }
+        }
+        m_ws_error = std::move(err);
     }
 #endif
 
     void on_peer_closed() {
+        m_discard_fragments = true;
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->reset();
+        }
         m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer");
     }
 
@@ -951,15 +1089,25 @@ public:
         m_recv_staged = false;
     }
 
-    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
+    void set_parse_error(WsError&& error) {
+        m_discard_fragments = true;
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->reset();
+        }
+        m_ws_error = std::move(error);
+    }
 
     void reset_for_next_message() {
         m_total_received = 0;
         m_first_frame = true;
         m_fast_path_frames = 0;
+        m_discard_fragments = false;
         m_recv_staged = false;
         m_ws_error.reset();
         m_write_iovecs.set_count(0);
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->reset();
+        }
         if (m_message != nullptr) {
             m_message->clear();
         }
@@ -967,7 +1115,9 @@ public:
 
     ResultType take_result() {
         if (m_ws_error.has_value()) {
-            return std::unexpected(std::move(*m_ws_error));
+            WsError err = std::move(*m_ws_error);
+            m_ws_error.reset();
+            return std::unexpected(std::move(err));
         }
         return true;
     }
@@ -983,6 +1133,11 @@ public:
     size_t m_fast_path_frames = 0;
     ControlFrameCallback m_control_frame_callback;
     bool m_enable_fast_path = true;
+    WsFragmentProgress* m_fragment_progress = nullptr;
+    std::string* m_control_message = nullptr;
+    WsOpcode* m_control_opcode = nullptr;
+    bool* m_is_control_frame_out = nullptr;
+    bool m_discard_fragments = false;
     BorrowedIovecs<2> m_write_iovecs;
     std::vector<char> m_ssl_recv_scratch;
     bool m_recv_staged = false;
@@ -1038,12 +1193,14 @@ public:
                  const WsReaderSetting& setting,
                  SocketType& socket,
                  bool is_server = true,
-                 bool use_mask = false)
+                 bool use_mask = false,
+                 std::shared_ptr<detail::WsFragmentProgress> fragment_progress = nullptr)
         : m_ring_buffer(&ring_buffer)
         , m_setting(setting)
         , m_socket(&socket)
         , m_is_server(is_server)
-        , m_use_mask(use_mask) {}
+        , m_use_mask(use_mask)
+        , m_fragment_progress(std::move(fragment_progress)) {}
 
 private:
     WsReaderImpl(const WsReaderImpl&) = delete;
@@ -1082,12 +1239,52 @@ public:
                 m_is_server,
                 m_use_mask,
                 nullptr,
-                message_fast_path_enabled()));
+                message_fast_path_enabled(),
+                ensure_fragment_progress()));
+    }
+
+    /**
+     * @brief 异步读取完整数据消息或单个交错控制帧（保持分片状态不丢失）
+     */
+    auto get_message_or_control(std::string& message,
+                                WsOpcode& opcode,
+                                std::string& control_message,
+                                WsOpcode& control_opcode,
+                                bool& is_control_frame_out) {
+        ++m_operation_counters.message_awaitables_started;
+        return detail::build_read_operation(
+            *m_socket,
+            detail::WsMessageReadState(
+                *m_ring_buffer,
+                m_setting,
+                message,
+                opcode,
+                m_is_server,
+                m_use_mask,
+                nullptr,
+                message_fast_path_enabled(),
+                ensure_fragment_progress(),
+                &control_message,
+                &control_opcode,
+                &is_control_frame_out));
+    }
+
+    void reset_fragment_progress() noexcept {
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->reset();
+        }
     }
 
 private:
     static constexpr bool message_fast_path_enabled() noexcept {
         return true;
+    }
+
+    detail::WsFragmentProgress* ensure_fragment_progress() {
+        if (m_fragment_progress == nullptr) {
+            m_fragment_progress = std::make_shared<detail::WsFragmentProgress>();
+        }
+        return m_fragment_progress.get();
     }
 
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
@@ -1096,6 +1293,7 @@ private:
     bool m_is_server;
     bool m_use_mask;
     OperationCounters m_operation_counters;
+    std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;
 };
 
 using WsReader = WsReaderImpl<AsyncTcpSocket>;

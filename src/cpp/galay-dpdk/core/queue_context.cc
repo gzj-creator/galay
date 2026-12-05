@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 #include <utility>
@@ -133,8 +134,7 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length
                 Mempool::free_bulk(std::span{batch}.subspan(index, batch_count - index));
                 return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
             }
-            // memcpy 返回目标地址，不报告错误。
-            static_cast<void>(std::memcpy(dst, payload.data() + offset, chunk));
+            std::memcpy(dst, payload.data() + offset, chunk);
             tail_raw->next = seg;
             tail_raw = seg;
             ++head_raw->nb_segs;
@@ -160,12 +160,16 @@ std::expected<Mbuf, DpdkError> QueueContext::attach_payload_chain(size_t header_
     if (!direct || !direct->buf_addr) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
     }
-    const auto* buf_begin = static_cast<const std::byte*>(direct->buf_addr);
-    const auto* buf_end = buf_begin + direct->buf_len;
-    if (payload.data() < buf_begin || payload.data() + payload.size() > buf_end) {
+    const auto buf_begin = reinterpret_cast<uintptr_t>(direct->buf_addr);
+    const auto buf_len = static_cast<uintptr_t>(direct->buf_len);
+    const auto payload_begin = reinterpret_cast<uintptr_t>(payload.data());
+    const auto payload_size = static_cast<uintptr_t>(payload.size());
+    if (payload_begin < buf_begin || payload_begin - buf_begin > buf_len ||
+        payload_size > buf_len - (payload_begin - buf_begin) ||
+        payload_begin - buf_begin > std::numeric_limits<uint16_t>::max()) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
     }
-    const auto data_off = static_cast<uint16_t>(payload.data() - buf_begin);
+    const auto data_off = static_cast<uint16_t>(payload_begin - buf_begin);
 
     auto head = allocate_header(0, header_length);
     if (!head) {
@@ -177,6 +181,8 @@ std::expected<Mbuf, DpdkError> QueueContext::attach_payload_chain(size_t header_
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufAllocFailed, ENOBUFS});
     }
     rte_pktmbuf_attach(indirect, direct);
+    indirect->ol_flags &= (RTE_MBUF_F_INDIRECT | RTE_MBUF_F_EXTERNAL);
+    indirect->tx_offload = 0;
     indirect->data_off = data_off;
     indirect->data_len = static_cast<uint16_t>(payload.size());
     indirect->pkt_len = static_cast<uint32_t>(payload.size());
@@ -212,9 +218,8 @@ TxBurst QueueContext::flush() noexcept {
     const uint16_t sent = rte_eth_tx_burst(m_port_id, m_queue_id, m_tx_ring.data(), submitted);
     const uint16_t remaining = static_cast<uint16_t>(submitted - sent);
     if (remaining > 0 && sent > 0) {
-        // memmove 返回目标地址，不报告错误。
-        static_cast<void>(std::memmove(m_tx_ring.data(), m_tx_ring.data() + sent,
-                                       static_cast<size_t>(remaining) * sizeof(rte_mbuf*)));
+        std::memmove(m_tx_ring.data(), m_tx_ring.data() + sent,
+                     static_cast<size_t>(remaining) * sizeof(rte_mbuf*));
     }
     m_pending = remaining;
     m_stats.tx_packets += sent;

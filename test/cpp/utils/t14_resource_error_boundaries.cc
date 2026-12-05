@@ -3,6 +3,7 @@
 #include <galay/cpp/galay-utils/common/pool.hpp>
 
 #include <cassert>
+#include <cstdlib>
 #include <limits>
 #include <new>
 #include <string>
@@ -27,39 +28,77 @@ void test_object_pool_lease_can_outlive_pool()
     lease.reset();
 }
 
+inline void require_true(bool cond)
+{
+    if (!cond) {
+        std::abort();
+    }
+}
+
 void test_base64_short_malformed_reports_decode_error()
 {
-    assert(!galay::utils::Base64Util::base64_can_decode("A"));
-    assert(galay::utils::Base64Util::base64_decode("A").empty());
+    require_true(!galay::utils::Base64Util::base64_can_decode("A"));
+    require_true(galay::utils::Base64Util::base64_decode("A").empty());
 
     const auto short_err = galay::utils::Base64Util::base64_decode_expected("A");
-    assert(!short_err.has_value());
-    assert(short_err.error() == galay::utils::Base64Error::kInvalidLength);
+    require_true(!short_err.has_value());
+    require_true(short_err.error() == galay::utils::Base64Error::kInvalidLength);
 
     const auto bad_char = galay::utils::Base64Util::base64_decode_expected("SGVs*A==");
-    assert(!bad_char.has_value());
-    assert(bad_char.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(!bad_char.has_value());
+    require_true(bad_char.error() == galay::utils::Base64Error::kInvalidCharacter);
 
     const auto ok = galay::utils::Base64Util::base64_decode_expected("SGVsbG8=");
-    assert(ok.has_value());
-    assert(*ok == "Hello");
+    require_true(ok.has_value());
+    require_true(*ok == "Hello");
+
+    const auto mid_pad = galay::utils::Base64Util::base64_decode_expected("QQ==YWJj");
+    require_true(!mid_pad.has_value());
+    require_true(mid_pad.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(!galay::utils::Base64Util::base64_can_decode("QQ==YWJj"));
+    require_true(galay::utils::Base64Util::base64_decode("QQ==YWJj").empty());
+
+    const auto mid_pad_ws = galay::utils::Base64Util::base64_decode_expected("QQ==\r\nYWJj", true);
+    require_true(!mid_pad_ws.has_value());
+    require_true(mid_pad_ws.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(!galay::utils::Base64Util::base64_can_decode("QQ==\r\nYWJj", true));
+
+    const auto pad_alpha = galay::utils::Base64Util::base64_decode_expected("QQ=A");
+    require_true(!pad_alpha.has_value());
+    require_true(pad_alpha.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(!galay::utils::Base64Util::base64_can_decode("QQ=A"));
+
+    const auto pad_bang = galay::utils::Base64Util::base64_decode_expected("QQ=!");
+    require_true(!pad_bang.has_value());
+    require_true(pad_bang.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(!galay::utils::Base64Util::base64_can_decode("QQ=!"));
+
+    const auto truncated_pad = galay::utils::Base64Util::base64_decode_expected("QQ=");
+    require_true(!truncated_pad.has_value());
+    require_true(!galay::utils::Base64Util::base64_can_decode("QQ="));
+    require_true(galay::utils::Base64Util::base64_decode("QQ=").empty());
+
+    const auto unpadded_two = galay::utils::Base64Util::base64_decode_expected("QQ");
+    require_true(unpadded_two.has_value() && *unpadded_two == "A");
+    const auto unpadded_three = galay::utils::Base64Util::base64_decode_expected("QUI");
+    require_true(unpadded_three.has_value() && *unpadded_three == "AB");
 }
 
 void test_base64_crlf_whitespace_decode()
 {
-    assert(galay::utils::Base64Util::base64_can_decode("SGVs\r\n bG8=\t", true));
-    assert(!galay::utils::Base64Util::base64_can_decode("SGVs\r\n bG8=\t", false));
+    require_true(galay::utils::Base64Util::base64_can_decode("SGVs\r\n bG8=\t", true));
+    require_true(!galay::utils::Base64Util::base64_can_decode("SGVs\r\n bG8=\t", false));
     const std::string decoded = galay::utils::Base64Util::base64_decode("SGVs\r\n bG8=\t", true);
-    assert(decoded == "Hello");
+    require_true(decoded == "Hello");
     const auto ws_ok = galay::utils::Base64Util::base64_decode_expected("SGVs\r\n bG8=\t", true);
-    assert(ws_ok.has_value());
-    assert(*ws_ok == "Hello");
+    require_true(ws_ok.has_value());
+    require_true(*ws_ok == "Hello");
     const auto ws_reject = galay::utils::Base64Util::base64_decode_expected("SGVs\r\n bG8=\t", false);
-    assert(!ws_reject.has_value());
-    assert(ws_reject.error() == galay::utils::Base64Error::kInvalidCharacter);
-    assert(galay::utils::Base64Util::base64_can_decode("\r\n\t ", true));
-    assert(!galay::utils::Base64Util::base64_can_decode("\r\n\t ", false));
-    assert(galay::utils::Base64Util::base64_decode("\r\n\t ", true).empty());
+    require_true(!ws_reject.has_value());
+    require_true(ws_reject.error() == galay::utils::Base64Error::kInvalidCharacter);
+    require_true(galay::utils::Base64Util::base64_can_decode("\r\n\t ", true));
+    require_true(!galay::utils::Base64Util::base64_can_decode("\r\n\t ", false));
+    require_true(galay::utils::Base64Util::base64_decode("\r\n\t ", true).empty());
 }
 
 void test_bytes_owned_c_str_is_nul_terminated()

@@ -298,7 +298,7 @@ namespace galay::utils
             auto hashedKey = SHA256::hash(key, keyLen);
             std::memcpy(keyBlock, hashedKey.data(), 32);
         }
-        else
+        else if (keyLen > 0)
         {
             std::memcpy(keyBlock, key, keyLen);
         }

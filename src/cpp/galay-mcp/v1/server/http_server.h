@@ -18,7 +18,9 @@
 #include "../../../galay-http/server/http_server.h"
 #include "../../../galay-http/server/http_router.h"
 #include "../../../galay-kernel/async/async_mutex.h"
+#include <array>
 #include <chrono>
+#include <cstdint>
 #include <functional>
 #include <string_view>
 #include <unordered_map>
@@ -145,14 +147,10 @@ private:
      * @brief 处理单个 HTTP POST MCP 请求（协程）
      * @param conn HTTP连接
      * @param req HTTP请求
-     * @param connectionInitialized [in,out] 连接初始化状态
-     * @param keepAliveRequests [in,out] 连接已处理请求数
      * @return 协程任务
      */
     galay::kernel::Task<void> handle_http_request(http::HttpConn& conn,
-                                                  http::HttpRequest& req,
-                                                  bool& connectionInitialized,
-                                                  std::size_t& keepAliveRequests);
+                                                  http::HttpRequest& req);
 
     /**
      * @brief 发送JSON响应（协程）
@@ -160,12 +158,14 @@ private:
      * @param responseJson 响应JSON字符串
      * @param status_code HTTP 状态码
      * @param session_id 可选 Mcp-Session-Id 响应头
+     * @param keep_alive 是否保持连接（false 时发送 Connection: close）
      * @return 协程任务
      */
     galay::kernel::Task<void> send_json_response(http::HttpConn& conn,
                                                  const std::string& responseJson,
                                                  int status_code = 200,
-                                                 std::string_view session_id = {});
+                                                 std::string_view session_id = {},
+                                                 bool keep_alive = true);
 
     /**
      * @brief 处理JSON-RPC请求（协程）
@@ -370,6 +370,15 @@ private:
         std::chrono::steady_clock::time_point last_active_at;
     };
 
+    struct HttpConnectionRecord {
+        uint16_t family = 0;
+        uint16_t peer_port = 0;
+        std::array<uint8_t, 16> peer_addr{};
+        std::size_t keep_alive_requests = 0;
+        std::chrono::steady_clock::time_point last_active_at{};
+        bool initialized = false;
+    };
+
     bool is_session_expired(const HttpSessionRecord& record,
                             std::chrono::steady_clock::time_point now) const noexcept;
 
@@ -378,6 +387,8 @@ private:
     std::atomic<std::size_t> m_inFlightRequests{0}; ///< 当前在途请求数
     galay::kernel::AsyncMutex m_sessionsMutex; ///< 异步会话表互斥锁（不阻塞 IO 线程）
     std::unordered_map<std::string, HttpSessionRecord> m_sessions; ///< 活跃 HTTP 会话表
+    galay::kernel::AsyncMutex m_connectionsMutex; ///< 异步连接状态表互斥锁（不阻塞 IO 线程）
+    std::unordered_map<int, HttpConnectionRecord> m_connections; ///< 每连接保活计数与非严格初始化状态表
 };
 
 } // namespace galay::mcp

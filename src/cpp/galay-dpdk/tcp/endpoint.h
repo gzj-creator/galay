@@ -147,7 +147,7 @@ public:
 
     /// @brief 第一阶段（RX Burst 内逐包）：仅校验解析并批量入栈，不触发逐包 drain 与逐包除法。
     void on_tcp_packet(QueueContext& context, Mbuf& packet, const stack::Ipv4Ingress& ingress,
-                       stack::ArpResolver&) {
+                       [[maybe_unused]] stack::ArpResolver& arp) {
         if (&context != &m_context) {
             return;
         }
@@ -208,7 +208,9 @@ private:
           m_neighbor_cache(std::move(cache)), m_tsc_hz(tsc_hz), m_base(rte_get_tsc_cycles()),
           m_ticks_per_ms(std::max<uint64_t>(1, tsc_hz / 1000)),
           m_next_ms_tsc(m_base + m_ticks_per_ms), m_start_ms(now_ms), m_current_ms(now_ms) {
-        if (m_context.has_tso() && m_context.has_multi_seg_tx() && m_stack.config().max_tso_size == 0) {
+        if (!m_context.has_tso() || !m_context.has_multi_seg_tx()) {
+            m_stack.set_max_tso_size(0);
+        } else if (m_stack.config().max_tso_size == 0) {
             m_stack.set_max_tso_size(65535u - 60u);
         }
     }

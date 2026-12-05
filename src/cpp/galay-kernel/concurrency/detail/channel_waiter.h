@@ -336,18 +336,23 @@ public:
         }
     }
 
+    void enqueue_nonnull(Waiter& node) noexcept
+    {
+        node.add_ref();
+        node.queueNext.store(nullptr, std::memory_order_relaxed);
+        m_sizeApprox.fetch_add(1, std::memory_order_relaxed);
+        ChannelWaiterNodeBase* const previous =
+            m_producerHead.exchange(&node, std::memory_order_acq_rel);
+        previous->queueNext.store(&node, std::memory_order_release);
+    }
+
     bool enqueue(const WaiterPtr& waiter) noexcept
     {
         Waiter* const node = waiter.get();
         if (node == nullptr) {
             return false;
         }
-        node->add_ref();
-        node->queueNext.store(nullptr, std::memory_order_relaxed);
-        m_sizeApprox.fetch_add(1, std::memory_order_relaxed);
-        ChannelWaiterNodeBase* const previous =
-            m_producerHead.exchange(node, std::memory_order_acq_rel);
-        previous->queueNext.store(node, std::memory_order_release);
+        enqueue_nonnull(*node);
         return true;
     }
 
@@ -363,7 +368,8 @@ public:
                                                   current + 1,
                                                   std::memory_order_seq_cst,
                                                   std::memory_order_seq_cst)) {
-                return enqueue(waiter);
+                enqueue_nonnull(*node);
+                return true;
             }
         }
         return false;

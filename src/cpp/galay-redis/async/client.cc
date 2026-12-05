@@ -74,11 +74,37 @@ namespace galay::redis
             ParseChunkState state = ParseChunkState::NeedMore;
         };
 
-        ParseChunkResult parse_replies_from_chunk(protocol::RespParser& parser,
-                                               const char* data,
-                                               size_t len,
-                                               size_t expected_replies,
-                                               std::vector<RedisValue>& values)
+        inline bool invalidates_redis_connection(const IOError& io_error) noexcept
+        {
+            return !IOError::contains(io_error.code(), galay::kernel::kNotReady) &&
+                   !IOError::contains(io_error.code(), galay::kernel::kNotRunningOnIOScheduler);
+        }
+
+        inline bool invalidates_redis_connection(const RedisError& error) noexcept
+        {
+            switch (error.type()) {
+            case RedisErrorType::kConnection:
+            case RedisErrorType::kTimeout:
+            case RedisErrorType::kSend:
+            case RedisErrorType::kRecv:
+            case RedisErrorType::kNetwork:
+            case RedisErrorType::kConnectionClosed:
+            case RedisErrorType::kBufferOverflow:
+            case RedisErrorType::kParse:
+                return true;
+            default:
+                return false;
+            }
+        }
+
+        ParseChunkResult parse_replies_from_chunk(
+            protocol::RespParser& parser,
+            const char* data,
+            size_t len,
+            size_t expected_replies,
+            std::vector<RedisValue>& values,
+            bool allow_push = false,
+            const std::function<void(RedisValue)>* on_push = nullptr)
         {
             ParseChunkResult result;
             while (values.size() < expected_replies && result.consumed < len) {
@@ -87,6 +113,15 @@ namespace galay::redis
                     parser.parse_fast(data + result.consumed, len - result.consumed, &reply);
                 if (parse_result) {
                     result.consumed += parse_result.value();
+                    if (reply.is_attribute()) {
+                        continue;
+                    }
+                    if (!allow_push && reply.is_push()) {
+                        if (on_push != nullptr && *on_push) {
+                            (*on_push)(RedisValue(std::move(reply)));
+                        }
+                        continue;
+                    }
                     values.emplace_back(std::move(reply));
                     continue;
                 }
@@ -106,12 +141,15 @@ namespace galay::redis
         }
 
         template<RingBufferBackendStrategy Strategy>
-        bool parse_replies_from_ring_buffer(galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
-                                        protocol::RespParser& parser,
-                                        std::string& parse_buffer,
-                                        size_t expected_replies,
-                                        std::vector<RedisValue>& values,
-                                        bool& parse_error)
+        bool parse_replies_from_ring_buffer(
+            galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+            protocol::RespParser& parser,
+            std::string& parse_buffer,
+            size_t expected_replies,
+            std::vector<RedisValue>& values,
+            bool& parse_error,
+            bool allow_push = false,
+            const std::function<void(RedisValue)>* on_push = nullptr)
         {
             struct iovec read_iovecs[2];
             while (values.size() < expected_replies) {
@@ -126,8 +164,8 @@ namespace galay::redis
                     return false;
                 }
 
-                const auto first_chunk =
-                    parse_replies_from_chunk(parser, first_data, first_len, expected_replies, values);
+                const auto first_chunk = parse_replies_from_chunk(
+                    parser, first_data, first_len, expected_replies, values, allow_push, on_push);
                 if (first_chunk.consumed > 0) {
                     ring_buffer.consume(first_chunk.consumed);
                 }
@@ -166,7 +204,9 @@ namespace galay::redis
                                                                   parse_buffer.data(),
                                                                   parse_buffer.size(),
                                                                   expected_replies,
-                                                                  values);
+                                                                  values,
+                                                                  allow_push,
+                                                                  on_push);
                 if (stitched_chunk.consumed > 0) {
                     ring_buffer.consume(stitched_chunk.consumed);
                 }
@@ -204,10 +244,13 @@ namespace galay::redis
         , m_config(other.m_config)
         , m_ring_buffer(std::move(other.m_ring_buffer))
         , m_parse_buffer(std::move(other.m_parse_buffer))
+        , m_push_handler(std::move(other.m_push_handler))
         , m_scheduler(other.m_scheduler)
+        , m_is_connected(other.m_is_connected)
         , m_is_closed(other.m_is_closed)
         , m_parser(std::move(other.m_parser))
     {
+        other.m_is_connected = false;
         other.m_is_closed = true;
     }
 
@@ -215,6 +258,7 @@ namespace galay::redis
     RedisClient<Strategy>& RedisClient<Strategy>::operator=(RedisClient&& other) noexcept
     {
         if (this != &other) {
+            m_is_connected = other.m_is_connected;
             m_is_closed = other.m_is_closed;
             m_socket = std::move(other.m_socket);
             m_scheduler = other.m_scheduler;
@@ -222,6 +266,8 @@ namespace galay::redis
             m_config = other.m_config;
             m_ring_buffer = std::move(other.m_ring_buffer);
             m_parse_buffer = std::move(other.m_parse_buffer);
+            m_push_handler = std::move(other.m_push_handler);
+            other.m_is_connected = false;
             other.m_is_closed = true;
         }
         return *this;
@@ -291,6 +337,18 @@ namespace galay::redis
                            std::string_view(encoded),
                            expected_replies,
                            false)))
+            .build();
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::make_error_exchange(RedisError error)
+    {
+        detail::RedisExchangeSharedState<Strategy> state(*this, std::string(), 0, false);
+        state.result = std::unexpected(std::move(error));
+        state.phase = detail::RedisExchangeSharedState<Strategy>::Phase::Done;
+        return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
+                   m_socket.controller(),
+                   detail::RedisExchangeMachine<Strategy>(std::move(state)))
             .build();
     }
 
@@ -380,6 +438,7 @@ namespace galay::redis
     {
         const bool want_ipv6 = (options.version == 6) || (ip.find(':') != std::string::npos);
         const auto ip_type = want_ipv6 ? IPType::IPV6 : IPType::IPV4;
+        m_is_connected = false;
         if (m_is_closed || m_socket.handle().fd < 0 || want_ipv6) {
             m_socket = AsyncTcpSocket(ip_type);
             m_is_closed = false;
@@ -488,11 +547,14 @@ namespace galay::redis
             RedissParseChunkState state = RedissParseChunkState::NeedMore;
         };
 
-        static RedissParseChunkResult rediss_parse_replies_from_chunk(protocol::RespParser& parser,
-                                                      const char* data,
-                                                      size_t len,
-                                                      size_t expected_replies,
-                                                      std::vector<RedisValue>& values)
+        static RedissParseChunkResult rediss_parse_replies_from_chunk(
+            protocol::RespParser& parser,
+            const char* data,
+            size_t len,
+            size_t expected_replies,
+            std::vector<RedisValue>& values,
+            bool allow_push = false,
+            const std::function<void(RedisValue)>* on_push = nullptr)
         {
             RedissParseChunkResult result;
             while (values.size() < expected_replies && result.consumed < len) {
@@ -501,6 +563,15 @@ namespace galay::redis
                     parser.parse_fast(data + result.consumed, len - result.consumed, &reply);
                 if (parse_result) {
                     result.consumed += parse_result.value();
+                    if (reply.is_attribute()) {
+                        continue;
+                    }
+                    if (!allow_push && reply.is_push()) {
+                        if (on_push != nullptr && *on_push) {
+                            (*on_push)(RedisValue(std::move(reply)));
+                        }
+                        continue;
+                    }
                     values.emplace_back(std::move(reply));
                     continue;
                 }
@@ -519,12 +590,15 @@ namespace galay::redis
             return result;
         }
 
-        static bool rediss_parse_replies_from_ring_buffer(galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
-                                               protocol::RespParser& parser,
-                                               std::string& parse_buffer,
-                                               size_t expected_replies,
-                                               std::vector<RedisValue>& values,
-                                               bool& parse_error)
+        static bool rediss_parse_replies_from_ring_buffer(
+            galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+            protocol::RespParser& parser,
+            std::string& parse_buffer,
+            size_t expected_replies,
+            std::vector<RedisValue>& values,
+            bool& parse_error,
+            bool allow_push = false,
+            const std::function<void(RedisValue)>* on_push = nullptr)
         {
             struct iovec read_iovecs[2];
             while (values.size() < expected_replies) {
@@ -539,8 +613,8 @@ namespace galay::redis
                     return false;
                 }
 
-                const auto first_chunk =
-                    rediss_parse_replies_from_chunk(parser, first_data, first_len, expected_replies, values);
+                const auto first_chunk = rediss_parse_replies_from_chunk(
+                    parser, first_data, first_len, expected_replies, values, allow_push, on_push);
                 if (first_chunk.consumed > 0) {
                     ring_buffer.consume(first_chunk.consumed);
                 }
@@ -578,7 +652,9 @@ namespace galay::redis
                                                                   parse_buffer.data(),
                                                                   parse_buffer.size(),
                                                                   expected_replies,
-                                                                  values);
+                                                                  values,
+                                                                  allow_push,
+                                                                  on_push);
                 if (stitched_chunk.consumed > 0) {
                     ring_buffer.consume(stitched_chunk.consumed);
                 }
@@ -866,6 +942,7 @@ namespace galay::redis
             std::optional<RedisError> boot_error;
             galay::ssl::SslContext ssl_context;
             std::optional<galay::ssl::SslSocket> socket;
+            std::function<void(RedisValue)> push_handler;
             protocol::RespParser parser;
             bool is_closed = true;
         };
@@ -897,6 +974,7 @@ namespace galay::redis
             galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring_buffer;
             std::string parse_buffer;
             AsyncTcpSocket ready_socket;
+            std::function<void(RedisValue)> push_handler;
             bool is_closed = true;
             std::optional<RedisError> boot_error;
         };
@@ -939,17 +1017,26 @@ namespace galay::redis
 
         void RedissExchangeMachine::set_error(RedisError error) noexcept
         {
+            if (m_state.impl != nullptr && invalidates_redis_connection(error)) {
+                m_state.impl->is_closed = true;
+            }
             m_state.result = std::unexpected(std::move(error));
             m_state.phase = RedissExchangeSharedState::Phase::Invalid;
         }
 
         void RedissExchangeMachine::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
         {
+            if (m_state.impl != nullptr) {
+                m_state.impl->is_closed = true;
+            }
             set_error(RedisError(ssl_error));
         }
 
         void RedissExchangeMachine::set_recv_error(const galay::ssl::SslError& ssl_error) noexcept
         {
+            if (m_state.impl != nullptr) {
+                m_state.impl->is_closed = true;
+            }
             set_error(RedisError(ssl_error));
         }
 
@@ -971,12 +1058,15 @@ namespace galay::redis
         std::expected<bool, RedisError> RedissExchangeMachine::try_parse_replies()
         {
             bool parse_error = false;
-            const bool done = rediss_parse_replies_from_ring_buffer(m_state.impl->ring_buffer,
-                                                         m_state.impl->parser,
-                                                         m_state.impl->parse_buffer,
-                                                        m_state.expected_replies,
-                                                        m_state.values,
-                                                        parse_error);
+            const bool done = rediss_parse_replies_from_ring_buffer(
+                m_state.impl->ring_buffer,
+                m_state.impl->parser,
+                m_state.impl->parse_buffer,
+                m_state.expected_replies,
+                m_state.values,
+                parse_error,
+                m_state.recv_only,
+                &m_state.impl->push_handler);
             if (parse_error) {
                 return std::unexpected(RedisError(
                     RedisErrorType::kParse,
@@ -1127,6 +1217,9 @@ namespace galay::redis
 
         void RedissConnectMachine::set_error(RedisError error) noexcept
         {
+            if (m_state.impl != nullptr) {
+                m_state.impl->is_closed = true;
+            }
             m_state.result = std::unexpected(std::move(error));
             m_state.phase = RedissConnectSharedState::Phase::Invalid;
             m_ssl_active = false;
@@ -1212,12 +1305,15 @@ namespace galay::redis
         std::expected<bool, RedisError> RedissConnectMachine::try_parse_reply()
         {
             bool parse_error = false;
-            const bool done = rediss_parse_replies_from_ring_buffer(m_state.impl->ring_buffer,
-                                                         m_state.impl->parser,
-                                                         m_state.impl->parse_buffer,
-                                                        1,
-                                                        m_state.values,
-                                                        parse_error);
+            const bool done = rediss_parse_replies_from_ring_buffer(
+                m_state.impl->ring_buffer,
+                m_state.impl->parser,
+                m_state.impl->parse_buffer,
+                1,
+                m_state.values,
+                parse_error,
+                false,
+                &m_state.impl->push_handler);
 
             if (parse_error) {
                 return std::unexpected(RedisError(
@@ -1711,6 +1807,31 @@ namespace galay::redis
                 RedisErrorType::kConnection,
                 "galay-redis was built without SSL support")));
 #endif
+    }
+
+    detail::RedissExchangeOperation RedissClient::make_error_exchange(RedisError error)
+    {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        return detail::make_ready_exchange_operation(
+            m_impl ? m_impl->ready_controller() : nullptr,
+            (m_impl && m_impl->socket.has_value()) ? &m_impl->socket_ref() : nullptr,
+            std::unexpected(std::move(error)));
+#else
+        return galay::kernel::AwaitableBuilder<detail::RedissCommandResult>::ready(
+            std::unexpected(std::move(error)));
+#endif
+    }
+
+    void RedissClient::set_push_handler(std::function<void(RedisValue)> handler)
+    {
+        if (m_impl) {
+            m_impl->push_handler = std::move(handler);
+        }
+    }
+
+    bool RedissClient::is_connected() const
+    {
+        return !is_closed();
     }
 
     const AsyncRedisConfig& RedissClient::async_config() const

@@ -205,8 +205,7 @@ Task<void> close_soon(RpcClient* client, std::atomic<bool>* closed)
 {
     co_await sleep(std::chrono::milliseconds(10));
     auto close_result = co_await client->close();
-    (void)close_result;
-    closed->store(true, std::memory_order_release);
+    closed->store(close_result.has_value(), std::memory_order_release);
     co_return;
 }
 

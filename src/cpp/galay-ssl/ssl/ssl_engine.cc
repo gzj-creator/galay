@@ -1,6 +1,8 @@
 #include "ssl_engine.h"
 #include "../common/ssl_log.h"
+#include <arpa/inet.h>
 #include <limits>
+#include <openssl/x509v3.h>
 
 namespace galay::ssl
 {
@@ -150,10 +152,63 @@ size_t SslEngine::pending_encrypted_output() const
     return BIO_ctrl_pending(m_wbio);
 }
 
+namespace {
+
+std::string strip_ipv6_brackets(const std::string& host)
+{
+    if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+        return host.substr(1, host.size() - 2);
+    }
+    return host;
+}
+
+bool is_ip_literal(const std::string& host, std::string& normalized_ip)
+{
+    normalized_ip = strip_ipv6_brackets(host);
+    if (normalized_ip.empty()) {
+        return false;
+    }
+    unsigned char buf[16]{};
+    return ::inet_pton(AF_INET, normalized_ip.c_str(), buf) == 1 ||
+           ::inet_pton(AF_INET6, normalized_ip.c_str(), buf) == 1;
+}
+
+} // namespace
+
+std::expected<void, SslError> SslEngine::set_sni_hostname(const std::string& hostname)
+{
+    if (!m_ssl) {
+        return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
+    }
+    std::string normalized_ip;
+    if (hostname.empty() || is_ip_literal(hostname, normalized_ip)) {
+        // RFC 6066 §3 forbids literal IPv4/IPv6 addresses in TLS SNI HostName.
+        return {};
+    }
+    clear_open_ssl_error_queue_if_needed();
+    if (SSL_set_tlsext_host_name(m_ssl, hostname.c_str()) != 1) {
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kSNISetFailed));
+    }
+    return {};
+}
+
 std::expected<void, SslError> SslEngine::set_hostname(const std::string& hostname)
 {
     if (!m_ssl) {
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
+    }
+    if (hostname.empty()) {
+        return std::unexpected(SslError(SslErrorCode::kSNISetFailed));
+    }
+
+    clear_open_ssl_error_queue_if_needed();
+    std::string normalized_ip;
+    if (is_ip_literal(hostname, normalized_ip)) {
+        X509_VERIFY_PARAM* param = SSL_get0_param(m_ssl);
+        if (!param || X509_VERIFY_PARAM_set1_ip_asc(param, normalized_ip.c_str()) != 1) {
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kSNISetFailed));
+        }
+        return {};
     }
 
     // 设置 SNI

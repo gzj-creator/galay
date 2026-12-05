@@ -14,10 +14,12 @@
 #include <vector>
 
 #include <galay/cpp/galay-http/protoc/http_request.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
 #define private public
 #include <galay/cpp/galay-ws/kernel/ws_conn.h>
+#include <galay/cpp/galay-ws/client/ws_session.h>
 #include <galay/cpp/galay-ws/server/ws_upgrade.h>
 #undef private
 
@@ -245,7 +247,9 @@ void test_upgrade_key_must_decode_to16_bytes()
     check(!malformed_result.success, "malformed upgrade key should fail");
 
     auto multi_proto = parse_upgrade_request("dGhlIHNhbXBsZSBub25jZQ==");
-    (void)multi_proto.header().header_pairs().add_header_pair("Sec-WebSocket-Protocol", "graphql-ws, chat, json");
+    check(multi_proto.header().header_pairs().add_header_pair(
+              "Sec-WebSocket-Protocol", "graphql-ws, chat, json") == kNoError,
+          "adding Sec-WebSocket-Protocol header should succeed");
     auto default_proto_res = WsUpgrade::handle_upgrade(multi_proto);
     check(default_proto_res.success &&
               default_proto_res.response.header().header_pairs().get_value("Sec-WebSocket-Protocol") == "graphql-ws",
@@ -364,7 +368,10 @@ void test_heartbeat_ping_pong_and_timeout()
     auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
         AsyncTcpSocket sock(::GHandle{.fd = fds[0]});
         if (!sock.option().handle_non_block()) {
-            (void)co_await sock.close();
+            auto closed = co_await sock.close();
+            if (!closed) {
+                std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+            }
             co_return false;
         }
         WsConn conn(std::move(sock), true);
@@ -380,20 +387,26 @@ void test_heartbeat_ping_pong_and_timeout()
 
         auto r1 = co_await conn.read_message_with_heartbeat(msg, op, hb);
         if (!r1 || !*r1 || !**r1 || op != WsOpcode::Text || msg != "after-ping") {
-            (void)co_await conn.close();
+            auto closed = co_await conn.close();
+            if (!closed) {
+                std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+            }
             co_return false;
         }
 
         auto r2 = co_await conn.read_message_with_heartbeat(msg, op, hb);
         if (!r2 || !*r2 || !**r2 || op != WsOpcode::Text || msg != "kept-alive") {
-            (void)co_await conn.close();
+            auto closed = co_await conn.close();
+            if (!closed) {
+                std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+            }
             co_return false;
         }
 
         auto r3 = co_await conn.read_message_with_heartbeat(msg, op, hb);
         const bool timed_out = r3.has_value() && !r3->has_value() && r3->error().code() == kWsTimeout;
-        (void)co_await conn.close();
-        co_return timed_out;
+        auto closed = co_await conn.close();
+        co_return timed_out && closed.has_value();
     }());
 
     bool server_ok = false;
@@ -409,6 +422,336 @@ void test_heartbeat_ping_pong_and_timeout()
     check(peer_ok, "peer did not observe expected Pong, Ping, and Close frames");
 }
 
+bool read_frame_with_mask_mode(int fd, std::string& pending, WsFrame& frame, bool expect_masked)
+{
+    char buf[1024];
+    while (true) {
+        if (!pending.empty()) {
+            iovec iov{pending.data(), pending.size()};
+            auto parsed = WsFrameParser::from_io_vec(&iov, 1, frame, expect_masked);
+            if (parsed.has_value()) {
+                pending.erase(0, parsed.value());
+                return true;
+            }
+            if (parsed.error().code() != kWsIncomplete) {
+                return false;
+            }
+        }
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            return false;
+        }
+        pending.append(buf, static_cast<size_t>(n));
+    }
+}
+
+std::string encode_unmasked_frame(WsOpcode opcode, std::string payload, bool fin = true)
+{
+    WsFrame frame(opcode, std::move(payload), fin);
+    std::string encoded;
+    WsFrameParser::encode_into(encoded, frame, false);
+    return encoded;
+}
+
+void test_heartbeat_fragmented_message_and_concurrent_writes()
+{
+    // 1. Fragmented message across interleaved Ping AND idle heartbeat wakeup + concurrent WsConn user writes
+    {
+        int fds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair frag+concurrent failed");
+
+        constexpr int kConcurrentPings = 6;
+        constexpr int kUserFrames = 12;
+        const std::string kLargePrefix(512, 'U');
+
+        bool peer_ok = false;
+        std::thread peer_thread([&] {
+            std::string pending;
+            // Send first text fragment (fin=false) + interleaved Ping("mid-frag")
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Text, "frag-", false));
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Ping, "mid-frag", true));
+
+            WsFrame mid_pong;
+            if (!read_unmasked_frame(fds[1], pending, mid_pong) ||
+                mid_pong.header.opcode != WsOpcode::Pong ||
+                mid_pong.payload != "mid-frag") {
+                return;
+            }
+
+            // Wait for server's idle heartbeat Ping("hb-frag") while fragmented message is still in progress
+            WsFrame idle_ping;
+            if (!read_unmasked_frame(fds[1], pending, idle_ping) ||
+                idle_ping.header.opcode != WsOpcode::Ping ||
+                idle_ping.payload != "hb-frag") {
+                return;
+            }
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Pong, "hb-frag", true));
+
+            // Finish fragmented message across two Continuation frames
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Continuation, "middle-", false));
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Continuation, "end", true));
+
+            // Now fire rapid Pings while server concurrently writes kUserFrames text frames
+            for (int i = 0; i < kConcurrentPings; ++i) {
+                send_all_fd(fds[1], encode_masked_frame(WsOpcode::Ping, "p" + std::to_string(i), true));
+            }
+            send_all_fd(fds[1], encode_masked_frame(WsOpcode::Text, "all-pings-sent", true));
+
+            int seen_pongs = 0;
+            int seen_texts = 0;
+            while (seen_pongs < kConcurrentPings || seen_texts < kUserFrames) {
+                WsFrame frame;
+                if (!read_unmasked_frame(fds[1], pending, frame)) {
+                    return;
+                }
+                if (frame.header.opcode == WsOpcode::Pong) {
+                    if (frame.payload == ("p" + std::to_string(seen_pongs))) {
+                        ++seen_pongs;
+                    } else {
+                        return;
+                    }
+                } else if (frame.header.opcode == WsOpcode::Text) {
+                    if (frame.payload == (kLargePrefix + std::to_string(seen_texts))) {
+                        ++seen_texts;
+                    } else {
+                        return;
+                    }
+                } else if (frame.header.opcode == WsOpcode::Ping) {
+                    send_all_fd(fds[1], encode_masked_frame(WsOpcode::Pong, frame.payload, true));
+                } else {
+                    return;
+                }
+            }
+            peer_ok = true;
+        });
+
+        galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(runtime.start().has_value(), "ws frag+concurrent runtime start failed");
+
+        auto join = runtime.spawn_io([](galay::kernel::Runtime* rt_ptr,
+                                        int client_fd,
+                                        std::string large_prefix,
+                                        int user_frames) -> galay::kernel::Task<bool> {
+            AsyncTcpSocket sock(::GHandle{.fd = client_fd});
+            if (!sock.option().handle_non_block()) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+            WsConn conn(std::move(sock), true);
+            WsHeartbeatConfig hb;
+            hb.ping_interval = std::chrono::milliseconds(35);
+            hb.pong_timeout = std::chrono::milliseconds(200);
+            hb.auto_reply_pong = true;
+            hb.close_on_timeout = true;
+            hb.ping_payload = "hb-frag";
+
+            std::string msg1;
+            WsOpcode op1 = WsOpcode::Close;
+            auto r1 = co_await conn.read_message_with_heartbeat(msg1, op1, hb);
+            if (!r1 || !*r1 || !**r1 || op1 != WsOpcode::Text || msg1 != "frag-middle-end") {
+                auto closed = co_await conn.close();
+                if (!closed) {
+                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+
+            // Spawn concurrent user writer on the same connection while read_message_with_heartbeat auto-replies Pong
+            galay::kernel::AsyncWaiter<bool> writer_done;
+            auto* sched = rt_ptr->get_io_scheduler(0);
+            if (sched == nullptr) {
+                auto closed = co_await conn.close();
+                if (!closed) {
+                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+            const bool scheduled = galay::kernel::schedule_task(
+                sched,
+                [](WsConn* conn_ptr,
+                   std::string prefix,
+                   int frames,
+                   galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
+                    auto writer = conn_ptr->get_writer(WsWriterSetting::by_server());
+                    for (int i = 0; i < frames; ++i) {
+                        auto sent = co_await writer.send_text(prefix + std::to_string(i));
+                        if (!sent || !*sent) {
+                            check(done->notify(false), "writer_done notify(false) failed");
+                            co_return;
+                        }
+                    }
+                    check(done->notify(true), "writer_done notify(true) failed");
+                    co_return;
+                }(&conn, large_prefix, user_frames, &writer_done));
+            if (!scheduled) {
+                auto closed = co_await conn.close();
+                if (!closed) {
+                    std::cerr << "[T7] conn close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+
+            std::string msg2;
+            WsOpcode op2 = WsOpcode::Close;
+            auto r2 = co_await conn.read_message_with_heartbeat(msg2, op2, hb);
+            auto joined_writer = co_await writer_done.wait();
+            const bool writer_ok = joined_writer.has_value() && *joined_writer;
+            auto closed = co_await conn.close();
+            co_return closed.has_value() && writer_ok &&
+                      r2.has_value() && r2->has_value() && **r2 &&
+                      op2 == WsOpcode::Text && msg2 == "all-pings-sent";
+        }(&runtime, fds[0], kLargePrefix, kUserFrames));
+
+        bool server_ok = false;
+        if (join) {
+            auto joined = join->join();
+            server_ok = joined.has_value() && *joined;
+        }
+        runtime.stop();
+        peer_thread.join();
+        ::close(fds[1]);
+
+        check(server_ok, "WsConn fragmented message + concurrent heartbeat/user writes failed");
+        check(peer_ok, "peer did not receive intact interleaved Pongs and concurrent user Text frames");
+    }
+
+    // 2. WsSession dedicated control writer + shared write AsyncMutex under concurrent client writes
+    {
+        int fds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair session concurrent failed");
+
+        constexpr int kSessionFrames = 8;
+        bool server_peer_ok = false;
+        std::thread peer_thread([&] {
+            std::string pending;
+            // Server peer sends unmasked fragmented binary message with interleaved Ping
+            send_all_fd(fds[1], encode_unmasked_frame(WsOpcode::Binary, "bin-", false));
+            for (int i = 0; i < 4; ++i) {
+                send_all_fd(fds[1], encode_unmasked_frame(WsOpcode::Ping, "sp" + std::to_string(i), true));
+            }
+            send_all_fd(fds[1], encode_unmasked_frame(WsOpcode::Continuation, "tail", true));
+
+            int pongs = 0;
+            int client_texts = 0;
+            while (pongs < 4 || client_texts < kSessionFrames) {
+                WsFrame frame;
+                if (!read_frame_with_mask_mode(fds[1], pending, frame, true)) {
+                    return;
+                }
+                if (frame.header.opcode == WsOpcode::Pong) {
+                    if (frame.payload == ("sp" + std::to_string(pongs))) {
+                        ++pongs;
+                    } else {
+                        return;
+                    }
+                } else if (frame.header.opcode == WsOpcode::Text) {
+                    if (frame.payload == ("cli-" + std::to_string(client_texts))) {
+                        ++client_texts;
+                    } else {
+                        return;
+                    }
+                } else if (frame.header.opcode == WsOpcode::Ping) {
+                    send_all_fd(fds[1], encode_unmasked_frame(WsOpcode::Pong, frame.payload, true));
+                } else {
+                    return;
+                }
+            }
+            server_peer_ok = true;
+        });
+
+        galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(runtime.start().has_value(), "ws session runtime start failed");
+
+        auto join = runtime.spawn_io([](galay::kernel::Runtime* rt_ptr,
+                                        int client_fd,
+                                        int session_frames) -> galay::kernel::Task<bool> {
+            AsyncTcpSocket sock(::GHandle{.fd = client_fd});
+            if (!sock.option().handle_non_block()) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+            auto parsed_url = WsUrl::parse("ws://127.0.0.1/chat");
+            if (!parsed_url.has_value()) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+            WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
+            WsHeartbeatConfig hb;
+            hb.ping_interval = std::chrono::milliseconds(80);
+            hb.pong_timeout = std::chrono::milliseconds(200);
+            hb.auto_reply_pong = true;
+
+            galay::kernel::AsyncWaiter<bool> writer_done;
+            auto* sched = rt_ptr->get_io_scheduler(0);
+            if (sched == nullptr) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+            const bool scheduled = galay::kernel::schedule_task(
+                sched,
+                [](WsSession* session_ptr,
+                   int frames,
+                   galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
+                    for (int i = 0; i < frames; ++i) {
+                        auto res = co_await session_ptr->send_text("cli-" + std::to_string(i));
+                        if (!res || !*res) {
+                            check(done->notify(false), "session writer_done notify(false) failed");
+                            co_return;
+                        }
+                    }
+                    check(done->notify(true), "session writer_done notify(true) failed");
+                    co_return;
+                }(&session, session_frames, &writer_done));
+            if (!scheduled) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] sock close failed: " << closed.error().message() << "\n";
+                }
+                co_return false;
+            }
+
+            std::string msg;
+            WsOpcode op = WsOpcode::Close;
+            auto r = co_await session.read_message_with_heartbeat(msg, op, hb);
+            auto joined_send = co_await writer_done.wait();
+            const bool writer_ok = joined_send.has_value() && *joined_send;
+            auto closed = co_await sock.close();
+            co_return closed.has_value() && writer_ok &&
+                      r.has_value() && *r && op == WsOpcode::Binary && msg == "bin-tail";
+        }(&runtime, fds[0], kSessionFrames));
+
+        bool client_ok = false;
+        if (join) {
+            auto joined = join->join();
+            client_ok = joined.has_value() && *joined;
+        }
+        runtime.stop();
+        peer_thread.join();
+        ::close(fds[1]);
+
+        check(client_ok, "WsSession concurrent send_text + read_message_with_heartbeat failed");
+        check(server_peer_ok, "server peer did not observe intact masked Pongs and client Text frames");
+    }
+}
+
 } // namespace
 
 int main()
@@ -420,6 +763,7 @@ int main()
     test_upgrade_key_must_decode_to16_bytes();
     test_unaligned_mask_round_trip();
     test_heartbeat_ping_pong_and_timeout();
+    test_heartbeat_fragmented_message_and_concurrent_writes();
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";
     return 0;

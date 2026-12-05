@@ -52,6 +52,8 @@ enum class BsonType : uint8_t
 class BsonCodec
 {
 public:
+    static constexpr size_t kMaxBsonDepth = 200;
+
     /**
      * @brief 将 MongoDocument 编码为 BSON 二进制数据
      * @param document 要编码的文档
@@ -161,20 +163,35 @@ private:
      */
     static std::expected<std::string, std::string> read_c_string(const char* data, size_t len, size_t& pos);
     static std::expected<void, std::string> skip_c_string(const char* data, size_t len, size_t& pos);
-    static std::expected<MongoArray, std::string> decode_array(const char* data, size_t len, size_t& consumed);
+    static std::expected<void, std::string> append_document_impl(std::string& out,
+                                                                 const MongoDocument& document,
+                                                                 size_t depth);
+    static std::expected<MongoDocument, std::string> decode_document_impl(const char* data,
+                                                                          size_t len,
+                                                                          size_t& consumed,
+                                                                          size_t depth);
+    static std::expected<MongoArray, std::string> decode_array(const char* data,
+                                                               size_t len,
+                                                               size_t& consumed,
+                                                               size_t depth);
 
     /**
      * @brief 编码单个 BSON 元素
      * @param out 追加 BSON 元素编码字节的输出字符串
      * @param key 键
      * @param value 待设置或处理的值
+     * @param depth 当前嵌套深度
      * @return 成功时返回空值，失败时返回 std::string 错误
      */
-    static std::expected<void, std::string> encode_element(std::string& out, std::string_view key, const MongoValue& value);
+    static std::expected<void, std::string> encode_element(std::string& out,
+                                                          std::string_view key,
+                                                          const MongoValue& value,
+                                                          size_t depth);
     static std::expected<MongoValue, std::string> decode_element_value(BsonType type,               ///< 解码单个 BSON 元素值
                                                                       const char* data,
                                                                       size_t len,
-                                                                      size_t& pos);
+                                                                      size_t& pos,
+                                                                      size_t depth);
 };
 
 } // namespace galay::mongo::protocol

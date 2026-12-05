@@ -122,7 +122,9 @@ void test_thread() {
 
     bool addTaskRejected = false;
     try {
-        (void)stoppedPool.add_task([] { return 1; });
+        if (stoppedPool.add_task([] { return 1; }).valid()) {
+            std::abort();
+        }
     } catch (const std::runtime_error&) {
         addTaskRejected = true;
     }

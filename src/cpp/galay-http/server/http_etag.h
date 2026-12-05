@@ -94,7 +94,7 @@ public:
     static std::string generate(const fs::path& filePath, Type type = Type::STRONG)
     {
         struct stat st{};
-        if (::stat(filePath.c_str(), &st) != 0) {
+        if (::stat(filePath.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_mtime < 0) {
             return "\"\"";
         }
         std::string strong = format_strong(
@@ -221,24 +221,34 @@ public:
      * @return RFC 7231 格式的 GMT 日期字符串
      * @details 按照 RFC 7231 格式化为 GMT 时间
      */
-    static std::string format_http_date(std::time_t time)
+    static std::string format_http_date(std::time_t last_modified)
     {
         thread_local std::time_t cached_time = static_cast<std::time_t>(-1);
         thread_local std::string cached_date;
-        if (time == cached_time && !cached_date.empty()) {
+        if (last_modified >= 0 && last_modified == cached_time && !cached_date.empty()) {
             return cached_date;
         }
         char buffer[128];
-        std::tm tm;
+        std::tm tm_buf{};
 #ifdef _WIN32
-        gmtime_s(&tm, &time);
+        if (gmtime_s(&tm_buf, &last_modified) != 0) {
+            return {};
+        }
 #else
-        gmtime_r(&time, &tm);
+        if (gmtime_r(&last_modified, &tm_buf) == nullptr) {
+            return {};
+        }
 #endif
-        const size_t n = strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &tm);
-        cached_time = time;
-        cached_date.assign(buffer, n);
-        return cached_date;
+        const size_t n = strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf);
+        if (n == 0) {
+            return {};
+        }
+        if (last_modified >= 0) {
+            cached_time = last_modified;
+            cached_date.assign(buffer, n);
+            return cached_date;
+        }
+        return std::string(buffer, n);
     }
 
 private:
@@ -367,8 +377,8 @@ private:
         // Windows 没有 inode 概念，使用文件路径哈希作为替代
         return std::hash<std::string>{}(filePath.string());
 #else
-        struct stat fileStat;
-        if (stat(filePath.c_str(), &fileStat) == 0) {
+        struct stat fileStat{};
+        if (stat(filePath.c_str(), &fileStat) == 0 && S_ISREG(fileStat.st_mode) && fileStat.st_size >= 0) {
             return static_cast<uint64_t>(fileStat.st_ino);
         }
         // 失败时使用路径哈希作为后备
@@ -396,8 +406,11 @@ private:
         );
         return std::chrono::system_clock::to_time_t(sctp);
 #else
-        struct stat fileStat;
-        if (stat(filePath.c_str(), &fileStat) == 0) {
+        struct stat fileStat{};
+        if (stat(filePath.c_str(), &fileStat) == 0 &&
+            S_ISREG(fileStat.st_mode) &&
+            fileStat.st_size >= 0 &&
+            fileStat.st_mtime >= 0) {
             return fileStat.st_mtime;
         }
         return 0;

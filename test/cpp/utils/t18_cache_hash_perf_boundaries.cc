@@ -150,6 +150,43 @@ int test_lru_hot_key_expiration_heap()
     return 0;
 }
 
+int test_lru_ttl_overflow_and_expiration_compaction()
+{
+    using Cache = galay::utils::LruCache<std::string,
+                                         int,
+                                         std::hash<std::string>,
+                                         std::equal_to<std::string>,
+                                         ManualClock>;
+
+    ManualClock::reset();
+    ManualClock::advance(ManualClock::duration{500});
+
+    Cache cache(4, ManualClock::duration{1000}, nullptr,
+                Cache::ExpirationPolicy::ExpireAfterAccess);
+    if (!cache.put_for("max_ttl", 42, ManualClock::duration::max())) {
+        std::cerr << "put_for with duration::max() should not overflow into expired\n";
+        return 1;
+    }
+    const int* max_val = cache.get("max_ttl");
+    if (max_val == nullptr || *max_val != 42) {
+        std::cerr << "max_ttl entry unexpectedly missing after saturating addition\n";
+        return 1;
+    }
+
+    for (int i = 0; i < 256; ++i) {
+        if (!cache.put_for("overwrite_key", i, ManualClock::duration{1000 + i})) {
+            std::cerr << "overwrite put_for failed\n";
+            return 1;
+        }
+    }
+    if (cache.m_expirations.size() > 64) {
+        std::cerr << "stale expiration heap was not compacted, size="
+                  << cache.m_expirations.size() << "\n";
+        return 1;
+    }
+    return 0;
+}
+
 int test_consistent_hash_memory_order_source()
 {
     auto source = repo_file("src/cpp/galay-utils/algorithm/consistent_hash.hpp");
@@ -178,6 +215,9 @@ int test_consistent_hash_memory_order_source()
 int main()
 {
     if (const int rc = test_lru_hot_key_expiration_heap()) {
+        return rc;
+    }
+    if (const int rc = test_lru_ttl_overflow_and_expiration_compaction()) {
         return rc;
     }
     if (const int rc = test_consistent_hash_memory_order_source()) {

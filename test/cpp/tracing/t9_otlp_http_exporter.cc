@@ -2,6 +2,7 @@
 
 #include <cassert>
 #include <chrono>
+#include <limits>
 #include <optional>
 #include <span>
 #include <string>
@@ -193,6 +194,34 @@ void resource_and_scope_metadata_are_encoded() {
     assert(captured);
 }
 
+void non_finite_double_attributes_emit_valid_json() {
+    bool captured = false;
+    auto transport = [&](galay::tracing::OtlpHttpRequest request) {
+        captured = true;
+        assert(request.body.find(":nan") == std::string::npos);
+        assert(request.body.find(":inf") == std::string::npos);
+        assert(request.body.find(":-inf") == std::string::npos);
+        assert(request.body.find("\"key\":\"nan_val\",\"value\":{\"doubleValue\":0}") != std::string::npos);
+        assert(request.body.find("\"key\":\"pos_inf\",\"value\":{\"doubleValue\":0}") != std::string::npos);
+        assert(request.body.find("\"key\":\"neg_inf\",\"value\":{\"doubleValue\":0}") != std::string::npos);
+        return galay::tracing::OtlpHttpResponse{.status_code = 200};
+    };
+
+    galay::tracing::Span span("non-finite", make_context());
+    assert(span.set_attribute("nan_val", std::numeric_limits<double>::quiet_NaN()));
+    assert(span.set_attribute("pos_inf", std::numeric_limits<double>::infinity()));
+    assert(span.set_attribute("neg_inf", -std::numeric_limits<double>::infinity()));
+    span.end();
+
+    galay::tracing::OtlpHttpExporter exporter({}, transport);
+    std::vector<galay::tracing::Span> spans;
+    spans.push_back(std::move(span));
+
+    assert(exporter.export_spans(std::span<const galay::tracing::Span>(spans)) ==
+           galay::tracing::ExportResult::kSuccess);
+    assert(captured);
+}
+
 } // namespace
 
 int main() {
@@ -202,4 +231,5 @@ int main() {
     multiple_spans_are_encoded_into_one_request();
     semantic_span_fields_are_encoded();
     resource_and_scope_metadata_are_encoded();
+    non_finite_double_attributes_emit_valid_json();
 }

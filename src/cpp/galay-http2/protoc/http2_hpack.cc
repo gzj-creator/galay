@@ -91,7 +91,7 @@ enum HuffmanDecodeFlag : uint8_t {
     HUFFMAN_FAIL = 0x04,  // 非法序列
 };
 
-struct HuffmanDecodeEntry {
+struct alignas(4) HuffmanDecodeEntry {
     uint8_t state;
     uint8_t flags;
     uint8_t symbol;
@@ -5172,37 +5172,64 @@ size_t HpackHuffman::encoded_length(std::string_view input)
 
 std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* data, size_t length)
 {
-    std::string output;
-    output.reserve(length * 2);  // Huffman 解码后通常更长
-
-    uint8_t state = 0;
-
-    for (size_t i = 0; i < length; ++i) {
-        uint8_t byte = data[i];
-
-        // 高 4 位
-        const auto& hi = kHuffmanDecodeTable[state][byte >> 4];
-        if (hi.flags & HUFFMAN_FAIL) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        if (hi.flags & HUFFMAN_EMIT) {
-            output.push_back(static_cast<char>(hi.symbol));
-        }
-        state = hi.state;
-
-        // 低 4 位
-        const auto& lo = kHuffmanDecodeTable[state][byte & 0x0F];
-        if (lo.flags & HUFFMAN_FAIL) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        if (lo.flags & HUFFMAN_EMIT) {
-            output.push_back(static_cast<char>(lo.symbol));
-        }
-        state = lo.state;
+    if (length == 0) {
+        return std::string{};
     }
 
-    // 检查是否在合法的结束状态（EOS 填充）
-    if (!kHuffmanDecodeAccepting[state]) {
+    static constexpr size_t kChunkInputBytes = 127;
+    char stack_buf[256];
+    uint8_t state = 0;
+    uint8_t fail_acc = 0;
+
+    if (length <= kChunkInputBytes) {
+        char* out = stack_buf;
+        for (size_t i = 0; i < length; ++i) {
+            const uint8_t byte = data[i];
+            const auto hi = kHuffmanDecodeTable[state][byte >> 4];
+            *out = static_cast<char>(hi.symbol);
+            out += (hi.flags & HUFFMAN_EMIT);
+
+            const auto lo = kHuffmanDecodeTable[hi.state][byte & 0x0F];
+            *out = static_cast<char>(lo.symbol);
+            out += (lo.flags & HUFFMAN_EMIT);
+
+            fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
+            state = lo.state;
+        }
+
+        if (((fail_acc & HUFFMAN_FAIL) != 0) || !kHuffmanDecodeAccepting[state]) [[unlikely]] {
+            return std::unexpected(Http2ErrorCode::kCompressionError);
+        }
+        return std::string(stack_buf, static_cast<size_t>(out - stack_buf));
+    }
+
+    std::string output;
+    output.reserve(length + (length >> 1) + 8);
+    size_t offset = 0;
+    while (offset < length) {
+        const size_t chunk = std::min<size_t>(kChunkInputBytes, length - offset);
+        char* out = stack_buf;
+        for (size_t i = 0; i < chunk; ++i) {
+            const uint8_t byte = data[offset + i];
+            const auto hi = kHuffmanDecodeTable[state][byte >> 4];
+            *out = static_cast<char>(hi.symbol);
+            out += (hi.flags & HUFFMAN_EMIT);
+
+            const auto lo = kHuffmanDecodeTable[hi.state][byte & 0x0F];
+            *out = static_cast<char>(lo.symbol);
+            out += (lo.flags & HUFFMAN_EMIT);
+
+            fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
+            state = lo.state;
+        }
+        if ((fail_acc & HUFFMAN_FAIL) != 0) [[unlikely]] {
+            return std::unexpected(Http2ErrorCode::kCompressionError);
+        }
+        output.append(stack_buf, static_cast<size_t>(out - stack_buf));
+        offset += chunk;
+    }
+
+    if (!kHuffmanDecodeAccepting[state]) [[unlikely]] {
         return std::unexpected(Http2ErrorCode::kCompressionError);
     }
 
@@ -5518,8 +5545,8 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
         data = &empty_block;
     }
     std::vector<Http2HeaderField> headers;
-    // 每个 header block 通常包含多个小字段，预留容量减少 push_back 扩容开销。
-    headers.reserve(std::min<size_t>(length / 16 + 4, 64));
+    // 压缩后的 HPACK 块单字段可低至 1~3 字节，按常见头部数量预留避免中途扩容。
+    headers.reserve(std::min<size_t>(length / 3 + 8, 64));
     const uint8_t* end = data + length;
     size_t header_list_size = 0;
     
@@ -5596,9 +5623,6 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
         }
         else {
             // 不带索引或永不索引的字面头部字段: 0000xxxx 或 0001xxxx
-            bool never_index = (byte & 0x10) != 0;
-            (void)never_index;  // 解码时不需要区分
-            
             auto index_result = decode_integer(data, end, 4);
             if (!index_result) {
                 return std::unexpected(index_result.error());
@@ -5768,6 +5792,86 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
     }
 
     return target;
+}
+
+std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_target(
+    const uint8_t* data,
+    size_t length,
+    RequestTargetView& out) const
+{
+    if (data == nullptr) {
+        if (length != 0) {
+            return std::unexpected(Http2ErrorCode::kCompressionError);
+        }
+        out = {};
+        return false;
+    }
+
+    const uint8_t* p = data;
+    const uint8_t* end = data + length;
+    size_t header_list_size = 0;
+    RequestTargetView view{};
+    bool seen_regular = false;
+    bool seen_scheme = false;
+
+    while (p < end) {
+        if ((*p & 0x80) == 0) {
+            return false;
+        }
+        auto index_result = decode_integer(p, end, 7);
+        if (!index_result) {
+            return std::unexpected(index_result.error());
+        }
+        const Http2HeaderField* field = get_field(*index_result);
+        if (!field) {
+            return std::unexpected(Http2ErrorCode::kCompressionError);
+        }
+        const size_t field_size = field->size();
+        if (field_size > m_max_header_list_size ||
+            header_list_size > m_max_header_list_size - field_size) {
+            return std::unexpected(Http2ErrorCode::kCompressionError);
+        }
+        header_list_size += field_size;
+
+        const std::string_view name = field->name;
+        if (!name.empty() && name.front() == ':') {
+            if (seen_regular) {
+                return false;
+            }
+            if (name == ":method") {
+                if (!view.method.empty()) {
+                    return false;
+                }
+                view.method = field->value;
+            } else if (name == ":path") {
+                if (!view.path.empty()) {
+                    return false;
+                }
+                view.path = field->value;
+            } else if (name == ":scheme") {
+                if (seen_scheme) {
+                    return false;
+                }
+                seen_scheme = true;
+            } else if (name != ":authority") {
+                return false;
+            }
+        } else {
+            seen_regular = true;
+            if (name == "if-none-match") {
+                view.if_none_match = field->value;
+            } else if (name == "range") {
+                view.range = field->value;
+            }
+        }
+    }
+
+    if (view.method.empty() || view.path.empty() || !seen_scheme) {
+        return false;
+    }
+
+    out = view;
+    return true;
 }
 
 } // namespace galay::http2

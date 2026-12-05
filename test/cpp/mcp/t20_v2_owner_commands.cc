@@ -12,7 +12,8 @@ struct McpHttpServerTestAccess {
         SubscriptionFilter filter;
         filter.toolsListChanged = true;
         filter.resourceSubscriptions.emplace_back("mem://owned");
-        auto state = std::make_unique<McpHttpServer::Subscription>(42, std::move(filter));
+        static const RequestId req_id{std::int64_t{42}};
+        auto state = std::make_unique<McpHttpServer::Subscription>(req_id, std::move(filter));
         auto& subscription = *state;
         auto registered = server.submit_registration(std::move(state));
         if (!registered || !server.process_commands() || !subscription.registered.is_ready()) return false;

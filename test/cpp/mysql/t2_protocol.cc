@@ -13,6 +13,7 @@
 #include <unistd.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mysql/async/client.h>
+#include <galay/cpp/galay-mysql/async/conn_pool.h>
 #include <galay/cpp/galay-mysql/protoc/builder.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_packet.h>
@@ -603,22 +604,28 @@ void test_async_ping_reset_and_stmt_close()
         client.set_server_capabilities(CLIENT_PROTOCOL_41);
         auto nonblock = client.socket().option().handle_non_block();
         if (!nonblock) {
-            (void)co_await client.close();
+            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+                co_return false;
+            }
             co_return false;
         }
         auto ping_res = co_await client.ping();
         if (!ping_res || !ping_res->has_value()) {
-            (void)co_await client.close();
+            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+                co_return false;
+            }
             co_return false;
         }
         auto reset_res = co_await client.reset_connection();
         if (!reset_res || !reset_res->has_value()) {
-            (void)co_await client.close();
+            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+                co_return false;
+            }
             co_return false;
         }
         auto close_stmt_res = co_await client.stmt_close(42U);
-        (void)co_await client.close();
-        co_return close_stmt_res && close_stmt_res->has_value();
+        auto cl = co_await client.close();
+        co_return close_stmt_res && close_stmt_res->has_value() && (cl.has_value() || client.is_closed());
     }());
     bool client_ok = false;
     if (join) {
@@ -692,7 +699,9 @@ void test_async_with_transaction_commit_and_rollback()
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         client.set_server_capabilities(CLIENT_PROTOCOL_41);
         if (!client.socket().option().handle_non_block()) {
-            (void)co_await client.close();
+            if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+                co_return false;
+            }
             co_return false;
         }
 
@@ -717,8 +726,8 @@ void test_async_with_transaction_commit_and_rollback()
                                  rolled_back->error().type() == galay::mysql::MysqlErrorType::kQuery &&
                                  rolled_back->error().message().find("forced tx error") != std::string::npos;
 
-        (void)co_await client.close();
-        co_return commit_ok && rollback_ok;
+        auto cl = co_await client.close();
+        co_return commit_ok && rollback_ok && (cl.has_value() || client.is_closed());
     }());
 
     bool client_ok = false;
@@ -819,7 +828,8 @@ void test_ssl_request_codec_and_async_tls_upgrade()
     int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     require(listen_fd >= 0, "mysql TLS listen socket failed");
     int opt = 1;
-    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "mysql TLS setsockopt SO_REUSEADDR failed");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -974,7 +984,9 @@ void test_ssl_request_codec_and_async_tls_upgrade()
                                     : (!conn->has_value() ? std::string("empty optional")
                                                           : std::string("tls not active")))
                           << "\n";
-                (void)co_await client.close();
+                if (auto cl = co_await client.close(); !cl && !client.is_closed()) {
+                    co_return false;
+                }
                 co_return false;
             }
             auto ping = co_await client.ping();
@@ -983,8 +995,8 @@ void test_ssl_request_codec_and_async_tls_upgrade()
                 std::cerr << "mysql TLS ping failed: "
                           << (!ping ? ping.error().message() : std::string("empty optional")) << "\n";
             }
-            (void)co_await client.close();
-            co_return ping_ok;
+            auto cl = co_await client.close();
+            co_return ping_ok && (cl.has_value() || client.is_closed());
         }(scheduler, port, ca_path.string()));
 
     bool client_ok = false;
@@ -998,6 +1010,479 @@ void test_ssl_request_codec_and_async_tls_upgrade()
 
     require(client_ok && server_ok, "mysql async TLS upgrade loopback test failed");
 #endif
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_tls_large_result_and_plaintext_injection()
+{
+    std::cout << "Testing MySQL STARTTLS plaintext injection guard & >16 KB TLS result..." << std::endl;
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    using SslCtxPtr = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+    PkeyCtxPtr kctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    require(kctx && EVP_PKEY_keygen_init(kctx.get()) > 0 &&
+                EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048) > 0,
+            "mysql TLS keygen init failed");
+    EVP_PKEY* raw_key = nullptr;
+    require(EVP_PKEY_keygen(kctx.get(), &raw_key) > 0 && raw_key != nullptr,
+            "mysql TLS keygen failed");
+    PkeyPtr pkey(raw_key, &EVP_PKEY_free);
+
+    X509Ptr cert(X509_new(), &X509_free);
+    require(cert != nullptr, "mysql TLS X509_new failed");
+    X509_set_version(cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 2);
+    X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_get_notAfter(cert.get()), 86400);
+    X509_set_pubkey(cert.get(), pkey.get());
+    X509_NAME* name = X509_get_subject_name(cert.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+    X509_set_issuer_name(cert.get(), name);
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
+    if (X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name,
+                                                  "DNS:localhost,IP:127.0.0.1");
+        san != nullptr) {
+        X509_add_ext(cert.get(), san, -1);
+        X509_EXTENSION_free(san);
+    }
+    require(X509_sign(cert.get(), pkey.get(), EVP_sha256()) > 0, "mysql TLS cert sign failed");
+
+    const auto ca_path = std::filesystem::temp_directory_path() /
+                         ("galay_mysql_tls_large_ca_" + std::to_string(static_cast<long>(::getpid())) + ".pem");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } ca_guard{ca_path};
+    {
+        FILE* fp = std::fopen(ca_path.c_str(), "wb");
+        require(fp != nullptr && PEM_write_X509(fp, cert.get()) == 1, "write mysql CA PEM failed");
+        std::fclose(fp);
+    }
+
+    SslCtxPtr server_ctx(SSL_CTX_new(TLS_server_method()), &SSL_CTX_free);
+    require(server_ctx != nullptr &&
+                SSL_CTX_use_certificate(server_ctx.get(), cert.get()) == 1 &&
+                SSL_CTX_use_PrivateKey(server_ctx.get(), pkey.get()) == 1,
+            "mysql mock server SSL_CTX init failed");
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "mysql TLS listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "mysql TLS setsockopt SO_REUSEADDR failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 4) == 0,
+            "mysql TLS bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "mysql TLS getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+
+    auto make_handshake_packet = []() {
+        std::string hs_payload;
+        hs_payload.push_back(10);
+        hs_payload.append("8.0.36-galay-mock");
+        hs_payload.push_back('\0');
+        write_uint32(hs_payload, 1);
+        hs_payload.append("12345678", 8);
+        hs_payload.push_back('\0');
+        const uint32_t caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+                              CLIENT_PLUGIN_AUTH | CLIENT_SSL |
+                              CLIENT_TRANSACTIONS | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        write_uint16(hs_payload, static_cast<uint16_t>(caps & 0xFFFFU));
+        hs_payload.push_back(static_cast<char>(CHARSET_UTF8MB4_GENERAL_CI));
+        write_uint16(hs_payload, 0x0002);
+        write_uint16(hs_payload, static_cast<uint16_t>((caps >> 16) & 0xFFFFU));
+        hs_payload.push_back(21);
+        hs_payload.append(10, '\0');
+        hs_payload.append("901234567890", 12);
+        hs_payload.push_back('\0');
+        hs_payload.append("mysql_native_password");
+        hs_payload.push_back('\0');
+
+        std::string hs_pkt;
+        write_uint24(hs_pkt, static_cast<uint32_t>(hs_payload.size()));
+        hs_pkt.push_back(0);
+        hs_pkt.append(hs_payload);
+        return hs_pkt;
+    };
+
+    auto wrap_packet = [](std::string_view payload, uint8_t seq) {
+        std::string pkt;
+        pkt.reserve(4 + payload.size());
+        write_uint24(pkt, static_cast<uint32_t>(payload.size()));
+        pkt.push_back(static_cast<char>(seq));
+        pkt.append(payload);
+        return pkt;
+    };
+
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        // Conn 1: send HandshakeV10 + injected trailing plaintext bytes before TLS
+        int fd1 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd1 < 0) return;
+        std::string injected = make_handshake_packet();
+        injected.append("\x01\x00\x00\x01\x00", 5);
+        if (::send(fd1, injected.data(), injected.size(), 0) != static_cast<ssize_t>(injected.size())) {
+            ::close(fd1);
+            return;
+        }
+        char sink[16]{};
+        while (::recv(fd1, sink, sizeof(sink), 0) > 0) {}
+        ::close(fd1);
+
+        // Conn 2: valid TLS upgrade (IP SAN 127.0.0.1) + >16 KB result set + coalesced SSL_shutdown
+        int fd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd2 < 0) return;
+        std::string hs_pkt = make_handshake_packet();
+        if (::send(fd2, hs_pkt.data(), hs_pkt.size(), 0) != static_cast<ssize_t>(hs_pkt.size())) {
+            ::close(fd2);
+            return;
+        }
+
+        char ssl_req_wire[36]{};
+        size_t plain_got = 0;
+        while (plain_got < sizeof(ssl_req_wire)) {
+            const ssize_t r = ::recv(fd2, ssl_req_wire + plain_got, sizeof(ssl_req_wire) - plain_got, 0);
+            if (r <= 0) {
+                ::close(fd2);
+                return;
+            }
+            plain_got += static_cast<size_t>(r);
+        }
+
+        SslPtr ssl(SSL_new(server_ctx.get()), &SSL_free);
+        if (!ssl || SSL_set_fd(ssl.get(), fd2) != 1 || SSL_accept(ssl.get()) != 1) {
+            ::close(fd2);
+            return;
+        }
+
+        auto ssl_read_exact = [&](char* buf, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const int r = SSL_read(ssl.get(), buf + got, static_cast<int>(n - got));
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        auto ssl_write_all = [&](std::string_view data) -> bool {
+            size_t sent = 0;
+            while (sent < data.size()) {
+                const int w = SSL_write(ssl.get(), data.data() + sent, static_cast<int>(data.size() - sent));
+                if (w <= 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        char hdr[4]{};
+        if (!ssl_read_exact(hdr, 4)) {
+            ::close(fd2);
+            return;
+        }
+        std::string auth_body(read_uint24(hdr), '\0');
+        if (!ssl_read_exact(auth_body.data(), auth_body.size())) {
+            ::close(fd2);
+            return;
+        }
+
+        const char auth_ok_raw[11] = {0x07, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+        if (!ssl_write_all(std::string_view(auth_ok_raw, sizeof(auth_ok_raw)))) {
+            ::close(fd2);
+            return;
+        }
+
+        // Read COM_QUERY
+        if (!ssl_read_exact(hdr, 4)) {
+            ::close(fd2);
+            return;
+        }
+        std::string query_body(read_uint24(hdr), '\0');
+        if (!ssl_read_exact(query_body.data(), query_body.size()) ||
+            query_body.empty() ||
+            static_cast<uint8_t>(query_body[0]) != static_cast<uint8_t>(CommandType::COM_QUERY)) {
+            ::close(fd2);
+            return;
+        }
+
+        // Stream ~40 KB result set (40 rows x 1000 bytes) + EOF + immediate SSL_shutdown
+        std::string wire_stream;
+        wire_stream.append(wrap_packet(std::string_view("\x01", 1), 1));
+
+        std::string col_def;
+        write_len_enc_string(col_def, "def");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "val");
+        write_len_enc_string(col_def, "val");
+        col_def.push_back(0x0c);
+        write_uint16(col_def, CHARSET_UTF8MB4_GENERAL_CI);
+        write_uint32(col_def, 2048);
+        col_def.push_back(static_cast<char>(galay::mysql::MysqlFieldType::VAR_STRING));
+        write_uint16(col_def, 0);
+        col_def.push_back(0);
+        write_uint16(col_def, 0);
+        wire_stream.append(wrap_packet(col_def, 2));
+
+        const char eof_payload[5] = {'\xFE', '\x00', '\x00', '\x02', '\x00'};
+        wire_stream.append(wrap_packet(std::string_view(eof_payload, sizeof(eof_payload)), 3));
+
+        uint8_t seq = 4;
+        for (size_t i = 0; i < 40; ++i) {
+            std::string row_payload;
+            write_len_enc_string(row_payload, std::string(1000, static_cast<char>('a' + (i % 26))));
+            wire_stream.append(wrap_packet(row_payload, seq++));
+        }
+        wire_stream.append(wrap_packet(std::string_view(eof_payload, sizeof(eof_payload)), seq++));
+
+        if (ssl_write_all(wire_stream)) {
+            server_ok = true;
+        }
+        SSL_shutdown(ssl.get());
+        ::close(fd2);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "mysql TLS large runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io(
+        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+            -> galay::kernel::Task<bool> {
+            galay::mysql::AsyncMysqlClient<> injected_client(sched);
+            auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", target_port, "root", "pw", "");
+            cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+            cfg.ssl_ca_path = ca_file;
+
+            auto bad_conn = co_await injected_client.connect(cfg);
+            if (bad_conn.has_value() ||
+                bad_conn.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+                !injected_client.is_closed()) {
+                if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            if (auto cl = co_await injected_client.close(); !cl && !injected_client.is_closed()) {
+                co_return false;
+            }
+
+            // IP-SAN 127.0.0.1 kVerifyIdentity (empty ssl_server_name) + >16 KB TLS result set
+            galay::mysql::AsyncMysqlClient<> large_client(sched);
+            auto conn = co_await large_client.connect(cfg);
+            if (!conn || !conn->has_value() || !large_client.is_tls_active()) {
+                if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            auto qr = co_await large_client.query("SELECT big_blob");
+            if (!qr || !qr->has_value() || qr->value().row_count() != 40 ||
+                qr->value().row(39).get_string(0) != std::string(1000, static_cast<char>('a' + (39 % 26)))) {
+                if (auto cl = co_await large_client.close(); !cl && !large_client.is_closed()) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            auto after_eof = co_await large_client.ping();
+            const bool peer_close_detected =
+                !after_eof.has_value() &&
+                after_eof.error().type() == galay::mysql::MysqlErrorType::kConnectionClosed &&
+                large_client.is_closed();
+            auto cl = co_await large_client.close();
+            co_return peer_close_detected && (cl.has_value() || large_client.is_closed());
+        }(scheduler, port, ca_path.string()));
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(listen_fd);
+
+    require(client_ok && server_ok, "mysql STARTTLS injection / >16 KB TLS result check failed");
+#endif
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_transaction_guard_and_pool_eviction()
+{
+    std::cout << "Testing uncommitted MysqlTransactionGuard & pool dirty eviction..." << std::endl;
+
+    int guard_fds[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, guard_fds) == 0, "socketpair failed");
+
+    // OK packet with SERVER_STATUS_IN_TRANS (0x0001) | SERVER_STATUS_AUTOCOMMIT (0x0002) = 0x0003
+    const uint8_t in_tx_ok_pkt[11] = {0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00};
+    bool guard_server_ok = false;
+    std::thread guard_server([&] {
+        char buf[64]{};
+        if (::recv(guard_fds[1], buf, sizeof(buf), 0) > 0) {
+            guard_server_ok =
+                (::send(guard_fds[1], in_tx_ok_pkt, sizeof(in_tx_ok_pkt), 0) ==
+                 static_cast<ssize_t>(sizeof(in_tx_ok_pkt)));
+        }
+    });
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "pool listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "pool setsockopt SO_REUSEADDR failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 4) == 0,
+            "pool bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "pool getsockname failed");
+    const uint16_t pool_port = ntohs(addr.sin_port);
+
+    bool pool_server_ok = false;
+    std::thread pool_server([&] {
+        int cfd = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd < 0) return;
+
+        std::string hs_payload;
+        hs_payload.push_back(10);
+        hs_payload.append("8.0.36-galay-mock");
+        hs_payload.push_back('\0');
+        write_uint32(hs_payload, 1);
+        hs_payload.append("12345678", 8);
+        hs_payload.push_back('\0');
+        const uint32_t caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+                              CLIENT_PLUGIN_AUTH | CLIENT_TRANSACTIONS |
+                              CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        write_uint16(hs_payload, static_cast<uint16_t>(caps & 0xFFFFU));
+        hs_payload.push_back(static_cast<char>(CHARSET_UTF8MB4_GENERAL_CI));
+        write_uint16(hs_payload, 0x0002);
+        write_uint16(hs_payload, static_cast<uint16_t>((caps >> 16) & 0xFFFFU));
+        hs_payload.push_back(21);
+        hs_payload.append(10, '\0');
+        hs_payload.append("901234567890", 12);
+        hs_payload.push_back('\0');
+        hs_payload.append("mysql_native_password");
+        hs_payload.push_back('\0');
+
+        std::string hs_pkt;
+        write_uint24(hs_pkt, static_cast<uint32_t>(hs_payload.size()));
+        hs_pkt.push_back(0);
+        hs_pkt.append(hs_payload);
+        if (::send(cfd, hs_pkt.data(), hs_pkt.size(), 0) != static_cast<ssize_t>(hs_pkt.size())) {
+            ::close(cfd);
+            return;
+        }
+
+        char hdr[4]{};
+        if (::recv(cfd, hdr, 4, MSG_WAITALL) == 4) {
+            std::string body(read_uint24(hdr), '\0');
+            if (::recv(cfd, body.data(), body.size(), MSG_WAITALL) == static_cast<ssize_t>(body.size())) {
+                const uint8_t auth_ok[11] = {0x07, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+                if (::send(cfd, auth_ok, sizeof(auth_ok), 0) != static_cast<ssize_t>(sizeof(auth_ok))) {
+                    ::close(cfd);
+                    return;
+                }
+            }
+        }
+        if (::recv(cfd, hdr, 4, MSG_WAITALL) == 4) {
+            std::string qbody(read_uint24(hdr), '\0');
+            if (::recv(cfd, qbody.data(), qbody.size(), MSG_WAITALL) == static_cast<ssize_t>(qbody.size())) {
+                pool_server_ok =
+                    (::send(cfd, in_tx_ok_pkt, sizeof(in_tx_ok_pkt), 0) ==
+                     static_cast<ssize_t>(sizeof(in_tx_ok_pkt)));
+            }
+        }
+        ::close(cfd);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::mysql::AsyncMysqlClient<> standalone(scheduler);
+        standalone.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = guard_fds[0]});
+        standalone.set_server_capabilities(CLIENT_PROTOCOL_41 | CLIENT_TRANSACTIONS);
+        if (!standalone.socket().option().handle_non_block()) {
+            if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
+                co_return false;
+            }
+            co_return false;
+        }
+        {
+            galay::mysql::MysqlTransactionGuard<> guard(standalone);
+            auto began = co_await guard.begin();
+            if (!began || !began->has_value() || !standalone.in_transaction()) {
+                if (auto cl = co_await standalone.close(); !cl && !standalone.is_closed()) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            // Destroy guard without commit()/rollback() -> must poison standalone client!
+        }
+        const bool guard_poisoned = standalone.is_closed();
+        auto cl = co_await standalone.close();
+        if (!guard_poisoned || (!cl.has_value() && !standalone.is_closed())) {
+            co_return false;
+        }
+
+        galay::mysql::MysqlConnectionPoolConfig pool_cfg;
+        pool_cfg.mysql_config = galay::mysql::MysqlConfig::create("127.0.0.1", pool_port, "root", "pw", "");
+        pool_cfg.min_connections = 0;
+        pool_cfg.max_connections = 1;
+        galay::mysql::MysqlConnectionPool pool(scheduler, std::move(pool_cfg));
+        {
+            auto lease = co_await pool.acquire_lease();
+            if (!lease || !lease->has_value()) {
+                co_return false;
+            }
+            auto began = co_await lease->value()->begin_transaction();
+            if (!began || !began->has_value() || !lease->value()->in_transaction()) {
+                co_return false;
+            }
+            // Release lease while SERVER_STATUS_IN_TRANS is still set!
+        }
+        co_return pool.idle_count() == 0;
+    }());
+
+    bool ok = false;
+    if (join) {
+        auto joined = join->join();
+        ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    guard_server.join();
+    pool_server.join();
+    ::close(guard_fds[1]);
+    ::close(listen_fd);
+
+    require(ok && guard_server_ok && pool_server_ok,
+            "uncommitted MysqlTransactionGuard / pool dirty eviction check failed");
     std::cout << "  PASSED" << std::endl;
 }
 
@@ -1024,6 +1509,8 @@ int main()
     test_async_ping_reset_and_stmt_close();
     test_async_with_transaction_commit_and_rollback();
     test_ssl_request_codec_and_async_tls_upgrade();
+    test_tls_large_result_and_plaintext_injection();
+    test_transaction_guard_and_pool_eviction();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;

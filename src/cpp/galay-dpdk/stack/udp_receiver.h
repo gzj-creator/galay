@@ -31,7 +31,7 @@ struct UdpSubscription {
 struct UdpReceiverConfig {
     net::Ipv4Address local_address{};
     /// @brief 启动期间借用，on_start 成功后可释放。单播目的地址须等于 local_address。
-    std::span<const UdpSubscription> subscriptions;
+    std::span<const UdpSubscription> subscriptions{};
     UdpMulticastMode multicast_mode = UdpMulticastMode::kExactMacFilter;
 };
 
@@ -82,9 +82,8 @@ public:
             return std::unexpected(DpdkError{DpdkErrorCode::kResourceAllocFailed, ENOMEM});
         }
         const std::span table{subscriptions.get(), configured.size()};
-        // 拷贝和排序返回末尾迭代器，去重后按唯一项数记录表长。
-        static_cast<void>(std::ranges::copy(configured, table.begin()));
-        static_cast<void>(std::ranges::sort(table));
+        std::ranges::copy(configured, table.begin());
+        std::ranges::sort(table);
         const auto duplicates = std::ranges::unique(table);
 
         if (group_count != 0 && m_config.multicast_mode == UdpMulticastMode::kExactMacFilter) {
@@ -96,8 +95,7 @@ public:
         m_subscription_count = static_cast<size_t>(duplicates.begin() - table.begin());
         m_subscriptions = std::move(subscriptions);
         m_config.subscriptions = {};
-        // emplace 返回对已构造分发器的引用，后续通过 m_router 使用。
-        static_cast<void>(m_router.emplace(m_config.local_address, *mac, rte_get_tsc_hz(), this));
+        m_router.emplace(m_config.local_address, *mac, rte_get_tsc_hz(), this);
         return {};
     }
 
@@ -125,7 +123,7 @@ private:
         return is_multicast(destination) && multicast_mac(destination) == mac;
     }
 
-    bool dispatch(QueueContext&, Mbuf&, const UdpDatagram& datagram) {
+    bool dispatch([[maybe_unused]] QueueContext& context, [[maybe_unused]] Mbuf& packet, const UdpDatagram& datagram) {
         const std::span<const UdpSubscription> subscriptions{m_subscriptions.get(), m_subscription_count};
         UdpSubscription key{datagram.ingress.ip.destination(), datagram.udp.destination_port(), std::nullopt};
         const auto first = std::ranges::lower_bound(subscriptions, key);
@@ -166,8 +164,7 @@ private:
             }
         }
         const std::span macs{addresses.get(), group_count};
-        // 排序仅供紧接着的去重使用，macs 已保存完整范围。
-        static_cast<void>(std::ranges::sort(macs));
+        std::ranges::sort(macs);
         const auto duplicates = std::ranges::unique(macs);
         return port.set_multicast_macs(macs.first(static_cast<size_t>(duplicates.begin() - macs.begin())));
     }

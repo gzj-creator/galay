@@ -24,15 +24,28 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
     int fd = ::socket(domain, SOCK_STREAM, 0);
 #endif
     if (fd >= 0) {
+        GHandle raw_handle{.fd = fd};
 #if !(defined(__linux__) && defined(SOCK_NONBLOCK) && defined(SOCK_CLOEXEC))
-        (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
-        (void)HandleOption(GHandle{.fd = fd}).handle_non_block();
-#endif
-        (void)HandleOption(GHandle{.fd = fd}).handle_no_sig_pipe();
-        if (type == IPType::IPV6) {
-            (void)HandleOption(GHandle{.fd = fd}).handle_ipv6_only(false);
+        if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+            SSL_LOG_WARN("[socket] [cloexec]", "fd={} errno={}", fd, errno);
         }
-        m_controller->m_handle.fd = fd;
+        if (auto nb = HandleOption(raw_handle).handle_non_block(); !nb) {
+            SSL_LOG_ERROR("[socket] [nonblock]", "fd={} error={}", fd, nb.error().message());
+            if (::close(fd) != 0) {
+                SSL_LOG_WARN("[socket] [close]", "fd={} errno={}", fd, errno);
+            }
+            return;
+        }
+#endif
+        if (auto nosig = HandleOption(raw_handle).handle_no_sig_pipe(); !nosig) {
+            SSL_LOG_WARN("[socket] [nosigpipe]", "fd={} error={}", fd, nosig.error().message());
+        }
+        if (type == IPType::IPV6) {
+            if (auto dual = HandleOption(raw_handle).handle_ipv6_only(false); !dual) {
+                SSL_LOG_WARN("[socket] [ipv6only]", "fd={} error={}", fd, dual.error().message());
+            }
+        }
+        m_controller->m_handle = raw_handle;
     }
 }
 
@@ -44,7 +57,9 @@ SslSocket::SslSocket(SslContext* ctx, GHandle handle)
     , m_isServer(true)
     , m_engineInitialized(false)
 {
-    init_engine();
+    if (!init_engine()) {
+        SSL_LOG_WARN("[socket] [init-engine]", "fd={}", handle.fd);
+    }
 }
 
 SslSocket::~SslSocket()

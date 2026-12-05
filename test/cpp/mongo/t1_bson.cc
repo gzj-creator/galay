@@ -1,6 +1,15 @@
+#include <arpa/inet.h>
 #include <iostream>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 
+#include "async_result_helper.h"
+
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-mongo/async/client.h>
 #include <galay/cpp/galay-mongo/protoc/bson.h>
 #include <galay/cpp/galay-mongo/protoc/mongo_protocol.h>
 
@@ -172,6 +181,75 @@ bool test_bson_boundaries()
         return fail_case("BSON keys with embedded NUL must fail through std::expected");
     }
 
+    // 1) Reject BSON depth > BsonCodec::kMaxBsonDepth (encode & decode)
+    auto build_wire_nested_bson = [](size_t depth) {
+        std::string doc(5, '\0');
+        write_int32_le_at(doc, 0, 5);
+        for (size_t i = 0; i < depth; ++i) {
+            std::string outer;
+            const int32_t total = static_cast<int32_t>(4 + 1 + 2 + doc.size() + 1);
+            outer.resize(4);
+            write_int32_le_at(outer, 0, total);
+            outer.push_back('\x03'); // embedded document
+            outer.push_back('n');
+            outer.push_back('\0');
+            outer.append(doc);
+            outer.push_back('\0');
+            doc = std::move(outer);
+        }
+        return doc;
+    };
+    const std::string deep_wire = build_wire_nested_bson(BsonCodec::kMaxBsonDepth + 2);
+    if (BsonCodec::decode_document(deep_wire.data(), deep_wire.size()).has_value()) {
+        return fail_case("BSON decode exceeding kMaxBsonDepth must fail");
+    }
+
+    MongoDocument deep_doc;
+    deep_doc.append("leaf", int32_t(1));
+    for (size_t i = 0; i < BsonCodec::kMaxBsonDepth + 2; ++i) {
+        MongoDocument parent;
+        parent.append("n", std::move(deep_doc));
+        deep_doc = std::move(parent);
+    }
+    if (BsonCodec::encode_document(deep_doc).has_value()) {
+        return fail_case("BSON encode exceeding kMaxBsonDepth must fail");
+    }
+
+    // 2) Reject element key overrunning into final EOO byte & early EOO before total_len - 1
+    std::string overrun_eoo(8, '\0');
+    write_int32_le_at(overrun_eoo, 0, 8);
+    overrun_eoo[4] = '\x10'; // int32 element
+    overrun_eoo[5] = 'a';
+    overrun_eoo[6] = 'b';
+    overrun_eoo[7] = '\0'; // final EOO byte, not a key terminator + 4-byte int32!
+    if (BsonCodec::decode_document(overrun_eoo.data(), overrun_eoo.size()).has_value()) {
+        return fail_case("BSON element key overrunning into EOO byte must fail");
+    }
+
+    std::string early_eoo(8, '\0');
+    write_int32_le_at(early_eoo, 0, 8);
+    // byte 4 is 0x00 (early EOO while total_len = 8)
+    if (BsonCodec::decode_document(early_eoo.data(), early_eoo.size()).has_value()) {
+        return fail_case("BSON document with trailing unconsumed bytes after EOO must fail");
+    }
+
+    // 3) Reject duplicate kind-0 body sections in OP_MSG
+    MongoDocument ping_cmd;
+    ping_cmd.append("ping", int32_t(1));
+    auto dup_kind0_or_err = MongoProtocol::encode_op_msg(7, ping_cmd);
+    if (!dup_kind0_or_err) {
+        return fail_case("encode_op_msg failed: " + dup_kind0_or_err.error());
+    }
+    std::string dup_kind0 = std::move(*dup_kind0_or_err);
+    dup_kind0.push_back('\x00'); // second kind-0 section!
+    std::string empty_bson(5, '\0');
+    write_int32_le_at(empty_bson, 0, 5);
+    dup_kind0.append(empty_bson);
+    write_int32_le_at(dup_kind0, 0, static_cast<int32_t>(dup_kind0.size()));
+    if (MongoProtocol::decode_message(dup_kind0.data(), dup_kind0.size()).has_value()) {
+        return fail_case("OP_MSG with duplicate kind-0 body sections must fail");
+    }
+
     std::cout << "  PASSED" << std::endl;
     return true;
 }
@@ -244,6 +322,183 @@ bool test_op_msg_checksum()
     return true;
 }
 
+bool test_async_large_op_msg_and_error_close()
+{
+    std::cout << "Testing async >16 KB OP_MSG reply & error close state..." << std::endl;
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (listen_fd < 0) {
+        return fail_case("mongo loopback socket failed");
+    }
+    int opt = 1;
+    if (::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) != 0) {
+        ::close(listen_fd);
+        return fail_case("mongo loopback setsockopt failed");
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(listen_fd, 4) != 0) {
+        ::close(listen_fd);
+        return fail_case("mongo loopback bind/listen failed");
+    }
+    socklen_t addr_len = sizeof(addr);
+    if (::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) != 0) {
+        ::close(listen_fd);
+        return fail_case("mongo loopback getsockname failed");
+    }
+    const uint16_t port = ntohs(addr.sin_port);
+
+    auto recv_op_msg_req_id = [](int fd, int32_t& out_req_id) -> bool {
+        char hdr[16]{};
+        size_t got = 0;
+        while (got < sizeof(hdr)) {
+            const ssize_t r = ::recv(fd, hdr + got, sizeof(hdr) - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        uint32_t len_u = 0;
+        uint32_t req_u = 0;
+        for (int i = 0; i < 4; ++i) {
+            len_u |= static_cast<uint32_t>(static_cast<unsigned char>(hdr[i])) << (8 * i);
+            req_u |= static_cast<uint32_t>(static_cast<unsigned char>(hdr[4 + i])) << (8 * i);
+        }
+        if (len_u < 16 || len_u > 1024 * 1024) {
+            return false;
+        }
+        std::string body(len_u - 16, '\0');
+        size_t bgot = 0;
+        while (bgot < body.size()) {
+            const ssize_t r = ::recv(fd, body.data() + bgot, body.size() - bgot, 0);
+            if (r <= 0) return false;
+            bgot += static_cast<size_t>(r);
+        }
+        out_req_id = static_cast<int32_t>(req_u);
+        return true;
+    };
+
+    auto send_all_bytes = [](int fd, std::string_view data) -> bool {
+        size_t sent = 0;
+        while (sent < data.size()) {
+            const ssize_t s = ::send(fd, data.data() + sent, data.size() - sent, 0);
+            if (s <= 0) return false;
+            sent += static_cast<size_t>(s);
+        }
+        return true;
+    };
+
+    const std::string big_payload(40 * 1024, 'M');
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        int cfd = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd < 0) return;
+
+        // 1) hello handshake
+        int32_t req1 = 0;
+        if (!recv_op_msg_req_id(cfd, req1)) { ::close(cfd); return; }
+        MongoDocument hello_ok;
+        hello_ok.append("ok", 1.0);
+        auto hello_wire = MongoProtocol::encode_op_msg(100, hello_ok);
+        if (!hello_wire) { ::close(cfd); return; }
+        write_int32_le_at(*hello_wire, 8, req1);
+        if (!send_all_bytes(cfd, *hello_wire)) { ::close(cfd); return; }
+
+        // 2) Command expecting >16 KB (~40 KB) OP_MSG reply (exceeds 4 KB RingBuffer!)
+        int32_t req2 = 0;
+        if (!recv_op_msg_req_id(cfd, req2)) { ::close(cfd); return; }
+        MongoDocument large_reply;
+        large_reply.append("ok", 1.0);
+        large_reply.append("blob", big_payload);
+        auto large_wire = MongoProtocol::encode_op_msg(101, large_reply);
+        if (!large_wire) { ::close(cfd); return; }
+        write_int32_le_at(*large_wire, 8, req2);
+        if (!send_all_bytes(cfd, *large_wire)) { ::close(cfd); return; }
+
+        // 3) Malformed OP_MSG frame (message_length = 8 < 16) -> client must mark_closed!
+        int32_t req3 = 0;
+        if (!recv_op_msg_req_id(cfd, req3)) { ::close(cfd); return; }
+        std::string bad_hdr(16, '\0');
+        write_int32_le_at(bad_hdr, 0, 8);
+        write_int32_le_at(bad_hdr, 4, 102);
+        write_int32_le_at(bad_hdr, 8, req3);
+        write_int32_le_at(bad_hdr, 12, kMongoOpMsg);
+        server_ok = send_all_bytes(cfd, bad_hdr);
+        ::close(cfd);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    if (!runtime.start()) {
+        ::close(listen_fd);
+        server_thread.join();
+        return fail_case("mongo runtime start failed");
+    }
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        auto client = AsyncMongoClientBuilder()
+            .scheduler(scheduler)
+            .buffer_size(4096)
+            .build();
+        auto connected = mongo_test::unwrap_mongo_task_result(
+            co_await client.connect("127.0.0.1", port, "admin"));
+        if (!connected.has_value() || !*connected || client.is_closed()) {
+            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        // Empty database validation
+        MongoDocument dummy_cmd;
+        dummy_cmd.append("ping", int32_t(1));
+        auto empty_db = mongo_test::unwrap_mongo_task_result(
+            co_await client.command("", std::move(dummy_cmd)));
+        if (empty_db.has_value() || empty_db.error().type() != MongoErrorType::kInvalidParam) {
+            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        MongoDocument get_big;
+        get_big.append("getBig", int32_t(1));
+        auto big_res = mongo_test::unwrap_mongo_task_result(
+            co_await client.command("testdb", std::move(get_big)));
+        if (!big_res.has_value() ||
+            big_res->document().get_string("blob") != big_payload ||
+            client.is_closed()) {
+            if (auto closed = co_await client.close(); !closed && !client.is_closed()) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        auto bad_ping = mongo_test::unwrap_mongo_task_result(co_await client.ping("admin"));
+        const bool closed_on_framing_error = !bad_ping.has_value() && client.is_closed();
+        auto closed = co_await client.close();
+        co_return closed_on_framing_error && (closed.has_value() || client.is_closed());
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    ::close(listen_fd);
+    server_thread.join();
+
+    if (!client_ok || !server_ok) {
+        return fail_case("async >16 KB OP_MSG / error close test failed");
+    }
+    std::cout << "  PASSED" << std::endl;
+    return true;
+}
+
 int main()
 {
     std::cout << "=== T1: BSON & Mongo Protocol Tests ===" << std::endl;
@@ -257,6 +512,9 @@ int main()
         return 1;
     }
     if (!test_op_msg_checksum()) {
+        return 1;
+    }
+    if (!test_async_large_op_msg_and_error_close()) {
         return 1;
     }
     std::cout << "\nAll protocol tests PASSED!" << std::endl;

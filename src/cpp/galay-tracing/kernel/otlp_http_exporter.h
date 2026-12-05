@@ -27,8 +27,8 @@ namespace galay::tracing {
  * @brief OTLP HTTP 请求头
  */
 struct OtlpHttpHeader {
-    std::string name;   ///< 请求头名称
-    std::string value;  ///< 请求头值
+    std::string name{};   ///< 请求头名称
+    std::string value{};  ///< 请求头值
 };
 
 /**
@@ -36,7 +36,7 @@ struct OtlpHttpHeader {
  */
 struct InstrumentationScopeConfig {
     std::string name{"galay-tracing"}; ///< 仪表作用域名称
-    std::string version;               ///< 仪表作用域版本
+    std::string version{};             ///< 仪表作用域版本
 };
 
 /**
@@ -45,11 +45,11 @@ struct InstrumentationScopeConfig {
 struct OtlpHttpExporterConfig {
     std::string endpoint{"http://127.0.0.1:4318/v1/traces"}; ///< OTLP 接收端地址
     std::chrono::milliseconds timeout{std::chrono::milliseconds(500)}; ///< 请求超时时间
-    std::vector<OtlpHttpHeader> headers;         ///< 自定义 HTTP 请求头
-    std::vector<SpanAttribute> resource_attributes; ///< 资源属性列表
-    InstrumentationScopeConfig scope;            ///< 仪表作用域配置
-    std::string tls_ca_path;                     ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
-    bool tls_verify_peer{true};                  ///< HTTPS 端点是否校验服务端证书
+    std::vector<OtlpHttpHeader> headers{};         ///< 自定义 HTTP 请求头
+    std::vector<SpanAttribute> resource_attributes{}; ///< 资源属性列表
+    InstrumentationScopeConfig scope{};            ///< 仪表作用域配置
+    std::string tls_ca_path{};                     ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
+    bool tls_verify_peer{true};                    ///< HTTPS 端点是否校验服务端证书
 };
 
 /**
@@ -58,19 +58,19 @@ struct OtlpHttpExporterConfig {
  */
 struct OtlpHttpRequest {
     std::string_view method{"POST"}; ///< HTTP 方法
-    std::string_view endpoint;       ///< 请求端点 URL
+    std::string_view endpoint{};     ///< 请求端点 URL
     std::chrono::milliseconds timeout{std::chrono::milliseconds(500)}; ///< 请求超时
-    std::span<const OtlpHttpHeader> headers; ///< HTTP 请求头视图
-    std::string body;                ///< 请求体（JSON）
+    std::span<const OtlpHttpHeader> headers{}; ///< HTTP 请求头视图
+    std::string body{};              ///< 请求体（JSON）
 };
 
 /**
  * @brief OTLP HTTP 响应
  */
 struct OtlpHttpResponse {
-    int status_code{0};  ///< HTTP 状态码
-    std::string body;    ///< 响应体
-    std::string error;   ///< 错误信息
+    int status_code{0};    ///< HTTP 状态码
+    std::string body{};    ///< 响应体
+    std::string error{};   ///< 错误信息
 };
 
 /**
@@ -85,7 +85,7 @@ using OtlpHttpTransport = std::function<OtlpHttpResponse(OtlpHttpRequest request
 struct GalayHttpOtlpTransportConfig {
     std::size_t io_scheduler_count{1};     ///< IO 调度器数量
     bool reject_on_runtime_thread{true};   ///< 是否拒绝在调度器线程上调用
-    std::string tls_ca_path;               ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
+    std::string tls_ca_path{};             ///< 可选 HTTPS CA 证书路径（空值使用系统默认 CA）
     bool tls_verify_peer{true};            ///< HTTPS 端点是否校验服务端证书
 };
 

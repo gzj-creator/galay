@@ -57,5 +57,14 @@ int main()
                       "ae4d0c95af6b46d32d0adff928f06dd02a303f8ef3c251dfd6e2d85a95474c43")) {
         return 1;
     }
+
+    const std::string msg = "abc";
+    const auto null_key_mac = galay::utils::HMAC::hmac_sha256(
+        nullptr, 0, reinterpret_cast<const uint8_t*>(msg.data()), msg.size());
+    const auto empty_key_mac = galay::utils::HMAC::hmac_sha256("", msg);
+    if (null_key_mac != empty_key_mac) {
+        std::cerr << "empty nullptr key HMAC mismatch\n";
+        return 1;
+    }
     return 0;
 }

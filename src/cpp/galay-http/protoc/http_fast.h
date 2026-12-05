@@ -1052,8 +1052,12 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     size_t len,
     size_t max_body_size,
     HttpMethod request_method,
-    HttpResponse& out)
+    HttpResponse& out,
+    size_t max_header_size = 0)
 {
+    static constexpr size_t kMaxResponseHeaderCount = 1024;
+    static constexpr size_t kMaxResponseHeaderLineSize = 65536;
+
     if (len == 0) {
         return {kIncomplete, 0};
     }
@@ -1109,6 +1113,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         if (std::memchr(p, '\n', static_cast<size_t>(end - p)) != nullptr) {
             return {kBadRequest, 0};
         }
+        if (max_header_size != 0 && len >= max_header_size) {
+            return {kHeaderTooLarge, 0};
+        }
         return {kIncomplete, 0};
     }
     if (line_cr + 1 >= end) {
@@ -1130,7 +1137,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     }
     int status_int = 0;
     const auto [code_ptr, code_ec] = std::from_chars(p, code_end, status_int);
-    if (code_ec != std::errc{} || code_ptr != code_end) {
+    if (code_ec != std::errc{} || code_ptr != code_end || status_int < 100 || status_int > 999) {
         return {kHttpCodeInvalid, 0};
     }
 
@@ -1143,7 +1150,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     std::array<ScannedHeader, 32> inline_headers{};
     std::vector<ScannedHeader> overflow_headers;
     size_t inline_count = 0;
+    size_t header_count = 0;
 
+    bool has_transfer_encoding = false;
     bool is_chunked = false;
     bool has_content_length = false;
     bool duplicate_content_length = false;
@@ -1152,6 +1161,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     p = line_cr + 2;
     while (true) {
         if (p >= end) {
+            if (max_header_size != 0 && len >= max_header_size) {
+                return {kHeaderTooLarge, 0};
+            }
             return {kIncomplete, 0};
         }
         if (*p == '\r') {
@@ -1170,6 +1182,12 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
 
         const char* hcr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(end - p)));
         if (hcr == nullptr) {
+            if (max_header_size != 0 && len >= max_header_size) {
+                return {kHeaderTooLarge, 0};
+            }
+            if (static_cast<size_t>(end - p) > kMaxResponseHeaderLineSize) {
+                return {kHeaderTooLarge, 0};
+            }
             return {kIncomplete, 0};
         }
         if (hcr + 1 >= end) {
@@ -1192,8 +1210,21 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         while (val_begin < hcr && *val_begin == ' ') {
             ++val_begin;
         }
+        const size_t val_len = static_cast<size_t>(hcr - val_begin);
+        const size_t line_size = key_len + 2 + val_len;
+        if (line_size > kMaxResponseHeaderLineSize) {
+            return {kHeaderTooLarge, 0};
+        }
+        ++header_count;
+        if (header_count > kMaxResponseHeaderCount) {
+            return {kHeaderTooLarge, 0};
+        }
+
         const std::string_view key_sv(p, key_len);
-        const std::string_view val_sv(val_begin, static_cast<size_t>(hcr - val_begin));
+        const std::string_view val_sv(val_begin, val_len);
+        if (std::memchr(val_begin, '\n', val_len) != nullptr) {
+            return {kBadRequest, 0};
+        }
         const CommonHeaderIndex common = fast_detail::match_common_header_icase(key_sv);
 
         if (common == CommonHeaderIndex::ContentLength) {
@@ -1204,6 +1235,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
                 content_length_sv = val_sv;
             }
         } else if (key_len == 17 && fast_detail::equals_lower_literal(key_sv, "transfer-encoding")) {
+            has_transfer_encoding = true;
             if (fast_detail::contains_token_icase(val_sv, "chunked")) {
                 is_chunked = true;
             }
@@ -1219,10 +1251,22 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     }
 
     const size_t header_length = static_cast<size_t>(p - data);
-    const bool body_suppressed = (request_method == HttpMethod::HEAD);
+    if (max_header_size != 0 && header_length > max_header_size) {
+        return {kHeaderTooLarge, 0};
+    }
+
+    if (has_transfer_encoding && has_content_length) {
+        return {kBadRequest, 0};
+    }
+
+    const bool body_suppressed =
+        (request_method == HttpMethod::HEAD) ||
+        (status_int >= 100 && status_int < 200) ||
+        status_int == 204 ||
+        status_int == 304;
 
     size_t content_length = 0;
-    if (!body_suppressed && !is_chunked && has_content_length && !content_length_sv.empty()) {
+    if (has_content_length) {
         if (duplicate_content_length) {
             return {kBadRequest, 0};
         }
@@ -1230,9 +1274,11 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         if (!parsed_len.has_value()) {
             return {kBadRequest, 0};
         }
-        content_length = *parsed_len;
-        if (max_body_size != 0 && content_length > max_body_size) {
-            return {kRequestEntityTooLarge, 0};
+        if (!body_suppressed) {
+            content_length = *parsed_len;
+            if (max_body_size != 0 && content_length > max_body_size) {
+                return {kRequestEntityTooLarge, 0};
+            }
         }
     }
 
@@ -1248,18 +1294,22 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
 
     auto& pairs = out.m_header.m_headerPairs;
     const bool server_mode = (pairs.mode() == HeaderPair::Mode::ServerSide);
-    auto store_header = [&](const ScannedHeader& h) {
+    auto store_header = [&](const ScannedHeader& h) -> HttpErrorCode {
         if (server_mode && h.common != CommonHeaderIndex::NotCommon) {
             pairs.set_common_header_view(h.common, h.value);
-        } else {
-            (void)pairs.add_header_pair(h.key, h.value);
+            return kNoError;
         }
+        return pairs.add_header_pair(h.key, h.value);
     };
     for (size_t i = 0; i < inline_count; ++i) {
-        store_header(inline_headers[i]);
+        if (const HttpErrorCode hdr_err = store_header(inline_headers[i]); hdr_err != kNoError) {
+            return {hdr_err, 0};
+        }
     }
     for (const auto& h : overflow_headers) {
-        store_header(h);
+        if (const HttpErrorCode hdr_err = store_header(h); hdr_err != kNoError) {
+            return {hdr_err, 0};
+        }
     }
 
     if (body_suppressed) {
@@ -1276,7 +1326,14 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous(
             p, avail_body, max_body_size, out.m_body, chunk_consumed);
         if (chunk_err == kNoError) {
-            (void)pairs.remove_header_pair("transfer-encoding");
+            const HttpErrorCode rm_te_err = pairs.remove_header_pair("transfer-encoding");
+            if (rm_te_err != kNoError && rm_te_err != kHeaderPairNotExist) {
+                return {rm_te_err, 0};
+            }
+            const HttpErrorCode rm_cl_err = pairs.remove_header_pair("content-length");
+            if (rm_cl_err != kNoError && rm_cl_err != kHeaderPairNotExist) {
+                return {rm_cl_err, 0};
+            }
             char len_buf[32];
             const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), out.m_body.size());
             if (ec == std::errc{}) {
@@ -1284,7 +1341,10 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
                 if (server_mode) {
                     pairs.set_common_header_view(CommonHeaderIndex::ContentLength, len_sv);
                 } else {
-                    (void)pairs.add_header_pair("content-length", len_sv);
+                    const HttpErrorCode cl_err = pairs.add_header_pair("content-length", len_sv);
+                    if (cl_err != kNoError) {
+                        return {cl_err, 0};
+                    }
                 }
             }
             out.m_contentLength = out.m_body.size();
@@ -1558,8 +1618,12 @@ inline void append_http_response_to_buffer(std::string& out,
 {
     auto& header = response.header();
     auto& pairs = header.header_pairs();
-    const bool no_content = (header.code() == HttpStatusCode::NoContent_204);
-    const bool suppress_body = head_only || no_content;
+    const int status_int = static_cast<int>(header.code());
+    const bool bodiless_status =
+        (status_int >= 100 && status_int < 200) ||
+        status_int == 204 ||
+        status_int == 304;
+    const bool suppress_body = head_only || bodiless_status;
     const std::string& body_str = response.body_str();
 
     (void)pairs.add_header_pair("Connection", keep_alive ? "keep-alive" : "close");

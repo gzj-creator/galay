@@ -37,22 +37,33 @@ namespace detail
 struct MysqlPoolAwaitableTraits;
 
 struct MysqlPoolWaiter {
-    using ReconnectStarter = bool (*)(void* awaitable_ptr, AsyncMysqlClient<>* recycled_client);
+    using ReconnectRunner = void (*)(MysqlPoolWaiter& waiter);
+    using ReconnectScheduler =
+        bool (*)(void* raw_scheduler, std::shared_ptr<MysqlPoolWaiter> waiter);
 
     explicit MysqlPoolWaiter(galay::kernel::Waker waiter_waker,
                              void* waiter_awaitable = nullptr,
-                             ReconnectStarter starter = nullptr)
+                             void* waiter_scheduler = nullptr,
+                             ReconnectRunner runner = nullptr,
+                             ReconnectScheduler scheduler_fn = nullptr)
         : waker(std::move(waiter_waker))
         , awaitable(waiter_awaitable)
-        , start_reconnect(starter)
+        , scheduler(waiter_scheduler)
+        , run_reconnect(runner)
+        , schedule_reconnect(scheduler_fn)
     {
     }
 
     galay::kernel::Waker waker;                 ///< 等待协程唤醒器
     void* awaitable = nullptr;                  ///< 关联的获取等待体指针
-    ReconnectStarter start_reconnect = nullptr; ///< 回收槽位就地发起异步重连回调
+    void* scheduler = nullptr;                  ///< 等待协程所属调度器指针
+    ReconnectRunner run_reconnect = nullptr;    ///< 在所属调度器上发起异步重连的回调
+    ReconnectScheduler schedule_reconnect = nullptr; ///< 将重连跳板任务投递回所属调度器的回调
     std::atomic<AsyncMysqlClient<>*> client{nullptr}; ///< 唤醒前预留给该等待者的连接
-    std::atomic<bool> active{true};             ///< 防止陈旧等待节点重复唤醒
+    std::atomic<bool> needs_reconnect{false};   ///< 分配的连接槽位是否需要异步重建连接
+    std::atomic<galay::utils::detail::PoolWaiterPhase> phase{
+        galay::utils::detail::PoolWaiterPhase::kSuspending}; ///< 挂起与跨线程唤醒同步阶段
+    std::atomic<bool> claimed{false};           ///< 防止同一等待节点被多个唤醒方重复认领
 };
 
 } // namespace detail
@@ -218,6 +229,11 @@ private:
      */
     void recycle_disconnected(AsyncMysqlClient<>* client);
     /**
+     * @brief 检查当前是否存在空闲连接或可分配槽位
+     * @return 存在可用连接或可分配槽位时返回 true
+     */
+    [[nodiscard]] bool has_available_slot() const noexcept;
+    /**
      * @brief 注册等待连接的协程
      * @param waiter 等待节点
      * @return 操作成功时返回 true，否则返回 false
@@ -244,8 +260,10 @@ private:
     moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_disconnected_clients; ///< 已断连可重建客户端槽位队列（无锁）
     moodycamel::ConcurrentQueue<std::shared_ptr<detail::MysqlPoolWaiter>> m_waiters; ///< 等待者队列（无锁）
     std::vector<std::unique_ptr<AsyncMysqlClient<>>> m_all_clients; ///< 所有客户端槽位，构造后不扩容
+    std::unique_ptr<std::atomic<AsyncMysqlClient<>*>[]> m_slot_ptrs; ///< 各槽位占用指针（无锁）
     std::atomic<size_t> m_total_connections{0};              ///< 总连接数
     std::atomic<size_t> m_idle_connections{0};               ///< 空闲连接数
+    std::atomic<size_t> m_disconnected_connections{0};       ///< 已回收待重连连接数
 
 };
 

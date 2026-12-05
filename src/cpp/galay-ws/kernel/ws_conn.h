@@ -1133,6 +1133,8 @@ public:
         : m_socket(std::move(socket))
         , m_ring_buffer(std::move(ring_buffer))
         , m_is_server(is_server)
+        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_fragment_progress(std::make_shared<detail::WsFragmentProgress>())
     {
     }
 
@@ -1145,6 +1147,8 @@ public:
         : m_socket(std::move(socket))
         , m_ring_buffer(8192)  // 默认8KB buffer
         , m_is_server(is_server)
+        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_fragment_progress(std::make_shared<detail::WsFragmentProgress>())
     {
     }
 
@@ -1186,7 +1190,11 @@ public:
     WsReaderImpl<SocketType> get_reader(const WsReaderSetting& setting = WsReaderSetting()) {
         // use_mask: 客户端需要mask，服务器不需要
         bool use_mask = !m_is_server;
-        return WsReaderImpl<SocketType>(m_ring_buffer, setting, m_socket, m_is_server, use_mask);
+        if (!m_fragment_progress) {
+            m_fragment_progress = std::make_shared<detail::WsFragmentProgress>();
+        }
+        return WsReaderImpl<SocketType>(
+            m_ring_buffer, setting, m_socket, m_is_server, use_mask, m_fragment_progress);
     }
 
     /**
@@ -1197,7 +1205,10 @@ public:
     WsWriterImpl<SocketType> get_writer(WsWriterSetting setting) {
         // 客户端需要mask，服务器不需要
         setting.use_mask = !m_is_server;
-        return WsWriterImpl<SocketType>(setting, m_socket);
+        if (!m_write_mutex) {
+            m_write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+        }
+        return WsWriterImpl<SocketType>(setting, m_socket, m_write_mutex);
     }
 
     /**
@@ -1346,29 +1357,45 @@ public:
             : config.ping_interval;
 
         bool awaiting_pong = false;
+        std::string control_payload;
+        WsOpcode control_opcode = WsOpcode::Close;
         while (true) {
+            bool is_control = false;
+            control_payload.clear();
             std::expected<bool, WsError> read_res = false;
             if (awaiting_pong) {
-                read_res = co_await reader.get_message(message, opcode).timeout(pong_timeout);
+                read_res = co_await reader
+                    .get_message_or_control(message, opcode, control_payload, control_opcode, is_control)
+                    .timeout(pong_timeout);
             } else if (idle_ping_enabled) {
-                read_res = co_await reader.get_message(message, opcode).timeout(config.ping_interval);
+                read_res = co_await reader
+                    .get_message_or_control(message, opcode, control_payload, control_opcode, is_control)
+                    .timeout(config.ping_interval);
             } else {
-                read_res = co_await reader.get_message(message, opcode);
+                read_res = co_await reader
+                    .get_message_or_control(message, opcode, control_payload, control_opcode, is_control);
             }
 
             if (!read_res) {
                 if (read_res.error().code() == kWsTimeout) {
                     if (awaiting_pong) {
+                        reader.reset_fragment_progress();
                         if (config.close_on_timeout) {
                             auto close_res = co_await writer.send_close(
                                 WsCloseCode::GoingAway, "heartbeat timeout");
-                            (void)close_res; // 心跳超时主动通知对端关闭，忽略发送错误以保留超时语义
+                            if (!close_res) {
+                                co_return std::unexpected(WsError(
+                                    kWsTimeout,
+                                    "WebSocket heartbeat pong timeout (close send failed: " +
+                                        close_res.error().message() + ")"));
+                            }
                         }
                         co_return std::unexpected(
                             WsError(kWsTimeout, "WebSocket heartbeat pong timeout"));
                     }
                     auto ping_res = co_await writer.send_ping(config.ping_payload);
                     if (!ping_res) {
+                        reader.reset_fragment_progress();
                         co_return std::unexpected(std::move(ping_res.error()));
                     }
                     awaiting_pong = true;
@@ -1381,23 +1408,34 @@ public:
                 continue;
             }
 
-            if (opcode == WsOpcode::Ping) {
-                awaiting_pong = false;
-                if (config.auto_reply_pong) {
-                    auto pong_res = co_await writer.send_pong(message);
-                    if (!pong_res) {
-                        co_return std::unexpected(std::move(pong_res.error()));
+            if (is_control) {
+                if (control_opcode == WsOpcode::Ping) {
+                    awaiting_pong = false;
+                    if (config.auto_reply_pong) {
+                        auto pong_res = co_await writer.send_pong(control_payload);
+                        if (!pong_res) {
+                            reader.reset_fragment_progress();
+                            co_return std::unexpected(std::move(pong_res.error()));
+                        }
+                        continue;
                     }
+                    message = std::move(control_payload);
+                    opcode = WsOpcode::Ping;
+                    co_return true;
+                }
+
+                if (control_opcode == WsOpcode::Pong) {
+                    awaiting_pong = false;
                     continue;
                 }
+
+                reader.reset_fragment_progress();
+                message = std::move(control_payload);
+                opcode = control_opcode;
                 co_return true;
             }
 
-            if (opcode == WsOpcode::Pong) {
-                awaiting_pong = false;
-                continue;
-            }
-
+            awaiting_pong = false;
             co_return true;
         }
     }
@@ -1415,6 +1453,8 @@ private:
     SocketType m_socket;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
     bool m_is_server;
+    std::shared_ptr<galay::kernel::AsyncMutex> m_write_mutex;
+    std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;
     EchoCounters m_echo_counters;
     std::string m_loop_message_scratch;
     WsOpcode m_loop_opcode_scratch = WsOpcode::Close;

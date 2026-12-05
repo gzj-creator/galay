@@ -749,7 +749,9 @@ void test_async_with_transaction_commit_and_rollback()
         AsyncPostgresClient<> client(scheduler);
         client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
         if (!client.socket().option().handle_non_block()) {
-            (void)co_await client.close();
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
             co_return false;
         }
         client.set_closed(false);
@@ -775,8 +777,8 @@ void test_async_with_transaction_commit_and_rollback()
                                  rolled_back->error().message().find("pg-boom") != std::string::npos &&
                                  client.transaction_status() == 'I';
 
-        (void)co_await client.close();
-        co_return commit_ok && rollback_ok;
+        auto cl = co_await client.close();
+        co_return commit_ok && rollback_ok && cl.has_value() && (cl->has_value() || client.is_closed());
     }());
 
     bool client_ok = false;
@@ -876,7 +878,8 @@ void test_ssl_request_codec_and_async_tls_upgrade()
     int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     require(listen_fd >= 0, "postgres TLS listen socket failed");
     int opt = 1;
-    (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "postgres TLS setsockopt SO_REUSEADDR failed");
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -1029,7 +1032,9 @@ void test_ssl_request_codec_and_async_tls_upgrade()
             }
             auto ping = co_await client.ping();
             if (!ping || !ping->has_value()) {
-                (void)co_await client.close();
+                if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                    co_return false;
+                }
                 co_return false;
             }
             auto cl = co_await client.close();
@@ -1049,6 +1054,489 @@ void test_ssl_request_codec_and_async_tls_upgrade()
 #endif
 }
 
+void test_prepared_cache_and_transaction_guard_state()
+{
+    int fds[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "postgres socketpair failed");
+
+    auto recv_until_sync_or_query = [](int fd) -> bool {
+        char hdr[5]{};
+        while (true) {
+            size_t got = 0;
+            while (got < 5) {
+                const ssize_t r = ::recv(fd, hdr + got, 5 - got, 0);
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            const char type = hdr[0];
+            const uint32_t len = read_int32(hdr + 1);
+            if (len < 4) return false;
+            std::string body(len - 4, '\0');
+            size_t bgot = 0;
+            while (bgot < body.size()) {
+                const ssize_t r = ::recv(fd, body.data() + bgot, body.size() - bgot, 0);
+                if (r <= 0) return false;
+                bgot += static_cast<size_t>(r);
+            }
+            if (type == 'S' || type == 'Q') {
+                return true;
+            }
+        }
+    };
+
+    auto make_prepare_ok_reply = []() {
+        std::string reply;
+        // ParseComplete ('1', len=4)
+        reply.push_back('1');
+        write_int32(reply, 4);
+        // ParameterDescription ('t', len=6, count=0)
+        reply.push_back('t');
+        write_int32(reply, 6);
+        write_int16(reply, 0);
+        // RowDescription ('T', 1 column "id")
+        std::string row_desc;
+        write_int16(row_desc, 1);
+        append_c_string(row_desc, "id");
+        write_int32(row_desc, 0);
+        write_int16(row_desc, 0);
+        write_int32(row_desc, 23);
+        write_int16(row_desc, 4);
+        write_int32(row_desc, static_cast<uint32_t>(-1));
+        write_int16(row_desc, 0);
+        reply.push_back('T');
+        write_int32(reply, static_cast<uint32_t>(4 + row_desc.size()));
+        reply.append(row_desc);
+        // ReadyForQuery ('Z', 'I')
+        reply.push_back('Z');
+        write_int32(reply, 5);
+        reply.push_back('I');
+        return reply;
+    };
+
+    auto make_prepare_err_reply = []() {
+        std::string err_body;
+        err_body.push_back('S');
+        append_c_string(err_body, "ERROR");
+        err_body.push_back('C');
+        append_c_string(err_body, "42601");
+        err_body.push_back('M');
+        append_c_string(err_body, "syntax error");
+        err_body.push_back('\0');
+
+        std::string reply;
+        reply.push_back('E');
+        write_int32(reply, static_cast<uint32_t>(4 + err_body.size()));
+        reply.append(err_body);
+        reply.push_back('Z');
+        write_int32(reply, 5);
+        reply.push_back('I');
+        return reply;
+    };
+
+    auto make_begin_ok_reply = []() {
+        std::string reply;
+        reply.push_back('C');
+        write_int32(reply, 4 + 6);
+        reply.append("BEGIN\0", 6);
+        reply.push_back('Z');
+        write_int32(reply, 5);
+        reply.push_back('T');
+        return reply;
+    };
+
+    bool server_ok = true;
+    std::thread server_thread([&] {
+        // 1) Unnamed prepare -> OK
+        if (!recv_until_sync_or_query(fds[1])) { server_ok = false; return; }
+        const std::string ok_reply = make_prepare_ok_reply();
+        if (::send(fds[1], ok_reply.data(), ok_reply.size(), 0) != static_cast<ssize_t>(ok_reply.size())) {
+            server_ok = false;
+            return;
+        }
+        // 2) Named prepare "s1" -> OK
+        if (!recv_until_sync_or_query(fds[1])) { server_ok = false; return; }
+        if (::send(fds[1], ok_reply.data(), ok_reply.size(), 0) != static_cast<ssize_t>(ok_reply.size())) {
+            server_ok = false;
+            return;
+        }
+        // 3) Re-prepare "s1" -> ErrorResponse
+        if (!recv_until_sync_or_query(fds[1])) { server_ok = false; return; }
+        const std::string err_reply = make_prepare_err_reply();
+        if (::send(fds[1], err_reply.data(), err_reply.size(), 0) != static_cast<ssize_t>(err_reply.size())) {
+            server_ok = false;
+            return;
+        }
+        // 4) BEGIN for PostgresTransactionGuard
+        if (!recv_until_sync_or_query(fds[1])) { server_ok = false; return; }
+        const std::string begin_reply = make_begin_ok_reply();
+        if (::send(fds[1], begin_reply.data(), begin_reply.size(), 0) != static_cast<ssize_t>(begin_reply.size())) {
+            server_ok = false;
+            return;
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "postgres runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        AsyncPostgresClient<> client(scheduler);
+        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
+        if (!client.socket().option().handle_non_block()) {
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
+            co_return false;
+        }
+        client.set_closed(false);
+
+        auto unnamed = co_await client.prepare("", "SELECT 1");
+        if (!unnamed || !unnamed->has_value() || client.find_prepared_fields("") != nullptr) {
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        auto named_ok = co_await client.prepare("s1", "SELECT 1");
+        if (!named_ok || !named_ok->has_value() || client.find_prepared_fields("s1") == nullptr) {
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        auto named_fail = co_await client.prepare("s1", "BAD SQL");
+        if (named_fail.has_value() || client.find_prepared_fields("s1") != nullptr) {
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
+            co_return false;
+        }
+
+        {
+            PostgresTransactionGuard<> guard(client);
+            auto began = co_await guard.begin();
+            if (!began || !began->has_value() || !guard.is_active()) {
+                if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            // Destroy uncommitted guard -> must mark client closed!
+        }
+        const bool poisoned = client.is_closed();
+        auto cl = co_await client.close();
+        co_return poisoned && cl.has_value() && (cl->has_value() || client.is_closed());
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(fds[1]);
+    require(client_ok && server_ok, "postgres prepared cache / transaction guard regression failed");
+}
+
+void test_tls_large_result_ip_san_and_reconnect_clear_tls()
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    using SslCtxPtr = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+    PkeyCtxPtr kctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    require(kctx && EVP_PKEY_keygen_init(kctx.get()) > 0 &&
+                EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048) > 0,
+            "postgres TLS keygen init failed");
+    EVP_PKEY* raw_key = nullptr;
+    require(EVP_PKEY_keygen(kctx.get(), &raw_key) > 0 && raw_key != nullptr,
+            "postgres TLS keygen failed");
+    PkeyPtr pkey(raw_key, &EVP_PKEY_free);
+
+    X509Ptr cert(X509_new(), &X509_free);
+    require(cert != nullptr, "postgres TLS X509_new failed");
+    X509_set_version(cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 2);
+    X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_get_notAfter(cert.get()), 86400);
+    X509_set_pubkey(cert.get(), pkey.get());
+    X509_NAME* name = X509_get_subject_name(cert.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+    X509_set_issuer_name(cert.get(), name);
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
+    if (X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name,
+                                                  "DNS:localhost,IP:127.0.0.1");
+        san != nullptr) {
+        X509_add_ext(cert.get(), san, -1);
+        X509_EXTENSION_free(san);
+    }
+    require(X509_sign(cert.get(), pkey.get(), EVP_sha256()) > 0, "postgres TLS cert sign failed");
+
+    const auto ca_path = std::filesystem::temp_directory_path() /
+                         ("galay_pg_tls_large_ca_" + std::to_string(static_cast<long>(::getpid())) + ".pem");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } ca_guard{ca_path};
+    {
+        FILE* fp = std::fopen(ca_path.c_str(), "wb");
+        require(fp != nullptr && PEM_write_X509(fp, cert.get()) == 1, "write postgres CA PEM failed");
+        std::fclose(fp);
+    }
+
+    SslCtxPtr server_ctx(SSL_CTX_new(TLS_server_method()), &SSL_CTX_free);
+    require(server_ctx != nullptr &&
+                SSL_CTX_use_certificate(server_ctx.get(), cert.get()) == 1 &&
+                SSL_CTX_use_PrivateKey(server_ctx.get(), pkey.get()) == 1,
+            "postgres mock server SSL_CTX init failed");
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "postgres TLS listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "postgres TLS setsockopt SO_REUSEADDR failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 4) == 0,
+            "postgres TLS bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "postgres TLS getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::string observed_sni;
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        auto recv_plain = [](int fd, char* buf, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+
+        // Conn 1: IP-SAN 127.0.0.1 kVerifyFull + ~40 KB TLS query result + immediate SSL_shutdown
+        int fd1 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd1 < 0) return;
+        char ssl_req_wire[8]{};
+        if (!recv_plain(fd1, ssl_req_wire, 8)) { ::close(fd1); return; }
+        const char accept_ssl = 'S';
+        if (::send(fd1, &accept_ssl, 1, 0) != 1) { ::close(fd1); return; }
+
+        SslPtr ssl1(SSL_new(server_ctx.get()), &SSL_free);
+        if (!ssl1 || SSL_set_fd(ssl1.get(), fd1) != 1 || SSL_accept(ssl1.get()) != 1) {
+            ::close(fd1);
+            return;
+        }
+        auto ssl_read_exact = [](SSL* s, char* buf, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const int r = SSL_read(s, buf + got, static_cast<int>(n - got));
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        auto ssl_write_all = [](SSL* s, std::string_view data) -> bool {
+            size_t sent = 0;
+            while (sent < data.size()) {
+                const int w = SSL_write(s, data.data() + sent, static_cast<int>(data.size() - sent));
+                if (w <= 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        char len_buf[4]{};
+        if (!ssl_read_exact(ssl1.get(), len_buf, 4)) { ::close(fd1); return; }
+        std::string startup_body(read_int32(len_buf) - 4, '\0');
+        if (!ssl_read_exact(ssl1.get(), startup_body.data(), startup_body.size())) { ::close(fd1); return; }
+
+        std::string auth_ok;
+        auth_ok.push_back('R');
+        write_int32(auth_ok, 8);
+        write_int32(auth_ok, 0);
+        auth_ok.push_back('Z');
+        write_int32(auth_ok, 5);
+        auth_ok.push_back('I');
+        if (!ssl_write_all(ssl1.get(), auth_ok)) { ::close(fd1); return; }
+
+        char q_hdr[5]{};
+        if (!ssl_read_exact(ssl1.get(), q_hdr, 5) || q_hdr[0] != 'Q') { ::close(fd1); return; }
+        std::string q_body(read_int32(q_hdr + 1) - 4, '\0');
+        if (!ssl_read_exact(ssl1.get(), q_body.data(), q_body.size())) { ::close(fd1); return; }
+
+        std::string big_reply;
+        std::string row_desc;
+        write_int16(row_desc, 1);
+        append_c_string(row_desc, "payload");
+        write_int32(row_desc, 0);
+        write_int16(row_desc, 0);
+        write_int32(row_desc, 25);
+        write_int16(row_desc, static_cast<uint16_t>(-1));
+        write_int32(row_desc, static_cast<uint32_t>(-1));
+        write_int16(row_desc, 0);
+        big_reply.push_back('T');
+        write_int32(big_reply, static_cast<uint32_t>(4 + row_desc.size()));
+        big_reply.append(row_desc);
+
+        for (size_t i = 0; i < 40; ++i) {
+            const std::string cell(1000, static_cast<char>('A' + (i % 26)));
+            std::string drow;
+            write_int16(drow, 1);
+            write_int32(drow, static_cast<uint32_t>(cell.size()));
+            drow.append(cell);
+            big_reply.push_back('D');
+            write_int32(big_reply, static_cast<uint32_t>(4 + drow.size()));
+            big_reply.append(drow);
+        }
+
+        big_reply.push_back('C');
+        write_int32(big_reply, 4 + 10);
+        big_reply.append("SELECT 40\0", 10);
+        big_reply.push_back('Z');
+        write_int32(big_reply, 5);
+        big_reply.push_back('I');
+
+        if (!ssl_write_all(ssl1.get(), big_reply)) { ::close(fd1); return; }
+        SSL_shutdown(ssl1.get());
+        ::close(fd1);
+
+        // Conn 2: kVerifyCa with custom ssl_server_name not in SAN (SNI sent without host mismatch!)
+        int fd2 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd2 < 0) return;
+        if (!recv_plain(fd2, ssl_req_wire, 8) || ::send(fd2, &accept_ssl, 1, 0) != 1) {
+            ::close(fd2);
+            return;
+        }
+        SslPtr ssl2(SSL_new(server_ctx.get()), &SSL_free);
+        if (!ssl2 || SSL_set_fd(ssl2.get(), fd2) != 1 || SSL_accept(ssl2.get()) != 1) {
+            ::close(fd2);
+            return;
+        }
+        if (const char* sni = SSL_get_servername(ssl2.get(), TLSEXT_NAMETYPE_host_name); sni != nullptr) {
+            observed_sni = sni;
+        }
+        if (!ssl_read_exact(ssl2.get(), len_buf, 4)) { ::close(fd2); return; }
+        startup_body.assign(read_int32(len_buf) - 4, '\0');
+        if (!ssl_read_exact(ssl2.get(), startup_body.data(), startup_body.size()) ||
+            !ssl_write_all(ssl2.get(), auth_ok)) {
+            ::close(fd2);
+            return;
+        }
+        SSL_shutdown(ssl2.get());
+        ::close(fd2);
+
+        // Conn 3: Plaintext reconnect on the SAME AsyncPostgresClient instance (verifies clear_tls())
+        int fd3 = ::accept(listen_fd, nullptr, nullptr);
+        if (fd3 < 0) return;
+        if (!recv_plain(fd3, len_buf, 4)) { ::close(fd3); return; }
+        startup_body.assign(read_int32(len_buf) - 4, '\0');
+        if (!recv_plain(fd3, startup_body.data(), startup_body.size()) ||
+            read_int32(startup_body.data()) != kProtocolVersion3) {
+            ::close(fd3);
+            return;
+        }
+        if (::send(fd3, auth_ok.data(), auth_ok.size(), 0) == static_cast<ssize_t>(auth_ok.size())) {
+            char term[5]{};
+            if (recv_plain(fd3, term, 5) && term[0] == 'X' && read_int32(term + 1) == 4U) {
+                server_ok = true;
+            }
+        }
+        ::close(fd3);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "postgres TLS large runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io(
+        [](galay::kernel::IOScheduler* sched, uint16_t target_port, std::string ca_file)
+            -> galay::kernel::Task<bool> {
+            AsyncPostgresClient<> client(sched);
+
+            // 1) IP-SAN 127.0.0.1 kVerifyFull (empty ssl_server_name) + >16 KB TLS result set
+            PostgresConfig cfg1 = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
+            cfg1.ssl_mode = PostgresSslMode::kVerifyFull;
+            cfg1.ssl_ca_path = ca_file;
+            auto conn1 = co_await client.connect(cfg1);
+            if (!conn1 || !conn1->has_value() || !client.is_tls_active()) {
+                co_return false;
+            }
+            auto qr = co_await client.query("SELECT payload");
+            if (!qr || !qr->has_value() || qr->value().row_count() != 40 ||
+                qr->value().row(39).get_string(0) != std::string(1000, static_cast<char>('A' + (39 % 26))) ||
+                !client.is_closed()) {
+                if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                    co_return false;
+                }
+                co_return false;
+            }
+            if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                co_return false;
+            }
+
+            // 2) kVerifyCa with custom SNI not in SAN
+            PostgresConfig cfg2 = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
+            cfg2.ssl_mode = PostgresSslMode::kVerifyCa;
+            cfg2.ssl_ca_path = ca_file;
+            cfg2.ssl_server_name = "sni-only.example";
+            auto conn2 = co_await client.connect(cfg2);
+            if (!conn2 || !conn2->has_value() || !client.is_tls_active()) {
+                if (auto cl = co_await client.close(); !cl || (!cl->has_value() && !client.is_closed())) {
+                    co_return false;
+                }
+                co_return false;
+            }
+
+            // 3) Reconnect same client in kDisable mode without calling client.close() -> connect() must clear_tls()!
+            client.socket() = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
+            PostgresConfig cfg3 = PostgresConfig::create("127.0.0.1", target_port, "pguser", "secret", "pgdb");
+            cfg3.ssl_mode = PostgresSslMode::kDisable;
+            auto conn3 = co_await client.connect(cfg3);
+            const bool plain_ok = conn3 && conn3->has_value() && !client.is_tls_active();
+            auto cl = co_await client.close();
+            co_return plain_ok && cl.has_value() && cl->has_value();
+        }(scheduler, port, ca_path.string()));
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    if (::shutdown(listen_fd, SHUT_RDWR) != 0 && errno != ENOTCONN) {
+        server_ok = false;
+    }
+    require(::close(listen_fd) == 0, "postgres TLS close listen_fd failed");
+    server_thread.join();
+
+    require(client_ok && server_ok && observed_sni == "sni-only.example",
+            "postgres >16 KB TLS / IP-SAN / kVerifyCa SNI / clear_tls reconnect check failed");
+#endif
+}
+
 } // namespace
 
 int main()
@@ -1064,5 +1552,7 @@ int main()
     test_command_builder_boundaries();
     test_async_with_transaction_commit_and_rollback();
     test_ssl_request_codec_and_async_tls_upgrade();
+    test_prepared_cache_and_transaction_guard_state();
+    test_tls_large_result_ip_san_and_reconnect_clear_tls();
     return EXIT_SUCCESS;
 }

@@ -10,6 +10,7 @@
 
 #include "timer_scheduler.h"
 #include "timer_clock.h"
+#include "../common/log_macro.h"
 #include "../concurrency/detail/channel_cpu_pause.h"
 #include "../../galay-utils/system/cpu.hpp"
 #include <algorithm>
@@ -41,7 +42,10 @@ void timer_futex_wake(std::atomic<uint32_t>& word, int count) noexcept
 {
     const long rc = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word),
                               FUTEX_WAKE_PRIVATE, count, nullptr, nullptr, 0);
-    (void)rc; // 无等待者时返回 0 属预期行为
+    if (rc < 0) {
+        GALAY_KERNEL_LOG_WARN("[timer] [futex]",
+                              "futex_wake failed errno={}", errno);
+    }
 }
 
 void timer_futex_wait_until_steady(std::atomic<uint32_t>& word,
@@ -63,7 +67,10 @@ void timer_futex_wait_until_steady(std::atomic<uint32_t>& word,
     }
     const long rc = ::syscall(SYS_futex, reinterpret_cast<uint32_t*>(&word),
                               FUTEX_WAIT_PRIVATE, expected, ts_ptr, nullptr, 0);
-    (void)rc; // 超时、伪唤醒或值已变更均回到主循环重新推进时间轮
+    if (rc < 0 && errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT) {
+        GALAY_KERNEL_LOG_WARN("[timer] [futex]",
+                              "futex_wait failed errno={}", errno);
+    }
 }
 #endif
 
@@ -454,7 +461,11 @@ void TimerScheduler::timer_loop()
                 const std::chrono::steady_clock::time_point deadline{
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::nanoseconds(wake_ns))};
-                (void)m_wake_sem.try_acquire_until(deadline);
+                const bool acquired = m_wake_sem.try_acquire_until(deadline);
+                if (!acquired && m_stopFlag.load(std::memory_order_acquire)) {
+                    m_planned_wake_ns.store(kAwake, std::memory_order_relaxed);
+                    break;
+                }
             }
 #endif
         }

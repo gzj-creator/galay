@@ -309,12 +309,14 @@ public:
 
     /**
      * @brief 查询写方向是否已激活内核态 kTLS 卸载
+     * @note 当前 SslSocket 默认使用 Memory BIO 解耦异步 IO，因此返回 false；仅当底层引擎直接绑定内核 socket BIO 时可能返回 true
      * @return 已激活返回 true
      */
     bool is_ktls_send_enabled() const noexcept { return m_engine.is_ktls_send_enabled(); }
 
     /**
      * @brief 查询读方向是否已激活内核态 kTLS 卸载
+     * @note 当前 SslSocket 默认使用 Memory BIO 解耦异步 IO，因此返回 false；仅当底层引擎直接绑定内核 socket BIO 时可能返回 true
      * @return 已激活返回 true
      */
     bool is_ktls_recv_enabled() const noexcept { return m_engine.is_ktls_recv_enabled(); }

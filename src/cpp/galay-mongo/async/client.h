@@ -421,6 +421,8 @@ public:
     auto close()
     {
         m_is_closed = true;
+        m_ring_buffer.clear();
+        m_decode_scratch.clear();
         return m_socket.close();
     }
 

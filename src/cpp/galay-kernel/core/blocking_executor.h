@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <memory>
 #include <new>
 #include <semaphore>
 #include <string_view>
@@ -34,7 +35,8 @@ namespace galay::kernel
 {
 
 enum class BlockingExecutorErrorCode : uint8_t {
-    kStopping
+    kStopping,
+    kSpawnFailed,
 };
 
 class BlockingExecutorError
@@ -48,8 +50,9 @@ public:
     BlockingExecutorErrorCode code() const noexcept { return m_code; }
     std::string_view message() const noexcept
     {
-        static constexpr std::array<std::string_view, static_cast<size_t>(BlockingExecutorErrorCode::kStopping) + 1> kMessages = {{
-            "blocking executor is stopping and cannot accept new tasks"
+        static constexpr std::array<std::string_view, static_cast<size_t>(BlockingExecutorErrorCode::kSpawnFailed) + 1> kMessages = {{
+            "blocking executor is stopping and cannot accept new tasks",
+            "blocking executor failed to spawn worker thread or enqueue task"
         }};
 
         const auto index = static_cast<size_t>(m_code);
@@ -201,7 +204,7 @@ class BlockingExecutor
 {
 public:
     BlockingExecutor();
-    BlockingExecutor(size_t minWorkers, size_t maxWorkers, std::chrono::milliseconds keepAlive);
+    BlockingExecutor(size_t min_workers, size_t max_workers, std::chrono::milliseconds keep_alive);
     ~BlockingExecutor();
 
     void stop() noexcept;
@@ -212,25 +215,52 @@ public:
     std::expected<void, BlockingExecutorError> submit(BlockingTask task);
 
 private:
-    void worker_loop(BlockingTask initial_task);
-    void notify_parked_worker();
-    void retire_worker();
+    struct SharedState
+    {
+        SharedState(size_t min_w, size_t max_w, std::chrono::milliseconds keep_alive_ms) noexcept
+            : min_workers(min_w)
+            , max_workers(max_w)
+            , keep_alive(keep_alive_ms)
+        {
+        }
+
+        size_t min_workers;
+        size_t max_workers;
+        std::chrono::milliseconds keep_alive;
+
+        moodycamel::ConcurrentQueue<BlockingTask> tasks;
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> pending_tasks{0};
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> worker_count{0};
+        std::atomic<size_t> live_threads{0};
+        // 低 32 位记录未认领停靠线程数，高 32 位记录已被提交方认领但尚未出停靠区的唤醒数。
+        std::atomic<uint64_t> park_state{0};
+        std::atomic<size_t> pending_claims{0};
+        std::atomic<size_t> active_submits{0};
+        std::atomic<uint32_t> wake_seq{0};
+        std::atomic<bool> stopping{false};
+#if !defined(__linux__)
+        std::counting_semaphore<> wake_sem{0};
+#endif
+    };
+
+    struct WorkerBootstrap
+    {
+        std::shared_ptr<SharedState> state;
+        BlockingTask initial_task;
+    };
+
+    static void run_worker_bootstrap(WorkerBootstrap* bootstrap) noexcept;
+    static void* worker_thread_entry(void* arg) noexcept;
+    static bool spawn_worker(const std::shared_ptr<SharedState>& state, BlockingTask& initial_task) noexcept;
+    static void worker_loop(SharedState& state, BlockingTask initial_task);
+    static void notify_parked_worker(SharedState& state) noexcept;
+    static void finish_worker_thread(SharedState& state) noexcept;
+    static bool try_claim_idle_worker(SharedState& state) noexcept;
+    static void park_add_idle(SharedState& state) noexcept;
+    static bool unpark_worker(SharedState& state, bool prefer_claimed) noexcept;
     static size_t default_max_workers();
 
-    size_t m_minWorkers;
-    size_t m_maxWorkers;
-    std::chrono::milliseconds m_keepAlive;
-
-    moodycamel::ConcurrentQueue<BlockingTask> m_tasks;
-    alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_pendingTasks{0};
-    alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_workerCount{0};
-    std::atomic<size_t> m_idleWorkers{0};
-    std::atomic<size_t> m_activeSubmits{0};
-    std::atomic<uint32_t> m_wake_seq{0};
-    std::atomic<bool> m_stopping{false};
-#if !defined(__linux__)
-    std::counting_semaphore<> m_wake_sem{0};
-#endif
+    std::shared_ptr<SharedState> m_state;
 };
 
 }  // namespace galay::kernel

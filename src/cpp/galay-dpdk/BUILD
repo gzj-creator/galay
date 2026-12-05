@@ -17,12 +17,17 @@ cc_library(
         "tcp/endpoint.cc",
         "tcp/rss.cc",
     ],
-    hdrs = glob([
-        "common/*.h",
-        "core/*.h",
-        "stack/*.h",
-        "tcp/*.h",
-    ]),
+    hdrs = glob(
+        [
+            "common/*.h",
+            "core/*.h",
+            "stack/*.h",
+            "tcp/*.h",
+        ],
+        exclude = [
+            "tcp/async_stream.h",
+        ],
+    ),
     strip_include_prefix = ".",
     include_prefix = "galay/cpp/galay-dpdk",
     copts = [
@@ -53,5 +58,29 @@ cc_library(
         "//src/cpp/galay-tcp:galay-tcp",
         "//src/cpp/galay-udp:galay-udp",
         "//src/cpp/galay-utils:galay-utils",
+    ],
+)
+
+cc_library(
+    name = "galay-dpdk-async",
+    hdrs = [
+        "tcp/async_stream.h",
+    ],
+    strip_include_prefix = ".",
+    include_prefix = "galay/cpp/galay-dpdk",
+    copts = [
+        "-std=c++23",
+        "-Wall",
+        "-Wextra",
+        "-I/usr/include/dpdk",
+        "-I/usr/include/x86_64-linux-gnu/dpdk",
+        "-include",
+        "rte_config.h",
+    ],
+    target_compatible_with = ["@platforms//os:linux"],
+    deps = [
+        ":galay-dpdk",
+        "//src/cpp/galay-kernel:galay-kernel",
+        "//thirdparty/concurrentqueue:concurrentqueue",
     ],
 )

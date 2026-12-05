@@ -71,8 +71,14 @@ SslContext::SslContext(SslMethod method)
     // 空闲连接自动释放 OpenSSL 读写缓冲，显著降低高并发空闲 TLS 连接常驻内存
     SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS);
 
-    // 启用 Session 缓存以提高性能（减少完整握手次数）
-    SSL_CTX_set_session_cache_mode(m_ctx, SSL_SESS_CACHE_BOTH);
+    // 仅在服务端启用 Session 缓存并关闭每 256 次握手的同步自动清理锁竞争；客户端不被动入表
+    const long target_cache_mode = is_server_method(method)
+        ? (SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_AUTO_CLEAR)
+        : SSL_SESS_CACHE_OFF;
+    SSL_CTX_set_session_cache_mode(m_ctx, target_cache_mode);
+    if ((SSL_CTX_get_session_cache_mode(m_ctx) & target_cache_mode) != target_cache_mode) {
+        SSL_LOG_WARN("[context] [session-cache]", "unexpected session cache mode");
+    }
     SSL_CTX_set_timeout(m_ctx, 300);  // Session 有效期 5 分钟
 
     // Default server contexts prioritize steady-state throughput and avoid
@@ -80,10 +86,17 @@ SslContext::SslContext(SslMethod method)
     // while initializing session_id_context so stateful session resumption works out of the box.
     if (is_server_method(method)) {
         static constexpr unsigned char kDefaultSessionIdCtx[] = "galay-ssl";
-        (void)SSL_CTX_set_session_id_context(
-            m_ctx, kDefaultSessionIdCtx, sizeof(kDefaultSessionIdCtx) - 1);
+        if (SSL_CTX_set_session_id_context(
+                m_ctx, kDefaultSessionIdCtx, sizeof(kDefaultSessionIdCtx) - 1) != 1) {
+            m_error = SslError::from_open_ssl(SslErrorCode::kContextCreateFailed);
+            SSL_CTX_free(m_ctx);
+            m_ctx = nullptr;
+            return;
+        }
         SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
-        SSL_CTX_set_num_tickets(m_ctx, 0);
+        if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
+            SSL_LOG_WARN("[context] [tickets]", "failed to disable default TLS 1.3 tickets");
+        }
     }
 
     // 根据方法设置版本限制
@@ -355,7 +368,9 @@ std::expected<void, SslError> SslContext::set_session_ticket_keys(std::span<cons
     }
     unsigned char mutable_copy[48]{};
     std::memcpy(mutable_copy, keys.data(), sizeof(mutable_copy));
-    if (SSL_CTX_set_tlsext_ticket_keys(m_ctx, mutable_copy, sizeof(mutable_copy)) != 1) {
+    const int rc = SSL_CTX_set_tlsext_ticket_keys(m_ctx, mutable_copy, sizeof(mutable_copy));
+    OPENSSL_cleanse(mutable_copy, sizeof(mutable_copy));
+    if (rc != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kUnknown));
     }
     return {};
@@ -486,7 +501,10 @@ void SslContext::disable_session_tickets()
 {
     if (m_ctx) {
         SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
-        SSL_CTX_set_num_tickets(m_ctx, 0);
+        if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
+            m_error = SslError::from_open_ssl(SslErrorCode::kUnknown);
+            SSL_LOG_WARN("[context] [disable-tickets]", "SSL_CTX_set_num_tickets(0) failed");
+        }
     }
 }
 
@@ -494,11 +512,14 @@ void SslContext::enable_session_tickets(size_t num_tickets)
 {
     if (m_ctx) {
         SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
-        (void)SSL_CTX_set_num_tickets(m_ctx, num_tickets);
+        if (SSL_CTX_set_num_tickets(m_ctx, num_tickets) != 1) {
+            m_error = SslError::from_open_ssl(SslErrorCode::kUnknown);
+            SSL_LOG_WARN("[context] [enable-tickets]", "SSL_CTX_set_num_tickets({}) failed", num_tickets);
+        }
     }
 }
 
-std::expected<void, SslError> SslContext::enable_ktls(bool enable_tx_zerocopy_sendfile)
+std::expected<void, SslError> SslContext::enable_ktls([[maybe_unused]] bool enable_tx_zerocopy_sendfile)
 {
     if (!m_ctx) {
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
@@ -509,13 +530,12 @@ std::expected<void, SslError> SslContext::enable_ktls(bool enable_tx_zerocopy_se
     if (enable_tx_zerocopy_sendfile) {
         opts |= SSL_OP_ENABLE_KTLS_TX_ZEROCOPY_SENDFILE;
     }
-#else
-    (void)enable_tx_zerocopy_sendfile;
 #endif
-    (void)SSL_CTX_set_options(m_ctx, opts);
+    if ((SSL_CTX_set_options(m_ctx, opts) & opts) != opts) {
+        return std::unexpected(SslError(SslErrorCode::kUnknown));
+    }
     return {};
 #else
-    (void)enable_tx_zerocopy_sendfile;
     return std::unexpected(SslError(SslErrorCode::kUnknown));
 #endif
 }

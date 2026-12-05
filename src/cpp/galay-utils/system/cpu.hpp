@@ -190,7 +190,7 @@ public:
     {
         std::vector<unsigned> sorted(cpus.begin(), cpus.end());
         std::sort(sorted.begin(), sorted.end());
-        (void)sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+        sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
 
         std::vector<unsigned> covered;
         std::vector<unsigned> primaries;
@@ -206,7 +206,7 @@ public:
             for (const unsigned sib : *siblings) {
                 const auto pos = std::lower_bound(covered.begin(), covered.end(), sib);
                 if (pos == covered.end() || *pos != sib) {
-                    (void)covered.insert(pos, sib);
+                    covered.insert(pos, sib);
                 }
             }
         }
@@ -253,8 +253,9 @@ public:
     CpuAffinityGuard& operator=(CpuAffinityGuard&& other) noexcept
     {
         if (this != &other) {
-            // 覆盖前先清理旧守卫持有的亲和性与核占用；析构路径无法传播错误。
-            (void)restore();
+            if (const auto res = restore(); !res) {
+                m_last_restore_error = res.error();
+            }
             m_owner = other.m_owner;
             m_bound_cpus = std::move(other.m_bound_cpus);
             m_claimed_cpu = std::exchange(other.m_claimed_cpu, std::nullopt);
@@ -268,8 +269,9 @@ public:
 
     ~CpuAffinityGuard()
     {
-        // 析构函数无法向外返回错误码。
-        (void)restore();
+        if (const auto res = restore(); !res) {
+            m_last_restore_error = res.error();
+        }
     }
 
     [[nodiscard]] bool active() const noexcept { return m_active; }
@@ -302,6 +304,7 @@ private:
     std::thread::id m_owner{};
     std::vector<unsigned> m_bound_cpus{};
     std::optional<unsigned> m_claimed_cpu{};
+    std::error_code m_last_restore_error{};
     bool m_active = false;
 #if defined(__linux__)
     detail::CpuMask m_previous{};
@@ -357,12 +360,11 @@ public:
      * @brief 查询指定在线 CPU 所属物理核的全部在线超线程同胞 ID。
      */
     [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
-    thread_siblings(unsigned cpu)
+    thread_siblings([[maybe_unused]] unsigned cpu)
     {
 #if defined(__linux__)
         return detail::CpuTopology{}.thread_siblings(cpu);
 #else
-        (void)cpu;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -384,12 +386,11 @@ public:
      * @brief 在候选集合中每物理核仅保留最小逻辑 CPU ID，消除超线程同核争抢。
      */
     [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
-    filter_physical_primaries(std::span<const unsigned> cpus)
+    filter_physical_primaries([[maybe_unused]] std::span<const unsigned> cpus)
     {
 #if defined(__linux__)
         return detail::CpuTopology{}.filter_physical_primaries(cpus);
 #else
-        (void)cpus;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -456,7 +457,7 @@ public:
      * @brief 设置调用线程的 CPU mask，并回读内核实际生效的 mask；回读失败时尽力回滚原掩码。
      */
     [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
-    bind_current_thread(std::span<const unsigned> cpus)
+    bind_current_thread([[maybe_unused]] std::span<const unsigned> cpus)
     {
 #if defined(__linux__)
         if (cpus.empty()) {
@@ -473,12 +474,11 @@ public:
         auto actual = cpu_affinity();
         if (!actual) {
             // 回读失败时尽力回滚原掩码，保留引发失败的回读错误码。
-            (void)detail::apply_cpu_mask(0, *previous);
-            return std::unexpected(actual.error());
+            const auto rollback = detail::apply_cpu_mask(0, *previous);
+            return std::unexpected(actual ? rollback.error() : actual.error());
         }
         return actual;
 #else
-        (void)cpus;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -487,7 +487,7 @@ public:
      * @brief 绑定当前线程到指定 CPU 集合并返回 RAII 守卫；守卫析构时自动恢复原亲和性。
      */
     [[nodiscard]] static std::expected<CpuAffinityGuard, std::error_code>
-    bind_scoped(std::span<const unsigned> cpus)
+    bind_scoped([[maybe_unused]] std::span<const unsigned> cpus)
     {
 #if defined(__linux__)
         if (cpus.empty()) {
@@ -503,13 +503,12 @@ public:
         }
         auto actual = cpu_affinity();
         if (!actual) {
-            (void)detail::apply_cpu_mask(0, *previous);
-            return std::unexpected(actual.error());
+            const auto rollback = detail::apply_cpu_mask(0, *previous);
+            return std::unexpected(actual ? rollback.error() : actual.error());
         }
         return CpuAffinityGuard{std::this_thread::get_id(), std::move(*previous),
                                 std::move(*actual), std::nullopt};
 #else
-        (void)cpus;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -518,7 +517,7 @@ public:
      * @brief 在进程内独占认领指定 CPU 并将当前线程严格绑定到该核；冲突返回 device_or_resource_busy。
      */
     [[nodiscard]] static std::expected<CpuAffinityGuard, std::error_code>
-    claim_and_bind(unsigned cpu)
+    claim_and_bind([[maybe_unused]] unsigned cpu)
     {
 #if defined(__linux__)
         if (cpu >= kMaxClaimableCpus) {
@@ -540,14 +539,17 @@ public:
         }
         auto actual = cpu_affinity();
         if (!actual || actual->size() != 1 || actual->front() != cpu) {
-            (void)detail::apply_cpu_mask(0, *previous);
+            const auto rollback = detail::apply_cpu_mask(0, *previous);
             release_claim(cpu);
-            return std::unexpected(actual ? std::make_error_code(std::errc::invalid_argument) : actual.error());
+            if (!actual) {
+                return std::unexpected(actual.error());
+            }
+            return std::unexpected(rollback ? std::make_error_code(std::errc::invalid_argument)
+                                            : rollback.error());
         }
         return CpuAffinityGuard{std::this_thread::get_id(), std::move(*previous),
                                 std::move(*actual), cpu};
 #else
-        (void)cpu;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -557,7 +559,8 @@ public:
      *        physical_only=true 时自动剔除同物理核超线程副核。
      */
     [[nodiscard]] static std::expected<CpuAffinityGuard, std::error_code>
-    claim_first_available(std::span<const unsigned> candidates = {}, bool physical_only = true)
+    claim_first_available([[maybe_unused]] std::span<const unsigned> candidates = {},
+                          [[maybe_unused]] bool physical_only = true)
     {
 #if defined(__linux__)
         const auto allowed = cpu_affinity();
@@ -570,7 +573,7 @@ public:
         } else {
             std::vector<unsigned> sorted(candidates.begin(), candidates.end());
             std::sort(sorted.begin(), sorted.end());
-            (void)sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
+            sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
             std::set_intersection(allowed->begin(), allowed->end(),
                                   sorted.begin(), sorted.end(),
                                   std::back_inserter(pool));
@@ -599,8 +602,6 @@ public:
         }
         return std::unexpected(std::make_error_code(std::errc::device_or_resource_busy));
 #else
-        (void)candidates;
-        (void)physical_only;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }

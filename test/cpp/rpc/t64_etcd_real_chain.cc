@@ -190,7 +190,9 @@ int main()
     info.zone = "local";
 
     auto cleanup = [&] {
-        (void)registry.deregister_endpoint("EtcdEcho", instance_id);
+        if (auto dereg = registry.deregister_endpoint("EtcdEcho", instance_id); !dereg.has_value()) {
+            std::cerr << "cleanup deregister warning: " << dereg.error().message() << "\n";
+        }
         server.stop();
     };
 

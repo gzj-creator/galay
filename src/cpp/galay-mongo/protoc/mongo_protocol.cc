@@ -1,6 +1,8 @@
 #include "mongo_protocol.h"
 #include "crc32c.h"
 
+#include <limits>
+
 namespace galay::mongo::protocol
 {
 
@@ -84,7 +86,12 @@ std::expected<void, std::string> MongoProtocol::append_op_msg(std::string& out,
         return std::unexpected(body_appended.error());
     }
 
-    write_int32_le_at(out, base + 0, static_cast<int32_t>(out.size() - base));
+    const size_t raw_len = out.size() - base;
+    if (raw_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        out.resize(base);
+        return std::unexpected("OP_MSG exceeds maximum int32 length");
+    }
+    write_int32_le_at(out, base + 0, static_cast<int32_t>(raw_len));
     write_int32_le_at(out, base + 4, request_id);
     write_int32_le_at(out, base + 8, 0); // responseTo for request
     write_int32_le_at(out, base + 12, kMongoOpMsg);
@@ -109,7 +116,12 @@ std::expected<void, std::string> MongoProtocol::append_op_msg_with_database(std:
         return std::unexpected(body_appended.error());
     }
 
-    write_int32_le_at(out, base + 0, static_cast<int32_t>(out.size() - base));
+    const size_t raw_len = out.size() - base;
+    if (raw_len > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+        out.resize(base);
+        return std::unexpected("OP_MSG exceeds maximum int32 length");
+    }
+    write_int32_le_at(out, base + 0, static_cast<int32_t>(raw_len));
     write_int32_le_at(out, base + 4, request_id);
     write_int32_le_at(out, base + 8, 0); // responseTo for request
     write_int32_le_at(out, base + 12, kMongoOpMsg);
@@ -177,6 +189,10 @@ std::expected<MongoMessage, MongoError> MongoProtocol::decode_message(const char
         const auto section_kind = static_cast<uint8_t>(data[pos++]);
 
         if (section_kind == 0) {
+            if (body_found) {
+                return std::unexpected(MongoError(MongoErrorType::kProtocol,
+                                                  "Duplicate OP_MSG body(section 0)"));
+            }
             size_t consumed = 0;
             auto document_or_err = BsonCodec::decode_document(
                 data + pos,

@@ -38,17 +38,20 @@ struct TracingContextFreeList {
     static constexpr std::size_t kMaxCachedNodes = 64;
     TracingCoroutineContext* head{nullptr};
     std::size_t count{0};
+    bool destroyed{false};
 
     ~TracingContextFreeList() noexcept {
+        destroyed = true;
         while (head != nullptr) {
             auto* cur = head;
             head = head->next_free;
             delete cur;
         }
+        count = 0;
     }
 
     [[nodiscard]] TracingCoroutineContext* acquire(detail::CurrentContextState state) noexcept {
-        if (head != nullptr) {
+        if (!destroyed && head != nullptr) {
             auto* node = head;
             head = node->next_free;
             --count;
@@ -62,7 +65,7 @@ struct TracingContextFreeList {
     }
 
     void release(TracingCoroutineContext* node) noexcept {
-        if (count >= kMaxCachedNodes) {
+        if (destroyed || count >= kMaxCachedNodes) {
             delete node;
             return;
         }
@@ -138,12 +141,8 @@ void pop_context_state(SavedContextToken& token) noexcept {
     if (token.from_coroutine) {
         auto* prev = static_cast<galay::kernel::detail::CoroutineContextBase*>(token.saved_node);
         token.saved_node = nullptr;
-        if (auto* task_state = galay::kernel::detail::current_task_state()) {
-            galay::kernel::detail::adopt_task_context(task_state, prev);
-        }
-        if (prev != nullptr) {
-            prev->release();
-        }
+        galay::kernel::detail::adopt_task_context(
+            galay::kernel::detail::current_task_state(), prev);
         return;
     }
 

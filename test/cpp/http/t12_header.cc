@@ -493,6 +493,37 @@ void test_special_characters()
     TEST_PASS("Special characters");
 }
 
+void test_multi_cookie_semicolon_join()
+{
+    std::cout << "\n=== Test: Multi-Cookie semicolon joining ===" << std::endl;
+
+    HeaderPair server_headers(HeaderPair::Mode::ServerSide);
+    TEST_ASSERT(server_headers.add_header_pair("Cookie", "a=1") == kNoError,
+                "Adding first ServerSide Cookie header must succeed");
+    TEST_ASSERT(server_headers.add_header_pair("Cookie", "b=2") == kNoError,
+                "Adding second ServerSide Cookie header must succeed");
+    server_headers.set_common_header_view(CommonHeaderIndex::Cookie, "c=3");
+    TEST_ASSERT(server_headers.get_common_header(CommonHeaderIndex::Cookie) == "a=1; b=2; c=3",
+                "ServerSide Cookie headers must be joined with '; '");
+
+    HeaderPair client_headers(HeaderPair::Mode::ClientSide);
+    TEST_ASSERT(client_headers.add_header_pair("Cookie", "x=10") == kNoError,
+                "Adding first ClientSide Cookie header must succeed");
+    TEST_ASSERT(client_headers.add_header_pair("cookie", "y=20") == kNoError,
+                "Adding second ClientSide Cookie header must succeed");
+    TEST_ASSERT(client_headers.get_value("Cookie") == "x=10; y=20",
+                "ClientSide Cookie headers must be joined with '; '");
+
+    TEST_ASSERT(server_headers.add_header_pair("Accept", "text/plain") == kNoError,
+                "Adding first Accept header must succeed");
+    TEST_ASSERT(server_headers.add_header_pair("Accept", "application/json") == kNoError,
+                "Adding second Accept header must succeed");
+    TEST_ASSERT(server_headers.get_common_header(CommonHeaderIndex::Accept) == "text/plain, application/json",
+                "Non-Cookie headers must still be joined with ', '");
+
+    TEST_PASS("Multi-Cookie semicolon joining");
+}
+
 // ============ 主函数 ============
 
 int main()
@@ -522,6 +553,7 @@ int main()
     test_client_side_mode();
     test_large_value();
     test_special_characters();
+    test_multi_cookie_semicolon_join();
 
     std::cout << "\n========================================" << std::endl;
     std::cout << "Test Results: " << g_passed << " passed, " << g_failed << " failed" << std::endl;

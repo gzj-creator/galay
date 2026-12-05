@@ -20,7 +20,8 @@ struct McpHttpServerTestAccess {
             if (!operation) break;
             SubscriptionFilter filter;
             filter.toolsListChanged = true;
-            auto state = std::make_unique<McpHttpServer::Subscription>(i, std::move(filter));
+            const RequestId req_id{static_cast<std::int64_t>(i)};
+            auto state = std::make_unique<McpHttpServer::Subscription>(req_id, std::move(filter));
             auto& subscription = *state;
             auto submitted = server->submit_registration(std::move(state));
             if (!submitted) {

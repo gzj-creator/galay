@@ -267,6 +267,13 @@ public:
         std::string range;
     };
 
+    struct RequestTargetView {
+        std::string_view method;
+        std::string_view path;
+        std::string_view if_none_match;
+        std::string_view range;
+    };
+
     HpackDecoder(size_t max_table_size = kDefaultHeaderTableSize);
     HpackDecoder(HpackDecoder&&) noexcept = default;
     HpackDecoder& operator=(HpackDecoder&&) noexcept = default;
@@ -280,6 +287,10 @@ public:
     std::expected<RequestTarget, Http2ErrorCode> decode_request_target(const std::string& data) {
         return decode_request_target(reinterpret_cast<const uint8_t*>(data.data()), data.size());
     }
+    std::expected<bool, Http2ErrorCode> try_decode_indexed_request_target(
+        const uint8_t* data,
+        size_t length,
+        RequestTargetView& out) const;
 
     // 设置动态表最大大小
     void set_max_table_size(size_t size);

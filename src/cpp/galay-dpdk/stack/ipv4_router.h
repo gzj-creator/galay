@@ -10,7 +10,10 @@
 #include "arp_resolver.h"
 #include "udp_endpoint.h"
 
+#include <galay/cpp/galay-net/common/binary.h>
 #include <galay/cpp/galay-net/protocol/icmp.h>
+
+#include <algorithm>
 
 namespace galay::dpdk::stack {
 
@@ -56,7 +59,7 @@ send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
          std::span<const std::byte> payload);
 
 /** @brief 原地前置 L2/L3/L4 头部零拷贝发送已有载荷 mbuf 的 IPv4 UDP 报文。
- *  @param payload_packet 持有连续载荷且头部预留空间 >= 42 字节（Ethernet+IPv4+UDP）的 mbuf；成功时接管所有权。
+ *  @param payload_packet 持有连续载荷的 mbuf；独占可写且预留空间 >= 42 字节时原地前置，否则安全回退拷贝；成功时接管所有权，失败时无损回滚头部保留原载荷。
  */
 std::expected<void, DpdkError>
 send_udp(QueueContext& context, ArpResolver& arp, uint16_t source_port,
@@ -99,14 +102,15 @@ public:
     Ipv4Router(net::Ipv4Address address, net::MacAddress mac, uint64_t tsc_hz, Udp* udp,
                ArpFanout* fanout = nullptr, Ipv4RouteConfig route = {})
         requires std::same_as<TcpHandler, void>
-        : m_address(address), m_mac(mac), m_udp(udp), m_arp(address, mac, tsc_hz, fanout, route) {}
+        : m_address(address), m_mac(mac), m_second_tsc(std::max<uint64_t>(tsc_hz, 1)),
+          m_udp(udp), m_arp(address, mac, tsc_hz, fanout, route) {}
 
     template <TcpPacketHandler Endpoint>
         requires std::same_as<Endpoint, TcpHandler>
     explicit Ipv4Router(Endpoint& tcp, ArpFanout* fanout = nullptr, Udp* udp = nullptr,
                         Ipv4RouteConfig route = {})
-        : m_address(tcp.address()), m_mac(tcp.mac()), m_udp(udp),
-          m_arp(m_address, m_mac, tcp.tsc_hz(), fanout, route), m_tcp(&tcp) {}
+        : m_address(tcp.address()), m_mac(tcp.mac()), m_second_tsc(std::max<uint64_t>(tcp.tsc_hz(), 1)),
+          m_udp(udp), m_arp(m_address, m_mac, tcp.tsc_hz(), fanout, route), m_tcp(&tcp) {}
 
     /// @brief 批量处理本轮收到的连续帧；若本批包含 TCP 帧，在末尾统一触发一次批处理完成回调。
     void on_packets(QueueContext& context, std::span<Mbuf> packets) {
@@ -122,7 +126,7 @@ public:
     }
 
     /// @brief 使用当前队列的 TSC 快照先推进 ARP，再推进可选 TCP 处理器。
-    void on_tick(QueueContext& context, uint64_t) {
+    void on_tick(QueueContext& context, [[maybe_unused]] uint64_t now_tsc) {
         m_arp.on_tick(context);
         if constexpr (!std::same_as<TcpHandler, void>) {
             m_tcp->on_tick(context, m_arp);
@@ -138,6 +142,22 @@ private:
     static constexpr bool kAcceptsMulticast = requires(Udp& udp, net::Ipv4Address address, net::MacAddress mac) {
         { udp.accepts_multicast(address, mac) } -> std::same_as<bool>;
     };
+
+    static constexpr uint32_t kIcmpErrorLimitPerSec = 1000;
+
+    bool allow_icmp_error(uint64_t now_tsc) noexcept {
+        if (!m_icmp_window_initialized || now_tsc < m_icmp_window_tsc ||
+            now_tsc - m_icmp_window_tsc >= m_second_tsc) {
+            m_icmp_window_tsc = now_tsc;
+            m_icmp_sent_in_window = 0;
+            m_icmp_window_initialized = true;
+        }
+        if (m_icmp_sent_in_window >= kIcmpErrorLimitPerSec) {
+            return false;
+        }
+        ++m_icmp_sent_in_window;
+        return true;
+    }
 
     void handle_arp(QueueContext& context, Mbuf& packet, const net::EthernetView& ethernet) {
         constexpr net::MacAddress broadcast{255, 255, 255, 255, 255, 255};
@@ -156,15 +176,16 @@ private:
             ++m_stats.filtered;
             return;
         }
-        if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
-            ++m_stats.arp_learned;
-        }
+        // 先排入 ARP 应答，再由 learn() 冲刷待发队列，避免大量积压数据帧占满 TX 批次饿死 ARP Reply。
         if (message->operation == arp::ArpOperation::kRequest) {
             if (detail::reply_arp(context, packet, *message, m_address, m_mac)) {
                 ++m_stats.arp_replied;
             } else {
                 ++m_stats.response_errors;
             }
+        }
+        if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
+            ++m_stats.arp_learned;
         }
     }
 
@@ -268,8 +289,12 @@ private:
             ++m_stats.bad_checksum;
             return;
         }
-        const auto datagram = udp::parse_udp(ingress.ip.payload(), ingress.ip.source(), ingress.ip.destination(),
-                                              transport_status == ChecksumStatus::kGood);
+        const auto ip_payload = ingress.ip.payload();
+        const bool has_ip_padding = ip_payload.size() >= udp::UdpView::kHeaderLength &&
+                                    net::read_be16(ip_payload, 4) < ip_payload.size();
+        const bool skip_checksum = (transport_status == ChecksumStatus::kGood) && !has_ip_padding;
+        const auto datagram = udp::parse_udp(ip_payload, ingress.ip.source(), ingress.ip.destination(),
+                                              skip_checksum);
         if (!datagram) {
             if (datagram.error().code() == net::ParseErrorCode::kBadChecksum) {
                 ++m_stats.bad_checksum;
@@ -280,8 +305,9 @@ private:
             ++m_stats.udp_delivered;
         } else {
             ++m_stats.udp_unbound;
-            // RFC 1122 §3.2.2：仅对单播目标生成 ICMP Port Unreachable，禁止回复组播/广播。
-            if (ingress.destination_mac == m_mac && ingress.ip.destination() == m_address) {
+            // RFC 1122 §3.2.2 & RFC 1812 §4.3.2.8：仅对单播非回环目标按速率限制生成 ICMP Port Unreachable。
+            if (ingress.destination_mac == m_mac && ingress.ip.destination() == m_address &&
+                ingress.ip.source()[0] != 127 && allow_icmp_error(context.now_tsc())) {
                 if (detail::reply_icmp_port_unreachable(context, packet, ingress)) {
                     ++m_stats.icmp_port_unreachable_replied;
                 } else {
@@ -293,6 +319,10 @@ private:
 
     net::Ipv4Address m_address;
     net::MacAddress m_mac;
+    uint64_t m_second_tsc = 1;
+    uint64_t m_icmp_window_tsc = 0;
+    uint32_t m_icmp_sent_in_window = 0;
+    bool m_icmp_window_initialized = false;
     Udp* m_udp;
     ArpResolver m_arp;
     TcpHandler* m_tcp = nullptr;

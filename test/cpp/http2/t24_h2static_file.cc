@@ -6,14 +6,18 @@
 #include <galay/cpp/galay-http2/server/h2_static_file.h>
 #include <galay/cpp/galay-http2/client/h2c_client.h>
 #include <galay/cpp/galay-http2/server/http2_server.h>
+#include <galay/cpp/galay-http/server/http_router.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
+#include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
 
@@ -190,6 +194,76 @@ Task<void> run_integration_client(uint16_t port)
     co_return;
 }
 
+uint16_t pick_free_port()
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return 0;
+    }
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = 0;
+    if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1) {
+        ::close(fd);
+        return 0;
+    }
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    socklen_t len = sizeof(addr);
+    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(fd);
+        return 0;
+    }
+    const auto p = static_cast<uint16_t>(ntohs(addr.sin_port));
+    ::close(fd);
+    return p;
+}
+
+std::atomic<bool> g_fast_route_done{false};
+std::atomic<bool> g_fast_route_ok{false};
+
+Task<void> run_fast_router_query_client(uint16_t port)
+{
+    H2cClient<> client(H2cClientBuilder().build());
+    auto connect_result = co_await client.connect("127.0.0.1", port);
+    if (!connect_result) {
+        std::cerr << "[T89] fast router connect failed: " << connect_result.error().message() << "\n";
+        g_fast_route_done = true;
+        co_return;
+    }
+    auto upgrade_result = co_await client.upgrade("/fast/init");
+    if (!upgrade_result) {
+        std::cerr << "[T89] fast router upgrade failed: " << upgrade_result.error().to_string() << "\n";
+        g_fast_route_done = true;
+        co_return;
+    }
+
+    auto s1 = client.get("/fast/42?q=galay&page=3");
+    auto s1_done = co_await s1->wait_response_complete();
+    if (!s1_done || s1->response().status != 200 || s1->response().body != "42:galay:3") {
+        std::cerr << "[T89] H2 fast handler query params failed status=" << s1->response().status
+                  << " body=" << s1->response().body << "\n";
+        g_fast_route_done = true;
+        co_return;
+    }
+
+    auto s2 = client.get("/fast/hello%20world?q=zh&page=9");
+    auto s2_done = co_await s2->wait_response_complete();
+    if (!s2_done || s2->response().status != 200 || s2->response().body != "hello world:zh:9") {
+        std::cerr << "[T89] H2 fast handler percent-decoded path + query failed status="
+                  << s2->response().status << " body=" << s2->response().body << "\n";
+        g_fast_route_done = true;
+        co_return;
+    }
+
+    co_await client.shutdown();
+    g_fast_route_ok = true;
+    g_fast_route_done = true;
+    co_return;
+}
+
 } // namespace
 
 int main()
@@ -279,6 +353,36 @@ int main()
     assert(escaped.status == 404);
     assert(escaped.body == nullptr);
 
+    // Distinct H2StaticFileCache instances on the same thread must not collide on identical paths
+    const auto other_root = base / "other_public";
+    fs::create_directories(other_root);
+    std::ofstream(other_root / "hello.txt") << "world-from-other-root";
+    H2StaticFileCache other_cache(H2StaticFileConfig{
+        .root = other_root,
+        .small_file_threshold = 64 * 1024,
+    });
+    auto other_hit = other_cache.lookup(H2StaticFileRequest{.path = "/hello.txt"});
+    if (other_hit.status != 200 || other_hit.file_size != 21) {
+        std::cerr << "[T89] distinct H2StaticFileCache instances collided in thread_local cache\n";
+        return 1;
+    }
+
+    // Negative cache must evict oldest entries when max_negative_entries is reached rather than freezing
+    H2StaticFileCache neg_cache(H2StaticFileConfig{
+        .root = root,
+        .max_negative_entries = 2,
+    });
+    assert(neg_cache.lookup(H2StaticFileRequest{.path = "/neg1.txt"}).status == 404);
+    assert(neg_cache.lookup(H2StaticFileRequest{.path = "/neg2.txt"}).status == 404);
+    assert(neg_cache.lookup(H2StaticFileRequest{.path = "/neg3.txt"}).status == 404);
+    std::ofstream(root / "neg1.txt") << "created1";
+    std::ofstream(root / "neg3.txt") << "created3";
+    if (neg_cache.lookup(H2StaticFileRequest{.path = "/neg3.txt"}).status != 404 ||
+        neg_cache.lookup(H2StaticFileRequest{.path = "/neg1.txt"}).status != 200) {
+        std::cerr << "[T89] H2StaticFileCache negative cache eviction failed\n";
+        return 1;
+    }
+
     H2cServerConfig static_config;
     static_config.static_file_mounts.push_back(
         make_h2_static_file_mount("/files", H2StaticFileConfig{.root = root}));
@@ -353,6 +457,52 @@ int main()
     assert(g_done.load(std::memory_order_acquire));
     assert(g_ok.load(std::memory_order_acquire));
     assert(g_fallback_requests.load(std::memory_order_acquire) == 0);
+
+    // Verify HTTP/2 HttpFastHandler receives query parameters (including percent-decoded path targets)
+    const uint16_t router_port = pick_free_port();
+    assert(router_port != 0);
+    galay::http::HttpRouter fast_router;
+    fast_router.add_fast_handler<galay::http::HttpMethod::GET>(
+        "/fast/:id",
+        [](const galay::http::HttpRequestView& req, galay::http::HttpResponseWriter& w) {
+            std::string out(req.route_param("id"));
+            out.push_back(':');
+            out.append(req.query_param("q"));
+            out.push_back(':');
+            out.append(req.query_param("page"));
+            w.write_text(galay::http::HttpStatusCode::OK_200, out);
+        });
+    H2cServer router_server(
+        H2cServerBuilder<>()
+            .host("127.0.0.1")
+            .port(router_port)
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build_config(),
+        std::move(fast_router));
+    if (const auto started = router_server.start(); !started) {
+        std::cerr << "Router server startup failed: " << started.error().message << '\n';
+        return 1;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+
+    Runtime router_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    const auto router_rt_started = router_rt.start();
+    assert(router_rt_started.has_value());
+    auto* router_sched = router_rt.get_next_io_scheduler();
+    assert(router_sched != nullptr);
+    const bool router_scheduled = schedule_task(router_sched, run_fast_router_query_client(router_port));
+    assert(router_scheduled);
+    for (int i = 0; i < 100; ++i) {
+        if (g_fast_route_done.load(std::memory_order_acquire)) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    router_rt.stop();
+    router_server.stop();
+    assert(g_fast_route_done.load(std::memory_order_acquire));
+    assert(g_fast_route_ok.load(std::memory_order_acquire));
 
     fs::remove_all(base);
     std::cout << "t89_h2static_file PASS\n";

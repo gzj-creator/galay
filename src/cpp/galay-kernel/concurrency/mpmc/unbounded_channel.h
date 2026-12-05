@@ -1520,23 +1520,25 @@ private:
             std::memory_order_acquire);
     }
 
+    void enqueue_waiter_nonnull(Waiter& waiter) noexcept
+    {
+        bool expected = false;
+        if (!waiter.queued.compare_exchange_strong(expected,
+                                                   true,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+            return;
+        }
+        m_recvWaiters.enqueue_nonnull(waiter);
+    }
+
     bool enqueue_waiter(const WaiterPtr& waiter) noexcept
     {
         if (!waiter) {
             return false;
         }
-        bool expected = false;
-        if (!waiter->queued.compare_exchange_strong(expected,
-                                                    true,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
-            return true;
-        }
-        if (m_recvWaiters.enqueue(waiter)) {
-            return true;
-        }
-        waiter->queued.store(false, std::memory_order_release);
-        return false;
+        enqueue_waiter_nonnull(*waiter);
+        return true;
     }
 
     bool try_dequeue_waiter(WaiterPtr& waiter) noexcept
@@ -1615,8 +1617,8 @@ private:
             const auto start = timeoutTimer->try_begin_operation();
             if (start == TimeoutTimer::OperationStart::kBusy) {
                 const auto state = waiter->state.load(std::memory_order_acquire);
-                if (state == channel_detail::ChannelWaiterState::kWaiting &&
-                    enqueue_waiter(waiter)) {
+                if (state == channel_detail::ChannelWaiterState::kWaiting) {
+                    enqueue_waiter_nonnull(*waiter);
                     return UnboundedWaiterProgress::kBlocked;
                 }
                 return UnboundedWaiterProgress::kSkipped;
@@ -1685,17 +1687,7 @@ private:
             return UnboundedWaiterProgress::kProgressed;
         }
 
-        if (!enqueue_waiter(waiter)) {
-            const bool completionCommitted =
-                !timeoutOperationStarted || timeoutTimer->commit_operation();
-            waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
-                                std::memory_order_release);
-            if (!completionCommitted) {
-                // kFailed 已是唯一可传播的终态，不再覆盖。
-            }
-            append_deferred_wake(wakeHead, wakeTail, waiter, false);
-            return UnboundedWaiterProgress::kProgressed;
-        }
+        enqueue_waiter_nonnull(*waiter);
         waiter->state.store(channel_detail::ChannelWaiterState::kWaiting, std::memory_order_release);
         if (!timeoutOperationStarted) {
             return UnboundedWaiterProgress::kBlocked;
@@ -1877,10 +1869,7 @@ inline bool UnboundedRecvAwaitable<T>::await_suspend(
     } else {
         m_waiter = m_inlineWaiter.emplace(Waker(handle));
     }
-    if (!channel->enqueue_waiter(m_waiter)) {
-        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
-        return false;
-    }
+    channel->enqueue_waiter_nonnull(*m_waiter);
     channel->register_recv_waiter_path();
     channel->request_recv_pump();
     if (hasTimeout) {
@@ -1993,10 +1982,7 @@ inline bool UnboundedRecvBatchAwaitable<T>::await_suspend(
     } else {
         m_waiter = m_inlineWaiter.emplace(Waker(handle));
     }
-    if (!channel->enqueue_waiter(m_waiter)) {
-        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed, std::memory_order_release);
-        return false;
-    }
+    channel->enqueue_waiter_nonnull(*m_waiter);
     channel->register_recv_waiter_path();
     channel->request_recv_pump();
     if (hasTimeout) {

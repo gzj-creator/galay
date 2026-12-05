@@ -26,22 +26,33 @@ struct PostgresPoolAwaitableTraits;
 
 struct PostgresPoolWaiter
 {
-    using ReconnectStarter = bool (*)(void* awaitable_ptr, AsyncPostgresClient<>* recycled_client);
+    using ReconnectRunner = void (*)(PostgresPoolWaiter& waiter);
+    using ReconnectScheduler =
+        bool (*)(void* raw_scheduler, std::shared_ptr<PostgresPoolWaiter> waiter);
 
     explicit PostgresPoolWaiter(galay::kernel::Waker waiter_waker,
                                 void* waiter_awaitable = nullptr,
-                                ReconnectStarter starter = nullptr)
+                                void* waiter_scheduler = nullptr,
+                                ReconnectRunner runner = nullptr,
+                                ReconnectScheduler scheduler_fn = nullptr)
         : waker(std::move(waiter_waker))
         , awaitable(waiter_awaitable)
-        , start_reconnect(starter)
+        , scheduler(waiter_scheduler)
+        , run_reconnect(runner)
+        , schedule_reconnect(scheduler_fn)
     {
     }
 
     galay::kernel::Waker waker;
     void* awaitable = nullptr;
-    ReconnectStarter start_reconnect = nullptr;
+    void* scheduler = nullptr;
+    ReconnectRunner run_reconnect = nullptr;
+    ReconnectScheduler schedule_reconnect = nullptr;
     std::atomic<AsyncPostgresClient<>*> client{nullptr};
-    std::atomic<bool> active{true};
+    std::atomic<bool> needs_reconnect{false};
+    std::atomic<galay::utils::detail::PoolWaiterPhase> phase{
+        galay::utils::detail::PoolWaiterPhase::kSuspending};
+    std::atomic<bool> claimed{false};
 };
 
 } // namespace detail
@@ -116,6 +127,7 @@ private:
     AsyncPostgresClient<>* try_acquire();
     AsyncPostgresClient<>* create_client();
     void recycle_disconnected(AsyncPostgresClient<>* client);
+    [[nodiscard]] bool has_available_slot() const noexcept;
     bool enqueue_waiter(std::shared_ptr<detail::PostgresPoolWaiter> waiter);
     bool wake_one_waiter();
     bool fail_one_waiter();
@@ -130,8 +142,10 @@ private:
     moodycamel::ConcurrentQueue<AsyncPostgresClient<>*> m_disconnected_clients;
     moodycamel::ConcurrentQueue<std::shared_ptr<detail::PostgresPoolWaiter>> m_waiters;
     std::vector<std::unique_ptr<AsyncPostgresClient<>>> m_all_clients;
+    std::unique_ptr<std::atomic<AsyncPostgresClient<>*>[]> m_slot_ptrs;
     std::atomic<size_t> m_total_connections{0};
     std::atomic<size_t> m_idle_connections{0};
+    std::atomic<size_t> m_disconnected_connections{0};
 };
 
 } // namespace galay::postgres

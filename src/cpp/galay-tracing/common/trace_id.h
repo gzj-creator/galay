@@ -75,7 +75,9 @@ public:
      */
     [[nodiscard]] std::string to_hex() const {
         std::string hex(kHexLength, '\0');
-        static_cast<void>(to_hex(hex.data(), hex.size()));
+        if (!to_hex(hex.data(), hex.size())) {
+            return {};
+        }
         return hex;
     }
 
@@ -95,7 +97,9 @@ public:
      */
     [[nodiscard]] std::array<char, kHexLength> to_hex_array() const noexcept {
         std::array<char, kHexLength> hex{};
-        static_cast<void>(to_hex(hex.data(), hex.size()));
+        if (!to_hex(hex.data(), hex.size())) {
+            return {};
+        }
         return hex;
     }
 

@@ -170,8 +170,8 @@ public:
     std::vector<T> get_symbols() const {
         std::vector<T> result;
         result.reserve(m_encodeTable.size());
-        for (const auto& [sym, code] : m_encodeTable) {
-            result.push_back(sym);
+        for (const auto& entry : m_encodeTable) {
+            result.push_back(entry.first);
         }
         return result;
     }

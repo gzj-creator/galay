@@ -65,9 +65,11 @@ Task<bool> test_tcp_helpers()
         co_return false;
     }
 
-    (void)co_await server_sock.close();
-    (void)co_await client.close();
-    (void)co_await listener.close();
+    if (!co_await server_sock.close() ||
+        !co_await client.close() ||
+        !co_await listener.close()) {
+        co_return false;
+    }
     co_return true;
 }
 

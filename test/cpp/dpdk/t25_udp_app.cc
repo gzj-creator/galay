@@ -180,7 +180,9 @@ private:
                 return {};
             }
             // PMD 已接管本次引用。
-            static_cast<void>(entry.release());
+            if (entry.release() == nullptr) {
+                return std::unexpected(dpdk::DpdkError{dpdk::DpdkErrorCode::kParamInvalid, EINVAL});
+            }
         }
         return std::unexpected(dpdk::DpdkError{dpdk::DpdkErrorCode::kParamInvalid, EOVERFLOW});
     }

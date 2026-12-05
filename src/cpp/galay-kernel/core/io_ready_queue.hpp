@@ -242,9 +242,11 @@ struct IOReadyQueue {
         if (!entry.is_valid()) {
             return std::nullopt;
         }
+        normal_inject_outstanding.fetch_add(1, std::memory_order_acq_rel);
         const bool was_empty =
             injected_outstanding.fetch_add(1, std::memory_order_acq_rel) == 0;
         if (!ready_inject_queue.enqueue(std::move(entry))) {
+            normal_inject_outstanding.fetch_sub(1, std::memory_order_acq_rel);
             injected_outstanding.fetch_sub(1, std::memory_order_acq_rel);
             detail::release_ready_entry(entry);
             return std::nullopt;
@@ -278,9 +280,10 @@ struct IOReadyQueue {
      * @return 实际拉取并转移到本地队列的任务数量
      */
     size_t drain_injected() {
-        const bool injected_pending = injected_outstanding.load(std::memory_order_acquire) != 0;
+        const bool remote_pending = injected_outstanding.load(std::memory_order_acquire) != 0;
+        const bool normal_pending = normal_inject_outstanding.load(std::memory_order_acquire) != 0;
         const bool resume_pending = has_pending_resume();
-        if (!injected_pending && !resume_pending) {
+        if (!remote_pending && !normal_pending && !resume_pending) {
             return 0;
         }
         if (ready_inject_buffer.empty()) {
@@ -299,11 +302,12 @@ struct IOReadyQueue {
             }
         }
         size_t count = 0;
-        if (injected_pending && normal_capacity > 0) {
+        if (normal_pending && normal_capacity > 0) {
             const size_t target =
                 std::min(normal_capacity, ready_inject_buffer.size());
             count = ready_inject_queue.try_dequeue_bulk(ready_inject_buffer.data(), target);
             if (count > 0) {
+                normal_inject_outstanding.fetch_sub(count, std::memory_order_acq_rel);
                 injected_outstanding.fetch_sub(count, std::memory_order_acq_rel);
             }
         }
@@ -352,6 +356,10 @@ struct IOReadyQueue {
 
     bool has_pending_injected() const {
         return injected_outstanding.load(std::memory_order_acquire) > 0;
+    }
+
+    bool has_pending_normal_injected() const noexcept {
+        return normal_inject_outstanding.load(std::memory_order_acquire) > 0;
     }
 
     bool has_pending_resume() const noexcept {
@@ -417,7 +425,8 @@ struct IOReadyQueue {
     detail::TaskResumeQueue ready_resume_queue;  ///< Waker 专用无分配跨线程恢复队列
     TaskState* ready_resume_local = nullptr;  ///< owner 已摘取、尚未搬入本地队列的恢复链
 
-    std::atomic<uint64_t> injected_outstanding{0};  ///< 尚未搬运到本地队列的注入任务数
+    std::atomic<uint64_t> injected_outstanding{0};  ///< 尚未搬运到本地队列的跨线程远端任务总数（含注入与恢复）
+    std::atomic<uint64_t> normal_inject_outstanding{0};  ///< 尚未搬运的 ready_inject_queue 普通注入任务数
     uint32_t consecutive_lifo_polls = 0;  ///< 连续命中 ready_lifo_slot 的次数
     uint32_t lifo_poll_limit = 8;  ///< 允许连续走 LIFO 的最大次数
     uint32_t polls_since_inject = 0;  ///< 距离上次检查 ready_inject_queue 已轮询的任务数
@@ -440,6 +449,7 @@ private:
         detail::TaskResumeQueue::release_all(ready_resume_local);
         ready_resume_local = nullptr;
         detail::TaskResumeQueue::release_all(ready_resume_queue.take_all());
+        normal_inject_outstanding.store(0, std::memory_order_release);
         injected_outstanding.store(0, std::memory_order_release);
     }
 };

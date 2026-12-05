@@ -6,6 +6,7 @@
 #ifndef GALAY_UTILS_COMMON_CONNECTION_POOL_AWAITABLE_HPP
 #define GALAY_UTILS_COMMON_CONNECTION_POOL_AWAITABLE_HPP
 
+#include <atomic>
 #include <concepts>
 #include <coroutine>
 #include <cstdint>
@@ -16,6 +17,14 @@
 
 namespace galay::utils::detail
 {
+
+/** @brief 连接池等待节点在挂起与跨线程唤醒之间的原子阶段。 */
+enum class PoolWaiterPhase : uint8_t
+{
+    kSuspending, ///< await_suspend 正在入队并复检槽位，尚未完成挂起发布。
+    kWaiting,    ///< await_suspend 已发布挂起状态，由唤醒方接管恢复或重连调度。
+    kAssigned,   ///< 连接池已向等待节点写入连接槽位或失败结果。
+};
 
 /** @brief 连接池等待体在公共状态机中的错误分类。 */
 enum class ConnectionPoolAwaitableErrorCode : uint8_t
@@ -117,17 +126,53 @@ public:
         m_connect_awaitable.reset();
         m_saved_handle_addr = handle.address();
         m_waiter = Traits::template make_waiter<Promise>(
+            m_pool,
             handle,
             this,
-            &ConnectionPoolAcquireAwaitable::reconnect_from_waiter<Promise>);
+            &ConnectionPoolAcquireAwaitable::start_reconnect_on_owner_scheduler<Promise>);
         if (!Traits::enqueue_waiter(m_pool, m_waiter)) {
+            m_waiter.reset();
+            m_saved_handle_addr = nullptr;
             m_state = State::kEnqueueFailed;
             return false;
         }
-        if (Traits::has_idle_connection(m_pool)) {
-            (void)Traits::wake_one_waiter(m_pool);
+        while (Traits::has_idle_connection(m_pool) &&
+               Traits::waiter_phase(*m_waiter).load(std::memory_order_acquire) ==
+                   PoolWaiterPhase::kSuspending) {
+            if (!Traits::wake_one_waiter(m_pool)) {
+                break;
+            }
         }
-        return true;
+
+        auto local_waiter = m_waiter;
+        auto expected = PoolWaiterPhase::kSuspending;
+        if (Traits::waiter_phase(*local_waiter).compare_exchange_strong(
+                expected,
+                PoolWaiterPhase::kWaiting,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return true;
+        }
+
+        Client* assigned = Traits::waiter_client(*local_waiter);
+        const bool needs_reconnect = Traits::waiter_needs_reconnect(*local_waiter);
+        if (assigned == nullptr) {
+            return false;
+        }
+        m_waiter.reset();
+        m_saved_handle_addr = nullptr;
+        m_client = assigned;
+        if (!needs_reconnect) {
+            m_state = State::kReady;
+            return false;
+        }
+        m_state = State::kCreating;
+        m_connect_awaitable.emplace(
+            *m_client, Traits::connect_config(m_pool));
+        if (m_connect_awaitable->await_ready()) {
+            return false;
+        }
+        return m_connect_awaitable->await_suspend(handle);
     }
 
     /**
@@ -201,18 +246,24 @@ private:
     };
 
     template <typename Promise>
-    static bool reconnect_from_waiter(void* raw_self, Client* recycled_client)
+    static void start_reconnect_on_owner_scheduler(Waiter& waiter)
     {
-        auto* self = static_cast<ConnectionPoolAcquireAwaitable*>(raw_self);
+        auto* self = static_cast<ConnectionPoolAcquireAwaitable*>(
+            Traits::waiter_awaitable(waiter));
+        Client* recycled_client = Traits::waiter_client(waiter);
+        if (self == nullptr || recycled_client == nullptr) {
+            Traits::wake_waiter(waiter);
+            return;
+        }
         auto handle = std::coroutine_handle<Promise>::from_address(self->m_saved_handle_addr);
         self->m_client = recycled_client;
         self->m_state = State::kCreating;
         self->m_connect_awaitable.emplace(
             *recycled_client, Traits::connect_config(self->m_pool));
-        if (self->m_connect_awaitable->await_ready()) {
-            return false;
+        if (self->m_connect_awaitable->await_ready() ||
+            !self->m_connect_awaitable->await_suspend(handle)) {
+            Traits::wake_waiter(waiter);
         }
-        return self->m_connect_awaitable->await_suspend(handle);
     }
 
     /**

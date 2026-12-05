@@ -22,6 +22,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <expected>
+#include <limits>
 #include <optional>
 #include <string>
 #include <sys/socket.h>
@@ -202,7 +203,7 @@ public:
                      m_config.host,
                      m_config.port,
                      m_config.backlog);
-        m_last_error.reset();
+        clear_last_error();
 
         auto runtime_started = m_runtime.start();
         if (!runtime_started.has_value()) {
@@ -304,10 +305,16 @@ public:
     /// @brief 获取最近一次异步运行错误；启动失败必须读取start()返回值
     /// @return 最近一次异步运行错误；无错误时为 std::nullopt
     std::optional<RpcError> last_error() const {
-        return m_last_error;
+        const uint32_t raw = m_last_error_code.load(std::memory_order_acquire);
+        if (raw == kNoErrorSentinel) {
+            return std::nullopt;
+        }
+        const auto code = static_cast<RpcErrorCode>(raw);
+        return RpcError(code, rpc_error_code_to_string(code));
     }
 
 private:
+    static constexpr uint32_t kNoErrorSentinel = std::numeric_limits<uint32_t>::max();
     static constexpr uint64_t kServiceHashOffset = 1469598103934665603ull;
     static constexpr uint64_t kServiceHashPrime = 1099511628211ull;
 
@@ -343,34 +350,37 @@ private:
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
             if (!accept_result) {
-                m_last_error = RpcError::from(accept_result.error());
+                const RpcError accept_err = RpcError::from(accept_result.error());
+                record_last_error(accept_err);
                 RPC_LOG_WARN("[stream-server] [accept] [fail]",
                              "error={}",
-                             m_last_error->message());
+                             accept_err.message());
                 continue;
             }
 
             auto* scheduler = m_runtime.get_next_io_scheduler();
             if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
-                m_last_error = RpcError(RpcErrorCode::kInternalError, "Failed to schedule stream connection handler");
+                record_last_error(RpcErrorCode::kInternalError);
                 RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "connection-handler");
                 AsyncTcpSocket socket(accept_result.value());
                 auto close_result = co_await socket.close();
                 if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
+                    const RpcError close_err = RpcError::from(close_result.error());
+                    record_last_error(close_err);
                     RPC_LOG_WARN("[stream-server] [close] [fail]",
                                  "error={}",
-                                 m_last_error->message());
+                                 close_err.message());
                 }
             }
         }
 
         auto close_result = co_await listener.close();
         if (!close_result) {
-            m_last_error = RpcError::from(close_result.error());
+            const RpcError close_err = RpcError::from(close_result.error());
+            record_last_error(close_err);
             RPC_LOG_WARN("[stream-server] [listener] [close-fail]",
                          "error={}",
-                         m_last_error->message());
+                         close_err.message());
         }
         co_return;
     }
@@ -379,26 +389,29 @@ private:
         AsyncTcpSocket socket(handle);
         auto non_block_result = socket.option().handle_non_block();
         if (!non_block_result) {
-            m_last_error = RpcError::from(non_block_result.error());
+            const RpcError nb_err = RpcError::from(non_block_result.error());
+            record_last_error(nb_err);
             RPC_LOG_ERROR("[stream-server] [socket] [client-nonblock-fail]",
                           "error={}",
-                          m_last_error->message());
+                          nb_err.message());
             auto close_result = co_await socket.close();
             if (!close_result) {
-                m_last_error = RpcError::from(close_result.error());
+                const RpcError close_err = RpcError::from(close_result.error());
+                record_last_error(close_err);
                 RPC_LOG_WARN("[stream-server] [close] [fail]",
                              "error={}",
-                             m_last_error->message());
+                             close_err.message());
             }
             co_return;
         }
         if (m_config.tcp_no_delay) {
             auto nodelay_result = socket.option().handle_tcp_no_delay();
             if (!nodelay_result) {
-                m_last_error = RpcError::from(nodelay_result.error());
+                const RpcError nd_err = RpcError::from(nodelay_result.error());
+                record_last_error(nd_err);
                 RPC_LOG_WARN("[stream-server] [socket] [nodelay-fail]",
                              "error={}",
-                             m_last_error->message());
+                             nd_err.message());
             }
         }
 
@@ -409,17 +422,19 @@ private:
             StreamMessage init_frame;
             auto recv_result = co_await reader.get_message(init_frame);
             if (!recv_result.has_value()) {
-                m_last_error = recv_result.error();
+                const RpcError& recv_err = recv_result.error();
+                record_last_error(recv_err);
                 RPC_LOG_WARN("[stream-server] [recv] [fail]",
                              "code={} error={}",
-                             static_cast<int>(m_last_error->code()),
-                             m_last_error->message());
+                             static_cast<int>(recv_err.code()),
+                             recv_err.message());
                 auto close_result = co_await socket.close();
                 if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
+                    const RpcError close_err = RpcError::from(close_result.error());
+                    record_last_error(close_err);
                     RPC_LOG_WARN("[stream-server] [close] [fail]",
                                  "error={}",
-                                 m_last_error->message());
+                                 close_err.message());
                 }
                 co_return;
             }
@@ -428,25 +443,26 @@ private:
             RpcStream stream(socket, ring_buffer, stream_id);
 
             if (init_frame.message_type() != RpcMessageType::STREAM_INIT) {
-                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
-                                        "Expected STREAM_INIT as first frame");
+                record_last_error(RpcErrorCode::kInvalidRequest);
                 RPC_LOG_WARN("[stream-server] [protocol] [invalid-first-frame]",
                              "stream_id={} type={}",
                              stream_id,
                              static_cast<int>(init_frame.message_type()));
                 auto cancel_result = co_await stream.send_cancel();
                 if (!cancel_result.has_value()) {
-                    m_last_error = cancel_result.error();
+                    const RpcError& cancel_err = cancel_result.error();
+                    record_last_error(cancel_err);
                     RPC_LOG_WARN("[stream-server] [cancel] [fail]",
                                  "stream_id={} error={}",
                                  stream_id,
-                                 m_last_error->message());
+                                 cancel_err.message());
                     auto close_result = co_await socket.close();
                     if (!close_result) {
-                        m_last_error = RpcError::from(close_result.error());
+                        const RpcError close_err = RpcError::from(close_result.error());
+                        record_last_error(close_err);
                         RPC_LOG_WARN("[stream-server] [close] [fail]",
                                      "error={}",
-                                     m_last_error->message());
+                                     close_err.message());
                     }
                     co_return;
                 }
@@ -455,25 +471,26 @@ private:
 
             StreamInitRequest init_req;
             if (!init_req.deserialize_body(init_frame.payload().data(), init_frame.payload().size())) {
-                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
-                                        "Failed to parse stream init body");
+                record_last_error(RpcErrorCode::kInvalidRequest);
                 RPC_LOG_WARN("[stream-server] [protocol] [parse-init-fail]",
                              "stream_id={} payload_size={}",
                              stream_id,
                              init_frame.payload().size());
                 auto cancel_result = co_await stream.send_cancel();
                 if (!cancel_result.has_value()) {
-                    m_last_error = cancel_result.error();
+                    const RpcError& cancel_err = cancel_result.error();
+                    record_last_error(cancel_err);
                     RPC_LOG_WARN("[stream-server] [cancel] [fail]",
                                  "stream_id={} error={}",
                                  stream_id,
-                                 m_last_error->message());
+                                 cancel_err.message());
                     auto close_result = co_await socket.close();
                     if (!close_result) {
-                        m_last_error = RpcError::from(close_result.error());
+                        const RpcError close_err = RpcError::from(close_result.error());
+                        record_last_error(close_err);
                         RPC_LOG_WARN("[stream-server] [close] [fail]",
                                      "error={}",
-                                     m_last_error->message());
+                                     close_err.message());
                     }
                     co_return;
                 }
@@ -482,7 +499,7 @@ private:
 
             auto handler_result = resolve_stream_handler(init_req);
             if (!handler_result.has_value()) {
-                m_last_error = RpcError(handler_result.error());
+                record_last_error(handler_result.error());
                 RPC_LOG_WARN("[stream-server] [route] [not-found]",
                              "stream_id={} service={} method={} code={}",
                              stream_id,
@@ -491,17 +508,19 @@ private:
                              static_cast<int>(handler_result.error()));
                 auto cancel_result = co_await stream.send_cancel();
                 if (!cancel_result.has_value()) {
-                    m_last_error = cancel_result.error();
+                    const RpcError& cancel_err = cancel_result.error();
+                    record_last_error(cancel_err);
                     RPC_LOG_WARN("[stream-server] [cancel] [fail]",
                                  "stream_id={} error={}",
                                  stream_id,
-                                 m_last_error->message());
+                                 cancel_err.message());
                     auto close_result = co_await socket.close();
                     if (!close_result) {
-                        m_last_error = RpcError::from(close_result.error());
+                        const RpcError close_err = RpcError::from(close_result.error());
+                        record_last_error(close_err);
                         RPC_LOG_WARN("[stream-server] [close] [fail]",
                                      "error={}",
-                                     m_last_error->message());
+                                     close_err.message());
                     }
                     co_return;
                 }
@@ -512,17 +531,19 @@ private:
 
             auto send_result = co_await stream.send_init_ack();
             if (!send_result.has_value()) {
-                m_last_error = send_result.error();
+                const RpcError& send_err = send_result.error();
+                record_last_error(send_err);
                 RPC_LOG_WARN("[stream-server] [send-init-ack] [fail]",
                              "stream_id={} error={}",
                              stream_id,
-                             m_last_error->message());
+                             send_err.message());
                 auto close_result = co_await socket.close();
                 if (!close_result) {
-                    m_last_error = RpcError::from(close_result.error());
+                    const RpcError close_err = RpcError::from(close_result.error());
+                    record_last_error(close_err);
                     RPC_LOG_WARN("[stream-server] [close] [fail]",
                                  "error={}",
-                                 m_last_error->message());
+                                 close_err.message());
                 }
                 co_return;
             }
@@ -533,22 +554,40 @@ private:
 
         auto close_result = co_await socket.close();
         if (!close_result) {
-            m_last_error = RpcError::from(close_result.error());
+            const RpcError close_err = RpcError::from(close_result.error());
+            record_last_error(close_err);
             RPC_LOG_WARN("[stream-server] [close] [fail]",
                          "error={}",
-                         m_last_error->message());
+                         close_err.message());
         }
         co_return;
     }
 
 private:
+    void clear_last_error() noexcept {
+        m_last_error_code.store(kNoErrorSentinel, std::memory_order_release);
+    }
+
+    void record_last_error(RpcErrorCode code) noexcept {
+        m_last_error_code.store(static_cast<uint32_t>(code), std::memory_order_release);
+    }
+
+    void record_last_error(const RpcError& error) noexcept {
+        record_last_error(error.code());
+    }
+
     void shutdown_listener() noexcept {
         if (m_listener_fd >= 0) {
             int rc = 0;
             do {
                 rc = ::shutdown(m_listener_fd, SHUT_RDWR);
             } while (rc < 0 && errno == EINTR);
-            (void)rc; // 允许已在停止流程中关闭或未连接的监听套接字忽略错误
+            if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+                RPC_LOG_DEBUG("[stream-server] [shutdown-listener] [fail]",
+                              "fd={} errno={}",
+                              m_listener_fd,
+                              errno);
+            }
             m_listener_fd = -1;
         }
     }
@@ -557,7 +596,7 @@ private:
     Runtime m_runtime;                      ///< 运行时
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
     int m_listener_fd = -1;                 ///< 监听套接字fd，用于stop()主动唤醒accept
-    std::optional<RpcError> m_last_error;   ///< 最后一次错误
+    std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最近一次错误码（原子无锁）
     std::atomic<bool> m_running{false};     ///< 运行标志
 };
 

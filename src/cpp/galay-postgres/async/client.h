@@ -137,8 +137,9 @@ public:
     QueryAwaitable ping();
 
     galay::kernel::Task<PostgresVoidResult> close();
-    [[nodiscard]] bool is_closed() const noexcept { return m_is_closed; }
+    [[nodiscard]] bool is_closed() const noexcept;
     [[nodiscard]] bool is_tls_active() const noexcept;
+    [[nodiscard]] bool is_tls_peer_closed() const noexcept;
     [[nodiscard]] char transaction_status() const noexcept { return m_transaction_status; }
     [[nodiscard]] const std::unordered_map<std::string, std::string>& server_parameters() const noexcept
     {
@@ -247,13 +248,21 @@ public:
     PostgresTransactionGuard& operator=(PostgresTransactionGuard&& other) noexcept
     {
         if (this != &other) {
+            if (m_active && m_client != nullptr) {
+                m_client->set_closed(true);
+            }
             m_client = std::exchange(other.m_client, nullptr);
             m_active = std::exchange(other.m_active, false);
         }
         return *this;
     }
 
-    ~PostgresTransactionGuard() = default;
+    ~PostgresTransactionGuard()
+    {
+        if (m_active && m_client != nullptr) {
+            m_client->set_closed(true);
+        }
+    }
 
     [[nodiscard]] bool is_active() const noexcept { return m_active; }
 
@@ -348,13 +357,17 @@ auto with_transaction(AsyncPostgresClient<Strategy>& client, Fn fn)
     auto body_res = co_await fn(client);
     if (!body_res) {
         auto rb = co_await client.rollback();
-        (void)rb; // 业务协程调度异常时尝试回滚，保留原始错误
+        if (!rb || !rb->has_value()) {
+            client.set_closed(true);
+        }
         co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "transaction callback task failed"));
     }
     if (!body_res->has_value()) {
         auto err = std::move(body_res->error());
         auto rb = co_await client.rollback();
-        (void)rb; // 回滚结果不覆盖原始业务/查询错误
+        if (!rb || !rb->has_value()) {
+            client.set_closed(true);
+        }
         co_return std::unexpected(std::move(err));
     }
 

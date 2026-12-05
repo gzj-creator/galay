@@ -317,12 +317,12 @@ public:
     /**
      * @brief 返回 sysfs 拓扑中 CPU 所属的在线节点；未找到 CPU 返回 no_such_device。
      */
-    [[nodiscard]] static std::expected<unsigned, std::error_code> node_of_cpu(unsigned cpu)
+    [[nodiscard]] static std::expected<unsigned, std::error_code>
+    node_of_cpu([[maybe_unused]] unsigned cpu)
     {
 #if defined(__linux__)
         return detail::NumaTopology{}.node_of_cpu(cpu);
 #else
-        (void)cpu;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -331,12 +331,11 @@ public:
      * @brief 读取在线节点的在线 CPU 列表；不按 affinity 过滤，无 CPU 的节点返回空集。
      */
     [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
-    cpus_of_node(unsigned node)
+    cpus_of_node([[maybe_unused]] unsigned node)
     {
 #if defined(__linux__)
         return detail::NumaTopology{}.cpus_of_node(node);
 #else
-        (void)node;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -346,7 +345,7 @@ public:
      *        physical_only=true 时每物理核仅保留首个可用同胞线程。
      */
     [[nodiscard]] static std::expected<std::vector<unsigned>, std::error_code>
-    usable_cpus_of_node(unsigned node, bool physical_only = false)
+    usable_cpus_of_node([[maybe_unused]] unsigned node, [[maybe_unused]] bool physical_only = false)
     {
 #if defined(__linux__)
         const auto node_cpus = cpus_of_node(node);
@@ -366,8 +365,6 @@ public:
         }
         return usable;
 #else
-        (void)node;
-        (void)physical_only;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -377,12 +374,11 @@ public:
      *        单路 UMA 主机或无节点亲和设备（sysfs 为 -1）返回 std::nullopt。
      */
     [[nodiscard]] static std::expected<std::optional<unsigned>, std::error_code>
-    node_of_netdev(std::string_view ifname)
+    node_of_netdev([[maybe_unused]] std::string_view ifname)
     {
 #if defined(__linux__)
         return detail::NumaTopology{}.node_of_netdev(ifname);
 #else
-        (void)ifname;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -391,12 +387,11 @@ public:
      * @brief 查询 PCI 设备地址（如 "0000:3b:00.0"）所属的 NUMA 节点；报告 -1 时返回 std::nullopt。
      */
     [[nodiscard]] static std::expected<std::optional<unsigned>, std::error_code>
-    node_of_pci(std::string_view pci_address)
+    node_of_pci([[maybe_unused]] std::string_view pci_address)
     {
 #if defined(__linux__)
         return detail::NumaTopology{}.node_of_pci(pci_address);
 #else
-        (void)pci_address;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }
@@ -405,13 +400,11 @@ public:
      * @brief 返回 sysfs 的正整数相对距离，无时间/字节单位。
      */
     [[nodiscard]] static std::expected<unsigned, std::error_code>
-    distance(unsigned from, unsigned to)
+    distance([[maybe_unused]] unsigned from, [[maybe_unused]] unsigned to)
     {
 #if defined(__linux__)
         return detail::NumaTopology{}.distance(from, to);
 #else
-        (void)from;
-        (void)to;
         return std::unexpected(std::make_error_code(std::errc::operation_not_supported));
 #endif
     }

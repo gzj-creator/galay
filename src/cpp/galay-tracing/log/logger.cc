@@ -52,12 +52,11 @@ std::vector<std::unique_ptr<DefaultLogWriterSnapshot>> g_defaultWriterSnapshots;
 }
 
 [[nodiscard]] Logger& built_in_default_logger() {
-    static Logger logger;
-    static const bool configured = [] {
-        logger.add_sink(std::make_shared<ConsoleSink>());
-        return true;
+    static Logger& logger = *[] {
+        static Logger instance;
+        instance.add_sink(std::make_shared<ConsoleSink>());
+        return &instance;
     }();
-    (void)configured;
     return logger;
 }
 

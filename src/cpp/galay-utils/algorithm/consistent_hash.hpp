@@ -402,8 +402,8 @@ public:
         const auto state = m_state.load(std::memory_order_acquire);
         std::vector<NodeConfig> result;
         result.reserve(state->nodes.size());
-        for (const auto& [id, node] : state->nodes) {
-            result.push_back(node->config);
+        for (const auto& entry : state->nodes) {
+            result.push_back(entry.second->config);
         }
         return result;
     }

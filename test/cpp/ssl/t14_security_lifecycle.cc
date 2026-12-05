@@ -178,6 +178,16 @@ void ktls_and_session_tickets_controls_work()
     assert(engine.init_memory_bio().has_value());
     assert(!engine.is_ktls_send_enabled());
     assert(!engine.is_ktls_recv_enabled());
+
+    galay::ssl::SslContext clientCtx(galay::ssl::SslMethod::TLS_Client);
+    galay::ssl::SslEngine clientEngine(&clientCtx);
+    assert(clientEngine.set_hostname("127.0.0.1").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_sni_hostname("127.0.0.1").has_value());
+    assert(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name) == nullptr);
+    assert(clientEngine.set_sni_hostname("api.example.com").has_value());
+    assert(std::string_view(SSL_get_servername(clientEngine.native(), TLSEXT_NAMETYPE_host_name)) ==
+           "api.example.com");
 }
 
 } // namespace

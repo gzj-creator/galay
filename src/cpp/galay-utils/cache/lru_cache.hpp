@@ -399,7 +399,6 @@ public:
             m_head = kNil;
             m_tail = kNil;
             m_size = 0;
-            m_tombstones = 0;
             std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
             m_expirations = {};
             return;
@@ -471,7 +470,6 @@ public:
 
 private:
     static constexpr size_type kNil = static_cast<size_type>(-1);
-    static constexpr size_type kTombstone = static_cast<size_type>(-2);
     static constexpr size_type kChunkShift = 6;
     static constexpr size_type kChunkSize = size_type{1} << kChunkShift;
     static constexpr size_type kChunkMask = kChunkSize - 1;
@@ -519,22 +517,47 @@ private:
     size_type hash_key(const Key& key) const {
         size_type h = m_hasher(key);
         if constexpr (sizeof(size_type) >= 8) {
-            h ^= h >> 32;
+            std::uint64_t z = static_cast<std::uint64_t>(h);
+            z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+            z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+            z ^= (z >> 31);
+            return static_cast<size_type>(z);
         } else {
-            h ^= h >> 16;
+            std::uint32_t z = static_cast<std::uint32_t>(h);
+            z ^= z >> 16;
+            z *= 0x85ebca6bU;
+            z ^= z >> 13;
+            z *= 0xc2b2ae35U;
+            z ^= z >> 16;
+            return static_cast<size_type>(z);
         }
-        return h;
+    }
+
+    static time_point add_ttl_saturating(time_point now, duration ttl) noexcept {
+        const duration now_rep = now.time_since_epoch();
+        const duration max_rep = time_point::max().time_since_epoch();
+        const duration min_rep = time_point::min().time_since_epoch();
+        if (ttl >= duration::zero()) {
+            if (now_rep >= duration::zero() && ttl > max_rep - now_rep) {
+                return time_point::max();
+            }
+            return now + ttl;
+        }
+        if (now_rep < duration::zero() && ttl < min_rep - now_rep) {
+            return time_point::min();
+        }
+        return now + ttl;
     }
 
     Expiration expiration_from_ttl(std::optional<duration> ttl) const {
         if (!ttl.has_value()) {
             return Expiration{std::nullopt, std::nullopt};
         }
-        return Expiration{Clock::now() + *ttl, ttl};
+        return Expiration{add_ttl_saturating(Clock::now(), *ttl), ttl};
     }
 
     Expiration expiration_from_ttl(duration ttl) const {
-        return Expiration{Clock::now() + ttl, ttl};
+        return Expiration{add_ttl_saturating(Clock::now(), ttl), ttl};
     }
 
     bool is_expired(const std::optional<time_point>& expiresAt) const {
@@ -619,11 +642,11 @@ private:
         }
         const auto limit = static_cast<size_type>(
             static_cast<double>(m_buckets.size()) * static_cast<double>(m_max_load_factor));
-        if (m_size + m_tombstones + 1 > std::max<size_type>(1, limit)) {
+        if (m_size + 1 > std::max<size_type>(1, limit)) {
             const auto needed = static_cast<size_type>(
                 std::ceil(static_cast<double>(m_size + 1) / static_cast<double>(m_max_load_factor)));
             const size_type target_cap = std::bit_ceil(std::max<size_type>(16, needed * 2));
-            rehash_buckets(std::max(m_buckets.size(), target_cap));
+            rehash_buckets(std::max(m_buckets.size() * 2, target_cap));
         }
     }
 
@@ -633,7 +656,6 @@ private:
         } else {
             m_buckets.assign(new_cap, IndexBucket{});
         }
-        m_tombstones = 0;
         const size_type mask = new_cap - 1;
         for (size_type cur = m_head; cur != kNil; cur = slot_at(cur).next) {
             const Slot& slot = slot_at(cur);
@@ -656,8 +678,7 @@ private:
             if (entry.slot_idx == kNil) {
                 return kNil;
             }
-            if (entry.slot_idx != kTombstone &&
-                entry.hash == h &&
+            if (entry.hash == h &&
                 m_equal(slot_at(entry.slot_idx).payload->key, key)) {
                 return b;
             }
@@ -674,11 +695,6 @@ private:
             auto& entry = m_buckets[b];
             if (entry.slot_idx == kNil) {
                 entry = IndexBucket{slot_idx, h};
-                return;
-            }
-            if (entry.slot_idx == kTombstone) {
-                entry = IndexBucket{slot_idx, h};
-                --m_tombstones;
                 return;
             }
         }
@@ -778,6 +794,23 @@ private:
         return ++m_nextVersion;
     }
 
+    void compact_expirations_if_needed() const {
+        const size_type threshold = std::max<size_type>(64, m_size * 4);
+        if (m_expirations.size() <= threshold) {
+            return;
+        }
+        std::vector<ExpireNode> active_nodes;
+        active_nodes.reserve(m_size);
+        for (size_type cur = m_head; cur != kNil; cur = slot_at(cur).next) {
+            const Slot& slot = slot_at(cur);
+            if (slot.payload.has_value() && slot.payload->expiresAt.has_value()) {
+                active_nodes.push_back(ExpireNode{*slot.payload->expiresAt, cur, slot.version});
+            }
+        }
+        m_expirations = std::priority_queue<ExpireNode, std::vector<ExpireNode>, ExpireCompare>(
+            ExpireCompare{}, std::move(active_nodes));
+    }
+
     void update_expiration(size_type slot_idx, const Expiration& expiration) const {
         Slot& slot = slot_at(slot_idx);
         slot.payload->expiresAt = expiration.expiresAt;
@@ -786,6 +819,7 @@ private:
 
         if (expiration.expiresAt.has_value()) {
             m_expirations.push(ExpireNode{*expiration.expiresAt, slot_idx, slot.version});
+            compact_expirations_if_needed();
         }
     }
 
@@ -797,14 +831,21 @@ private:
 
         const auto now = Clock::now();
         if (slot.payload->expiresAt.has_value()) {
-            const duration refreshInterval = *slot.payload->ttl / 4;
-            const time_point lastRefresh = *slot.payload->expiresAt - *slot.payload->ttl;
-            if (refreshInterval > duration::zero() && now - lastRefresh < refreshInterval) {
+            if (*slot.payload->expiresAt == time_point::max()) {
                 return;
+            }
+            const duration refreshInterval = *slot.payload->ttl / 4;
+            if (*slot.payload->ttl > duration::zero() &&
+                *slot.payload->expiresAt >= add_ttl_saturating(time_point::min(), *slot.payload->ttl)) {
+                const time_point lastRefresh = *slot.payload->expiresAt - *slot.payload->ttl;
+                if (refreshInterval > duration::zero() && now >= lastRefresh &&
+                    now - lastRefresh < refreshInterval) {
+                    return;
+                }
             }
         }
 
-        update_expiration(slot_idx, Expiration{now + *slot.payload->ttl, slot.payload->ttl});
+        update_expiration(slot_idx, Expiration{add_ttl_saturating(now, *slot.payload->ttl), slot.payload->ttl});
     }
 
     size_type purge_expired_impl() const {
@@ -879,25 +920,30 @@ private:
         unlink_slot(slot_idx);
         release_slot(slot_idx);
         --m_size;
+        compact_expirations_if_needed();
     }
 
     void erase_at_bucket(size_type bucket, EvictReason reason) const {
         const size_type slot_idx = m_buckets[bucket].slot_idx;
         const size_type mask = m_buckets.size() - 1;
-        const size_type next_bucket = (bucket + 1) & mask;
-        if (m_buckets[next_bucket].slot_idx == kNil) {
-            m_buckets[bucket] = IndexBucket{};
-        } else {
-            m_buckets[bucket].slot_idx = kTombstone;
-            m_buckets[bucket].hash = 0;
-            ++m_tombstones;
+        size_type empty = bucket;
+        for (size_type scan = (bucket + 1) & mask;
+             m_buckets[scan].slot_idx != kNil;
+             scan = (scan + 1) & mask) {
+            const size_type natural = m_buckets[scan].hash & mask;
+            if (((scan - natural) & mask) >= ((scan - empty) & mask)) {
+                m_buckets[empty] = m_buckets[scan];
+                empty = scan;
+            }
         }
+        m_buckets[empty] = IndexBucket{};
 
         notify_evict(slot_idx, reason);
         record_eviction(reason);
         unlink_slot(slot_idx);
         release_slot(slot_idx);
         --m_size;
+        compact_expirations_if_needed();
     }
 
     void notify_evict(size_type slot_idx, EvictReason reason) const {
@@ -931,7 +977,7 @@ private:
         }
     }
 
-    void record_eviction(EvictReason reason) const {
+    void record_eviction([[maybe_unused]] EvictReason reason) const {
         if constexpr (EnableStats) {
             switch (reason) {
             case EvictReason::Capacity:
@@ -947,8 +993,6 @@ private:
                 ++m_stats.clears;
                 break;
             }
-        } else {
-            (void)reason;
         }
     }
 
@@ -963,7 +1007,6 @@ private:
     mutable size_type m_head = kNil;
     mutable size_type m_tail = kNil;
     mutable size_type m_size = 0;
-    mutable size_type m_tombstones = 0;
     mutable std::uint64_t m_nextVersion = 0;
     [[no_unique_address]] Hash m_hasher{};
     [[no_unique_address]] KeyEqual m_equal{};
