@@ -1,69 +1,15 @@
 #include "http_server.h"
 #include "../common/http_headers.h"
-#include "../../common/mcp_log.h"
 
+#include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <algorithm>
-#include <string>
-#include <thread>
 #include <new>
+#include <string>
 
 namespace galay::mcp::v2 {
 
 namespace {
-
-class InFlightLease {
-public:
-    static InFlightLease try_acquire(std::atomic<std::size_t>& active,
-                                     std::size_t limit) noexcept
-    {
-        if (limit == 0) {
-            return InFlightLease{nullptr, true};
-        }
-        std::size_t current = active.load(std::memory_order_acquire);
-        while (current < limit) {
-            if (active.compare_exchange_weak(current, current + 1,
-                                             std::memory_order_acq_rel,
-                                             std::memory_order_acquire)) {
-                return InFlightLease{&active, true};
-            }
-        }
-        return InFlightLease{nullptr, false};
-    }
-
-    InFlightLease(InFlightLease&& other) noexcept
-        : m_active(std::exchange(other.m_active, nullptr))
-        , m_acquired(std::exchange(other.m_acquired, false))
-    {
-    }
-
-    ~InFlightLease()
-    {
-        release();
-    }
-
-    void release() noexcept
-    {
-        if (m_active != nullptr) {
-            m_active->fetch_sub(1, std::memory_order_release);
-            m_active = nullptr;
-        }
-    }
-
-    explicit operator bool() const noexcept { return m_acquired; }
-
-private:
-    InFlightLease(std::atomic<std::size_t>* active, bool acquired) noexcept
-        : m_active(active), m_acquired(acquired)
-    {
-    }
-    InFlightLease(const InFlightLease&) = delete;
-    InFlightLease& operator=(const InFlightLease&) = delete;
-
-    std::atomic<std::size_t>* m_active = nullptr;
-    bool m_acquired = false;
-};
 
 std::expected<json::Json, McpError> object_params(const ParsedRequest& request)
 {
@@ -91,8 +37,8 @@ std::expected<json::Json, McpError> request_arguments(const json::Json& object)
 }
 
 bool header_value_matches(std::string_view expected,
-                        std::string_view actual,
-                        std::string_view type)
+                          std::string_view actual,
+                          std::string_view type)
 {
     if (type != "integer") return expected == actual;
     int64_t expectedValue = 0;
@@ -110,10 +56,10 @@ bool header_value_matches(std::string_view expected,
            actualValue == expectedValue;
 }
 
-std::string prompt_result(std::string_view fields) {
+std::string prompt_result(std::string_view fields)
+{
     auto value = json::merge_objects(fields, {{"resultType", {"\"complete\""}}});
-    if (!value) return {};
-    return std::move(*value);
+    return value ? std::move(*value) : std::string{};
 }
 
 } // namespace
@@ -145,9 +91,9 @@ void McpHttpServer::set_production_policy(McpProductionPolicy policy)
 }
 
 void McpHttpServer::add_tool(std::string name,
-                            std::string description,
-                            std::string inputSchema,
-                            ToolHandler handler)
+                             std::string description,
+                             std::string inputSchema,
+                             ToolHandler handler)
 {
     ToolEntry entry;
     entry.tool.name = std::move(name);
@@ -158,10 +104,10 @@ void McpHttpServer::add_tool(std::string name,
 }
 
 void McpHttpServer::add_resource(std::string uri,
-                                std::string name,
-                                std::string description,
-                                std::string mimeType,
-                                ResourceReader reader)
+                                 std::string name,
+                                 std::string description,
+                                 std::string mimeType,
+                                 ResourceReader reader)
 {
     ResourceEntry entry;
     entry.resource.uri = std::move(uri);
@@ -173,9 +119,9 @@ void McpHttpServer::add_resource(std::string uri,
 }
 
 void McpHttpServer::add_prompt(std::string name,
-                              std::string description,
-                              std::vector<PromptArgument> arguments,
-                              PromptGetter getter)
+                               std::string description,
+                               std::vector<PromptArgument> arguments,
+                               PromptGetter getter)
 {
     PromptEntry entry;
     entry.prompt.name = std::move(name);
@@ -257,10 +203,8 @@ void McpHttpServer::wake_owner() noexcept
 
 bool McpHttpServer::process_commands()
 {
-    // Bound each pass so a busy producer cannot starve shutdown or release.
     std::size_t processed = 0;
     while (processed != 256) {
-        // Queued registrations go before the next notification publish.
         if (auto state = m_registrations.try_recv()) {
             ++processed;
             auto* subscription = state->get();
@@ -272,9 +216,6 @@ bool McpHttpServer::process_commands()
             continue;
         }
         if (!m_pendingNotification) {
-            // Take a notification only right after the registration queue
-            // reported empty, then loop back: the next check sees every
-            // registration queued before this notification.
             m_pendingNotification = m_commands.try_recv();
             if (!m_pendingNotification) break;
             continue;
@@ -315,7 +256,6 @@ void McpHttpServer::publish(CommandKind notification, const std::string& uri)
         auto message = make_subscription_notification(
             method, subscription->id, notification == CommandKind::Resource
                 ? std::optional<std::string_view>(uri) : std::nullopt);
-        // Preserve the bounded subscriber queue: overload drops this event.
         if (!subscription->events.try_send(std::move(message))) continue;
     }
 }
@@ -377,53 +317,47 @@ std::expected<void, McpError> McpHttpServer::validate_headers(
         return std::unexpected(McpError::protocol_error("MCP-Protocol-Version header mismatch"));
     }
     auto name = header_name(request, parsed);
-    if (!name) {
-        return std::unexpected(name.error());
+    if (!name) return std::unexpected(name.error());
+    if (name->empty()) return {};
+
+    auto params = object_params(parsed);
+    if (!params) return std::unexpected(params.error());
+    const char* key = parsed.request.method == Methods::RESOURCES_READ ? "uri" : "name";
+    auto bodyName = required(params.value(), key);
+    if (!bodyName || bodyName.value() != name.value()) {
+        return std::unexpected(McpError::protocol_error("Mcp-Name header mismatch"));
     }
-    if (!name->empty()) {
-        auto params = object_params(parsed);
-        if (!params) {
-            return std::unexpected(params.error());
-        }
-        const char* key = parsed.request.method == Methods::RESOURCES_READ ? "uri" : "name";
-        auto bodyName = required(params.value(), key);
-        if (!bodyName || bodyName.value() != name.value()) {
-            return std::unexpected(McpError::protocol_error("Mcp-Name header mismatch"));
-        }
-        if (parsed.request.method == Methods::TOOLS_CALL) {
-            auto arguments = request_arguments(params.value());
-            if (!arguments) return std::unexpected(arguments.error());
-            Tool tool;
-            auto it = m_tools.find(name.value());
-            if (it == m_tools.end()) return {};
-            tool = it->second.tool;
-            auto annotations = tool_header_annotations(tool);
-            if (!annotations) return std::unexpected(annotations.error());
-            const auto& header_pairs = request.header().header_pairs();
-            for (const auto& annotation : annotations.value()) {
-                auto bodyValue = argument_header_value(*arguments, annotation);
-                if (!bodyValue) return std::unexpected(bodyValue.error());
-                const std::string headerName = "Mcp-Param-" + annotation.name;
-                const bool hasHeader = header_pairs.has_key(headerName);
-                if (!bodyValue.value()) {
-                    if (hasHeader) {
-                        return std::unexpected(McpError::protocol_error(
-                            "unexpected " + headerName + " header"));
-                    }
-                    continue;
-                }
-                if (!hasHeader) {
-                    return std::unexpected(McpError::protocol_error(
-                        "missing " + headerName + " header"));
-                }
-                auto headerValue = decode_header_value(header_pairs.get_value(headerName));
-                if (!headerValue || !header_value_matches(*bodyValue.value(),
-                                                         headerValue.value(),
-                                                         annotation.type)) {
-                    return std::unexpected(McpError::protocol_error(
-                        headerName + " header mismatch"));
-                }
+    if (parsed.request.method != Methods::TOOLS_CALL) return {};
+
+    auto arguments = request_arguments(params.value());
+    if (!arguments) return std::unexpected(arguments.error());
+    auto it = m_tools.find(name.value());
+    if (it == m_tools.end()) return {};
+    auto annotations = tool_header_annotations(it->second.tool);
+    if (!annotations) return std::unexpected(annotations.error());
+
+    for (const auto& annotation : annotations.value()) {
+        auto bodyValue = argument_header_value(*arguments, annotation);
+        if (!bodyValue) return std::unexpected(bodyValue.error());
+        const std::string headerName = "Mcp-Param-" + annotation.name;
+        const bool hasHeader = headers.has_key(headerName);
+        if (!bodyValue.value()) {
+            if (hasHeader) {
+                return std::unexpected(McpError::protocol_error(
+                    "unexpected " + headerName + " header"));
             }
+            continue;
+        }
+        if (!hasHeader) {
+            return std::unexpected(McpError::protocol_error(
+                "missing " + headerName + " header"));
+        }
+        auto headerValue = decode_header_value(headers.get_value(headerName));
+        if (!headerValue || !header_value_matches(*bodyValue.value(),
+                                                  headerValue.value(),
+                                                  annotation.type)) {
+            return std::unexpected(McpError::protocol_error(
+                headerName + " header mismatch"));
         }
     }
     return {};
@@ -437,9 +371,8 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
             parsed.request.id, parsed.request.meta.protocolVersion, {MCP_VERSION})};
     }
     auto params = object_params(parsed);
-    if (!params) {
-        co_return error(parsed.request.id, params.error());
-    }
+    if (!params) co_return error(parsed.request.id, params.error());
+
     const RequestId& id = parsed.request.id;
     const json::Json object = params.value();
 
@@ -474,48 +407,44 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
 
     if (parsed.request.method == Methods::TOOLS_CALL) {
         auto name = required(object, "name");
-        if (!name) { co_return error(id, name.error()); }
+        if (!name) co_return error(id, name.error());
         auto arguments = request_arguments(object);
-        if (!arguments) { co_return error(id, arguments.error()); }
-        ToolHandler handler;
+        if (!arguments) co_return error(id, arguments.error());
         auto it = m_tools.find(name.value());
         if (it == m_tools.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
-        handler = it->second.handler;
         std::expected<std::string, McpError> value;
-        auto call_status = co_await handler(arguments.value(), value);
-        if (!call_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        if (!(co_await it->second.handler(arguments.value(), value))) {
+            co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        }
         if (!value) co_return error(id, value.error());
         co_return HttpResult{200, make_result_response(id, ToolCallResult::text(value.value()).encode())};
     }
 
     if (parsed.request.method == Methods::RESOURCES_READ) {
         auto uri = required(object, "uri");
-        if (!uri) { co_return error(id, uri.error()); }
-        ResourceReader reader;
-        std::optional<std::string> mimeType;
+        if (!uri) co_return error(id, uri.error());
         auto it = m_resources.find(uri.value());
         if (it == m_resources.end()) co_return error(id, ErrorCodes::INVALID_PARAMS, "Resource not found", uri.value());
-        reader = it->second.reader;
-        mimeType = it->second.resource.mimeType;
         std::expected<std::string, McpError> value;
-        auto read_status = co_await reader(uri.value(), value);
-        if (!read_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        if (!(co_await it->second.reader(uri.value(), value))) {
+            co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        }
         if (!value) co_return error(id, value.error());
-        co_return HttpResult{200, make_result_response(id, ReadResourceResult::text(uri.value(), value.value(), mimeType).encode())};
+        co_return HttpResult{200, make_result_response(
+            id, ReadResourceResult::text(uri.value(), value.value(), it->second.resource.mimeType).encode())};
     }
 
     if (parsed.request.method == Methods::PROMPTS_GET) {
         auto name = required(object, "name");
-        if (!name) { co_return error(id, name.error()); }
+        if (!name) co_return error(id, name.error());
         auto arguments = request_arguments(object);
-        if (!arguments) { co_return error(id, arguments.error()); }
-        PromptGetter getter;
+        if (!arguments) co_return error(id, arguments.error());
         auto it = m_prompts.find(name.value());
         if (it == m_prompts.end()) co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value(), 404);
-        getter = it->second.getter;
         std::expected<std::string, McpError> value;
-        auto prompt_status = co_await getter(name.value(), arguments.value(), value);
-        if (!prompt_status) co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        if (!(co_await it->second.getter(name.value(), arguments.value(), value))) {
+            co_return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
+        }
         if (!value) co_return error(id, value.error());
         co_return HttpResult{200, make_result_response(id, prompt_result(value.value()))};
     }
@@ -523,44 +452,13 @@ galay::kernel::Task<McpHttpServer::HttpResult> McpHttpServer::dispatch(
     co_return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", parsed.request.method, 404);
 }
 
-bool McpHttpServer::valid_origin(http::HttpRequest& request) const
-{
-    const std::string origin = request.header().header_pairs().get_value("Origin");
-    if (origin.empty()) {
-        return true;
-    }
-    auto matches_local_origin = [](std::string_view value, std::string_view prefix) {
-        if (value == prefix) {
-            return true;
-        }
-        if (value.size() > prefix.size() + 1 &&
-            value.substr(0, prefix.size()) == prefix &&
-            value[prefix.size()] == ':') {
-            for (char c : value.substr(prefix.size() + 1)) {
-                if (c < '0' || c > '9') {
-                    return false;
-                }
-            }
-            return true;
-        }
-        return false;
-    };
-    return matches_local_origin(origin, "http://localhost") ||
-           matches_local_origin(origin, "http://127.0.0.1") ||
-           matches_local_origin(origin, "https://localhost") ||
-           matches_local_origin(origin, "https://127.0.0.1");
-}
-
 SubscriptionFilter McpHttpServer::accepted_filter(
     const SubscriptionFilter& requested) const
 {
     SubscriptionFilter accepted;
-    accepted.toolsListChanged =
-        requested.toolsListChanged && !m_tools.empty();
-    accepted.promptsListChanged =
-        requested.promptsListChanged && !m_prompts.empty();
-    accepted.resourcesListChanged =
-        requested.resourcesListChanged && !m_resources.empty();
+    accepted.toolsListChanged = requested.toolsListChanged && !m_tools.empty();
+    accepted.promptsListChanged = requested.promptsListChanged && !m_prompts.empty();
+    accepted.resourcesListChanged = requested.resourcesListChanged && !m_resources.empty();
     if (!m_resources.empty()) {
         for (const auto& uri : requested.resourceSubscriptions) {
             if (m_resources.contains(uri)) {
@@ -598,47 +496,40 @@ galay::kernel::Task<void> McpHttpServer::listen(
 {
     auto params = object_params(request);
     if (!params) {
-        auto sent = co_await send_response(conn, error(request.request.id, params.error()), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(request.request.id, params.error()), keep_alive),
+            "send_response");
         co_return;
     }
     auto requested = json::decode_member<SubscriptionFilter>(*params, "notifications")
         .transform_error([](const std::string& message) { return McpError::invalid_params(message); });
     if (!requested) {
-        auto sent = co_await send_response(conn, error(request.request.id, requested.error()), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(request.request.id, requested.error()), keep_alive),
+            "send_response");
         co_return;
     }
 
     auto operation = Operation::acquire(m_activeSubscriptions);
     if (!operation) co_return;
-    // The channel requires cache-line alignment, beyond the Task frame contract.
-    // Transfer aligned storage to the owner; the listener only borrows it.
     auto state = std::unique_ptr<Subscription>(new (std::nothrow) Subscription{
         request.request.id, accepted_filter(requested.value())});
     if (!state) {
-        auto sent = co_await send_response(conn, error(request.request.id,
-            McpError::overload("subscription allocation failed")), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(request.request.id,
+                McpError::overload("subscription allocation failed")), keep_alive),
+            "send_response");
         co_return;
     }
     auto* subscription = state.get();
     auto submitted = submit_registration(std::move(state));
     if (!submitted) {
-        auto sent = co_await send_response(conn, error(request.request.id, submitted.error()), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(request.request.id, submitted.error()), keep_alive),
+            "send_response");
         co_return;
     }
     const auto registered = co_await subscription->registered.wait();
-    // No timeout: the owner retains the node through registration and listening.
     if (!registered || !*registered) {
         subscription->finished.store(true, std::memory_order_release);
         wake_owner();
@@ -666,8 +557,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
         if (!sendAcknowledged || !sendAcknowledged.value()) break;
 
         while (true) {
-            auto event = co_await subscription->events.recv().timeout(
-                std::chrono::seconds(15));
+            auto event = co_await subscription->events.recv().timeout(std::chrono::seconds(15));
             if (!event) {
                 if (galay::kernel::IOError::contains(
                         event.error().code(), galay::kernel::kTimeout)) {
@@ -692,146 +582,100 @@ galay::kernel::Task<void> McpHttpServer::listen(
             if (!finalSent || !*finalSent) subscription->events.close();
         }
     } while (false);
-    // SSE stream advertised Connection: close; close socket before returning to HttpServer loop.
+
     auto closeResult = co_await conn.close();
     if (!closeResult) {
         MCP_LOG_DEBUG("[v2_http_server]", "SSE connection close failed error={}",
                       closeResult.error().message());
     }
-    // Last node access: the owner may reclaim it as soon as finished is visible.
-    // The operation lease keeps the server alive through wake_owner().
     subscription->finished.store(true, std::memory_order_release);
     wake_owner();
 }
 
 galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
-                                                      const HttpResult& result,
-                                                      bool keep_alive)
+                                                       const HttpResult& result,
+                                                       bool keep_alive)
 {
-    const std::string body = result.body;
-    const std::string_view reason = http::http_status_code_to_string_view(
-        static_cast<http::HttpStatusCode>(result.status));
-    const std::string_view reasonText = reason.empty() ? std::string_view("Error") : reason;
-    std::string wire;
-    wire.reserve(body.size() + 180);
-    wire += "HTTP/1.1 ";
-    wire += std::to_string(result.status);
-    wire.push_back(' ');
-    wire.append(reasonText.data(), reasonText.size());
-    wire += "\r\n";
-    wire += "Server: " + m_serverName + "/" + m_serverVersion + "\r\n";
-    wire += "Content-Type: application/json\r\nConnection: ";
-    wire += keep_alive ? "keep-alive" : "close";
-    wire += "\r\nContent-Length: ";
-    wire += std::to_string(body.size());
-    wire += "\r\n\r\n";
-    wire += body;
-    auto writer = conn.get_writer();
-    while (true) {
-        auto sent = co_await writer.send(std::move(wire));
-        if (!sent) {
-            MCP_LOG_DEBUG("[v2_http_server]", "response send failed error={}",
-                          sent.error().message());
-            auto close_res = co_await conn.close();
-            if (!close_res) {
-                MCP_LOG_DEBUG("[v2_http_server]", "socket close after send failure failed error={}",
-                              close_res.error().message());
-            }
-            break;
-        }
-        if (sent.value()) break;
-    }
-    co_return;
+    detail::log_task_status(
+        co_await detail::send_http_json(
+            conn, result.status, m_serverName, m_serverVersion, result.body, keep_alive),
+        "send_http_json");
 }
 
 galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
                                                  http::HttpRequest& request)
 {
-    const bool keep_alive = request.header().is_keep_alive() && !request.header().is_connection_close();
-    if (!valid_origin(request)) {
-        auto sent = co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
-                                         "Invalid Origin", std::nullopt, 403), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+    const bool keep_alive = detail::should_keep_alive(request);
+    if (request.body_str().size() > m_policy.transport.max_http_body_bytes) {
+        detail::log_task_status(
+            co_await send_response(conn, error(std::nullopt,
+                ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400), keep_alive),
+            "send_response");
         co_return;
     }
-    if (m_policy.http_auth.enabled()) {
-        const std::string auth_header = request.header().header_pairs().get_value("Authorization");
-        auto auth_result = m_policy.http_auth.validate(auth_header);
-        if (!auth_result) {
-            auto sent = co_await send_response(conn, error(std::nullopt, ErrorCodes::INVALID_REQUEST,
-                                             auth_result.error().message(), std::nullopt, 401), keep_alive);
-            if (!sent) {
-                MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-            }
-            co_return;
-        }
+    if (!detail::is_valid_local_origin(request)) {
+        detail::log_task_status(
+            co_await send_response(conn, error(std::nullopt,
+                ErrorCodes::INVALID_REQUEST, "Invalid Origin", std::nullopt, 403), keep_alive),
+            "send_response");
+        co_return;
     }
-    auto inFlight = InFlightLease::try_acquire(
+    if (auto auth = detail::validate_http_auth(m_policy.http_auth, request); !auth) {
+        detail::log_task_status(
+            co_await send_response(conn, error(std::nullopt,
+                ErrorCodes::INVALID_REQUEST, auth.error().message(), std::nullopt, 401), keep_alive),
+            "send_response");
+        co_return;
+    }
+    auto inFlight = detail::InFlightLease::try_acquire(
         m_inFlightRequests, m_policy.transport.max_in_flight_requests);
     if (!inFlight) {
-        auto sent = co_await send_response(conn, error(std::nullopt,
-            McpError::overload("Too many in-flight requests"), 503), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(std::nullopt,
+                McpError::overload("Too many in-flight requests"), 503), keep_alive),
+            "send_response");
         co_return;
     }
     auto parsed = parse_request(request.body_str());
     if (!parsed) {
-        auto sent = co_await send_response(conn, error(std::nullopt, parsed.error()), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, error(std::nullopt, parsed.error()), keep_alive),
+            "send_response");
         co_return;
     }
-    auto headerValidation = validate_headers(request, parsed.value());
-    if (!headerValidation) {
-        auto sent = co_await send_response(conn, error(parsed->request.id,
-                                         ErrorCodes::HEADER_MISMATCH,
-                                         "Header mismatch",
-                                         headerValidation.error().details(),
-                                         400), keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+    if (auto headerValidation = validate_headers(request, parsed.value()); !headerValidation) {
+        detail::log_task_status(
+            co_await send_response(conn, error(parsed->request.id,
+                ErrorCodes::HEADER_MISMATCH, "Header mismatch",
+                headerValidation.error().details(), 400), keep_alive),
+            "send_response");
         co_return;
     }
     if (parsed->request.meta.protocolVersion != MCP_VERSION) {
-        auto sent = co_await send_response(conn, HttpResult{
-            400, make_unsupported_protocol_version_response(
-                     parsed->request.id,
-                     parsed->request.meta.protocolVersion,
-                     {MCP_VERSION})}, keep_alive);
-        if (!sent) {
-            MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-        }
+        detail::log_task_status(
+            co_await send_response(conn, HttpResult{
+                400, make_unsupported_protocol_version_response(
+                         parsed->request.id,
+                         parsed->request.meta.protocolVersion,
+                         {MCP_VERSION})}, keep_alive),
+            "send_response");
         co_return;
     }
     if (parsed->request.method == Methods::SUBSCRIPTIONS_LISTEN) {
         inFlight.release();
-        auto listen_status = co_await listen(conn, parsed.value(), keep_alive);
-        if (!listen_status) {
-            MCP_LOG_WARN("[v2_http_server]", "listen task failed error={}",
-                         listen_status.error().message());
-        }
+        detail::log_task_status(
+            co_await listen(conn, parsed.value(), keep_alive),
+            "listen");
         co_return;
     }
     auto dispatched = co_await dispatch(parsed.value());
-    HttpResult result;
-    if (!dispatched) {
-        result = error(std::nullopt, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
-    } else {
-        result = std::move(dispatched.value());
-    }
+    HttpResult result = dispatched
+        ? std::move(dispatched.value())
+        : error(std::nullopt, ErrorCodes::INTERNAL_ERROR, "Internal error", std::nullopt, 500);
     if (result.body.size() > m_policy.transport.max_response_bytes) {
         result = error(std::nullopt, ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400);
     }
-    auto sent = co_await send_response(conn, result, keep_alive);
-    if (!sent) {
-        MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}", sent.error().message());
-    }
+    detail::log_task_status(co_await send_response(conn, result, keep_alive), "send_response");
 }
 
 void McpHttpServer::start()
@@ -843,36 +687,13 @@ void McpHttpServer::start()
         return;
     }
     http::HttpServerPolicy httpPolicy;
-    if (m_policy.transport.max_http_body_bytes > httpPolicy.request_limits.max_body_size) {
-        httpPolicy.request_limits.max_body_size = m_policy.transport.max_http_body_bytes;
-    }
-    if (m_policy.transport.max_response_bytes > httpPolicy.response_limits.max_response_size) {
-        httpPolicy.response_limits.max_response_size = m_policy.transport.max_response_bytes;
-    }
-    if (m_policy.transport.max_keep_alive_requests > 0) {
-        httpPolicy.keep_alive.max_requests_per_connection = m_policy.transport.max_keep_alive_requests;
-    }
-    if (m_policy.timeouts.request_timeout_enabled()) {
-        httpPolicy.timeouts.request_header_timeout = m_policy.timeouts.request_timeout;
-        httpPolicy.timeouts.request_body_timeout = m_policy.timeouts.request_timeout;
-        httpPolicy.timeouts.response_write_timeout = m_policy.timeouts.request_timeout;
-    }
+    detail::apply_http_server_policy(httpPolicy, m_policy, true);
     m_httpServer.set_policy(std::move(httpPolicy));
 
     http::HttpRouter router;
     auto* server = this;
     router.add_handler<http::HttpMethod::POST>("/mcp",
         [server](http::HttpConn& conn, http::HttpRequest request) -> galay::kernel::Task<void> {
-            const bool keep_alive = request.header().is_keep_alive() && !request.header().is_connection_close();
-            if (request.body_str().size() > server->m_policy.transport.max_http_body_bytes) {
-                auto sent = co_await server->send_response(conn, server->error(std::nullopt,
-                    ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400), keep_alive);
-                if (!sent) {
-                    MCP_LOG_WARN("[v2_http_server]", "send_response task failed error={}",
-                                 sent.error().message());
-                }
-                co_return;
-            }
             auto proc_status = co_await server->process(conn, request);
             if (!proc_status) {
                 MCP_LOG_ERROR("[v2_http_server]", "POST /mcp handler task failed error={}",
@@ -900,11 +721,10 @@ void McpHttpServer::start()
         }
     }
     m_running.store(false, std::memory_order_release);
-    // Close admission before waiting: no new operation can extend the drain.
-    // Previous counts are irrelevant; the closed bit excludes new borrowers.
-    (void)m_activeSubscriptions.fetch_or(kAdmissionClosed, std::memory_order_acq_rel);
-    (void)m_admission.fetch_or(kAdmissionClosed, std::memory_order_acq_rel);
-    auto active = m_admission.load(std::memory_order_acquire);
+    auto closed_subs =
+        m_activeSubscriptions.fetch_or(kAdmissionClosed, std::memory_order_acq_rel) | kAdmissionClosed;
+    auto active =
+        m_admission.fetch_or(kAdmissionClosed, std::memory_order_acq_rel) | kAdmissionClosed;
     while (active != kAdmissionClosed) {
         m_admission.wait(active, std::memory_order_acquire);
         active = m_admission.load(std::memory_order_acquire);
@@ -916,10 +736,12 @@ void McpHttpServer::start()
         reap_subscriptions();
         if (m_subscriptions != nullptr) m_wakeSequence.wait(sequence, std::memory_order_acquire);
     }
-    active = m_activeSubscriptions.load(std::memory_order_acquire);
-    while (active != kAdmissionClosed) {
-        m_activeSubscriptions.wait(active, std::memory_order_acquire);
-        active = m_activeSubscriptions.load(std::memory_order_acquire);
+    if (closed_subs != kAdmissionClosed) {
+        closed_subs = m_activeSubscriptions.load(std::memory_order_acquire);
+        while (closed_subs != kAdmissionClosed) {
+            m_activeSubscriptions.wait(closed_subs, std::memory_order_acquire);
+            closed_subs = m_activeSubscriptions.load(std::memory_order_acquire);
+        }
     }
     m_httpServer.stop();
     m_lifecycle.store(LifecycleState::kStopped, std::memory_order_release);

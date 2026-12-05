@@ -35,6 +35,18 @@ constexpr auto kDefaultBlockingKeepAlive = std::chrono::milliseconds(5000);
 constexpr uint64_t kIdleMask = 0xffffffffULL;
 constexpr uint64_t kClaimedOne = 1ULL << 32;
 
+struct ActiveSubmitGuard {
+    std::atomic<size_t>& counter;
+    explicit ActiveSubmitGuard(std::atomic<size_t>& active) noexcept : counter(active)
+    {
+        counter.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~ActiveSubmitGuard()
+    {
+        counter.fetch_sub(1, std::memory_order_release);
+    }
+};
+
 #if defined(__unix__) || defined(__APPLE__)
 void destroy_thread_attr(pthread_attr_t& attr) noexcept
 {
@@ -79,7 +91,13 @@ bool futex_wait_optional_timeout(std::atomic<uint32_t>& word,
 }  // namespace
 
 BlockingExecutor::BlockingExecutor()
-    : BlockingExecutor(1, default_max_workers(), kDefaultBlockingKeepAlive)
+    : BlockingExecutor(
+          1,
+          [] {
+              const size_t hw = std::thread::hardware_concurrency();
+              return hw > 0 ? hw : size_t{4};
+          }(),
+          kDefaultBlockingKeepAlive)
 {
 }
 
@@ -109,54 +127,27 @@ void BlockingExecutor::stop() noexcept
         std::this_thread::yield();
     }
 
-    state.wake_seq.fetch_add(1, std::memory_order_seq_cst);
-#if defined(__linux__)
-    futex_wake(state.wake_seq, INT_MAX);
-#else
-    const size_t current_threads = state.live_threads.load(std::memory_order_acquire);
-    if (current_threads > 0) {
-        state.wake_sem.release(static_cast<std::ptrdiff_t>(current_threads));
-    }
-#endif
-
     size_t remaining = state.live_threads.load(std::memory_order_acquire);
     while (remaining != 0) {
-        state.wake_seq.fetch_add(1, std::memory_order_seq_cst);
-#if defined(__linux__)
-        futex_wake(state.wake_seq, INT_MAX);
-#else
-        state.wake_sem.release(static_cast<std::ptrdiff_t>(remaining));
-#endif
+        notify_parked_workers(state, remaining);
         state.live_threads.wait(remaining, std::memory_order_acquire);
         remaining = state.live_threads.load(std::memory_order_acquire);
     }
 
-    // 排空停机前入队但尚未被工作线程消费的尾留任务。
     BlockingTask leftover;
-    while (state.tasks.try_dequeue(leftover)) {
-        state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+    while (dequeue_task(state, leftover)) {
         leftover();
         leftover.reset();
     }
 }
 
-size_t BlockingExecutor::default_max_workers()
+void* BlockingExecutor::worker_thread_entry(void* arg) noexcept
 {
-    const size_t hardware = std::thread::hardware_concurrency();
-    return hardware > 0 ? hardware : 4;
-}
-
-void BlockingExecutor::run_worker_bootstrap(WorkerBootstrap* bootstrap) noexcept
-{
+    auto* bootstrap = static_cast<WorkerBootstrap*>(arg);
     std::shared_ptr<SharedState> state = std::move(bootstrap->state);
     BlockingTask initial_task = std::move(bootstrap->initial_task);
     delete bootstrap;
     worker_loop(*state, std::move(initial_task));
-}
-
-void* BlockingExecutor::worker_thread_entry(void* arg) noexcept
-{
-    run_worker_bootstrap(static_cast<WorkerBootstrap*>(arg));
     return nullptr;
 }
 
@@ -167,31 +158,24 @@ bool BlockingExecutor::spawn_worker(const std::shared_ptr<SharedState>& state,
         return false;
     }
 
+    auto* bootstrap = new (std::nothrow) WorkerBootstrap{state, BlockingTask{}};
+    if (bootstrap == nullptr) {
+        return false;
+    }
+    bootstrap->initial_task = std::move(initial_task);
     state->live_threads.fetch_add(1, std::memory_order_acq_rel);
 
 #if defined(__unix__) || defined(__APPLE__)
     pthread_attr_t attr;
-    if (::pthread_attr_init(&attr) != 0) {
-        finish_worker_thread(*state);
-        return false;
-    }
-    if (::pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) != 0) {
+    bool spawned = false;
+    if (::pthread_attr_init(&attr) == 0) {
+        if (::pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED) == 0) {
+            pthread_t tid{};
+            spawned = (::pthread_create(&tid, &attr, &BlockingExecutor::worker_thread_entry, bootstrap) == 0);
+        }
         destroy_thread_attr(attr);
-        finish_worker_thread(*state);
-        return false;
     }
-
-    auto* bootstrap = new (std::nothrow) WorkerBootstrap{state, std::move(initial_task)};
-    if (bootstrap == nullptr) {
-        destroy_thread_attr(attr);
-        finish_worker_thread(*state);
-        return false;
-    }
-
-    pthread_t tid{};
-    const int rc = ::pthread_create(&tid, &attr, &BlockingExecutor::worker_thread_entry, bootstrap);
-    destroy_thread_attr(attr);
-    if (rc != 0) {
+    if (!spawned) {
         initial_task = std::move(bootstrap->initial_task);
         delete bootstrap;
         finish_worker_thread(*state);
@@ -199,16 +183,18 @@ bool BlockingExecutor::spawn_worker(const std::shared_ptr<SharedState>& state,
     }
     return true;
 #else
-    auto* bootstrap = new (std::nothrow) WorkerBootstrap{state, std::move(initial_task)};
-    if (bootstrap == nullptr) {
-        finish_worker_thread(*state);
-        return false;
-    }
-    std::thread([bootstrap]() noexcept {
-        BlockingExecutor::run_worker_bootstrap(bootstrap);
-    }).detach();
+    std::thread(&BlockingExecutor::worker_thread_entry, bootstrap).detach();
     return true;
 #endif
+}
+
+bool BlockingExecutor::dequeue_task(SharedState& state, BlockingTask& task) noexcept
+{
+    if (!state.tasks.try_dequeue(task)) {
+        return false;
+    }
+    state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+    return true;
 }
 
 bool BlockingExecutor::try_claim_idle_worker(SharedState& state) noexcept
@@ -222,11 +208,6 @@ bool BlockingExecutor::try_claim_idle_worker(SharedState& state) noexcept
         }
     }
     return false;
-}
-
-void BlockingExecutor::park_add_idle(SharedState& state) noexcept
-{
-    state.park_state.fetch_add(1ULL, std::memory_order_seq_cst);
 }
 
 bool BlockingExecutor::unpark_worker(SharedState& state, bool prefer_claimed) noexcept
@@ -244,6 +225,29 @@ bool BlockingExecutor::unpark_worker(SharedState& state, bool prefer_claimed) no
     }
 }
 
+bool BlockingExecutor::try_retire_idle_worker(SharedState& state) noexcept
+{
+    size_t cur = state.worker_count.load(std::memory_order_acquire);
+    while (cur > state.min_workers) {
+        if (state.worker_count.compare_exchange_weak(
+                cur, cur - 1, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            if (state.pending_tasks.load(std::memory_order_seq_cst) > 0 &&
+                !state.stopping.load(std::memory_order_acquire)) {
+                size_t wc = state.worker_count.load(std::memory_order_acquire);
+                while (wc < state.max_workers) {
+                    if (state.worker_count.compare_exchange_weak(
+                            wc, wc + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        return false;
+                    }
+                }
+            }
+            finish_worker_thread(state);
+            return true;
+        }
+    }
+    return false;
+}
+
 std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask task)
 {
     if (!task) {
@@ -254,9 +258,8 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     }
 
     SharedState& state = *m_state;
-    state.active_submits.fetch_add(1, std::memory_order_acq_rel);
+    ActiveSubmitGuard submit_guard(state.active_submits);
     if (state.stopping.load(std::memory_order_acquire)) {
-        state.active_submits.fetch_sub(1, std::memory_order_release);
         return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kStopping));
     }
 
@@ -264,16 +267,15 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     state.pending_claims.fetch_add(1, std::memory_order_acq_rel);
     if (try_claim_idle_worker(state)) {
         state.pending_tasks.fetch_add(1, std::memory_order_seq_cst);
-        if (!state.tasks.enqueue(std::move(task))) {
+        const bool enqueued = state.tasks.enqueue(std::move(task));
+        if (!enqueued) {
             state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-            state.pending_claims.fetch_sub(1, std::memory_order_release);
-            state.active_submits.fetch_sub(1, std::memory_order_release);
-            notify_parked_worker(state);
-            return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
         }
         state.pending_claims.fetch_sub(1, std::memory_order_release);
-        state.active_submits.fetch_sub(1, std::memory_order_release);
-        notify_parked_worker(state);
+        notify_parked_workers(state, 1);
+        if (!enqueued) {
+            return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
+        }
         return {};
     }
     state.pending_claims.fetch_sub(1, std::memory_order_release);
@@ -281,19 +283,14 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     // 无可认领空闲线程时，在不超过 max_workers 的前提下原子扩容工作线程。
     size_t workers = state.worker_count.load(std::memory_order_acquire);
     while (workers < state.max_workers) {
-        if (state.worker_count.compare_exchange_weak(workers,
-                                                    workers + 1,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
+        if (state.worker_count.compare_exchange_weak(
+                workers, workers + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             if (spawn_worker(m_state, task)) {
-                state.active_submits.fetch_sub(1, std::memory_order_release);
                 return {};
             }
             state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
             if (state.worker_count.load(std::memory_order_acquire) == 0) {
-                state.active_submits.fetch_sub(1, std::memory_order_release);
-                return std::unexpected(
-                    BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
+                return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
             }
             break;
         }
@@ -303,14 +300,12 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     state.pending_tasks.fetch_add(1, std::memory_order_seq_cst);
     if (!state.tasks.enqueue(std::move(task))) {
         state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-        state.active_submits.fetch_sub(1, std::memory_order_release);
         return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
     }
     std::atomic_thread_fence(std::memory_order_seq_cst);
 
     if (try_claim_idle_worker(state)) {
-        state.active_submits.fetch_sub(1, std::memory_order_release);
-        notify_parked_worker(state);
+        notify_parked_workers(state, 1);
         return {};
     }
 
@@ -319,10 +314,8 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
     while (cur_workers == 0 &&
            state.pending_tasks.load(std::memory_order_acquire) > 0 &&
            !state.stopping.load(std::memory_order_acquire)) {
-        if (state.worker_count.compare_exchange_weak(cur_workers,
-                                                    1,
-                                                    std::memory_order_acq_rel,
-                                                    std::memory_order_acquire)) {
+        if (state.worker_count.compare_exchange_weak(
+                cur_workers, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             BlockingTask empty_task;
             if (!spawn_worker(m_state, empty_task)) {
                 state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -330,18 +323,19 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
             break;
         }
     }
-
-    state.active_submits.fetch_sub(1, std::memory_order_release);
     return {};
 }
 
-void BlockingExecutor::notify_parked_worker(SharedState& state) noexcept
+void BlockingExecutor::notify_parked_workers(SharedState& state, size_t count) noexcept
 {
+    if (count == 0) {
+        return;
+    }
     state.wake_seq.fetch_add(1, std::memory_order_seq_cst);
 #if defined(__linux__)
-    futex_wake(state.wake_seq, 1);
+    futex_wake(state.wake_seq, count == 1 ? 1 : INT_MAX);
 #else
-    state.wake_sem.release();
+    state.wake_sem.release(static_cast<std::ptrdiff_t>(count));
 #endif
 }
 
@@ -354,87 +348,58 @@ void BlockingExecutor::worker_loop(SharedState& state, BlockingTask initial_task
             task();
             task.reset();
         }
-
-        while (state.tasks.try_dequeue(task)) {
-            state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+        while (dequeue_task(state, task)) {
             task();
             task.reset();
         }
 
         const uint32_t observed_seq = state.wake_seq.load(std::memory_order_seq_cst);
-        park_add_idle(state);
+        state.park_state.fetch_add(1ULL, std::memory_order_seq_cst);
 
-        if (state.tasks.try_dequeue(task)) {
-            const bool was_claimed = unpark_worker(state, false);
-            state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-            if (was_claimed && (state.park_state.load(std::memory_order_acquire) & kIdleMask) != 0) {
-                notify_parked_worker(state);
+        if (dequeue_task(state, task)) {
+            if (unpark_worker(state, false) &&
+                (state.park_state.load(std::memory_order_acquire) & kIdleMask) != 0) {
+                notify_parked_workers(state, 1);
             }
             continue;
         }
 
-        if (state.stopping.load(std::memory_order_seq_cst)) {
-            const bool was_claimed = unpark_worker(state, true);
-            while (was_claimed && state.pending_claims.load(std::memory_order_acquire) != 0) {
-                std::this_thread::yield();
-            }
-            if (state.tasks.try_dequeue(task)) {
-                state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-                continue;
-            }
-            state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
-            finish_worker_thread(state);
-            return;
-        }
-
-        const bool can_time_out =
-            state.worker_count.load(std::memory_order_relaxed) > state.min_workers;
         bool woke_for_work = true;
-        bool skipped_wait_for_pending = false;
-        if (state.pending_tasks.load(std::memory_order_seq_cst) == 0 &&
-            !state.stopping.load(std::memory_order_acquire)) {
+        bool skipped_wait = false;
+        if (!state.stopping.load(std::memory_order_seq_cst)) {
+            if (state.pending_tasks.load(std::memory_order_seq_cst) == 0) {
+                const bool can_time_out =
+                    state.worker_count.load(std::memory_order_relaxed) > state.min_workers;
 #if defined(__linux__)
-            woke_for_work = futex_wait_optional_timeout(
-                state.wake_seq, observed_seq, state.keep_alive, can_time_out);
+                woke_for_work = futex_wait_optional_timeout(
+                    state.wake_seq, observed_seq, state.keep_alive, can_time_out);
 #else
-            if (can_time_out) {
-                woke_for_work = state.wake_sem.try_acquire_for(state.keep_alive);
-            } else {
-                state.wake_sem.acquire();
-            }
+                if (can_time_out) {
+                    woke_for_work = state.wake_sem.try_acquire_for(state.keep_alive);
+                } else {
+                    state.wake_sem.acquire();
+                }
 #endif
-        } else {
-            skipped_wait_for_pending = true;
+            } else {
+                skipped_wait = true;
+            }
         }
 
         const bool was_claimed = unpark_worker(state, woke_for_work);
-
-        if (state.tasks.try_dequeue(task)) {
-            state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-            continue;
-        }
-
-        // 若已被快速路径提交方认领，等待提交方完成无锁入队后消费该任务，不得提前退役或重入停靠。
-        while (was_claimed && !task) {
-            if (state.tasks.try_dequeue(task)) {
-                state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-                break;
-            }
-            if (state.pending_claims.load(std::memory_order_acquire) == 0) {
-                if (state.tasks.try_dequeue(task)) {
-                    state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
-                }
-                break;
-            }
+        while (!dequeue_task(state, task) &&
+               was_claimed &&
+               state.pending_claims.load(std::memory_order_acquire) != 0) {
             std::this_thread::yield();
+        }
+        if (!task && was_claimed && dequeue_task(state, task)) {
+            continue;
         }
         if (task) {
             continue;
         }
 
         if (state.stopping.load(std::memory_order_acquire)) {
-            if (state.tasks.try_dequeue(task)) {
-                state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+            if (dequeue_task(state, task)) {
                 continue;
             }
             state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
@@ -442,48 +407,20 @@ void BlockingExecutor::worker_loop(SharedState& state, BlockingTask initial_task
             return;
         }
 
-        if (skipped_wait_for_pending) {
+        if (skipped_wait) {
             std::this_thread::yield();
             continue;
         }
 
-        if (!woke_for_work && !was_claimed) {
-            size_t cur = state.worker_count.load(std::memory_order_acquire);
-            while (cur > state.min_workers) {
-                if (state.worker_count.compare_exchange_weak(cur,
-                                                            cur - 1,
-                                                            std::memory_order_seq_cst,
-                                                            std::memory_order_acquire)) {
-                    if (state.pending_tasks.load(std::memory_order_seq_cst) > 0 &&
-                        !state.stopping.load(std::memory_order_acquire)) {
-                        size_t wc = state.worker_count.load(std::memory_order_acquire);
-                        bool reentered = false;
-                        while (wc < state.max_workers) {
-                            if (state.worker_count.compare_exchange_weak(
-                                    wc,
-                                    wc + 1,
-                                    std::memory_order_acq_rel,
-                                    std::memory_order_acquire)) {
-                                reentered = true;
-                                break;
-                            }
-                        }
-                        if (reentered) {
-                            break;
-                        }
-                    }
-                    finish_worker_thread(state);
-                    return;
-                }
-            }
+        if (!woke_for_work && !was_claimed && try_retire_idle_worker(state)) {
+            return;
         }
     }
 }
 
 void BlockingExecutor::finish_worker_thread(SharedState& state) noexcept
 {
-    const size_t remaining = state.live_threads.fetch_sub(1, std::memory_order_acq_rel) - 1;
-    if (remaining == 0) {
+    if (state.live_threads.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         state.live_threads.notify_all();
     }
 }

@@ -2497,6 +2497,27 @@ private:
         return true;
     }
 
+    static bool are_decoded_request_headers_valid(
+        const std::vector<Http2HeaderField>& fields) noexcept {
+        bool seen_regular = false;
+        for (const auto& field : fields) {
+            if (!field.name.empty() && field.name.front() == ':') {
+                if (seen_regular ||
+                    (field.name != ":method" && field.name != ":scheme" &&
+                     field.name != ":path" && field.name != ":authority" &&
+                     field.name != ":protocol")) {
+                    return false;
+                }
+            } else {
+                seen_regular = true;
+                if (!is_valid_http2_regular_request_header(field.name, field.value)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
     void complete_decoded_headers(const Http2Stream::ptr& stream, bool end_stream) {
         const bool initial_headers = !stream->is_end_headers_received();
         stream->set_end_headers_received();
@@ -2508,6 +2529,13 @@ private:
                 events |= Http2StreamEvent::ResponseComplete;
             }
             mark_stream_active(stream, events);
+            return;
+        }
+
+        if (initial_headers && !are_decoded_request_headers_valid(stream->decoded_headers())) {
+            stream->on_rst_stream_sent();
+            stream->close_frame_queue();
+            enqueue_rst_stream_action(stream->stream_id(), Http2ErrorCode::kProtocolError);
             return;
         }
 
@@ -2657,6 +2685,12 @@ private:
                     reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
                 if (!fields) {
                     enqueue_goaway_action(fields.error());
+                    return true;
+                }
+
+                if (!m_conn.is_client() && !are_decoded_request_headers_valid(*fields)) {
+                    m_conn.set_last_peer_stream_id(stream_id);
+                    enqueue_rst_stream_action(stream_id, Http2ErrorCode::kProtocolError);
                     return true;
                 }
 

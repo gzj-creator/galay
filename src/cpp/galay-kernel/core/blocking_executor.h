@@ -3,11 +3,6 @@
  * @brief 无锁提交队列与 SBO 闭包的自适应阻塞任务线程池
  * @author galay-kernel
  * @version 2.0.0
- *
- * @details 提供按需伸缩的阻塞线程池：
- * - `BlockingTask` 采用 48B 栈上 SBO 内联移动闭包，消除每次 `spawn_blocking` 的 `std::function` 堆分配；
- * - 提交热路径采用无锁 `moodycamel::ConcurrentQueue<BlockingTask>`，仅在需要唤醒空闲线程或扩容时使用原子门控；
- * - 首次使用后保留至少 1 个常驻热线程（可由显式构造函数覆盖），消除低频间歇调用反复 `pthread_create` 的抖动。
  */
 
 #ifndef GALAY_KERNEL_BLOCKING_EXECUTOR_H
@@ -56,10 +51,7 @@ public:
         }};
 
         const auto index = static_cast<size_t>(m_code);
-        if (index < kMessages.size()) {
-            return kMessages[index];
-        }
-        return "unknown blocking executor error";
+        return index < kMessages.size() ? kMessages[index] : "unknown blocking executor error";
     }
 
 private:
@@ -95,10 +87,7 @@ public:
     BlockingTask(const BlockingTask&) = delete;
     BlockingTask& operator=(const BlockingTask&) = delete;
 
-    BlockingTask(BlockingTask&& other) noexcept
-    {
-        move_from(std::move(other));
-    }
+    BlockingTask(BlockingTask&& other) noexcept { move_from(std::move(other)); }
 
     BlockingTask& operator=(BlockingTask&& other) noexcept
     {
@@ -109,15 +98,9 @@ public:
         return *this;
     }
 
-    ~BlockingTask()
-    {
-        reset();
-    }
+    ~BlockingTask() { reset(); }
 
-    explicit operator bool() const noexcept
-    {
-        return m_ops != nullptr;
-    }
+    explicit operator bool() const noexcept { return m_ops != nullptr; }
 
     void operator()()
     {
@@ -187,12 +170,11 @@ private:
         m_ops = other.m_ops;
         if (other.m_heap != nullptr) {
             m_heap = std::exchange(other.m_heap, nullptr);
-            other.m_ops = nullptr;
         } else {
             m_heap = nullptr;
             other.m_ops->move_inline(m_inline, other.m_inline);
-            other.m_ops = nullptr;
         }
+        other.m_ops = nullptr;
     }
 
     alignas(std::max_align_t) std::byte m_inline[kInlineBytes];
@@ -232,7 +214,7 @@ private:
         alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> pending_tasks{0};
         alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> worker_count{0};
         std::atomic<size_t> live_threads{0};
-        // 低 32 位记录未认领停靠线程数，高 32 位记录已被提交方认领但尚未出停靠区的唤醒数。
+        // 低 32 位记录未认领停靠线程数，高 32 位记录已被认领但尚未出停靠区的唤醒数。
         std::atomic<uint64_t> park_state{0};
         std::atomic<size_t> pending_claims{0};
         std::atomic<size_t> active_submits{0};
@@ -249,16 +231,15 @@ private:
         BlockingTask initial_task;
     };
 
-    static void run_worker_bootstrap(WorkerBootstrap* bootstrap) noexcept;
     static void* worker_thread_entry(void* arg) noexcept;
     static bool spawn_worker(const std::shared_ptr<SharedState>& state, BlockingTask& initial_task) noexcept;
     static void worker_loop(SharedState& state, BlockingTask initial_task);
-    static void notify_parked_worker(SharedState& state) noexcept;
+    static bool dequeue_task(SharedState& state, BlockingTask& task) noexcept;
+    static void notify_parked_workers(SharedState& state, size_t count) noexcept;
     static void finish_worker_thread(SharedState& state) noexcept;
     static bool try_claim_idle_worker(SharedState& state) noexcept;
-    static void park_add_idle(SharedState& state) noexcept;
     static bool unpark_worker(SharedState& state, bool prefer_claimed) noexcept;
-    static size_t default_max_workers();
+    static bool try_retire_idle_worker(SharedState& state) noexcept;
 
     std::shared_ptr<SharedState> m_state;
 };

@@ -45,6 +45,9 @@
 #if __has_include(<galay/cpp/galay-arp/protocol/arp.h>)
 #include <galay/cpp/galay-arp/protocol/arp.h>
 #endif
+#if __has_include(<galay/cpp/galay-net/common/binary.h>)
+#include <galay/cpp/galay-net/common/binary.h>
+#endif
 #if __has_include(<galay/cpp/galay-net/protocol/ethernet.h>)
 #include <galay/cpp/galay-net/protocol/ethernet.h>
 #endif

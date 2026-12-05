@@ -752,6 +752,97 @@ void test_heartbeat_fragmented_message_and_concurrent_writes()
     }
 }
 
+void test_writer_lock_handoff_no_message_drop()
+{
+    int fds[2]{-1, -1};
+    check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair for lock handoff failed");
+
+    std::vector<std::string> received;
+    std::thread reader_thread([peer_fd = fds[1], &received]() {
+        std::string pending;
+        for (int i = 0; i < 3; ++i) {
+            WsFrame f;
+            if (!read_unmasked_frame(peer_fd, pending, f)) {
+                return;
+            }
+            received.push_back(std::move(f.payload));
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    check(runtime.start().has_value(), "lock handoff runtime start failed");
+
+    auto join = runtime.spawn_io([](galay::kernel::Runtime* rt, int fd) -> galay::kernel::Task<bool> {
+        AsyncTcpSocket sock(::GHandle{.fd = fd});
+        if (!sock.option().handle_non_block()) {
+            auto closed = co_await sock.close();
+            if (!closed) {
+                std::cerr << "[T7] handoff close failed: " << closed.error().message() << "\n";
+            }
+            co_return false;
+        }
+        auto write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+        WsWriter writer(WsWriterSetting::by_server(), sock, write_mutex);
+
+        // Hold write_mutex manually as A, queue B (deferred), then unlock A (handing lock to B before B runs)
+        // and immediately call writer.send_text("msg-C") BEFORE B resumes on the scheduler!
+        auto lock_a = co_await write_mutex->lock();
+        check(lock_a.has_value(), "manual lock_a failed");
+
+        galay::kernel::AsyncWaiter<void> b_queued;
+        galay::kernel::AsyncWaiter<bool> b_done;
+        auto* sched = rt->get_io_scheduler(0);
+        check(sched != nullptr, "handoff scheduler missing");
+        check(galay::kernel::schedule_task(
+                  sched,
+                  [](WsWriter* w,
+                     galay::kernel::AsyncWaiter<void>* queued,
+                     galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
+                      auto b_op = w->send_text("msg-B");
+                      check(queued->notify(), "b_queued notify failed");
+                      auto r = co_await std::move(b_op);
+                      check(done->notify(r.has_value() && *r), "b_done notify failed");
+                      co_return;
+                  }(&writer, &b_queued, &b_done)),
+              "schedule B failed");
+
+        auto waited_b = co_await b_queued.wait();
+        check(waited_b.has_value(), "b_queued wait failed");
+
+        // Unlock A: ownership transfers atomically to queued B (which has not resumed yet!),
+        // then C calls writer.send_text("msg-C") synchronously in the exact handoff window!
+        write_mutex->unlock();
+        auto c_op = writer.send_text("msg-C");
+        auto c_res = co_await std::move(c_op);
+        auto b_res = co_await b_done.wait();
+        auto a_tail = co_await writer.send_text("msg-tail");
+        auto closed = co_await sock.close();
+        co_return closed.has_value() &&
+                  b_res.has_value() && *b_res &&
+                  c_res.has_value() && *c_res &&
+                  a_tail.has_value() && *a_tail;
+    }(&runtime, fds[0]));
+
+    bool ok = false;
+    if (join) {
+        auto joined = join->join();
+        ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    reader_thread.join();
+    ::close(fds[1]);
+
+    check(ok, "writer lock handoff coroutines failed");
+    check(received.size() == 3 &&
+              received[0] == "msg-B" &&
+              received[1] == "msg-C" &&
+              received[2] == "msg-tail",
+          "writer lock handoff dropped or reordered frames");
+}
+
 } // namespace
 
 int main()
@@ -764,6 +855,7 @@ int main()
     test_unaligned_mask_round_trip();
     test_heartbeat_ping_pong_and_timeout();
     test_heartbeat_fragmented_message_and_concurrent_writes();
+    test_writer_lock_handoff_no_message_drop();
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";
     return 0;

@@ -89,13 +89,35 @@ WorkerStaticCacheRegistry& thread_local_static_cache_registry() noexcept {
     return registry;
 }
 
+template <typename Map>
+void bounded_fifo_put(Map& map,
+                      std::deque<std::string>& order,
+                      size_t max_entries,
+                      std::string_view key,
+                      typename Map::mapped_type value)
+{
+    if (max_entries == 0) {
+        return;
+    }
+    if (auto it = map.find(key); it != map.end()) {
+        it->second = std::move(value);
+        return;
+    }
+    while (map.size() >= max_entries && !order.empty()) {
+        map.erase(order.front());
+        order.pop_front();
+    }
+    auto [inserted_it, inserted] = map.emplace(std::string(key), std::move(value));
+    if (inserted) {
+        order.push_back(inserted_it->first);
+    }
+}
+
 void record_negative_cache_path(WorkerStaticCacheBucket& bucket,
                                 std::string_view cache_path,
                                 size_t max_negative_entries) {
-    if (max_negative_entries == 0 || cache_path.empty() || cache_path.size() > 512) {
-        return;
-    }
-    if (bucket.negative_paths.contains(cache_path)) {
+    if (max_negative_entries == 0 || cache_path.empty() || cache_path.size() > 512 ||
+        bucket.negative_paths.contains(cache_path)) {
         return;
     }
     while (bucket.negative_paths.size() >= max_negative_entries && !bucket.negative_order.empty()) {
@@ -293,33 +315,12 @@ const H2StaticFileCache::Entry* H2StaticFileCache::find_or_load_entry(
         return bucket.transient_entry.get();
     }
 
-    if (!bucket.entries.contains(key)) {
-        while (bucket.entries.size() >= m_config.max_cached_entries && !bucket.entry_order.empty()) {
-            bucket.entries.erase(bucket.entry_order.front());
-            bucket.entry_order.pop_front();
-        }
-        auto [it, inserted] = bucket.entries.emplace(key, loaded_entry);
-        if (inserted) {
-            bucket.entry_order.push_back(it->first);
-        }
-    }
-
-    if (!bucket.request_path_cache.contains(cache_path)) {
-        const size_t max_alias_entries = m_config.max_cached_entries * 2;
-        while (bucket.request_path_cache.size() >= max_alias_entries &&
-               !bucket.request_path_order.empty()) {
-            bucket.request_path_cache.erase(bucket.request_path_order.front());
-            bucket.request_path_order.pop_front();
-        }
-        auto [alias_it, alias_inserted] =
-            bucket.request_path_cache.emplace(std::string(cache_path), loaded_entry);
-        if (alias_inserted) {
-            bucket.request_path_order.push_back(alias_it->first);
-        }
-    } else {
-        bucket.request_path_cache.insert_or_assign(std::string(cache_path), loaded_entry);
-    }
-
+    bounded_fifo_put(bucket.entries, bucket.entry_order, m_config.max_cached_entries, key, loaded_entry);
+    bounded_fifo_put(bucket.request_path_cache,
+                     bucket.request_path_order,
+                     m_config.max_cached_entries,
+                     cache_path,
+                     loaded_entry);
     return loaded_entry.get();
 }
 

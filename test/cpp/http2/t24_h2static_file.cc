@@ -188,6 +188,35 @@ Task<void> run_integration_client(uint16_t port)
         co_return;
     }
 
+    // Forbidden HTTP/2 connection-specific / non-trailers TE headers must be rejected with RST_STREAM
+    // on both literal (first send) and dynamic-table-indexed (second send) static-file requests.
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        auto bad_te = send_request(client, port, "GET", "/files/small.txt", {{"te", "gzip"}});
+        auto bad_te_done = co_await bad_te->wait_response_complete();
+        if (!bad_te_done ||
+            bad_te->is_end_headers_received() ||
+            bad_te->state() != Http2StreamState::Closed ||
+            !bad_te->response().headers.empty() ||
+            !bad_te->response().body.empty()) {
+            std::cerr << "[T89] forbidden te: gzip static request must be reset on attempt "
+                      << attempt << "\n";
+            g_done = true;
+            co_return;
+        }
+    }
+    auto bad_conn = send_request(
+        client, port, "GET", "/files/small.txt", {{"connection", "keep-alive"}});
+    auto bad_conn_done = co_await bad_conn->wait_response_complete();
+    if (!bad_conn_done ||
+        bad_conn->is_end_headers_received() ||
+        bad_conn->state() != Http2StreamState::Closed ||
+        !bad_conn->response().headers.empty() ||
+        !bad_conn->response().body.empty()) {
+        std::cerr << "[T89] forbidden connection header static request must be reset\n";
+        g_done = true;
+        co_return;
+    }
+
     co_await client.shutdown();
     g_ok = true;
     g_done = true;

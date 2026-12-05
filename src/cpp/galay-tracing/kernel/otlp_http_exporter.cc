@@ -549,41 +549,29 @@ private:
         co_return;
     }
 
-    template <typename HttpClientT = galay::http::HttpClient>
-    static galay::kernel::Task<std::expected<std::unique_ptr<HttpClientT>, std::string>>
-    connect_plain_client_with_timeout([[maybe_unused]] const std::string& endpoint,
-                                      const galay::http::HttpUrl& parsed,
+    static galay::kernel::Task<std::expected<std::unique_ptr<galay::http::HttpClient>, std::string>>
+    connect_plain_client_with_timeout(const galay::http::HttpUrl& parsed,
                                       std::chrono::milliseconds timeout) {
-        if constexpr (requires(HttpClientT& c) { c.connect(endpoint).timeout(timeout); }) {
-            auto fresh_client = std::make_unique<HttpClientT>(
-                galay::http::HttpClientBuilder().build());
-            auto connect_res = co_await fresh_client->connect(endpoint).timeout(timeout);
-            if (auto err = unwrap_void_expected_error(connect_res); err.has_value()) {
-                co_return std::unexpected(std::move(*err));
-            }
-            co_return fresh_client;
-        } else {
-            galay::async::AsyncTcpSocket sock(galay::kernel::IPType::IPV4);
-            if (sock.handle().fd < 0) {
-                co_return std::unexpected(
-                    std::string(galay::kernel::IOError(galay::kernel::kOpenFailed, errno).message()));
-            }
-            if (auto nb = sock.option().handle_non_block(); !nb) {
-                co_await close_tcp_socket_logged(sock, "plain-nonblock");
-                co_return std::unexpected(std::string(nb.error().message()));
-            }
-            if (auto nd = sock.option().handle_tcp_no_delay(); !nd) {
-                co_await close_tcp_socket_logged(sock, "plain-nodelay");
-                co_return std::unexpected(std::string(nd.error().message()));
-            }
-            galay::kernel::Host target(galay::kernel::IPType::IPV4, parsed.host, parsed.port);
-            auto conn_res = co_await sock.connect(target).timeout(timeout);
-            if (!conn_res) {
-                co_await close_tcp_socket_logged(sock, "plain-connect");
-                co_return std::unexpected(std::string(conn_res.error().message()));
-            }
-            co_return std::make_unique<HttpClientT>(std::move(sock));
+        galay::async::AsyncTcpSocket sock(galay::kernel::IPType::IPV4);
+        if (sock.handle().fd < 0) {
+            co_return std::unexpected(
+                std::string(galay::kernel::IOError(galay::kernel::kOpenFailed, errno).message()));
         }
+        if (auto nb = sock.option().handle_non_block(); !nb) {
+            co_await close_tcp_socket_logged(sock, "plain-nonblock");
+            co_return std::unexpected(std::string(nb.error().message()));
+        }
+        if (auto nd = sock.option().handle_tcp_no_delay(); !nd) {
+            co_await close_tcp_socket_logged(sock, "plain-nodelay");
+            co_return std::unexpected(std::string(nd.error().message()));
+        }
+        galay::kernel::Host target(galay::kernel::IPType::IPV4, parsed.host, parsed.port);
+        auto conn_res = co_await sock.connect(target).timeout(timeout);
+        if (!conn_res) {
+            co_await close_tcp_socket_logged(sock, "plain-connect");
+            co_return std::unexpected(std::string(conn_res.error().message()));
+        }
+        co_return std::make_unique<galay::http::HttpClient>(std::move(sock));
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -621,58 +609,46 @@ private:
         co_return;
     }
 
-    template <typename HttpsClientT = galay::http::HttpsClient>
     galay::kernel::Task<std::optional<std::string>>
-    connect_https_client_with_timeout(HttpsClientT& fresh_client,
+    connect_https_client_with_timeout(galay::http::HttpsClient& fresh_client,
                                       const std::string& endpoint,
                                       std::chrono::milliseconds timeout) {
-        if constexpr (requires { fresh_client.connect(endpoint).timeout(timeout); }) {
-            auto connect_res = co_await fresh_client.connect(endpoint).timeout(timeout);
-            co_return unwrap_void_expected_error(connect_res);
-        } else {
-            auto* scheduler = m_runtime ? m_runtime->get_io_scheduler(0) : nullptr;
-            auto cancel_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
-            auto done_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
-            auto timed_out = std::make_shared<std::atomic<bool>>(false);
-            const bool watchdog_scheduled = scheduler != nullptr &&
-                galay::kernel::schedule_task(
-                    scheduler,
-                    https_connect_watchdog(&fresh_client, cancel_waiter, done_waiter, timed_out, timeout));
-            auto connect_res = co_await fresh_client.connect(endpoint);
-            if (watchdog_scheduled) {
-                if (!cancel_waiter->notify()) {
-                    TRACING_LOG_DEBUG("[otlp_http]",
-                                      "https connect watchdog already completed before cancel");
-                }
-                if (auto wd_done = co_await done_waiter->wait(); !wd_done) {
-                    TRACING_LOG_DEBUG("[otlp_http]",
-                                      "https connect watchdog wait failed: {}",
-                                      wd_done.error().message());
-                }
+        auto* scheduler = m_runtime ? m_runtime->get_io_scheduler(0) : nullptr;
+        auto cancel_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
+        auto done_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
+        auto timed_out = std::make_shared<std::atomic<bool>>(false);
+        const bool watchdog_scheduled = scheduler != nullptr &&
+            galay::kernel::schedule_task(
+                scheduler,
+                https_connect_watchdog(&fresh_client, cancel_waiter, done_waiter, timed_out, timeout));
+        auto connect_res = co_await fresh_client.connect(endpoint);
+        if (watchdog_scheduled) {
+            if (!cancel_waiter->notify()) {
+                TRACING_LOG_DEBUG("[otlp_http]",
+                                  "https connect watchdog already completed before cancel");
             }
-            if (timed_out->load(std::memory_order_acquire)) {
-                co_return std::string(
-                    galay::kernel::IOError(galay::kernel::kTimeout, 0).message());
+            if (auto wd_done = co_await done_waiter->wait(); !wd_done) {
+                TRACING_LOG_DEBUG("[otlp_http]",
+                                  "https connect watchdog wait failed: {}",
+                                  wd_done.error().message());
             }
-            co_return unwrap_void_expected_error(connect_res);
         }
+        if (timed_out->load(std::memory_order_acquire)) {
+            co_return std::string(
+                galay::kernel::IOError(galay::kernel::kTimeout, 0).message());
+        }
+        co_return unwrap_void_expected_error(connect_res);
     }
 
-    template <typename HttpsClientT = galay::http::HttpsClient>
     static galay::kernel::Task<std::optional<std::string>>
-    handshake_https_client_with_timeout(HttpsClientT& fresh_client,
+    handshake_https_client_with_timeout(galay::http::HttpsClient& fresh_client,
                                         std::chrono::milliseconds timeout) {
-        if constexpr (requires { fresh_client.handshake().timeout(timeout); }) {
-            auto hs_res = co_await fresh_client.handshake().timeout(timeout);
-            co_return unwrap_void_expected_error(hs_res);
-        } else {
-            auto sock_res = fresh_client.socket();
-            if (!sock_res.has_value()) {
-                co_return sock_res.error().message();
-            }
-            auto hs_res = co_await sock_res->get().handshake().timeout(timeout);
-            co_return unwrap_void_expected_error(hs_res);
+        auto sock_res = fresh_client.socket();
+        if (!sock_res.has_value()) {
+            co_return sock_res.error().message();
         }
+        auto hs_res = co_await sock_res->get().handshake().timeout(timeout);
+        co_return unwrap_void_expected_error(hs_res);
     }
 #endif
 
@@ -707,6 +683,129 @@ private:
 #endif
         m_connected_origin.clear();
         co_return;
+    }
+
+    template <typename ClientPtrT, typename EnsureFn>
+    galay::kernel::Task<OtlpHttpResponse> post_with_persistent_retry(
+        ClientPtrT& client_slot,
+        EnsureFn&& ensure_connected,
+        const std::string& path,
+        std::string& request_body,
+        const std::string& content_type,
+        const std::map<std::string, std::string>& headers,
+        std::chrono::milliseconds timeout,
+        bool caller_requested_close,
+        const char* proto_label) {
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool reused_existing = (client_slot != nullptr);
+            if (!client_slot) {
+                auto ensure_res = co_await ensure_connected();
+                if (!ensure_res) {
+                    co_return OtlpHttpResponse{
+                        .status_code = 0,
+                        .error = std::string(ensure_res.error().message()),
+                    };
+                }
+                if (ensure_res.value().has_value()) {
+                    co_return OtlpHttpResponse{
+                        .status_code = 0,
+                        .error = std::move(*ensure_res.value()),
+                    };
+                }
+            }
+
+            auto session_result = client_slot->get_session();
+            if (!session_result) {
+                co_await close_persistent_client();
+                if (reused_existing && attempt == 0) {
+                    continue;
+                }
+                co_return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = std::string(session_result.error().message()),
+                };
+            }
+
+            std::string body_payload = (attempt == 0 && reused_existing)
+                ? request_body
+                : std::move(request_body);
+            auto result = co_await session_result.value()->post(
+                path, std::move(body_payload), content_type, headers)
+                .timeout(timeout);
+            if (!result || !result.value().has_value()) {
+                const bool timed_out = !result && is_http_timeout_error(result.error());
+                const std::string err_msg = !result
+                    ? std::string(result.error().message())
+                    : (std::string("incomplete OTLP ") + proto_label + " response");
+                co_await close_persistent_client();
+                if (reused_existing && attempt == 0 && !timed_out) {
+                    continue;
+                }
+                co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
+            }
+
+            bool should_close = false;
+            auto out = decode_http_response(
+                std::move(result.value().value()), caller_requested_close, should_close);
+            if (should_close) {
+                co_await close_persistent_client();
+            }
+            co_return out;
+        }
+        co_return OtlpHttpResponse{
+            .status_code = 0,
+            .error = std::string("OTLP ") + proto_label + " transport retry exhausted",
+        };
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    galay::kernel::Task<std::optional<std::string>> ensure_https_client_connected(
+        const std::string& endpoint,
+        const std::string& origin,
+        std::chrono::milliseconds timeout) {
+        auto builder = galay::http::HttpsClientBuilder().verify_peer(m_config.tls_verify_peer);
+        if (!m_config.tls_ca_path.empty()) {
+            builder.ca_path(m_config.tls_ca_path);
+        }
+        auto fresh_client = std::make_unique<galay::http::HttpsClient>(builder.build());
+        auto connect_task = co_await connect_https_client_with_timeout(
+            *fresh_client, endpoint, timeout);
+        if (!connect_task) {
+            co_return std::string(connect_task.error().message());
+        }
+        if (connect_task.value().has_value()) {
+            co_await close_http_client_logged(*fresh_client, "https-connect-fail");
+            co_return std::move(*connect_task.value());
+        }
+        auto handshake_task = co_await handshake_https_client_with_timeout(*fresh_client, timeout);
+        if (!handshake_task) {
+            co_await close_http_client_logged(*fresh_client, "https-handshake-task-fail");
+            co_return std::string(handshake_task.error().message());
+        }
+        if (handshake_task.value().has_value()) {
+            co_await close_http_client_logged(*fresh_client, "https-handshake-fail");
+            co_return std::move(*handshake_task.value());
+        }
+        m_https_client = std::move(fresh_client);
+        m_connected_origin = origin;
+        co_return std::nullopt;
+    }
+#endif
+
+    galay::kernel::Task<std::optional<std::string>> ensure_plain_client_connected(
+        const galay::http::HttpUrl& parsed,
+        const std::string& origin,
+        std::chrono::milliseconds timeout) {
+        auto connect_task = co_await connect_plain_client_with_timeout(parsed, timeout);
+        if (!connect_task) {
+            co_return std::string(connect_task.error().message());
+        }
+        if (!connect_task.value()) {
+            co_return std::move(connect_task.value().error());
+        }
+        m_client = std::move(*connect_task.value());
+        m_connected_origin = origin;
+        co_return std::nullopt;
     }
 
     static OtlpHttpResponse decode_http_response(
@@ -769,153 +868,47 @@ private:
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
         if (parsed->is_secure) {
-            for (int attempt = 0; attempt < 2; ++attempt) {
-                const bool reused_existing = (m_https_client != nullptr);
-                if (!m_https_client) {
-                    auto builder = galay::http::HttpsClientBuilder()
-                        .verify_peer(m_config.tls_verify_peer);
-                    if (!m_config.tls_ca_path.empty()) {
-                        builder.ca_path(m_config.tls_ca_path);
-                    }
-                    auto fresh_client = std::make_unique<galay::http::HttpsClient>(builder.build());
-                    auto connect_task = co_await connect_https_client_with_timeout(
-                        *fresh_client, endpoint, request.timeout);
-                    if (!connect_task) {
-                        co_return OtlpHttpResponse{
-                            .status_code = 0,
-                            .error = std::string(connect_task.error().message()),
-                        };
-                    }
-                    if (connect_task.value().has_value()) {
-                        co_await close_http_client_logged(*fresh_client, "https-connect-fail");
-                        co_return OtlpHttpResponse{
-                            .status_code = 0,
-                            .error = std::move(*connect_task.value()),
-                        };
-                    }
-                    auto handshake_task = co_await handshake_https_client_with_timeout(
-                        *fresh_client, request.timeout);
-                    if (!handshake_task) {
-                        co_await close_http_client_logged(*fresh_client, "https-handshake-task-fail");
-                        co_return OtlpHttpResponse{
-                            .status_code = 0,
-                            .error = std::string(handshake_task.error().message()),
-                        };
-                    }
-                    if (handshake_task.value().has_value()) {
-                        co_await close_http_client_logged(*fresh_client, "https-handshake-fail");
-                        co_return OtlpHttpResponse{
-                            .status_code = 0,
-                            .error = std::move(*handshake_task.value()),
-                        };
-                    }
-                    m_https_client = std::move(fresh_client);
-                    m_connected_origin = origin;
-                }
-
-                auto session_result = m_https_client->get_session();
-                if (!session_result) {
-                    co_await close_persistent_client();
-                    if (reused_existing && attempt == 0) {
-                        continue;
-                    }
-                    co_return OtlpHttpResponse{
-                        .status_code = 0,
-                        .error = std::string(session_result.error().message()),
-                    };
-                }
-
-                std::string body_payload = (attempt == 0 && reused_existing)
-                    ? request.body
-                    : std::move(request.body);
-                auto result = co_await session_result.value()->post(
-                    parsed->path, std::move(body_payload), content_type, headers)
-                    .timeout(request.timeout);
-                if (!result || !result.value().has_value()) {
-                    const bool timed_out = !result && is_http_timeout_error(result.error());
-                    const std::string err_msg = !result
-                        ? std::string(result.error().message())
-                        : std::string("incomplete OTLP HTTPS response");
-                    co_await close_persistent_client();
-                    if (reused_existing && attempt == 0 && !timed_out) {
-                        continue;
-                    }
-                    co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
-                }
-
-                bool should_close = false;
-                auto out = decode_http_response(
-                    std::move(result.value().value()), caller_requested_close, should_close);
-                if (should_close) {
-                    co_await close_persistent_client();
-                }
-                co_return out;
+            auto post_task = co_await post_with_persistent_retry(
+                m_https_client,
+                [this, &endpoint, &origin, timeout = request.timeout]() {
+                    return ensure_https_client_connected(endpoint, origin, timeout);
+                },
+                parsed->path,
+                request.body,
+                content_type,
+                headers,
+                request.timeout,
+                caller_requested_close,
+                "HTTPS");
+            if (!post_task) {
+                co_return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = std::string(post_task.error().message()),
+                };
             }
-            co_return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTPS transport retry exhausted"};
+            co_return std::move(post_task.value());
         }
 #endif
 
-        for (int attempt = 0; attempt < 2; ++attempt) {
-            const bool reused_existing = (m_client != nullptr);
-            if (!m_client) {
-                auto connect_task = co_await connect_plain_client_with_timeout(
-                    endpoint, *parsed, request.timeout);
-                if (!connect_task) {
-                    co_return OtlpHttpResponse{
-                        .status_code = 0,
-                        .error = std::string(connect_task.error().message()),
-                    };
-                }
-                if (!connect_task.value()) {
-                    co_return OtlpHttpResponse{
-                        .status_code = 0,
-                        .error = std::move(connect_task.value().error()),
-                    };
-                }
-                m_client = std::move(*connect_task.value());
-                m_connected_origin = origin;
-            }
-
-            auto session_result = m_client->get_session();
-            if (!session_result) {
-                co_await close_persistent_client();
-                if (reused_existing && attempt == 0) {
-                    continue;
-                }
-                co_return OtlpHttpResponse{
-                    .status_code = 0,
-                    .error = std::string(session_result.error().message()),
-                };
-            }
-
-            std::string body_payload = (attempt == 0 && reused_existing)
-                ? request.body
-                : std::move(request.body);
-            auto result = co_await session_result.value()->post(
-                parsed->path, std::move(body_payload), content_type, headers)
-                .timeout(request.timeout);
-            if (!result || !result.value().has_value()) {
-                const bool timed_out = !result && is_http_timeout_error(result.error());
-                const std::string err_msg = !result
-                    ? std::string(result.error().message())
-                    : std::string("incomplete OTLP HTTP response");
-                co_await close_persistent_client();
-                if (reused_existing && attempt == 0 && !timed_out) {
-                    continue;
-                }
-                co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
-            }
-
-            bool should_close = false;
-            auto out = decode_http_response(
-                std::move(result.value().value()), caller_requested_close, should_close);
-            if (should_close) {
-                co_await close_persistent_client();
-            }
-            co_return out;
+        auto post_task = co_await post_with_persistent_retry(
+            m_client,
+            [this, &parsed, &origin, timeout = request.timeout]() {
+                return ensure_plain_client_connected(*parsed, origin, timeout);
+            },
+            parsed->path,
+            request.body,
+            content_type,
+            headers,
+            request.timeout,
+            caller_requested_close,
+            "HTTP");
+        if (!post_task) {
+            co_return OtlpHttpResponse{
+                .status_code = 0,
+                .error = std::string(post_task.error().message()),
+            };
         }
-
-        co_return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport retry exhausted"};
+        co_return std::move(post_task.value());
     }
 
     GalayHttpOtlpTransportConfig m_config;

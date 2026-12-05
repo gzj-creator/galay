@@ -2,9 +2,44 @@
 #include "../base/postgres_log.h"
 
 #include <algorithm>
+#include <utility>
 
 namespace galay::postgres
 {
+
+namespace
+{
+
+bool try_claim_waiter(detail::PostgresPoolWaiter& waiter) noexcept
+{
+    bool expected = false;
+    return waiter.claimed.compare_exchange_strong(
+        expected, true, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void assign_and_wake_waiter(detail::PostgresPoolWaiter& waiter,
+                            AsyncPostgresClient<>* client,
+                            bool needs_reconnect = false) noexcept
+{
+    waiter.client.store(client, std::memory_order_release);
+    waiter.needs_reconnect.store(needs_reconnect, std::memory_order_release);
+    const auto prev = waiter.phase.exchange(
+        galay::utils::detail::PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
+    if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
+        waiter.waker.wake_up();
+    }
+}
+
+bool try_fail_waiter(const std::shared_ptr<detail::PostgresPoolWaiter>& waiter) noexcept
+{
+    if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+        return false;
+    }
+    assign_and_wake_waiter(*waiter, nullptr, false);
+    return true;
+}
+
+} // namespace
 
 PostgresPoolLease::PostgresPoolLease(PostgresConnectionPool* pool,
                                      AsyncPostgresClient<>* client) noexcept
@@ -87,26 +122,10 @@ PostgresConnectionPool::~PostgresConnectionPool()
 {
     std::shared_ptr<detail::PostgresPoolWaiter> waiter;
     while (m_waiters.try_dequeue(waiter)) {
-        if (waiter == nullptr) {
-            continue;
-        }
-        bool expected = false;
-        if (!waiter->claimed.compare_exchange_strong(expected,
-                                                     true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-            continue;
-        }
-        waiter->client.store(nullptr, std::memory_order_release);
-        waiter->needs_reconnect.store(false, std::memory_order_release);
-        const auto prev = waiter->phase.exchange(
-            galay::utils::detail::PoolWaiterPhase::kAssigned,
-            std::memory_order_acq_rel);
-        if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-            waiter->waker.wake_up();
+        if (try_fail_waiter(waiter)) {
+            POSTGRES_LOG_TRACE("[pool]", "Cancelled queued PostgreSQL waiter on pool destruction");
         }
     }
-
     AsyncPostgresClient<>* ignored = nullptr;
     while (m_idle_clients.try_dequeue(ignored)) {}
     while (m_disconnected_clients.try_dequeue(ignored)) {}
@@ -132,18 +151,14 @@ AsyncPostgresClient<>* PostgresConnectionPool::create_client()
 
     size_t count = m_total_connections.load(std::memory_order_acquire);
     while (count < m_max_connections) {
-        if (m_total_connections.compare_exchange_weak(count,
-                                                      count + 1,
-                                                      std::memory_order_acq_rel,
-                                                      std::memory_order_acquire)) {
+        if (m_total_connections.compare_exchange_weak(
+                count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             auto client = std::make_unique<AsyncPostgresClient<>>(m_scheduler, m_async_config);
             auto* pointer = client.get();
             for (size_t slot = 0; slot < m_max_connections; ++slot) {
                 AsyncPostgresClient<>* expected = nullptr;
-                if (m_slot_ptrs[slot].compare_exchange_strong(expected,
-                                                              pointer,
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
+                if (m_slot_ptrs[slot].compare_exchange_strong(
+                        expected, pointer, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     m_all_clients[slot] = std::move(client);
                     return pointer;
                 }
@@ -197,48 +212,29 @@ bool PostgresConnectionPool::wake_one_waiter()
     size_t requeue_attempts = 0;
     std::shared_ptr<detail::PostgresPoolWaiter> waiter;
     while (has_available_slot() && m_waiters.try_dequeue(waiter)) {
-        if (waiter == nullptr) {
+        if (waiter == nullptr || !try_claim_waiter(*waiter)) {
             continue;
         }
 
-        bool expected = false;
-        if (!waiter->claimed.compare_exchange_strong(expected,
-                                                     true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-            continue;
-        }
-
-        auto* client = try_acquire();
-        if (client != nullptr) {
-            waiter->client.store(client, std::memory_order_release);
-            waiter->needs_reconnect.store(false, std::memory_order_release);
-            const auto prev = waiter->phase.exchange(
-                galay::utils::detail::PoolWaiterPhase::kAssigned,
-                std::memory_order_acq_rel);
-            if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                waiter->waker.wake_up();
-            }
+        if (auto* client = try_acquire(); client != nullptr) {
+            assign_and_wake_waiter(*waiter, client, false);
             return true;
         }
 
         if (waiter->run_reconnect != nullptr &&
             waiter->schedule_reconnect != nullptr &&
             waiter->awaitable != nullptr) {
-            auto* recycled = create_client();
-            if (recycled != nullptr) {
+            if (auto* recycled = create_client(); recycled != nullptr) {
                 waiter->client.store(recycled, std::memory_order_release);
                 waiter->needs_reconnect.store(true, std::memory_order_release);
                 const auto prev = waiter->phase.exchange(
-                    galay::utils::detail::PoolWaiterPhase::kAssigned,
-                    std::memory_order_acq_rel);
-                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                    if (!waiter->schedule_reconnect(waiter->scheduler, waiter)) {
-                        waiter->client.store(nullptr, std::memory_order_release);
-                        waiter->needs_reconnect.store(false, std::memory_order_release);
-                        recycle_disconnected(recycled);
-                        waiter->waker.wake_up();
-                    }
+                    galay::utils::detail::PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
+                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting &&
+                    !waiter->schedule_reconnect(waiter->scheduler, waiter)) {
+                    waiter->client.store(nullptr, std::memory_order_release);
+                    waiter->needs_reconnect.store(false, std::memory_order_release);
+                    recycle_disconnected(recycled);
+                    waiter->waker.wake_up();
                 }
                 return true;
             }
@@ -247,27 +243,13 @@ bool PostgresConnectionPool::wake_one_waiter()
         waiter->claimed.store(false, std::memory_order_release);
         auto requeued_waiter = waiter;
         if (!enqueue_waiter(std::move(waiter))) {
-            bool fail_expected = false;
-            if (requeued_waiter != nullptr &&
-                requeued_waiter->claimed.compare_exchange_strong(
-                    fail_expected,
-                    true,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                requeued_waiter->client.store(nullptr, std::memory_order_release);
-                requeued_waiter->needs_reconnect.store(false, std::memory_order_release);
-                const auto prev = requeued_waiter->phase.exchange(
-                    galay::utils::detail::PoolWaiterPhase::kAssigned,
-                    std::memory_order_acq_rel);
-                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                    requeued_waiter->waker.wake_up();
-                }
+            if (try_fail_waiter(requeued_waiter)) {
+                POSTGRES_LOG_DEBUG("[pool]", "Failed PostgreSQL waiter after requeue failure");
             }
             return false;
         }
 
-        ++requeue_attempts;
-        if (!has_available_slot() || requeue_attempts >= kMaxRequeueAttempts) {
+        if (++requeue_attempts >= kMaxRequeueAttempts || !has_available_slot()) {
             return false;
         }
     }
@@ -278,25 +260,9 @@ bool PostgresConnectionPool::fail_one_waiter()
 {
     std::shared_ptr<detail::PostgresPoolWaiter> waiter;
     while (m_waiters.try_dequeue(waiter)) {
-        if (waiter == nullptr) {
-            continue;
+        if (try_fail_waiter(waiter)) {
+            return true;
         }
-        bool expected = false;
-        if (!waiter->claimed.compare_exchange_strong(expected,
-                                                     true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-            continue;
-        }
-        waiter->client.store(nullptr, std::memory_order_release);
-        waiter->needs_reconnect.store(false, std::memory_order_release);
-        const auto prev = waiter->phase.exchange(
-            galay::utils::detail::PoolWaiterPhase::kAssigned,
-            std::memory_order_acq_rel);
-        if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-            waiter->waker.wake_up();
-        }
-        return true;
     }
     return false;
 }
@@ -306,20 +272,18 @@ void PostgresConnectionPool::release(AsyncPostgresClient<>* client)
     if (client == nullptr) {
         return;
     }
-
-    if (client->is_closed() || client->transaction_status() != 'I') {
+    auto recycle_and_wake = [this, client](const char* msg) {
         recycle_disconnected(client);
         if (wake_one_waiter()) {
-            POSTGRES_LOG_TRACE("[pool]", "Assigned recycled PostgreSQL slot to queued waiter");
+            POSTGRES_LOG_TRACE("[pool]", "{}", msg);
         }
+    };
+    if (client->is_closed() || client->transaction_status() != 'I') {
+        recycle_and_wake("Assigned recycled PostgreSQL slot to queued waiter");
         return;
     }
-
     if (!m_idle_clients.enqueue(client)) {
-        recycle_disconnected(client);
-        if (wake_one_waiter()) {
-            POSTGRES_LOG_TRACE("[pool]", "Assigned fallback recycled PostgreSQL slot to queued waiter");
-        }
+        recycle_and_wake("Assigned fallback recycled PostgreSQL slot to queued waiter");
         return;
     }
     m_idle_connections.fetch_add(1, std::memory_order_acq_rel);

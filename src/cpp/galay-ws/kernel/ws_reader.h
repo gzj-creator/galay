@@ -540,75 +540,35 @@ public:
 };
 #endif
 
-struct WsFrameReadState {
+struct WsRingBufferReadBase {
     using ResultType = std::expected<bool, WsError>;
+    using RingBufferType =
+        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
-    WsFrameReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
-                     const WsReaderSetting& setting,
-                     WsFrame& frame,
-                     bool is_server)
+    WsRingBufferReadBase(RingBufferType& ring_buffer,
+                         const WsReaderSetting& setting,
+                         bool is_server)
         : m_ring_buffer(&ring_buffer)
         , m_setting(setting)
-        , m_frame(&frame)
         , m_is_server(is_server) {}
 
-private:
-    WsFrameReadState(const WsFrameReadState&) = delete;
-    WsFrameReadState& operator=(const WsFrameReadState&) = delete;
-public:
-    WsFrameReadState(WsFrameReadState&&) noexcept = default;
-    WsFrameReadState& operator=(WsFrameReadState&&) noexcept = default;
+    WsRingBufferReadBase(const WsRingBufferReadBase&) = delete;
+    WsRingBufferReadBase& operator=(const WsRingBufferReadBase&) = delete;
+    WsRingBufferReadBase(WsRingBufferReadBase&&) noexcept = default;
+    WsRingBufferReadBase& operator=(WsRingBufferReadBase&&) noexcept = default;
 
-    bool parse_from_buffer() {
-        auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
-        if (read_iovecs.empty()) {
-            return false;
-        }
-
-        auto parse_result = WsFrameParser::from_io_vec(
-            read_iovecs.data(),
-            read_iovecs.size(),
-            *m_frame,
-            m_is_server);
-        if (!parse_result.has_value()) {
-            WsError error = parse_result.error();
-                if (error.code() == kWsIncomplete) {
-                    const size_t buffered = m_ring_buffer->readable();
-                    if (m_total_received + buffered > m_setting.max_frame_size) {
-                        set_parse_error(WsError(kWsMessageTooLarge, "Frame size exceeds limit"));
-                        return true;
-                    }
-                    return false;
-                }
-            set_parse_error(std::move(error));
-            return true;
-        }
-
-        m_ring_buffer->consume(parse_result.value());
-        if (m_frame->header.payload_length > m_setting.max_frame_size) {
-            set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
-            return true;
-        }
-        return true;
-    }
-
-    bool prepare_recv_window() {
+    bool prepare_window_impl() {
         m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
-            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
-            return false;
-        }
-        return true;
+        return !m_write_iovecs.empty();
     }
 
-    bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
+    bool prepare_window_span_impl(char*& buffer, size_t& length) {
+        if (!prepare_window_impl()) {
             buffer = nullptr;
             length = 0;
             return false;
         }
         if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
-            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
             buffer = nullptr;
             length = 0;
             return false;
@@ -619,20 +579,6 @@ public:
 
     const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    void set_recv_error(const IOError& io_error) {
-        m_ws_error = WsError(io_error);
-    }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        m_ws_error = WsError(error);
-    }
-#endif
-
-    void on_peer_closed() {
-        m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer");
-    }
 
     void on_bytes_received(size_t recv_bytes) {
         m_total_received += recv_bytes;
@@ -651,24 +597,97 @@ public:
         m_recv_staged = false;
     }
 
-    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
-
     ResultType take_result() {
         if (m_ws_error.has_value()) {
-            return std::unexpected(std::move(*m_ws_error));
+            WsError err = std::move(*m_ws_error);
+            m_ws_error.reset();
+            return std::unexpected(std::move(err));
         }
         return true;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
+    RingBufferType* m_ring_buffer;
     WsReaderSetting m_setting;
-    WsFrame* m_frame;
     bool m_is_server;
     size_t m_total_received = 0;
     BorrowedIovecs<2> m_write_iovecs;
     std::vector<char> m_ssl_recv_scratch;
     bool m_recv_staged = false;
     std::optional<WsError> m_ws_error;
+};
+
+struct WsFrameReadState : WsRingBufferReadBase {
+    WsFrameReadState(RingBufferType& ring_buffer,
+                     const WsReaderSetting& setting,
+                     WsFrame& frame,
+                     bool is_server)
+        : WsRingBufferReadBase(ring_buffer, setting, is_server)
+        , m_frame(&frame) {}
+
+    WsFrameReadState(const WsFrameReadState&) = delete;
+    WsFrameReadState& operator=(const WsFrameReadState&) = delete;
+    WsFrameReadState(WsFrameReadState&&) noexcept = default;
+    WsFrameReadState& operator=(WsFrameReadState&&) noexcept = default;
+
+    bool parse_from_buffer() {
+        auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+        if (read_iovecs.empty()) {
+            return false;
+        }
+
+        auto parse_result = WsFrameParser::from_io_vec(
+            read_iovecs.data(),
+            read_iovecs.size(),
+            *m_frame,
+            m_is_server);
+        if (!parse_result.has_value()) {
+            WsError error = parse_result.error();
+            if (error.code() == kWsIncomplete) {
+                const size_t buffered = m_ring_buffer->readable();
+                if (m_total_received + buffered > m_setting.max_frame_size) {
+                    set_parse_error(WsError(kWsMessageTooLarge, "Frame size exceeds limit"));
+                    return true;
+                }
+                return false;
+            }
+            set_parse_error(std::move(error));
+            return true;
+        }
+
+        m_ring_buffer->consume(parse_result.value());
+        if (m_frame->header.payload_length > m_setting.max_frame_size) {
+            set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
+            return true;
+        }
+        return true;
+    }
+
+    bool prepare_recv_window() {
+        if (!prepare_window_impl()) {
+            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
+            return false;
+        }
+        return true;
+    }
+
+    bool prepare_recv_window(char*& buffer, size_t& length) {
+        if (!prepare_window_span_impl(buffer, length)) {
+            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
+            return false;
+        }
+        return true;
+    }
+
+    void set_recv_error(const IOError& io_error) { m_ws_error = WsError(io_error); }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    void set_ssl_recv_error(const galay::ssl::SslError& error) { m_ws_error = WsError(error); }
+#endif
+
+    void on_peer_closed() { m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer"); }
+    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
+
+    WsFrame* m_frame;
 };
 
 struct WsFragmentProgress {
@@ -683,10 +702,8 @@ struct WsFragmentProgress {
     }
 };
 
-struct WsMessageReadState {
-    using ResultType = std::expected<bool, WsError>;
-
-    WsMessageReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+struct WsMessageReadState : WsRingBufferReadBase {
+    WsMessageReadState(RingBufferType& ring_buffer,
                        const WsReaderSetting& setting,
                        std::string& message,
                        WsOpcode& opcode,
@@ -698,11 +715,9 @@ struct WsMessageReadState {
                        std::string* control_message = nullptr,
                        WsOpcode* control_opcode = nullptr,
                        bool* is_control_frame_out = nullptr)
-        : m_ring_buffer(&ring_buffer)
-        , m_setting(setting)
+        : WsRingBufferReadBase(ring_buffer, setting, is_server)
         , m_message(&message)
         , m_opcode(&opcode)
-        , m_is_server(is_server)
         , m_use_mask(use_mask)
         , m_control_frame_callback(std::move(control_frame_callback))
         , m_enable_fast_path(enable_fast_path)
@@ -722,18 +737,14 @@ struct WsMessageReadState {
         }
     }
 
-private:
     WsMessageReadState(const WsMessageReadState&) = delete;
     WsMessageReadState& operator=(const WsMessageReadState&) = delete;
-public:
+
     WsMessageReadState(WsMessageReadState&& other) noexcept
-        : m_ring_buffer(other.m_ring_buffer)
-        , m_setting(std::move(other.m_setting))
+        : WsRingBufferReadBase(std::move(static_cast<WsRingBufferReadBase&>(other)))
         , m_message(other.m_message)
         , m_opcode(other.m_opcode)
-        , m_is_server(other.m_is_server)
         , m_use_mask(other.m_use_mask)
-        , m_total_received(other.m_total_received)
         , m_first_frame(std::exchange(other.m_first_frame, true))
         , m_fast_path_frames(other.m_fast_path_frames)
         , m_control_frame_callback(std::move(other.m_control_frame_callback))
@@ -742,24 +753,18 @@ public:
         , m_control_message(std::exchange(other.m_control_message, nullptr))
         , m_control_opcode(std::exchange(other.m_control_opcode, nullptr))
         , m_is_control_frame_out(std::exchange(other.m_is_control_frame_out, nullptr))
-        , m_discard_fragments(other.m_discard_fragments)
-        , m_write_iovecs(std::move(other.m_write_iovecs))
-        , m_ssl_recv_scratch(std::move(other.m_ssl_recv_scratch))
-        , m_recv_staged(other.m_recv_staged)
-        , m_ws_error(std::move(other.m_ws_error)) {}
+        , m_discard_fragments(other.m_discard_fragments) {}
 
     WsMessageReadState& operator=(WsMessageReadState&& other) noexcept {
         if (this == &other) {
             return *this;
         }
         stash_fragment_progress_if_needed();
-        m_ring_buffer = other.m_ring_buffer;
-        m_setting = std::move(other.m_setting);
+        static_cast<WsRingBufferReadBase&>(*this) =
+            std::move(static_cast<WsRingBufferReadBase&>(other));
         m_message = other.m_message;
         m_opcode = other.m_opcode;
-        m_is_server = other.m_is_server;
         m_use_mask = other.m_use_mask;
-        m_total_received = other.m_total_received;
         m_first_frame = std::exchange(other.m_first_frame, true);
         m_fast_path_frames = other.m_fast_path_frames;
         m_control_frame_callback = std::move(other.m_control_frame_callback);
@@ -769,10 +774,6 @@ public:
         m_control_opcode = std::exchange(other.m_control_opcode, nullptr);
         m_is_control_frame_out = std::exchange(other.m_is_control_frame_out, nullptr);
         m_discard_fragments = other.m_discard_fragments;
-        m_write_iovecs = std::move(other.m_write_iovecs);
-        m_ssl_recv_scratch = std::move(other.m_ssl_recv_scratch);
-        m_recv_staged = other.m_recv_staged;
-        m_ws_error = std::move(other.m_ws_error);
         return *this;
     }
 
@@ -1013,8 +1014,7 @@ public:
     }
 
     bool prepare_recv_window() {
-        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
-        if (m_write_iovecs.empty()) {
+        if (!prepare_window_impl()) {
             set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
             return false;
         }
@@ -1022,26 +1022,14 @@ public:
     }
 
     bool prepare_recv_window(char*& buffer, size_t& length) {
-        if (!prepare_recv_window()) {
-            buffer = nullptr;
-            length = 0;
-            return false;
-        }
-        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
+        if (!prepare_window_span_impl(buffer, length)) {
             set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
-            buffer = nullptr;
-            length = 0;
             return false;
         }
-        m_recv_staged = false;
-        return length > 0;
+        return true;
     }
 
-    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
-    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
-
-    void set_recv_error(const IOError& io_error) {
-        WsError err(io_error);
+    void fail_recv(WsError&& err) {
         if (err.code() != kWsTimeout) {
             m_discard_fragments = true;
             if (m_fragment_progress != nullptr) {
@@ -1050,44 +1038,14 @@ public:
         }
         m_ws_error = std::move(err);
     }
+
+    void set_recv_error(const IOError& io_error) { fail_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) {
-        WsError err(error);
-        if (err.code() != kWsTimeout) {
-            m_discard_fragments = true;
-            if (m_fragment_progress != nullptr) {
-                m_fragment_progress->reset();
-            }
-        }
-        m_ws_error = std::move(err);
-    }
+    void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_recv(WsError(error)); }
 #endif
 
-    void on_peer_closed() {
-        m_discard_fragments = true;
-        if (m_fragment_progress != nullptr) {
-            m_fragment_progress->reset();
-        }
-        m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer");
-    }
-
-    void on_bytes_received(size_t recv_bytes) {
-        m_total_received += recv_bytes;
-        if (m_recv_staged) {
-            size_t copied = 0;
-            for (const auto& iov : m_write_iovecs) {
-                if (copied >= recv_bytes) {
-                    break;
-                }
-                const size_t to_copy = std::min(iov.iov_len, recv_bytes - copied);
-                std::memcpy(iov.iov_base, m_ssl_recv_scratch.data() + copied, to_copy);
-                copied += to_copy;
-            }
-        }
-        m_ring_buffer->produce(recv_bytes);
-        m_recv_staged = false;
-    }
+    void on_peer_closed() { set_parse_error(WsError(kWsConnectionClosed, "Connection closed by peer")); }
 
     void set_parse_error(WsError&& error) {
         m_discard_fragments = true;
@@ -1113,22 +1071,9 @@ public:
         }
     }
 
-    ResultType take_result() {
-        if (m_ws_error.has_value()) {
-            WsError err = std::move(*m_ws_error);
-            m_ws_error.reset();
-            return std::unexpected(std::move(err));
-        }
-        return true;
-    }
-
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
-    WsReaderSetting m_setting;
     std::string* m_message;
     WsOpcode* m_opcode;
-    bool m_is_server;
     bool m_use_mask;
-    size_t m_total_received = 0;
     bool m_first_frame = true;
     size_t m_fast_path_frames = 0;
     ControlFrameCallback m_control_frame_callback;
@@ -1138,10 +1083,6 @@ public:
     WsOpcode* m_control_opcode = nullptr;
     bool* m_is_control_frame_out = nullptr;
     bool m_discard_fragments = false;
-    BorrowedIovecs<2> m_write_iovecs;
-    std::vector<char> m_ssl_recv_scratch;
-    bool m_recv_staged = false;
-    std::optional<WsError> m_ws_error;
 };
 
 template<typename SocketType, typename StateT>

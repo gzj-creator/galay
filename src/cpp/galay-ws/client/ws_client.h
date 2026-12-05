@@ -276,46 +276,20 @@ private:
         if (!ensure_resources()) {
             return;
         }
-
         if (*m_ws_conn_ptr != nullptr) {
             m_result = true;
             return;
         }
-
-        m_ws_key = generate_web_socket_key();
-        auto request = Http1_1RequestBuilder::get(m_url.path)
-            .host(m_url.host + ":" + std::to_string(m_url.port))
-            .header("Connection", "Upgrade")
-            .header("Upgrade", "websocket")
-            .header("Sec-WebSocket-Version", "13")
-            .header("Sec-WebSocket-Key", m_ws_key)
-            .build();
-        m_send_buffer = request.to_string();
+        m_send_buffer = build_ws_upgrade_request_string(m_url, m_ws_key);
     }
 
     bool validate_upgrade_response() {
-        if (m_upgrade_response.header().code() != HttpStatusCode::SwitchingProtocol_101) {
-            return set_upgrade_failed(
-                "Upgrade failed with status " +
-                std::to_string(static_cast<int>(m_upgrade_response.header().code())));
+        if (auto err = validate_ws_upgrade_response_headers(m_upgrade_response, m_ws_key);
+            err.has_value()) {
+            m_error = std::move(*err);
+            return false;
         }
-
-        if (!m_upgrade_response.header().header_pairs().has_key("Sec-WebSocket-Accept")) {
-            return set_upgrade_failed("Missing Sec-WebSocket-Accept header");
-        }
-
-        const std::string accept_key =
-            m_upgrade_response.header().header_pairs().get_value("Sec-WebSocket-Accept");
-        if (accept_key != WsUpgrade::generate_accept_key(m_ws_key)) {
-            return set_upgrade_failed("Invalid Sec-WebSocket-Accept value");
-        }
-
         return true;
-    }
-
-    bool set_upgrade_failed(std::string message) {
-        m_error = WsError(kWsUpgradeFailed, std::move(message));
-        return false;
     }
 
     bool ensure_resources() {

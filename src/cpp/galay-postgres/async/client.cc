@@ -151,75 +151,25 @@ AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& c
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     auto state = std::make_unique<TlsState>();
-    if (!state->ctx.is_valid()) {
+    const bool verify_ca = config.ssl_mode == PostgresSslMode::kVerifyCa;
+    const bool verify_identity = config.ssl_mode == PostgresSslMode::kVerifyFull;
+    const std::string_view target_host = verify_identity
+        ? (config.ssl_server_name.empty()
+               ? std::string_view(config.host)
+               : std::string_view(config.ssl_server_name))
+        : std::string_view(config.ssl_server_name);
+    if (auto configured = state->configure_client_tls(
+            config.ssl_ca_path,
+            config.ssl_cert_path,
+            config.ssl_key_path,
+            target_host,
+            verify_ca,
+            verify_identity);
+        !configured) {
         return std::unexpected(PostgresError(
             PostgresErrorType::kConnection,
-            "Failed to create PostgreSQL SSL context: " + state->ctx.error().message()));
+            "Failed to configure PostgreSQL TLS: " + configured.error().message()));
     }
-    const bool verify_peer =
-        config.ssl_mode == PostgresSslMode::kVerifyCa ||
-        config.ssl_mode == PostgresSslMode::kVerifyFull;
-    if (!config.ssl_ca_path.empty()) {
-        if (auto r = state->ctx.load_ca_certificate(config.ssl_ca_path); !r) {
-            return std::unexpected(PostgresError(
-                PostgresErrorType::kConnection,
-                "Failed to load PostgreSQL SSL CA: " + r.error().message()));
-        }
-    } else if (verify_peer) {
-        if (auto r = state->ctx.use_default_ca(); !r) {
-            return std::unexpected(PostgresError(
-                PostgresErrorType::kConnection,
-                "Failed to load default SSL CA: " + r.error().message()));
-        }
-    }
-    if (!config.ssl_cert_path.empty()) {
-        if (auto r = state->ctx.load_certificate(config.ssl_cert_path); !r) {
-            return std::unexpected(PostgresError(
-                PostgresErrorType::kConnection,
-                "Failed to load PostgreSQL client cert: " + r.error().message()));
-        }
-    }
-    if (!config.ssl_key_path.empty()) {
-        if (auto r = state->ctx.load_private_key(config.ssl_key_path); !r) {
-            return std::unexpected(PostgresError(
-                PostgresErrorType::kConnection,
-                "Failed to load PostgreSQL client key: " + r.error().message()));
-        }
-    }
-    state->ctx.set_verify_mode(verify_peer ? galay::ssl::SslVerifyMode::Peer
-                                           : galay::ssl::SslVerifyMode::None);
-
-    // 必须在配置完 SslContext 后重新构造 SslEngine 以继承 CA/verify 策略
-    state->engine = galay::ssl::SslEngine(&state->ctx);
-    if (!state->engine.is_valid()) {
-        return std::unexpected(PostgresError(PostgresErrorType::kConnection,
-                                             "Failed to initialize PostgreSQL SSL engine"));
-    }
-    if (auto bio = state->engine.init_memory_bio(); !bio) {
-        return std::unexpected(PostgresError(
-            PostgresErrorType::kConnection,
-            "Failed to initialize PostgreSQL SSL memory BIO: " + bio.error().message()));
-    }
-    state->engine.set_connect_state();
-
-    if (config.ssl_mode == PostgresSslMode::kVerifyFull) {
-        const std::string& server_name =
-            config.ssl_server_name.empty() ? config.host : config.ssl_server_name;
-        if (!server_name.empty()) {
-            if (auto sni = state->engine.set_hostname(server_name); !sni) {
-                return std::unexpected(PostgresError(
-                    PostgresErrorType::kConnection,
-                    "Failed to set PostgreSQL TLS hostname: " + sni.error().message()));
-            }
-        }
-    } else if (!config.ssl_server_name.empty()) {
-        if (auto sni = state->engine.set_sni_hostname(config.ssl_server_name); !sni) {
-            return std::unexpected(PostgresError(
-                PostgresErrorType::kConnection,
-                "Failed to set PostgreSQL TLS SNI: " + sni.error().message()));
-        }
-    }
-
     m_tls = std::move(state);
     return {};
 #else

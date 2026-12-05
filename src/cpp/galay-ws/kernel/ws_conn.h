@@ -54,33 +54,103 @@ inline size_t encode_server_echo_header(char out[10], WsOpcode opcode, size_t pa
     return header_size;
 }
 
+struct WsEchoDirectSendState {
+    char header[10] = {0};
+    size_t header_size = 0;
+    size_t consume_bytes = 0;
+    char* data = nullptr;
+    size_t total_bytes = 0;
+    size_t sent_bytes = 0;
+    IoVecCursor cursor;
+
+    bool use_contiguous() const noexcept { return data != nullptr && total_bytes > 0; }
+    bool use_cursor() const noexcept { return !cursor.empty(); }
+    bool active() const noexcept { return use_contiguous() || use_cursor(); }
+
+    void reset() noexcept {
+        header_size = 0;
+        consume_bytes = 0;
+        data = nullptr;
+        total_bytes = 0;
+        sent_bytes = 0;
+        cursor.clear();
+    }
+};
+
+template<typename ConnT>
+inline bool try_prepare_ws_echo_zero_copy(ConnT* conn,
+                                          const WsReaderSetting& reader_setting,
+                                          WsEchoDirectSendState& direct_send,
+                                          std::string& message,
+                                          WsOpcode& opcode) {
+    auto read_iovecs = borrow_read_iovecs(conn->m_ring_buffer);
+    WsConsumeFastPathView view;
+    if (!bind_ws_consume_fast_path_view(read_iovecs.data(), read_iovecs.size(), conn->m_is_server, view)) {
+        return false;
+    }
+
+    if (view.payload_length > reader_setting.max_frame_size ||
+        view.payload_length > reader_setting.max_message_size) {
+        return false;
+    }
+
+    if (view.opcode == WsOpcode::Text &&
+        ((view.payload_iovecs.size() == 1)
+             ? !ws_is_valid_utf8_masked_span(view.payload_data, view.payload_length, view.masking_key)
+             : !ws_is_valid_utf8_masked_iovecs(view.payload_iovecs.data(),
+                                               view.payload_iovecs.size(),
+                                               view.masking_key))) {
+        return false;
+    }
+
+    const size_t header_size = encode_server_echo_header(
+        direct_send.header,
+        view.opcode,
+        view.payload_length);
+
+    if (view.payload_iovecs.size() == 1 &&
+        view.payload_data != nullptr &&
+        view.payload_offset >= header_size) {
+        ws_apply_mask_in_place(view.payload_data, view.payload_length, view.masking_key);
+        std::memcpy(view.payload_data - header_size, direct_send.header, header_size);
+
+        opcode = view.opcode;
+        message.clear();
+        ++conn->m_echo_counters.composite_hits;
+        ++conn->m_echo_counters.zero_copy_hits;
+        direct_send.reset();
+        direct_send.data = view.payload_data - header_size;
+        direct_send.total_bytes = header_size + view.payload_length;
+        direct_send.sent_bytes = 0;
+        direct_send.consume_bytes = view.frame_length;
+        return true;
+    }
+
+    ws_apply_mask_iovecs_in_place(view.payload_iovecs.data(), view.payload_iovecs.size(), view.masking_key);
+
+    opcode = view.opcode;
+    message.clear();
+    ++conn->m_echo_counters.composite_hits;
+    ++conn->m_echo_counters.zero_copy_hits;
+    direct_send.reset();
+    direct_send.header_size = header_size;
+    direct_send.consume_bytes = view.frame_length;
+    direct_send.cursor.reserve(3);
+    direct_send.cursor.append({
+        direct_send.header,
+        direct_send.header_size,
+    });
+    for (size_t i = 0; i < view.payload_iovecs.size(); ++i) {
+        direct_send.cursor.append(view.payload_iovecs[i]);
+    }
+    return true;
+}
+
 template<typename SocketType>
 struct WsEchoMachine {
     using result_type = std::expected<bool, WsError>;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::ReadWrite;
-
-    struct DirectSendState {
-        char header[10] = {0};
-        size_t header_size = 0;
-        size_t consume_bytes = 0;
-        char* data = nullptr;
-        size_t total_bytes = 0;
-        size_t sent_bytes = 0;
-        IoVecCursor cursor;
-
-        bool use_contiguous() const noexcept { return data != nullptr && total_bytes > 0; }
-        bool use_cursor() const noexcept { return !cursor.empty(); }
-        bool active() const noexcept { return use_contiguous() || use_cursor(); }
-
-        void reset() noexcept {
-            header_size = 0;
-            consume_bytes = 0;
-            data = nullptr;
-            total_bytes = 0;
-            sent_bytes = 0;
-            cursor.clear();
-        }
-    };
+    using DirectSendState = WsEchoDirectSendState;
 
     static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType>* conn, WsWriterSetting setting) {
         setting.use_mask = !conn->m_is_server;
@@ -227,24 +297,16 @@ private:
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (*m_opcode == WsOpcode::Text) {
+        if (*m_opcode == WsOpcode::Text || *m_opcode == WsOpcode::Binary) {
             ++m_conn->m_echo_counters.composite_hits;
-            if (m_preserve_message) {
-                m_writer.prepare_send_frame(WsFrameParser::create_text_frame(*m_message));
-            } else {
-                m_writer.prepare_send_frame(WsFrameParser::create_text_frame(std::move(*m_message)));
-            }
-            m_stage = Stage::kWrite;
-            return advance_write();
-        }
-
-        if (*m_opcode == WsOpcode::Binary) {
-            ++m_conn->m_echo_counters.composite_hits;
-            if (m_preserve_message) {
-                m_writer.prepare_send_frame(WsFrameParser::create_binary_frame(*m_message));
-            } else {
-                m_writer.prepare_send_frame(WsFrameParser::create_binary_frame(std::move(*m_message)));
-            }
+            const auto frame = (*m_opcode == WsOpcode::Text)
+                ? (m_preserve_message
+                       ? WsFrameParser::create_text_frame(*m_message)
+                       : WsFrameParser::create_text_frame(std::move(*m_message)))
+                : (m_preserve_message
+                       ? WsFrameParser::create_binary_frame(*m_message)
+                       : WsFrameParser::create_binary_frame(std::move(*m_message)));
+            m_writer.prepare_send_frame(std::move(frame));
             m_stage = Stage::kWrite;
             return advance_write();
         }
@@ -326,67 +388,8 @@ private:
     }
 
     bool try_prepare_zero_copy() {
-        auto read_iovecs = borrow_read_iovecs(m_conn->m_ring_buffer);
-        WsConsumeFastPathView view;
-        if (!bind_ws_consume_fast_path_view(read_iovecs.data(), read_iovecs.size(), m_conn->m_is_server, view)) {
-            return false;
-        }
-
-        if (view.payload_length > m_reader_setting.max_frame_size ||
-            view.payload_length > m_reader_setting.max_message_size) {
-            return false;
-        }
-
-        if (view.opcode == WsOpcode::Text &&
-            ((view.payload_iovecs.size() == 1)
-                 ? !ws_is_valid_utf8_masked_span(view.payload_data, view.payload_length, view.masking_key)
-                 : !ws_is_valid_utf8_masked_iovecs(view.payload_iovecs.data(),
-                                             view.payload_iovecs.size(),
-                                             view.masking_key))) {
-            return false;
-        }
-
-        const size_t header_size = encode_server_echo_header(
-            m_direct_send.header,
-            view.opcode,
-            view.payload_length);
-
-        if (view.payload_iovecs.size() == 1 &&
-            view.payload_data != nullptr &&
-            view.payload_offset >= header_size) {
-            ws_apply_mask_in_place(view.payload_data, view.payload_length, view.masking_key);
-            std::memcpy(view.payload_data - header_size, m_direct_send.header, header_size);
-
-            *m_opcode = view.opcode;
-            m_message->clear();
-            ++m_conn->m_echo_counters.composite_hits;
-            ++m_conn->m_echo_counters.zero_copy_hits;
-            m_direct_send.reset();
-            m_direct_send.data = view.payload_data - header_size;
-            m_direct_send.total_bytes = header_size + view.payload_length;
-            m_direct_send.sent_bytes = 0;
-            m_direct_send.consume_bytes = view.frame_length;
-            return true;
-        }
-
-        ws_apply_mask_iovecs_in_place(view.payload_iovecs.data(), view.payload_iovecs.size(), view.masking_key);
-
-        *m_opcode = view.opcode;
-        m_message->clear();
-        ++m_conn->m_echo_counters.composite_hits;
-        ++m_conn->m_echo_counters.zero_copy_hits;
-        m_direct_send.reset();
-        m_direct_send.header_size = header_size;
-        m_direct_send.consume_bytes = view.frame_length;
-        m_direct_send.cursor.reserve(3);
-        m_direct_send.cursor.append({
-            m_direct_send.header,
-            m_direct_send.header_size,
-        });
-        for (size_t i = 0; i < view.payload_iovecs.size(); ++i) {
-            m_direct_send.cursor.append(view.payload_iovecs[i]);
-        }
-        return true;
+        return try_prepare_ws_echo_zero_copy(
+            m_conn, m_reader_setting, m_direct_send, *m_message, *m_opcode);
     }
 
     void finish_loop_message() {
@@ -416,8 +419,7 @@ template<typename SocketType>
 struct WsSslEchoMachine {
     using result_type = std::expected<bool, WsError>;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::ReadWrite;
-
-    using DirectSendState = typename WsEchoMachine<SocketType>::DirectSendState;
+    using DirectSendState = WsEchoDirectSendState;
 
     static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType>* conn, WsWriterSetting setting) {
         setting.use_mask = !conn->m_is_server;
@@ -429,7 +431,8 @@ struct WsSslEchoMachine {
                      WsWriterSetting writer_setting,
                      std::string& message,
                      WsOpcode& opcode,
-                     bool preserve_message = true)
+                     bool preserve_message = true,
+                     bool loop_until_close = false)
         : m_conn(conn)
         , m_reader_setting(reader_setting)
         , m_read_state(conn->m_ring_buffer,
@@ -440,27 +443,24 @@ struct WsSslEchoMachine {
                        !conn->m_is_server,
                        nullptr)
         , m_writer(resolve_writer_setting(conn, writer_setting), conn->m_socket)
-        , m_message(&message)
-        , m_opcode(&opcode)
-        , m_preserve_message(preserve_message) {}
+        , m_message_ptr(&message)
+        , m_opcode_ptr(&opcode)
+        , m_preserve_message(preserve_message)
+        , m_loop_until_close(loop_until_close) {}
 
-private:
     WsSslEchoMachine(const WsSslEchoMachine&) = delete;
     WsSslEchoMachine& operator=(const WsSslEchoMachine&) = delete;
-public:
     WsSslEchoMachine(WsSslEchoMachine&&) noexcept = default;
     WsSslEchoMachine& operator=(WsSslEchoMachine&&) noexcept = default;
 
     galay::ssl::SslMachineAction<result_type> advance() {
-        ++m_conn->m_echo_counters.composite_advance_calls;
+        if (!m_loop_until_close) {
+            ++m_conn->m_echo_counters.composite_advance_calls;
+        }
         if (m_result.has_value()) {
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
-
-        if (m_stage == Stage::kRead) {
-            return advance_read();
-        }
-        return advance_write();
+        return (m_stage == Stage::kRead) ? advance_read() : advance_write();
     }
 
     void on_handshake(std::expected<void, galay::ssl::SslError>) {}
@@ -485,10 +485,11 @@ public:
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (m_direct_send.active()) {
             if (!result) {
-                m_result = std::unexpected(WsError(kWsSendError, result.error().message()));
+                m_result = std::unexpected(
+                    m_loop_until_close ? WsError(result.error())
+                                       : WsError(kWsSendError, result.error().message()));
                 return;
             }
-
             if (result.value() == 0) {
                 m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
                 return;
@@ -504,7 +505,11 @@ public:
                 (m_direct_send.use_cursor() && m_direct_send.cursor.empty())) {
                 m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                 m_direct_send.reset();
-                m_result = true;
+                if (m_loop_until_close) {
+                    finish_loop_message();
+                } else {
+                    m_result = true;
+                }
             }
             return;
         }
@@ -514,7 +519,6 @@ public:
             m_result = std::unexpected(WsError(result.error()));
             return;
         }
-
         if (result.value() == 0) {
             m_writer.reset_pending_state();
             m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
@@ -523,11 +527,22 @@ public:
 
         m_writer.update_remaining(result.value());
         if (m_writer.get_remaining_bytes() == 0) {
-            m_result = true;
+            if (m_loop_until_close && !m_close_after_send) {
+                finish_loop_message();
+            } else {
+                m_result = true;
+            }
         }
     }
 
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
+
+protected:
+    void rebind_storage(std::string& message, WsOpcode& opcode) noexcept {
+        m_message_ptr = &message;
+        m_opcode_ptr = &opcode;
+        m_read_state.rebind_storage(message, opcode);
+    }
 
 private:
     enum class Stage : uint8_t {
@@ -562,28 +577,32 @@ private:
             return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (*m_opcode == WsOpcode::Text) {
+        if (*m_opcode_ptr == WsOpcode::Text || *m_opcode_ptr == WsOpcode::Binary) {
             ++m_conn->m_echo_counters.composite_hits;
             ++m_conn->m_echo_counters.ssl_direct_message_hits;
             if (m_preserve_message) {
-                m_writer.prepare_ssl_message(WsOpcode::Text, *m_message);
+                m_writer.prepare_ssl_message(*m_opcode_ptr, *m_message_ptr);
             } else {
-                m_writer.prepare_ssl_message(WsOpcode::Text, std::move(*m_message));
+                m_writer.prepare_ssl_message(*m_opcode_ptr, std::move(*m_message_ptr));
             }
             m_stage = Stage::kWrite;
             return advance_write();
         }
 
-        if (*m_opcode == WsOpcode::Binary) {
-            ++m_conn->m_echo_counters.composite_hits;
-            ++m_conn->m_echo_counters.ssl_direct_message_hits;
-            if (m_preserve_message) {
-                m_writer.prepare_ssl_message(WsOpcode::Binary, *m_message);
-            } else {
-                m_writer.prepare_ssl_message(WsOpcode::Binary, std::move(*m_message));
+        if (m_loop_until_close) {
+            if (*m_opcode_ptr == WsOpcode::Ping) {
+                m_writer.prepare_ssl_message(WsOpcode::Pong, *m_message_ptr);
+                m_stage = Stage::kWrite;
+                return advance_write();
             }
-            m_stage = Stage::kWrite;
-            return advance_write();
+            if (*m_opcode_ptr == WsOpcode::Close) {
+                m_writer.prepare_send_frame(WsFrameParser::create_close_frame(WsCloseCode::Normal));
+                m_close_after_send = true;
+                m_stage = Stage::kWrite;
+                return advance_write();
+            }
+            finish_loop_message();
+            return advance_read();
         }
 
         ++m_conn->m_echo_counters.composite_fallbacks;
@@ -597,6 +616,10 @@ private:
                 if (m_direct_send.sent_bytes >= m_direct_send.total_bytes) {
                     m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                     m_direct_send.reset();
+                    if (m_loop_until_close) {
+                        finish_loop_message();
+                        return advance_read();
+                    }
                     m_result = true;
                     return galay::ssl::SslMachineAction<result_type>::complete(true);
                 }
@@ -609,6 +632,10 @@ private:
             if (m_direct_send.cursor.empty()) {
                 m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
                 m_direct_send.reset();
+                if (m_loop_until_close) {
+                    finish_loop_message();
+                    return advance_read();
+                }
                 m_result = true;
                 return galay::ssl::SslMachineAction<result_type>::complete(true);
             }
@@ -620,6 +647,10 @@ private:
         }
 
         if (m_writer.get_remaining_bytes() == 0) {
+            if (m_loop_until_close && !m_close_after_send) {
+                finish_loop_message();
+                return advance_read();
+            }
             m_result = true;
             return galay::ssl::SslMachineAction<result_type>::complete(true);
         }
@@ -630,461 +661,64 @@ private:
     }
 
     bool try_prepare_zero_copy() {
-        auto read_iovecs = borrow_read_iovecs(m_conn->m_ring_buffer);
-        WsConsumeFastPathView view;
-        if (!bind_ws_consume_fast_path_view(read_iovecs.data(), read_iovecs.size(), m_conn->m_is_server, view)) {
-            return false;
-        }
+        return try_prepare_ws_echo_zero_copy(
+            m_conn, m_reader_setting, m_direct_send, *m_message_ptr, *m_opcode_ptr);
+    }
 
-        if (view.payload_length > m_reader_setting.max_frame_size ||
-            view.payload_length > m_reader_setting.max_message_size) {
-            return false;
-        }
-
-        if (view.opcode == WsOpcode::Text &&
-            ((view.payload_iovecs.size() == 1)
-                 ? !ws_is_valid_utf8_masked_span(view.payload_data, view.payload_length, view.masking_key)
-                 : !ws_is_valid_utf8_masked_iovecs(view.payload_iovecs.data(),
-                                             view.payload_iovecs.size(),
-                                             view.masking_key))) {
-            return false;
-        }
-
-        const size_t header_size = encode_server_echo_header(
-            m_direct_send.header,
-            view.opcode,
-            view.payload_length);
-
-        if (view.payload_iovecs.size() == 1 &&
-            view.payload_data != nullptr &&
-            view.payload_offset >= header_size) {
-            ws_apply_mask_in_place(view.payload_data, view.payload_length, view.masking_key);
-            std::memcpy(view.payload_data - header_size, m_direct_send.header, header_size);
-
-            *m_opcode = view.opcode;
-            m_message->clear();
-            ++m_conn->m_echo_counters.composite_hits;
-            ++m_conn->m_echo_counters.zero_copy_hits;
-            m_direct_send.reset();
-            m_direct_send.data = view.payload_data - header_size;
-            m_direct_send.total_bytes = header_size + view.payload_length;
-            m_direct_send.sent_bytes = 0;
-            m_direct_send.consume_bytes = view.frame_length;
-            return true;
-        }
-
-        ws_apply_mask_iovecs_in_place(view.payload_iovecs.data(), view.payload_iovecs.size(), view.masking_key);
-
-        *m_opcode = view.opcode;
-        m_message->clear();
-        ++m_conn->m_echo_counters.composite_hits;
-        ++m_conn->m_echo_counters.zero_copy_hits;
-        m_direct_send.reset();
-        m_direct_send.header_size = header_size;
-        m_direct_send.consume_bytes = view.frame_length;
-        m_direct_send.cursor.reserve(3);
-        m_direct_send.cursor.append({
-            m_direct_send.header,
-            m_direct_send.header_size,
-        });
-        for (size_t i = 0; i < view.payload_iovecs.size(); ++i) {
-            m_direct_send.cursor.append(view.payload_iovecs[i]);
-        }
-        return true;
+    void finish_loop_message() {
+        m_close_after_send = false;
+        m_writer.reset_pending_state();
+        m_stage = Stage::kRead;
+        m_read_state.reset_for_next_message();
     }
 
     WsConnImpl<SocketType>* m_conn;
     WsReaderSetting m_reader_setting;
     WsMessageReadState m_read_state;
     WsWriterImpl<SocketType> m_writer;
-    std::string* m_message;
-    WsOpcode* m_opcode;
+    std::string* m_message_ptr;
+    WsOpcode* m_opcode_ptr;
     bool m_preserve_message = true;
+    bool m_loop_until_close = false;
+    bool m_close_after_send = false;
     DirectSendState m_direct_send;
     Stage m_stage = Stage::kRead;
     std::optional<result_type> m_result;
 };
 
+struct WsOwnedEchoStorage {
+    std::string m_message;
+    WsOpcode m_opcode = WsOpcode::Close;
+};
+
 template<typename SocketType>
-struct WsSslEchoLoopMachine {
-    using result_type = std::expected<bool, WsError>;
-    static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::ReadWrite;
-
-    using DirectSendState = typename WsEchoMachine<SocketType>::DirectSendState;
-
-    static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType>* conn, WsWriterSetting setting) {
-        setting.use_mask = !conn->m_is_server;
-        return setting;
-    }
-
+struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType> {
     explicit WsSslEchoLoopMachine(WsConnImpl<SocketType>* conn,
                                   const WsReaderSetting& reader_setting,
                                   WsWriterSetting writer_setting)
-        : m_conn(conn)
-        , m_reader_setting(reader_setting)
-        , m_message()
-        , m_opcode(WsOpcode::Close)
-        , m_read_state(conn->m_ring_buffer,
-                       m_reader_setting,
-                       m_message,
-                       m_opcode,
-                       conn->m_is_server,
-                       !conn->m_is_server,
-                       nullptr)
-        , m_writer(resolve_writer_setting(conn, writer_setting), conn->m_socket) {}
+        : WsOwnedEchoStorage{}
+        , WsSslEchoMachine<SocketType>(
+              conn, reader_setting, writer_setting, this->m_message, this->m_opcode, false, true) {}
 
     WsSslEchoLoopMachine(const WsSslEchoLoopMachine&) = delete;
     WsSslEchoLoopMachine& operator=(const WsSslEchoLoopMachine&) = delete;
 
     WsSslEchoLoopMachine(WsSslEchoLoopMachine&& other) noexcept
-        : m_conn(other.m_conn)
-        , m_reader_setting(std::move(other.m_reader_setting))
-        , m_message(std::move(other.m_message))
-        , m_opcode(other.m_opcode)
-        , m_read_state(std::move(other.m_read_state))
-        , m_writer(std::move(other.m_writer))
-        , m_direct_send(std::move(other.m_direct_send))
-        , m_control_buffer(std::move(other.m_control_buffer))
-        , m_control_sent_bytes(other.m_control_sent_bytes)
-        , m_close_after_send(other.m_close_after_send)
-        , m_stage(other.m_stage)
-        , m_write_mode(other.m_write_mode)
-        , m_result(std::move(other.m_result))
-    {
-        rebind_owned_read_state();
+        : WsOwnedEchoStorage(std::move(static_cast<WsOwnedEchoStorage&>(other)))
+        , WsSslEchoMachine<SocketType>(std::move(static_cast<WsSslEchoMachine<SocketType>&>(other))) {
+        this->rebind_storage(this->m_message, this->m_opcode);
     }
 
     WsSslEchoLoopMachine& operator=(WsSslEchoLoopMachine&& other) noexcept {
-        if (this == &other) {
-            return *this;
+        if (this != &other) {
+            static_cast<WsOwnedEchoStorage&>(*this) =
+                std::move(static_cast<WsOwnedEchoStorage&>(other));
+            static_cast<WsSslEchoMachine<SocketType>&>(*this) =
+                std::move(static_cast<WsSslEchoMachine<SocketType>&>(other));
+            this->rebind_storage(this->m_message, this->m_opcode);
         }
-
-        m_conn = other.m_conn;
-        m_reader_setting = std::move(other.m_reader_setting);
-        m_message = std::move(other.m_message);
-        m_opcode = other.m_opcode;
-        m_read_state = std::move(other.m_read_state);
-        m_writer = std::move(other.m_writer);
-        m_direct_send = std::move(other.m_direct_send);
-        m_control_buffer = std::move(other.m_control_buffer);
-        m_control_sent_bytes = other.m_control_sent_bytes;
-        m_close_after_send = other.m_close_after_send;
-        m_stage = other.m_stage;
-        m_write_mode = other.m_write_mode;
-        m_result = std::move(other.m_result);
-        rebind_owned_read_state();
         return *this;
     }
-
-    galay::ssl::SslMachineAction<result_type> advance() {
-        if (m_result.has_value()) {
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        if (m_stage == Stage::kRead) {
-            return advance_read();
-        }
-        return advance_write();
-    }
-
-    void on_handshake(std::expected<void, galay::ssl::SslError>) {}
-
-    void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
-        if (!result) {
-            m_read_state.set_ssl_recv_error(result.error());
-            m_result = m_read_state.take_result();
-            return;
-        }
-
-        const size_t recv_bytes = result.value();
-        if (recv_bytes == 0) {
-            m_read_state.on_peer_closed();
-            m_result = m_read_state.take_result();
-            return;
-        }
-
-        m_read_state.on_bytes_received(recv_bytes);
-    }
-
-    void on_send(std::expected<size_t, galay::ssl::SslError> result) {
-        if (!result) {
-            if (m_write_mode == WriteMode::kWriter) {
-                m_writer.reset_pending_state();
-            }
-            m_result = std::unexpected(WsError(result.error()));
-            return;
-        }
-
-        if (result.value() == 0) {
-            if (m_write_mode == WriteMode::kWriter) {
-                m_writer.reset_pending_state();
-            }
-            m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
-            return;
-        }
-
-        switch (m_write_mode) {
-            case WriteMode::kDirect:
-                if (m_direct_send.use_contiguous()) {
-                    m_direct_send.sent_bytes += result.value();
-                } else {
-                    m_direct_send.cursor.advance(result.value());
-                }
-
-                if ((m_direct_send.use_contiguous() && m_direct_send.sent_bytes >= m_direct_send.total_bytes) ||
-                    (m_direct_send.use_cursor() && m_direct_send.cursor.empty())) {
-                    m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
-                    m_direct_send.reset();
-                    finish_current_message();
-                }
-                return;
-            case WriteMode::kWriter:
-                m_writer.update_remaining(result.value());
-                if (m_writer.get_remaining_bytes() == 0) {
-                    finish_current_message();
-                }
-                return;
-            case WriteMode::kControl:
-                m_control_sent_bytes += result.value();
-                if (m_control_sent_bytes >= m_control_buffer.size()) {
-                    if (m_close_after_send) {
-                        m_result = true;
-                    } else {
-                        finish_current_message();
-                    }
-                }
-                return;
-            case WriteMode::kNone:
-                m_result = std::unexpected(WsError(kWsSendError, "Unexpected SSL send completion"));
-                return;
-        }
-    }
-
-    void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
-
-private:
-    enum class Stage : uint8_t {
-        kRead,
-        kWrite,
-    };
-
-    enum class WriteMode : uint8_t {
-        kNone,
-        kDirect,
-        kWriter,
-        kControl,
-    };
-
-    galay::ssl::SslMachineAction<result_type> advance_read() {
-        if (try_prepare_zero_copy()) {
-            m_stage = Stage::kWrite;
-            m_write_mode = WriteMode::kDirect;
-            return advance_write();
-        }
-
-        if (m_read_state.parse_from_buffer()) {
-            return on_parsed_message();
-        }
-
-        char* recv_buffer = nullptr;
-        size_t recv_length = 0;
-        if (!m_read_state.prepare_recv_window(recv_buffer, recv_length)) {
-            m_result = m_read_state.take_result();
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        return galay::ssl::SslMachineAction<result_type>::recv(recv_buffer, recv_length);
-    }
-
-    galay::ssl::SslMachineAction<result_type> on_parsed_message() {
-        auto parsed = m_read_state.take_result();
-        if (!parsed.has_value()) {
-            m_result = std::unexpected(parsed.error());
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        switch (m_opcode) {
-            case WsOpcode::Text:
-                ++m_conn->m_echo_counters.composite_hits;
-                ++m_conn->m_echo_counters.ssl_direct_message_hits;
-                m_writer.prepare_ssl_message(WsOpcode::Text, std::move(m_message));
-                m_write_mode = WriteMode::kWriter;
-                m_stage = Stage::kWrite;
-                return advance_write();
-            case WsOpcode::Binary:
-                ++m_conn->m_echo_counters.composite_hits;
-                ++m_conn->m_echo_counters.ssl_direct_message_hits;
-                m_writer.prepare_ssl_message(WsOpcode::Binary, std::move(m_message));
-                m_write_mode = WriteMode::kWriter;
-                m_stage = Stage::kWrite;
-                return advance_write();
-            case WsOpcode::Ping:
-                m_writer.prepare_ssl_message(WsOpcode::Pong, m_message);
-                m_write_mode = WriteMode::kWriter;
-                m_stage = Stage::kWrite;
-                return advance_write();
-            case WsOpcode::Close:
-                m_control_buffer = WsFrameParser::to_bytes(
-                    WsFrameParser::create_close_frame(WsCloseCode::Normal),
-                    false);
-                m_control_sent_bytes = 0;
-                m_close_after_send = true;
-                m_write_mode = WriteMode::kControl;
-                m_stage = Stage::kWrite;
-                return advance_write();
-            default:
-                finish_current_message();
-                return advance_read();
-        }
-    }
-
-    galay::ssl::SslMachineAction<result_type> advance_write() {
-        switch (m_write_mode) {
-            case WriteMode::kDirect:
-                if (m_direct_send.use_contiguous()) {
-                    if (m_direct_send.sent_bytes >= m_direct_send.total_bytes) {
-                        m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
-                        m_direct_send.reset();
-                        finish_current_message();
-                        return advance_read();
-                    }
-
-                    return galay::ssl::SslMachineAction<result_type>::send(
-                        m_direct_send.data + m_direct_send.sent_bytes,
-                        m_direct_send.total_bytes - m_direct_send.sent_bytes);
-                }
-
-                if (m_direct_send.cursor.empty()) {
-                    m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
-                    m_direct_send.reset();
-                    finish_current_message();
-                    return advance_read();
-                }
-
-                return galay::ssl::SslMachineAction<result_type>::send(
-                    static_cast<const char*>(m_direct_send.cursor.data()->iov_base),
-                    m_direct_send.cursor.data()->iov_len);
-            case WriteMode::kWriter:
-                if (m_writer.get_remaining_bytes() == 0) {
-                    finish_current_message();
-                    return advance_read();
-                }
-
-                return galay::ssl::SslMachineAction<result_type>::send(
-                    m_writer.buffer_data() + m_writer.sent_bytes(),
-                    m_writer.get_remaining_bytes());
-            case WriteMode::kControl:
-                if (m_control_sent_bytes >= m_control_buffer.size()) {
-                    if (m_close_after_send) {
-                        m_result = true;
-                        return galay::ssl::SslMachineAction<result_type>::complete(true);
-                    }
-                    finish_current_message();
-                    return advance_read();
-                }
-
-                return galay::ssl::SslMachineAction<result_type>::send(
-                    m_control_buffer.data() + m_control_sent_bytes,
-                    m_control_buffer.size() - m_control_sent_bytes);
-            case WriteMode::kNone:
-                m_result = true;
-                return galay::ssl::SslMachineAction<result_type>::complete(true);
-        }
-
-        m_result = std::unexpected(WsError(kWsSendError, "Invalid SSL echo loop write mode"));
-        return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-    }
-
-    bool try_prepare_zero_copy() {
-        auto read_iovecs = borrow_read_iovecs(m_conn->m_ring_buffer);
-        WsConsumeFastPathView view;
-        if (!bind_ws_consume_fast_path_view(read_iovecs.data(), read_iovecs.size(), m_conn->m_is_server, view)) {
-            return false;
-        }
-
-        if (view.payload_length > m_reader_setting.max_frame_size ||
-            view.payload_length > m_reader_setting.max_message_size) {
-            return false;
-        }
-
-        if (view.opcode == WsOpcode::Text &&
-            ((view.payload_iovecs.size() == 1)
-                 ? !ws_is_valid_utf8_masked_span(view.payload_data, view.payload_length, view.masking_key)
-                 : !ws_is_valid_utf8_masked_iovecs(view.payload_iovecs.data(),
-                                             view.payload_iovecs.size(),
-                                             view.masking_key))) {
-            return false;
-        }
-
-        const size_t header_size = encode_server_echo_header(
-            m_direct_send.header,
-            view.opcode,
-            view.payload_length);
-
-        if (view.payload_iovecs.size() == 1 &&
-            view.payload_data != nullptr &&
-            view.payload_offset >= header_size) {
-            ws_apply_mask_in_place(view.payload_data, view.payload_length, view.masking_key);
-            std::memcpy(view.payload_data - header_size, m_direct_send.header, header_size);
-
-            m_opcode = view.opcode;
-            m_message.clear();
-            ++m_conn->m_echo_counters.composite_hits;
-            ++m_conn->m_echo_counters.zero_copy_hits;
-            m_direct_send.reset();
-            m_direct_send.data = view.payload_data - header_size;
-            m_direct_send.total_bytes = header_size + view.payload_length;
-            m_direct_send.sent_bytes = 0;
-            m_direct_send.consume_bytes = view.frame_length;
-            return true;
-        }
-
-        ws_apply_mask_iovecs_in_place(view.payload_iovecs.data(), view.payload_iovecs.size(), view.masking_key);
-
-        m_opcode = view.opcode;
-        m_message.clear();
-        ++m_conn->m_echo_counters.composite_hits;
-        ++m_conn->m_echo_counters.zero_copy_hits;
-        m_direct_send.reset();
-        m_direct_send.header_size = header_size;
-        m_direct_send.consume_bytes = view.frame_length;
-        m_direct_send.cursor.reserve(3);
-        m_direct_send.cursor.append({
-            m_direct_send.header,
-            m_direct_send.header_size,
-        });
-        for (size_t i = 0; i < view.payload_iovecs.size(); ++i) {
-            m_direct_send.cursor.append(view.payload_iovecs[i]);
-        }
-        return true;
-    }
-
-    void finish_current_message() {
-        m_close_after_send = false;
-        m_control_buffer.clear();
-        m_control_sent_bytes = 0;
-        m_write_mode = WriteMode::kNone;
-        m_stage = Stage::kRead;
-        m_read_state.reset_for_next_message();
-    }
-
-    void rebind_owned_read_state() noexcept {
-        m_read_state.rebind_storage(m_message, m_opcode);
-    }
-
-    WsConnImpl<SocketType>* m_conn;
-    WsReaderSetting m_reader_setting;
-    std::string m_message;
-    WsOpcode m_opcode = WsOpcode::Close;
-    WsMessageReadState m_read_state;
-    WsWriterImpl<SocketType> m_writer;
-    DirectSendState m_direct_send;
-    std::string m_control_buffer;
-    size_t m_control_sent_bytes = 0;
-    bool m_close_after_send = false;
-    Stage m_stage = Stage::kRead;
-    WriteMode m_write_mode = WriteMode::kNone;
-    std::optional<result_type> m_result;
 };
 #endif
 
@@ -1223,24 +857,7 @@ public:
                   WsOpcode& opcode,
                   const WsReaderSetting& reader_setting = WsReaderSetting(),
                   WsWriterSetting writer_setting = WsWriterSetting::by_server()) {
-        ++m_echo_counters.composite_awaitables_started;
-        using ResultType = std::expected<bool, WsError>;
-        if constexpr (is_ssl_socket_v<SocketType>) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-            return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                       m_socket.controller(),
-                       &m_socket,
-                       detail::WsSslEchoMachine<SocketType>(this, reader_setting, writer_setting, message, opcode))
-                .build();
-#else
-            static_assert(!sizeof(SocketType), "SSL support is disabled");
-#endif
-        } else {
-            return AwaitableBuilder<ResultType>::from_state_machine(
-                       m_socket.controller(),
-                       detail::WsEchoMachine<SocketType>(this, reader_setting, writer_setting, message, opcode))
-                .build();
-        }
+        return build_echo_operation(message, opcode, reader_setting, writer_setting, true);
     }
 
     /**
@@ -1256,24 +873,7 @@ public:
                          WsOpcode& opcode,
                          const WsReaderSetting& reader_setting = WsReaderSetting(),
                          WsWriterSetting writer_setting = WsWriterSetting::by_server()) {
-        ++m_echo_counters.composite_awaitables_started;
-        using ResultType = std::expected<bool, WsError>;
-        if constexpr (is_ssl_socket_v<SocketType>) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-            return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                       m_socket.controller(),
-                       &m_socket,
-                       detail::WsSslEchoMachine<SocketType>(this, reader_setting, writer_setting, message, opcode, false))
-                .build();
-#else
-            static_assert(!sizeof(SocketType), "SSL support is disabled");
-#endif
-        } else {
-            return AwaitableBuilder<ResultType>::from_state_machine(
-                       m_socket.controller(),
-                       detail::WsEchoMachine<SocketType>(this, reader_setting, writer_setting, message, opcode, false))
-                .build();
-        }
+        return build_echo_operation(message, opcode, reader_setting, writer_setting, false);
     }
 
     auto echo_loop_consume(const WsReaderSetting& reader_setting = WsReaderSetting(),
@@ -1450,6 +1050,40 @@ public:
 #endif
 
 private:
+    auto build_echo_operation(std::string& message,
+                              WsOpcode& opcode,
+                              const WsReaderSetting& reader_setting,
+                              WsWriterSetting writer_setting,
+                              bool preserve_message) {
+        ++m_echo_counters.composite_awaitables_started;
+        using ResultType = std::expected<bool, WsError>;
+        if constexpr (is_ssl_socket_v<SocketType>) {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
+                       m_socket.controller(),
+                       &m_socket,
+                       detail::WsSslEchoMachine<SocketType>(
+                           this, reader_setting, writer_setting, message, opcode, preserve_message))
+                .build();
+#else
+            static_assert(!sizeof(SocketType), "SSL support is disabled");
+#endif
+        } else {
+            return AwaitableBuilder<ResultType>::from_state_machine(
+                       m_socket.controller(),
+                       detail::WsEchoMachine<SocketType>(
+                           this, reader_setting, writer_setting, message, opcode, preserve_message))
+                .build();
+        }
+    }
+
+    friend bool detail::try_prepare_ws_echo_zero_copy<WsConnImpl<SocketType>>(
+        WsConnImpl<SocketType>*,
+        const WsReaderSetting&,
+        detail::WsEchoDirectSendState&,
+        std::string&,
+        WsOpcode&);
+
     SocketType m_socket;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
     bool m_is_server;

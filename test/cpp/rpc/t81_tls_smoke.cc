@@ -152,6 +152,20 @@ galay::kernel::Task<void> cleanup_tls_client(galay::rpc::RpcTlsClient& client) {
     co_return;
 }
 
+galay::kernel::Task<bool> connect_idle_tls_client(galay::rpc::RpcTlsClient* client, uint16_t port) {
+    auto conn = co_await client->connect("127.0.0.1", port);
+    if (!conn || !*conn) {
+        co_return false;
+    }
+    auto hb = co_await client->send_heartbeat();
+    co_return hb.has_value() && hb->has_value();
+}
+
+galay::kernel::Task<bool> close_idle_tls_client(galay::rpc::RpcTlsClient* client) {
+    auto cl = co_await client->close();
+    co_return cl.has_value() && cl->has_value();
+}
+
 galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
     // 不手动设置 sni_hostname，直接校验 127.0.0.1 IP-SAN 证书匹配且跳过非法 IP SNI 扩展
     galay::rpc::RpcTlsConfig client_tls;
@@ -321,12 +335,47 @@ int main()
     auto join = client_rt.spawn_io(run_tls_client(port, files.cert_path.string()));
     assert(join.has_value());
     auto ok = join->join();
-
-    client_rt.stop();
-    server.stop();
-
     if (!ok.has_value() || !*ok) {
+        client_rt.stop();
+        server.stop();
         std::cerr << "RPC TLS loopback test FAILED\n";
+        return 1;
+    }
+
+    // 回归验证：存在未关闭的空闲客户端连接时 server.stop() 必须在 2s 内及时返回不挂起
+    galay::rpc::RpcTlsConfig idle_tls;
+    idle_tls.enabled = true;
+    idle_tls.ca_path = files.cert_path.string();
+    idle_tls.verify_peer = true;
+    galay::rpc::RpcTlsClient idle_client(idle_tls);
+
+    auto idle_conn = client_rt.spawn_io(connect_idle_tls_client(&idle_client, port));
+    assert(idle_conn.has_value());
+    auto idle_ok = idle_conn->join();
+    if (!idle_ok.has_value() || !*idle_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "Failed to establish idle TLS client connection\n";
+        return 1;
+    }
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+
+    auto idle_close = client_rt.spawn_io(close_idle_tls_client(&idle_client));
+    if (idle_close.has_value()) {
+        auto closed_ok = idle_close->join();
+        if (!closed_ok.has_value() || !*closed_ok) {
+            std::cerr << "Idle TLS client close failed\n";
+            client_rt.stop();
+            return 1;
+        }
+    }
+    client_rt.stop();
+
+    if (stop_elapsed >= std::chrono::seconds(2)) {
+        std::cerr << "RpcTlsServer::stop() hung or exceeded 2s with idle client\n";
         return 1;
     }
 #endif

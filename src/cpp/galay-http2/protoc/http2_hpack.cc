@@ -5858,6 +5858,9 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
             }
         } else {
             seen_regular = true;
+            if (!is_valid_http2_regular_request_header(name, field->value)) {
+                return false;
+            }
             if (name == "if-none-match") {
                 view.if_none_match = field->value;
             } else if (name == "range") {

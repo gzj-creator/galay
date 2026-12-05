@@ -1,10 +1,45 @@
 #include "conn_pool.h"
 #include "../base/mysql_log.h"
 
+#include <algorithm>
 #include <utility>
 
 namespace galay::mysql
 {
+
+namespace
+{
+
+bool try_claim_waiter(detail::MysqlPoolWaiter& waiter) noexcept
+{
+    bool expected = false;
+    return waiter.claimed.compare_exchange_strong(
+        expected, true, std::memory_order_acq_rel, std::memory_order_acquire);
+}
+
+void assign_and_wake_waiter(detail::MysqlPoolWaiter& waiter,
+                            AsyncMysqlClient<>* client,
+                            bool needs_reconnect = false) noexcept
+{
+    waiter.client.store(client, std::memory_order_release);
+    waiter.needs_reconnect.store(needs_reconnect, std::memory_order_release);
+    const auto prev = waiter.phase.exchange(
+        galay::utils::detail::PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
+    if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
+        waiter.waker.wake_up();
+    }
+}
+
+bool try_fail_waiter(const std::shared_ptr<detail::MysqlPoolWaiter>& waiter) noexcept
+{
+    if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+        return false;
+    }
+    assign_and_wake_waiter(*waiter, nullptr, false);
+    return true;
+}
+
+} // namespace
 
 // ======================== MysqlPoolLease ========================
 
@@ -37,25 +72,10 @@ MysqlPoolLease::~MysqlPoolLease()
     release();
 }
 
-AsyncMysqlClient<>* MysqlPoolLease::get() const noexcept
-{
-    return m_client;
-}
-
-AsyncMysqlClient<>& MysqlPoolLease::operator*() const noexcept
-{
-    return *m_client;
-}
-
-AsyncMysqlClient<>* MysqlPoolLease::operator->() const noexcept
-{
-    return m_client;
-}
-
-MysqlPoolLease::operator bool() const noexcept
-{
-    return m_client != nullptr;
-}
+AsyncMysqlClient<>* MysqlPoolLease::get() const noexcept { return m_client; }
+AsyncMysqlClient<>& MysqlPoolLease::operator*() const noexcept { return *m_client; }
+AsyncMysqlClient<>* MysqlPoolLease::operator->() const noexcept { return m_client; }
+MysqlPoolLease::operator bool() const noexcept { return m_client != nullptr; }
 
 void MysqlPoolLease::release() noexcept
 {
@@ -79,7 +99,7 @@ MysqlConnectionPool::MysqlConnectionPool(galay::kernel::IOScheduler* scheduler,
     : m_scheduler(scheduler)
     , m_mysql_config(std::move(config.mysql_config))
     , m_async_config(std::move(config.async_config))
-    , m_min_connections(config.min_connections)
+    , m_min_connections(std::min(config.min_connections, config.max_connections))
     , m_max_connections(config.max_connections)
     , m_idle_clients(m_max_connections == 0 ? 1 : m_max_connections)
     , m_disconnected_clients(m_max_connections == 0 ? 1 : m_max_connections)
@@ -92,30 +112,17 @@ MysqlConnectionPool::MysqlConnectionPool(galay::kernel::IOScheduler* scheduler,
     for (size_t slot = 0; slot < m_max_connections; ++slot) {
         m_slot_ptrs[slot].store(nullptr, std::memory_order_relaxed);
     }
-    // MySQL creates physical connections lazily on acquire; retain configured min_connections field.
-    (void)m_min_connections;
+    if (m_min_connections > m_max_connections) {
+        m_min_connections = m_max_connections;
+    }
 }
 
 MysqlConnectionPool::~MysqlConnectionPool()
 {
     std::shared_ptr<detail::MysqlPoolWaiter> waiter;
     while (m_waiters.try_dequeue(waiter)) {
-        if (waiter != nullptr) {
-            bool expected = false;
-            if (!waiter->claimed.compare_exchange_strong(expected,
-                                                         true,
-                                                         std::memory_order_acq_rel,
-                                                         std::memory_order_acquire)) {
-                continue;
-            }
-            waiter->client.store(nullptr, std::memory_order_release);
-            waiter->needs_reconnect.store(false, std::memory_order_release);
-            const auto prev = waiter->phase.exchange(
-                galay::utils::detail::PoolWaiterPhase::kAssigned,
-                std::memory_order_acq_rel);
-            if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                waiter->waker.wake_up();
-            }
+        if (try_fail_waiter(waiter)) {
+            MYSQL_LOG_TRACE("[pool]", "Cancelled queued MySQL waiter on pool destruction");
         }
     }
     AsyncMysqlClient<>* client = nullptr;
@@ -143,18 +150,14 @@ AsyncMysqlClient<>* MysqlConnectionPool::create_client()
 
     size_t count = m_total_connections.load(std::memory_order_acquire);
     while (count < m_max_connections) {
-        if (m_total_connections.compare_exchange_weak(count,
-                                                      count + 1,
-                                                      std::memory_order_acq_rel,
-                                                      std::memory_order_acquire)) {
+        if (m_total_connections.compare_exchange_weak(
+                count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
             auto client = std::make_unique<AsyncMysqlClient<>>(m_scheduler, m_async_config);
             auto* ptr = client.get();
             for (size_t slot = 0; slot < m_max_connections; ++slot) {
                 AsyncMysqlClient<>* expected = nullptr;
-                if (m_slot_ptrs[slot].compare_exchange_strong(expected,
-                                                              ptr,
-                                                              std::memory_order_acq_rel,
-                                                              std::memory_order_acquire)) {
+                if (m_slot_ptrs[slot].compare_exchange_strong(
+                        expected, ptr, std::memory_order_acq_rel, std::memory_order_acquire)) {
                     m_all_clients[slot] = std::move(client);
                     return ptr;
                 }
@@ -208,48 +211,29 @@ bool MysqlConnectionPool::wake_one_waiter()
     size_t requeue_attempts = 0;
     std::shared_ptr<detail::MysqlPoolWaiter> waiter;
     while (has_available_slot() && m_waiters.try_dequeue(waiter)) {
-        if (waiter == nullptr) {
+        if (waiter == nullptr || !try_claim_waiter(*waiter)) {
             continue;
         }
 
-        bool expected = false;
-        if (!waiter->claimed.compare_exchange_strong(expected,
-                                                     true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-            continue;
-        }
-
-        auto* client = try_acquire();
-        if (client != nullptr) {
-            waiter->client.store(client, std::memory_order_release);
-            waiter->needs_reconnect.store(false, std::memory_order_release);
-            const auto prev = waiter->phase.exchange(
-                galay::utils::detail::PoolWaiterPhase::kAssigned,
-                std::memory_order_acq_rel);
-            if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                waiter->waker.wake_up();
-            }
+        if (auto* client = try_acquire(); client != nullptr) {
+            assign_and_wake_waiter(*waiter, client, false);
             return true;
         }
 
         if (waiter->run_reconnect != nullptr &&
             waiter->schedule_reconnect != nullptr &&
             waiter->awaitable != nullptr) {
-            auto* recycled = create_client();
-            if (recycled != nullptr) {
+            if (auto* recycled = create_client(); recycled != nullptr) {
                 waiter->client.store(recycled, std::memory_order_release);
                 waiter->needs_reconnect.store(true, std::memory_order_release);
                 const auto prev = waiter->phase.exchange(
-                    galay::utils::detail::PoolWaiterPhase::kAssigned,
-                    std::memory_order_acq_rel);
-                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                    if (!waiter->schedule_reconnect(waiter->scheduler, waiter)) {
-                        waiter->client.store(nullptr, std::memory_order_release);
-                        waiter->needs_reconnect.store(false, std::memory_order_release);
-                        recycle_disconnected(recycled);
-                        waiter->waker.wake_up();
-                    }
+                    galay::utils::detail::PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
+                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting &&
+                    !waiter->schedule_reconnect(waiter->scheduler, waiter)) {
+                    waiter->client.store(nullptr, std::memory_order_release);
+                    waiter->needs_reconnect.store(false, std::memory_order_release);
+                    recycle_disconnected(recycled);
+                    waiter->waker.wake_up();
                 }
                 return true;
             }
@@ -258,31 +242,16 @@ bool MysqlConnectionPool::wake_one_waiter()
         waiter->claimed.store(false, std::memory_order_release);
         auto requeued_waiter = waiter;
         if (!enqueue_waiter(std::move(waiter))) {
-            bool fail_expected = false;
-            if (requeued_waiter != nullptr &&
-                requeued_waiter->claimed.compare_exchange_strong(
-                    fail_expected,
-                    true,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                requeued_waiter->client.store(nullptr, std::memory_order_release);
-                requeued_waiter->needs_reconnect.store(false, std::memory_order_release);
-                const auto prev = requeued_waiter->phase.exchange(
-                    galay::utils::detail::PoolWaiterPhase::kAssigned,
-                    std::memory_order_acq_rel);
-                if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-                    requeued_waiter->waker.wake_up();
-                }
+            if (try_fail_waiter(requeued_waiter)) {
+                MYSQL_LOG_DEBUG("[pool]", "Failed MySQL waiter after requeue failure");
             }
             return false;
         }
 
-        ++requeue_attempts;
-        if (!has_available_slot() || requeue_attempts >= kMaxRequeueAttempts) {
+        if (++requeue_attempts >= kMaxRequeueAttempts || !has_available_slot()) {
             return false;
         }
     }
-
     return false;
 }
 
@@ -290,46 +259,30 @@ bool MysqlConnectionPool::fail_one_waiter()
 {
     std::shared_ptr<detail::MysqlPoolWaiter> waiter;
     while (m_waiters.try_dequeue(waiter)) {
-        if (waiter == nullptr) {
-            continue;
+        if (try_fail_waiter(waiter)) {
+            return true;
         }
-        bool expected = false;
-        if (!waiter->claimed.compare_exchange_strong(expected,
-                                                     true,
-                                                     std::memory_order_acq_rel,
-                                                     std::memory_order_acquire)) {
-            continue;
-        }
-        waiter->client.store(nullptr, std::memory_order_release);
-        waiter->needs_reconnect.store(false, std::memory_order_release);
-        const auto prev = waiter->phase.exchange(
-            galay::utils::detail::PoolWaiterPhase::kAssigned,
-            std::memory_order_acq_rel);
-        if (prev == galay::utils::detail::PoolWaiterPhase::kWaiting) {
-            waiter->waker.wake_up();
-        }
-        return true;
     }
     return false;
 }
 
 void MysqlConnectionPool::release(AsyncMysqlClient<>* client)
 {
-    if (!client) return;
-
-    if (client->is_closed() || client->in_transaction()) {
-        recycle_disconnected(client);
-        if (wake_one_waiter()) {
-            MYSQL_LOG_TRACE("[pool]", "Assigned recycled MySQL slot to queued waiter");
-        }
+    if (!client) {
         return;
     }
-
-    if (!m_idle_clients.enqueue(client)) {
+    auto recycle_and_wake = [this, client](const char* msg) {
         recycle_disconnected(client);
         if (wake_one_waiter()) {
-            MYSQL_LOG_TRACE("[pool]", "Assigned fallback recycled MySQL slot to queued waiter");
+            MYSQL_LOG_TRACE("[pool]", "{}", msg);
         }
+    };
+    if (client->is_closed() || client->in_transaction()) {
+        recycle_and_wake("Assigned recycled MySQL slot to queued waiter");
+        return;
+    }
+    if (!m_idle_clients.enqueue(client)) {
+        recycle_and_wake("Assigned fallback recycled MySQL slot to queued waiter");
         return;
     }
     m_idle_connections.fetch_add(1, std::memory_order_acq_rel);

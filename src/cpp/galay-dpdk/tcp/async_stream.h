@@ -3,11 +3,6 @@
  * @brief DPDK 用户态 TCP 与 galay-kernel 协程 `AsyncByteStream` 零虚函数桥接
  * @author galay-dpdk
  * @version 1.1.0
- *
- * @details 提供 `DpdkStreamHub`（满足 `TcpApplication` 概念）与 `DpdkAsyncByteStream`
- *          （满足 `galay::async::AsyncByteStream` 概念），使用通道内嵌 `DeferredWaker`、
- *          五态无锁原子状态机与 `moodycamel::ConcurrentQueue` 在 DPDK 轮询线程与
- *          `galay-kernel` 协程调度器之间零悬垂、零阻塞传递字节流、背压事件和关闭命令。
  */
 
 #ifndef GALAY_DPDK_TCP_ASYNC_STREAM_H
@@ -41,8 +36,7 @@ namespace galay::dpdk::tcp
 namespace detail
 {
 
-inline galay::kernel::IOError map_tcp_error(galay::tcp::TcpErrorCode code) noexcept
-{
+inline galay::kernel::IOError map_tcp_error(galay::tcp::TcpErrorCode code) noexcept {
     switch (code) {
     case galay::tcp::TcpErrorCode::kNone:
         return galay::kernel::IOError(galay::kernel::kNotReady, 0);
@@ -63,9 +57,7 @@ inline galay::kernel::IOError map_tcp_error(galay::tcp::TcpErrorCode code) noexc
 class DpdkStreamHub;
 class DpdkAsyncByteStream;
 
-/// @brief `DpdkStreamHub` 队列线程侧的唤醒、资源回收与异常计数。
-struct DpdkStreamHubStats
-{
+struct DpdkStreamHubStats {
     uint64_t immediate_wakes = 0;
     uint64_t deferred_wakes = 0;
     uint64_t connections_reset = 0;
@@ -77,18 +69,11 @@ struct DpdkStreamHubStats
     uint64_t abandoned_reaped = 0;
 };
 
-/**
- * @brief DPDK 轮询线程与协程调度器之间的无锁 TCP 流桥接中心
- * @details 作为 `TcpEndpoint<DpdkStreamHub>` 的 `TcpApplication` 驱动连接事件，
- *          每轮轮询调用 `drive_commands(stack)` 即可把协程提交的写/关闭/窗口消费指令
- *          无锁交付给单线程 `TcpStack`。所有等待器均内嵌于 `Channel` / `DpdkStreamHub`，
- *          绝不向 DPDK 线程暴露协程栈或协程帧裸指针。
- */
-class DpdkStreamHub
-{
+class DpdkStreamHub {
+    using IOError = galay::kernel::IOError;
+
 public:
-    enum class WaitState : uint8_t
-    {
+    enum class WaitState : uint8_t {
         kIdle = 0,
         kPreparing = 1,
         kPending = 2,
@@ -96,12 +81,107 @@ public:
         kDone = 4,
     };
 
-    struct Channel
-    {
-        explicit Channel(galay::tcp::ConnectionId conn_id) noexcept
-            : id(conn_id)
-        {
+    struct WaitSlot {
+        using ResetHook = void (*)(void*) noexcept;
+
+        std::atomic<WaitState> state{WaitState::kIdle};
+        galay::kernel::detail::DeferredWaker waker{};
+
+        [[nodiscard]] bool try_begin_prepare(galay::kernel::Waker&& next_waker) noexcept {
+            auto expected = WaitState::kIdle;
+            if (!state.compare_exchange_strong(
+                    expected, WaitState::kPreparing,
+                    std::memory_order_acquire, std::memory_order_relaxed)) {
+                return false;
+            }
+            std::destroy_at(&waker);
+            std::construct_at(&waker);
+            waker.set_waker(std::move(next_waker));
+            return true;
         }
+
+        void publish_pending() noexcept {
+            state.store(WaitState::kPending, std::memory_order_release);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+
+        [[nodiscard]] bool arm() noexcept { return waker.arm(); }
+
+        [[nodiscard]] WaitState wait_while_processing() const noexcept {
+            auto cur = state.load(std::memory_order_acquire);
+            while (cur == WaitState::kProcessing) {
+                rte_pause();
+                cur = state.load(std::memory_order_acquire);
+            }
+            return cur;
+        }
+
+        void clear_and_idle(ResetHook reset = nullptr, void* ctx = nullptr) noexcept {
+            waker.clear_waker();
+            if (reset != nullptr) {
+                reset(ctx);
+            }
+            state.store(WaitState::kIdle, std::memory_order_release);
+        }
+
+        [[nodiscard]] bool try_reclaim_pending(ResetHook reset = nullptr, void* ctx = nullptr) noexcept {
+            for (;;) {
+                auto cur = wait_while_processing();
+                if (cur != WaitState::kPending) {
+                    return false;
+                }
+                if (state.compare_exchange_weak(
+                        cur, WaitState::kPreparing,
+                        std::memory_order_acquire, std::memory_order_relaxed)) {
+                    clear_and_idle(reset, ctx);
+                    return true;
+                }
+            }
+        }
+
+        void release_slot(ResetHook reset = nullptr, void* ctx = nullptr) noexcept {
+            if (!try_reclaim_pending(reset, ctx)) {
+                clear_and_idle(reset, ctx);
+            }
+        }
+
+        [[nodiscard]] bool try_begin_complete() noexcept {
+            auto expected = WaitState::kPending;
+            return state.compare_exchange_strong(
+                expected, WaitState::kProcessing,
+                std::memory_order_acquire, std::memory_order_relaxed);
+        }
+
+        void restore_pending() noexcept { state.store(WaitState::kPending, std::memory_order_release); }
+
+        void finish_complete(DpdkStreamHubStats& stats) noexcept {
+            if (waker.request_wake()) {
+                ++stats.immediate_wakes;
+            } else {
+                ++stats.deferred_wakes;
+            }
+            state.store(WaitState::kDone, std::memory_order_release);
+        }
+
+        void try_wake(DpdkStreamHubStats& stats) noexcept {
+            if (try_begin_complete()) {
+                finish_complete(stats);
+            }
+        }
+    };
+
+    struct Channel {
+        struct RxHeadLock {
+            std::atomic_flag& flag;
+            explicit RxHeadLock(std::atomic_flag& f) noexcept : flag(f) {
+                while (flag.test_and_set(std::memory_order_acquire)) {
+                    rte_pause();
+                }
+            }
+            ~RxHeadLock() { flag.clear(std::memory_order_release); }
+        };
+
+        explicit Channel(galay::tcp::ConnectionId conn_id) noexcept : id(conn_id) {}
 
         galay::tcp::ConnectionId id{};
         moodycamel::ConcurrentQueue<galay::tcp::TcpPayload> rx_queue{};
@@ -109,104 +189,93 @@ public:
         std::optional<galay::tcp::TcpPayload> rx_current{};
         std::atomic<size_t> pending_consume{0};
 
-        std::atomic<WaitState> read_state{WaitState::kIdle};
-        galay::kernel::detail::DeferredWaker read_waker{};
-
-        std::atomic<WaitState> write_state{WaitState::kIdle};
+        WaitSlot read_slot{};
+        WaitSlot write_slot{};
         const char* write_data = nullptr;
         size_t write_length = 0;
         size_t write_written = 0;
-        std::optional<galay::kernel::IOError> write_error{};
-        galay::kernel::detail::DeferredWaker write_waker{};
+        std::optional<IOError> write_error{};
 
-        std::atomic<WaitState> close_state{WaitState::kIdle};
-        std::optional<galay::kernel::IOError> close_error{};
-        galay::kernel::detail::DeferredWaker close_waker{};
+        WaitSlot close_slot{};
+        std::optional<IOError> close_error{};
 
         std::atomic<bool> peer_closed{false};
         std::atomic<bool> closed{false};
         std::atomic<bool> owner_abandoned{false};
         std::atomic<uint8_t> error_code{static_cast<uint8_t>(galay::tcp::TcpErrorCode::kNone)};
 
-        std::optional<galay::tcp::TcpPayload> take_rx_current() noexcept
-        {
-            while (rx_head_busy.test_and_set(std::memory_order_acquire)) {
-                rte_pause();
-            }
+        static void reset_write_context(void* raw) noexcept {
+            auto* self = static_cast<Channel*>(raw);
+            self->write_data = nullptr;
+            self->write_length = 0;
+            self->write_written = 0;
+            self->write_error.reset();
+        }
+
+        static void reset_close_context(void* raw) noexcept {
+            static_cast<Channel*>(raw)->close_error.reset();
+        }
+
+        std::optional<galay::tcp::TcpPayload> take_rx_current() noexcept {
+            RxHeadLock lock(rx_head_busy);
             auto out = std::move(rx_current);
             rx_current.reset();
-            rx_head_busy.clear(std::memory_order_release);
             return out;
         }
 
-        size_t put_rx_current_if_open(galay::tcp::TcpPayload&& leftover) noexcept
-        {
-            while (rx_head_busy.test_and_set(std::memory_order_acquire)) {
-                rte_pause();
+        std::optional<galay::tcp::TcpPayload> take_next_rx() noexcept {
+            if (auto cur = take_rx_current(); cur.has_value()) {
+                return cur;
             }
-            if (closed.load(std::memory_order_acquire)) {
-                const size_t dropped = leftover.size();
-                rx_head_busy.clear(std::memory_order_release);
-                leftover = galay::tcp::TcpPayload{};
-                return dropped;
-            }
-            rx_current.emplace(std::move(leftover));
-            rx_head_busy.clear(std::memory_order_release);
-            return 0;
+            galay::tcp::TcpPayload next;
+            return rx_queue.try_dequeue(next) ? std::optional<galay::tcp::TcpPayload>(std::move(next)) : std::nullopt;
         }
 
-        bool has_unread_rx() noexcept
-        {
-            while (rx_head_busy.test_and_set(std::memory_order_acquire)) {
-                rte_pause();
+        size_t put_rx_current_if_open(galay::tcp::TcpPayload&& leftover) noexcept {
+            {
+                RxHeadLock lock(rx_head_busy);
+                if (!closed.load(std::memory_order_acquire)) {
+                    rx_current.emplace(std::move(leftover));
+                    return 0;
+                }
             }
-            const bool has_cur = rx_current.has_value() && !rx_current->empty();
-            rx_head_busy.clear(std::memory_order_release);
+            const size_t dropped = leftover.size();
+            leftover = galay::tcp::TcpPayload{};
+            return dropped;
+        }
+
+        bool has_unread_rx() noexcept {
+            bool has_cur = false;
+            {
+                RxHeadLock lock(rx_head_busy);
+                has_cur = rx_current.has_value() && !rx_current->empty();
+            }
             return has_cur || rx_queue.size_approx() > 0;
         }
 
-        galay::kernel::IOError closed_write_error() const noexcept
-        {
-            const auto err = static_cast<galay::tcp::TcpErrorCode>(
-                error_code.load(std::memory_order_acquire));
-            if (err != galay::tcp::TcpErrorCode::kNone) {
-                return detail::map_tcp_error(err);
-            }
-            return galay::kernel::IOError(galay::kernel::kDisconnectError, EPIPE);
+        IOError closed_write_error() const noexcept {
+            const auto err = static_cast<galay::tcp::TcpErrorCode>(error_code.load(std::memory_order_acquire));
+            return err != galay::tcp::TcpErrorCode::kNone
+                ? detail::map_tcp_error(err)
+                : IOError(galay::kernel::kDisconnectError, EPIPE);
         }
     };
 
-    enum class CommandType : uint8_t
-    {
-        kWrite,
-        kConsume,
-        kClose,
-        kReset,
-    };
+    enum class CommandType : uint8_t { kWrite, kConsume, kClose, kReset };
 
-    struct Command
-    {
+    struct Command {
         CommandType type = CommandType::kWrite;
         galay::tcp::ConnectionId id{};
         size_t length = 0;
     };
 
-    explicit DpdkStreamHub(size_t slot_capacity)
-        : m_slots(slot_capacity)
-    {
-    }
-
+    explicit DpdkStreamHub(size_t slot_capacity) : m_slots(slot_capacity) {}
     DpdkStreamHub(const DpdkStreamHub&) = delete;
     DpdkStreamHub& operator=(const DpdkStreamHub&) = delete;
 
-    [[nodiscard]] const DpdkStreamHubStats& stats() const noexcept
-    {
-        return m_stats;
-    }
+    [[nodiscard]] const DpdkStreamHubStats& stats() const noexcept { return m_stats; }
 
-    /// @brief 满足 `TcpApplication` 概念：在 DPDK 队列线程接收 `TcpStack` 事件并唤醒等待协程。
-    void on_tcp_event(galay::tcp::TcpStack& stack, galay::tcp::TcpEvent event)
-    {
+    void on_tcp_event(galay::tcp::TcpStack& stack, galay::tcp::TcpEvent event) {
         const uint32_t slot = event.connection.slot;
         if (slot >= m_slots.size()) {
             return;
@@ -214,41 +283,30 @@ public:
         switch (event.type) {
         case galay::tcp::TcpEventType::kConnected: {
             std::shared_ptr<Channel> channel(new (std::nothrow) Channel(event.connection));
-            if (!channel) {
+            if (!channel || !m_accepted.enqueue(channel)) {
                 ++m_stats.accept_enqueue_failures;
                 reset_if_active(stack, event.connection);
                 return;
             }
-            m_slots[slot] = channel;
-            if (!m_accepted.enqueue(std::move(channel))) {
-                ++m_stats.accept_enqueue_failures;
-                m_slots[slot].reset();
-                reset_if_active(stack, event.connection);
-                return;
-            }
+            m_slots[slot] = std::move(channel);
             std::atomic_thread_fence(std::memory_order_seq_cst);
-            wake_accepter();
+            m_accept_slot.try_wake(m_stats);
             break;
         }
         case galay::tcp::TcpEventType::kData: {
             auto& channel = m_slots[slot];
-            if (!channel || channel->id != event.connection) {
-                const size_t len = event.data.size();
-                event.data = galay::tcp::TcpPayload{};
-                m_stats.unread_bytes_discarded += len;
-                consume_if_active(stack, event.connection, len);
-                reset_if_active(stack, event.connection);
-                return;
-            }
-            if (channel->closed.load(std::memory_order_acquire) ||
+            const bool invalid = !channel || channel->id != event.connection;
+            if (invalid || channel->closed.load(std::memory_order_acquire) ||
                 channel->owner_abandoned.load(std::memory_order_acquire)) {
                 const size_t len = event.data.size();
                 event.data = galay::tcp::TcpPayload{};
                 m_stats.unread_bytes_discarded += len;
-                purge_channel_rx(stack, *channel);
+                if (!invalid) {
+                    drain_and_consume_rx(stack, *channel);
+                    m_slots[slot].reset();
+                }
                 consume_if_active(stack, event.connection, len);
                 reset_if_active(stack, event.connection);
-                m_slots[slot].reset();
                 return;
             }
             if (!event.data.empty()) {
@@ -261,49 +319,30 @@ public:
                     return;
                 }
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                wake_reader(*channel);
+                channel->read_slot.try_wake(m_stats);
             }
             break;
         }
-        case galay::tcp::TcpEventType::kWritable: {
-            auto& channel = m_slots[slot];
-            if (channel && channel->id == event.connection) {
-                if (channel->owner_abandoned.load(std::memory_order_acquire)) {
-                    ++m_stats.abandoned_reaped;
-                    abort_channel_as_reset(stack, slot);
-                    return;
-                }
+        case galay::tcp::TcpEventType::kWritable:
+            if (auto* channel = live_channel_or_reap(stack, slot, event.connection)) {
                 flush_pending_consume(stack, *channel);
                 flush_channel_write(stack, *channel);
             }
             break;
-        }
-        case galay::tcp::TcpEventType::kPeerClosed: {
-            auto& channel = m_slots[slot];
-            if (channel && channel->id == event.connection) {
-                if (channel->owner_abandoned.load(std::memory_order_acquire)) {
-                    ++m_stats.abandoned_reaped;
-                    abort_channel_as_reset(stack, slot);
-                    return;
-                }
+        case galay::tcp::TcpEventType::kPeerClosed:
+            if (auto* channel = live_channel_or_reap(stack, slot, event.connection)) {
                 channel->peer_closed.store(true, std::memory_order_release);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                wake_reader(*channel);
+                channel->read_slot.try_wake(m_stats);
             }
             break;
-        }
-        case galay::tcp::TcpEventType::kClosed: {
-            auto& channel = m_slots[slot];
-            if (channel && channel->id == event.connection) {
-                complete_closed_channel(*channel, galay::tcp::TcpErrorCode::kNone);
-                m_slots[slot].reset();
-            }
-            break;
-        }
+        case galay::tcp::TcpEventType::kClosed:
         case galay::tcp::TcpEventType::kError: {
             auto& channel = m_slots[slot];
             if (channel && channel->id == event.connection) {
-                complete_closed_channel(*channel, event.error);
+                complete_closed_channel(*channel, event.type == galay::tcp::TcpEventType::kError
+                    ? event.error
+                    : galay::tcp::TcpErrorCode::kNone);
                 m_slots[slot].reset();
             }
             break;
@@ -311,9 +350,7 @@ public:
         }
     }
 
-    /// @brief 在 DPDK 轮询线程每轮调用，执行协程提交的发送、窗口消费、关闭命令及失联通道回收。
-    void drive_commands(galay::tcp::TcpStack& stack)
-    {
+    void drive_commands(galay::tcp::TcpStack& stack) {
         Command cmd;
         while (m_commands.try_dequeue(cmd)) {
             if (cmd.id.slot >= m_slots.size()) {
@@ -335,28 +372,23 @@ public:
                 auto pinned = channel;
                 pinned->closed.store(true, std::memory_order_release);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
-                const size_t discarded_rx = drain_and_consume_rx(stack, *pinned);
-                std::optional<galay::kernel::IOError> close_err;
+                size_t discarded_rx = 0;
+                drain_and_consume_rx(stack, *pinned, &discarded_rx);
+                std::optional<IOError> close_err;
                 if (discarded_rx > 0) {
                     reset_if_active(stack, cmd.id);
                     m_slots[cmd.id.slot].reset();
-                } else {
-                    const auto shutdown_res = stack.shutdown_write(cmd.id);
-                    if (!shutdown_res &&
-                        shutdown_res.error() != galay::tcp::TcpErrorCode::kInvalidState &&
-                        shutdown_res.error() != galay::tcp::TcpErrorCode::kNoConnection) {
-                        close_err = detail::map_tcp_error(shutdown_res.error());
-                    }
+                } else if (const auto res = stack.shutdown_write(cmd.id);
+                           !res && res.error() != galay::tcp::TcpErrorCode::kInvalidState &&
+                           res.error() != galay::tcp::TcpErrorCode::kNoConnection) {
+                    close_err = detail::map_tcp_error(res.error());
                 }
-                wake_reader(*pinned);
-                fail_pending_write(*pinned, pinned->closed_write_error());
-                complete_pending_close(*pinned, close_err);
+                finalize_channel_waiters(*pinned, pinned->closed_write_error(), close_err);
                 break;
             }
-            case CommandType::kReset: {
+            case CommandType::kReset:
                 abort_channel_as_reset(stack, cmd.id.slot);
                 break;
-            }
             }
         }
 
@@ -380,78 +412,42 @@ public:
         }
     }
 
-    /// @brief 非阻塞取出一条已建立连接的流（供客户端主动 connect 或服务端 accept 使用）。
     [[nodiscard]] std::optional<DpdkAsyncByteStream> try_take_stream();
-
-    /// @brief 协程等待下一条就绪的 DPDK TCP 流（客户端 connect 完成或服务端 accept 完成）。
     class AcceptAwaitable;
     [[nodiscard]] AcceptAwaitable accept_stream() noexcept;
 
-    [[nodiscard]] bool submit_command(Command cmd) noexcept
-    {
-        return m_commands.enqueue(cmd);
-    }
-
-    void notify_abandoned() noexcept
-    {
-        m_has_abandoned.store(true, std::memory_order_release);
-    }
-
-    void notify_deferred_consume() noexcept
-    {
-        m_has_deferred_consume.store(true, std::memory_order_release);
-    }
+    [[nodiscard]] bool submit_command(Command cmd) noexcept { return m_commands.enqueue(cmd); }
+    void notify_abandoned() noexcept { m_has_abandoned.store(true, std::memory_order_release); }
+    void notify_deferred_consume() noexcept { m_has_deferred_consume.store(true, std::memory_order_release); }
 
 private:
     friend class AcceptAwaitable;
 
-    void notify_waker(galay::kernel::detail::DeferredWaker& waker) noexcept
-    {
-        if (waker.request_wake()) {
-            ++m_stats.immediate_wakes;
-        } else {
-            ++m_stats.deferred_wakes;
+    Channel* live_channel_or_reap(galay::tcp::TcpStack& stack,
+                                  uint32_t slot,
+                                  galay::tcp::ConnectionId id) noexcept {
+        auto& channel = m_slots[slot];
+        if (!channel || channel->id != id) {
+            return nullptr;
+        }
+        if (channel->owner_abandoned.load(std::memory_order_acquire)) {
+            ++m_stats.abandoned_reaped;
+            abort_channel_as_reset(stack, slot);
+            return nullptr;
+        }
+        return channel.get();
+    }
+
+    void consume_if_active(galay::tcp::TcpStack& stack, galay::tcp::ConnectionId id, size_t bytes) noexcept {
+        if (bytes > 0) {
+            if (const auto res = stack.consume(id, bytes);
+                !res && res.error() != galay::tcp::TcpErrorCode::kNoConnection) {
+                ++m_stats.consume_errors;
+            }
         }
     }
 
-    void wake_reader(Channel& channel) noexcept
-    {
-        auto expected = WaitState::kPending;
-        if (channel.read_state.compare_exchange_strong(
-                expected, WaitState::kProcessing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
-            notify_waker(channel.read_waker);
-            channel.read_state.store(WaitState::kDone, std::memory_order_release);
-        }
-    }
-
-    void wake_accepter() noexcept
-    {
-        auto expected = WaitState::kPending;
-        if (m_accept_state.compare_exchange_strong(
-                expected, WaitState::kProcessing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
-            notify_waker(m_accept_waker);
-            m_accept_state.store(WaitState::kDone, std::memory_order_release);
-        }
-    }
-
-    void consume_if_active(galay::tcp::TcpStack& stack,
-                           galay::tcp::ConnectionId id,
-                           size_t bytes) noexcept
-    {
-        if (bytes == 0) {
-            return;
-        }
-        const auto res = stack.consume(id, bytes);
-        if (!res && res.error() != galay::tcp::TcpErrorCode::kNoConnection) {
-            ++m_stats.consume_errors;
-        }
-    }
-
-    void reset_if_active(galay::tcp::TcpStack& stack,
-                         galay::tcp::ConnectionId id) noexcept
-    {
+    void reset_if_active(galay::tcp::TcpStack& stack, galay::tcp::ConnectionId id) noexcept {
         const auto res = stack.reset(id);
         if (res) {
             ++m_stats.connections_reset;
@@ -461,15 +457,11 @@ private:
         }
     }
 
-    void flush_pending_consume(galay::tcp::TcpStack& stack, Channel& channel) noexcept
-    {
-        const size_t bytes = channel.pending_consume.exchange(0, std::memory_order_acq_rel);
-        consume_if_active(stack, channel.id, bytes);
+    void flush_pending_consume(galay::tcp::TcpStack& stack, Channel& channel) noexcept {
+        consume_if_active(stack, channel.id, channel.pending_consume.exchange(0, std::memory_order_acq_rel));
     }
 
-    size_t drain_and_consume_rx(galay::tcp::TcpStack& stack, Channel& channel) noexcept
-    {
-        const size_t already_read = channel.pending_consume.exchange(0, std::memory_order_acq_rel);
+    [[nodiscard]] static size_t drain_unread_rx_payloads(Channel& channel) noexcept {
         size_t unread_drained = 0;
         if (auto cur = channel.take_rx_current(); cur.has_value()) {
             unread_drained += cur->size();
@@ -479,288 +471,266 @@ private:
             unread_drained += queued.size();
             queued = galay::tcp::TcpPayload{};
         }
-        m_stats.unread_bytes_discarded += unread_drained;
-        consume_if_active(stack, channel.id, already_read + unread_drained);
         return unread_drained;
     }
 
-    void purge_channel_rx(galay::tcp::TcpStack& stack, Channel& channel) noexcept
-    {
+    void drain_and_consume_rx(galay::tcp::TcpStack& stack, Channel& channel, size_t* out_unread = nullptr) noexcept {
         const size_t already_read = channel.pending_consume.exchange(0, std::memory_order_acq_rel);
-        size_t unread_drained = 0;
-        if (auto cur = channel.take_rx_current(); cur.has_value()) {
-            unread_drained += cur->size();
-        }
-        galay::tcp::TcpPayload queued;
-        while (channel.rx_queue.try_dequeue(queued)) {
-            unread_drained += queued.size();
-            queued = galay::tcp::TcpPayload{};
-        }
+        const size_t unread_drained = drain_unread_rx_payloads(channel);
         m_stats.unread_bytes_discarded += unread_drained;
         consume_if_active(stack, channel.id, already_read + unread_drained);
-    }
-
-    void release_closed_channel_rx(Channel& channel) noexcept
-    {
-        channel.pending_consume.store(0, std::memory_order_release);
-        size_t unread_drained = 0;
-        if (auto cur = channel.take_rx_current(); cur.has_value()) {
-            unread_drained += cur->size();
-        }
-        galay::tcp::TcpPayload queued;
-        while (channel.rx_queue.try_dequeue(queued)) {
-            unread_drained += queued.size();
-            queued = galay::tcp::TcpPayload{};
-        }
-        m_stats.unread_bytes_discarded += unread_drained;
-    }
-
-    void fail_pending_write(Channel& channel, galay::kernel::IOError err) noexcept
-    {
-        auto expected = WaitState::kPending;
-        if (channel.write_state.compare_exchange_strong(
-                expected, WaitState::kProcessing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
-            channel.write_error = err;
-            notify_waker(channel.write_waker);
-            channel.write_state.store(WaitState::kDone, std::memory_order_release);
+        if (out_unread != nullptr) {
+            *out_unread = unread_drained;
         }
     }
 
-    void complete_pending_close(Channel& channel,
-                                std::optional<galay::kernel::IOError> err) noexcept
-    {
-        auto expected = WaitState::kPending;
-        if (channel.close_state.compare_exchange_strong(
-                expected, WaitState::kProcessing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
-            channel.close_error = err;
-            notify_waker(channel.close_waker);
-            channel.close_state.store(WaitState::kDone, std::memory_order_release);
+    void finalize_channel_waiters(Channel& channel, IOError write_err, std::optional<IOError> close_err) noexcept {
+        channel.read_slot.try_wake(m_stats);
+        if (channel.write_slot.try_begin_complete()) {
+            channel.write_error = write_err;
+            channel.write_slot.finish_complete(m_stats);
+        }
+        if (channel.close_slot.try_begin_complete()) {
+            channel.close_error = close_err;
+            channel.close_slot.finish_complete(m_stats);
         }
     }
 
-    void abort_channel_as_reset(galay::tcp::TcpStack& stack, uint32_t slot) noexcept
-    {
+    void abort_channel_as_reset(galay::tcp::TcpStack& stack, uint32_t slot) noexcept {
         auto pinned = std::move(m_slots[slot]);
         if (!pinned) {
             return;
         }
-        pinned->error_code.store(
-            static_cast<uint8_t>(galay::tcp::TcpErrorCode::kReset), std::memory_order_release);
+        pinned->error_code.store(static_cast<uint8_t>(galay::tcp::TcpErrorCode::kReset), std::memory_order_release);
         pinned->closed.store(true, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        purge_channel_rx(stack, *pinned);
+        drain_and_consume_rx(stack, *pinned);
         reset_if_active(stack, pinned->id);
-        wake_reader(*pinned);
-        fail_pending_write(*pinned, detail::map_tcp_error(galay::tcp::TcpErrorCode::kReset));
-        complete_pending_close(*pinned, std::nullopt);
+        finalize_channel_waiters(*pinned, detail::map_tcp_error(galay::tcp::TcpErrorCode::kReset), std::nullopt);
     }
 
-    void flush_channel_write(galay::tcp::TcpStack& stack, Channel& channel) noexcept
-    {
-        auto expected = WaitState::kPending;
-        if (!channel.write_state.compare_exchange_strong(
-                expected, WaitState::kProcessing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
+    void flush_channel_write(galay::tcp::TcpStack& stack, Channel& channel) noexcept {
+        if (!channel.write_slot.try_begin_complete()) {
             return;
         }
         if (channel.closed.load(std::memory_order_acquire)) {
             channel.write_error = channel.closed_write_error();
-            notify_waker(channel.write_waker);
-            channel.write_state.store(WaitState::kDone, std::memory_order_release);
+            channel.write_slot.finish_complete(m_stats);
             return;
         }
         const auto bytes = std::span<const std::byte>(
-            reinterpret_cast<const std::byte*>(channel.write_data),
-            channel.write_length);
+            reinterpret_cast<const std::byte*>(channel.write_data), channel.write_length);
         const auto sent = stack.send(channel.id, bytes);
         if (!sent) {
             if (sent.error() == galay::tcp::TcpErrorCode::kWouldBlock) {
-                channel.write_state.store(WaitState::kPending, std::memory_order_release);
+                channel.write_slot.restore_pending();
                 return;
             }
             const auto ch_err = static_cast<galay::tcp::TcpErrorCode>(
                 channel.error_code.load(std::memory_order_acquire));
             channel.write_error = detail::map_tcp_error(
                 ch_err != galay::tcp::TcpErrorCode::kNone ? ch_err : sent.error());
-            notify_waker(channel.write_waker);
-            channel.write_state.store(WaitState::kDone, std::memory_order_release);
+            channel.write_slot.finish_complete(m_stats);
             return;
         }
         if (*sent == 0 && channel.write_length > 0) {
-            channel.write_state.store(WaitState::kPending, std::memory_order_release);
+            channel.write_slot.restore_pending();
             return;
         }
         channel.write_written = *sent;
-        notify_waker(channel.write_waker);
-        channel.write_state.store(WaitState::kDone, std::memory_order_release);
+        channel.write_slot.finish_complete(m_stats);
     }
 
-    void complete_closed_channel(Channel& channel,
-                                 galay::tcp::TcpErrorCode err) noexcept
-    {
+    void complete_closed_channel(Channel& channel, galay::tcp::TcpErrorCode err) noexcept {
         if (err != galay::tcp::TcpErrorCode::kNone) {
             channel.error_code.store(static_cast<uint8_t>(err), std::memory_order_release);
         }
         channel.closed.store(true, std::memory_order_release);
         std::atomic_thread_fence(std::memory_order_seq_cst);
-        release_closed_channel_rx(channel);
-        wake_reader(channel);
-
+        channel.pending_consume.store(0, std::memory_order_release);
+        m_stats.unread_bytes_discarded += drain_unread_rx_payloads(channel);
         const auto write_err = err != galay::tcp::TcpErrorCode::kNone
             ? detail::map_tcp_error(err)
             : channel.closed_write_error();
-        fail_pending_write(channel, write_err);
-        complete_pending_close(channel, std::nullopt);
+        finalize_channel_waiters(channel, write_err, std::nullopt);
     }
 
     std::vector<std::shared_ptr<Channel>> m_slots;
     moodycamel::ConcurrentQueue<std::shared_ptr<Channel>> m_accepted{};
     moodycamel::ConcurrentQueue<Command> m_commands{};
-    std::atomic<WaitState> m_accept_state{WaitState::kIdle};
-    galay::kernel::detail::DeferredWaker m_accept_waker{};
+    WaitSlot m_accept_slot{};
     std::atomic<bool> m_has_deferred_consume{false};
     std::atomic<bool> m_has_abandoned{false};
     DpdkStreamHubStats m_stats{};
 };
 
-/**
- * @brief 满足 `galay::async::AsyncByteStream` 概念的 DPDK 用户态异步 TCP 流
- */
-class DpdkAsyncByteStream
+namespace detail
 {
+
+class SlotOwner {
 public:
-    class RecvAwaitable
-    {
+    using ResetHook = DpdkStreamHub::WaitSlot::ResetHook;
+
+    SlotOwner() noexcept = default;
+    SlotOwner(const SlotOwner&) = delete;
+    SlotOwner& operator=(const SlotOwner&) = delete;
+    SlotOwner& operator=(SlotOwner&&) = delete;
+    SlotOwner(SlotOwner&& other) noexcept
+        : m_slot(std::exchange(other.m_slot, nullptr))
+        , m_ctx(std::exchange(other.m_ctx, nullptr))
+        , m_reset(std::exchange(other.m_reset, nullptr)) {}
+    ~SlotOwner() { release_owned_slot(); }
+
+protected:
+    [[nodiscard]] bool owns_slot() const noexcept { return m_slot != nullptr; }
+
+    [[nodiscard]] bool try_acquire_slot(DpdkStreamHub::WaitSlot& slot,
+                                        galay::kernel::Waker&& waker,
+                                        void* ctx = nullptr,
+                                        ResetHook reset = nullptr) noexcept {
+        if (!slot.try_begin_prepare(std::move(waker))) {
+            return false;
+        }
+        m_slot = &slot;
+        m_ctx = ctx;
+        m_reset = reset;
+        return true;
+    }
+
+    template <typename Promise, typename ReadyFn>
+    bool suspend_poll_slot(DpdkStreamHub::WaitSlot& slot,
+                           std::coroutine_handle<Promise> handle,
+                           ReadyFn&& ready_fn,
+                           bool* out_busy) noexcept {
+        if (!try_acquire_slot(slot, galay::kernel::Waker(handle))) {
+            *out_busy = true;
+            return false;
+        }
+        slot.publish_pending();
+        if (ready_fn() && try_reclaim_slot()) {
+            return false;
+        }
+        return slot.arm();
+    }
+
+    [[nodiscard]] bool try_reclaim_slot() noexcept {
+        if (m_slot == nullptr || !m_slot->try_reclaim_pending(m_reset, m_ctx)) {
+            return false;
+        }
+        m_slot = nullptr;
+        m_ctx = nullptr;
+        m_reset = nullptr;
+        return true;
+    }
+
+    void release_owned_slot() noexcept {
+        if (auto* slot = std::exchange(m_slot, nullptr)) {
+            auto* ctx = std::exchange(m_ctx, nullptr);
+            auto reset = std::exchange(m_reset, nullptr);
+            slot->release_slot(reset, ctx);
+        }
+    }
+
+private:
+    DpdkStreamHub::WaitSlot* m_slot = nullptr;
+    void* m_ctx = nullptr;
+    ResetHook m_reset = nullptr;
+};
+
+// ChannelHolder (base #1) outlives SlotOwner (base #2), so ~SlotOwner() releases the slot while m_channel is alive.
+struct ChannelHolder {
+    DpdkStreamHub* m_hub = nullptr;
+    std::shared_ptr<DpdkStreamHub::Channel> m_channel;
+
+    ChannelHolder(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> ch) noexcept
+        : m_hub(hub), m_channel(std::move(ch)) {}
+    ChannelHolder(ChannelHolder&& other) noexcept
+        : m_hub(std::exchange(other.m_hub, nullptr)), m_channel(std::move(other.m_channel)) {}
+};
+
+class ChannelAwaitableBase : protected ChannelHolder, public SlotOwner {
+public:
+    ChannelAwaitableBase(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
+        : ChannelHolder(hub, std::move(channel)) {}
+    ChannelAwaitableBase(ChannelAwaitableBase&&) noexcept = default;
+    ~ChannelAwaitableBase() = default;
+
+protected:
+    bool publish_and_submit(DpdkStreamHub::WaitSlot& slot,
+                            DpdkStreamHub::Command cmd,
+                            std::optional<galay::kernel::IOError>* closed_err,
+                            std::optional<galay::kernel::IOError>* submit_err) noexcept {
+        slot.publish_pending();
+        if (m_channel->closed.load(std::memory_order_acquire)) {
+            if (try_reclaim_slot()) {
+                if (closed_err != nullptr) {
+                    *closed_err = m_channel->closed_write_error();
+                }
+                return false;
+            }
+            return slot.arm();
+        }
+        if (!m_hub->submit_command(cmd) && try_reclaim_slot()) {
+            if (submit_err != nullptr) {
+                *submit_err = galay::kernel::IOError(galay::kernel::kSendFailed, ENOMEM);
+            }
+            return false;
+        }
+        return slot.arm();
+    }
+};
+
+} // namespace detail
+
+class DpdkAsyncByteStream {
+    using IOError = galay::kernel::IOError;
+
+public:
+    class RecvAwaitable : public detail::ChannelAwaitableBase {
     public:
         RecvAwaitable(DpdkStreamHub* hub,
                       std::shared_ptr<DpdkStreamHub::Channel> channel,
                       char* buffer,
                       size_t length) noexcept
-            : m_hub(hub)
-            , m_channel(std::move(channel))
-            , m_buffer(buffer)
-            , m_length(length)
-        {
-        }
+            : ChannelAwaitableBase(hub, std::move(channel)), m_buffer(buffer), m_length(length) {}
+        RecvAwaitable(RecvAwaitable&&) noexcept = default;
+        ~RecvAwaitable() = default;
 
-        RecvAwaitable(const RecvAwaitable&) = delete;
-        RecvAwaitable& operator=(const RecvAwaitable&) = delete;
-        RecvAwaitable& operator=(RecvAwaitable&&) = delete;
-
-        RecvAwaitable(RecvAwaitable&& other) noexcept
-            : m_hub(std::exchange(other.m_hub, nullptr))
-            , m_channel(std::move(other.m_channel))
-            , m_buffer(std::exchange(other.m_buffer, nullptr))
-            , m_length(std::exchange(other.m_length, 0))
-            , m_result(std::move(other.m_result))
-            , m_owns_slot(std::exchange(other.m_owns_slot, false))
-        {
-        }
-
-        ~RecvAwaitable()
-        {
-            if (m_owns_slot) {
-                release_slot();
-            }
-        }
-
-        bool await_ready() noexcept
-        {
-            return try_complete();
-        }
+        bool await_ready() noexcept { return try_complete(); }
 
         template <typename Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
-        {
-            auto expected = DpdkStreamHub::WaitState::kIdle;
-            if (!m_channel->read_state.compare_exchange_strong(
-                    expected, DpdkStreamHub::WaitState::kPreparing,
-                    std::memory_order_acquire, std::memory_order_relaxed)) {
-                m_result = std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EBUSY));
-                return false;
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+            bool busy = false;
+            const bool suspended = suspend_poll_slot(
+                m_channel->read_slot, handle, [this]() noexcept { return try_complete(); }, &busy);
+            if (busy) {
+                m_result = std::unexpected(IOError(galay::kernel::kNotReady, EBUSY));
             }
-            m_owns_slot = true;
-            std::destroy_at(&m_channel->read_waker);
-            std::construct_at(&m_channel->read_waker);
-            m_channel->read_waker.set_waker(galay::kernel::Waker(handle));
-            m_channel->read_state.store(DpdkStreamHub::WaitState::kPending, std::memory_order_release);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-
-            if (try_complete()) {
-                auto pending = DpdkStreamHub::WaitState::kPending;
-                if (m_channel->read_state.compare_exchange_strong(
-                        pending, DpdkStreamHub::WaitState::kPreparing,
-                        std::memory_order_acquire, std::memory_order_relaxed)) {
-                    m_channel->read_waker.clear_waker();
-                    m_channel->read_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-                    m_owns_slot = false;
-                    return false;
-                }
-            }
-            return m_channel->read_waker.arm();
+            return suspended;
         }
 
-        std::expected<size_t, galay::kernel::IOError> await_resume() noexcept
-        {
-            if (m_owns_slot) {
-                release_slot();
-            }
+        std::expected<size_t, IOError> await_resume() noexcept {
+            release_owned_slot();
             if (!m_result.has_value() && !try_complete()) {
-                return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EAGAIN));
+                return std::unexpected(IOError(galay::kernel::kNotReady, EAGAIN));
             }
             return std::move(*m_result);
         }
 
     private:
-        void release_slot() noexcept
-        {
-            if (!m_owns_slot || !m_channel) {
-                m_owns_slot = false;
-                return;
-            }
-            for (;;) {
-                auto state = m_channel->read_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                    continue;
-                }
-                if (state == DpdkStreamHub::WaitState::kPending) {
-                    if (!m_channel->read_state.compare_exchange_weak(
-                            state, DpdkStreamHub::WaitState::kPreparing,
-                            std::memory_order_acquire, std::memory_order_relaxed)) {
-                        continue;
-                    }
-                }
-                break;
-            }
-            m_channel->read_waker.clear_waker();
-            m_channel->read_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-            m_owns_slot = false;
-        }
-
-        bool try_complete() noexcept
-        {
+        bool try_complete() noexcept {
             if (!m_channel || !m_hub) {
-                m_result = std::unexpected(galay::kernel::IOError(galay::kernel::kClosed, EBADF));
+                m_result = std::unexpected(IOError(galay::kernel::kClosed, EBADF));
                 return true;
             }
             if (m_length == 0) {
                 m_result = size_t{0};
                 return true;
             }
-            auto current = m_channel->take_rx_current();
-            if (!current.has_value()) {
-                galay::tcp::TcpPayload next;
-                if (m_channel->rx_queue.try_dequeue(next)) {
-                    current.emplace(std::move(next));
-                }
-            }
-            if (current.has_value()) {
+            if (auto current = m_channel->take_next_rx(); current.has_value()) {
                 size_t total = 0;
                 size_t extra_consumed = 0;
-                while (total < m_length && current.has_value()) {
+                while (current.has_value()) {
                     const auto bytes = current->bytes();
                     const size_t take = std::min(bytes.size(), m_length - total);
                     if (take > 0) {
@@ -773,19 +743,9 @@ public:
                         extra_consumed += m_channel->put_rx_current_if_open(std::move(leftover));
                         break;
                     }
-                    current.reset();
-                    if (total < m_length) {
-                        galay::tcp::TcpPayload next;
-                        if (m_channel->rx_queue.try_dequeue(next)) {
-                            current.emplace(std::move(next));
-                        }
-                    }
+                    current = (total < m_length) ? m_channel->take_next_rx() : std::nullopt;
                 }
-                if (current.has_value()) {
-                    extra_consumed += m_channel->put_rx_current_if_open(std::move(*current));
-                }
-                const size_t consume_bytes = total + extra_consumed;
-                if (consume_bytes > 0) {
+                if (const size_t consume_bytes = total + extra_consumed; consume_bytes > 0) {
                     m_channel->pending_consume.fetch_add(consume_bytes, std::memory_order_acq_rel);
                     if (!m_hub->submit_command({DpdkStreamHub::CommandType::kConsume, m_channel->id, 0})) {
                         m_hub->notify_deferred_consume();
@@ -794,9 +754,7 @@ public:
                 m_result = total;
                 return true;
             }
-
-            // Load closed / peer_closed (acquire) BEFORE error_code (acquire) so kReset (ECONNRESET)
-            // published before closed=true is never misreported as clean 0 EOF.
+            // Load closed / peer_closed (acquire) BEFORE error_code (acquire) so kReset is never reported as 0 EOF.
             const bool is_closed = m_channel->closed.load(std::memory_order_acquire);
             const bool is_peer_closed = m_channel->peer_closed.load(std::memory_order_acquire);
             const auto err = static_cast<galay::tcp::TcpErrorCode>(
@@ -812,53 +770,24 @@ public:
             return false;
         }
 
-        DpdkStreamHub* m_hub;
-        std::shared_ptr<DpdkStreamHub::Channel> m_channel;
-        char* m_buffer;
-        size_t m_length;
-        std::optional<std::expected<size_t, galay::kernel::IOError>> m_result;
-        bool m_owns_slot = false;
+        char* m_buffer = nullptr;
+        size_t m_length = 0;
+        std::optional<std::expected<size_t, IOError>> m_result;
     };
 
-    class SendAwaitable
-    {
+    class SendAwaitable : public detail::ChannelAwaitableBase {
     public:
         SendAwaitable(DpdkStreamHub* hub,
                       std::shared_ptr<DpdkStreamHub::Channel> channel,
                       const char* buffer,
                       size_t length) noexcept
-            : m_hub(hub)
-            , m_channel(std::move(channel))
-            , m_buffer(buffer)
-            , m_length(length)
-        {
-        }
+            : ChannelAwaitableBase(hub, std::move(channel)), m_buffer(buffer), m_length(length) {}
+        SendAwaitable(SendAwaitable&&) noexcept = default;
+        ~SendAwaitable() = default;
 
-        SendAwaitable(const SendAwaitable&) = delete;
-        SendAwaitable& operator=(const SendAwaitable&) = delete;
-        SendAwaitable& operator=(SendAwaitable&&) = delete;
-
-        SendAwaitable(SendAwaitable&& other) noexcept
-            : m_hub(std::exchange(other.m_hub, nullptr))
-            , m_channel(std::move(other.m_channel))
-            , m_buffer(std::exchange(other.m_buffer, nullptr))
-            , m_length(std::exchange(other.m_length, 0))
-            , m_local_result(std::move(other.m_local_result))
-            , m_owns_slot(std::exchange(other.m_owns_slot, false))
-        {
-        }
-
-        ~SendAwaitable()
-        {
-            if (m_owns_slot) {
-                release_slot();
-            }
-        }
-
-        bool await_ready() noexcept
-        {
+        bool await_ready() noexcept {
             if (!m_channel || !m_hub) {
-                m_local_result = std::unexpected(galay::kernel::IOError(galay::kernel::kClosed, EBADF));
+                m_local_result = std::unexpected(IOError(galay::kernel::kClosed, EBADF));
                 return true;
             }
             if (m_length == 0) {
@@ -873,291 +802,89 @@ public:
         }
 
         template <typename Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
-        {
-            auto expected = DpdkStreamHub::WaitState::kIdle;
-            if (!m_channel->write_state.compare_exchange_strong(
-                    expected, DpdkStreamHub::WaitState::kPreparing,
-                    std::memory_order_acquire, std::memory_order_relaxed)) {
-                m_local_result = std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EBUSY));
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+            if (!try_acquire_slot(m_channel->write_slot, galay::kernel::Waker(handle),
+                                  m_channel.get(), &DpdkStreamHub::Channel::reset_write_context)) {
+                m_local_result = std::unexpected(IOError(galay::kernel::kNotReady, EBUSY));
                 return false;
             }
-            m_owns_slot = true;
-            std::destroy_at(&m_channel->write_waker);
-            std::construct_at(&m_channel->write_waker);
-            m_channel->write_waker.set_waker(galay::kernel::Waker(handle));
             m_channel->write_data = m_buffer;
             m_channel->write_length = m_length;
             m_channel->write_written = 0;
             m_channel->write_error.reset();
-            m_channel->write_state.store(DpdkStreamHub::WaitState::kPending, std::memory_order_release);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
 
-            if (m_channel->closed.load(std::memory_order_acquire)) {
-                if (try_reclaim_pending_slot()) {
-                    m_local_result = std::unexpected(m_channel->closed_write_error());
-                    return false;
-                }
-                return m_channel->write_waker.arm();
+            std::optional<IOError> err;
+            const bool suspended = publish_and_submit(
+                m_channel->write_slot, {DpdkStreamHub::CommandType::kWrite, m_channel->id, m_length}, &err, &err);
+            if (err.has_value()) {
+                m_local_result = std::unexpected(*err);
             }
-            if (!m_hub->submit_command({DpdkStreamHub::CommandType::kWrite, m_channel->id, m_length})) {
-                if (try_reclaim_pending_slot()) {
-                    m_local_result = std::unexpected(
-                        galay::kernel::IOError(galay::kernel::kSendFailed, ENOMEM));
-                    return false;
-                }
-            }
-            return m_channel->write_waker.arm();
+            return suspended;
         }
 
-        std::expected<size_t, galay::kernel::IOError> await_resume() noexcept
-        {
-            if (m_owns_slot) {
-                while (m_channel->write_state.load(std::memory_order_acquire) ==
-                       DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
+        std::expected<size_t, IOError> await_resume() noexcept {
+            if (owns_slot()) {
+                const bool done = m_channel->write_slot.wait_while_processing() == DpdkStreamHub::WaitState::kDone;
+                if (done) {
+                    m_local_result = m_channel->write_error.has_value()
+                        ? std::expected<size_t, IOError>(std::unexpect, *m_channel->write_error)
+                        : std::expected<size_t, IOError>(m_channel->write_written);
                 }
-                const auto state = m_channel->write_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kDone) {
-                    if (m_channel->write_error.has_value()) {
-                        m_local_result = std::unexpected(*m_channel->write_error);
-                    } else {
-                        m_local_result = m_channel->write_written;
-                    }
-                    m_channel->write_waker.clear_waker();
-                    m_channel->write_data = nullptr;
-                    m_channel->write_length = 0;
-                    m_channel->write_written = 0;
-                    m_channel->write_error.reset();
-                    m_channel->write_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-                    m_owns_slot = false;
-                } else {
-                    release_slot();
-                    return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EAGAIN));
+                release_owned_slot();
+                if (!done) {
+                    return std::unexpected(IOError(galay::kernel::kNotReady, EAGAIN));
                 }
             }
-            if (m_local_result.has_value()) {
-                return std::move(*m_local_result);
-            }
-            return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EAGAIN));
+            return m_local_result.has_value()
+                ? std::move(*m_local_result)
+                : std::unexpected(IOError(galay::kernel::kNotReady, EAGAIN));
         }
 
     private:
-        bool try_reclaim_pending_slot() noexcept
-        {
-            for (;;) {
-                auto state = m_channel->write_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                    continue;
-                }
-                if (state == DpdkStreamHub::WaitState::kPending) {
-                    if (!m_channel->write_state.compare_exchange_weak(
-                            state, DpdkStreamHub::WaitState::kPreparing,
-                            std::memory_order_acquire, std::memory_order_relaxed)) {
-                        continue;
-                    }
-                    m_channel->write_waker.clear_waker();
-                    m_channel->write_data = nullptr;
-                    m_channel->write_length = 0;
-                    m_channel->write_written = 0;
-                    m_channel->write_error.reset();
-                    m_channel->write_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-                    m_owns_slot = false;
-                    return true;
-                }
-                return false;
-            }
-        }
-
-        void release_slot() noexcept
-        {
-            if (!m_owns_slot || !m_channel) {
-                m_owns_slot = false;
-                return;
-            }
-            for (;;) {
-                auto state = m_channel->write_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                    continue;
-                }
-                if (state == DpdkStreamHub::WaitState::kPending) {
-                    if (!m_channel->write_state.compare_exchange_weak(
-                            state, DpdkStreamHub::WaitState::kPreparing,
-                            std::memory_order_acquire, std::memory_order_relaxed)) {
-                        continue;
-                    }
-                }
-                break;
-            }
-            m_channel->write_waker.clear_waker();
-            m_channel->write_data = nullptr;
-            m_channel->write_length = 0;
-            m_channel->write_written = 0;
-            m_channel->write_error.reset();
-            m_channel->write_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-            m_owns_slot = false;
-        }
-
-        DpdkStreamHub* m_hub;
-        std::shared_ptr<DpdkStreamHub::Channel> m_channel;
-        const char* m_buffer;
-        size_t m_length;
-        std::optional<std::expected<size_t, galay::kernel::IOError>> m_local_result;
-        bool m_owns_slot = false;
+        const char* m_buffer = nullptr;
+        size_t m_length = 0;
+        std::optional<std::expected<size_t, IOError>> m_local_result;
     };
 
-    class CloseAwaitable
-    {
+    class CloseAwaitable : public detail::ChannelAwaitableBase {
     public:
-        CloseAwaitable(DpdkStreamHub* hub,
-                       std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
-            : m_hub(hub)
-            , m_channel(std::move(channel))
-        {
-        }
+        CloseAwaitable(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
+            : ChannelAwaitableBase(hub, std::move(channel)) {}
+        CloseAwaitable(CloseAwaitable&&) noexcept = default;
+        ~CloseAwaitable() = default;
 
-        CloseAwaitable(const CloseAwaitable&) = delete;
-        CloseAwaitable& operator=(const CloseAwaitable&) = delete;
-        CloseAwaitable& operator=(CloseAwaitable&&) = delete;
-
-        CloseAwaitable(CloseAwaitable&& other) noexcept
-            : m_hub(std::exchange(other.m_hub, nullptr))
-            , m_channel(std::move(other.m_channel))
-            , m_local_error(std::move(other.m_local_error))
-            , m_owns_slot(std::exchange(other.m_owns_slot, false))
-        {
-        }
-
-        ~CloseAwaitable()
-        {
-            if (m_owns_slot) {
-                release_slot();
-            }
-        }
-
-        bool await_ready() noexcept
-        {
+        bool await_ready() noexcept {
             return !m_channel || !m_hub || m_channel->closed.load(std::memory_order_acquire);
         }
 
         template <typename Promise>
-        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
-        {
-            auto expected = DpdkStreamHub::WaitState::kIdle;
-            if (!m_channel->close_state.compare_exchange_strong(
-                    expected, DpdkStreamHub::WaitState::kPreparing,
-                    std::memory_order_acquire, std::memory_order_relaxed)) {
+        bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+            if (!try_acquire_slot(m_channel->close_slot, galay::kernel::Waker(handle),
+                                  m_channel.get(), &DpdkStreamHub::Channel::reset_close_context)) {
                 return false;
             }
-            m_owns_slot = true;
-            std::destroy_at(&m_channel->close_waker);
-            std::construct_at(&m_channel->close_waker);
-            m_channel->close_waker.set_waker(galay::kernel::Waker(handle));
             m_channel->close_error.reset();
-            m_channel->close_state.store(DpdkStreamHub::WaitState::kPending, std::memory_order_release);
-            std::atomic_thread_fence(std::memory_order_seq_cst);
-
-            if (m_channel->closed.load(std::memory_order_acquire)) {
-                if (try_reclaim_pending_slot()) {
-                    return false;
-                }
-                return m_channel->close_waker.arm();
-            }
-            if (!m_hub->submit_command({DpdkStreamHub::CommandType::kClose, m_channel->id, 0})) {
-                if (try_reclaim_pending_slot()) {
-                    m_local_error = galay::kernel::IOError(galay::kernel::kSendFailed, ENOMEM);
-                    return false;
-                }
-            }
-            return m_channel->close_waker.arm();
+            return publish_and_submit(
+                m_channel->close_slot, {DpdkStreamHub::CommandType::kClose, m_channel->id, 0}, nullptr, &m_local_error);
         }
 
-        std::expected<void, galay::kernel::IOError> await_resume() noexcept
-        {
-            if (m_owns_slot) {
-                while (m_channel->close_state.load(std::memory_order_acquire) ==
-                       DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                }
-                if (m_channel->close_state.load(std::memory_order_acquire) ==
-                    DpdkStreamHub::WaitState::kDone) {
+        std::expected<void, IOError> await_resume() noexcept {
+            if (owns_slot()) {
+                if (m_channel->close_slot.wait_while_processing() == DpdkStreamHub::WaitState::kDone) {
                     m_local_error = m_channel->close_error;
                 }
-                release_slot();
+                release_owned_slot();
             }
-            if (m_local_error.has_value()) {
-                return std::unexpected(*m_local_error);
-            }
-            return {};
+            return m_local_error.has_value() ? std::unexpected(*m_local_error) : std::expected<void, IOError>{};
         }
 
     private:
-        bool try_reclaim_pending_slot() noexcept
-        {
-            for (;;) {
-                auto state = m_channel->close_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                    continue;
-                }
-                if (state == DpdkStreamHub::WaitState::kPending) {
-                    if (!m_channel->close_state.compare_exchange_weak(
-                            state, DpdkStreamHub::WaitState::kPreparing,
-                            std::memory_order_acquire, std::memory_order_relaxed)) {
-                        continue;
-                    }
-                    m_channel->close_waker.clear_waker();
-                    m_channel->close_error.reset();
-                    m_channel->close_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-                    m_owns_slot = false;
-                    return true;
-                }
-                return false;
-            }
-        }
-
-        void release_slot() noexcept
-        {
-            if (!m_owns_slot || !m_channel) {
-                m_owns_slot = false;
-                return;
-            }
-            for (;;) {
-                auto state = m_channel->close_state.load(std::memory_order_acquire);
-                if (state == DpdkStreamHub::WaitState::kProcessing) {
-                    rte_pause();
-                    continue;
-                }
-                if (state == DpdkStreamHub::WaitState::kPending) {
-                    if (!m_channel->close_state.compare_exchange_weak(
-                            state, DpdkStreamHub::WaitState::kPreparing,
-                            std::memory_order_acquire, std::memory_order_relaxed)) {
-                        continue;
-                    }
-                }
-                break;
-            }
-            m_channel->close_waker.clear_waker();
-            m_channel->close_error.reset();
-            m_channel->close_state.store(DpdkStreamHub::WaitState::kIdle, std::memory_order_release);
-            m_owns_slot = false;
-        }
-
-        DpdkStreamHub* m_hub;
-        std::shared_ptr<DpdkStreamHub::Channel> m_channel;
-        std::optional<galay::kernel::IOError> m_local_error;
-        bool m_owns_slot = false;
+        std::optional<IOError> m_local_error;
     };
 
     DpdkAsyncByteStream() noexcept = default;
     DpdkAsyncByteStream(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
-        : m_hub(hub)
-        , m_channel(std::move(channel))
-        , m_owner_closed(m_hub == nullptr || m_channel == nullptr)
-    {
-    }
+        : m_hub(hub), m_channel(std::move(channel)), m_owner_closed(m_hub == nullptr || m_channel == nullptr) {}
 
     DpdkAsyncByteStream(const DpdkAsyncByteStream&) = delete;
     DpdkAsyncByteStream& operator=(const DpdkAsyncByteStream&) = delete;
@@ -1165,12 +892,9 @@ public:
     DpdkAsyncByteStream(DpdkAsyncByteStream&& other) noexcept
         : m_hub(std::exchange(other.m_hub, nullptr))
         , m_channel(std::move(other.m_channel))
-        , m_owner_closed(std::exchange(other.m_owner_closed, true))
-    {
-    }
+        , m_owner_closed(std::exchange(other.m_owner_closed, true)) {}
 
-    DpdkAsyncByteStream& operator=(DpdkAsyncByteStream&& other) noexcept
-    {
+    DpdkAsyncByteStream& operator=(DpdkAsyncByteStream&& other) noexcept {
         if (this != &other) {
             close_on_drop();
             m_hub = std::exchange(other.m_hub, nullptr);
@@ -1180,36 +904,26 @@ public:
         return *this;
     }
 
-    ~DpdkAsyncByteStream()
-    {
-        close_on_drop();
-    }
+    ~DpdkAsyncByteStream() { close_on_drop(); }
 
     [[nodiscard]] bool is_valid() const noexcept { return m_hub != nullptr && m_channel != nullptr; }
-    [[nodiscard]] galay::tcp::ConnectionId connection_id() const noexcept
-    {
+    [[nodiscard]] galay::tcp::ConnectionId connection_id() const noexcept {
         return m_channel ? m_channel->id : galay::tcp::ConnectionId{};
     }
 
-    [[nodiscard]] RecvAwaitable recv(char* buffer, size_t length) noexcept
-    {
+    [[nodiscard]] RecvAwaitable recv(char* buffer, size_t length) noexcept {
         return RecvAwaitable(m_hub, m_channel, buffer, length);
     }
-
-    [[nodiscard]] SendAwaitable send(const char* buffer, size_t length) noexcept
-    {
+    [[nodiscard]] SendAwaitable send(const char* buffer, size_t length) noexcept {
         return SendAwaitable(m_hub, m_channel, buffer, length);
     }
-
-    [[nodiscard]] CloseAwaitable close() noexcept
-    {
+    [[nodiscard]] CloseAwaitable close() noexcept {
         m_owner_closed = true;
         return CloseAwaitable(m_hub, m_channel);
     }
 
 private:
-    void close_on_drop() noexcept
-    {
+    void close_on_drop() noexcept {
         if (m_hub != nullptr && m_channel != nullptr && !m_owner_closed) {
             m_owner_closed = true;
             if (!m_channel->closed.load(std::memory_order_acquire)) {
@@ -1233,116 +947,50 @@ private:
 static_assert(galay::async::AsyncByteStream<DpdkAsyncByteStream>,
               "DpdkAsyncByteStream must satisfy galay::async::AsyncByteStream");
 
-class DpdkStreamHub::AcceptAwaitable
-{
+class DpdkStreamHub::AcceptAwaitable : public detail::SlotOwner {
 public:
-    explicit AcceptAwaitable(DpdkStreamHub* hub) noexcept
-        : m_hub(hub)
-    {
-    }
-
-    AcceptAwaitable(const AcceptAwaitable&) = delete;
-    AcceptAwaitable& operator=(const AcceptAwaitable&) = delete;
-    AcceptAwaitable& operator=(AcceptAwaitable&&) = delete;
+    explicit AcceptAwaitable(DpdkStreamHub* hub) noexcept : m_hub(hub) {}
 
     AcceptAwaitable(AcceptAwaitable&& other) noexcept
-        : m_hub(std::exchange(other.m_hub, nullptr))
+        : SlotOwner(std::move(other))
+        , m_hub(std::exchange(other.m_hub, nullptr))
         , m_stream(std::move(other.m_stream))
-        , m_error(std::move(other.m_error))
-        , m_owns_slot(std::exchange(other.m_owns_slot, false))
-    {
-    }
+        , m_error(std::move(other.m_error)) {}
 
-    ~AcceptAwaitable()
-    {
-        if (m_owns_slot) {
-            release_slot();
-        }
-    }
+    ~AcceptAwaitable() = default;
 
-    bool await_ready() noexcept
-    {
+    bool await_ready() noexcept {
         if (m_hub == nullptr) {
-            m_error = galay::kernel::IOError(galay::kernel::kClosed, EBADF);
+            m_error = IOError(galay::kernel::kClosed, EBADF);
             return true;
         }
         return try_take();
     }
 
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
-    {
-        auto expected = WaitState::kIdle;
-        if (!m_hub->m_accept_state.compare_exchange_strong(
-                expected, WaitState::kPreparing,
-                std::memory_order_acquire, std::memory_order_relaxed)) {
-            m_error = galay::kernel::IOError(galay::kernel::kNotReady, EBUSY);
-            return false;
+    bool await_suspend(std::coroutine_handle<Promise> handle) noexcept {
+        bool busy = false;
+        const bool suspended = suspend_poll_slot(
+            m_hub->m_accept_slot, handle, [this]() noexcept { return try_take(); }, &busy);
+        if (busy) {
+            m_error = IOError(galay::kernel::kNotReady, EBUSY);
         }
-        m_owns_slot = true;
-        std::destroy_at(&m_hub->m_accept_waker);
-        std::construct_at(&m_hub->m_accept_waker);
-        m_hub->m_accept_waker.set_waker(galay::kernel::Waker(handle));
-        m_hub->m_accept_state.store(WaitState::kPending, std::memory_order_release);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
-
-        if (try_take()) {
-            auto pending = WaitState::kPending;
-            if (m_hub->m_accept_state.compare_exchange_strong(
-                    pending, WaitState::kPreparing,
-                    std::memory_order_acquire, std::memory_order_relaxed)) {
-                m_hub->m_accept_waker.clear_waker();
-                m_hub->m_accept_state.store(WaitState::kIdle, std::memory_order_release);
-                m_owns_slot = false;
-                return false;
-            }
-        }
-        return m_hub->m_accept_waker.arm();
+        return suspended;
     }
 
-    std::expected<DpdkAsyncByteStream, galay::kernel::IOError> await_resume() noexcept
-    {
-        if (m_owns_slot) {
-            release_slot();
-        }
+    std::expected<DpdkAsyncByteStream, IOError> await_resume() noexcept {
+        release_owned_slot();
         if (m_error.has_value()) {
             return std::unexpected(*m_error);
         }
         if (!m_stream.has_value() && !try_take()) {
-            return std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, EAGAIN));
+            return std::unexpected(IOError(galay::kernel::kNotReady, EAGAIN));
         }
         return std::move(*m_stream);
     }
 
 private:
-    void release_slot() noexcept
-    {
-        if (!m_owns_slot || m_hub == nullptr) {
-            m_owns_slot = false;
-            return;
-        }
-        for (;;) {
-            auto state = m_hub->m_accept_state.load(std::memory_order_acquire);
-            if (state == WaitState::kProcessing) {
-                rte_pause();
-                continue;
-            }
-            if (state == WaitState::kPending) {
-                if (!m_hub->m_accept_state.compare_exchange_weak(
-                        state, WaitState::kPreparing,
-                        std::memory_order_acquire, std::memory_order_relaxed)) {
-                    continue;
-                }
-            }
-            break;
-        }
-        m_hub->m_accept_waker.clear_waker();
-        m_hub->m_accept_state.store(WaitState::kIdle, std::memory_order_release);
-        m_owns_slot = false;
-    }
-
-    bool try_take() noexcept
-    {
+    bool try_take() noexcept {
         std::shared_ptr<Channel> ch;
         if (m_hub != nullptr && m_hub->m_accepted.try_dequeue(ch)) {
             m_stream.emplace(m_hub, std::move(ch));
@@ -1353,12 +1001,10 @@ private:
 
     DpdkStreamHub* m_hub = nullptr;
     std::optional<DpdkAsyncByteStream> m_stream;
-    std::optional<galay::kernel::IOError> m_error;
-    bool m_owns_slot = false;
+    std::optional<IOError> m_error;
 };
 
-inline std::optional<DpdkAsyncByteStream> DpdkStreamHub::try_take_stream()
-{
+inline std::optional<DpdkAsyncByteStream> DpdkStreamHub::try_take_stream() {
     std::shared_ptr<Channel> ch;
     if (!m_accepted.try_dequeue(ch)) {
         return std::nullopt;
@@ -1366,8 +1012,7 @@ inline std::optional<DpdkAsyncByteStream> DpdkStreamHub::try_take_stream()
     return DpdkAsyncByteStream(this, std::move(ch));
 }
 
-inline DpdkStreamHub::AcceptAwaitable DpdkStreamHub::accept_stream() noexcept
-{
+inline DpdkStreamHub::AcceptAwaitable DpdkStreamHub::accept_stream() noexcept {
     return AcceptAwaitable(this);
 }
 

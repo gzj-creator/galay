@@ -350,6 +350,32 @@ public:
     }
 };
 
+/**
+ * @brief 校验 HTTP/2 常规（非伪头部）请求头字段是否符合 RFC 9113 §8.2.1/§8.2.2。
+ */
+inline bool is_valid_http2_regular_request_header(std::string_view name,
+                                                  std::string_view value) noexcept
+{
+    if (name.empty()) {
+        return false;
+    }
+    for (const char ch : name) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if ((ch >= 'A' && ch <= 'Z') || uch <= 0x20 || ch == ':' || uch >= 0x7f) {
+            return false;
+        }
+    }
+    if (name == "connection" || name == "keep-alive" ||
+        name == "proxy-connection" || name == "transfer-encoding" ||
+        name == "upgrade") {
+        return false;
+    }
+    if (name == "te" && value != "trailers") {
+        return false;
+    }
+    return true;
+}
+
 } // namespace galay::http2
 
 #endif // GALAY_HTTP2_HPACK_H
