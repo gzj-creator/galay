@@ -17,6 +17,7 @@
 #include "../../core/timeout.hpp"
 #include "../../core/waker.h"
 #include "../detail/channel_backoff.h"
+#include "../detail/channel_waiter.h"
 #include "../detail/channel_waiter_state.h"
 #include "../../../galay-utils/common/defn.hpp"
 #include <coroutine>
@@ -118,38 +119,15 @@ inline void invoke_test_hook(TestHookPoint) noexcept {}
 #endif
 
 /**
- * @brief BoundedChannel 的异步等待体。
+ * @brief BoundedChannel 的异步等待体（统一复用共享侵入式节点）。
  * @tparam T 通道元素类型。
  * @details 接收者使用 value 保存交接到的消息；发送者使用 value 保存待发送消息。
  */
 template <BoundedValue T>
-struct ChannelWaiter
-{
-    std::optional<T> value;
-    std::shared_ptr<ChannelWaiter<T>> deferredWakeNext;
-    kernel::detail::DeferredWaker localWaker;
-    const TimeoutTimer::ptr timeoutTimer;
-    kernel::detail::DeferredWaker* const completionWaker;
-    std::atomic<channel_detail::ChannelWaiterState> state{
-        channel_detail::ChannelWaiterState::kWaiting};
-    std::atomic<bool> queued{false};
-    bool deferredTimeoutWake{false};
+using ChannelWaiter = channel_detail::IntrusiveChannelWaiter<T>;
 
-    /**
-     * @brief 创建绑定指定协程唤醒器的等待体。
-     * @param waiterWaker 等待操作完成时使用的唤醒器，所有权移入 waiter。
-     * @param waiterTimeoutTimer 可选的 timeout 完成权；发布后只读并与 waiter 共存活。
-     */
-    explicit ChannelWaiter(Waker waiterWaker,
-                           TimeoutTimer::ptr waiterTimeoutTimer = {})
-        : localWaker(waiterTimeoutTimer ? Waker() : std::move(waiterWaker))
-        , timeoutTimer(std::move(waiterTimeoutTimer))
-        , completionWaker(timeoutTimer != nullptr
-              ? &timeoutTimer->completion_waker()
-              : &localWaker)
-    {
-    }
-};
+template <BoundedValue T>
+using ChannelWaiterPtr = channel_detail::IntrusiveChannelWaiterPtr<T>;
 
 /**
  * @brief 等待已被对端认领的 waiter 完成有限的值搬运和状态发布窗口。
@@ -231,7 +209,8 @@ private:
 
     BoundedChannel<T>* m_channel;
     T m_value;
-    std::shared_ptr<bounded_detail::ChannelWaiter<T>> m_waiter;
+    channel_detail::InlineChannelWaiterStorage<T> m_inlineWaiter;
+    bounded_detail::ChannelWaiterPtr<T> m_waiter;
     TimeoutTimer::ptr m_timeoutTimer;
     bool m_sent = false;
     bool m_timedOut = false;
@@ -299,9 +278,11 @@ private:
 
     BoundedChannel<T>* m_channel;
     std::optional<T> m_ready;
-    std::shared_ptr<bounded_detail::ChannelWaiter<T>> m_waiter;
+    channel_detail::InlineChannelWaiterStorage<T> m_inlineWaiter;
+    bounded_detail::ChannelWaiterPtr<T> m_waiter;
     TimeoutTimer::ptr m_timeoutTimer;
     bool m_timedOut = false;
+    bool m_failed = false;
 };
 
 /**
@@ -367,9 +348,11 @@ private:
     BoundedChannel<T>* m_channel;
     size_t m_count;
     std::optional<std::vector<T>> m_ready;
-    std::shared_ptr<bounded_detail::ChannelWaiter<T>> m_waiter;
+    channel_detail::InlineChannelWaiterStorage<T> m_inlineWaiter;
+    bounded_detail::ChannelWaiterPtr<T> m_waiter;
     TimeoutTimer::ptr m_timeoutTimer;
     bool m_timedOut = false;
+    bool m_failed = false;
 };
 
 /**
@@ -942,22 +925,8 @@ private:
     };
 
     using Waiter = bounded_detail::ChannelWaiter<T>;
-    using WaiterPtr = std::shared_ptr<Waiter>;
-
-    static bool try_increment_waiter_count(
-        std::atomic<size_t>& activeCount) noexcept
-    {
-        size_t current = activeCount.load(std::memory_order_seq_cst);
-        while (current != std::numeric_limits<size_t>::max()) {
-            if (activeCount.compare_exchange_weak(current,
-                                                  current + 1,
-                                                  std::memory_order_seq_cst,
-                                                  std::memory_order_seq_cst)) {
-                return true;
-            }
-        }
-        return false;
-    }
+    using WaiterPtr = bounded_detail::ChannelWaiterPtr<T>;
+    using WaiterQueue = channel_detail::ChannelWaitQueue<T>;
 
     static void decrement_waiter_count(
         std::atomic<size_t>& activeCount) noexcept
@@ -973,85 +942,6 @@ private:
         }
     }
 
-    /**
-     * @brief 多生产者入队、唯一 pump 出队的非阻塞 waiter 队列。
-     * @details 每次慢路径注册分配一个 linked node。producer 先交换 head，再以
-     *          release 发布 predecessor->next；consumer 只由 pump owner 执行，
-     *          因此不需要 dequeue CAS 或 hazard pointer，旧 dummy 可安全删除。
-     */
-    class WaiterQueue
-    {
-    private:
-        struct Node
-        {
-            WaiterPtr waiter;
-            std::atomic<Node*> next{nullptr};
-
-            Node() noexcept = default;
-            explicit Node(const WaiterPtr& input) noexcept : waiter(input) {}
-        };
-
-    public:
-        WaiterQueue() noexcept
-            : m_producerHead(&m_stub), m_consumerTail(&m_stub)
-        {
-        }
-
-        WaiterQueue(const WaiterQueue&) = delete;
-        WaiterQueue& operator=(const WaiterQueue&) = delete;
-        WaiterQueue(WaiterQueue&&) = delete;
-        WaiterQueue& operator=(WaiterQueue&&) = delete;
-
-        ~WaiterQueue() noexcept
-        {
-            WaiterPtr ignored;
-            while (try_dequeue(ignored)) {
-            }
-            if (m_consumerTail != &m_stub) {
-                delete m_consumerTail;
-            }
-        }
-
-        bool enqueue(const WaiterPtr& waiter,
-                     std::atomic<size_t>& activeCount) noexcept
-        {
-            Node* const node = new (std::nothrow) Node(waiter);
-            if (node == nullptr) {
-                return false;
-            }
-            // 先计数再发布节点，pump 不会观察到尚未计数的有效入口。
-            if (!try_increment_waiter_count(activeCount)) {
-                delete node;
-                return false;
-            }
-            Node* const previous =
-                m_producerHead.exchange(node, std::memory_order_acq_rel);
-            previous->next.store(node, std::memory_order_release);
-            return true;
-        }
-
-        bool try_dequeue(WaiterPtr& waiter) noexcept
-        {
-            Node* const tail = m_consumerTail;
-            Node* const next = tail->next.load(std::memory_order_acquire);
-            if (next == nullptr) {
-                return false;
-            }
-            waiter = std::move(next->waiter);
-            m_consumerTail = next;
-            if (tail != &m_stub) {
-                delete tail;
-            }
-            return true;
-        }
-
-    private:
-        alignas(::galay::utils::kCacheLineSize)
-            std::atomic<Node*> m_producerHead;
-        alignas(::galay::utils::kCacheLineSize) Node* m_consumerTail;
-        Node m_stub;
-    };
-
     static constexpr uint8_t kPumpRunning = 0x01;
     static constexpr uint8_t kRecvWork = 0x02;
     static constexpr uint8_t kSendWork = 0x04;
@@ -1065,38 +955,16 @@ private:
     };
 
     static void append_deferred_wake(WaiterPtr& wakeHead,
-                                   WaiterPtr& wakeTail,
+                                   Waiter*& wakeTail,
                                    const WaiterPtr& waiter,
                                    bool timeoutWinner) noexcept
     {
-        waiter->deferredWakeNext.reset();
-        waiter->deferredTimeoutWake = timeoutWinner;
-        if (wakeTail) {
-            wakeTail->deferredWakeNext = waiter;
-        } else {
-            wakeHead = waiter;
-        }
-        wakeTail = waiter;
+        channel_detail::append_deferred_channel_wake(wakeHead, wakeTail, waiter, timeoutWinner);
     }
 
-    /**
-     * @note 任一唤醒都可能 inline 销毁 channel，本函数不得访问 this。
-     * @param wakeHead 待唤醒链表的头节点引用
-     * @return 无返回值
-     */
     static void issue_deferred_wakes(WaiterPtr wakeHead) noexcept
     {
-        while (wakeHead) {
-            WaiterPtr next = std::move(wakeHead->deferredWakeNext);
-            const bool timeoutWinner = wakeHead->deferredTimeoutWake;
-            wakeHead->deferredTimeoutWake = false;
-            if (timeoutWinner && wakeHead->timeoutTimer != nullptr) {
-                wakeHead->timeoutTimer->wake_timeout_winner();
-            } else if (!wakeHead->completionWaker->request_wake()) {
-                // timeout 或其他完成路径已发布同一 waiter 的唤醒。
-            }
-            wakeHead = std::move(next);
-        }
+        channel_detail::issue_deferred_channel_wakes(std::move(wakeHead));
     }
 
     /**
@@ -1118,6 +986,9 @@ private:
                        std::atomic<size_t>& activeCount,
                        const WaiterPtr& waiter) noexcept
     {
+        if (!waiter) {
+            return false;
+        }
         bool expected = false;
         if (!waiter->queued.compare_exchange_strong(expected,
                                                     true,
@@ -1377,7 +1248,7 @@ private:
     bounded_detail::WaiterProgress try_complete_send_waiter(
         const WaiterPtr& waiter,
         WaiterPtr& wakeHead,
-        WaiterPtr& wakeTail) noexcept
+        Waiter*& wakeTail) noexcept
     {
         if (!waiter) {
             return bounded_detail::WaiterProgress::kSkipped;
@@ -1535,7 +1406,7 @@ private:
     bounded_detail::WaiterProgress try_complete_recv_waiter(
         const WaiterPtr& waiter,
         WaiterPtr& wakeHead,
-        WaiterPtr& wakeTail) noexcept
+        Waiter*& wakeTail) noexcept
     {
         if (!waiter) {
             return bounded_detail::WaiterProgress::kSkipped;
@@ -1667,7 +1538,7 @@ private:
         const WaiterPtr& waiter, bool wake) noexcept
     {
         WaiterPtr wakeHead;
-        WaiterPtr wakeTail;
+        Waiter* wakeTail = nullptr;
         const auto progress =
             try_complete_send_waiter(waiter, wakeHead, wakeTail);
         if (wake) {
@@ -1686,7 +1557,7 @@ private:
         const WaiterPtr& waiter, bool wake) noexcept
     {
         WaiterPtr wakeHead;
-        WaiterPtr wakeTail;
+        Waiter* wakeTail = nullptr;
         const auto progress =
             try_complete_recv_waiter(waiter, wakeHead, wakeTail);
         if (wake) {
@@ -1716,7 +1587,7 @@ private:
         }
     }
 
-    void drain_recv_waiters(WaiterPtr& wakeHead, WaiterPtr& wakeTail) noexcept
+    void drain_recv_waiters(WaiterPtr& wakeHead, Waiter*& wakeTail) noexcept
     {
         WaiterPtr waiter;
         while (try_dequeue_waiter(m_recvWaiters, waiter)) {
@@ -1730,7 +1601,7 @@ private:
         }
     }
 
-    void drain_send_waiters(WaiterPtr& wakeHead, WaiterPtr& wakeTail) noexcept
+    void drain_send_waiters(WaiterPtr& wakeHead, Waiter*& wakeTail) noexcept
     {
         WaiterPtr waiter;
         while (try_dequeue_waiter(m_sendWaiters, waiter)) {
@@ -1751,7 +1622,7 @@ private:
     void run_pump() noexcept
     {
         WaiterPtr wakeHead;
-        WaiterPtr wakeTail;
+        Waiter* wakeTail = nullptr;
         for (;;) {
             const uint8_t claimed =
                 m_pumpState.fetch_and(kPumpRunning, std::memory_order_acq_rel);
@@ -1857,14 +1728,23 @@ inline bool BoundedSendAwaitable<T>::await_suspend(
         return false;
     }
 
-    auto waiter = std::make_shared<bounded_detail::ChannelWaiter<T>>(
-        Waker(handle), std::move(m_timeoutTimer));
-    waiter->value.emplace(std::move(m_value));
-    m_waiter = waiter;
+    TimeoutTimer::ptr timeoutTimer = std::move(m_timeoutTimer);
+    const bool hasTimeout = (timeoutTimer != nullptr);
+    if (hasTimeout) {
+        m_waiter = bounded_detail::ChannelWaiterPtr<T>::make_heap(
+            Waker(handle), std::move(timeoutTimer));
+        if (!m_waiter) {
+            m_notReady = true;
+            return false;
+        }
+    } else {
+        m_waiter = m_inlineWaiter.emplace(Waker(handle));
+    }
+    m_waiter->value.emplace(std::move(m_value));
     if (!channel->enqueue_waiter(channel->m_sendWaiters,
                                 channel->m_sendWaiterCount,
-                                waiter)) {
-        waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
+                                m_waiter)) {
+        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
                             std::memory_order_release);
         return false;
     }
@@ -1874,10 +1754,10 @@ inline bool BoundedSendAwaitable<T>::await_suspend(
     }
     bounded_detail::invoke_test_hook(
         bounded_detail::TestHookPoint::kSendBeforeArm);
-    if (waiter->timeoutTimer != nullptr) {
+    if (hasTimeout) {
         return true;
     }
-    return waiter->completionWaker->arm();
+    return m_waiter->completionWaker->arm();
 }
 
 template <BoundedValue T>
@@ -1888,6 +1768,7 @@ inline std::expected<void, IOError> BoundedSendAwaitable<T>::await_resume() noex
     }
     if (m_waiter) {
         bounded_detail::wait_for_fulfillment(*m_waiter);
+        m_inlineWaiter.wait_until_only_owner_ref();
         const auto state = m_waiter->state.load(std::memory_order_acquire);
         m_waiter->completionWaker->clear_waker();
         if (state == channel_detail::ChannelWaiterState::kFulfilled) {
@@ -1961,13 +1842,22 @@ inline bool BoundedRecvAwaitable<T>::await_suspend(
         return false;
     }
 
-    auto waiter = std::make_shared<bounded_detail::ChannelWaiter<T>>(
-        Waker(handle), std::move(m_timeoutTimer));
-    m_waiter = waiter;
+    TimeoutTimer::ptr timeoutTimer = std::move(m_timeoutTimer);
+    const bool hasTimeout = (timeoutTimer != nullptr);
+    if (hasTimeout) {
+        m_waiter = bounded_detail::ChannelWaiterPtr<T>::make_heap(
+            Waker(handle), std::move(timeoutTimer));
+        if (!m_waiter) {
+            m_failed = true;
+            return false;
+        }
+    } else {
+        m_waiter = m_inlineWaiter.emplace(Waker(handle));
+    }
     if (!channel->enqueue_waiter(channel->m_recvWaiters,
                                 channel->m_recvWaiterCount,
-                                waiter)) {
-        waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
+                                m_waiter)) {
+        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
                             std::memory_order_release);
         return false;
     }
@@ -1977,10 +1867,10 @@ inline bool BoundedRecvAwaitable<T>::await_suspend(
     }
     bounded_detail::invoke_test_hook(
         bounded_detail::TestHookPoint::kRecvBeforeArm);
-    if (waiter->timeoutTimer != nullptr) {
+    if (hasTimeout) {
         return true;
     }
-    return waiter->completionWaker->arm();
+    return m_waiter->completionWaker->arm();
 }
 
 template <BoundedValue T>
@@ -1989,8 +1879,12 @@ inline std::expected<T, IOError> BoundedRecvAwaitable<T>::await_resume() noexcep
     if (m_ready.has_value()) {
         return std::move(*m_ready);
     }
+    if (m_failed) {
+        return std::unexpected(IOError(kNotReady, 0));
+    }
     if (m_waiter) {
         bounded_detail::wait_for_fulfillment(*m_waiter);
+        m_inlineWaiter.wait_until_only_owner_ref();
         const auto state = m_waiter->state.load(std::memory_order_acquire);
         if (state == channel_detail::ChannelWaiterState::kFulfilled &&
             m_waiter->value.has_value()) {
@@ -2070,13 +1964,22 @@ inline bool BoundedRecvBatchAwaitable<T>::await_suspend(
         return false;
     }
 
-    auto waiter = std::make_shared<bounded_detail::ChannelWaiter<T>>(
-        Waker(handle), std::move(m_timeoutTimer));
-    m_waiter = waiter;
+    TimeoutTimer::ptr timeoutTimer = std::move(m_timeoutTimer);
+    const bool hasTimeout = (timeoutTimer != nullptr);
+    if (hasTimeout) {
+        m_waiter = bounded_detail::ChannelWaiterPtr<T>::make_heap(
+            Waker(handle), std::move(timeoutTimer));
+        if (!m_waiter) {
+            m_failed = true;
+            return false;
+        }
+    } else {
+        m_waiter = m_inlineWaiter.emplace(Waker(handle));
+    }
     if (!channel->enqueue_waiter(channel->m_recvWaiters,
                                 channel->m_recvWaiterCount,
-                                waiter)) {
-        waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
+                                m_waiter)) {
+        m_waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
                             std::memory_order_release);
         return false;
     }
@@ -2086,10 +1989,10 @@ inline bool BoundedRecvBatchAwaitable<T>::await_suspend(
     }
     bounded_detail::invoke_test_hook(
         bounded_detail::TestHookPoint::kRecvBeforeArm);
-    if (waiter->timeoutTimer != nullptr) {
+    if (hasTimeout) {
         return true;
     }
-    return waiter->completionWaker->arm();
+    return m_waiter->completionWaker->arm();
 }
 
 template <BoundedValue T>
@@ -2099,8 +2002,12 @@ BoundedRecvBatchAwaitable<T>::await_resume() noexcept
     if (m_ready.has_value()) {
         return std::move(*m_ready);
     }
+    if (m_failed) {
+        return std::unexpected(IOError(kNotReady, 0));
+    }
     if (m_waiter) {
         bounded_detail::wait_for_fulfillment(*m_waiter);
+        m_inlineWaiter.wait_until_only_owner_ref();
         const auto state = m_waiter->state.load(std::memory_order_acquire);
         if (state == channel_detail::ChannelWaiterState::kFulfilled &&
             m_waiter->value.has_value()) {

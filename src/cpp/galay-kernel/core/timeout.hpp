@@ -128,6 +128,38 @@ public:
     }
 
     /**
+     * @brief 原子认领完成唤醒并返回栈上 Waker 副本，供调用方先释放等待节点引用再唤醒。
+     * @return 若由当前调用从 kArmed 转为 kIssued 则返回有效 Waker；若仍处 kArming
+     *         则记录 kPending 并返回空 Waker；若已发布则返回空 Waker。
+     */
+    [[nodiscard]] Waker take_wake() noexcept
+    {
+        State state = m_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == State::kArming) {
+                if (m_state.compare_exchange_weak(state,
+                                                  State::kPending,
+                                                  std::memory_order_acq_rel,
+                                                  std::memory_order_acquire)) {
+                    return Waker();
+                }
+                continue;
+            }
+            if (state != State::kArmed) {
+                return Waker();
+            }
+
+            Waker waker = m_waker;
+            if (m_state.compare_exchange_weak(state,
+                                              State::kIssued,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                return waker;
+            }
+        }
+    }
+
+    /**
      * @brief awaiter 恢复后释放 gate 持有的任务引用。
      * @return 无返回值
      */

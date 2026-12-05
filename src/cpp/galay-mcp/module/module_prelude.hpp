@@ -186,6 +186,9 @@
 #if __has_include("../../galay-kernel/concurrency/detail/channel_cpu_pause.h")
 #include "../../galay-kernel/concurrency/detail/channel_cpu_pause.h"
 #endif
+#if __has_include("../../galay-kernel/concurrency/detail/channel_waiter.h")
+#include "../../galay-kernel/concurrency/detail/channel_waiter.h"
+#endif
 #if __has_include("../../galay-kernel/concurrency/detail/channel_waiter_state.h")
 #include "../../galay-kernel/concurrency/detail/channel_waiter_state.h"
 #endif

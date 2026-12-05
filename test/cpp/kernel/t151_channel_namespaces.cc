@@ -92,7 +92,7 @@ struct UnboundedChannelTestAccess {
     template <UnboundedValue T>
     static bool enqueue_waiter(
         UnboundedChannel<T>& channel,
-        const std::shared_ptr<UnboundedChannelWaiter<T>>& waiter)
+        const UnboundedChannelWaiterPtr<T>& waiter)
     {
         return channel.enqueue_waiter(waiter);
     }
@@ -113,7 +113,7 @@ struct UnboundedChannelTestAccess {
     static size_t drain_waiters(UnboundedChannel<T>& channel)
     {
         size_t count = 0;
-        std::shared_ptr<UnboundedChannelWaiter<T>> waiter;
+        UnboundedChannelWaiterPtr<T> waiter;
         while (channel.try_dequeue_waiter(waiter)) {
             ++count;
         }
@@ -530,7 +530,7 @@ bool check_mpmc_unbounded_waiter_handshake()
             handshakeChannel);
 
     galay::mpmc::UnboundedChannel<int> pumpChannel;
-    auto waiter = std::make_shared<galay::mpmc::UnboundedChannelWaiter<int>>(
+    auto waiter = galay::mpmc::UnboundedChannelWaiterPtr<int>::make_heap(
         galay::kernel::Waker());
     const bool enqueued =
         galay::mpmc::UnboundedChannelTestAccess::enqueue_waiter(pumpChannel, waiter);
@@ -557,7 +557,7 @@ bool check_mpmc_unbounded_queued_value_precedes_new_send()
         return false;
     }
 
-    auto waiter = std::make_shared<galay::mpmc::UnboundedChannelWaiter<int>>(
+    auto waiter = galay::mpmc::UnboundedChannelWaiterPtr<int>::make_heap(
         galay::kernel::Waker());
     if (!galay::mpmc::UnboundedChannelTestAccess::enqueue_waiter(channel, waiter)) {
         return false;
@@ -571,6 +571,58 @@ bool check_mpmc_unbounded_queued_value_precedes_new_send()
     }
     auto remaining = channel.try_recv();
     return remaining.has_value() && *remaining == 2 && channel.empty();
+}
+
+bool check_intrusive_wait_queue_and_inline_waiter()
+{
+    static_assert(sizeof(galay::mpmc::BoundedChannelWaiterPtr<int>) == sizeof(void*));
+    static_assert(sizeof(galay::mpmc::UnboundedChannelWaiterPtr<int>) == sizeof(void*));
+    static_assert(sizeof(galay::mpsc::bounded_detail::ChannelWaiterPtr<int>) == sizeof(void*));
+
+    galay::kernel::detail::ChannelWaitQueue<int> queue;
+    galay::kernel::detail::InlineChannelWaiterStorage<int> inlineStorage;
+    auto inlineWaiter = inlineStorage.emplace(galay::kernel::Waker());
+    if (!inlineWaiter || !inlineWaiter->ownedByAwaitable ||
+        inlineWaiter->refs.load(std::memory_order_acquire) != 1) {
+        return false;
+    }
+    inlineWaiter->value.emplace(101);
+
+    auto heapWaiter = galay::kernel::detail::IntrusiveChannelWaiterPtr<int>::make_heap(
+        galay::kernel::Waker());
+    if (!heapWaiter || heapWaiter->ownedByAwaitable) {
+        return false;
+    }
+    heapWaiter->value.emplace(202);
+
+    // 验证单元素哨兵重插入 + 多元素 FIFO + 重入队复用全部零分配生效。
+    if (!queue.enqueue(inlineWaiter)) {
+        return false;
+    }
+    galay::kernel::detail::IntrusiveChannelWaiterPtr<int> popped;
+    if (!queue.try_dequeue(popped) || popped.get() != inlineWaiter.get() ||
+        !popped->value.has_value() || *popped->value != 101) {
+        return false;
+    }
+    popped.reset();
+    if (queue.try_dequeue(popped)) {
+        return false;
+    }
+    if (!queue.enqueue(inlineWaiter) || !queue.enqueue(heapWaiter)) {
+        return false;
+    }
+    if (!queue.try_dequeue(popped) || popped.get() != inlineWaiter.get()) {
+        return false;
+    }
+    popped.reset();
+    if (!queue.try_dequeue(popped) || popped.get() != heapWaiter.get() ||
+        !popped->value.has_value() || *popped->value != 202) {
+        return false;
+    }
+    popped.reset();
+    inlineStorage.wait_until_only_owner_ref();
+    return !queue.try_dequeue(popped) &&
+        inlineWaiter->refs.load(std::memory_order_acquire) == 1;
 }
 
 } // namespace
@@ -597,7 +649,8 @@ int main()
         check_mpmc_unbounded_async_boundaries() &&
         check_mpmc_unbounded_async_concurrency() &&
         check_mpmc_unbounded_waiter_handshake() &&
-        check_mpmc_unbounded_queued_value_precedes_new_send();
+        check_mpmc_unbounded_queued_value_precedes_new_send() &&
+        check_intrusive_wait_queue_and_inline_waiter();
 
     if (!ok) {
         std::cerr << "channel namespace classification test failed\n";

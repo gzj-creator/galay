@@ -66,7 +66,7 @@ struct BoundedChannelTestAccess
     template <BoundedValue T>
     static bool enqueue_recv_waiter(
         BoundedChannel<T>& channel,
-        const std::shared_ptr<bounded_detail::ChannelWaiter<T>>& waiter) noexcept
+        const bounded_detail::ChannelWaiterPtr<T>& waiter) noexcept
     {
         return channel.enqueue_waiter(channel.m_recvWaiters,
                                      channel.m_recvWaiterCount,
@@ -76,7 +76,7 @@ struct BoundedChannelTestAccess
     template <BoundedValue T>
     static bool enqueue_send_waiter(
         BoundedChannel<T>& channel,
-        const std::shared_ptr<bounded_detail::ChannelWaiter<T>>& waiter) noexcept
+        const bounded_detail::ChannelWaiterPtr<T>& waiter) noexcept
     {
         return channel.enqueue_waiter(channel.m_sendWaiters,
                                      channel.m_sendWaiterCount,
@@ -300,7 +300,7 @@ bool run_active_waiter_accounting()
 {
     galay::mpsc::BoundedChannel<int> recvChannel(2);
     auto recvWaiter =
-        std::make_shared<galay::mpsc::bounded_detail::ChannelWaiter<int>>(
+        galay::mpsc::bounded_detail::ChannelWaiterPtr<int>::make_heap(
             galay::kernel::Waker());
     if (!galay::mpsc::BoundedChannelTestAccess::enqueue_recv_waiter(
             recvChannel, recvWaiter) ||
@@ -321,7 +321,7 @@ bool run_active_waiter_accounting()
         return false;
     }
     auto sendWaiter =
-        std::make_shared<galay::mpsc::bounded_detail::ChannelWaiter<int>>(
+        galay::mpsc::bounded_detail::ChannelWaiterPtr<int>::make_heap(
             galay::kernel::Waker());
     sendWaiter->value.emplace(33);
     if (!galay::mpsc::BoundedChannelTestAccess::enqueue_send_waiter(

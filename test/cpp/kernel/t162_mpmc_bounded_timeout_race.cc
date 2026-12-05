@@ -22,7 +22,7 @@ struct BoundedChannelTestAccess
     template <BoundedValue T>
     static bool enqueue_recv_waiter(
         BoundedChannel<T>& channel,
-        const std::shared_ptr<BoundedChannelWaiter<T>>& waiter)
+        const BoundedChannelWaiterPtr<T>& waiter)
     {
         return channel.enqueue_waiter(channel.m_recvWaiters, channel.m_recvWaiterCount, waiter);
     }
@@ -781,9 +781,9 @@ bool run_timed_out_send_does_not_swallow_slot()
 bool run_recv_pump_skips_cancelled_waiter()
 {
     galay::mpmc::BoundedChannel<int> channel(2);
-    auto cancelled = std::make_shared<galay::mpmc::BoundedChannelWaiter<int>>(
+    auto cancelled = galay::mpmc::BoundedChannelWaiterPtr<int>::make_heap(
         galay::kernel::Waker());
-    auto live = std::make_shared<galay::mpmc::BoundedChannelWaiter<int>>(
+    auto live = galay::mpmc::BoundedChannelWaiterPtr<int>::make_heap(
         galay::kernel::Waker());
     if (!galay::mpmc::BoundedChannelTestAccess::enqueue_recv_waiter(channel, cancelled) ||
         !galay::mpmc::BoundedChannelTestAccess::enqueue_recv_waiter(channel, live)) {
