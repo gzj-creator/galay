@@ -172,6 +172,11 @@ public:
 
     // PADDED 标志
     bool is_padded() const { return m_header.has_flag(Http2FrameFlags::kPadded); }
+    uint8_t pad_length() const noexcept { return m_pad_length; }
+    // RFC 9113 §6.9.1: DATA 帧的流控长度包含 Pad Length 字段与 Padding 本身
+    size_t flow_controlled_length() const noexcept {
+        return m_data.size() + (is_padded() ? (size_t{1} + m_pad_length) : 0);
+    }
 
     std::string serialize() const override;
     Http2ErrorCode parse_payload(const uint8_t* data, size_t length) override;

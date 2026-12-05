@@ -35,7 +35,9 @@ Task<void> semaphore_fifo_waiter(AsyncSemaphore* sem,
                                  std::atomic<int>* completed)
 {
     queued->fetch_add(1, std::memory_order_acq_rel);
-    co_await sem->acquire();
+    if (!co_await sem->acquire()) {
+        co_return;
+    }
     wake_order->push_back(ticket);
     const int done = completed->fetch_add(1, std::memory_order_acq_rel) + 1;
     if (done == 256) {
@@ -167,6 +169,18 @@ Task<void> semaphore_close_waiter(AsyncSemaphore* sem,
     auto guard = co_await sem->acquire_guard();
     if (!guard.owns_permit()) {
         woken_without_permit->fetch_add(1, std::memory_order_acq_rel);
+    }
+    co_return;
+}
+
+Task<void> semaphore_plain_acquire_close_waiter(AsyncSemaphore* sem,
+                                                std::atomic<int>* entered,
+                                                std::atomic<int>* failed_acquires)
+{
+    entered->fetch_add(1, std::memory_order_acq_rel);
+    const bool acquired = co_await sem->acquire();
+    if (!acquired) {
+        failed_acquires->fetch_add(1, std::memory_order_acq_rel);
     }
     co_return;
 }
@@ -566,32 +580,80 @@ int main()
             }
         }
 
-        // 8c. close() wakes all parked acquire_guard() waiters with empty guard
+        // 8c. close() wakes all parked acquire_guard() & plain acquire() waiters with false/empty guard
         AsyncSemaphore close_sem(0);
         std::atomic<int> close_entered{0};
         std::atomic<int> close_woken{0};
+        std::atomic<int> plain_close_entered{0};
+        std::atomic<int> plain_close_failed{0};
         for (int i = 0; i < 4; ++i) {
             if (!cancel_rt.spawn_io(semaphore_close_waiter(&close_sem, &close_entered, &close_woken))) {
                 cancel_rt.stop();
                 std::cerr << "spawn semaphore_close_waiter failed\n";
                 return 1;
             }
+            if (!cancel_rt.spawn_io(semaphore_plain_acquire_close_waiter(
+                    &close_sem, &plain_close_entered, &plain_close_failed))) {
+                cancel_rt.stop();
+                std::cerr << "spawn semaphore_plain_acquire_close_waiter failed\n";
+                return 1;
+            }
         }
-        for (int i = 0; i < 100 && close_entered.load(std::memory_order_acquire) < 4; ++i) {
+        for (int i = 0; i < 100 && (close_entered.load(std::memory_order_acquire) < 4 ||
+                                    plain_close_entered.load(std::memory_order_acquire) < 4);
+             ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
         close_sem.close();
-        for (int i = 0; i < 100 && close_woken.load(std::memory_order_acquire) < 4; ++i) {
+        for (int i = 0; i < 100 && (close_woken.load(std::memory_order_acquire) < 4 ||
+                                    plain_close_failed.load(std::memory_order_acquire) < 4);
+             ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        // Already-closed acquire() must immediately report false via await_ready() + await_resume().
+        std::atomic<int> immediate_entered{0};
+        std::atomic<int> immediate_failed{0};
+        if (!cancel_rt.spawn_io(semaphore_plain_acquire_close_waiter(
+                &close_sem, &immediate_entered, &immediate_failed))) {
+            cancel_rt.stop();
+            std::cerr << "spawn immediate closed acquire waiter failed\n";
+            return 1;
+        }
+        for (int i = 0; i < 100 && immediate_failed.load(std::memory_order_acquire) < 1; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         cancel_rt.stop();
 
         if (!close_sem.is_closed() ||
             close_sem.try_acquire(1) ||
-            close_woken.load(std::memory_order_acquire) != 4) {
+            close_woken.load(std::memory_order_acquire) != 4 ||
+            plain_close_failed.load(std::memory_order_acquire) != 4 ||
+            immediate_failed.load(std::memory_order_acquire) != 1) {
             std::cerr << "AsyncSemaphore::close() failed to wake parked waiters cleanly\n";
             return 1;
+        }
+
+        // 8d. Middle aborted waiters are pruned during release() and concurrent abort/release stays safe
+        {
+            AsyncSemaphore prune_sem(0);
+            std::atomic<int> manual_resumed{0};
+            ManualSemaphoreCoro w1 = park_manual_semaphore_waiter(&prune_sem, &manual_resumed);
+            ManualSemaphoreCoro w2 = park_manual_semaphore_waiter(&prune_sem, &manual_resumed);
+            ManualSemaphoreCoro w3 = park_manual_semaphore_waiter(&prune_sem, &manual_resumed);
+            w1.resume();
+            w2.resume();
+            w3.resume();
+            w2.destroy();          // middle node aborted
+            prune_sem.release(1);  // grants w1, prunes w2 while relinking w3
+            w1.resume();
+            w3.resume();           // w1 guard returned 1 permit -> w3 granted
+            if (manual_resumed.load(std::memory_order_acquire) != 2 ||
+                prune_sem.available_permits() != 1) {
+                std::cerr << "middle aborted waiter pruning failed: resumed="
+                          << manual_resumed.load() << " avail=" << prune_sem.available_permits() << "\n";
+                return 1;
+            }
         }
     }
 

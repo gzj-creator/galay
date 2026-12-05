@@ -287,6 +287,15 @@ Task<void> run_fast_router_query_client(uint16_t port)
         co_return;
     }
 
+    auto s3 = client.get("/fast/a%3Fb?q=x&page=7");
+    auto s3_done = co_await s3->wait_response_complete();
+    if (!s3_done || s3->response().status != 200 || s3->response().body != "a?b:x:7:/fast/a?b") {
+        std::cerr << "[T89] H2 fast handler encoded '?' in path failed status="
+                  << s3->response().status << " body=" << s3->response().body << "\n";
+        g_fast_route_done = true;
+        co_return;
+    }
+
     co_await client.shutdown();
     g_fast_route_ok = true;
     g_fast_route_done = true;
@@ -412,6 +421,83 @@ int main()
         return 1;
     }
 
+    // Cross-thread lookups must share canonical Entry/encoded_headers/body_cache_slot (no per-thread body duplication)
+    {
+        std::shared_ptr<const std::string> other_thread_headers;
+        std::shared_ptr<H2StaticFileBodyCacheSlot> other_thread_slot;
+        std::thread worker([&]() {
+            auto worker_hit = cache.lookup(H2StaticFileRequest{.path = "/hello.txt"});
+            other_thread_headers = worker_hit.encoded_headers;
+            other_thread_slot = worker_hit.body_cache_slot;
+        });
+        worker.join();
+        if (other_thread_headers != hit.encoded_headers || other_thread_slot != hit.body_cache_slot) {
+            std::cerr << "[T89] H2StaticFileCache must share Entry and body_cache_slot across IO threads\n";
+            return 1;
+        }
+    }
+
+    // Revalidation: file modification, deletion, negative TTL expiration, and If-Range
+    {
+        const auto reval_file = root / "mutable.txt";
+        std::ofstream(reval_file) << "v1-data";
+        H2StaticFileCache reval_cache(H2StaticFileConfig{
+            .root = root,
+            .small_file_threshold = 64 * 1024,
+            .revalidate_interval = std::chrono::milliseconds(15),
+            .negative_ttl = std::chrono::milliseconds(15),
+        });
+        auto first = reval_cache.lookup(H2StaticFileRequest{.path = "/mutable.txt"});
+        assert(first.status == 200 && first.file_size == 7);
+
+        // If-Range matching strong ETag -> 206; weak/mismatched ETag -> full 200
+        auto range_match = reval_cache.lookup(H2StaticFileRequest{
+            .path = "/mutable.txt",
+            .range = "bytes=0-1",
+            .if_range = first.etag,
+        });
+        assert(range_match.status == 206);
+        auto range_weak = reval_cache.lookup(H2StaticFileRequest{
+            .path = "/mutable.txt",
+            .range = "bytes=0-1",
+            .if_range = "W/" + first.etag,
+        });
+        assert(range_weak.status == 200);
+        auto range_mismatch = reval_cache.lookup(H2StaticFileRequest{
+            .path = "/mutable.txt",
+            .range = "bytes=0-1",
+            .if_range = "\"stale-etag\"",
+        });
+        assert(range_mismatch.status == 200);
+
+        // Modify file and wait past revalidate_interval -> updated size & ETag
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        std::ofstream(reval_file, std::ios::trunc) << "version-2-longer";
+        auto second = reval_cache.lookup(H2StaticFileRequest{.path = "/mutable.txt"});
+        if (second.status != 200 || second.file_size != 16 || second.etag == first.etag) {
+            std::cerr << "[T89] H2StaticFileCache failed to revalidate modified file\n";
+            return 1;
+        }
+
+        // Delete file and wait past revalidate_interval -> 404
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        fs::remove(reval_file);
+        auto deleted = reval_cache.lookup(H2StaticFileRequest{.path = "/mutable.txt"});
+        if (deleted.status != 404) {
+            std::cerr << "[T89] H2StaticFileCache failed to invalidate deleted file\n";
+            return 1;
+        }
+
+        // Recreate file and wait past negative_ttl -> 200 again
+        std::ofstream(reval_file) << "reborn";
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        auto reborn = reval_cache.lookup(H2StaticFileRequest{.path = "/mutable.txt"});
+        if (reborn.status != 200 || reborn.file_size != 6) {
+            std::cerr << "[T89] H2StaticFileCache failed to expire negative entry after negative_ttl\n";
+            return 1;
+        }
+    }
+
     H2cServerConfig static_config;
     static_config.static_file_mounts.push_back(
         make_h2_static_file_mount("/files", H2StaticFileConfig{.root = root}));
@@ -499,6 +585,10 @@ int main()
             out.append(req.query_param("q"));
             out.push_back(':');
             out.append(req.query_param("page"));
+            if (req.route_param("id").find('?') != std::string_view::npos) {
+                out.push_back(':');
+                out.append(req.path());
+            }
             w.write_text(galay::http::HttpStatusCode::OK_200, out);
         });
     H2cServer router_server(

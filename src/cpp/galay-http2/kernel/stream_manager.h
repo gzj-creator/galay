@@ -1687,13 +1687,16 @@ private:
         return stream;
     }
 
-    void decode_buffered_headers(const Http2Stream::ptr& stream) {
+    bool decode_buffered_headers(const Http2Stream::ptr& stream) {
         auto fields = m_conn.decoder().decode(stream->header_block());
-        if (fields) {
-            stream->set_decoded_headers(std::move(fields.value()));
-        }
         stream->clear_header_block();
         m_conn.set_expecting_continuation(false);
+        if (!fields) {
+            enqueue_goaway_action(fields.error());
+            return false;
+        }
+        stream->set_decoded_headers(std::move(fields.value()));
+        return true;
     }
 
     const H2StaticRoute* find_static_route(std::string_view path) const {
@@ -2123,6 +2126,8 @@ private:
                 view.if_none_match = field.value;
             } else if (field.name == "range") {
                 view.range = field.value;
+            } else if (field.name == "if-range") {
+                view.if_range = field.value;
             }
         }
         return view;
@@ -2132,7 +2137,8 @@ private:
                            std::string_view method,
                            std::string_view path,
                            std::string_view if_none_match,
-                           std::string_view range) {
+                           std::string_view range,
+                           std::string_view if_range = {}) {
         if (!is_static_file_method(method)) {
             return false;
         }
@@ -2153,6 +2159,7 @@ private:
             .path = std::move(mounted_path),
             .if_none_match = std::string(if_none_match),
             .range = std::string(range),
+            .if_range = std::string(if_range),
         });
         return send_static_file_lookup(stream_id, method, lookup);
     }
@@ -2164,7 +2171,7 @@ private:
             return false;
         }
         return try_send_static_file(
-            stream_id, target.method, target.path, target.if_none_match, target.range);
+            stream_id, target.method, target.path, target.if_none_match, target.range, target.if_range);
     }
 
     bool try_send_static_file(const Http2Stream::ptr& stream) {
@@ -2176,7 +2183,8 @@ private:
                                  request.method,
                                  request.path,
                                  request.get_header("if-none-match"),
-                                 request.get_header("range"));
+                                 request.get_header("range"),
+                                 request.get_header("if-range"));
     }
 
     bool can_send_static_body_now(const H2StaticResponse& response) const {
@@ -2240,7 +2248,8 @@ private:
                                      target.method,
                                      target.path,
                                      target.if_none_match,
-                                     target.range));
+                                     target.range,
+                                     target.if_range));
     }
 
     bool try_send_static_response(const Http2Stream::ptr& stream) {
@@ -2272,14 +2281,47 @@ private:
     }
 
     static bool are_decoded_request_headers_valid(
-        const std::vector<Http2HeaderField>& fields) noexcept {
+        const std::vector<Http2HeaderField>& fields,
+        bool initial_headers = true) noexcept {
         bool seen_regular = false;
+        bool seen_method = false;
+        bool seen_scheme = false;
+        bool seen_path = false;
+        bool seen_authority = false;
+        bool seen_protocol = false;
+        bool is_connect = false;
         for (const auto& field : fields) {
             if (!field.name.empty() && field.name.front() == ':') {
-                if (seen_regular ||
-                    (field.name != ":method" && field.name != ":scheme" &&
-                     field.name != ":path" && field.name != ":authority" &&
-                     field.name != ":protocol")) {
+                if (!initial_headers || seen_regular || !is_valid_http2_header_value(field.value)) {
+                    return false;
+                }
+                if (field.name == ":method") {
+                    if (seen_method || field.value.empty()) {
+                        return false;
+                    }
+                    seen_method = true;
+                    is_connect = (field.value == "CONNECT");
+                } else if (field.name == ":scheme") {
+                    if (seen_scheme || field.value.empty()) {
+                        return false;
+                    }
+                    seen_scheme = true;
+                } else if (field.name == ":path") {
+                    if (seen_path || field.value.empty()) {
+                        return false;
+                    }
+                    seen_path = true;
+                } else if (field.name == ":authority") {
+                    if (seen_authority) {
+                        return false;
+                    }
+                    seen_authority = true;
+                } else if (field.name == ":protocol") {
+                    if (seen_protocol || field.value.empty()) {
+                        return false;
+                    }
+                    seen_protocol = true;
+                } else {
                     return false;
                 }
             } else {
@@ -2289,7 +2331,19 @@ private:
                 }
             }
         }
-        return true;
+        if (!initial_headers) {
+            return true;
+        }
+        if (!seen_method) {
+            return false;
+        }
+        if (is_connect && !seen_protocol) {
+            return seen_authority && !seen_scheme && !seen_path;
+        }
+        if (seen_protocol && !is_connect) {
+            return false;
+        }
+        return seen_scheme && seen_path;
     }
 
     void complete_decoded_headers(const Http2Stream::ptr& stream, bool end_stream) {
@@ -2306,10 +2360,12 @@ private:
             return;
         }
 
-        if (initial_headers && !are_decoded_request_headers_valid(stream->decoded_headers())) {
+        if (!are_decoded_request_headers_valid(stream->decoded_headers(), initial_headers)) {
             stream->on_rst_stream_sent();
             stream->close_frame_queue();
             enqueue_rst_stream_action(stream->stream_id(), Http2ErrorCode::kProtocolError);
+            clear_hot_stream(stream->stream_id());
+            m_conn.remove_stream(stream->stream_id());
             return;
         }
 
@@ -2336,9 +2392,12 @@ private:
         }
     }
 
-    void complete_received_headers(const Http2Stream::ptr& stream, bool end_stream) {
-        decode_buffered_headers(stream);
+    bool complete_received_headers(const Http2Stream::ptr& stream, bool end_stream) {
+        if (!decode_buffered_headers(stream)) {
+            return false;
+        }
         complete_decoded_headers(stream, end_stream);
+        return true;
     }
 
     void apply_recv_window_update(const Http2Stream::ptr& stream, uint32_t stream_id, size_t data_size) {
@@ -2517,7 +2576,9 @@ private:
         stream->append_header_block(frame_view.payload());
 
         if (end_headers) {
-            complete_received_headers(stream, end_stream);
+            if (!complete_received_headers(stream, end_stream)) {
+                return true;
+            }
         } else {
             m_conn.set_expecting_continuation(true, stream_id);
         }
@@ -2536,7 +2597,9 @@ private:
         stream->append_header_block(frame_view.payload());
 
         if (frame_view.end_headers()) {
-            complete_received_headers(stream, stream->is_end_stream_received());
+            if (!complete_received_headers(stream, stream->is_end_stream_received())) {
+                return true;
+            }
         }
 
         return true;
@@ -2601,7 +2664,9 @@ private:
         stream->append_header_block(hdrs->header_block());
 
         if (end_headers) {
-            complete_received_headers(stream, end_stream);
+            if (!complete_received_headers(stream, end_stream)) {
+                return;
+            }
         } else {
             m_conn.set_expecting_continuation(true, stream_id);
         }
@@ -2621,7 +2686,9 @@ private:
         stream->append_header_block(cont->header_block());
 
         if (cont->is_end_headers()) {
-            complete_received_headers(stream, stream->is_end_stream_received());
+            if (!complete_received_headers(stream, stream->is_end_stream_received())) {
+                return;
+            }
         }
 
         push_stream_frame_if_needed(stream, std::move(frame));
@@ -2629,7 +2696,7 @@ private:
 
     void handle_data_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         auto* data = frame->as_data();
-        auto stream = accept_incoming_data(stream_id, data->data().size(), data->is_end_stream());
+        auto stream = accept_incoming_data(stream_id, data->flow_controlled_length(), data->is_end_stream());
         if (!stream) {
             return;
         }

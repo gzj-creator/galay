@@ -4709,23 +4709,24 @@ static const HuffmanDecodeEntry kHuffmanDecodeTable[256][16] = {
     },
 };
 
+// RFC 7541 §5.2: 仅允许根状态及全 1 填充深度 1..7 位的 8 个状态作为合法终止态（超过 7 位填充必须报错）。
 static const bool kHuffmanDecodeAccepting[256] = {
     true, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
     true, false, false, false, false, false, false, false, true, false, false, false, true, false, true, false,
-    true, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, true, false, false, false, false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false,
     false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false,
-    true, false, false, true, false, false, true, false, false, false, true, false, true, true, false, true,
-    false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, true, false, false, false, false, false, false, false, false, false, false, false, false,
-    true, false, false, false, false, false, false, false, true, false, false, false, true, false, false, false,
-    false, false, false, false, false, false, true, false, false, false, false, false, false, false, false, false,
-    false, true, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, true, false, false, false, false, false, false, false, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, true, true, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, true, false, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, false,
-    false, false, false, false, false, false, false, false, false, false, false, false, false, true, false, true,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
+    false, false, false, false, false, false, false, false, false, false, false, false, false, false, false, false,
 };
 
 // clang-format on
@@ -5486,6 +5487,7 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
 
     const uint8_t* end = data + length;
     size_t header_list_size = 0;
+    bool seen_header_field = false;
     auto check_and_account_size = [&](size_t field_size) noexcept {
         if (field_size > m_max_header_list_size ||
             header_list_size > m_max_header_list_size - field_size) {
@@ -5509,9 +5511,13 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
             if (!field || !check_and_account_size(field->size())) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
+            seen_header_field = true;
             on_field(*field);
         } else if ((byte & 0xE0) == 0x20) {
-            // 动态表大小更新: 001xxxxx
+            // 动态表大小更新: 001xxxxx（RFC 7541 §4.2: 必须位于头部块开头）
+            if (seen_header_field) {
+                return std::unexpected(Http2ErrorCode::kCompressionError);
+            }
             auto size_result = decode_integer(data, end, 5);
             if (!size_result) {
                 return std::unexpected(size_result.error());
@@ -5555,6 +5561,7 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
             if (add_to_table) {
                 m_dynamic_table.add(field);
             }
+            seen_header_field = true;
             on_field(std::move(field));
         }
     }
@@ -5618,6 +5625,7 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
     RequestTargetView view{};
     bool seen_regular = false;
     bool seen_scheme = false;
+    bool seen_authority = false;
 
     while (p < end) {
         if ((*p & 0x80) == 0) {
@@ -5640,25 +5648,30 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
 
         const std::string_view name = field->name;
         if (!name.empty() && name.front() == ':') {
-            if (seen_regular) {
+            if (seen_regular || !is_valid_http2_header_value(field->value)) {
                 return false;
             }
             if (name == ":method") {
-                if (!view.method.empty()) {
+                if (!view.method.empty() || field->value.empty()) {
                     return false;
                 }
                 view.method = field->value;
             } else if (name == ":path") {
-                if (!view.path.empty()) {
+                if (!view.path.empty() || field->value.empty()) {
                     return false;
                 }
                 view.path = field->value;
             } else if (name == ":scheme") {
-                if (seen_scheme) {
+                if (seen_scheme || field->value.empty()) {
                     return false;
                 }
                 seen_scheme = true;
-            } else if (name != ":authority") {
+            } else if (name == ":authority") {
+                if (seen_authority) {
+                    return false;
+                }
+                seen_authority = true;
+            } else {
                 return false;
             }
         } else {
@@ -5670,6 +5683,8 @@ std::expected<bool, Http2ErrorCode> HpackDecoder::try_decode_indexed_request_tar
                 view.if_none_match = field->value;
             } else if (name == "range") {
                 view.range = field->value;
+            } else if (name == "if-range") {
+                view.if_range = field->value;
             }
         }
     }

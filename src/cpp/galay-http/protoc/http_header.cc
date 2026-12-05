@@ -709,18 +709,62 @@ namespace galay::http
         if (m_maxUriSize != 0 && target.size() > m_maxUriSize) return kUriTooLong;
         m_uri.clear();
         m_argList.clear();
-        if (target.find('%') == std::string_view::npos) {
-            m_uriDecodeError = false;
-            parse_args(target);
-            if (m_uri.empty()) {
-                m_uri.assign(target.data(), target.size());
-            }
+        m_uriDecodeError = false;
+
+        // 先按原始 '?' 拆分 path 与 query，避免编码后的 %3F/%26/%3D 破坏路径边界或注入查询参数。
+        const size_t qpos = target.find('?');
+        const std::string_view raw_path =
+            (qpos == std::string_view::npos) ? target : target.substr(0, qpos);
+        const std::string_view raw_query =
+            (qpos == std::string_view::npos) ? std::string_view{} : target.substr(qpos + 1);
+
+        if (raw_path.find('%') == std::string_view::npos) {
+            m_uri.assign(raw_path.data(), raw_path.size());
+        } else {
+            auto decoded_path = convert_from_uri(raw_path, false);
+            if (m_uriDecodeError) return kUriEncodeError;
+            m_uri = std::move(decoded_path);
+        }
+
+        if (raw_query.empty()) {
             return kNoError;
         }
-        auto decoded = convert_from_uri(target, false);
-        if (m_uriDecodeError) return kUriEncodeError;
-        parse_args(decoded);
-        if (m_uri.empty()) m_uri = std::move(decoded);
+
+        size_t pos = 0;
+        while (pos < raw_query.size()) {
+            const size_t amp = raw_query.find('&', pos);
+            const size_t seg_end = (amp == std::string_view::npos) ? raw_query.size() : amp;
+            const std::string_view segment = raw_query.substr(pos, seg_end - pos);
+            if (const size_t eq = segment.find('='); eq != std::string_view::npos) {
+                const std::string_view raw_k = segment.substr(0, eq);
+                const std::string_view raw_v = segment.substr(eq + 1);
+                std::string decoded_k;
+                std::string decoded_v;
+                std::string_view final_k = raw_k;
+                std::string_view final_v = raw_v;
+                if (raw_k.find('%') != std::string_view::npos) {
+                    decoded_k = convert_from_uri(raw_k, false);
+                    if (m_uriDecodeError) return kUriEncodeError;
+                    final_k = decoded_k;
+                }
+                if (raw_v.find('%') != std::string_view::npos) {
+                    decoded_v = convert_from_uri(raw_v, false);
+                    if (m_uriDecodeError) return kUriEncodeError;
+                    final_v = decoded_v;
+                }
+                if (!this->m_argList.emplace(final_k, final_v)) {
+                    return kBadRequest;
+                }
+            } else if (segment.find('%') != std::string_view::npos) {
+                const std::string decoded_seg = convert_from_uri(segment, false);
+                if (m_uriDecodeError) return kUriEncodeError;
+                if (decoded_seg.empty() && !segment.empty()) return kUriEncodeError;
+            }
+            if (amp == std::string_view::npos) {
+                break;
+            }
+            pos = amp + 1;
+        }
         return kNoError;
     }
 
@@ -1689,11 +1733,25 @@ namespace galay::http
         copy.m_version = m_version;
         copy.m_parseState = m_parseState;
         copy.m_currentCommonHeaderIdx = m_currentCommonHeaderIdx;
+        copy.m_hasContentLength = m_hasContentLength;
+        copy.m_duplicateContentLength = m_duplicateContentLength;
         return copy;
     }
 
     void HttpResponseHeader::commit_parsed_header_pair()
     {
+        const bool is_content_length =
+            (m_headerPairs.mode() == HeaderPair::Mode::ServerSide)
+                ? (m_currentCommonHeaderIdx == CommonHeaderIndex::ContentLength)
+                : (m_parseHeaderKey.size() == 14 &&
+                   equals_lower_literal_ascii(m_parseHeaderKey, "content-length"));
+        if (is_content_length) {
+            if (m_hasContentLength) {
+                m_duplicateContentLength = true;
+            } else {
+                m_hasContentLength = true;
+            }
+        }
         if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
             // Server 端：使用 fast path
             if (m_currentCommonHeaderIdx != CommonHeaderIndex::NotCommon) {
@@ -2318,6 +2376,8 @@ namespace galay::http
         m_parseHeaderKey.clear();
         m_parseHeaderValue.clear();
         m_parsedBytes = 0;
+        m_hasContentLength = false;
+        m_duplicateContentLength = false;
     }
 
     void HttpResponseHeader::copy_from(const HttpResponseHeader &header)

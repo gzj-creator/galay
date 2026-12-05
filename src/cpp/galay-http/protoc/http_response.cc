@@ -110,6 +110,9 @@ namespace galay::http
                 is_chunked = detail::header_value_contains_token(*te, "chunked");
             }
             if (content_length != nullptr) {
+                if (m_header.has_duplicate_content_length()) {
+                    return {kBadRequest, -1};
+                }
                 auto parsed_length = detail::parse_size_t_strict(*content_length);
                 if (!parsed_length.has_value()) {
                     return {kBadRequest, -1};

@@ -612,6 +612,7 @@ namespace galay::http {
          * @return 无返回值
          */
         void reset();
+        bool has_duplicate_content_length() const noexcept { return m_duplicateContentLength; }
 
     private:
         HttpResponseHeader(const HttpResponseHeader&) = delete;
@@ -639,6 +640,8 @@ namespace galay::http {
         HttpVersion m_version = HttpVersion::HttpVersion_1_1; ///< HTTP 版本
         ResponseParseState m_parseState = ResponseParseState::Version; ///< 解析状态
         CommonHeaderIndex m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon; ///< 当前解析的常见头部索引
+        bool m_hasContentLength = false;                      ///< 是否已出现 Content-Length 头
+        bool m_duplicateContentLength = false;                ///< 是否出现重复 Content-Length 头
     };
 
 }

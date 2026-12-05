@@ -4,6 +4,7 @@
  */
 
 #include <galay/cpp/galay-http/kernel/http_reader.h>
+#include <galay/cpp/galay-http/kernel/http_session.h>
 #include <galay/cpp/galay-http/protoc/http_fast.h>
 #include <galay/cpp/galay-http/protoc/http_request.h>
 #include <galay/cpp/galay-http/server/http_etag.h>
@@ -549,6 +550,185 @@ bool test_response_fast_parser()
                      !etag.empty() && etag != "\"\"" && etag.find("-0\"") != std::string::npos,
                      "st_mtime == 0 (SOURCE_DATE_EPOCH=0) must be treated as valid")) {
             return false;
+        }
+
+        // Report #9: chunked integer overflow when max_body_size == 0
+        {
+            const std::string_view huge_chunk = "fffffffffffffffe\r\n";
+            std::string chunk_out;
+            size_t chunk_consumed = 0;
+            const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous(
+                huge_chunk.data(), huge_chunk.size(), 0, chunk_out, chunk_consumed);
+            if (!require(chunk_err == kIncomplete,
+                         "huge chunk size with max_body_size==0 must not overflow chunk_size+2")) {
+                return false;
+            }
+        }
+
+        // Report #11: request header name tchar validation & bare LF / NUL in value
+        {
+            const std::string_view bad_reqs[] = {
+                "GET / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding : chunked\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: localhost\r\n obs-fold: bad\r\n\r\n",
+                "GET / HTTP/1.1\r\nHost: localhost\r\nX-Smuggle: a\nTransfer-Encoding: chunked\r\n\r\n",
+            };
+            for (const auto raw : bad_reqs) {
+                HttpRequestLimits lim;
+                HttpRequestView view;
+                std::string d_scratch;
+                std::string c_scratch;
+                bool h_done = false;
+                auto [err, consumed] = parse_http1_request_fast(
+                    raw.data(), raw.size(), lim, view, d_scratch, c_scratch, h_done);
+                if (!require(err == kBadRequest && consumed == 0,
+                             "request fast parser must reject invalid header name / bare LF")) {
+                    return false;
+                }
+            }
+            std::string nul_req = "GET / HTTP/1.1\r\nHost: localhost\r\nX-Nul: a";
+            nul_req.push_back('\0');
+            nul_req.append("b\r\n\r\n");
+            HttpRequestLimits lim;
+            HttpRequestView view;
+            std::string d_scratch;
+            std::string c_scratch;
+            bool h_done = false;
+            auto [nul_err, nul_consumed] = parse_http1_request_fast(
+                nul_req.data(), nul_req.size(), lim, view, d_scratch, c_scratch, h_done);
+            if (!require(nul_err == kBadRequest && nul_consumed == 0,
+                         "request fast parser must reject NUL in header value")) {
+                return false;
+            }
+        }
+
+        // Report #12: split target on '?' before percent-decoding (fast & slow paths)
+        {
+            const std::string_view req_str =
+                "GET /a%3Fb?q=a%26b%3Dc&x=1 HTTP/1.1\r\n"
+                "Host: localhost\r\n"
+                "\r\n";
+            HttpRequestLimits lim;
+            HttpRequestView view;
+            RouteParamsView rp;
+            std::string d_scratch;
+            std::string c_scratch;
+            bool h_done = false;
+            auto [err, consumed] = parse_http1_request_fast(
+                req_str.data(), req_str.size(), lim, view, d_scratch, c_scratch, h_done);
+            if (!require(err == kNoError && consumed == req_str.size(),
+                         "encoded target fast parse failed")) {
+                return false;
+            }
+            if (!require(view.path() == "/a?b" &&
+                         view.raw_query() == "q=a%26b%3Dc&x=1" &&
+                         view.query_param("q") == "a&b=c" &&
+                         view.query_param("x") == "1" &&
+                         !view.query().has("b"),
+                         "fast path must not let %3F/%26/%3D corrupt path or inject query params")) {
+                return false;
+            }
+
+            HttpRequestHeader slow_hdr;
+            const HttpErrorCode slow_err = slow_hdr.set_request_target("/a%3Fb?q=a%26b%3Dc&x=1");
+            if (!require(slow_err == kNoError &&
+                         slow_hdr.uri() == "/a?b" &&
+                         slow_hdr.args().size() == 2 &&
+                         slow_hdr.args().get("q") == "a&b=c" &&
+                         slow_hdr.args().get("x") == "1",
+                         "slow path set_request_target must not inject query params via %26/%3D")) {
+                return false;
+            }
+        }
+
+        // Report #14: bodiless 1xx/204 response writer & buffer append strip Content-Length,
+        // slow HttpResponse rejects duplicate Content-Length, ETag strong comparison & nsec
+        {
+            std::string out_100;
+            HttpResponseWriter w100(out_100, true, false);
+            w100.status(HttpStatusCode::Continue_100)
+                .header("Content-Length", "99")
+                .body("ignored");
+            if (!require(out_100.find("Content-Length") == std::string::npos &&
+                         out_100.find("ignored") == std::string::npos,
+                         "1xx response writer must omit Content-Length and body")) {
+                return false;
+            }
+
+            HttpResponse resp204;
+            resp204.header().version() = HttpVersion::HttpVersion_1_1;
+            resp204.header().code() = HttpStatusCode::NoContent_204;
+            (void)resp204.header().header_pairs().add_header_pair("Content-Length", "42");
+            resp204.set_body_str("should-drop");
+            std::string out_204;
+            append_http_response_to_buffer(out_204, resp204, true, false);
+            if (!require(out_204.find("Content-Length") == std::string::npos &&
+                         out_204.find("content-length") == std::string::npos &&
+                         out_204.find("should-drop") == std::string::npos,
+                         "append_http_response_to_buffer must strip Content-Length and body on 204")) {
+                return false;
+            }
+
+            // Slow HttpResponse::from_io_vec rejects duplicate Content-Length
+            const std::string dup_cl_resp =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Length: 2\r\n"
+                "Content-Length: 5\r\n"
+                "\r\n"
+                "ok";
+            HttpResponse slow_resp;
+            std::vector<iovec> iovs{{.iov_base = const_cast<char*>(dup_cl_resp.data()),
+                                     .iov_len = dup_cl_resp.size()}};
+            auto [dup_err, dup_consumed] = slow_resp.from_io_vec(iovs);
+            if (!require(dup_err == kBadRequest && dup_consumed < 0,
+                         "slow HttpResponse parser must reject duplicate Content-Length")) {
+                return false;
+            }
+
+            // ETag strong comparison for If-Match / If-Range and nsec sensitivity
+            if (!require(!ETagGenerator::match_if_match("\"abc\"", "W/\"abc\"") &&
+                         ETagGenerator::match_if_match("\"abc\"", "\"abc\"") &&
+                         ETagGenerator::match_if_none_match("\"abc\"", "W/\"abc\"") &&
+                         !ETagGenerator::match_if_range("\"abc\"", "W/\"abc\"", 0) &&
+                         ETagGenerator::match_if_range("\"abc\"", "\"abc\"", 0) &&
+                         ETagGenerator::format_strong(1, 10, 100, 1) !=
+                             ETagGenerator::format_strong(1, 10, 100, 2),
+                         "ETag strong comparison and nsec precision checks failed")) {
+                return false;
+            }
+        }
+
+        // Report #10: wrapped partial response header (2 iovecs) followed by contiguous completion (1 iovec)
+        {
+            galay::async::AsyncTcpSocket dummy_sock(GHandle{-1});
+            HttpSession session(dummy_sock, 64);
+            // Advance read/write cursor near end of 64B ring so the first chunk wraps across 2 iovecs
+            const std::string filler(56, 'z');
+            const size_t wf = session.get_ring_buffer().try_write_batch(filler.data(), filler.size());
+            session.get_ring_buffer().consume(wf);
+
+            galay::http::detail::HttpSessionState<galay::async::AsyncTcpSocket> state(
+                session, std::string("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"));
+
+            const std::string_view part1 = "HTTP/1.1 200 OK\r\nX-Wrap: ";
+            const size_t w1 = session.get_ring_buffer().try_write_batch(part1.data(), part1.size());
+            state.m_total_received += w1;
+            const bool done1 = state.parse_from_ring_buffer();
+            if (!require(!done1 && !state.m_error.has_value(),
+                         "wrapped partial response header should remain incomplete without error")) {
+                return false;
+            }
+
+            const std::string_view part2 = "ok\r\nContent-Length: 2\r\n\r\nhi";
+            const size_t w2 = session.get_ring_buffer().try_write_batch(part2.data(), part2.size());
+            state.m_total_received += w2;
+            const bool done2 = state.parse_from_ring_buffer();
+            auto res = state.take_result();
+            if (!require(done2 && res.has_value() && res->has_value() &&
+                         (*res)->header().code() == HttpStatusCode::OK_200 &&
+                         (*res)->body_str() == "hi",
+                         "wrapped partial header followed by contiguous tail must not re-enter fast parser")) {
+                return false;
+            }
         }
     }
 

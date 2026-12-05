@@ -24,7 +24,6 @@
 #include <new>
 #include <optional>
 #include <utility>
-#include <vector>
 
 namespace galay::kernel
 {
@@ -57,30 +56,28 @@ struct alignas(16) AsyncSemaphoreWaitNode
 static_assert(alignof(AsyncSemaphoreWaitNode) >= 16,
               "AsyncSemaphoreWaitNode alignment must keep low tag bits clear");
 
+inline thread_local bool t_semaphore_node_pool_destroyed = false;
+
 class AsyncSemaphoreNodePool
 {
 public:
     static constexpr size_t kMaxCached = 512;
 
-    AsyncSemaphoreNodePool()
-    {
-        m_free.reserve(kMaxCached);
-    }
+    AsyncSemaphoreNodePool() noexcept = default;
 
     ~AsyncSemaphoreNodePool()
     {
-        m_alive = false;
-        for (auto* node : m_free) {
-            delete node;
+        t_semaphore_node_pool_destroyed = true;
+        while (m_count > 0) {
+            delete m_free[--m_count];
         }
     }
 
     AsyncSemaphoreWaitNode* acquire(Waker&& waker) noexcept
     {
         AsyncSemaphoreWaitNode* node = nullptr;
-        if (!m_free.empty()) {
-            node = m_free.back();
-            m_free.pop_back();
+        if (m_count > 0) {
+            node = m_free[--m_count];
         } else {
             node = new (std::nothrow) AsyncSemaphoreWaitNode{};
         }
@@ -97,16 +94,16 @@ public:
         }
         node->waker = Waker{};
         node->next = nullptr;
-        if (m_alive && m_free.size() < kMaxCached && m_free.size() < m_free.capacity()) {
-            m_free.push_back(node);
+        if (m_count < kMaxCached) {
+            m_free[m_count++] = node;
         } else {
             delete node;
         }
     }
 
 private:
-    std::vector<AsyncSemaphoreWaitNode*> m_free;
-    bool m_alive = true;
+    AsyncSemaphoreWaitNode* m_free[kMaxCached]{};
+    size_t m_count = 0;
 };
 
 inline AsyncSemaphoreNodePool& async_semaphore_node_pool() noexcept
@@ -115,10 +112,34 @@ inline AsyncSemaphoreNodePool& async_semaphore_node_pool() noexcept
     return pool;
 }
 
+inline AsyncSemaphoreWaitNode* acquire_semaphore_wait_node(Waker&& waker) noexcept
+{
+    if (t_semaphore_node_pool_destroyed) {
+        auto* node = new (std::nothrow) AsyncSemaphoreWaitNode{};
+        if (node != nullptr) {
+            node->reset(std::move(waker));
+        }
+        return node;
+    }
+    return async_semaphore_node_pool().acquire(std::move(waker));
+}
+
+inline void recycle_semaphore_wait_node(AsyncSemaphoreWaitNode* node) noexcept
+{
+    if (node == nullptr) {
+        return;
+    }
+    if (t_semaphore_node_pool_destroyed) {
+        delete node;
+        return;
+    }
+    async_semaphore_node_pool().release(node);
+}
+
 inline void release_semaphore_wait_node_ref(AsyncSemaphoreWaitNode* node) noexcept
 {
     if (node != nullptr && node->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        async_semaphore_node_pool().release(node);
+        recycle_semaphore_wait_node(node);
     }
 }
 
@@ -252,7 +273,7 @@ public:
                 }
 
                 if (node == nullptr) {
-                    node = detail::async_semaphore_node_pool().acquire(Waker(handle));
+                    node = detail::acquire_semaphore_wait_node(Waker(handle));
                     if (node == nullptr) {
                         m_acquired = false;
                         return false;
@@ -271,9 +292,9 @@ public:
             }
         }
 
-        void await_resume() noexcept
+        [[nodiscard]] bool await_resume() noexcept
         {
-            consume_resume_state();
+            return consume_resume_state();
         }
 
     private:
@@ -293,7 +314,7 @@ public:
         static void discard_unpushed_node(Waiter*& node) noexcept
         {
             if (node != nullptr) {
-                detail::async_semaphore_node_pool().release(std::exchange(node, nullptr));
+                detail::recycle_semaphore_wait_node(std::exchange(node, nullptr));
             }
         }
 
@@ -451,7 +472,18 @@ public:
         size_t remaining = permits;
         Waiter* detached = nullptr;
         Waiter* detached_tail = nullptr;
-        std::vector<Waker> to_wake;
+        Waiter* wake_head = nullptr;
+        Waiter* wake_tail = nullptr;
+        const auto append_to_wake = [&](Waiter* waiter) noexcept {
+            waiter->next = nullptr;
+            if (wake_tail == nullptr) {
+                wake_head = waiter;
+                wake_tail = waiter;
+            } else {
+                wake_tail->next = waiter;
+                wake_tail = waiter;
+            }
+        };
 
         for (;;) {
             while (remaining > 0 && detached != nullptr) {
@@ -468,9 +500,10 @@ public:
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
                     --remaining;
-                    to_wake.push_back(std::move(waiter->waker));
+                    append_to_wake(waiter);
+                } else {
+                    detail::release_semaphore_wait_node_ref(waiter);
                 }
-                detail::release_semaphore_wait_node_ref(waiter);
             }
 
             // Reclaim any leading aborted waiters even when remaining == 0.
@@ -518,7 +551,8 @@ public:
                             0u,
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
-                        detached = reverse_list(reinterpret_cast<Waiter*>(state), &detached_tail);
+                        detached = reverse_and_prune_aborted(
+                            reinterpret_cast<Waiter*>(state), &detached_tail);
                         break;
                     }
                 }
@@ -542,9 +576,10 @@ public:
                                 Waiter::kClosed,
                                 std::memory_order_acq_rel,
                                 std::memory_order_acquire)) {
-                            to_wake.push_back(std::move(w->waker));
+                            append_to_wake(w);
+                        } else {
+                            detail::release_semaphore_wait_node_ref(w);
                         }
-                        detail::release_semaphore_wait_node_ref(w);
                     }
                     detached_tail = nullptr;
                     break;
@@ -572,10 +607,12 @@ public:
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
                         Waiter* newcomer_tail = nullptr;
-                        Waiter* newcomer_fifo =
-                            reverse_list(reinterpret_cast<Waiter*>(state), &newcomer_tail);
-                        detached_tail->next = newcomer_fifo;
-                        detached_tail = newcomer_tail;
+                        Waiter* newcomer_fifo = reverse_and_prune_aborted(
+                            reinterpret_cast<Waiter*>(state), &newcomer_tail);
+                        if (newcomer_fifo != nullptr) {
+                            detached_tail->next = newcomer_fifo;
+                            detached_tail = newcomer_tail;
+                        }
                         state = 0u;
                     } else {
                         continue;
@@ -583,7 +620,12 @@ public:
                 }
 
                 Waiter* lifo_tail = nullptr;
-                Waiter* relink_head = reverse_list(detached, &lifo_tail);
+                Waiter* relink_head = reverse_and_prune_aborted(detached, &lifo_tail);
+                if (relink_head == nullptr) {
+                    detached = nullptr;
+                    detached_tail = nullptr;
+                    break;
+                }
                 uintptr_t expected_empty = 0u;
                 if (m_state.compare_exchange_strong(
                         expected_empty,
@@ -595,7 +637,11 @@ public:
                     break;
                 }
 
-                detached = reverse_list(relink_head, &detached_tail);
+                detached = reverse_and_prune_aborted(relink_head, &detached_tail);
+                if (detached == nullptr) {
+                    detached_tail = nullptr;
+                    break;
+                }
                 state = expected_empty;
             }
             if (remaining == 0 && detached == nullptr) {
@@ -603,7 +649,12 @@ public:
             }
         }
 
-        for (auto& waker : to_wake) {
+        while (wake_head != nullptr) {
+            Waiter* waiter = wake_head;
+            wake_head = waiter->next;
+            waiter->next = nullptr;
+            Waker waker = std::move(waiter->waker);
+            detail::release_semaphore_wait_node_ref(waiter);
             waker.wake_up();
         }
     }
@@ -632,6 +683,32 @@ private:
             cur->next = prev;
             prev = cur;
             cur = next;
+        }
+        return prev;
+    }
+
+    static Waiter* reverse_and_prune_aborted(Waiter* head, Waiter** out_tail = nullptr) noexcept
+    {
+        Waiter* prev = nullptr;
+        Waiter* tail = nullptr;
+        Waiter* cur = head;
+        while (cur != nullptr) {
+            Waiter* next = cur->next;
+            cur->next = nullptr;
+            if (cur->state.load(std::memory_order_acquire) != Waiter::kQueued) {
+                detail::release_semaphore_wait_node_ref(cur);
+                cur = next;
+                continue;
+            }
+            if (tail == nullptr) {
+                tail = cur;
+            }
+            cur->next = prev;
+            prev = cur;
+            cur = next;
+        }
+        if (out_tail != nullptr) {
+            *out_tail = tail;
         }
         return prev;
     }

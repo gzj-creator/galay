@@ -9,8 +9,10 @@
 #include "../protoc/http2_hpack.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <ctime>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -20,6 +22,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+#include <sys/stat.h>
 
 namespace galay::http2
 {
@@ -30,12 +33,15 @@ struct H2StaticFileConfig {
     size_t max_cached_entries = 4096;
     size_t max_negative_entries = 1024;
     bool enable_etag = true;
+    std::chrono::milliseconds revalidate_interval{1000};
+    std::chrono::milliseconds negative_ttl{1000};
 };
 
 struct H2StaticFileRequest {
     std::string path;
     std::string if_none_match;
     std::string range;
+    std::string if_range;
 };
 
 /**
@@ -134,8 +140,9 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
 
 /**
  * @brief HTTP/2 static-file metadata and body cache.
- * @details Entries are populated once and are not automatically invalidated when
- *          files on disk change; recreate the mount/cache to observe an update.
+ * @details Uses a shared lock-free copy-on-write snapshot for canonical entries and
+ *          body cache slots across IO threads, fronted by a lightweight thread-local
+ *          L1 path index with generation invalidation and stat-based TTL revalidation.
  */
 class H2StaticFileCache {
 public:
@@ -154,26 +161,63 @@ public:
         std::string content_type;
         std::shared_ptr<const std::string> body;
         std::shared_ptr<const std::string> encoded_headers;
+        std::shared_ptr<const std::string> encoded_headers_304;
         std::shared_ptr<H2StaticFileBodyCacheSlot> body_cache_slot;
         std::vector<Http2HeaderField> headers;
+        uint64_t inode = 0;
         uintmax_t file_size = 0;
         std::time_t last_modified = 0;
+        long mtime_nsec = 0;
+        mutable std::atomic<int64_t> validated_at_ns{0};
         bool body_cached = false;
         bool body_cacheable = false;
     };
 
 private:
-    // 返回当前 worker 线程本地缓存项指针，多线程 IO 调度器并发访问无锁且无跨核竞争。
+    struct TransparentStringHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+
+    struct SharedState {
+        std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> request_path_cache;
+        std::deque<std::string> request_path_order;
+        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> entries;
+        std::deque<std::string> entry_order;
+        std::unordered_map<std::string, int64_t, TransparentStringHash, std::equal_to<>> negative_paths;
+        std::deque<std::string> negative_order;
+    };
+
+    // 返回当前请求命中的共享缓存项指针（热路径仅命中线程本地 L1 索引，无锁且不复制 body）。
     const Entry* find_or_load_entry(std::string_view request_path);
+    std::shared_ptr<const Entry> revalidate_entry(std::string_view cache_path,
+                                                  const std::shared_ptr<const Entry>& entry,
+                                                  int64_t now_ns);
+    std::shared_ptr<const Entry> publish_entry(std::string_view cache_path,
+                                               const std::string& canonical_key,
+                                               std::shared_ptr<const Entry> candidate,
+                                               bool force_replace);
+    void publish_negative(std::string_view cache_path,
+                          const std::string* remove_canonical_key,
+                          int64_t expire_at_ns);
     std::filesystem::path normalize_request_path(std::string_view request_path) const;
     bool is_inside_root(const std::filesystem::path& path) const;
     H2StaticFileLookup make_not_found() const;
     H2StaticFileLookup make_lookup(const Entry& entry, int status) const;
-    std::optional<Entry> load_entry(const std::filesystem::path& file_path) const;
+    std::shared_ptr<const Entry> build_entry_from_stat(const std::filesystem::path& file_path,
+                                                       const struct stat& st,
+                                                       int64_t now_ns) const;
+    std::shared_ptr<const Entry> load_entry(const std::filesystem::path& file_path,
+                                            int64_t now_ns) const;
 
     H2StaticFileConfig m_config;
     std::filesystem::path m_root;
     uint64_t m_cache_id = 0;
+    std::shared_ptr<int> m_alive;
+    std::atomic<uint64_t> m_generation{1};
+    std::atomic<std::shared_ptr<const SharedState>> m_shared;
 };
 
 } // namespace galay::http2

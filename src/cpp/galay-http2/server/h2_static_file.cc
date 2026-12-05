@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <limits>
 #include <sstream>
 #include <string_view>
 #include <sys/stat.h>
@@ -18,6 +19,36 @@ namespace {
 
 std::atomic<uint64_t> g_next_h2_static_cache_id{1};
 
+inline int64_t steady_now_ns() noexcept
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+inline int64_t ms_to_ns_saturated(std::chrono::milliseconds ms) noexcept
+{
+    if (ms.count() <= 0) {
+        return 0;
+    }
+    constexpr int64_t kMaxMs = std::numeric_limits<int64_t>::max() / 1'000'000;
+    if (ms.count() >= kMaxMs) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return ms.count() * 1'000'000;
+}
+
+inline int64_t add_ns_saturated(int64_t base, int64_t delta) noexcept
+{
+    if (delta <= 0) {
+        return base;
+    }
+    if (base > std::numeric_limits<int64_t>::max() - delta) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    return base + delta;
+}
+
 struct TransparentStringHash {
     using is_transparent = void;
     size_t operator()(std::string_view sv) const noexcept {
@@ -26,14 +57,23 @@ struct TransparentStringHash {
 };
 
 struct WorkerStaticCacheBucket {
+    std::weak_ptr<int> alive;
+    uint64_t generation = 0;
     std::unordered_map<std::string, std::shared_ptr<const H2StaticFileCache::Entry>, TransparentStringHash, std::equal_to<>> request_path_cache;
     std::deque<std::string> request_path_order;
-    std::unordered_map<std::string, std::shared_ptr<const H2StaticFileCache::Entry>, TransparentStringHash, std::equal_to<>> entries;
-    std::deque<std::string> entry_order;
-    std::unordered_set<std::string, TransparentStringHash, std::equal_to<>> negative_paths;
+    std::unordered_map<std::string, int64_t, TransparentStringHash, std::equal_to<>> negative_paths;
     std::deque<std::string> negative_order;
     std::shared_ptr<const H2StaticFileCache::Entry> transient_entry;
+
+    void clear_entries() {
+        request_path_cache.clear();
+        request_path_order.clear();
+        negative_paths.clear();
+        negative_order.clear();
+    }
 };
+
+inline thread_local bool t_static_cache_registry_destroyed = false;
 
 struct WorkerStaticCacheRegistry {
     static constexpr size_t kMaxCachedInstancesPerThread = 64;
@@ -42,16 +82,39 @@ struct WorkerStaticCacheRegistry {
     uint64_t last_cache_id = 0;
     WorkerStaticCacheBucket* last_bucket = nullptr;
 
-    WorkerStaticCacheBucket& get_or_create(uint64_t cache_id) {
+    ~WorkerStaticCacheRegistry() {
+        t_static_cache_registry_destroyed = true;
+    }
+
+    void sweep_expired() {
+        for (auto it = bucket_order.begin(); it != bucket_order.end();) {
+            const uint64_t id = *it;
+            auto bit = buckets.find(id);
+            if (bit == buckets.end() || bit->second.alive.expired()) {
+                if (last_cache_id == id) {
+                    last_cache_id = 0;
+                    last_bucket = nullptr;
+                }
+                if (bit != buckets.end()) {
+                    buckets.erase(bit);
+                }
+                it = bucket_order.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    WorkerStaticCacheBucket& get_or_create(uint64_t cache_id, const std::shared_ptr<int>& alive) {
         if (last_cache_id == cache_id && last_bucket != nullptr) [[likely]] {
             return *last_bucket;
         }
-        auto it = buckets.find(cache_id);
-        if (it != buckets.end()) {
+        if (auto it = buckets.find(cache_id); it != buckets.end()) {
             last_cache_id = cache_id;
             last_bucket = &it->second;
             return it->second;
         }
+        sweep_expired();
         while (buckets.size() >= kMaxCachedInstancesPerThread && !bucket_order.empty()) {
             const uint64_t evicted_id = bucket_order.front();
             bucket_order.pop_front();
@@ -61,7 +124,9 @@ struct WorkerStaticCacheRegistry {
             }
             buckets.erase(evicted_id);
         }
-        auto [inserted_it, inserted] = buckets.emplace(cache_id, WorkerStaticCacheBucket{});
+        WorkerStaticCacheBucket fresh;
+        fresh.alive = alive;
+        auto [inserted_it, inserted] = buckets.emplace(cache_id, std::move(fresh));
         if (inserted) {
             bucket_order.push_back(cache_id);
         }
@@ -113,21 +178,38 @@ void bounded_fifo_put(Map& map,
     }
 }
 
-void record_negative_cache_path(WorkerStaticCacheBucket& bucket,
-                                std::string_view cache_path,
-                                size_t max_negative_entries) {
-    if (max_negative_entries == 0 || cache_path.empty() || cache_path.size() > 512 ||
-        bucket.negative_paths.contains(cache_path)) {
+template <typename Map>
+void erase_with_order(Map& map, std::deque<std::string>& order, std::string_view key)
+{
+    auto it = map.find(key);
+    if (it == map.end()) {
         return;
     }
-    while (bucket.negative_paths.size() >= max_negative_entries && !bucket.negative_order.empty()) {
-        bucket.negative_paths.erase(bucket.negative_order.front());
-        bucket.negative_order.pop_front();
+    map.erase(it);
+    auto oit = std::find(order.begin(), order.end(), key);
+    if (oit != order.end()) {
+        order.erase(oit);
     }
-    auto [it, inserted] = bucket.negative_paths.emplace(cache_path);
-    if (inserted) {
-        bucket.negative_order.emplace_back(*it);
-    }
+}
+
+bool stat_matches_entry(const struct stat& st, const H2StaticFileCache::Entry& entry) noexcept
+{
+    return S_ISREG(st.st_mode) &&
+           st.st_size >= 0 &&
+           st.st_mtime >= 0 &&
+           static_cast<uint64_t>(st.st_ino) == entry.inode &&
+           static_cast<uintmax_t>(st.st_size) == entry.file_size &&
+           st.st_mtime == entry.last_modified &&
+           galay::http::ETagGenerator::stat_mtime_nsec(st) == entry.mtime_nsec;
+}
+
+bool entries_match_stat(const H2StaticFileCache::Entry& a,
+                        const H2StaticFileCache::Entry& b) noexcept
+{
+    return a.inode == b.inode &&
+           a.file_size == b.file_size &&
+           a.last_modified == b.last_modified &&
+           a.mtime_nsec == b.mtime_nsec;
 }
 
 std::string extension_to_mime(const std::filesystem::path& path)
@@ -181,6 +263,8 @@ std::shared_ptr<const std::string> encode_h2_static_file_headers(
 H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
     : m_config(std::move(config))
     , m_cache_id(g_next_h2_static_cache_id.fetch_add(1, std::memory_order_relaxed))
+    , m_alive(std::make_shared<int>(1))
+    , m_shared(std::make_shared<const SharedState>())
 {
     std::error_code ec;
     m_root = std::filesystem::weakly_canonical(m_config.root, ec);
@@ -191,13 +275,16 @@ H2StaticFileCache::H2StaticFileCache(H2StaticFileConfig config)
 
 H2StaticFileCache::~H2StaticFileCache()
 {
-    thread_local_static_cache_registry().erase(m_cache_id);
+    m_alive.reset();
+    if (!t_static_cache_registry_destroyed) {
+        thread_local_static_cache_registry().erase(m_cache_id);
+    }
 }
 
 H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
 {
-    auto entry = find_or_load_entry(request.path);
-    if (!entry) {
+    const auto* entry = find_or_load_entry(request.path);
+    if (entry == nullptr) {
         return make_not_found();
     }
 
@@ -208,48 +295,53 @@ H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
     }
 
     if (!request.range.empty()) {
-        auto range_result = galay::http::HttpRangeParser::parse(request.range, entry->file_size);
-        if (!range_result.is_valid() ||
-            range_result.type != galay::http::RangeType::SINGLE_RANGE) {
-            auto lookup = make_lookup(*entry, 416);
+        const bool range_allowed = request.if_range.empty() ||
+            galay::http::ETagGenerator::match_if_range(
+                entry->etag, request.if_range, entry->last_modified);
+        if (range_allowed) {
+            auto range_result = galay::http::HttpRangeParser::parse(request.range, entry->file_size);
+            if (!range_result.is_valid() ||
+                range_result.type != galay::http::RangeType::SINGLE_RANGE) {
+                auto lookup = make_lookup(*entry, 416);
+                lookup.headers.clear();
+                lookup.headers.push_back({"content-length", "0"});
+                lookup.headers.push_back({"content-range", "bytes */" + std::to_string(entry->file_size)});
+                if (m_config.enable_etag && !entry->etag.empty()) {
+                    lookup.headers.push_back({"etag", entry->etag});
+                }
+                lookup.body = nullptr;
+                lookup.body_cached = false;
+                return lookup;
+            }
+
+            const auto& range = range_result.ranges.front();
+            auto lookup = make_lookup(*entry, 206);
+            lookup.range_start = range.start;
+            lookup.range_end = range.end;
+            const auto length = range.end - range.start + 1;
             lookup.headers.clear();
-            lookup.headers.push_back({"content-length", "0"});
-            lookup.headers.push_back({"content-range", "bytes */" + std::to_string(entry->file_size)});
+            lookup.headers.push_back({"content-length", std::to_string(length)});
+            lookup.headers.push_back({"content-type", entry->content_type});
+            lookup.headers.push_back({
+                "content-range",
+                galay::http::HttpRangeParser::make_content_range(range, entry->file_size)});
+            lookup.headers.push_back({"accept-ranges", "bytes"});
             if (m_config.enable_etag && !entry->etag.empty()) {
                 lookup.headers.push_back({"etag", entry->etag});
             }
-            lookup.body = nullptr;
-            lookup.body_cached = false;
+            auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
+            if (cached_body && range.end < cached_body->size()) {
+                lookup.body = std::make_shared<const std::string>(
+                    cached_body->substr(static_cast<size_t>(range.start), static_cast<size_t>(length)));
+                lookup.body_cached = true;
+            } else {
+                lookup.body = nullptr;
+                lookup.body_cached = false;
+            }
+            lookup.body_cache_slot = entry->body_cache_slot;
+            lookup.body_cacheable = entry->body_cacheable;
             return lookup;
         }
-
-        const auto& range = range_result.ranges.front();
-        auto lookup = make_lookup(*entry, 206);
-        lookup.range_start = range.start;
-        lookup.range_end = range.end;
-        const auto length = range.end - range.start + 1;
-        lookup.headers.clear();
-        lookup.headers.push_back({"content-length", std::to_string(length)});
-        lookup.headers.push_back({"content-type", entry->content_type});
-        lookup.headers.push_back({
-            "content-range",
-            galay::http::HttpRangeParser::make_content_range(range, entry->file_size)});
-        lookup.headers.push_back({"accept-ranges", "bytes"});
-        if (m_config.enable_etag && !entry->etag.empty()) {
-            lookup.headers.push_back({"etag", entry->etag});
-        }
-        auto cached_body = entry->body_cache_slot ? entry->body_cache_slot->load() : nullptr;
-        if (cached_body) {
-            lookup.body = std::make_shared<const std::string>(
-                cached_body->substr(static_cast<size_t>(range.start), static_cast<size_t>(length)));
-            lookup.body_cached = true;
-        } else {
-            lookup.body = nullptr;
-            lookup.body_cached = false;
-        }
-        lookup.body_cache_slot = entry->body_cache_slot;
-        lookup.body_cacheable = entry->body_cacheable;
-        return lookup;
     }
     return make_lookup(*entry, 200);
 }
@@ -277,45 +369,259 @@ std::optional<H2StaticFileFastLookup> H2StaticFileCache::lookup_fast200(
     return lookup;
 }
 
+std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::publish_entry(
+    std::string_view cache_path,
+    const std::string& canonical_key,
+    std::shared_ptr<const Entry> candidate,
+    bool force_replace)
+{
+    if (m_config.max_cached_entries == 0) {
+        return candidate;
+    }
+    auto expected = m_shared.load(std::memory_order_acquire);
+    for (;;) {
+        if (!force_replace) {
+            if (auto it = expected->entries.find(canonical_key);
+                it != expected->entries.end() && it->second &&
+                entries_match_stat(*it->second, *candidate)) {
+                candidate = it->second;
+                if (auto pit = expected->request_path_cache.find(cache_path);
+                    pit != expected->request_path_cache.end() && pit->second == canonical_key) {
+                    return candidate;
+                }
+            }
+        }
+        auto next = std::make_shared<SharedState>(*expected);
+        erase_with_order(next->negative_paths, next->negative_order, cache_path);
+        bounded_fifo_put(next->entries,
+                         next->entry_order,
+                         m_config.max_cached_entries,
+                         canonical_key,
+                         candidate);
+        bounded_fifo_put(next->request_path_cache,
+                         next->request_path_order,
+                         m_config.max_cached_entries,
+                         cache_path,
+                         canonical_key);
+        std::shared_ptr<const SharedState> next_const = std::move(next);
+        if (m_shared.compare_exchange_weak(
+                expected, next_const, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            m_generation.fetch_add(1, std::memory_order_release);
+            return candidate;
+        }
+    }
+}
+
+void H2StaticFileCache::publish_negative(std::string_view cache_path,
+                                         const std::string* remove_canonical_key,
+                                         int64_t expire_at_ns)
+{
+    const bool store_negative = m_config.max_negative_entries > 0 &&
+        m_config.negative_ttl.count() > 0 &&
+        !cache_path.empty() && cache_path.size() <= 512;
+    if (!store_negative && remove_canonical_key == nullptr) {
+        return;
+    }
+    auto expected = m_shared.load(std::memory_order_acquire);
+    for (;;) {
+        auto next = std::make_shared<SharedState>(*expected);
+        if (remove_canonical_key != nullptr) {
+            erase_with_order(next->entries, next->entry_order, *remove_canonical_key);
+            erase_with_order(next->request_path_cache, next->request_path_order, cache_path);
+        }
+        if (store_negative) {
+            bounded_fifo_put(next->negative_paths,
+                             next->negative_order,
+                             m_config.max_negative_entries,
+                             cache_path,
+                             expire_at_ns);
+        }
+        std::shared_ptr<const SharedState> next_const = std::move(next);
+        if (m_shared.compare_exchange_weak(
+                expected, next_const, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            m_generation.fetch_add(1, std::memory_order_release);
+            return;
+        }
+    }
+}
+
+std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::revalidate_entry(
+    std::string_view cache_path,
+    const std::shared_ptr<const Entry>& entry,
+    int64_t now_ns)
+{
+    const int64_t revalidate_ns = ms_to_ns_saturated(m_config.revalidate_interval);
+    if (revalidate_ns == std::numeric_limits<int64_t>::max()) {
+        return entry;
+    }
+    const int64_t last_checked = entry->validated_at_ns.load(std::memory_order_relaxed);
+    if (revalidate_ns > 0 && now_ns - last_checked < revalidate_ns) {
+        return entry;
+    }
+
+    struct stat st{};
+    if (::stat(entry->file_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_size < 0 || st.st_mtime < 0) {
+        const std::string key = entry->file_path.string();
+        const int64_t expire_at = add_ns_saturated(now_ns, ms_to_ns_saturated(m_config.negative_ttl));
+        publish_negative(cache_path, &key, expire_at);
+        return nullptr;
+    }
+
+    if (stat_matches_entry(st, *entry)) {
+        entry->validated_at_ns.store(now_ns, std::memory_order_relaxed);
+        return entry;
+    }
+
+    auto refreshed = build_entry_from_stat(entry->file_path, st, now_ns);
+    if (!refreshed) {
+        return nullptr;
+    }
+    const std::string key = entry->file_path.string();
+    return publish_entry(cache_path, key, std::move(refreshed), true);
+}
+
 const H2StaticFileCache::Entry* H2StaticFileCache::find_or_load_entry(
     std::string_view request_path)
 {
     const std::string_view cache_path = strip_query_view(request_path);
-    auto& bucket = thread_local_static_cache_registry().get_or_create(m_cache_id);
+    auto& bucket = thread_local_static_cache_registry().get_or_create(m_cache_id, m_alive);
+    const uint64_t cur_gen = m_generation.load(std::memory_order_acquire);
+    if (bucket.generation != cur_gen) {
+        bucket.clear_entries();
+        bucket.generation = cur_gen;
+    }
 
+    const int64_t now_ns = steady_now_ns();
+    const int64_t revalidate_ns = ms_to_ns_saturated(m_config.revalidate_interval);
+    const int64_t neg_ttl_ns = ms_to_ns_saturated(m_config.negative_ttl);
+
+    // 1. Thread-local L1 positive hit (lock-free, zero shared refcount traffic when fresh)
     if (auto path_it = bucket.request_path_cache.find(cache_path);
         path_it != bucket.request_path_cache.end()) [[likely]] {
+        const auto& entry = path_it->second;
+        if (revalidate_ns == std::numeric_limits<int64_t>::max() ||
+            (revalidate_ns > 0 &&
+             now_ns - entry->validated_at_ns.load(std::memory_order_relaxed) < revalidate_ns)) {
+            return entry.get();
+        }
+        auto validated = revalidate_entry(cache_path, entry, now_ns);
+        bucket.generation = m_generation.load(std::memory_order_acquire);
+        if (!validated) {
+            erase_with_order(bucket.request_path_cache, bucket.request_path_order, cache_path);
+            if (m_config.max_negative_entries > 0 && neg_ttl_ns > 0 &&
+                !cache_path.empty() && cache_path.size() <= 512) {
+                bounded_fifo_put(bucket.negative_paths,
+                                 bucket.negative_order,
+                                 m_config.max_negative_entries,
+                                 cache_path,
+                                 add_ns_saturated(now_ns, neg_ttl_ns));
+            }
+            return nullptr;
+        }
+        if (validated.get() != entry.get()) {
+            path_it->second = validated;
+        }
         return path_it->second.get();
     }
-    if (bucket.negative_paths.contains(cache_path)) {
+
+    // 2. Thread-local L1 negative hit (bounded by negative_ttl)
+    if (auto neg_it = bucket.negative_paths.find(cache_path);
+        neg_it != bucket.negative_paths.end()) {
+        if (now_ns < neg_it->second) {
+            return nullptr;
+        }
+        erase_with_order(bucket.negative_paths, bucket.negative_order, cache_path);
+    }
+
+    // 3. Shared L2 lookup (all IO threads share canonical Entry & body_cache_slot)
+    auto shared = m_shared.load(std::memory_order_acquire);
+    if (auto sp_it = shared->request_path_cache.find(cache_path);
+        sp_it != shared->request_path_cache.end()) {
+        if (auto entry_it = shared->entries.find(sp_it->second);
+            entry_it != shared->entries.end() && entry_it->second) {
+            auto validated = revalidate_entry(cache_path, entry_it->second, now_ns);
+            bucket.generation = m_generation.load(std::memory_order_acquire);
+            if (!validated) {
+                return nullptr;
+            }
+            if (m_config.max_cached_entries == 0) {
+                bucket.transient_entry = std::move(validated);
+                return bucket.transient_entry.get();
+            }
+            bounded_fifo_put(bucket.request_path_cache,
+                             bucket.request_path_order,
+                             m_config.max_cached_entries,
+                             cache_path,
+                             validated);
+            return validated.get();
+        }
+    }
+    if (auto sneg_it = shared->negative_paths.find(cache_path);
+        sneg_it != shared->negative_paths.end() && now_ns < sneg_it->second) {
+        if (m_config.max_negative_entries > 0) {
+            bounded_fifo_put(bucket.negative_paths,
+                             bucket.negative_order,
+                             m_config.max_negative_entries,
+                             cache_path,
+                             sneg_it->second);
+        }
         return nullptr;
     }
 
+    // 4. Cold filesystem load
     auto file_path = normalize_request_path(cache_path);
     if (file_path.empty()) {
-        record_negative_cache_path(bucket, cache_path, m_config.max_negative_entries);
+        const int64_t expire_at = add_ns_saturated(now_ns, neg_ttl_ns);
+        publish_negative(cache_path, nullptr, expire_at);
+        bucket.generation = m_generation.load(std::memory_order_acquire);
+        if (m_config.max_negative_entries > 0 && neg_ttl_ns > 0 &&
+            !cache_path.empty() && cache_path.size() <= 512) {
+            bounded_fifo_put(bucket.negative_paths,
+                             bucket.negative_order,
+                             m_config.max_negative_entries,
+                             cache_path,
+                             expire_at);
+        }
         return nullptr;
     }
 
     const std::string key = file_path.string();
     std::shared_ptr<const Entry> loaded_entry;
-    if (auto existing = bucket.entries.find(key); existing != bucket.entries.end()) {
-        loaded_entry = existing->second;
+    if (auto existing = shared->entries.find(key);
+        existing != shared->entries.end() && existing->second) {
+        loaded_entry = revalidate_entry(cache_path, existing->second, now_ns);
+        if (loaded_entry) {
+            loaded_entry = publish_entry(cache_path, key, std::move(loaded_entry), false);
+        }
     } else {
-        auto maybe_entry = load_entry(file_path);
-        if (!maybe_entry.has_value()) {
-            record_negative_cache_path(bucket, cache_path, m_config.max_negative_entries);
+        auto candidate = load_entry(file_path, now_ns);
+        if (!candidate) {
+            const int64_t expire_at = add_ns_saturated(now_ns, neg_ttl_ns);
+            publish_negative(cache_path, nullptr, expire_at);
+            bucket.generation = m_generation.load(std::memory_order_acquire);
+            if (m_config.max_negative_entries > 0 && neg_ttl_ns > 0 &&
+                !cache_path.empty() && cache_path.size() <= 512) {
+                bounded_fifo_put(bucket.negative_paths,
+                                 bucket.negative_order,
+                                 m_config.max_negative_entries,
+                                 cache_path,
+                                 expire_at);
+            }
             return nullptr;
         }
-        loaded_entry = std::make_shared<const Entry>(std::move(*maybe_entry));
+        loaded_entry = publish_entry(cache_path, key, std::move(candidate), false);
     }
 
+    bucket.generation = m_generation.load(std::memory_order_acquire);
+    if (!loaded_entry) {
+        return nullptr;
+    }
     if (m_config.max_cached_entries == 0) {
         bucket.transient_entry = std::move(loaded_entry);
         return bucket.transient_entry.get();
     }
 
-    bounded_fifo_put(bucket.entries, bucket.entry_order, m_config.max_cached_entries, key, loaded_entry);
     bounded_fifo_put(bucket.request_path_cache,
                      bucket.request_path_order,
                      m_config.max_cached_entries,
@@ -346,7 +652,6 @@ std::filesystem::path H2StaticFileCache::normalize_request_path(
         return {};
     }
     if (!S_ISLNK(lstat_buf.st_mode)) {
-        // Common non-symlink path: candidate is already lexically normalized inside canonical m_root
         return S_ISREG(lstat_buf.st_mode) ? candidate : std::filesystem::path{};
     }
     auto canonical = std::filesystem::weakly_canonical(candidate, ec);
@@ -396,6 +701,9 @@ H2StaticFileLookup H2StaticFileCache::make_lookup(const Entry& entry, int status
     if (status == 200) {
         lookup.headers = entry.headers;
         lookup.encoded_headers = entry.encoded_headers;
+    } else if (status == 304) {
+        lookup.headers = entry.headers;
+        lookup.encoded_headers = entry.encoded_headers_304;
     } else {
         lookup.headers.push_back({"content-length", std::to_string(entry.file_size)});
         lookup.headers.push_back({"content-type", entry.content_type});
@@ -407,37 +715,50 @@ H2StaticFileLookup H2StaticFileCache::make_lookup(const Entry& entry, int status
     return lookup;
 }
 
-std::optional<H2StaticFileCache::Entry> H2StaticFileCache::load_entry(
-    const std::filesystem::path& file_path) const
+std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::build_entry_from_stat(
+    const std::filesystem::path& file_path,
+    const struct stat& st,
+    int64_t now_ns) const
+{
+    auto entry = std::make_shared<Entry>();
+    entry->file_path = file_path;
+    entry->inode = static_cast<uint64_t>(st.st_ino);
+    entry->file_size = static_cast<uintmax_t>(st.st_size);
+    entry->last_modified = st.st_mtime;
+    entry->mtime_nsec = galay::http::ETagGenerator::stat_mtime_nsec(st);
+    entry->validated_at_ns.store(now_ns, std::memory_order_relaxed);
+    entry->content_type = extension_to_mime(file_path);
+    if (m_config.enable_etag) {
+        entry->etag = galay::http::ETagGenerator::format_strong(
+            entry->inode,
+            static_cast<size_t>(entry->file_size),
+            entry->last_modified,
+            entry->mtime_nsec);
+    }
+    entry->headers.push_back({"content-length", std::to_string(entry->file_size)});
+    entry->headers.push_back({"content-type", entry->content_type});
+    entry->headers.push_back({"accept-ranges", "bytes"});
+    if (m_config.enable_etag && !entry->etag.empty()) {
+        entry->headers.push_back({"etag", entry->etag});
+    }
+    entry->encoded_headers = encode_h2_static_file_headers(200, entry->headers);
+    entry->encoded_headers_304 = encode_h2_static_file_headers(304, entry->headers);
+    if (entry->file_size <= m_config.small_file_threshold) {
+        entry->body_cache_slot = std::make_shared<H2StaticFileBodyCacheSlot>();
+        entry->body_cacheable = true;
+    }
+    return entry;
+}
+
+std::shared_ptr<const H2StaticFileCache::Entry> H2StaticFileCache::load_entry(
+    const std::filesystem::path& file_path,
+    int64_t now_ns) const
 {
     struct stat st{};
     if (::stat(file_path.c_str(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0 || st.st_mtime < 0) {
-        return std::nullopt;
+        return nullptr;
     }
-
-    Entry entry;
-    entry.file_path = file_path;
-    entry.file_size = static_cast<uintmax_t>(st.st_size);
-    entry.last_modified = st.st_mtime;
-    entry.content_type = extension_to_mime(file_path);
-    if (m_config.enable_etag) {
-        entry.etag = galay::http::ETagGenerator::format_strong(
-            static_cast<uint64_t>(st.st_ino),
-            static_cast<size_t>(entry.file_size),
-            entry.last_modified);
-    }
-    entry.headers.push_back({"content-length", std::to_string(entry.file_size)});
-    entry.headers.push_back({"content-type", entry.content_type});
-    entry.headers.push_back({"accept-ranges", "bytes"});
-    if (m_config.enable_etag && !entry.etag.empty()) {
-        entry.headers.push_back({"etag", entry.etag});
-    }
-    entry.encoded_headers = encode_h2_static_file_headers(200, entry.headers);
-    if (entry.file_size <= m_config.small_file_threshold) {
-        entry.body_cache_slot = std::make_shared<H2StaticFileBodyCacheSlot>();
-        entry.body_cacheable = true;
-    }
-    return entry;
+    return build_entry_from_stat(file_path, st, now_ns);
 }
 
 } // namespace galay::http2

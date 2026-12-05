@@ -144,6 +144,56 @@ int main() {
     assert(!limited_result.has_value());
     assert(limited_result.error() == Http2ErrorCode::kCompressionError);
 
+    // 4) RFC 7541 §5.2 Huffman padding (>7 bits, non-1 padding, EOS) & multi-chunk (>127B) decode
+    {
+        // Multi-chunk (>127 encoded bytes) round-trip
+        std::string long_text;
+        for (int i = 0; i < 64; ++i) {
+            long_text += "/api/v2/items/0123456789abcdef-";
+        }
+        const std::string encoded = HpackHuffman::encode(long_text);
+        assert(encoded.size() > 127);
+        const auto decoded_long = HpackHuffman::decode(
+            reinterpret_cast<const uint8_t*>(encoded.data()), encoded.size());
+        assert(decoded_long.has_value() && *decoded_long == long_text);
+
+        // 'a' (00011) + 3 ones = 0x1F (valid 3-bit padding)
+        const uint8_t valid_pad3[] = {0x1F};
+        const auto ok_pad3 = HpackHuffman::decode(valid_pad3, sizeof(valid_pad3));
+        assert(ok_pad3.has_value() && *ok_pad3 == "a");
+
+        // 'a' (00011) + 11 ones = 0x1F, 0xFF (invalid: padding > 7 bits)
+        const uint8_t bad_pad11[] = {0x1F, 0xFF};
+        const auto err_pad11 = HpackHuffman::decode(bad_pad11, sizeof(bad_pad11));
+        assert(!err_pad11.has_value() && err_pad11.error() == Http2ErrorCode::kCompressionError);
+
+        // 8 / 16 / 24 all-ones without any symbol (invalid: padding > 7 bits)
+        for (size_t n : {size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
+            std::vector<uint8_t> ones(n, 0xFF);
+            const auto err_ones = HpackHuffman::decode(ones.data(), ones.size());
+            assert(!err_ones.has_value() && err_ones.error() == Http2ErrorCode::kCompressionError);
+        }
+
+        // 'a' (00011) + non-1 padding (000) = 0x18 (invalid)
+        const uint8_t bad_non1[] = {0x18};
+        const auto err_non1 = HpackHuffman::decode(bad_non1, sizeof(bad_non1));
+        assert(!err_non1.has_value() && err_non1.error() == Http2ErrorCode::kCompressionError);
+    }
+
+    // 5) RFC 7541 §4.2 dynamic table size update must precede all header fields
+    {
+        HpackDecoder strict_decoder;
+        // 0x82 = indexed ":method: GET", 0x20 = dynamic table size update to 0
+        const uint8_t mid_block_update[] = {0x82, 0x20};
+        const auto mid_res = strict_decoder.decode(mid_block_update, sizeof(mid_block_update));
+        assert(!mid_res.has_value() && mid_res.error() == Http2ErrorCode::kCompressionError);
+
+        // At beginning of block is valid
+        const uint8_t start_block_update[] = {0x20, 0x82};
+        const auto start_res = strict_decoder.decode(start_block_update, sizeof(start_block_update));
+        assert(start_res.has_value() && start_res->size() == 1);
+    }
+
     std::cout << "T32-H2Hpack PASS\n";
     return 0;
 }

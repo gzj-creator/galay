@@ -103,8 +103,11 @@ struct HttpSessionState {
                 return false;
             }
 
-            // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM)
-            if (!m_response.is_header_parsed() && read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
+            // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM).
+            // Never switch back to the fast parser once the incremental slow parser has already consumed
+            // partial header bytes for the current response (e.g. across a ring-buffer wrap).
+            if (!m_response.is_header_parsed() && !m_slow_header_started &&
+                read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
                 auto [error_code, consumed] = parse_http1_response_fast(
                     static_cast<const char*>(read_iovecs[0].iov_base),
                     read_iovecs[0].iov_len,
@@ -137,6 +140,7 @@ struct HttpSessionState {
                 const int status_int = static_cast<int>(m_response.header().code());
                 if (status_int >= 100 && status_int < 200 && status_int != 101) {
                     m_response.reset();
+                    m_slow_header_started = false;
                     m_total_received = m_session->get_ring_buffer().readable();
                     continue;
                 }
@@ -149,11 +153,15 @@ struct HttpSessionState {
                 return false;
             }
 
+            const bool was_header_parsed = m_response.is_header_parsed();
             auto [error_code, consumed] =
                 m_response.from_io_vec(m_parse_iovecs, m_session->get_reader_setting().get_max_body_size(),
                                        m_request.header().method());
             if (consumed > 0) {
                 m_session->get_ring_buffer().consume(static_cast<size_t>(consumed));
+                if (!was_header_parsed && !m_response.is_header_parsed()) {
+                    m_slow_header_started = true;
+                }
             }
 
             if (error_code == kHeaderInComplete || error_code == kIncomplete) {
@@ -177,6 +185,7 @@ struct HttpSessionState {
             const int status_int = static_cast<int>(m_response.header().code());
             if (status_int >= 100 && status_int < 200 && status_int != 101) {
                 m_response.reset();
+                m_slow_header_started = false;
                 m_total_received = m_session->get_ring_buffer().readable();
                 continue;
             }
@@ -270,6 +279,7 @@ struct HttpSessionState {
     std::string m_send_buffer;                                          ///< 发送缓冲区
     size_t m_send_offset = 0;                                           ///< 已发送偏移量
     size_t m_total_received = 0;                                        ///< 已接收总字节数
+    bool m_slow_header_started = false;                                 ///< 慢路径是否已消费当前响应头部分字节
     std::vector<iovec> m_parse_iovecs;                                  ///< 解析用 iovec 缓冲
     BorrowedIovecs<2> m_write_iovecs;                                   ///< 接收窗口 iovec
     std::optional<HttpError> m_error;                                   ///< HTTP 错误

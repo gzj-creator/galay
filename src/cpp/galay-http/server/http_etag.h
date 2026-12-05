@@ -57,13 +57,35 @@ public:
      * @return 带引号的强实体标签
      * @details 使用 inode + mtime + size 生成，确保文件唯一性
      */
-    static std::string format_strong(uint64_t inode, size_t fileSize, std::time_t lastModified)
+    static long stat_mtime_nsec([[maybe_unused]] const struct stat& st) noexcept
+    {
+#if defined(__APPLE__)
+        return static_cast<long>(st.st_mtimespec.tv_nsec);
+#elif defined(_WIN32)
+        return 0;
+#else
+        return static_cast<long>(st.st_mtim.tv_nsec);
+#endif
+    }
+
+    static std::string format_strong(uint64_t inode,
+                                     size_t fileSize,
+                                     std::time_t lastModified,
+                                     long mtimeNsec = 0)
     {
         char etag[128];
-        snprintf(etag, sizeof(etag), "\"%lx-%zx-%lx\"",
-                 static_cast<unsigned long>(inode),
-                 fileSize,
-                 static_cast<unsigned long>(lastModified));
+        if (mtimeNsec != 0) {
+            snprintf(etag, sizeof(etag), "\"%lx-%zx-%lx-%lx\"",
+                     static_cast<unsigned long>(inode),
+                     fileSize,
+                     static_cast<unsigned long>(lastModified),
+                     static_cast<unsigned long>(mtimeNsec));
+        } else {
+            snprintf(etag, sizeof(etag), "\"%lx-%zx-%lx\"",
+                     static_cast<unsigned long>(inode),
+                     fileSize,
+                     static_cast<unsigned long>(lastModified));
+        }
         return std::string(etag);
     }
 
@@ -100,7 +122,8 @@ public:
         std::string strong = format_strong(
             static_cast<uint64_t>(st.st_ino),
             static_cast<size_t>(st.st_size),
-            st.st_mtime);
+            st.st_mtime,
+            stat_mtime_nsec(st));
         if (type == Type::WEAK) {
             return "W/" + strong;
         }
@@ -120,6 +143,19 @@ public:
     }
 
     /**
+     * @brief 强比较两个 ETag（RFC 9110 §8.8.3.2：双方均不得为弱 ETag）
+     */
+    static bool match_strong(const std::string& etag1, const std::string& etag2)
+    {
+        const std::string t1 = trim(etag1);
+        const std::string t2 = trim(etag2);
+        if (t1.empty() || t2.empty() || is_weak_etag(t1) || is_weak_etag(t2)) {
+            return false;
+        }
+        return normalize_etag_value(t1) == normalize_etag_value(t2);
+    }
+
+    /**
      * @brief 检查 If-None-Match 是否匹配当前 ETag
      * @param etag 实体标签
      * @param header_value HTTP 条件请求头的值
@@ -127,18 +163,18 @@ public:
      */
     static bool match_if_none_match(const std::string& etag, const std::string& header_value)
     {
-        return match_etag_header(etag, header_value);
+        return match_etag_header(etag, header_value, false);
     }
 
     /**
-     * @brief 检查 If-Match 是否匹配当前 ETag
+     * @brief 检查 If-Match 是否匹配当前 ETag（RFC 9110 §13.1.1：必须使用强比较）
      * @param etag 实体标签
      * @param header_value HTTP 条件请求头的值
      * @return 请求头中的实体标签匹配当前 ETag 时返回 true，否则返回 false
      */
     static bool match_if_match(const std::string& etag, const std::string& header_value)
     {
-        return match_etag_header(etag, header_value);
+        return match_etag_header(etag, header_value, true);
     }
 
     /**
@@ -146,7 +182,7 @@ public:
      * @param etag 实体标签
      * @param header_value HTTP 条件请求头的值
      * @param lastModified 文件最后修改时间
-     * @return 条件为空、实体标签匹配或文件未晚于指定日期修改时返回 true，否则返回 false
+     * @return 条件为空、实体标签强匹配或文件未晚于指定日期修改时返回 true，否则返回 false
      */
     static bool match_if_range(const std::string& etag, const std::string& header_value, std::time_t lastModified)
     {
@@ -156,10 +192,10 @@ public:
         }
 
         const bool looksLikeEtag = (headerTrim.front() == '"') ||
-            (headerTrim.rfind("W/", 0) == 0);
+            is_weak_etag(headerTrim);
 
         if (looksLikeEtag) {
-            return normalize_etag_value(headerTrim) == normalize_etag_value(etag);
+            return match_strong(headerTrim, etag);
         }
 
         std::time_t parsed = 0;
@@ -295,7 +331,14 @@ private:
         return false;
     }
 
-    static bool match_etag_header(const std::string& etag, const std::string& header_value)
+    static bool is_weak_etag(std::string_view etag) noexcept
+    {
+        return etag.size() >= 2 && (etag[0] == 'W' || etag[0] == 'w') && etag[1] == '/';
+    }
+
+    static bool match_etag_header(const std::string& etag,
+                                  const std::string& header_value,
+                                  bool strong_only)
     {
         if (header_value.empty()) {
             return false;
@@ -306,34 +349,37 @@ private:
             return true;
         }
 
-        const std::string normalized = normalize_etag_value(etag);
-
-        auto etags = parse_if_match(header_value);
-        if (!etags.empty()) {
-            for (const auto& e : etags) {
-                if (normalize_etag_value(e) == normalized) {
-                    return true;
-                }
-            }
+        const std::string trimmed_etag = trim(etag);
+        if (strong_only && (trimmed_etag.empty() || is_weak_etag(trimmed_etag))) {
             return false;
         }
+        const std::string normalized = normalize_etag_value(trimmed_etag);
 
+        // 逗号分隔逐项扫描，跳过引号内部逗号，保留每个候选 token 的 W/ 前缀以区分强弱比较。
         size_t start = 0;
         while (start < header_value.size()) {
-            size_t end = header_value.find(',', start);
-            std::string token = (end == std::string::npos)
-                ? header_value.substr(start)
-                : header_value.substr(start, end - start);
-            token = trim(std::move(token));
+            bool in_quotes = false;
+            size_t end = start;
+            while (end < header_value.size()) {
+                if (header_value[end] == '"') {
+                    in_quotes = !in_quotes;
+                } else if (header_value[end] == ',' && !in_quotes) {
+                    break;
+                }
+                ++end;
+            }
+            std::string token = trim(header_value.substr(start, end - start));
             if (!token.empty()) {
                 if (token == "*") {
                     return true;
                 }
-                if (normalize_etag_value(token) == normalized) {
-                    return true;
+                if (!strong_only || !is_weak_etag(token)) {
+                    if (normalize_etag_value(token) == normalized) {
+                        return true;
+                    }
                 }
             }
-            if (end == std::string::npos) {
+            if (end >= header_value.size()) {
                 break;
             }
             start = end + 1;

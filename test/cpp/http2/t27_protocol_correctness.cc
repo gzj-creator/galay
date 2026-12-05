@@ -151,7 +151,7 @@ void test_trailers_do_not_spawn_second_handler()
     Http2StreamManager manager(conn);
     auto stream = conn.create_stream(3);
     stream->on_headers_received(false);
-    stream->set_decoded_headers({{":method", "POST"}, {":path", "/values/8"},
+    stream->set_decoded_headers({{":method", "POST"}, {":scheme", "http"}, {":path", "/values/8"},
         {"content-type", "application/json"}});
     manager.complete_decoded_headers(stream, false);
     assert(manager.m_pending_spawns.size() == 1);
@@ -351,6 +351,97 @@ void test_send_data_frame_rejects_insufficient_send_window()
             "flow-control rejection must preserve FlowControlError");
 }
 
+void test_invalid_headers_retire_stream_in_non_active_mode()
+{
+    AsyncTcpSocket socket(GHandle{-1});
+    Http2Conn conn(std::move(socket));
+    Http2StreamManager manager(conn);
+    conn.local_settings().max_concurrent_streams = 2;
+
+    // Invalid header blocks (uppercase name, forbidden te, missing :scheme, duplicate :path, CR/LF value)
+    const std::vector<std::vector<Http2HeaderField>> bad_cases = {
+        {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"X-Bad", "1"}},
+        {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"te", "gzip"}},
+        {{":method", "GET"}, {":path", "/"}},
+        {{":method", "GET"}, {":scheme", "http"}, {":path", "/a"}, {":path", "/b"}},
+        {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"x-val", "a\r\nb"}},
+        {{":method", "GET"}, {":scheme", "http"}, {":path", "/"}, {"x-val", " leading"}},
+    };
+
+    uint32_t sid = 1;
+    for (const auto& fields : bad_cases) {
+        auto stream = conn.create_stream(sid);
+        stream->on_headers_received(true);
+        stream->set_decoded_headers(fields);
+        manager.complete_decoded_headers(stream, true);
+        require(conn.stream_count() == 0,
+                "invalid initial headers must retire stream immediately in non-active mode");
+        require(manager.m_pending_spawns.empty(),
+                "invalid initial headers must not spawn a handler");
+        sid += 2;
+    }
+
+    // Pseudo-header in trailers must also be rejected with RST_STREAM
+    auto ok_stream = conn.create_stream(sid);
+    ok_stream->on_headers_received(false);
+    ok_stream->set_decoded_headers({{":method", "POST"}, {":scheme", "http"}, {":path", "/t"}});
+    manager.complete_decoded_headers(ok_stream, false);
+    require(manager.m_pending_spawns.size() == 1, "valid initial headers should spawn handler");
+    ok_stream->on_headers_received(true);
+    ok_stream->set_decoded_headers({{":status", "200"}});
+    manager.complete_decoded_headers(ok_stream, true);
+    require(conn.stream_count() == 0, "invalid trailer pseudo-header must retire stream");
+}
+
+void test_buffered_hpack_decode_error_sends_goaway()
+{
+    AsyncTcpSocket socket(GHandle{-1});
+    Http2Conn conn(std::move(socket));
+    Http2StreamManager manager(conn);
+    auto stream = conn.create_stream(1);
+    stream->on_headers_received(true);
+    // 0x80 = indexed header index 0 (RFC 7541 invalid -> COMPRESSION_ERROR)
+    stream->append_header_block(std::string(1, static_cast<char>(0x80)));
+
+    const bool ok = manager.complete_received_headers(stream, true);
+    require(!ok, "buffered HPACK decode error must abort header completion");
+    require(manager.m_pending_spawns.empty(), "HPACK decode error must not spawn handler");
+    require(!manager.m_pending_actions.empty() &&
+            manager.m_pending_actions.back().type == PendingAction::Type::SendGoaway &&
+            manager.m_pending_actions.back().error_code == Http2ErrorCode::kCompressionError,
+            "buffered HPACK decode error must enqueue GOAWAY(COMPRESSION_ERROR)");
+}
+
+void test_padded_data_frame_counts_padding_in_flow_control()
+{
+    AsyncTcpSocket socket(GHandle{-1});
+    Http2Conn conn(std::move(socket));
+    Http2StreamManager manager(conn);
+    auto stream = conn.create_stream(1);
+    stream->set_state(Http2StreamState::Open);
+
+    const int32_t conn_before = conn.conn_recv_window();
+    const int32_t stream_before = stream->recv_window();
+
+    // DATA frame with 3 bytes payload + 1 pad-length byte + 10 bytes padding = 14 bytes total
+    std::string raw_payload;
+    raw_payload.push_back(static_cast<char>(10));
+    raw_payload.append("abc");
+    raw_payload.append(10, '\0');
+    const std::string wire = frame_bytes(
+        Http2FrameType::Data, Http2FrameFlags::kPadded, 1, raw_payload);
+    auto parsed = Http2FrameParser::parse_frame(
+        reinterpret_cast<const uint8_t*>(wire.data()), wire.size());
+    require(parsed.has_value(), "padded DATA frame should parse");
+    require((*parsed)->header().length == 14, "padded DATA frame header length should be 14");
+
+    manager.handle_data_frame(std::move(*parsed), 1);
+    require(conn_before - conn.conn_recv_window() == 14,
+            "connection recv window must debit full DATA payload including padding");
+    require(stream_before - stream->recv_window() == 14,
+            "stream recv window must debit full DATA payload including padding");
+}
+
 } // namespace
 
 int main()
@@ -367,6 +458,9 @@ int main()
     test_unknown_extension_frame_is_consumed_and_ignored();
     test_data_builder_splits_payload_at_default_max_frame_size();
     test_send_data_frame_rejects_insufficient_send_window();
+    test_invalid_headers_retire_stream_in_non_active_mode();
+    test_buffered_hpack_decode_error_sends_goaway();
+    test_padded_data_frame_counts_padding_in_flow_control();
 
     std::cout << "t27_protocol_correctness PASS\n";
     return 0;
