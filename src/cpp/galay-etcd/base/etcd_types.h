@@ -17,6 +17,7 @@
 #include "etcd_error.h"
 #include "etcd_value.h"
 
+#include <chrono>
 #include <cstdint>
 #include <expected>
 #include <optional>
@@ -166,9 +167,23 @@ struct EtcdWatchResponse
 {
     std::vector<EtcdWatchEvent> events;     ///< 事件列表
     int64_t watch_id = 0;                   ///< Watch ID
+    int64_t header_revision = 0;            ///< 响应头携带的集群修订版本号
     int64_t compact_revision = 0;           ///< 压缩修订版本号
     bool created = false;                   ///< 是否为创建确认
     bool canceled = false;                  ///< 是否已被取消
+};
+
+/**
+ * @brief Watch 创建与断点续订选项
+ */
+struct EtcdWatchOptions
+{
+    bool prefix = false;                                         ///< 是否按前缀监听（自动计算 range_end）
+    std::optional<int64_t> start_revision = std::nullopt;        ///< 起始修订版本号（>0 生效）
+    bool prev_kv = false;                                        ///< 是否请求返回变更前的 prev_kv
+    bool progress_notify = false;                                ///< 是否启用进度通知
+    bool auto_reconnect = false;                                 ///< 断连后是否按已收到的最新 revision+1 自动重连
+    std::chrono::milliseconds reconnect_backoff{200};            ///< 自动重连退避间隔
 };
 
 /**

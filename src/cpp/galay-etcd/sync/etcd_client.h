@@ -270,6 +270,13 @@ public:
     EtcdLeaseGrantResult keep_alive_once(int64_t lease_id);
 
     /**
+     * @brief 同步吊销租约
+     * @param lease_id 需要吊销的租约 ID
+     * @return 成功返回 true，失败返回 EtcdError
+     */
+    EtcdBoolResult revoke_lease(int64_t lease_id);
+
+    /**
      * @brief 同步执行 Pipeline 事务（span 版本）
      * @param operations Pipeline 操作列表
      * @return 成功返回 Pipeline 操作结果列表，失败返回 EtcdError

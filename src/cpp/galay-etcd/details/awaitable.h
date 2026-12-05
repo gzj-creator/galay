@@ -10,6 +10,8 @@
 
 #include "../async/client.h"
 
+#include <variant>
+
 namespace galay::etcd::details
 {
 
@@ -20,6 +22,9 @@ using CloseIoAwaitable = decltype(std::declval<galay::async::AsyncTcpSocket&>().
 using HttpSerializedRequestAwaitable =
     decltype(std::declval<galay::http::HttpSession&>().send_serialized_request(
         std::declval<std::string>()));
+using HttpSerializedRequestTimeoutAwaitable =
+    decltype(std::declval<HttpSerializedRequestAwaitable>().timeout(
+        std::declval<std::chrono::milliseconds>()));
 
 /**
  * @brief IO Awaitable 基类模板
@@ -172,7 +177,9 @@ public:
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_ctx->awaitable.await_suspend(handle);
+        return std::visit(
+            [handle](auto& inner) { return inner.await_suspend(handle); },
+            m_ctx->awaitable);
     }
     std::expected<std::string, EtcdError> await_resume();
 
@@ -181,9 +188,10 @@ private:
     {
         Context(AsyncEtcdClient& client,
                 std::string api_path,
-                std::string body);
+                std::string body,
+                std::optional<std::chrono::milliseconds> timeout);
 
-        HttpSerializedRequestAwaitable awaitable;
+        std::variant<HttpSerializedRequestAwaitable, HttpSerializedRequestTimeoutAwaitable> awaitable;
         AsyncEtcdClient* owner = nullptr;
     };
 
@@ -337,6 +345,29 @@ public:
 
 private:
     int64_t m_lease_id = 0;
+};
+
+/**
+ * @brief RevokeLease 操作 Awaitable
+ * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdBoolResult 返回。
+ */
+class RevokeLeaseAwaitable : private JsonOpAwaitableBase
+{
+public:
+    RevokeLeaseAwaitable(AsyncEtcdClient& client, int64_t lease_id);
+
+    RevokeLeaseAwaitable(const RevokeLeaseAwaitable&) = delete;
+    RevokeLeaseAwaitable& operator=(const RevokeLeaseAwaitable&) = delete;
+    RevokeLeaseAwaitable(RevokeLeaseAwaitable&&) noexcept = default;
+    RevokeLeaseAwaitable& operator=(RevokeLeaseAwaitable&&) noexcept = default;
+
+    bool await_ready() const noexcept;
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle)
+    {
+        return JsonOpAwaitableBase::await_suspend(handle);
+    }
+    EtcdBoolResult await_resume();
 };
 
 /**

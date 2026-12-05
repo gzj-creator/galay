@@ -5,9 +5,16 @@
 
 details::PostJsonAwaitable::Context::Context(AsyncEtcdClient& client,
                                              std::string api_path,
-                                             std::string body)
-    : awaitable(client.m_http_session->send_serialized_request(
-          client.build_serialized_post_request(api_path, body)))
+                                             std::string body,
+                                             std::optional<std::chrono::milliseconds> timeout)
+    : awaitable([&]() -> std::variant<HttpSerializedRequestAwaitable, HttpSerializedRequestTimeoutAwaitable> {
+        auto op = client.m_http_session->send_serialized_request(
+            client.build_serialized_post_request(api_path, body));
+        if (timeout.has_value()) {
+            return std::move(op).timeout(timeout.value());
+        }
+        return op;
+    }())
     , owner(&client)
 {
 }
@@ -24,13 +31,12 @@ details::PostJsonAwaitable::PostJsonAwaitable(
         return;
     }
 
-    m_ctx.emplace(client, std::move(api_path), std::move(body));
-
-    if (force_timeout.has_value()) {
-        m_ctx->awaitable.timeout(force_timeout.value());
-    } else if (client.m_network_config.is_request_timeout_enabled()) {
-        m_ctx->awaitable.timeout(client.m_network_config.request_timeout);
+    std::optional<std::chrono::milliseconds> effective_timeout = force_timeout;
+    if (!effective_timeout.has_value() && client.m_network_config.is_request_timeout_enabled()) {
+        effective_timeout = client.m_network_config.request_timeout;
     }
+
+    m_ctx.emplace(client, std::move(api_path), std::move(body), effective_timeout);
 }
 
 bool details::PostJsonAwaitable::await_ready() const noexcept
@@ -45,7 +51,9 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
         return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "etcd client is not connected"));
     }
 
-    auto response_result = m_ctx->awaitable.await_resume();
+    auto response_result = std::visit(
+        [](auto& inner) { return inner.await_resume(); },
+        m_ctx->awaitable);
     if (!response_result.has_value()) {
         const auto mapped = map_http_error(response_result.error());
         m_ctx->owner->set_error(mapped);
@@ -519,6 +527,42 @@ EtcdLeaseGrantResult details::KeepAliveAwaitable::await_resume()
     }
 
     return keepalive_result.value();
+}
+
+details::RevokeLeaseAwaitable::RevokeLeaseAwaitable(
+    AsyncEtcdClient& client,
+    int64_t lease_id)
+    : JsonOpAwaitableBase(client)
+{
+    m_client->reset_last_operation();
+    auto body = build_lease_revoke_request_body(lease_id);
+    if (!body.has_value()) {
+        m_client->set_error(body.error());
+        return;
+    }
+
+    start_post("/lease/revoke", std::move(body.value()));
+}
+
+bool details::RevokeLeaseAwaitable::await_ready() const noexcept
+{
+    return JsonOpAwaitableBase::await_ready();
+}
+
+EtcdBoolResult details::RevokeLeaseAwaitable::await_resume()
+{
+    auto response_body = resume_post();
+    if (!response_body.has_value()) {
+        return std::unexpected(response_body.error());
+    }
+
+    auto revoke_result = parse_lease_revoke_response(response_body.value());
+    if (!revoke_result.has_value()) {
+        m_client->set_error(revoke_result.error());
+        return std::unexpected(revoke_result.error());
+    }
+
+    return true;
 }
 
 details::PipelineAwaitable::PipelineAwaitable(AsyncEtcdClient& client,

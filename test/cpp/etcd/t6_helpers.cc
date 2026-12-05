@@ -7,10 +7,12 @@
 using galay::etcd::PipelineOp;
 using galay::etcd::PipelineOpType;
 using galay::etcd::EtcdWatchEventType;
+using galay::etcd::EtcdWatchOptions;
 using galay::etcd::internal::build_delete_request_body;
 using galay::etcd::internal::build_get_request_body;
 using galay::etcd::internal::build_lease_grant_request_body;
 using galay::etcd::internal::build_lease_keep_alive_request_body;
+using galay::etcd::internal::build_lease_revoke_request_body;
 using galay::etcd::internal::build_put_request_body;
 using galay::etcd::internal::build_txn_body;
 using galay::etcd::internal::build_watch_request_body;
@@ -20,6 +22,7 @@ using galay::etcd::internal::parse_etcd_success_object;
 using galay::etcd::internal::parse_get_response_kvs;
 using galay::etcd::internal::parse_lease_grant_response_id;
 using galay::etcd::internal::parse_lease_keep_alive_response_id;
+using galay::etcd::internal::parse_lease_revoke_response;
 using galay::etcd::internal::parse_pipeline_txn_response;
 using galay::etcd::internal::parse_pipeline_responses;
 using galay::etcd::internal::parse_put_response;
@@ -178,12 +181,12 @@ int main()
 
     const std::string watch_value = "watch-value";
     auto watch_response = parse_watch_response(
-        std::string("{\"result\":{\"watch_id\":\"7\",\"created\":true,\"events\":[{\"type\":\"PUT\",\"kv\":{\"key\":\"")
+        std::string("{\"result\":{\"header\":{\"revision\":\"99\"},\"watch_id\":\"7\",\"created\":true,\"events\":[{\"type\":\"PUT\",\"kv\":{\"key\":\"")
         + encode_base64(key) + "\",\"value\":\"" + encode_base64(watch_value) + "\"}}]}}");
     if (!watch_response.has_value()) {
         return fail("parseWatchResponse failed: " + watch_response.error().message());
     }
-    if (watch_response->watch_id != 7 || !watch_response->created) {
+    if (watch_response->watch_id != 7 || watch_response->header_revision != 99 || !watch_response->created) {
         return fail("parseWatchResponse metadata mismatch");
     }
     if (watch_response->events.size() != 1 ||
@@ -191,6 +194,32 @@ int main()
         watch_response->events.front().kv.key != key ||
         watch_response->events.front().kv.value != watch_value) {
         return fail("parseWatchResponse event mismatch");
+    }
+
+    EtcdWatchOptions watch_opts;
+    watch_opts.prefix = true;
+    watch_opts.start_revision = 42;
+    watch_opts.prev_kv = true;
+    watch_opts.progress_notify = true;
+    auto opt_watch_body = build_watch_request_body(key, watch_opts);
+    if (!opt_watch_body.has_value() ||
+        !contains(*opt_watch_body, "\"range_end\"") ||
+        !contains(*opt_watch_body, "\"start_revision\":\"42\"") ||
+        !contains(*opt_watch_body, "\"prev_kv\":true") ||
+        !contains(*opt_watch_body, "\"progress_notify\":true")) {
+        return fail("buildWatchRequestBody options mismatch");
+    }
+    watch_opts.start_revision = 0;
+    if (build_watch_request_body(key, watch_opts).has_value()) {
+        return fail("buildWatchRequestBody must reject non-positive start_revision");
+    }
+
+    auto revoke_body = build_lease_revoke_request_body(555);
+    if (!revoke_body.has_value() || !contains(*revoke_body, "\"ID\":\"555\"")) {
+        return fail("buildLeaseRevokeRequestBody failed");
+    }
+    if (!parse_lease_revoke_response("{}").has_value()) {
+        return fail("parseLeaseRevokeResponse failed");
     }
 
     std::cout << "ETCD INTERNAL HELPERS TEST PASSED\n";

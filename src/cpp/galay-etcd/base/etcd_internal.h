@@ -739,15 +739,31 @@ inline std::expected<std::string, EtcdError> build_lease_keep_alive_request_body
 }
 
 /**
- * @brief 构建 Watch 创建请求的 JSON 请求体
- * @details 将键进行 Base64 编码，生成包含 create_request 的请求体。
- * @param key 需要监听的键
+ * @brief 构建 LeaseRevoke 请求的 JSON 请求体
+ * @param lease_id 需要吊销的租约 ID
  * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
  */
-inline std::expected<std::string, EtcdError> build_watch_request_body(std::string_view key)
+inline std::expected<std::string, EtcdError> build_lease_revoke_request_body(int64_t lease_id)
+{
+    return build_lease_keep_alive_request_body(lease_id);
+}
+
+/**
+ * @brief 构建 Watch 创建请求的 JSON 请求体
+ * @details 将键进行 Base64 编码，按需写入 prefix range_end、start_revision、prev_kv 与 progress_notify。
+ * @param key 需要监听的键
+ * @param options Watch 选项
+ * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
+ */
+inline std::expected<std::string, EtcdError> build_watch_request_body(
+    std::string_view key,
+    const EtcdWatchOptions& options = {})
 {
     if (key.empty()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
+    }
+    if (options.start_revision.has_value() && options.start_revision.value() <= 0) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "watch start_revision must be positive"));
     }
 
     std::string body;
@@ -758,6 +774,22 @@ inline std::expected<std::string, EtcdError> build_watch_request_body(std::strin
     (void)writer.start_object();
     (void)writer.key("key");
     (void)writer.string(encode_base64(key));
+    if (options.prefix) {
+        (void)writer.key("range_end");
+        (void)writer.string(encode_base64(make_prefix_range_end(std::string(key))));
+    }
+    if (options.start_revision.has_value()) {
+        (void)writer.key("start_revision");
+        (void)writer.string(std::to_string(options.start_revision.value()));
+    }
+    if (options.prev_kv) {
+        (void)writer.key("prev_kv");
+        (void)writer.boolean(true);
+    }
+    if (options.progress_notify) {
+        (void)writer.key("progress_notify");
+        (void)writer.boolean(true);
+    }
     (void)writer.end_object();
     (void)writer.end_object();
     if (auto done = writer.finish(); !done.has_value()) {
@@ -1088,6 +1120,20 @@ inline std::expected<int64_t, EtcdError> parse_lease_keep_alive_response_id(
 }
 
 /**
+ * @brief 解析 LeaseRevoke 操作响应
+ * @param body HTTP 响应体
+ * @return 成功返回 void，失败返回 EtcdError
+ */
+inline std::expected<void, EtcdError> parse_lease_revoke_response(const std::string& body)
+{
+    auto root = parse_etcd_success_object(body, "parse lease revoke response");
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+    return {};
+}
+
+/**
  * @brief 解析 Pipeline 事务(Txn) 响应（操作类型版本）
  * @details 先解析顶层响应体，再委托给 parse_pipeline_responses 进行逐条解析。
  * @param body HTTP 响应体
@@ -1151,6 +1197,10 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
     const json::Json& result_object = result_field;
 
     EtcdWatchResponse response;
+    if (const json::Json header_field = result_object.at("header");
+        header_field.valid() && header_field.is_object()) {
+        response.header_revision = find_int_field(header_field, "revision").value_or(0);
+    }
     response.watch_id = find_int_field(result_object, "watch_id").value_or(0);
     response.compact_revision = find_int_field(result_object, "compact_revision").value_or(0);
 

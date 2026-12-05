@@ -1004,6 +1004,29 @@ EtcdLeaseGrantResult EtcdClient::keep_alive_once(int64_t lease_id)
     return keepalive_result.value();
 }
 
+EtcdBoolResult EtcdClient::revoke_lease(int64_t lease_id)
+{
+    reset_last_operation();
+    auto body = build_lease_revoke_request_body(lease_id);
+    if (!body.has_value()) {
+        set_error(body.error());
+        return std::unexpected(body.error());
+    }
+
+    auto response_body = post_json_internal("/lease/revoke", std::move(body.value()));
+    if (!response_body.has_value()) {
+        return std::unexpected(response_body.error());
+    }
+
+    auto revoke_result = parse_lease_revoke_response(response_body.value());
+    if (!revoke_result.has_value()) {
+        set_error(revoke_result.error());
+        return std::unexpected(revoke_result.error());
+    }
+
+    return true;
+}
+
 EtcdPipelineResult EtcdClient::pipeline(std::span<const PipelineOp> operations)
 {
     reset_last_operation();

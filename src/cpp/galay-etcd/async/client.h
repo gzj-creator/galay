@@ -61,6 +61,7 @@ class GetAwaitable;
 class DeleteAwaitable;
 class GrantLeaseAwaitable;
 class KeepAliveAwaitable;
+class RevokeLeaseAwaitable;
 class PipelineAwaitable;
 struct AsyncEtcdClientPoolState;
 
@@ -104,6 +105,7 @@ public:
     using DeleteAwaitable = details::DeleteAwaitable;               ///< Delete 操作 Awaitable
     using GrantLeaseAwaitable = details::GrantLeaseAwaitable;       ///< GrantLease 操作 Awaitable
     using KeepAliveAwaitable = details::KeepAliveAwaitable;         ///< KeepAlive 操作 Awaitable
+    using RevokeLeaseAwaitable = details::RevokeLeaseAwaitable;     ///< RevokeLease 操作 Awaitable
     using PipelineAwaitable = details::PipelineAwaitable;           ///< Pipeline 操作 Awaitable
 
     /**
@@ -177,6 +179,13 @@ public:
     KeepAliveAwaitable keep_alive_once(int64_t lease_id);
 
     /**
+     * @brief 异步吊销租约
+     * @param lease_id 需要吊销的租约 ID
+     * @return RevokeLease 操作 Awaitable，co_await 返回 EtcdBoolResult
+     */
+    RevokeLeaseAwaitable revoke_lease(int64_t lease_id);
+
+    /**
      * @brief 异步执行 Pipeline 事务（span 版本）
      * @param operations Pipeline 操作列表
      * @return Pipeline 操作 Awaitable，co_await 返回 EtcdPipelineResult
@@ -212,6 +221,15 @@ public:
     EtcdBoolResult watch(const std::string& key, WatchTaskHandler handler);
 
     /**
+     * @brief 使用完整选项启动异步 watch（支持前缀、start_revision 断点续订与自动重连）。
+     * @param key 键或前缀
+     * @param options Watch 选项
+     * @param handler 协程处理回调
+     * @return 操作结果
+     */
+    EtcdBoolResult watch(const std::string& key, EtcdWatchOptions options, WatchTaskHandler handler);
+
+    /**
      * @brief 为单个 key 启动异步 watch，并在后台 watch 线程上直接调用普通函数处理器。
      * @param key 键
      * @param handler 处理回调
@@ -219,6 +237,15 @@ public:
      * @note 如果需要在 `IOScheduler` 上继续协程化处理，请使用 `WatchTaskHandler` 重载。
      */
     EtcdBoolResult watch(const std::string& key, WatchFunctionHandler handler);
+
+    /**
+     * @brief 使用完整选项启动异步 watch（普通函数处理器重载）。
+     * @param key 键或前缀
+     * @param options Watch 选项
+     * @param handler 处理回调
+     * @return 操作结果
+     */
+    EtcdBoolResult watch(const std::string& key, EtcdWatchOptions options, WatchFunctionHandler handler);
 
     /**
      * @brief 检查客户端是否已连接
@@ -236,6 +263,7 @@ private:
     friend class details::DeleteAwaitable;
     friend class details::GrantLeaseAwaitable;
     friend class details::KeepAliveAwaitable;
+    friend class details::RevokeLeaseAwaitable;
     friend class details::PipelineAwaitable;
 
     struct WatchWorkerState;
@@ -254,6 +282,7 @@ private:
                                        const std::string& body,
                                        std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
     EtcdBoolResult start_watch_worker(const std::string& key,
+                                    EtcdWatchOptions options,
                                     std::function<void(EtcdWatchResponse)> dispatch);
     void stop_watch_workers();
 
