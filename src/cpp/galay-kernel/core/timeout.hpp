@@ -840,6 +840,7 @@ struct TimeoutMethods {
 
     template<typename D = Derived>
     requires concepts::Awaitable<D>
+    [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
     auto timeout(std::chrono::milliseconds t) && {
         return WithTimeout<Derived, TimeoutPolicyT>{
             std::move(static_cast<Derived&>(*this)), t};
@@ -847,6 +848,7 @@ struct TimeoutMethods {
 
     template<typename D = Derived>
     requires concepts::Awaitable<D>
+    [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
     auto timeout(std::chrono::milliseconds t) & {
         return WithTimeout<Derived, TimeoutPolicyT>{static_cast<Derived&>(*this), t};
     }
@@ -898,10 +900,12 @@ struct WithTimeout {
     WithTimeout(WithTimeout&&) noexcept = default;
     WithTimeout& operator=(WithTimeout&&) noexcept = default;
 
+    [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
     auto timeout(std::chrono::milliseconds t) && {
         return WithTimeout<Awaitable, TimeoutPolicyT>{std::move(m_inner), t};
     }
 
+    [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
     auto timeout(std::chrono::milliseconds t) & {
         return WithTimeout<Awaitable, TimeoutPolicyT>{m_inner, t};
     }

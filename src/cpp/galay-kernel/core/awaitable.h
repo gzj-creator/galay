@@ -646,10 +646,12 @@ struct AcceptAwaitable : public AwaitableBase {
         return suspend(Waker(handle));
     }
     std::expected<GHandle, IOError> await_resume();
+    [[nodiscard("timeout() returns a moved AcceptAwaitable")]]
     AcceptAwaitable timeout(std::chrono::milliseconds duration) && {
         m_duration = duration;
         return std::move(*this);
     }
+    [[nodiscard("timeout() returns a moved AcceptAwaitable")]]
     AcceptAwaitable timeout(std::chrono::milliseconds duration) & {
         return std::move(*this).timeout(duration);
     }
