@@ -464,4 +464,159 @@ inline galay::mysql::AsyncMysqlClient<> galay::mysql::AsyncMysqlClientBuilder::b
 
 #include "../details/awaitable.h"
 
+namespace galay::mysql
+{
+
+/**
+ * @brief 异步 MySQL 事务守卫（跟踪活跃事务状态并支持幂等回滚）
+ */
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+class MysqlTransactionGuard
+{
+public:
+    explicit MysqlTransactionGuard(AsyncMysqlClient<Strategy>& client) noexcept
+        : m_client(&client)
+    {
+    }
+
+    MysqlTransactionGuard(const MysqlTransactionGuard&) = delete;
+    MysqlTransactionGuard& operator=(const MysqlTransactionGuard&) = delete;
+
+    MysqlTransactionGuard(MysqlTransactionGuard&& other) noexcept
+        : m_client(std::exchange(other.m_client, nullptr))
+        , m_active(std::exchange(other.m_active, false))
+    {
+    }
+
+    MysqlTransactionGuard& operator=(MysqlTransactionGuard&& other) noexcept
+    {
+        if (this != &other) {
+            m_client = std::exchange(other.m_client, nullptr);
+            m_active = std::exchange(other.m_active, false);
+        }
+        return *this;
+    }
+
+    ~MysqlTransactionGuard() = default;
+
+    [[nodiscard]] bool is_active() const noexcept { return m_active; }
+
+    galay::kernel::Task<std::expected<void, MysqlError>> begin()
+    {
+        if (m_client == nullptr) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction client is null"));
+        }
+        if (m_active) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction already active"));
+        }
+        auto res = co_await m_client->begin_transaction();
+        if (!res) {
+            co_return std::unexpected(std::move(res.error()));
+        }
+        if (!res->has_value()) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "BEGIN did not complete"));
+        }
+        m_active = true;
+        co_return std::expected<void, MysqlError>{};
+    }
+
+    galay::kernel::Task<std::expected<void, MysqlError>> commit()
+    {
+        if (m_client == nullptr || !m_active) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction is not active"));
+        }
+        m_active = false;
+        auto res = co_await m_client->commit();
+        if (!res) {
+            co_return std::unexpected(std::move(res.error()));
+        }
+        if (!res->has_value()) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "COMMIT did not complete"));
+        }
+        co_return std::expected<void, MysqlError>{};
+    }
+
+    galay::kernel::Task<std::expected<void, MysqlError>> rollback()
+    {
+        if (m_client == nullptr || !m_active) {
+            co_return std::expected<void, MysqlError>{};
+        }
+        m_active = false;
+        auto res = co_await m_client->rollback();
+        if (!res) {
+            co_return std::unexpected(std::move(res.error()));
+        }
+        if (!res->has_value()) {
+            co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "ROLLBACK did not complete"));
+        }
+        co_return std::expected<void, MysqlError>{};
+    }
+
+private:
+    AsyncMysqlClient<Strategy>* m_client = nullptr;
+    bool m_active = false;
+};
+
+namespace detail
+{
+template<typename TaskT>
+struct MysqlTxTaskResult;
+template<typename T>
+struct MysqlTxTaskResult<galay::kernel::Task<T>>
+{
+    using type = T;
+};
+} // namespace detail
+
+/**
+ * @brief 异步作用域事务组合器：自动执行 BEGIN，回调成功自动 COMMIT，失败自动 ROLLBACK 并保留原始错误
+ * @tparam Strategy RingBuffer 策略
+ * @tparam Fn 接收 `AsyncMysqlClient<Strategy>&` 并返回 `Task<std::expected<T, MysqlError>>` 的回调
+ */
+template<RingBufferBackendStrategy Strategy, typename Fn>
+auto with_transaction(AsyncMysqlClient<Strategy>& client, Fn fn)
+    -> galay::kernel::Task<typename detail::MysqlTxTaskResult<
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient<Strategy>&>>>::type>
+{
+    using ResultT = typename detail::MysqlTxTaskResult<
+        std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncMysqlClient<Strategy>&>>>::type;
+
+    auto began = co_await client.begin_transaction();
+    if (!began) {
+        co_return std::unexpected(std::move(began.error()));
+    }
+    if (!began->has_value()) {
+        co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "BEGIN did not complete"));
+    }
+
+    auto body_res = co_await fn(client);
+    if (!body_res) {
+        auto rb = co_await client.rollback();
+        (void)rb; // 业务协程调度异常时尝试回滚，保留原始错误
+        co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "transaction callback task failed"));
+    }
+    if (!body_res->has_value()) {
+        auto err = std::move(body_res->error());
+        auto rb = co_await client.rollback();
+        (void)rb; // 回滚结果不覆盖原始业务/查询错误
+        co_return std::unexpected(std::move(err));
+    }
+
+    auto committed = co_await client.commit();
+    if (!committed) {
+        co_return std::unexpected(std::move(committed.error()));
+    }
+    if (!committed->has_value()) {
+        co_return std::unexpected(MysqlError(MysqlErrorType::kTransaction, "COMMIT did not complete"));
+    }
+
+    if constexpr (std::is_void_v<typename ResultT::value_type>) {
+        co_return ResultT{};
+    } else {
+        co_return std::move(body_res->value());
+    }
+}
+
+} // namespace galay::mysql
+
 #endif // GALAY_MYSQL_ASYNC_CLIENT_H

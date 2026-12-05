@@ -1,3 +1,5 @@
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-postgres/async/client.h>
 #include <galay/cpp/galay-postgres/protoc/builder.h>
 #include <galay/cpp/galay-postgres/protoc/postgres_protocol.h>
 
@@ -11,6 +13,9 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 using namespace galay::postgres;
@@ -653,6 +658,133 @@ void test_command_builder_boundaries()
             "parse_data_row_view_into must reuse vector capacity and match fields");
 }
 
+void test_async_with_transaction_commit_and_rollback()
+{
+    int fds[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+
+    auto recv_exact = [](int fd, char* buf, size_t n) -> bool {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    auto make_pg_ok_reply = [](std::string_view tag, char tx_status) {
+        std::string out;
+        // CommandComplete ('C') + int32(4 + tag.size() + 1) + tag + '\0'
+        out.push_back('C');
+        write_int32(out, static_cast<uint32_t>(4 + tag.size() + 1));
+        out.append(tag.data(), tag.size());
+        out.push_back('\0');
+        // ReadyForQuery ('Z') + int32(5) + tx_status
+        out.push_back('Z');
+        write_int32(out, 5);
+        out.push_back(tx_status);
+        return out;
+    };
+
+    std::vector<std::string> observed_sql;
+    bool server_ok = true;
+    std::thread server_thread([&] {
+        // Expect 5 Simple Query ('Q') messages: BEGIN, INSERT, COMMIT, BEGIN, ROLLBACK.
+        const std::array<std::pair<std::string_view, char>, 5> replies{{
+            {"BEGIN", 'T'},
+            {"INSERT 0 1", 'T'},
+            {"COMMIT", 'I'},
+            {"BEGIN", 'T'},
+            {"ROLLBACK", 'I'},
+        }};
+        for (size_t i = 0; i < replies.size(); ++i) {
+            char hdr[5]{};
+            if (!recv_exact(fds[1], hdr, 5) || hdr[0] != 'Q') {
+                server_ok = false;
+                return;
+            }
+            const uint32_t msg_len = read_int32(hdr + 1);
+            if (msg_len < 5) {
+                server_ok = false;
+                return;
+            }
+            std::string body(msg_len - 4, '\0');
+            if (!recv_exact(fds[1], body.data(), body.size())) {
+                server_ok = false;
+                return;
+            }
+            if (!body.empty() && body.back() == '\0') {
+                body.pop_back();
+            }
+            observed_sql.push_back(std::move(body));
+            const std::string reply = make_pg_ok_reply(replies[i].first, replies[i].second);
+            if (::send(fds[1], reply.data(), reply.size(), 0) != static_cast<ssize_t>(reply.size())) {
+                server_ok = false;
+                return;
+            }
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "postgres runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        AsyncPostgresClient<> client(scheduler);
+        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
+        if (!client.socket().option().handle_non_block()) {
+            (void)co_await client.close();
+            co_return false;
+        }
+        client.set_closed(false);
+
+        auto committed = co_await with_transaction(
+            client,
+            [](AsyncPostgresClient<>& tx_client)
+                -> galay::kernel::Task<std::expected<int, PostgresError>> {
+                auto q = co_await tx_client.query("INSERT INTO t VALUES (1)");
+                if (!q) co_return std::unexpected(std::move(q.error()));
+                co_return 99;
+            });
+        const bool commit_ok = committed && committed->has_value() && committed->value() == 99;
+
+        auto rolled_back = co_await with_transaction(
+            client,
+            [](AsyncPostgresClient<>&)
+                -> galay::kernel::Task<std::expected<void, PostgresError>> {
+                co_return std::unexpected(PostgresError(PostgresErrorType::kQuery, "pg-boom"));
+            });
+        const bool rollback_ok = rolled_back && !rolled_back->has_value() &&
+                                 rolled_back->error().type() == PostgresErrorType::kQuery &&
+                                 rolled_back->error().message().find("pg-boom") != std::string::npos &&
+                                 client.transaction_status() == 'I';
+
+        (void)co_await client.close();
+        co_return commit_ok && rollback_ok;
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(fds[1]);
+
+    require(client_ok && server_ok, "postgres async with_transaction check failed");
+    require(observed_sql.size() == 5 &&
+                observed_sql[0] == "BEGIN" &&
+                observed_sql[1] == "INSERT INTO t VALUES (1)" &&
+                observed_sql[2] == "COMMIT" &&
+                observed_sql[3] == "BEGIN" &&
+                observed_sql[4] == "ROLLBACK",
+            "postgres async with_transaction SQL wire sequence mismatch");
+}
+
 } // namespace
 
 int main()
@@ -666,5 +798,6 @@ int main()
     test_extended_query_codec();
     test_extended_query_wire_vectors_and_boundaries();
     test_command_builder_boundaries();
+    test_async_with_transaction_commit_and_rollback();
     return EXIT_SUCCESS;
 }

@@ -621,6 +621,113 @@ void test_async_ping_reset_and_stmt_close()
     std::cout << "  PASSED" << std::endl;
 }
 
+void test_async_with_transaction_commit_and_rollback()
+{
+    std::cout << "Testing async with_transaction commit & auto-rollback..." << std::endl;
+
+    int fds[2]{-1, -1};
+    require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+
+    auto recv_exact = [](int fd, char* buf, size_t n) -> bool {
+        size_t got = 0;
+        while (got < n) {
+            const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+            if (r <= 0) return false;
+            got += static_cast<size_t>(r);
+        }
+        return true;
+    };
+
+    const uint8_t ok_pkt[11] = {0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+    std::vector<std::string> observed_sql;
+    bool server_ok = true;
+    std::thread server_thread([&] {
+        // Expect 5 COM_QUERY packets: BEGIN, INSERT 1, COMMIT, BEGIN, ROLLBACK.
+        for (int i = 0; i < 5; ++i) {
+            char hdr[4]{};
+            if (!recv_exact(fds[1], hdr, 4)) {
+                server_ok = false;
+                return;
+            }
+            const uint32_t len = read_uint24(hdr);
+            std::string payload(len, '\0');
+            if (!recv_exact(fds[1], payload.data(), len)) {
+                server_ok = false;
+                return;
+            }
+            if (payload.empty() ||
+                static_cast<uint8_t>(payload[0]) != static_cast<uint8_t>(CommandType::COM_QUERY)) {
+                server_ok = false;
+                return;
+            }
+            observed_sql.push_back(payload.substr(1));
+            if (::send(fds[1], ok_pkt, sizeof(ok_pkt), 0) != static_cast<ssize_t>(sizeof(ok_pkt))) {
+                server_ok = false;
+                return;
+            }
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        client.socket() = galay::async::AsyncTcpSocket(::GHandle{.fd = fds[0]});
+        client.set_server_capabilities(CLIENT_PROTOCOL_41);
+        if (!client.socket().option().handle_non_block()) {
+            (void)co_await client.close();
+            co_return false;
+        }
+
+        auto committed = co_await galay::mysql::with_transaction(
+            client,
+            [](galay::mysql::AsyncMysqlClient<>& tx_client)
+                -> galay::kernel::Task<std::expected<int, galay::mysql::MysqlError>> {
+                auto q = co_await tx_client.query("INSERT INTO t VALUES (1)");
+                if (!q) co_return std::unexpected(std::move(q.error()));
+                co_return 77;
+            });
+        const bool commit_ok = committed && committed->has_value() && committed->value() == 77;
+
+        auto rolled_back = co_await galay::mysql::with_transaction(
+            client,
+            [](galay::mysql::AsyncMysqlClient<>&)
+                -> galay::kernel::Task<std::expected<void, galay::mysql::MysqlError>> {
+                co_return std::unexpected(galay::mysql::MysqlError(
+                    galay::mysql::MysqlErrorType::kQuery, "forced tx error"));
+            });
+        const bool rollback_ok = rolled_back && !rolled_back->has_value() &&
+                                 rolled_back->error().type() == galay::mysql::MysqlErrorType::kQuery &&
+                                 rolled_back->error().message().find("forced tx error") != std::string::npos;
+
+        (void)co_await client.close();
+        co_return commit_ok && rollback_ok;
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(fds[1]);
+
+    require(client_ok && server_ok, "mysql async with_transaction check failed");
+    require(observed_sql.size() == 5 &&
+                observed_sql[0] == "BEGIN" &&
+                observed_sql[1] == "INSERT INTO t VALUES (1)" &&
+                observed_sql[2] == "COMMIT" &&
+                observed_sql[3] == "BEGIN" &&
+                observed_sql[4] == "ROLLBACK",
+            "mysql async with_transaction SQL wire sequence mismatch");
+    std::cout << "  PASSED" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== T1: MySQL Protocol Tests ===" << std::endl;
@@ -642,6 +749,7 @@ int main()
     test_auth_switch_request_parse();
     test_binary_row_parse();
     test_async_ping_reset_and_stmt_close();
+    test_async_with_transaction_commit_and_rollback();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;
