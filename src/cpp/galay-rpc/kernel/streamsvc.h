@@ -19,10 +19,12 @@
 #include "../../galay-kernel/core/runtime.h"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
+#include <sys/socket.h>
 
 #if defined(__linux__)
 #include <pthread.h>
@@ -262,6 +264,7 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        m_listener_fd = listener.handle().fd;
         m_running.store(true, std::memory_order_release);
         auto* scheduler = m_runtime.get_next_io_scheduler();
         if (!schedule_task(scheduler, accept_loop(std::move(listener)))) {
@@ -269,6 +272,7 @@ public:
                            "Failed to schedule stream accept loop");
             RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "accept-loop");
             m_running.store(false, std::memory_order_release);
+            shutdown_listener();
             m_runtime.stop();
             return std::unexpected(std::move(error));
         }
@@ -282,6 +286,7 @@ public:
     void stop() {
         if (m_running.exchange(false, std::memory_order_acq_rel)) {
             RPC_LOG_INFO("[stream-server] [stop]", "port={}", m_config.port);
+            shutdown_listener();
             m_runtime.stop();
         }
     }
@@ -537,9 +542,21 @@ private:
     }
 
 private:
+    void shutdown_listener() noexcept {
+        if (m_listener_fd >= 0) {
+            int rc = 0;
+            do {
+                rc = ::shutdown(m_listener_fd, SHUT_RDWR);
+            } while (rc < 0 && errno == EINTR);
+            (void)rc; // 允许已在停止流程中关闭或未连接的监听套接字忽略错误
+            m_listener_fd = -1;
+        }
+    }
+
     RpcStreamServerConfig m_config;         ///< 服务器配置
     Runtime m_runtime;                      ///< 运行时
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
+    int m_listener_fd = -1;                 ///< 监听套接字fd，用于stop()主动唤醒accept
     std::optional<RpcError> m_last_error;   ///< 最后一次错误
     std::atomic<bool> m_running{false};     ///< 运行标志
 };

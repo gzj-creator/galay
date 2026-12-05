@@ -30,6 +30,7 @@
 #include "../common/rpc_log.h"
 #include "rpc_service.h"
 #include "rpc_conn.h"
+#include "rpc_stream.h"
 #include "rpc_interceptor.h"
 #include "../utils/runtime_compat.h"
 #include "../../galay-kernel/core/runtime.h"
@@ -67,6 +68,7 @@ struct RpcServerConfig {
     RuntimeAffinityConfig affinity;     ///< 绑核配置
     size_t ring_buffer_size = kDefaultRpcRingBufferSize;  ///< RingBuffer大小
     size_t max_in_flight_per_connection = 64;             ///< 单连接最大并发在途请求数（>=1）
+    RpcStreamLimits stream_limits;                        ///< 流式RPC帧大小限制
     RpcServerInterceptor interceptor = allow_all_rpc_interceptor();  ///< 请求前置拦截器
 };
 
@@ -139,6 +141,10 @@ public:
     /// @param value 最大并发数（传 0 自动归一为 1）
     /// @return 当前对象引用
     RpcServerBuilder& max_in_flight_per_connection(size_t value)           { m_config.max_in_flight_per_connection = value > 0 ? value : 1; return *this; }
+    /// @brief 设置流式RPC帧大小上限
+    /// @param value 最大帧字节数
+    /// @return 当前对象引用
+    RpcServerBuilder& max_stream_frame_bytes(size_t value)                 { m_config.stream_limits.max_frame_bytes = value; return *this; }
     /// @brief 设置请求前置拦截器
     /// @param value 待设置或处理的值
     /// @return 当前对象引用
@@ -507,6 +513,98 @@ private:
         return std::unexpected(RpcErrorCode::kServiceNotFound);
     }
 
+    std::expected<RpcStreamHandler*, RpcErrorCode> resolve_stream_handler(const StreamInitRequest& init_req) {
+        const size_t initial_index = service_bucket_index(init_req.service_name());
+        for (size_t probe = 0; probe < m_services.size(); ++probe) {
+            RpcService* service = m_services[(initial_index + probe) % m_services.size()];
+            if (service == nullptr) {
+                break;
+            }
+            if (service->name() == init_req.service_name()) {
+                auto* handler = service->find_stream_method(init_req.method_name());
+                if (handler == nullptr) {
+                    return std::unexpected(RpcErrorCode::kMethodNotFound);
+                }
+                return handler;
+            }
+        }
+        return std::unexpected(RpcErrorCode::kServiceNotFound);
+    }
+
+    Task<void> handle_stream_connection(RpcConn& conn) {
+        auto& socket = conn.socket();
+        auto& ring_buffer = conn.ring_buffer();
+        StreamReader reader(ring_buffer, socket, m_config.stream_limits);
+
+        while (m_running.load(std::memory_order_acquire)) {
+            StreamMessage init_frame;
+            auto recv_result = co_await reader.get_message(init_frame);
+            if (!recv_result.has_value()) {
+                m_last_error = recv_result.error();
+                RPC_LOG_WARN("[server] [stream] [recv-fail]",
+                             "code={} error={}",
+                             static_cast<int>(m_last_error->code()),
+                             m_last_error->message());
+                co_return;
+            }
+
+            const uint32_t stream_id = init_frame.stream_id();
+            RpcStream stream(socket, ring_buffer, stream_id);
+
+            if (init_frame.message_type() != RpcMessageType::STREAM_INIT) {
+                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
+                                        "Expected STREAM_INIT as first frame");
+                auto cancel_result = co_await stream.send_cancel();
+                if (!cancel_result.has_value()) {
+                    m_last_error = cancel_result.error();
+                    co_return;
+                }
+                continue;
+            }
+
+            StreamInitRequest init_req;
+            if (!init_req.deserialize_body(init_frame.payload().data(), init_frame.payload().size())) {
+                m_last_error = RpcError(RpcErrorCode::kInvalidRequest,
+                                        "Failed to parse stream init body");
+                auto cancel_result = co_await stream.send_cancel();
+                if (!cancel_result.has_value()) {
+                    m_last_error = cancel_result.error();
+                    co_return;
+                }
+                continue;
+            }
+
+            auto handler_result = resolve_stream_handler(init_req);
+            if (!handler_result.has_value()) {
+                m_last_error = RpcError(handler_result.error());
+                RPC_LOG_WARN("[server] [stream] [route-not-found]",
+                             "stream_id={} service={} method={} code={}",
+                             stream_id,
+                             init_req.service_name(),
+                             init_req.method_name(),
+                             static_cast<int>(handler_result.error()));
+                auto cancel_result = co_await stream.send_cancel();
+                if (!cancel_result.has_value()) {
+                    m_last_error = cancel_result.error();
+                    co_return;
+                }
+                continue;
+            }
+
+            stream.set_route(init_req.service_name(), init_req.method_name());
+
+            auto send_result = co_await stream.send_init_ack();
+            if (!send_result.has_value()) {
+                m_last_error = send_result.error();
+                co_return;
+            }
+
+            auto* handler = handler_result.value();
+            co_await (*handler)(stream);
+        }
+        co_return;
+    }
+
     /**
      * @brief 接受连接循环
      * @param listener 监听 socket
@@ -727,8 +825,9 @@ private:
         const size_t max_in_flight = std::max<size_t>(1, m_config.max_in_flight_per_connection);
 
         auto& rb = conn.ring_buffer();
+        bool switch_to_stream = false;
 
-        while (m_running.load(std::memory_order_acquire) && !state.conn_failed) {
+        while (m_running.load(std::memory_order_acquire) && !state.conn_failed && !switch_to_stream) {
             state.reading_batch = true;
             // 批量排空 RingBuffer 中所有已就绪的完整帧，支持单连接并发挂起与乱序回包。
             while (m_running.load(std::memory_order_acquire) && !state.conn_failed) {
@@ -794,6 +893,12 @@ private:
                         state.reading_batch = true;
                     }
                     continue;
+                }
+
+                if (header.m_type >= static_cast<uint8_t>(RpcMessageType::STREAM_INIT) &&
+                    header.m_type <= static_cast<uint8_t>(RpcMessageType::STREAM_CANCEL)) {
+                    switch_to_stream = true;
+                    break;
                 }
 
                 if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
@@ -965,7 +1070,7 @@ private:
             if (!state.write_buf.empty() && !state.write_in_progress && !state.conn_failed) {
                 co_await flush_pipeline_writes(&state);
             }
-            if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+            if (switch_to_stream || state.conn_failed || !m_running.load(std::memory_order_acquire)) {
                 break;
             }
 
@@ -1012,6 +1117,10 @@ private:
             auto wait_res = co_await waiter.wait();
             (void)wait_res; // 仅同步等待底层写出完成
             state.write_idle_waiter = nullptr;
+        }
+
+        if (switch_to_stream && !state.conn_failed && m_running.load(std::memory_order_acquire)) {
+            co_await handle_stream_connection(conn);
         }
 
         auto close_result = co_await conn.close();

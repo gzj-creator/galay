@@ -4,6 +4,7 @@
  */
 
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_service.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_stream.h>
 #include <galay/cpp/galay-rpc/kernel/streamsvc.h>
@@ -27,7 +28,14 @@ public:
     StreamLoopbackService()
         : RpcService("StreamLoopbackService")
     {
+        register_method("ping", &StreamLoopbackService::ping);
         register_stream_method("echo", &StreamLoopbackService::echo);
+    }
+
+    Task<void> ping(RpcContext& ctx)
+    {
+        ctx.set_payload(ctx.request().payload_view());
+        co_return;
     }
 
     Task<void> echo(RpcStream& stream)
@@ -299,6 +307,81 @@ int main()
     }
     if (!state.ok) {
         std::cerr << state.error << "\n";
+        return 1;
+    }
+
+    // Verify unified single-port RpcServer serves BOTH unary and streaming RPC on one port.
+    const uint16_t unified_port = static_cast<uint16_t>(port + 1);
+    auto unified_server = RpcServerBuilder()
+        .host("127.0.0.1")
+        .port(unified_port)
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    auto unified_reg = unified_server.register_service(service);
+    if (!unified_reg.has_value()) {
+        std::cerr << "failed to register unified service: "
+                  << unified_reg.error().message() << "\n";
+        return 1;
+    }
+    auto unified_started = unified_server.start();
+    if (!unified_started.has_value()) {
+        std::cerr << "failed to start unified server: "
+                  << unified_started.error().message() << "\n";
+        return 1;
+    }
+
+    Runtime unified_runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    auto unified_rt_started = unified_runtime.start();
+    if (!unified_rt_started.has_value()) {
+        unified_server.stop();
+        std::cerr << "failed to start unified runtime\n";
+        return 1;
+    }
+
+    StreamResult unified_state;
+    auto run_unified = [unified_port, &unified_state]() -> Task<void> {
+        RpcClient unary_client;
+        if (!co_await connect_client(unary_client, unified_port)) {
+            fail(unified_state, "unified unary client connect failed");
+            unified_state.done = true;
+            co_return;
+        }
+        auto unary_res = co_await unary_client.call("StreamLoopbackService", "ping", "unified-ok");
+        (void)co_await unary_client.close();
+        if (!unary_res.has_value() || !unary_res.value().has_value() ||
+            !unary_res.value().value().has_value()) {
+            fail(unified_state, "unified unary call failed on single-port RpcServer");
+            unified_state.done = true;
+            co_return;
+        }
+        const auto& unary_resp = unary_res.value().value().value();
+        const std::string unary_body(unary_resp.payload().data(), unary_resp.payload().size());
+        if (!unary_resp.is_ok() || unary_body != "unified-ok") {
+            fail(unified_state, "unified unary payload mismatch on single-port RpcServer");
+            unified_state.done = true;
+            co_return;
+        }
+        co_await run_stream_client(unified_port, &unified_state);
+    };
+
+    if (!schedule_task(unified_runtime.get_next_io_scheduler(), run_unified())) {
+        unified_runtime.stop();
+        unified_server.stop();
+        std::cerr << "failed to schedule unified client\n";
+        return 1;
+    }
+
+    for (int i = 0; i < 300 && !unified_state.done; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+
+    unified_runtime.stop();
+    unified_server.stop();
+
+    if (!unified_state.done || !unified_state.ok) {
+        std::cerr << "unified single-port RpcServer check failed: "
+                  << (unified_state.done ? unified_state.error : "timed out") << "\n";
         return 1;
     }
 
