@@ -25,6 +25,19 @@ endif()
 
 set_target_properties(galay-tracing PROPERTIES EXPORT_NAME tracing)
 
+set(_galay_tracing_module_links galay::kernel OpenSSL::Crypto)
+set(_galay_tracing_module_defs)
+if(GALAY_TRACING_ENABLE_GALAY_HTTP_OTLP_TRANSPORT)
+    list(APPEND _galay_tracing_module_links galay::http)
+    list(APPEND _galay_tracing_module_defs GALAY_TRACING_ENABLE_OTLP_HTTP=1)
+endif()
+galay_configure_cpp23_module(galay-tracing GALAY_TRACING_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_tracing.cppm
+    LINK_LIBRARIES ${_galay_tracing_module_links}
+    COMPILE_DEFINITIONS ${_galay_tracing_module_defs}
+)
+set(GALAY_TRACING_CPP23_MODULES_EFFECTIVE "${GALAY_TRACING_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)
+
 if(GALAY_TRACING_ENABLE_SPDLOG)
     galay_ensure_spdlog()
 

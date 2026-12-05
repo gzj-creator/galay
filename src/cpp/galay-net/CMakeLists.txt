@@ -12,3 +12,8 @@ target_include_directories(galay-net PUBLIC
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
 set_target_properties(galay-net PROPERTIES EXPORT_NAME net)
+
+galay_configure_cpp23_module(galay-net GALAY_NET_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_net.cppm
+)
+set(GALAY_NET_CPP23_MODULES_EFFECTIVE "${GALAY_NET_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

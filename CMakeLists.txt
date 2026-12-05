@@ -9,6 +9,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 include(cmake/option.cmake)
 include(cmake/dependencies.cmake)
+include(cmake/cpp23_modules.cmake)
 include(GNUInstallDirs)
 include(CMakePackageConfigHelpers)
 
@@ -106,15 +107,15 @@ foreach(_galay_target IN ITEMS
     endif()
 endforeach()
 
-if(GALAY_KERNEL_CPP23_MODULES_EFFECTIVE)
-    list(REMOVE_ITEM GALAY_INSTALL_TARGETS galay-kernel)
-endif()
-if(GALAY_RPC_CPP23_MODULES_EFFECTIVE)
-    list(REMOVE_ITEM GALAY_INSTALL_TARGETS galay-rpc)
-endif()
-if(GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE)
-    list(REMOVE_ITEM GALAY_INSTALL_TARGETS galay-postgres)
-endif()
+set(_galay_cpp23_module_targets
+    utils kernel ssl http ws http2 redis etcd mysql postgres mongo rpc mcp tracing net tcp udp arp
+)
+foreach(_galay_mod IN LISTS _galay_cpp23_module_targets)
+    string(TOUPPER "${_galay_mod}" _galay_mod_upper)
+    if(GALAY_${_galay_mod_upper}_CPP23_MODULES_EFFECTIVE)
+        list(REMOVE_ITEM GALAY_INSTALL_TARGETS "galay-${_galay_mod}")
+    endif()
+endforeach()
 set(GALAY_CONFIG_SERDE_MODULE_ALIAS OFF)
 if(GALAY_SERDE_CPP23_MODULES_EFFECTIVE AND GALAY_INSTALL_CPP23_MODULE_INTERFACES)
     list(REMOVE_ITEM GALAY_INSTALL_TARGETS galay-serde)
@@ -140,35 +141,34 @@ if(GALAY_INSTALL_TARGETS)
     )
 endif()
 
-if(TARGET galay-dpdk)
-    if(GALAY_BUILD_SHARED_LIBS)
-        set_property(TARGET galay-dpdk APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
-    endif()
-    install(TARGETS galay-dpdk
-        EXPORT galayDpdkTargets
-        ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
-        RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-    )
-    install(EXPORT galayDpdkTargets
-        NAMESPACE galay::
-        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
-        FILE galayDpdkTargets.cmake
-    )
-endif()
-
 # Keep the native module target installation in one place.  Build-only module
 # targets are not exported when interface installation is disabled, so this
 # branch needs no FILE_SET argument.
 function(galay_install_native_cpp23_module_target target module_dir)
-    # Imported BMI compilation needs the backend definition directly on each target.
-    if(NOT target STREQUAL "galay-kernel")
-        get_target_property(kernel_definitions galay-kernel INTERFACE_COMPILE_DEFINITIONS)
-        target_compile_definitions(${target} PUBLIC ${kernel_definitions})
+    set(_export_set "galayTargets")
+    if(ARGC GREATER 2)
+        set(_export_set "${ARGV2}")
+    endif()
+    # Imported BMI compilation needs the backend definition directly on each kernel-dependent target.
+    if(NOT target STREQUAL "galay-kernel" AND TARGET galay-kernel)
+        get_target_property(_galay_target_links ${target} INTERFACE_LINK_LIBRARIES)
+        if(_galay_target_links AND
+           ("galay::kernel" IN_LIST _galay_target_links OR "galay-kernel" IN_LIST _galay_target_links))
+            get_target_property(kernel_definitions galay-kernel INTERFACE_COMPILE_DEFINITIONS)
+            if(kernel_definitions)
+                target_compile_definitions(${target} PUBLIC ${kernel_definitions})
+            endif()
+        endif()
+    endif()
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        get_target_property(_galay_target_type ${target} TYPE)
+        if(_galay_target_type STREQUAL "SHARED_LIBRARY")
+            set_property(TARGET ${target} APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+        endif()
     endif()
     if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
         install(TARGETS ${target}
-            EXPORT galayTargets
+            EXPORT ${_export_set}
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -180,7 +180,7 @@ function(galay_install_native_cpp23_module_target target module_dir)
         )
     else()
         install(TARGETS ${target}
-            EXPORT galayTargets
+            EXPORT ${_export_set}
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
@@ -188,16 +188,32 @@ function(galay_install_native_cpp23_module_target target module_dir)
     endif()
 endfunction()
 
-if(TARGET galay-kernel AND GALAY_KERNEL_CPP23_MODULES_EFFECTIVE)
-    galay_install_native_cpp23_module_target(galay-kernel galay-kernel)
-endif()
+foreach(_galay_mod IN LISTS _galay_cpp23_module_targets)
+    string(TOUPPER "${_galay_mod}" _galay_mod_upper)
+    if(TARGET "galay-${_galay_mod}" AND GALAY_${_galay_mod_upper}_CPP23_MODULES_EFFECTIVE)
+        galay_install_native_cpp23_module_target("galay-${_galay_mod}" "galay-${_galay_mod}")
+    endif()
+endforeach()
 
-if(TARGET galay-rpc AND GALAY_RPC_CPP23_MODULES_EFFECTIVE)
-    galay_install_native_cpp23_module_target(galay-rpc galay-rpc)
-endif()
-
-if(TARGET galay-postgres AND GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE)
-    galay_install_native_cpp23_module_target(galay-postgres galay-postgres)
+if(TARGET galay-dpdk)
+    if(GALAY_DPDK_CPP23_MODULES_EFFECTIVE)
+        galay_install_native_cpp23_module_target(galay-dpdk galay-dpdk galayDpdkTargets)
+    else()
+        if(GALAY_BUILD_SHARED_LIBS)
+            set_property(TARGET galay-dpdk APPEND PROPERTY INSTALL_RPATH "$ORIGIN")
+        endif()
+        install(TARGETS galay-dpdk
+            EXPORT galayDpdkTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+        )
+    endif()
+    install(EXPORT galayDpdkTargets
+        NAMESPACE galay::
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/galay
+        FILE galayDpdkTargets.cmake
+    )
 endif()
 
 # A CMake generator may be unable to build C++ module file sets while mcpp can
@@ -214,46 +230,44 @@ function(galay_install_cpp23_module_interface build_option module_dir module_fil
 endfunction()
 
 if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
-    # 只有 galay-kernel/galay-rpc/galay-postgres 会创建原生 C++23 模块文件集，
-    # 需按 EFFECTIVE 结果分流；其余模块没有原生文件集，固定安装 .cppm 接口。
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_UTILS galay-utils galay_utils.cppm OFF)
+        GALAY_BUILD_UTILS galay-utils galay_utils.cppm "${GALAY_UTILS_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
         GALAY_BUILD_KERNEL galay-kernel galay_kernel.cppm "${GALAY_KERNEL_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_SSL galay-ssl galay_ssl.cppm OFF)
+        GALAY_BUILD_SSL galay-ssl galay_ssl.cppm "${GALAY_SSL_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_HTTP galay-http galay_http.cppm OFF)
+        GALAY_BUILD_HTTP galay-http galay_http.cppm "${GALAY_HTTP_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_WS galay-ws galay_websocket.cppm OFF)
+        GALAY_BUILD_WS galay-ws galay_websocket.cppm "${GALAY_WS_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_HTTP2 galay-http2 galay_http2.cppm OFF)
+        GALAY_BUILD_HTTP2 galay-http2 galay_http2.cppm "${GALAY_HTTP2_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_REDIS galay-redis galay_redis.cppm OFF)
+        GALAY_BUILD_REDIS galay-redis galay_redis.cppm "${GALAY_REDIS_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_ETCD galay-etcd galay_etcd.cppm OFF)
+        GALAY_BUILD_ETCD galay-etcd galay_etcd.cppm "${GALAY_ETCD_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_MYSQL galay-mysql galay_mysql.cppm OFF)
+        GALAY_BUILD_MYSQL galay-mysql galay_mysql.cppm "${GALAY_MYSQL_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
         GALAY_BUILD_POSTGRES galay-postgres galay_postgres.cppm "${GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_MONGO galay-mongo galay_mongo.cppm OFF)
+        GALAY_BUILD_MONGO galay-mongo galay_mongo.cppm "${GALAY_MONGO_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
         GALAY_BUILD_RPC galay-rpc galay_rpc.cppm "${GALAY_RPC_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_MCP galay-mcp galay_mcp.cppm OFF)
+        GALAY_BUILD_MCP galay-mcp galay_mcp.cppm "${GALAY_MCP_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_TRACING galay-tracing galay_tracing.cppm OFF)
+        GALAY_BUILD_TRACING galay-tracing galay_tracing.cppm "${GALAY_TRACING_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_NET galay-net galay_net.cppm OFF)
+        GALAY_BUILD_NET galay-net galay_net.cppm "${GALAY_NET_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_TCP galay-tcp galay_tcp.cppm OFF)
+        GALAY_BUILD_TCP galay-tcp galay_tcp.cppm "${GALAY_TCP_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_UDP galay-udp galay_udp.cppm OFF)
+        GALAY_BUILD_UDP galay-udp galay_udp.cppm "${GALAY_UDP_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_ARP galay-arp galay_arp.cppm OFF)
+        GALAY_BUILD_ARP galay-arp galay_arp.cppm "${GALAY_ARP_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
-        GALAY_BUILD_DPDK galay-dpdk galay_dpdk.cppm OFF)
+        GALAY_BUILD_DPDK galay-dpdk galay_dpdk.cppm "${GALAY_DPDK_CPP23_MODULES_EFFECTIVE}")
     if(GALAY_BUILD_RPC AND GALAY_RPC_ENABLE_ETCD AND NOT GALAY_RPC_CPP23_MODULES_EFFECTIVE)
         install(FILES
             ${PROJECT_SOURCE_DIR}/src/cpp/galay-rpc/module/galay_rpc_etcd.cppm
@@ -306,10 +320,18 @@ endif()
 
 set(GALAY_CONFIG_NEEDS_SERDE OFF)
 set(GALAY_CONFIG_NATIVE_MODULES OFF)
-if(GALAY_INSTALL_CPP23_MODULE_INTERFACES AND
-   (GALAY_KERNEL_CPP23_MODULES_EFFECTIVE OR GALAY_RPC_CPP23_MODULES_EFFECTIVE OR
-    GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE OR GALAY_CONFIG_SERDE_MODULE_ALIAS))
-    set(GALAY_CONFIG_NATIVE_MODULES ON)
+if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
+    if(GALAY_CONFIG_SERDE_MODULE_ALIAS OR GALAY_DPDK_CPP23_MODULES_EFFECTIVE)
+        set(GALAY_CONFIG_NATIVE_MODULES ON)
+    else()
+        foreach(_galay_mod IN LISTS _galay_cpp23_module_targets)
+            string(TOUPPER "${_galay_mod}" _galay_mod_upper)
+            if(GALAY_${_galay_mod_upper}_CPP23_MODULES_EFFECTIVE)
+                set(GALAY_CONFIG_NATIVE_MODULES ON)
+                break()
+            endif()
+        endforeach()
+    endif()
 endif()
 if(TARGET serde::serde)
     set(GALAY_CONFIG_NEEDS_SERDE ON)

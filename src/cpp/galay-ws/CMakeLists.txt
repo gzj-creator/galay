@@ -22,3 +22,16 @@ if(GALAY_SSL_FEATURE_ENABLED)
 endif()
 
 set_target_properties(galay-ws PROPERTIES EXPORT_NAME ws)
+
+set(_galay_ws_module_links galay::http galay::kernel galay::utils)
+set(_galay_ws_module_defs)
+if(GALAY_SSL_FEATURE_ENABLED)
+    list(APPEND _galay_ws_module_links galay::ssl)
+    list(APPEND _galay_ws_module_defs GALAY_SSL_FEATURE_ENABLED)
+endif()
+galay_configure_cpp23_module(galay-ws GALAY_WS_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_websocket.cppm
+    LINK_LIBRARIES ${_galay_ws_module_links}
+    COMPILE_DEFINITIONS ${_galay_ws_module_defs}
+)
+set(GALAY_WS_CPP23_MODULES_EFFECTIVE "${GALAY_WS_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

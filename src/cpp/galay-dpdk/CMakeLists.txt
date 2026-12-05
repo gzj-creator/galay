@@ -24,6 +24,12 @@ target_include_directories(galay-dpdk PUBLIC
 )
 set_target_properties(galay-dpdk PROPERTIES EXPORT_NAME dpdk)
 
+galay_configure_cpp23_module(galay-dpdk GALAY_DPDK_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_dpdk.cppm
+    LINK_LIBRARIES galay::utils galay::net galay::tcp galay::udp galay::arp PkgConfig::GALAY_LIBDPDK
+)
+set(GALAY_DPDK_CPP23_MODULES_EFFECTIVE "${GALAY_DPDK_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)
+
 install(DIRECTORY common core stack tcp DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/galay-dpdk
     FILES_MATCHING PATTERN "*.h"
 )

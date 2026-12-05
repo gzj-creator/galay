@@ -31,3 +31,16 @@ if(GALAY_SSL_FEATURE_ENABLED)
 endif()
 
 set_target_properties(galay-redis PROPERTIES EXPORT_NAME redis)
+
+set(_galay_redis_module_links galay::kernel galay::utils)
+set(_galay_redis_module_defs)
+if(GALAY_SSL_FEATURE_ENABLED)
+    list(APPEND _galay_redis_module_links galay::ssl)
+    list(APPEND _galay_redis_module_defs GALAY_SSL_FEATURE_ENABLED)
+endif()
+galay_configure_cpp23_module(galay-redis GALAY_REDIS_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_redis.cppm
+    LINK_LIBRARIES ${_galay_redis_module_links}
+    COMPILE_DEFINITIONS ${_galay_redis_module_defs}
+)
+set(GALAY_REDIS_CPP23_MODULES_EFFECTIVE "${GALAY_REDIS_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

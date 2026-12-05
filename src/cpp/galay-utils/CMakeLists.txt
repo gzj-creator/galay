@@ -43,3 +43,13 @@ if(UNIX AND NOT APPLE)
         target_link_libraries(galay-utils INTERFACE dl)
     endif()
 endif()
+
+set(_galay_utils_module_links $<BUILD_INTERFACE:concurrentqueue::concurrentqueue>)
+if(UNIX AND NOT APPLE)
+    list(APPEND _galay_utils_module_links Threads::Threads)
+endif()
+galay_configure_cpp23_module(galay-utils GALAY_UTILS_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_utils.cppm
+    LINK_LIBRARIES ${_galay_utils_module_links}
+)
+set(GALAY_UTILS_CPP23_MODULES_EFFECTIVE "${GALAY_UTILS_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

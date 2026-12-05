@@ -10,4 +10,4 @@ target_compile_features(galay-doc PUBLIC cxx_std_23)
 target_include_directories(galay-doc PUBLIC
     $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
-target_link_libraries(galay-doc PUBLIC galay::http galay::serde)
+target_link_libraries(galay-doc PUBLIC galay::http serde::serde)

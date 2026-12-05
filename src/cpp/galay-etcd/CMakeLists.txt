@@ -25,3 +25,9 @@ target_link_libraries(galay-etcd
 )
 
 set_target_properties(galay-etcd PROPERTIES EXPORT_NAME etcd)
+
+galay_configure_cpp23_module(galay-etcd GALAY_ETCD_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_etcd.cppm
+    LINK_LIBRARIES galay::kernel galay::utils galay::http serde::serde
+)
+set(GALAY_ETCD_CPP23_MODULES_EFFECTIVE "${GALAY_ETCD_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

@@ -23,3 +23,16 @@ if(GALAY_SSL_FEATURE_ENABLED)
 endif()
 
 set_target_properties(galay-http2 PROPERTIES EXPORT_NAME http2)
+
+set(_galay_http2_module_links galay::http galay::kernel galay::utils)
+set(_galay_http2_module_defs GALAY_HTTP2_FEATURE_ENABLED)
+if(GALAY_SSL_FEATURE_ENABLED)
+    list(APPEND _galay_http2_module_links galay::ssl)
+    list(APPEND _galay_http2_module_defs GALAY_SSL_FEATURE_ENABLED)
+endif()
+galay_configure_cpp23_module(galay-http2 GALAY_HTTP2_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_http2.cppm
+    LINK_LIBRARIES ${_galay_http2_module_links}
+    COMPILE_DEFINITIONS ${_galay_http2_module_defs}
+)
+set(GALAY_HTTP2_CPP23_MODULES_EFFECTIVE "${GALAY_HTTP2_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

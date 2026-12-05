@@ -26,3 +26,9 @@ target_link_libraries(galay-mcp
 )
 
 set_target_properties(galay-mcp PROPERTIES EXPORT_NAME mcp)
+
+galay_configure_cpp23_module(galay-mcp GALAY_MCP_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_mcp.cppm
+    LINK_LIBRARIES galay::kernel galay::http serde::serde
+)
+set(GALAY_MCP_CPP23_MODULES_EFFECTIVE "${GALAY_MCP_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)

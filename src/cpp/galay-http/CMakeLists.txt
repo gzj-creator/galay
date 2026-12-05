@@ -21,3 +21,16 @@ if(GALAY_SSL_FEATURE_ENABLED)
 endif()
 
 set_target_properties(galay-http PROPERTIES EXPORT_NAME http)
+
+set(_galay_http_module_links galay::kernel galay::utils)
+set(_galay_http_module_defs)
+if(GALAY_SSL_FEATURE_ENABLED)
+    list(APPEND _galay_http_module_links galay::ssl)
+    list(APPEND _galay_http_module_defs GALAY_SSL_FEATURE_ENABLED)
+endif()
+galay_configure_cpp23_module(galay-http GALAY_HTTP_CPP23_MODULES_EFFECTIVE
+    FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_http.cppm
+    LINK_LIBRARIES ${_galay_http_module_links}
+    COMPILE_DEFINITIONS ${_galay_http_module_defs}
+)
+set(GALAY_HTTP_CPP23_MODULES_EFFECTIVE "${GALAY_HTTP_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)
