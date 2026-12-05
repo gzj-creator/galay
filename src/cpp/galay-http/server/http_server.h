@@ -803,8 +803,10 @@ protected:
                     is_timeout = IOError::contains(err.code(), kTimeout);
                     is_disconnect = IOError::contains(err.code(), kDisconnectError);
                 } else {
+#ifdef GALAY_SSL_FEATURE_ENABLED
                     is_timeout = (err.code() == galay::ssl::SslErrorCode::kTimeout);
                     is_disconnect = (err.code() == galay::ssl::SslErrorCode::kPeerClosed);
+#endif
                 }
                 if (is_timeout) {
                     if (waiting_for_initial_request) {
