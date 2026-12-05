@@ -13,8 +13,6 @@
 #include <functional>
 #include <iostream>
 #include <map>
-#include <mutex>
-#include <shared_mutex>
 
 namespace galay::mcp::v2 {
 
@@ -65,8 +63,6 @@ private:
     std::map<std::string, PromptEntry> m_prompts;
     std::istream* m_input{&std::cin};
     std::ostream* m_output{&std::cout};
-    mutable std::shared_mutex m_registryMutex;
-    mutable std::mutex m_outputMutex;
     std::atomic<bool> m_running{false};
 };
 

@@ -3,7 +3,6 @@
 #include "../../common/protocol_utils.h"
 #include <sstream>
 #include <stdexcept>
-#include <mutex>
 
 namespace galay::mcp {
 
@@ -55,8 +54,6 @@ void McpStdioServer::add_tool(std::string name,
                              std::string description,
                              std::string inputSchema,
                              McpStdioServer::ToolHandler handler) {
-    std::unique_lock<std::shared_mutex> lock(m_toolsMutex);
-
     Tool tool;
     tool.name = std::move(name);
     tool.description = std::move(description);
@@ -78,8 +75,6 @@ void McpStdioServer::add_resource(std::string uri,
                                  std::string description,
                                  std::string mimeType,
                                  McpStdioServer::ResourceReader reader) {
-    std::unique_lock<std::shared_mutex> lock(m_resourcesMutex);
-
     Resource resource;
     resource.uri = std::move(uri);
     resource.name = std::move(name);
@@ -101,8 +96,6 @@ void McpStdioServer::add_prompt(std::string name,
                                std::string description,
                                std::vector<PromptArgument> arguments,
                                McpStdioServer::PromptGetter getter) {
-    std::unique_lock<std::shared_mutex> lock(m_promptsMutex);
-
     Prompt prompt;
     prompt.name = std::move(name);
     prompt.description = std::move(description);
@@ -255,8 +248,6 @@ void McpStdioServer::handle_tools_list(const JsonRpcRequestView& request) {
         return;
     }
 
-    std::shared_lock<std::shared_mutex> lock(m_toolsMutex);
-
     JsonRpcResponse response = protocol::make_result_response(
         request.id.value(), m_toolsListCache);
 
@@ -290,8 +281,6 @@ void McpStdioServer::handle_tools_call(const JsonRpcRequestView& request) {
             return;
         }
         const std::string& toolName = params->name;
-
-        std::shared_lock<std::shared_mutex> lock(m_toolsMutex);
 
         auto it = m_tools.find(toolName);
         if (it == m_tools.end()) {
@@ -347,8 +336,6 @@ void McpStdioServer::handle_resources_list(const JsonRpcRequestView& request) {
         return;
     }
 
-    std::shared_lock<std::shared_mutex> lock(m_resourcesMutex);
-
     JsonRpcResponse response = protocol::make_result_response(
         request.id.value(), m_resourcesListCache);
 
@@ -382,8 +369,6 @@ void McpStdioServer::handle_resources_read(const JsonRpcRequestView& request) {
             return;
         }
         const std::string& uri = params->uri;
-
-        std::shared_lock<std::shared_mutex> lock(m_resourcesMutex);
 
         auto it = m_resources.find(uri);
         if (it == m_resources.end()) {
@@ -444,8 +429,6 @@ void McpStdioServer::handle_prompts_list(const JsonRpcRequestView& request) {
         return;
     }
 
-    std::shared_lock<std::shared_mutex> lock(m_promptsMutex);
-
     JsonRpcResponse response = protocol::make_result_response(
         request.id.value(), m_promptsListCache);
 
@@ -479,8 +462,6 @@ void McpStdioServer::handle_prompts_get(const JsonRpcRequestView& request) {
             return;
         }
         const std::string& name = params->name;
-
-        std::shared_lock<std::shared_mutex> lock(m_promptsMutex);
 
         auto it = m_prompts.find(name);
         if (it == m_prompts.end()) {
@@ -580,8 +561,6 @@ std::expected<std::string, McpError> McpStdioServer::read_message() {
 }
 
 std::expected<void, McpError> McpStdioServer::write_message(const std::string& message) {
-    std::lock_guard<std::mutex> lock(m_outputMutex);
-
     if (!(*m_output << message << '\n') || !m_output->flush()) {
         return std::unexpected(McpError::write_error("Failed to write to output stream"));
     }

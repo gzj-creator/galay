@@ -19,7 +19,6 @@
 #include <unordered_map>
 #include <memory>
 #include <atomic>
-#include <shared_mutex>
 #include <iostream>
 
 namespace galay::mcp {
@@ -264,8 +263,7 @@ private:
         ToolInfo(const ToolInfo&) = delete;
         ToolInfo& operator=(const ToolInfo&) = delete;
     };
-    std::unordered_map<std::string, ToolInfo> m_tools; ///< 工具注册表
-    mutable std::shared_mutex m_toolsMutex; ///< 工具注册表读写锁
+    std::unordered_map<std::string, ToolInfo> m_tools; ///< 工具注册表（run() 前单线程注册，运行期只读）
 
     /**
      * @brief 资源注册信息
@@ -286,8 +284,7 @@ private:
         ResourceInfo(const ResourceInfo&) = delete;
         ResourceInfo& operator=(const ResourceInfo&) = delete;
     };
-    std::unordered_map<std::string, ResourceInfo> m_resources; ///< 资源注册表
-    mutable std::shared_mutex m_resourcesMutex; ///< 资源注册表读写锁
+    std::unordered_map<std::string, ResourceInfo> m_resources; ///< 资源注册表（run() 前单线程注册，运行期只读）
 
     /**
      * @brief 提示注册信息
@@ -308,8 +305,7 @@ private:
         PromptInfo(const PromptInfo&) = delete;
         PromptInfo& operator=(const PromptInfo&) = delete;
     };
-    std::unordered_map<std::string, PromptInfo> m_prompts; ///< 提示注册表
-    mutable std::shared_mutex m_promptsMutex; ///< 提示注册表读写锁
+    std::unordered_map<std::string, PromptInfo> m_prompts; ///< 提示注册表（run() 前单线程注册，运行期只读）
 
     std::string m_toolsListCache; ///< 工具列表缓存
     std::string m_resourcesListCache; ///< 资源列表缓存
@@ -317,7 +313,6 @@ private:
 
     std::istream* m_input; ///< 输入流指针
     std::ostream* m_output; ///< 输出流指针
-    std::mutex m_outputMutex; ///< 输出流互斥锁
     std::atomic<bool> m_running; ///< 服务器运行状态
     std::atomic<bool> m_initialized; ///< 初始化状态
 };

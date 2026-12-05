@@ -71,7 +71,6 @@ void McpStdioServer::add_tool(std::string name,
     entry.tool.description = std::move(description);
     entry.tool.inputSchema = std::move(inputSchema);
     entry.handler = std::move(handler);
-    std::unique_lock lock(m_registryMutex);
     m_tools.insert_or_assign(entry.tool.name, std::move(entry));
 }
 
@@ -87,7 +86,6 @@ void McpStdioServer::add_resource(std::string uri,
     entry.resource.description = std::move(description);
     entry.resource.mimeType = std::move(mimeType);
     entry.reader = std::move(reader);
-    std::unique_lock lock(m_registryMutex);
     m_resources.insert_or_assign(entry.resource.uri, std::move(entry));
 }
 
@@ -101,7 +99,6 @@ void McpStdioServer::add_prompt(std::string name,
     entry.prompt.description = std::move(description);
     entry.prompt.arguments = std::move(arguments);
     entry.getter = std::move(getter);
-    std::unique_lock lock(m_registryMutex);
     m_prompts.insert_or_assign(entry.prompt.name, std::move(entry));
 }
 
@@ -131,7 +128,6 @@ std::expected<void, McpError> McpStdioServer::write_message(std::string_view mes
     if (message.size() > m_policy.transport.max_response_bytes) {
         return std::unexpected(McpError::payload_too_large("response exceeds configured limit"));
     }
-    std::lock_guard lock(m_outputMutex);
     (*m_output) << message << '\n' << std::flush;
     if (!*m_output) {
         return std::unexpected(McpError::write_error("failed to write stdio response"));
@@ -195,12 +191,9 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
     if (request.request.method == Methods::SERVER_DISCOVER) {
         DiscoverResult result;
         result.serverInfo = Implementation{.name = m_serverName, .version = m_serverVersion};
-        {
-            std::shared_lock lock(m_registryMutex);
-            result.capabilities.tools = !m_tools.empty();
-            result.capabilities.resources = !m_resources.empty();
-            result.capabilities.prompts = !m_prompts.empty();
-        }
+        result.capabilities.tools = !m_tools.empty();
+        result.capabilities.resources = !m_resources.empty();
+        result.capabilities.prompts = !m_prompts.empty();
         return make_result_response(id, result.encode());
     }
 
@@ -209,21 +202,18 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
         request.request.method == Methods::PROMPTS_LIST) {
         std::vector<std::string> items;
         std::string field;
-        {
-            std::shared_lock lock(m_registryMutex);
-            if (request.request.method == Methods::TOOLS_LIST) {
-                field = "tools";
-                items.reserve(m_tools.size());
-                for (const auto& [unused, entry] : m_tools) { items.push_back(entry.tool.encode()); }
-            } else if (request.request.method == Methods::RESOURCES_LIST) {
-                field = "resources";
-                items.reserve(m_resources.size());
-                for (const auto& [unused, entry] : m_resources) { items.push_back(entry.resource.encode()); }
-            } else {
-                field = "prompts";
-                items.reserve(m_prompts.size());
-                for (const auto& [unused, entry] : m_prompts) { items.push_back(entry.prompt.encode()); }
-            }
+        if (request.request.method == Methods::TOOLS_LIST) {
+            field = "tools";
+            items.reserve(m_tools.size());
+            for (const auto& [unused, entry] : m_tools) { items.push_back(entry.tool.encode()); }
+        } else if (request.request.method == Methods::RESOURCES_LIST) {
+            field = "resources";
+            items.reserve(m_resources.size());
+            for (const auto& [unused, entry] : m_resources) { items.push_back(entry.resource.encode()); }
+        } else {
+            field = "prompts";
+            items.reserve(m_prompts.size());
+            for (const auto& [unused, entry] : m_prompts) { items.push_back(entry.prompt.encode()); }
         }
         return make_result_response(id, make_list(field, items));
     }
@@ -235,16 +225,11 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
         auto argumentsResult = request_arguments(params);
         if (!argumentsResult) { return error(id, argumentsResult.error()); }
         arguments = argumentsResult.value();
-        ToolHandler handler;
-        {
-            std::shared_lock lock(m_registryMutex);
-            const auto it = m_tools.find(name.value());
-            if (it == m_tools.end()) {
-                return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
-            }
-            handler = it->second.handler;
+        const auto it = m_tools.find(name.value());
+        if (it == m_tools.end()) {
+            return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
         }
-        auto value = handler(arguments);
+        auto value = it->second.handler(arguments);
         if (!value) { return error(id, value.error()); }
         return make_result_response(id, ToolCallResult::text(value.value()).encode());
     }
@@ -252,21 +237,14 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
     if (request.request.method == Methods::RESOURCES_READ) {
         auto uri = required_string(params, "uri");
         if (!uri) { return error(id, uri.error()); }
-        ResourceReader reader;
-        std::optional<std::string> mimeType;
-        {
-            std::shared_lock lock(m_registryMutex);
-            const auto it = m_resources.find(uri.value());
-            if (it == m_resources.end()) {
-                return error(id, ErrorCodes::INVALID_PARAMS, "Resource not found", uri.value());
-            }
-            reader = it->second.reader;
-            mimeType = it->second.resource.mimeType;
+        const auto it = m_resources.find(uri.value());
+        if (it == m_resources.end()) {
+            return error(id, ErrorCodes::INVALID_PARAMS, "Resource not found", uri.value());
         }
-        auto value = reader(uri.value());
+        auto value = it->second.reader(uri.value());
         if (!value) { return error(id, value.error()); }
         return make_result_response(
-            id, ReadResourceResult::text(uri.value(), value.value(), mimeType).encode());
+            id, ReadResourceResult::text(uri.value(), value.value(), it->second.resource.mimeType).encode());
     }
 
     if (request.request.method == Methods::PROMPTS_GET) {
@@ -276,16 +254,11 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
         auto argumentsResult = request_arguments(params);
         if (!argumentsResult) { return error(id, argumentsResult.error()); }
         arguments = argumentsResult.value();
-        PromptGetter getter;
-        {
-            std::shared_lock lock(m_registryMutex);
-            const auto it = m_prompts.find(name.value());
-            if (it == m_prompts.end()) {
-                return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
-            }
-            getter = it->second.getter;
+        const auto it = m_prompts.find(name.value());
+        if (it == m_prompts.end()) {
+            return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
         }
-        auto value = getter(name.value(), arguments);
+        auto value = it->second.getter(name.value(), arguments);
         if (!value) { return error(id, value.error()); }
         return make_result_response(id, normalize_prompt_result(value.value()));
     }
