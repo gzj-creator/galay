@@ -14,6 +14,15 @@
 namespace galay::postgres
 {
 
+enum class PostgresSslMode : uint8_t
+{
+    kDisable = 0,
+    kPrefer = 1,
+    kRequire = 2,
+    kVerifyCa = 3,
+    kVerifyFull = 4,
+};
+
 struct PostgresConfig
 {
     std::string host = "127.0.0.1";
@@ -21,8 +30,13 @@ struct PostgresConfig
     std::string password;
     std::string database;
     std::string application_name;
+    std::string ssl_ca_path;
+    std::string ssl_cert_path;
+    std::string ssl_key_path;
+    std::string ssl_server_name;
     uint32_t connect_timeout_ms = 5000;
     uint16_t port = 5432;
+    PostgresSslMode ssl_mode = PostgresSslMode::kDisable;
     bool tcp_no_delay = true;
 
     static PostgresConfig default_config()

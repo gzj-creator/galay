@@ -14,6 +14,10 @@ target_link_libraries(galay-postgres
         galay::kernel
         galay::utils
 )
+if(GALAY_SSL_FEATURE_ENABLED)
+    target_link_libraries(galay-postgres PUBLIC galay::ssl)
+    galay_apply_cpp_module_macros(galay-postgres)
+endif()
 set_target_properties(galay-postgres PROPERTIES EXPORT_NAME postgres)
 
 set(GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE OFF)
@@ -59,6 +63,10 @@ if(GALAY_POSTGRES_CPP23_MODULES_EFFECTIVE)
                 galay::kernel
                 galay::utils
         )
+        if(GALAY_SSL_FEATURE_ENABLED)
+            target_link_libraries(galay-postgres-cpp23-modules PUBLIC galay::ssl)
+            galay_apply_cpp_module_macros(galay-postgres-cpp23-modules)
+        endif()
         target_sources(galay-postgres-cpp23-modules
             PUBLIC
                 FILE_SET CXX_MODULES

@@ -249,6 +249,19 @@ public:
     MysqlEncoder() = default;
 
     /**
+     * @brief 编码 MySQL SSLRequest 包（32 字节载荷，升级 TLS 握手前发送）
+     * @param capabilities 客户端能力标志（自动置位 CLIENT_SSL）
+     * @param max_packet_size 最大包大小
+     * @param charset 字符集编号
+     * @param sequence_id 序列号（通常为 1）
+     * @return 完整的 MySQL SSLRequest 包（4 字节包头 + 32 字节载荷）
+     */
+    std::string encode_ssl_request(uint32_t capabilities,
+                                   uint32_t max_packet_size,
+                                   uint8_t charset,
+                                   uint8_t sequence_id = 1);
+
+    /**
      * @brief 编码认证响应包
      * @param resp 认证响应数据
      * @param sequence_id 序列号

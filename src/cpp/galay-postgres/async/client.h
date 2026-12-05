@@ -18,6 +18,7 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -100,7 +101,7 @@ public:
     AsyncPostgresClient& operator=(AsyncPostgresClient&& other) noexcept;
     AsyncPostgresClient(const AsyncPostgresClient&) = delete;
     AsyncPostgresClient& operator=(const AsyncPostgresClient&) = delete;
-    ~AsyncPostgresClient() = default;
+    ~AsyncPostgresClient();
 
     ConnectAwaitable connect(PostgresConfig config);
     ConnectAwaitable connect(std::string_view host,
@@ -137,6 +138,7 @@ public:
 
     galay::kernel::Task<PostgresVoidResult> close();
     [[nodiscard]] bool is_closed() const noexcept { return m_is_closed; }
+    [[nodiscard]] bool is_tls_active() const noexcept;
     [[nodiscard]] char transaction_status() const noexcept { return m_transaction_status; }
     [[nodiscard]] const std::unordered_map<std::string, std::string>& server_parameters() const noexcept
     {
@@ -164,8 +166,15 @@ public:
         m_is_closed = closed;
         if (closed) {
             m_prepared_fields.clear();
+            clear_tls();
         }
     }
+
+    struct TlsState;
+    [[nodiscard]] std::expected<void, PostgresError> init_tls(const PostgresConfig& config);
+    void clear_tls() noexcept;
+    [[nodiscard]] TlsState* tls_state() noexcept { return m_tls.get(); }
+    [[nodiscard]] const TlsState* tls_state() const noexcept { return m_tls.get(); }
 
     void cache_prepared_fields(std::string_view name, std::span<const PostgresField> fields);
     void erase_prepared_fields(std::string_view name) noexcept;
@@ -202,6 +211,7 @@ private:
     galay::kernel::IOScheduler* m_scheduler = nullptr;
     protocol::PostgresParser m_parser;
     protocol::PostgresEncoder m_encoder;
+    std::unique_ptr<TlsState> m_tls;
     char m_transaction_status = 'I';
     bool m_is_closed = true;
 };

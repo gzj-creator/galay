@@ -18,6 +18,15 @@
 namespace galay::mysql
 {
 
+enum class MysqlSslMode : uint8_t
+{
+    kDisable = 0,
+    kPrefer = 1,
+    kRequire = 2,
+    kVerifyCa = 3,
+    kVerifyIdentity = 4,
+};
+
 /**
  * @brief MySQL连接配置
  * @details 包含MySQL服务器连接所需的全部参数，支持默认值和工厂方法创建。
@@ -29,8 +38,13 @@ struct MysqlConfig
     std::string password;               ///< 密码
     std::string database;               ///< 默认数据库
     std::string charset = "utf8mb4";    ///< 字符集
+    std::string ssl_ca_path;            ///< TLS CA 证书路径
+    std::string ssl_cert_path;          ///< 客户端证书路径（可选 mTLS）
+    std::string ssl_key_path;           ///< 客户端私钥路径（可选 mTLS）
+    std::string ssl_server_name;        ///< TLS SNI / 证书主机名校验目标
     uint32_t connect_timeout_ms = 5000; ///< 连接超时（毫秒）
     uint16_t port = 3306;               ///< 服务器端口
+    MysqlSslMode ssl_mode = MysqlSslMode::kDisable; ///< TLS 升级策略
     bool tcp_no_delay = true;           ///< 是否为连接 socket 启用 TCP_NODELAY
 
     /**

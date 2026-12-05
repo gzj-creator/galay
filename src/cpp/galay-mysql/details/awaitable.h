@@ -59,6 +59,8 @@ private:
         Invalid,         ///< 无效状态
         Connect,         ///< TCP连接阶段
         HandshakeRead,   ///< 读取握手包阶段
+        SslRequestWrite, ///< 发送 SSLRequest 包阶段
+        TlsHandshake,    ///< TLS 握手阶段
         AuthWrite,       ///< 发送认证包阶段
         AuthResultRead,  ///< 读取认证结果阶段
         Done             ///< 完成
@@ -76,13 +78,15 @@ private:
         protocol::HandshakeV10 handshake;                       ///< 握手包数据
         std::string auth_plugin_name;                           ///< 当前认证插件名
         std::string auth_plugin_data;                           ///< 当前认证插件salt
-        std::string auth_packet;                                ///< 认证数据包
+        std::string auth_packet;                                ///< 认证/TLS握手数据包
+        std::string pending_handshake_response;                 ///< TLS 握手完成后的 HandshakeResponse41 明文
         std::array<struct iovec, 2> read_iovecs{};              ///< 读取iovec数组
         std::optional<Result> result;                           ///< 最终结果
         size_t sent = 0;                                        ///< 已发送字节数
         size_t read_iov_count = 0;                              ///< 读取iovec数量
         Phase phase = Phase::Connect;                           ///< 当前阶段
         AuthStage auth_stage = AuthStage::InitialResponse;      ///< 认证阶段
+        bool tls_handshake_want_read = false;                   ///< TLS 握手写完后是否需读密文
         bool connected = false;                                 ///< 是否已连接
     };
 

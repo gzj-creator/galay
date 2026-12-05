@@ -15,6 +15,7 @@ namespace galay::postgres::protocol
 {
 
 inline constexpr uint32_t kProtocolVersion3 = 196608;
+inline constexpr uint32_t kSslRequestCode = 80877103;
 inline constexpr size_t kMessageHeaderSize = 5;
 inline constexpr size_t kLengthFieldSize = 4;
 inline constexpr size_t kMaxStartupPacketLength = 10000;

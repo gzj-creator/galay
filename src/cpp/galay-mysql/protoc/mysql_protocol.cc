@@ -855,6 +855,20 @@ std::string MysqlEncoder::encode_simple_command(CommandType cmd, std::string_vie
     return packet;
 }
 
+std::string MysqlEncoder::encode_ssl_request(uint32_t capabilities,
+                                             uint32_t max_packet_size,
+                                             uint8_t charset,
+                                             uint8_t sequence_id)
+{
+    std::string payload;
+    payload.reserve(32);
+    write_uint32(payload, capabilities | CLIENT_SSL);
+    write_uint32(payload, max_packet_size);
+    payload.push_back(static_cast<char>(charset));
+    payload.append(23, '\0');
+    return wrap_packet(payload, sequence_id);
+}
+
 std::string MysqlEncoder::encode_handshake_response(const HandshakeResponse41& resp, uint8_t sequence_id)
 {
     std::string payload;

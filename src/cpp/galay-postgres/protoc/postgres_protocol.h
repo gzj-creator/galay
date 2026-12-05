@@ -92,11 +92,14 @@ public:
     parse_no_data(const char* data, size_t length) const;
     [[nodiscard]] std::expected<void, ParseError>
     parse_portal_suspended(const char* data, size_t length) const;
+    [[nodiscard]] std::expected<bool, ParseError>
+    parse_ssl_response(char response_byte) const noexcept;
 };
 
 class PostgresEncoder
 {
 public:
+    [[nodiscard]] std::string encode_ssl_request() const;
     [[nodiscard]] std::string encode_startup_message(const PostgresConfig& config) const;
     [[nodiscard]] std::string encode_sasl_initial_response(std::string_view mechanism,
                                                         std::string_view client_first) const;

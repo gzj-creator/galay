@@ -244,7 +244,7 @@ public:
      */
     AsyncMysqlClient& operator=(const AsyncMysqlClient&) = delete;
 
-    ~AsyncMysqlClient() = default;
+    ~AsyncMysqlClient();
 
     // ======================== 连接 ========================
 
@@ -377,12 +377,22 @@ public:
      * @brief 关闭连接
      * @return 异步操作等待体，通过 co_await 取得结果
      */
-    auto close() { m_is_closed = true; return m_socket.close(); }
+    auto close() { m_is_closed = true; clear_tls(); return m_socket.close(); }
     /**
      * @brief 检查连接是否已关闭
      * @return 满足所检查条件时返回 true，否则返回 false
      */
     bool is_closed() const { return m_is_closed; }
+    /**
+     * @brief 检查当前连接是否已完成 TLS 升级
+     */
+    [[nodiscard]] bool is_tls_active() const noexcept;
+
+    struct TlsState;
+    [[nodiscard]] std::expected<void, MysqlError> init_tls(const MysqlConfig& config);
+    void clear_tls() noexcept;
+    [[nodiscard]] TlsState* tls_state() noexcept { return m_tls.get(); }
+    [[nodiscard]] const TlsState* tls_state() const noexcept { return m_tls.get(); }
 
     // ======================== 内部访问 ========================
 
@@ -447,6 +457,7 @@ private:
     uint32_t m_server_capabilities = 0;             ///< 服务器能力标志
     protocol::MysqlParser m_parser;                 ///< 协议解析器
     protocol::MysqlEncoder m_encoder;               ///< 协议编码器
+    std::unique_ptr<TlsState> m_tls;                ///< 可选 TLS 传输状态
     bool m_is_closed = false;                       ///< 是否已关闭
 
 };

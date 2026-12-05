@@ -48,6 +48,9 @@ private:
     {
         Invalid,
         Connect,
+        SslRequestWrite,
+        SslResponseRead,
+        TlsHandshake,
         StartupWrite,
         AuthRead,
         AuthWrite,
@@ -71,6 +74,8 @@ private:
         size_t read_iov_count = 0;
         Phase phase = Phase::Connect;
         AuthStage auth_stage = AuthStage::SendStartup;
+        char ssl_reply_byte = 0;
+        bool tls_handshake_want_read = false;
         bool authentication_ok = false;
         bool server_signature_verified = false;
     };

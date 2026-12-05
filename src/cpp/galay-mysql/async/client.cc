@@ -16,6 +16,9 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(IOScheduler* scheduler,
 }
 
 template<RingBufferBackendStrategy Strategy>
+AsyncMysqlClient<Strategy>::~AsyncMysqlClient() = default;
+
+template<RingBufferBackendStrategy Strategy>
 AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_scheduler(other.m_scheduler)
@@ -25,6 +28,7 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other)
     , m_server_capabilities(other.m_server_capabilities)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
+    , m_tls(std::move(other.m_tls))
     , m_is_closed(other.m_is_closed)
 {
     other.m_is_closed = true;
@@ -42,10 +46,107 @@ AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClie
         m_server_capabilities = other.m_server_capabilities;
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);
+        m_tls = std::move(other.m_tls);
         m_is_closed = other.m_is_closed;
         other.m_is_closed = true;
     }
     return *this;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncMysqlClient<Strategy>::is_tls_active() const noexcept
+{
+    return m_tls != nullptr && m_tls->active;
+}
+
+template<RingBufferBackendStrategy Strategy>
+void AsyncMysqlClient<Strategy>::clear_tls() noexcept
+{
+    m_tls.reset();
+}
+
+template<RingBufferBackendStrategy Strategy>
+std::expected<void, MysqlError>
+AsyncMysqlClient<Strategy>::init_tls(const MysqlConfig& config)
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    auto state = std::make_unique<TlsState>();
+    if (!state->ctx.is_valid()) {
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kConnection,
+            "Failed to create MySQL SSL context: " + state->ctx.error().message()));
+    }
+    const bool verify_peer =
+        config.ssl_mode == MysqlSslMode::kVerifyCa ||
+        config.ssl_mode == MysqlSslMode::kVerifyIdentity;
+    if (!config.ssl_ca_path.empty()) {
+        if (auto r = state->ctx.load_ca_certificate(config.ssl_ca_path); !r) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to load MySQL SSL CA: " + r.error().message()));
+        }
+    } else if (verify_peer) {
+        if (auto r = state->ctx.use_default_ca(); !r) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to load default SSL CA: " + r.error().message()));
+        }
+    }
+    if (!config.ssl_cert_path.empty()) {
+        if (auto r = state->ctx.load_certificate(config.ssl_cert_path); !r) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to load MySQL client cert: " + r.error().message()));
+        }
+    }
+    if (!config.ssl_key_path.empty()) {
+        if (auto r = state->ctx.load_private_key(config.ssl_key_path); !r) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to load MySQL client key: " + r.error().message()));
+        }
+    }
+    state->ctx.set_verify_mode(verify_peer ? galay::ssl::SslVerifyMode::Peer
+                                           : galay::ssl::SslVerifyMode::None);
+
+    state->engine = galay::ssl::SslEngine(&state->ctx);
+    if (!state->engine.is_valid()) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnection,
+                                          "Failed to initialize MySQL SSL engine"));
+    }
+    if (auto bio = state->engine.init_memory_bio(); !bio) {
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kConnection,
+            "Failed to initialize MySQL SSL memory BIO: " + bio.error().message()));
+    }
+    state->engine.set_connect_state();
+
+    if (config.ssl_mode == MysqlSslMode::kVerifyIdentity) {
+        const std::string& server_name =
+            config.ssl_server_name.empty() ? config.host : config.ssl_server_name;
+        if (!server_name.empty()) {
+            if (auto sni = state->engine.set_hostname(server_name); !sni) {
+                return std::unexpected(MysqlError(
+                    MysqlErrorType::kConnection,
+                    "Failed to set MySQL TLS hostname: " + sni.error().message()));
+            }
+        }
+    } else if (!config.ssl_server_name.empty()) {
+        if (auto sni = state->engine.set_hostname(config.ssl_server_name); !sni) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kConnection,
+                "Failed to set MySQL TLS SNI: " + sni.error().message()));
+        }
+    }
+
+    m_tls = std::move(state);
+    return {};
+#else
+    (void)config;
+    return std::unexpected(MysqlError(
+        MysqlErrorType::kConnection,
+        "MySQL TLS requested but galay-ssl is not enabled in this build"));
+#endif
 }
 
 template<RingBufferBackendStrategy Strategy>

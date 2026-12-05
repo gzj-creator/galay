@@ -578,6 +578,18 @@ PostgresParser::parse_portal_suspended(const char*, size_t length) const
     return parse_empty_payload(length);
 }
 
+std::expected<bool, ParseError>
+PostgresParser::parse_ssl_response(char response_byte) const noexcept
+{
+    if (response_byte == 'S') {
+        return true;
+    }
+    if (response_byte == 'N') {
+        return false;
+    }
+    return std::unexpected(ParseError::kInvalidType);
+}
+
 std::string PostgresEncoder::wrap_message(char type, std::string_view payload) const
 {
     if (!valid_message_payload_size(payload.size())) {
@@ -588,6 +600,15 @@ std::string PostgresEncoder::wrap_message(char type, std::string_view payload) c
     message.push_back(type);
     write_int32(message, static_cast<uint32_t>(kLengthFieldSize + payload.size()));
     message.append(payload.data(), payload.size());
+    return message;
+}
+
+std::string PostgresEncoder::encode_ssl_request() const
+{
+    std::string message;
+    message.reserve(8);
+    write_int32(message, 8);
+    write_int32(message, kSslRequestCode);
     return message;
 }
 

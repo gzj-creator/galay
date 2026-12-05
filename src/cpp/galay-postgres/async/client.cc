@@ -68,6 +68,9 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(galay::kernel::IOScheduler* s
 }
 
 template<RingBufferBackendStrategy Strategy>
+AsyncPostgresClient<Strategy>::~AsyncPostgresClient() = default;
+
+template<RingBufferBackendStrategy Strategy>
 AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) noexcept
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
@@ -80,6 +83,7 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     , m_scheduler(other.m_scheduler)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
+    , m_tls(std::move(other.m_tls))
     , m_transaction_status(other.m_transaction_status)
     , m_is_closed(other.m_is_closed)
 {
@@ -107,6 +111,7 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_scheduler = other.m_scheduler;
     m_parser = std::move(other.m_parser);
     m_encoder = std::move(other.m_encoder);
+    m_tls = std::move(other.m_tls);
     m_transaction_status = other.m_transaction_status;
     m_is_closed = other.m_is_closed;
 
@@ -114,6 +119,103 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     other.m_transaction_status = 'I';
     other.m_is_closed = true;
     return *this;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncPostgresClient<Strategy>::is_tls_active() const noexcept
+{
+    return m_tls != nullptr && m_tls->active;
+}
+
+template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::clear_tls() noexcept
+{
+    m_tls.reset();
+}
+
+template<RingBufferBackendStrategy Strategy>
+std::expected<void, PostgresError>
+AsyncPostgresClient<Strategy>::init_tls(const PostgresConfig& config)
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    auto state = std::make_unique<TlsState>();
+    if (!state->ctx.is_valid()) {
+        return std::unexpected(PostgresError(
+            PostgresErrorType::kConnection,
+            "Failed to create PostgreSQL SSL context: " + state->ctx.error().message()));
+    }
+    const bool verify_peer =
+        config.ssl_mode == PostgresSslMode::kVerifyCa ||
+        config.ssl_mode == PostgresSslMode::kVerifyFull;
+    if (!config.ssl_ca_path.empty()) {
+        if (auto r = state->ctx.load_ca_certificate(config.ssl_ca_path); !r) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to load PostgreSQL SSL CA: " + r.error().message()));
+        }
+    } else if (verify_peer) {
+        if (auto r = state->ctx.use_default_ca(); !r) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to load default SSL CA: " + r.error().message()));
+        }
+    }
+    if (!config.ssl_cert_path.empty()) {
+        if (auto r = state->ctx.load_certificate(config.ssl_cert_path); !r) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to load PostgreSQL client cert: " + r.error().message()));
+        }
+    }
+    if (!config.ssl_key_path.empty()) {
+        if (auto r = state->ctx.load_private_key(config.ssl_key_path); !r) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to load PostgreSQL client key: " + r.error().message()));
+        }
+    }
+    state->ctx.set_verify_mode(verify_peer ? galay::ssl::SslVerifyMode::Peer
+                                           : galay::ssl::SslVerifyMode::None);
+
+    // 必须在配置完 SslContext 后重新构造 SslEngine 以继承 CA/verify 策略
+    state->engine = galay::ssl::SslEngine(&state->ctx);
+    if (!state->engine.is_valid()) {
+        return std::unexpected(PostgresError(PostgresErrorType::kConnection,
+                                             "Failed to initialize PostgreSQL SSL engine"));
+    }
+    if (auto bio = state->engine.init_memory_bio(); !bio) {
+        return std::unexpected(PostgresError(
+            PostgresErrorType::kConnection,
+            "Failed to initialize PostgreSQL SSL memory BIO: " + bio.error().message()));
+    }
+    state->engine.set_connect_state();
+
+    if (config.ssl_mode == PostgresSslMode::kVerifyFull) {
+        const std::string& server_name =
+            config.ssl_server_name.empty() ? config.host : config.ssl_server_name;
+        if (!server_name.empty()) {
+            if (auto sni = state->engine.set_hostname(server_name); !sni) {
+                return std::unexpected(PostgresError(
+                    PostgresErrorType::kConnection,
+                    "Failed to set PostgreSQL TLS hostname: " + sni.error().message()));
+            }
+        }
+    } else if (!config.ssl_server_name.empty()) {
+        if (auto sni = state->engine.set_hostname(config.ssl_server_name); !sni) {
+            return std::unexpected(PostgresError(
+                PostgresErrorType::kConnection,
+                "Failed to set PostgreSQL TLS SNI: " + sni.error().message()));
+        }
+    }
+
+    m_tls = std::move(state);
+    return {};
+#else
+    (void)config;
+    return std::unexpected(PostgresError(
+        PostgresErrorType::kConnection,
+        "PostgreSQL TLS requested but galay-ssl is not enabled in this build"));
+#endif
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -323,7 +425,11 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
     }
 
     std::optional<PostgresError> first_error;
-    const std::string terminate = m_encoder.encode_terminate();
+    std::string terminate = m_encoder.encode_terminate();
+    if (auto enc = details::detail::encrypt_outbound(*this, terminate); !enc) {
+        first_error.emplace(std::move(enc.error()));
+        terminate.clear();
+    }
     size_t sent = 0;
     while (sent < terminate.size()) {
         std::expected<size_t, galay::kernel::IOError> send_result =
