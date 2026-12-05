@@ -7,10 +7,13 @@
 
 #include <atomic>
 #include <chrono>
+#include <coroutine>
+#include <cstdlib>
 #include <fcntl.h>
 #include <iostream>
 #include <memory>
 #include <thread>
+#include <utility>
 #include <vector>
 
 using namespace galay::kernel;
@@ -77,6 +80,94 @@ Task<void> semaphore_worker(AsyncSemaphore* sem,
     in_flight->fetch_sub(1, std::memory_order_acq_rel);
     guard.release();
     completed->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
+struct ManualSemaphoreCoro
+{
+    struct promise_type
+    {
+        TaskRef m_empty_ref{};
+
+        const TaskRef& task_ref_view() const noexcept { return m_empty_ref; }
+
+        ManualSemaphoreCoro get_return_object() noexcept
+        {
+            return ManualSemaphoreCoro{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::abort(); }
+    };
+
+    std::coroutine_handle<promise_type> handle{};
+
+    explicit ManualSemaphoreCoro(std::coroutine_handle<promise_type> h) noexcept
+        : handle(h)
+    {
+    }
+
+    ManualSemaphoreCoro(ManualSemaphoreCoro&& other) noexcept
+        : handle(std::exchange(other.handle, {}))
+    {
+    }
+
+    ManualSemaphoreCoro(const ManualSemaphoreCoro&) = delete;
+    ManualSemaphoreCoro& operator=(const ManualSemaphoreCoro&) = delete;
+
+    ~ManualSemaphoreCoro()
+    {
+        destroy();
+    }
+
+    void resume() noexcept
+    {
+        if (handle && !handle.done()) {
+            handle.resume();
+        }
+    }
+
+    void destroy() noexcept
+    {
+        if (handle) {
+            auto h = std::exchange(handle, {});
+            h.destroy();
+        }
+    }
+};
+
+ManualSemaphoreCoro park_manual_semaphore_waiter(AsyncSemaphore* sem, std::atomic<int>* resumed_count)
+{
+    auto guard = co_await sem->acquire_guard();
+    if (guard.owns_permit()) {
+        resumed_count->fetch_add(1, std::memory_order_acq_rel);
+    }
+    co_return;
+}
+
+Task<void> semaphore_live_survivor(AsyncSemaphore* sem,
+                                   std::atomic<bool>* entered,
+                                   std::atomic<bool>* acquired)
+{
+    entered->store(true, std::memory_order_release);
+    auto guard = co_await sem->acquire_guard();
+    if (guard.owns_permit()) {
+        acquired->store(true, std::memory_order_release);
+    }
+    co_return;
+}
+
+Task<void> semaphore_close_waiter(AsyncSemaphore* sem,
+                                  std::atomic<int>* entered,
+                                  std::atomic<int>* woken_without_permit)
+{
+    entered->fetch_add(1, std::memory_order_acq_rel);
+    auto guard = co_await sem->acquire_guard();
+    if (!guard.owns_permit()) {
+        woken_without_permit->fetch_add(1, std::memory_order_acq_rel);
+    }
     co_return;
 }
 
@@ -404,6 +495,103 @@ int main()
                           << ": got ticket " << wake_order[static_cast<size_t>(i)] << "\n";
                 return 1;
             }
+        }
+    }
+
+    // 8. Early awaitable destruction (queued & post-grant) + close() waking parked waiters
+    {
+        Runtime cancel_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!cancel_rt.start()) {
+            std::cerr << "cancel_rt start failed\n";
+            return 1;
+        }
+
+        // 8a. Queued waiter destroyed before release(1): zero UAF, permit goes to next live waiter
+        AsyncSemaphore early_sem(0);
+        std::atomic<int> doomed_resumed{0};
+        {
+            ManualSemaphoreCoro doomed = park_manual_semaphore_waiter(&early_sem, &doomed_resumed);
+            doomed.resume();  // suspends on early_sem
+            std::atomic<bool> survivor_entered{false};
+            std::atomic<bool> survivor_acquired{false};
+            if (!cancel_rt.spawn_io(
+                    semaphore_live_survivor(&early_sem, &survivor_entered, &survivor_acquired))) {
+                cancel_rt.stop();
+                std::cerr << "spawn semaphore_live_survivor failed\n";
+                return 1;
+            }
+            for (int i = 0; i < 100 && !survivor_entered.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+            doomed.destroy();  // destroys AcquireAwaitable while queued ahead of survivor
+            early_sem.release(1);
+
+            for (int i = 0; i < 100 && !survivor_acquired.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            }
+            if (!survivor_acquired.load(std::memory_order_acquire) ||
+                doomed_resumed.load(std::memory_order_acquire) != 0) {
+                cancel_rt.stop();
+                std::cerr << "early destruction of queued semaphore waiter broke survivor wake\n";
+                return 1;
+            }
+        }
+        for (int i = 0; i < 100 && early_sem.available_permits() != 1; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        if (early_sem.available_permits() != 1 || !early_sem.try_acquire(1)) {
+            cancel_rt.stop();
+            std::cerr << "permit count mismatch after survivor release\n";
+            return 1;
+        }
+
+        // 8b. Waiter destroyed AFTER release(1) granted permit, BEFORE await_resume(): no permit leak
+        {
+            ManualSemaphoreCoro granted_then_aborted =
+                park_manual_semaphore_waiter(&early_sem, &doomed_resumed);
+            granted_then_aborted.resume();  // suspends on early_sem (0 permits)
+            early_sem.release(1);           // transitions node to kGranted
+            if (early_sem.available_permits() != 0) {
+                cancel_rt.stop();
+                std::cerr << "expected permit to be held by granted waiter\n";
+                return 1;
+            }
+            granted_then_aborted.destroy(); // ~AcquireAwaitable returns unconsumed permit
+            if (early_sem.available_permits() != 1) {
+                cancel_rt.stop();
+                std::cerr << "unconsumed granted permit leaked on awaitable destruction\n";
+                return 1;
+            }
+        }
+
+        // 8c. close() wakes all parked acquire_guard() waiters with empty guard
+        AsyncSemaphore close_sem(0);
+        std::atomic<int> close_entered{0};
+        std::atomic<int> close_woken{0};
+        for (int i = 0; i < 4; ++i) {
+            if (!cancel_rt.spawn_io(semaphore_close_waiter(&close_sem, &close_entered, &close_woken))) {
+                cancel_rt.stop();
+                std::cerr << "spawn semaphore_close_waiter failed\n";
+                return 1;
+            }
+        }
+        for (int i = 0; i < 100 && close_entered.load(std::memory_order_acquire) < 4; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        close_sem.close();
+        for (int i = 0; i < 100 && close_woken.load(std::memory_order_acquire) < 4; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        cancel_rt.stop();
+
+        if (!close_sem.is_closed() ||
+            close_sem.try_acquire(1) ||
+            close_woken.load(std::memory_order_acquire) != 4) {
+            std::cerr << "AsyncSemaphore::close() failed to wake parked waiters cleanly\n";
+            return 1;
         }
     }
 

@@ -129,15 +129,18 @@ struct NotifyBlockingOperationOnExit
 
     ~NotifyBlockingOperationOnExit() noexcept
     {
-        if (!notified) {
-            (void)this->waiter->notify(
-                std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed)));
+        if (!notified &&
+            !this->waiter->notify(
+                std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed)))) {
+            // Waiter was already completed by another path.
         }
     }
 
     void notify(Result result)
     {
-        (void)waiter->notify(std::move(result));
+        if (!waiter->notify(std::move(result))) {
+            // Waiter was already completed before worker finished.
+        }
         notified = true;
     }
 

@@ -218,6 +218,123 @@ Task<void> run_managed_checks(uint16_t port, TestState* state)
     co_return;
 }
 
+Task<void> run_multi_scheduler_worker(RpcManagedClient* client,
+                                      int worker_id,
+                                      int calls_per_worker,
+                                      std::atomic<int>* success_count,
+                                      std::atomic<int>* done_workers)
+{
+    for (int iter = 0; iter < calls_per_worker; ++iter) {
+        const std::string payload = "ms-" + std::to_string(worker_id) + "-" + std::to_string(iter);
+        auto res = co_await client->call("ManagedService", "echo", payload);
+        if (payload_equals(res, payload)) {
+            success_count->fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    done_workers->fetch_add(1, std::memory_order_acq_rel);
+    co_return;
+}
+
+Task<void> run_managed_close_async(RpcManagedClient* client,
+                                   std::atomic<bool>* close_ok,
+                                   std::atomic<bool>* close_done)
+{
+    auto closed = co_await client->close_async();
+    close_ok->store(closed.has_value() && closed->has_value(), std::memory_order_release);
+    close_done->store(true, std::memory_order_release);
+    co_return;
+}
+
+std::expected<void, std::string> run_multi_scheduler_managed_checks(uint16_t port)
+{
+    static constexpr size_t kSchedulerCount = 4;
+    static constexpr int kWorkerCount = 8;
+    static constexpr int kCallsPerWorker = 50;
+
+    Runtime multi_runtime = RuntimeBuilder()
+        .io_scheduler_count(kSchedulerCount)
+        .parallel_scheduler_count(0)
+        .build();
+    auto started = multi_runtime.start();
+    if (!started.has_value()) {
+        return std::unexpected("failed to start multi-scheduler runtime: " +
+                               std::string(started.error().message()));
+    }
+
+    RpcStaticDiscovery discovery;
+    discovery.set("ManagedService", {RpcEndpoint{"127.0.0.1", port}});
+
+    RpcManagedClientConfig config;
+    config.pool.max_connections_per_endpoint = 2;
+    config.pool.max_in_flight_per_connection = 2;
+    config.pool.max_waiters_per_endpoint = 64;
+    RpcManagedClient client(discovery, config);
+
+    std::atomic<int> success_count{0};
+    std::atomic<int> done_workers{0};
+    for (int worker = 0; worker < kWorkerCount; ++worker) {
+        auto* scheduler = multi_runtime.get_io_scheduler(static_cast<size_t>(worker) % kSchedulerCount);
+        if (scheduler == nullptr ||
+            !schedule_task(scheduler,
+                           run_multi_scheduler_worker(&client,
+                                                      worker,
+                                                      kCallsPerWorker,
+                                                      &success_count,
+                                                      &done_workers))) {
+            auto sd = client.shutdown();
+            multi_runtime.stop();
+            if (!sd.has_value()) {
+                return std::unexpected("failed to schedule worker and shutdown failed");
+            }
+            return std::unexpected("failed to schedule multi-scheduler managed worker");
+        }
+    }
+
+    for (int i = 0; i < 500 && done_workers.load(std::memory_order_acquire) < kWorkerCount; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (done_workers.load(std::memory_order_acquire) != kWorkerCount) {
+        auto sd = client.shutdown();
+        multi_runtime.stop();
+        if (!sd.has_value()) {
+            return std::unexpected("multi-scheduler managed test timed out and shutdown failed");
+        }
+        return std::unexpected("multi-scheduler managed test timed out");
+    }
+
+    std::atomic<bool> close_ok{false};
+    std::atomic<bool> close_done{false};
+    auto close_scheduled = multi_runtime.spawn_io(
+        run_managed_close_async(&client, &close_ok, &close_done));
+    if (!close_scheduled.has_value()) {
+        auto sd = client.shutdown();
+        multi_runtime.stop();
+        if (!sd.has_value()) {
+            return std::unexpected("failed to schedule close_async and shutdown failed");
+        }
+        return std::unexpected("failed to schedule managed close_async");
+    }
+    for (int i = 0; i < 200 && !close_done.load(std::memory_order_acquire); ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    multi_runtime.stop();
+
+    if (!close_done.load(std::memory_order_acquire) || !close_ok.load(std::memory_order_acquire)) {
+        return std::unexpected("multi-scheduler managed client close_async failed");
+    }
+    if (client.pooled_client_count() != 0) {
+        return std::unexpected("multi-scheduler managed client retained pooled clients after close_async");
+    }
+    const int expected_total = kWorkerCount * kCallsPerWorker;
+    if (success_count.load(std::memory_order_acquire) != expected_total) {
+        return std::unexpected("multi-scheduler managed calls succeeded " +
+                               std::to_string(success_count.load(std::memory_order_acquire)) +
+                               " of " + std::to_string(expected_total));
+    }
+    return {};
+}
+
 } // namespace
 
 int main()
@@ -272,6 +389,7 @@ int main()
     }
 
     runtime.stop();
+    const auto multi_sched_result = run_multi_scheduler_managed_checks(port);
     server.stop();
 
     if (!state.done.load(std::memory_order_acquire)) {
@@ -280,6 +398,10 @@ int main()
     }
     if (!state.ok) {
         std::cerr << state.error << "\n";
+        return 1;
+    }
+    if (!multi_sched_result.has_value()) {
+        std::cerr << multi_sched_result.error() << "\n";
         return 1;
     }
 

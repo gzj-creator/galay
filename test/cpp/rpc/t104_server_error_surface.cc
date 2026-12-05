@@ -10,12 +10,16 @@
 
 #include <arpa/inet.h>
 #include <array>
+#include <cerrno>
+#include <chrono>
 #include <concepts>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <string>
 #include <sys/socket.h>
+#include <unistd.h>
 #include <utility>
 
 using namespace galay::async;
@@ -182,6 +186,135 @@ void test_bind_failure_propagation(test::TestResultWriter& writer)
         !stream_started.has_value() && !stream_server.is_running());
 }
 
+std::expected<uint16_t, std::string> allocate_ephemeral_port()
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return std::unexpected(std::strerror(errno));
+    }
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), length) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
+        std::string err = std::strerror(errno);
+        if (::close(fd) != 0) {
+            err += std::string("; close: ") + std::strerror(errno);
+        }
+        return std::unexpected(std::move(err));
+    }
+    if (::close(fd) != 0) {
+        return std::unexpected(std::strerror(errno));
+    }
+    return ntohs(address.sin_port);
+}
+
+bool send_all_bytes(int fd, const char* data, size_t len)
+{
+    size_t sent = 0;
+    while (sent < len) {
+        const ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool recv_all_bytes(int fd, char* data, size_t len)
+{
+    size_t got = 0;
+    while (got < len) {
+        const ssize_t n = ::recv(fd, data + got, len - got, 0);
+        if (n <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
+{
+    auto port_res = allocate_ephemeral_port();
+    if (!port_res.has_value()) {
+        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
+        return;
+    }
+    const uint16_t port = *port_res;
+
+    RpcServer server = RpcServerBuilder()
+                           .host("127.0.0.1")
+                           .port(port)
+                           .io_scheduler_count(2)
+                           .parallel_scheduler_count(0)
+                           .build();
+    EmptyService svc("idle-stop");
+    auto reg = server.register_service(svc);
+    auto started = server.start();
+    if (!reg.has_value() || !started.has_value()) {
+        server.stop();
+        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
+        return;
+    }
+
+    const int client_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (client_fd < 0) {
+        server.stop();
+        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
+        return;
+    }
+
+    timeval io_timeout{};
+    io_timeout.tv_sec = 2;
+    io_timeout.tv_usec = 0;
+    const bool sockopt_ok =
+        (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)) == 0) &&
+        (::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)) == 0);
+
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    peer.sin_port = htons(port);
+    const bool connected = sockopt_ok &&
+        (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
+
+    // 通过一次心跳往返确认服务端已接受连接并重新挂起在空闲 readv 上
+    char hb_wire[RPC_HEADER_SIZE]{};
+    RpcHeader hb_req;
+    hb_req.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
+    hb_req.m_request_id = 7;
+    hb_req.m_body_length = 0;
+    hb_req.serialize(hb_wire);
+
+    char hb_reply_wire[RPC_HEADER_SIZE]{};
+    RpcHeader hb_reply;
+    const bool heartbeat_ok = connected &&
+        send_all_bytes(client_fd, hb_wire, sizeof(hb_wire)) &&
+        recv_all_bytes(client_fd, hb_reply_wire, sizeof(hb_reply_wire)) &&
+        hb_reply.deserialize(hb_reply_wire) &&
+        hb_reply.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT) &&
+        hb_reply.m_request_id == 7;
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+
+    char eof_probe = 0;
+    const ssize_t eof_rc = heartbeat_ok ? ::recv(client_fd, &eof_probe, 1, 0) : -1;
+    const int close_rc = ::close(client_fd);
+
+    writer.write_test_case(
+        "RpcServer stop wakes and closes idle client connections",
+        heartbeat_ok &&
+            !server.is_running() &&
+            stop_elapsed < std::chrono::seconds(2) &&
+            eof_rc == 0 &&
+            close_rc == 0);
+}
+
 } // namespace
 
 int main()
@@ -190,6 +323,7 @@ int main()
     test_service_registration(writer);
     test_service_capacity(writer);
     test_bind_failure_propagation(writer);
+    test_stop_wakes_idle_connections(writer);
     writer.write_summary();
     return writer.failed() == 0 ? 0 : 1;
 }

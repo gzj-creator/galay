@@ -1,13 +1,14 @@
 /**
  * @file async_semaphore.h
- * @brief 零分配无锁异步计数信号量（AsyncSemaphore / AsyncSemaphoreGuard）
+ * @brief 无锁异步计数信号量（AsyncSemaphore / AsyncSemaphoreGuard）
  * @author galay-kernel
- * @version 2.0.0
+ * @version 2.1.0
  *
- * @details 基于单原子状态字 + 协程帧内联侵入式等待链表实现：
- * - 许可充足时 `await_ready()` 单次 CAS 直接扣减（零挂起、零堆分配）；
- * - 许可耗尽时将内联于 `AcquireAwaitable` 的 `Waiter` 无锁压栈，全程零堆分配；
- * - `release(n)` 通过整链原子摘除避免 ABA/UAF，按 FIFO 顺序公平唤醒等待协程。
+ * @details 基于单原子状态字 + 线程本地池化引用计数等待节点实现：
+ * - 许可充足时 `await_ready()` 单次 CAS 直接扣减（零挂起、零分配）；
+ * - 许可耗尽时使用线程本地池化 `Waiter` 节点无锁压栈，稳态零堆分配；
+ * - 支持挂起协程提前销毁（取消 / 超时 / Runtime 停止）安全摘除，杜绝悬垂栈指针 UAF 与许可泄漏；
+ * - 支持 `close()` 原子关闭信号量并立即唤醒全部排队等待者。
  */
 
 #ifndef GALAY_KERNEL_ASYNC_SEMAPHORE_H
@@ -20,13 +21,108 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace galay::kernel
 {
 
 class AsyncSemaphore;
+
+namespace detail
+{
+
+struct alignas(16) AsyncSemaphoreWaitNode
+{
+    static constexpr uint8_t kQueued = 0;
+    static constexpr uint8_t kGranted = 1;
+    static constexpr uint8_t kAborted = 2;
+    static constexpr uint8_t kClosed = 3;
+
+    Waker waker{};
+    AsyncSemaphoreWaitNode* next = nullptr;
+    std::atomic<uint32_t> refs{0};
+    std::atomic<uint8_t> state{kQueued};
+
+    void reset(Waker&& incoming_waker) noexcept
+    {
+        waker = std::move(incoming_waker);
+        next = nullptr;
+        refs.store(2, std::memory_order_relaxed);  // 1 awaitable + 1 semaphore stack
+        state.store(kQueued, std::memory_order_relaxed);
+    }
+};
+static_assert(alignof(AsyncSemaphoreWaitNode) >= 16,
+              "AsyncSemaphoreWaitNode alignment must keep low tag bits clear");
+
+class AsyncSemaphoreNodePool
+{
+public:
+    static constexpr size_t kMaxCached = 512;
+
+    AsyncSemaphoreNodePool()
+    {
+        m_free.reserve(kMaxCached);
+    }
+
+    ~AsyncSemaphoreNodePool()
+    {
+        m_alive = false;
+        for (auto* node : m_free) {
+            delete node;
+        }
+    }
+
+    AsyncSemaphoreWaitNode* acquire(Waker&& waker) noexcept
+    {
+        AsyncSemaphoreWaitNode* node = nullptr;
+        if (!m_free.empty()) {
+            node = m_free.back();
+            m_free.pop_back();
+        } else {
+            node = new (std::nothrow) AsyncSemaphoreWaitNode{};
+        }
+        if (node != nullptr) {
+            node->reset(std::move(waker));
+        }
+        return node;
+    }
+
+    void release(AsyncSemaphoreWaitNode* node) noexcept
+    {
+        if (node == nullptr) {
+            return;
+        }
+        node->waker = Waker{};
+        node->next = nullptr;
+        if (m_alive && m_free.size() < kMaxCached && m_free.size() < m_free.capacity()) {
+            m_free.push_back(node);
+        } else {
+            delete node;
+        }
+    }
+
+private:
+    std::vector<AsyncSemaphoreWaitNode*> m_free;
+    bool m_alive = true;
+};
+
+inline AsyncSemaphoreNodePool& async_semaphore_node_pool() noexcept
+{
+    thread_local AsyncSemaphoreNodePool pool;
+    return pool;
+}
+
+inline void release_semaphore_wait_node_ref(AsyncSemaphoreWaitNode* node) noexcept
+{
+    if (node != nullptr && node->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        async_semaphore_node_pool().release(node);
+    }
+}
+
+}  // namespace detail
 
 class AsyncSemaphoreGuard
 {
@@ -75,12 +171,8 @@ private:
 class AsyncSemaphore
 {
 public:
-    struct alignas(alignof(void*)) Waiter
-    {
-        Waker waker{};
-        Waiter* next = nullptr;
-    };
-    static_assert(alignof(Waiter) >= 2, "Waiter alignment must keep bit 0 clear for permit tagging");
+    using Waiter = detail::AsyncSemaphoreWaitNode;
+    class AcquireGuardAwaitable;
 
     class AcquireAwaitable
     {
@@ -91,14 +183,21 @@ public:
         }
 
         AcquireAwaitable(AcquireAwaitable&& other) noexcept
-            : m_sem(other.m_sem)
+            : m_sem(std::exchange(other.m_sem, nullptr))
+            , m_node(std::exchange(other.m_node, nullptr))
+            , m_acquired(std::exchange(other.m_acquired, false))
+            , m_resumed(std::exchange(other.m_resumed, false))
         {
         }
 
         AcquireAwaitable& operator=(AcquireAwaitable&& other) noexcept
         {
             if (this != &other) {
-                m_sem = other.m_sem;
+                cancel_or_cleanup();
+                m_sem = std::exchange(other.m_sem, nullptr);
+                m_node = std::exchange(other.m_node, nullptr);
+                m_acquired = std::exchange(other.m_acquired, false);
+                m_resumed = std::exchange(other.m_resumed, false);
             }
             return *this;
         }
@@ -106,17 +205,37 @@ public:
         AcquireAwaitable(const AcquireAwaitable&) = delete;
         AcquireAwaitable& operator=(const AcquireAwaitable&) = delete;
 
+        ~AcquireAwaitable()
+        {
+            cancel_or_cleanup();
+        }
+
         bool await_ready() noexcept
         {
-            return m_sem->try_acquire(1);
+            if (m_sem == nullptr) {
+                return true;
+            }
+            if (m_sem->try_acquire(1)) {
+                m_acquired = true;
+                return true;
+            }
+            return m_sem->is_closed();
         }
 
         template <typename Promise>
         bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
         {
-            m_waiter.waker = Waker(handle);
+            if (m_sem == nullptr) {
+                return false;
+            }
+            Waiter* node = nullptr;
             uintptr_t state = m_sem->m_state.load(std::memory_order_acquire);
             for (;;) {
+                if (state == kClosedState) {
+                    discard_unpushed_node(node);
+                    m_acquired = false;
+                    return false;
+                }
                 if ((state & kPermitTag) != 0u) {
                     const size_t current = static_cast<size_t>(state >> 1);
                     const uintptr_t next = encode_permits(current - 1);
@@ -125,27 +244,86 @@ public:
                             next,
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
-                        m_waiter.waker = Waker();
+                        discard_unpushed_node(node);
+                        m_acquired = true;
                         return false;
                     }
                     continue;
                 }
-                m_waiter.next = reinterpret_cast<Waiter*>(state);
+
+                if (node == nullptr) {
+                    node = detail::async_semaphore_node_pool().acquire(Waker(handle));
+                    if (node == nullptr) {
+                        m_acquired = false;
+                        return false;
+                    }
+                }
+                node->next = reinterpret_cast<Waiter*>(state);
+                m_node = node;
                 if (m_sem->m_state.compare_exchange_weak(
                         state,
-                        reinterpret_cast<uintptr_t>(&m_waiter),
+                        reinterpret_cast<uintptr_t>(node),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
                     return true;
                 }
+                m_node = nullptr;
             }
         }
 
-        void await_resume() const noexcept {}
+        void await_resume() noexcept
+        {
+            consume_resume_state();
+        }
 
     private:
-        AsyncSemaphore* m_sem;
-        Waiter m_waiter{};
+        friend class AcquireGuardAwaitable;
+
+        bool consume_resume_state() noexcept
+        {
+            m_resumed = true;
+            if (m_node != nullptr) {
+                auto* node = std::exchange(m_node, nullptr);
+                m_acquired = (node->state.load(std::memory_order_acquire) == Waiter::kGranted);
+                detail::release_semaphore_wait_node_ref(node);
+            }
+            return m_acquired;
+        }
+
+        static void discard_unpushed_node(Waiter*& node) noexcept
+        {
+            if (node != nullptr) {
+                detail::async_semaphore_node_pool().release(std::exchange(node, nullptr));
+            }
+        }
+
+        void cancel_or_cleanup() noexcept
+        {
+            if (m_node != nullptr) {
+                auto* node = std::exchange(m_node, nullptr);
+                uint8_t expected = Waiter::kQueued;
+                if (node->state.compare_exchange_strong(
+                        expected,
+                        Waiter::kAborted,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    node->waker = Waker{};
+                } else if (!m_resumed && expected == Waiter::kGranted && m_sem != nullptr) {
+                    m_sem->release(1);
+                }
+                detail::release_semaphore_wait_node_ref(node);
+                return;
+            }
+            if (!m_resumed && m_acquired && m_sem != nullptr) {
+                m_acquired = false;
+                m_sem->release(1);
+            }
+        }
+
+        AsyncSemaphore* m_sem = nullptr;
+        Waiter* m_node = nullptr;
+        bool m_acquired = false;
+        bool m_resumed = false;
     };
 
     class AcquireGuardAwaitable
@@ -167,7 +345,9 @@ public:
 
         [[nodiscard]] AsyncSemaphoreGuard await_resume() noexcept
         {
-            m_inner.await_resume();
+            if (!m_inner.consume_resume_state()) {
+                return AsyncSemaphoreGuard{};
+            }
             return AsyncSemaphoreGuard(m_sem, 1);
         }
 
@@ -181,15 +361,53 @@ public:
     {
     }
 
+    ~AsyncSemaphore()
+    {
+        close();
+    }
+
     AsyncSemaphore(const AsyncSemaphore&) = delete;
     AsyncSemaphore& operator=(const AsyncSemaphore&) = delete;
 
+    [[nodiscard]] bool is_closed() const noexcept
+    {
+        return m_state.load(std::memory_order_acquire) == kClosedState;
+    }
+
+    void close() noexcept
+    {
+        const uintptr_t prev = m_state.exchange(kClosedState, std::memory_order_acq_rel);
+        if (prev == 0u || prev == kClosedState || (prev & kPermitTag) != 0u) {
+            return;
+        }
+        Waiter* fifo = reverse_list(reinterpret_cast<Waiter*>(prev));
+        while (fifo != nullptr) {
+            Waiter* next = fifo->next;
+            fifo->next = nullptr;
+            uint8_t expected = Waiter::kQueued;
+            Waker waker{};
+            if (fifo->state.compare_exchange_strong(
+                    expected,
+                    Waiter::kClosed,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                waker = std::move(fifo->waker);
+            }
+            detail::release_semaphore_wait_node_ref(fifo);
+            waker.wake_up();
+            fifo = next;
+        }
+    }
+
     [[nodiscard]] bool try_acquire(size_t permits = 1) noexcept
     {
+        uintptr_t state = m_state.load(std::memory_order_acquire);
+        if (state == kClosedState) {
+            return false;
+        }
         if (permits == 0) {
             return true;
         }
-        uintptr_t state = m_state.load(std::memory_order_acquire);
         while ((state & kPermitTag) != 0u) {
             const size_t current = static_cast<size_t>(state >> 1);
             if (current < permits) {
@@ -233,44 +451,38 @@ public:
         size_t remaining = permits;
         Waiter* detached = nullptr;
         Waiter* detached_tail = nullptr;
-        Waiter* to_wake_head = nullptr;
-        Waiter* to_wake_tail = nullptr;
-
-        auto enqueue_wake = [&](Waiter* waiter) noexcept {
-            waiter->next = nullptr;
-            if (to_wake_tail == nullptr) {
-                to_wake_head = waiter;
-                to_wake_tail = waiter;
-            } else {
-                to_wake_tail->next = waiter;
-                to_wake_tail = waiter;
-            }
-        };
-
-        auto reverse_list = [](Waiter* head, Waiter** out_tail = nullptr) noexcept -> Waiter* {
-            if (out_tail != nullptr) {
-                *out_tail = head;
-            }
-            Waiter* prev = nullptr;
-            Waiter* cur = head;
-            while (cur != nullptr) {
-                Waiter* next = cur->next;
-                cur->next = prev;
-                prev = cur;
-                cur = next;
-            }
-            return prev;
-        };
+        std::vector<Waker> to_wake;
 
         for (;;) {
             while (remaining > 0 && detached != nullptr) {
                 Waiter* waiter = detached;
                 detached = waiter->next;
+                waiter->next = nullptr;
                 if (detached == nullptr) {
                     detached_tail = nullptr;
                 }
-                --remaining;
-                enqueue_wake(waiter);
+                uint8_t expected = Waiter::kQueued;
+                if (waiter->state.compare_exchange_strong(
+                        expected,
+                        Waiter::kGranted,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    --remaining;
+                    to_wake.push_back(std::move(waiter->waker));
+                }
+                detail::release_semaphore_wait_node_ref(waiter);
+            }
+
+            // Reclaim any leading aborted waiters even when remaining == 0.
+            while (detached != nullptr &&
+                   detached->state.load(std::memory_order_acquire) != Waiter::kQueued) {
+                Waiter* dead = detached;
+                detached = dead->next;
+                dead->next = nullptr;
+                if (detached == nullptr) {
+                    detached_tail = nullptr;
+                }
+                detail::release_semaphore_wait_node_ref(dead);
             }
 
             if (remaining == 0 && detached == nullptr) {
@@ -280,6 +492,10 @@ public:
             if (remaining > 0) {
                 uintptr_t state = m_state.load(std::memory_order_acquire);
                 for (;;) {
+                    if (state == kClosedState) {
+                        remaining = 0;
+                        break;
+                    }
                     if (state == 0u || (state & kPermitTag) != 0u) {
                         const size_t current = (state & kPermitTag) != 0u
                             ? static_cast<size_t>(state >> 1)
@@ -302,7 +518,6 @@ public:
                             0u,
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
-                        // Reverse LIFO stack into FIFO order for fair wakeup.
                         detached = reverse_list(reinterpret_cast<Waiter*>(state), &detached_tail);
                         break;
                     }
@@ -313,9 +528,28 @@ public:
                 continue;
             }
 
-            // Re-link leftover FIFO waiters strictly ahead of any concurrently arrived newcomers.
+            // Re-link leftover live FIFO waiters strictly ahead of concurrently arrived newcomers.
             uintptr_t state = m_state.load(std::memory_order_acquire);
             for (;;) {
+                if (state == kClosedState) {
+                    while (detached != nullptr) {
+                        Waiter* w = detached;
+                        detached = w->next;
+                        w->next = nullptr;
+                        uint8_t expected = Waiter::kQueued;
+                        if (w->state.compare_exchange_strong(
+                                expected,
+                                Waiter::kClosed,
+                                std::memory_order_acq_rel,
+                                std::memory_order_acquire)) {
+                            to_wake.push_back(std::move(w->waker));
+                        }
+                        detail::release_semaphore_wait_node_ref(w);
+                    }
+                    detached_tail = nullptr;
+                    break;
+                }
+
                 if ((state & kPermitTag) != 0u) {
                     if (m_state.compare_exchange_weak(
                             state,
@@ -369,10 +603,7 @@ public:
             }
         }
 
-        while (to_wake_head != nullptr) {
-            Waiter* waiter = to_wake_head;
-            to_wake_head = waiter->next;
-            Waker waker = std::move(waiter->waker);
+        for (auto& waker : to_wake) {
             waker.wake_up();
         }
     }
@@ -385,8 +616,25 @@ public:
 
 private:
     static constexpr uintptr_t kPermitTag = 1u;
+    static constexpr uintptr_t kClosedState = 2u;
     static constexpr size_t kMaxPermits =
         static_cast<size_t>(std::numeric_limits<uintptr_t>::max() >> 1);
+
+    static Waiter* reverse_list(Waiter* head, Waiter** out_tail = nullptr) noexcept
+    {
+        if (out_tail != nullptr) {
+            *out_tail = head;
+        }
+        Waiter* prev = nullptr;
+        Waiter* cur = head;
+        while (cur != nullptr) {
+            Waiter* next = cur->next;
+            cur->next = prev;
+            prev = cur;
+            cur = next;
+        }
+        return prev;
+    }
 
     static constexpr uintptr_t encode_permits(size_t permits) noexcept
     {
@@ -397,9 +645,10 @@ private:
         return (static_cast<uintptr_t>(clamped) << 1) | kPermitTag;
     }
 
-    // 0: no permits & no waiters
-    // bit 0 == 1: (state >> 1) available permits, no waiters
-    // bit 0 == 0 && != 0: head pointer of intrusive LIFO Waiter stack
+    // 0: open, no permits & no waiters
+    // 2 (kClosedState): closed, no permits & no waiters
+    // bit 0 == 1: open, (state >> 1) available permits, no waiters
+    // (state & 0xF) == 0 && state != 0: open, head pointer of LIFO Waiter stack
     std::atomic<uintptr_t> m_state;
 };
 

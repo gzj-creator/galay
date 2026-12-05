@@ -235,17 +235,13 @@ private:
     // 编码索引头部字段
     void encode_indexed(size_t index, std::string& output);
 
-    // 编码带索引的字面头部字段
-    void encode_literal_indexed(size_t name_index, const std::string& value, std::string& output);
-    void encode_literal_indexed(const std::string& name, const std::string& value, std::string& output);
-
-    // 编码不带索引的字面头部字段
-    void encode_literal_without_indexing(size_t name_index, const std::string& value, std::string& output);
-    void encode_literal_without_indexing(const std::string& name, const std::string& value, std::string& output);
-
-    // 编码永不索引的字面头部字段
-    void encode_literal_never_indexed(size_t name_index, const std::string& value, std::string& output);
-    void encode_literal_never_indexed(const std::string& name, const std::string& value, std::string& output);
+    // 编码字面头部字段
+    void encode_literal(size_t name_index,
+                        const std::string& name,
+                        const std::string& value,
+                        uint8_t prefix_bits,
+                        uint8_t prefix,
+                        std::string& output);
     void encode_field_stateless(const Http2HeaderField& field, std::string& output);
 
     HpackDynamicTable m_dynamic_table;
@@ -324,6 +320,12 @@ private:
 
     // 从索引获取头部字段
     const Http2HeaderField* get_field(size_t index) const;
+
+    template <typename FieldConsumer>
+    std::expected<void, Http2ErrorCode> decode_fields_impl(
+        const uint8_t* data,
+        size_t length,
+        FieldConsumer&& on_field);
 
     HpackDynamicTable m_dynamic_table;
     size_t m_max_table_size;

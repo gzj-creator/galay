@@ -458,11 +458,11 @@ prepare_decode_view(std::span<const struct iovec> read_iovecs, std::string& pars
     return std::optional<DecodeView>(DecodeView{parse_buffer.data(), msg_len});
 }
 
-void fill_send_iovecs_from_segments(std::vector<struct iovec>& iovecs,
-                                std::span<const SendSegment> segments,
-                                size_t sent)
+size_t fill_send_iovecs_from_segments(std::array<struct iovec, 3>& iovecs,
+                                      std::span<const SendSegment> segments,
+                                      size_t sent) noexcept
 {
-    iovecs.clear();
+    size_t count = 0;
     size_t skip = sent;
 
     for (const auto& segment : segments) {
@@ -474,12 +474,16 @@ void fill_send_iovecs_from_segments(std::vector<struct iovec>& iovecs,
             continue;
         }
 
-        iovecs.push_back(iovec{
+        iovecs[count++] = iovec{
             const_cast<char*>(segment.data + skip),
             segment.len - skip
-        });
+        };
         skip = 0;
+        if (count == iovecs.size()) {
+            break;
+        }
     }
+    return count;
 }
 
 bool is_simple_ping_command(const MongoDocument& command, const std::string& database)
@@ -854,7 +858,10 @@ struct AsyncMongoClientInternals
         }
 
         galay::kernel::Host host(galay::kernel::IPType::IPV4, config.host, config.port);
-        auto connect_result = co_await client.m_socket.connect(host);
+        auto connect_result = (config.connect_timeout_ms > 0)
+            ? co_await client.m_socket.connect(host).timeout(
+                  std::chrono::milliseconds(config.connect_timeout_ms))
+            : co_await client.m_socket.connect(host);
         if (!connect_result.has_value()) {
             co_return std::unexpected(map_io_error(connect_result.error(), MongoErrorType::kConnection));
         }
@@ -1012,24 +1019,18 @@ struct AsyncMongoClientInternals
         }
 
         size_t sent = 0;
-        std::vector<struct iovec> iovecs;
-        iovecs.reserve(segments.size());
+        std::array<struct iovec, 3> borrowed_iovecs{};
 
         while (sent < total_len) {
-            fill_send_iovecs_from_segments(iovecs, segments, sent);
-            if (iovecs.empty()) {
+            const size_t iov_count = fill_send_iovecs_from_segments(borrowed_iovecs, segments, sent);
+            if (iov_count == 0) {
                 mark_closed(client);
                 co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "sendSegments produced empty iovecs"));
             }
 
-            std::array<struct iovec, 3> borrowed_iovecs{};
-            for (size_t i = 0; i < iovecs.size(); ++i) {
-                borrowed_iovecs[i] = iovecs[i];
-            }
-
             auto write_result = flatten_io_task_result(
-                co_await writev_once(client, borrowed_iovecs, iovecs.size()),
+                co_await writev_once(client, borrowed_iovecs, iov_count),
                 io_error_type);
             if (!write_result.has_value()) {
                 mark_closed(client);
@@ -1372,14 +1373,13 @@ int32_t AsyncMongoClient::next_request_id()
     return reserve_request_id_block(1);
 }
 
-AsyncMongoClient::AsyncMongoClient(IOScheduler* scheduler,
+AsyncMongoClient::AsyncMongoClient([[maybe_unused]] IOScheduler* scheduler,
                                    AsyncMongoConfig config)
     : m_config(std::move(config))
     , m_ring_buffer(m_config.buffer_size > 0 ? m_config.buffer_size
                                              : galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>::kDefaultCapacity)
     , m_pipeline_reserve_per_command(std::max<size_t>(32, m_config.pipeline_reserve_per_command))
 {
-    (void)scheduler;
 }
 
 AsyncMongoClient::AsyncMongoClient(AsyncMongoClient&& other) noexcept

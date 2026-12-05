@@ -118,7 +118,7 @@ public:
         }
 
         auto permit = co_await m_semaphore.acquire_guard();
-        if (m_closed.load(std::memory_order_acquire)) {
+        if (!permit || m_closed.load(std::memory_order_acquire)) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                                  "MongoConnectionPool is closed"));
         }
@@ -157,6 +157,7 @@ public:
     Task<void> close()
     {
         m_closed.store(true, std::memory_order_release);
+        m_semaphore.close();
         std::shared_ptr<AsyncMongoClient> client;
         while (m_idle.try_dequeue(client)) {
             m_idle_count.fetch_sub(1, std::memory_order_acq_rel);

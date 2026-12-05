@@ -90,6 +90,17 @@ int main()
         return 1;
     }
 
+    if (!contains(async_client, "config.connect_timeout_ms") ||
+        !contains(async_client, "client.m_socket.connect(host).timeout(")) {
+        std::cerr << "async client connect_socket must honor config.connect_timeout_ms\n";
+        return 1;
+    }
+
+    if (contains(async_client, "std::vector<struct iovec>")) {
+        std::cerr << "async client send path must avoid per-write std::vector<struct iovec> allocation\n";
+        return 1;
+    }
+
     std::cout << "T9-SocketOptionsSource PASS\n";
     return 0;
 }

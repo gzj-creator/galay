@@ -5180,11 +5180,10 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
     char stack_buf[256];
     uint8_t state = 0;
     uint8_t fail_acc = 0;
-
-    if (length <= kChunkInputBytes) {
+    auto decode_chunk = [&](const uint8_t* chunk_data, size_t chunk_len) noexcept -> size_t {
         char* out = stack_buf;
-        for (size_t i = 0; i < length; ++i) {
-            const uint8_t byte = data[i];
+        for (size_t i = 0; i < chunk_len; ++i) {
+            const uint8_t byte = chunk_data[i];
             const auto hi = kHuffmanDecodeTable[state][byte >> 4];
             *out = static_cast<char>(hi.symbol);
             out += (hi.flags & HUFFMAN_EMIT);
@@ -5196,11 +5195,15 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
             fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
             state = lo.state;
         }
+        return static_cast<size_t>(out - stack_buf);
+    };
 
+    if (length <= kChunkInputBytes) {
+        const size_t decoded_len = decode_chunk(data, length);
         if (((fail_acc & HUFFMAN_FAIL) != 0) || !kHuffmanDecodeAccepting[state]) [[unlikely]] {
             return std::unexpected(Http2ErrorCode::kCompressionError);
         }
-        return std::string(stack_buf, static_cast<size_t>(out - stack_buf));
+        return std::string(stack_buf, decoded_len);
     }
 
     std::string output;
@@ -5208,24 +5211,11 @@ std::expected<std::string, Http2ErrorCode> HpackHuffman::decode(const uint8_t* d
     size_t offset = 0;
     while (offset < length) {
         const size_t chunk = std::min<size_t>(kChunkInputBytes, length - offset);
-        char* out = stack_buf;
-        for (size_t i = 0; i < chunk; ++i) {
-            const uint8_t byte = data[offset + i];
-            const auto hi = kHuffmanDecodeTable[state][byte >> 4];
-            *out = static_cast<char>(hi.symbol);
-            out += (hi.flags & HUFFMAN_EMIT);
-
-            const auto lo = kHuffmanDecodeTable[hi.state][byte & 0x0F];
-            *out = static_cast<char>(lo.symbol);
-            out += (lo.flags & HUFFMAN_EMIT);
-
-            fail_acc |= static_cast<uint8_t>(hi.flags | lo.flags);
-            state = lo.state;
-        }
+        const size_t decoded_len = decode_chunk(data + offset, chunk);
         if ((fail_acc & HUFFMAN_FAIL) != 0) [[unlikely]] {
             return std::unexpected(Http2ErrorCode::kCompressionError);
         }
-        output.append(stack_buf, static_cast<size_t>(out - stack_buf));
+        output.append(stack_buf, decoded_len);
         offset += chunk;
     }
 
@@ -5281,48 +5271,19 @@ void HpackEncoder::encode_indexed(size_t index, std::string& output)
     encode_integer(index, 7, 0x80, output);
 }
 
-void HpackEncoder::encode_literal_indexed(size_t name_index, const std::string& value, std::string& output)
+void HpackEncoder::encode_literal(size_t name_index,
+                                  const std::string& name,
+                                  const std::string& value,
+                                  uint8_t prefix_bits,
+                                  uint8_t prefix,
+                                  std::string& output)
 {
-    // 带索引的字面头部字段: 01xxxxxx
-    encode_integer(name_index, 6, 0x40, output);
-    encode_string(value, m_use_huffman, output);
-}
-
-void HpackEncoder::encode_literal_indexed(const std::string& name, const std::string& value, std::string& output)
-{
-    // 带索引的字面头部字段，新名称: 01000000
-    output.push_back(0x40);
-    encode_string(name, m_use_huffman, output);
-    encode_string(value, m_use_huffman, output);
-}
-
-void HpackEncoder::encode_literal_without_indexing(size_t name_index, const std::string& value, std::string& output)
-{
-    // 不带索引的字面头部字段: 0000xxxx
-    encode_integer(name_index, 4, 0x00, output);
-    encode_string(value, m_use_huffman, output);
-}
-
-void HpackEncoder::encode_literal_without_indexing(const std::string& name, const std::string& value, std::string& output)
-{
-    // 不带索引的字面头部字段，新名称: 00000000
-    output.push_back(0x00);
-    encode_string(name, m_use_huffman, output);
-    encode_string(value, m_use_huffman, output);
-}
-
-void HpackEncoder::encode_literal_never_indexed(size_t name_index, const std::string& value, std::string& output)
-{
-    // 永不索引的字面头部字段: 0001xxxx
-    encode_integer(name_index, 4, 0x10, output);
-    encode_string(value, m_use_huffman, output);
-}
-
-void HpackEncoder::encode_literal_never_indexed(const std::string& name, const std::string& value, std::string& output)
-{
-    // 永不索引的字面头部字段，新名称: 00010000
-    output.push_back(0x10);
-    encode_string(name, m_use_huffman, output);
+    if (name_index > 0) {
+        encode_integer(static_cast<uint32_t>(name_index), prefix_bits, prefix, output);
+    } else {
+        output.push_back(static_cast<char>(prefix));
+        encode_string(name, m_use_huffman, output);
+    }
     encode_string(value, m_use_huffman, output);
 }
 
@@ -5333,73 +5294,47 @@ void HpackEncoder::set_max_table_size(size_t size)
     m_pending_table_size = size;
 }
 
-
 void HpackEncoder::encode_field(const Http2HeaderField& field, std::string& output)
 {
     const auto& static_table = HpackStaticTable::instance();
-    
-    // 首先在静态表中查找
     auto [static_idx, static_name_only] = static_table.find(field.name, field.value);
-    
     if (static_idx > 0 && !static_name_only) {
-        // 静态表完全匹配
         encode_indexed(static_idx, output);
         return;
     }
-    
-    // 在动态表中查找
-    auto [dyn_idx, dyn_name_only] = m_dynamic_table.find(field.name, field.value);
 
+    auto [dyn_idx, dyn_name_only] = m_dynamic_table.find(field.name, field.value);
     if (dyn_idx != SIZE_MAX && !dyn_name_only) {
-        // 动态表完全匹配
-        size_t index = static_table.size() + dyn_idx + 1;
-        encode_indexed(index, output);
+        encode_indexed(static_table.size() + dyn_idx + 1, output);
         return;
     }
 
-    // 需要字面编码
-    // 敏感头部不索引
-    bool sensitive = (field.name == "authorization" ||
-                      field.name == "cookie" ||
-                      field.name == "set-cookie" ||
-                      field.name == "proxy-authorization");
-
+    // 敏感头部永不索引 (0001xxxx)
+    const bool sensitive = (field.name == "authorization" ||
+                            field.name == "cookie" ||
+                            field.name == "set-cookie" ||
+                            field.name == "proxy-authorization");
     if (sensitive) {
-        if (static_idx > 0) {
-            encode_literal_never_indexed(static_idx, field.value, output);
-        } else {
-            encode_literal_never_indexed(field.name, field.value, output);
-        }
-    } else {
-        // 添加到动态表
-        if (static_idx > 0) {
-            encode_literal_indexed(static_idx, field.value, output);
-        } else if (dyn_idx != SIZE_MAX && dyn_name_only) {
-            size_t index = static_table.size() + dyn_idx + 1;
-            encode_literal_indexed(index, field.value, output);
-        } else {
-            encode_literal_indexed(field.name, field.value, output);
-        }
-        m_dynamic_table.add(field);
+        encode_literal(static_idx, field.name, field.value, 4, 0x10, output);
+        return;
     }
+
+    const size_t name_idx = static_idx > 0
+        ? static_idx
+        : ((dyn_idx != SIZE_MAX && dyn_name_only) ? static_table.size() + dyn_idx + 1 : 0);
+    encode_literal(name_idx, field.name, field.value, 6, 0x40, output);
+    m_dynamic_table.add(field);
 }
 
 void HpackEncoder::encode_field_stateless(const Http2HeaderField& field, std::string& output)
 {
     const auto& static_table = HpackStaticTable::instance();
     auto [static_idx, static_name_only] = static_table.find(field.name, field.value);
-
     if (static_idx > 0 && !static_name_only) {
         encode_indexed(static_idx, output);
         return;
     }
-
-    if (static_idx > 0) {
-        encode_literal_without_indexing(static_idx, field.value, output);
-        return;
-    }
-
-    encode_literal_without_indexing(field.name, field.value, output);
+    encode_literal(static_idx, field.name, field.value, 4, 0x00, output);
 }
 
 std::string HpackEncoder::encode(const std::vector<Http2HeaderField>& headers)
@@ -5535,7 +5470,11 @@ void HpackDecoder::set_max_header_list_size(size_t size)
 }
 
 
-std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decode(const uint8_t* data, size_t length)
+template <typename FieldConsumer>
+std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
+    const uint8_t* data,
+    size_t length,
+    FieldConsumer&& on_field)
 {
     if (data == nullptr && length != 0) {
         return std::unexpected(Http2ErrorCode::kCompressionError);
@@ -5544,90 +5483,51 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
     if (data == nullptr) {
         data = &empty_block;
     }
-    std::vector<Http2HeaderField> headers;
-    // 压缩后的 HPACK 块单字段可低至 1~3 字节，按常见头部数量预留避免中途扩容。
-    headers.reserve(std::min<size_t>(length / 3 + 8, 64));
+
     const uint8_t* end = data + length;
     size_t header_list_size = 0;
-    
+    auto check_and_account_size = [&](size_t field_size) noexcept {
+        if (field_size > m_max_header_list_size ||
+            header_list_size > m_max_header_list_size - field_size) {
+            return false;
+        }
+        header_list_size += field_size;
+        return true;
+    };
+
     while (data < end) {
-        uint8_t byte = *data;
-        
+        const uint8_t byte = *data;
+
         if (byte & 0x80) {
             // 索引头部字段: 1xxxxxxx
             auto index_result = decode_integer(data, end, 7);
             if (!index_result) {
                 return std::unexpected(index_result.error());
             }
-            
+
             const Http2HeaderField* field = get_field(*index_result);
-            if (!field) {
+            if (!field || !check_and_account_size(field->size())) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
-            if (field->size() > m_max_header_list_size ||
-                header_list_size > m_max_header_list_size - field->size()) {
-                return std::unexpected(Http2ErrorCode::kCompressionError);
-            }
-            header_list_size += field->size();
-            
-            headers.push_back(*field);
-        }
-        else if (byte & 0x40) {
-            // 带索引的字面头部字段: 01xxxxxx
-            auto index_result = decode_integer(data, end, 6);
-            if (!index_result) {
-                return std::unexpected(index_result.error());
-            }
-            
-            std::string name;
-            if (*index_result > 0) {
-                const Http2HeaderField* field = get_field(*index_result);
-                if (!field) {
-                    return std::unexpected(Http2ErrorCode::kCompressionError);
-                }
-                name = field->name;
-            } else {
-                auto name_result = decode_string(data, end);
-                if (!name_result) {
-                    return std::unexpected(name_result.error());
-                }
-                name = std::move(*name_result);
-            }
-            
-            auto value_result = decode_string(data, end);
-            if (!value_result) {
-                return std::unexpected(value_result.error());
-            }
-            
-            Http2HeaderField field{std::move(name), std::move(*value_result)};
-            if (field.size() > m_max_header_list_size ||
-                header_list_size > m_max_header_list_size - field.size()) {
-                return std::unexpected(Http2ErrorCode::kCompressionError);
-            }
-            header_list_size += field.size();
-            m_dynamic_table.add(field);
-            headers.push_back(std::move(field));
-        }
-        else if (byte & 0x20) {
+            on_field(*field);
+        } else if ((byte & 0xE0) == 0x20) {
             // 动态表大小更新: 001xxxxx
             auto size_result = decode_integer(data, end, 5);
             if (!size_result) {
                 return std::unexpected(size_result.error());
             }
-            
             if (*size_result > m_max_table_size) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
-            
             m_dynamic_table.set_max_size(*size_result);
-        }
-        else {
-            // 不带索引或永不索引的字面头部字段: 0000xxxx 或 0001xxxx
-            auto index_result = decode_integer(data, end, 4);
+        } else {
+            // 字面头部字段: 01xxxxxx (增量索引) 或 0000xxxx / 0001xxxx (不索引 / 永不索引)
+            const bool add_to_table = (byte & 0x40) != 0;
+            auto index_result = decode_integer(data, end, add_to_table ? 6 : 4);
             if (!index_result) {
                 return std::unexpected(index_result.error());
             }
-            
+
             std::string name;
             if (*index_result > 0) {
                 const Http2HeaderField* field = get_field(*index_result);
@@ -5642,155 +5542,60 @@ std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decod
                 }
                 name = std::move(*name_result);
             }
-            
+
             auto value_result = decode_string(data, end);
             if (!value_result) {
                 return std::unexpected(value_result.error());
             }
 
             Http2HeaderField field{std::move(name), std::move(*value_result)};
-            if (field.size() > m_max_header_list_size ||
-                header_list_size > m_max_header_list_size - field.size()) {
+            if (!check_and_account_size(field.size())) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
-            header_list_size += field.size();
-            headers.push_back(std::move(field));
-            // 不添加到动态表
+            if (add_to_table) {
+                m_dynamic_table.add(field);
+            }
+            on_field(std::move(field));
         }
     }
-    
+
+    return {};
+}
+
+std::expected<std::vector<Http2HeaderField>, Http2ErrorCode> HpackDecoder::decode(const uint8_t* data, size_t length)
+{
+    std::vector<Http2HeaderField> headers;
+    // 压缩后的 HPACK 块单字段可低至 1~3 字节，按常见头部数量预留避免中途扩容。
+    if (data != nullptr || length == 0) {
+        headers.reserve(std::min<size_t>(length / 3 + 8, 64));
+    }
+    auto status = decode_fields_impl(data, length, [&](auto&& field) {
+        headers.push_back(std::forward<decltype(field)>(field));
+    });
+    if (!status) {
+        return std::unexpected(status.error());
+    }
     return headers;
 }
 
 std::expected<HpackDecoder::RequestTarget, Http2ErrorCode>
 HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
 {
-    if (data == nullptr && length != 0) {
-        return std::unexpected(Http2ErrorCode::kCompressionError);
-    }
-    static const uint8_t empty_block = 0;
-    if (data == nullptr) {
-        data = &empty_block;
-    }
     RequestTarget target;
-    const uint8_t* end = data + length;
-    size_t header_list_size = 0;
-
-    auto record_field = [&](const Http2HeaderField& field) -> std::expected<void, Http2ErrorCode> {
-        if (field.size() > m_max_header_list_size ||
-            header_list_size > m_max_header_list_size - field.size()) {
-            return std::unexpected(Http2ErrorCode::kCompressionError);
-        }
-        header_list_size += field.size();
+    auto status = decode_fields_impl(data, length, [&](auto&& field) {
         if (field.name == ":method") {
-            target.method = field.value;
+            target.method = std::forward<decltype(field)>(field).value;
         } else if (field.name == ":path") {
-            target.path = field.value;
+            target.path = std::forward<decltype(field)>(field).value;
         } else if (field.name == "if-none-match") {
-            target.if_none_match = field.value;
+            target.if_none_match = std::forward<decltype(field)>(field).value;
         } else if (field.name == "range") {
-            target.range = field.value;
+            target.range = std::forward<decltype(field)>(field).value;
         }
-        return {};
-    };
-
-    while (data < end) {
-        uint8_t byte = *data;
-
-        if (byte & 0x80) {
-            auto index_result = decode_integer(data, end, 7);
-            if (!index_result) {
-                return std::unexpected(index_result.error());
-            }
-
-            const Http2HeaderField* field = get_field(*index_result);
-            if (!field) {
-                return std::unexpected(Http2ErrorCode::kCompressionError);
-            }
-            auto recorded = record_field(*field);
-            if (!recorded) {
-                return std::unexpected(recorded.error());
-            }
-        }
-        else if (byte & 0x40) {
-            auto index_result = decode_integer(data, end, 6);
-            if (!index_result) {
-                return std::unexpected(index_result.error());
-            }
-
-            std::string name;
-            if (*index_result > 0) {
-                const Http2HeaderField* field = get_field(*index_result);
-                if (!field) {
-                    return std::unexpected(Http2ErrorCode::kCompressionError);
-                }
-                name = field->name;
-            } else {
-                auto name_result = decode_string(data, end);
-                if (!name_result) {
-                    return std::unexpected(name_result.error());
-                }
-                name = std::move(*name_result);
-            }
-
-            auto value_result = decode_string(data, end);
-            if (!value_result) {
-                return std::unexpected(value_result.error());
-            }
-
-            Http2HeaderField field{std::move(name), std::move(*value_result)};
-            auto recorded = record_field(field);
-            if (!recorded) {
-                return std::unexpected(recorded.error());
-            }
-            m_dynamic_table.add(field);
-        }
-        else if (byte & 0x20) {
-            auto size_result = decode_integer(data, end, 5);
-            if (!size_result) {
-                return std::unexpected(size_result.error());
-            }
-
-            if (*size_result > m_max_table_size) {
-                return std::unexpected(Http2ErrorCode::kCompressionError);
-            }
-
-            m_dynamic_table.set_max_size(*size_result);
-        }
-        else {
-            auto index_result = decode_integer(data, end, 4);
-            if (!index_result) {
-                return std::unexpected(index_result.error());
-            }
-
-            std::string name;
-            if (*index_result > 0) {
-                const Http2HeaderField* field = get_field(*index_result);
-                if (!field) {
-                    return std::unexpected(Http2ErrorCode::kCompressionError);
-                }
-                name = field->name;
-            } else {
-                auto name_result = decode_string(data, end);
-                if (!name_result) {
-                    return std::unexpected(name_result.error());
-                }
-                name = std::move(*name_result);
-            }
-
-            auto value_result = decode_string(data, end);
-            if (!value_result) {
-                return std::unexpected(value_result.error());
-            }
-
-            Http2HeaderField field{std::move(name), std::move(*value_result)};
-            auto recorded = record_field(field);
-            if (!recorded) {
-                return std::unexpected(recorded.error());
-            }
-        }
+    });
+    if (!status) {
+        return std::unexpected(status.error());
     }
-
     return target;
 }
 
