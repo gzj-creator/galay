@@ -1,15 +1,20 @@
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <sys/socket.h>
 #include <sys/uio.h>
+#include <thread>
+#include <unistd.h>
 #include <vector>
 
 #include <galay/cpp/galay-http/protoc/http_request.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
 
 #define private public
 #include <galay/cpp/galay-ws/kernel/ws_conn.h>
@@ -274,6 +279,136 @@ void test_unaligned_mask_round_trip()
     check(std::string(unaligned, 19) == original, "masking twice should restore unaligned payload");
 }
 
+bool read_unmasked_frame(int fd, std::string& pending, WsFrame& frame)
+{
+    char buf[512];
+    while (true) {
+        if (!pending.empty()) {
+            iovec iov{pending.data(), pending.size()};
+            auto parsed = WsFrameParser::from_io_vec(&iov, 1, frame, false);
+            if (parsed.has_value()) {
+                pending.erase(0, parsed.value());
+                return true;
+            }
+            if (parsed.error().code() != kWsIncomplete) {
+                return false;
+            }
+        }
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            return false;
+        }
+        pending.append(buf, static_cast<size_t>(n));
+    }
+}
+
+void send_all_fd(int fd, const std::string& data)
+{
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, 0);
+        check(n > 0, "socketpair send failed");
+        sent += static_cast<size_t>(n);
+    }
+}
+
+void test_heartbeat_ping_pong_and_timeout()
+{
+    int fds[2]{-1, -1};
+    check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+
+    bool peer_ok = false;
+    std::thread peer_thread([&] {
+        std::string pending;
+        // Scenario A: peer sends Ping("hello-ping") + Text("after-ping"), expects server Pong("hello-ping").
+        send_all_fd(fds[1], encode_masked_frame(WsOpcode::Ping, "hello-ping"));
+        WsFrame pong_frame;
+        if (!read_unmasked_frame(fds[1], pending, pong_frame) ||
+            pong_frame.header.opcode != WsOpcode::Pong ||
+            pong_frame.payload != "hello-ping") {
+            return;
+        }
+        send_all_fd(fds[1], encode_masked_frame(WsOpcode::Text, "after-ping"));
+
+        // Scenario B: stay idle so server emits Ping("hb"), reply Pong("hb") + Text("kept-alive").
+        WsFrame ping1;
+        if (!read_unmasked_frame(fds[1], pending, ping1) ||
+            ping1.header.opcode != WsOpcode::Ping ||
+            ping1.payload != "hb") {
+            return;
+        }
+        send_all_fd(fds[1], encode_masked_frame(WsOpcode::Pong, "hb"));
+        send_all_fd(fds[1], encode_masked_frame(WsOpcode::Text, "kept-alive"));
+
+        // Scenario C: stay silent so server emits Ping("hb") and then Close(GoingAway) on pong timeout.
+        WsFrame ping2;
+        if (!read_unmasked_frame(fds[1], pending, ping2) ||
+            ping2.header.opcode != WsOpcode::Ping ||
+            ping2.payload != "hb") {
+            return;
+        }
+        WsFrame close_frame;
+        if (!read_unmasked_frame(fds[1], pending, close_frame) ||
+            close_frame.header.opcode != WsOpcode::Close) {
+            return;
+        }
+        peer_ok = true;
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    check(runtime.start().has_value(), "ws heartbeat runtime start failed");
+
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        AsyncTcpSocket sock(::GHandle{.fd = fds[0]});
+        if (!sock.option().handle_non_block()) {
+            (void)co_await sock.close();
+            co_return false;
+        }
+        WsConn conn(std::move(sock), true);
+        WsHeartbeatConfig hb;
+        hb.ping_interval = std::chrono::milliseconds(40);
+        hb.pong_timeout = std::chrono::milliseconds(60);
+        hb.auto_reply_pong = true;
+        hb.close_on_timeout = true;
+        hb.ping_payload = "hb";
+
+        std::string msg;
+        WsOpcode op = WsOpcode::Close;
+
+        auto r1 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+        if (!r1 || !*r1 || !**r1 || op != WsOpcode::Text || msg != "after-ping") {
+            (void)co_await conn.close();
+            co_return false;
+        }
+
+        auto r2 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+        if (!r2 || !*r2 || !**r2 || op != WsOpcode::Text || msg != "kept-alive") {
+            (void)co_await conn.close();
+            co_return false;
+        }
+
+        auto r3 = co_await conn.read_message_with_heartbeat(msg, op, hb);
+        const bool timed_out = r3.has_value() && !r3->has_value() && r3->error().code() == kWsTimeout;
+        (void)co_await conn.close();
+        co_return timed_out;
+    }());
+
+    bool server_ok = false;
+    if (join) {
+        auto joined = join->join();
+        server_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    peer_thread.join();
+    ::close(fds[1]);
+
+    check(server_ok, "server heartbeat Ping/Pong & timeout flow failed");
+    check(peer_ok, "peer did not observe expected Pong, Ping, and Close frames");
+}
+
 } // namespace
 
 int main()
@@ -284,6 +419,7 @@ int main()
     test_echo_zero_copy_honors_reader_limits();
     test_upgrade_key_must_decode_to16_bytes();
     test_unaligned_mask_round_trip();
+    test_heartbeat_ping_pong_and_timeout();
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";
     return 0;

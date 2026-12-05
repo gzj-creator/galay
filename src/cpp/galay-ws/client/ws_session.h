@@ -11,6 +11,7 @@
 #ifndef GALAY_WS_SESSION_H
 #define GALAY_WS_SESSION_H
 
+#include "../kernel/ws_conn.h"
 #include "../kernel/ws_reader.h"
 #include "../kernel/ws_writer.h"
 #include "../server/ws_upgrade.h"
@@ -843,6 +844,16 @@ public:
     // 便捷方法：接收消息
     auto get_message(std::string& message, WsOpcode& opcode) {
         return m_reader.get_message(message, opcode);
+    }
+
+    // 便捷方法：接收消息并自动处理 Ping/Pong 空闲心跳与超时断连
+    galay::kernel::Task<std::expected<bool, WsError>> read_message_with_heartbeat(
+        std::string& message,
+        WsOpcode& opcode,
+        const WsHeartbeatConfig& heartbeat)
+    {
+        return WsConnImpl<SocketType>::read_ws_message_with_heartbeat(
+            m_reader, m_writer, message, opcode, heartbeat);
     }
 
     // 便捷方法：接收帧

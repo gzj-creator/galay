@@ -620,11 +620,7 @@ public:
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
     void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_ws_error = WsError(kWsConnectionClosed, io_error.message());
-            return;
-        }
-        m_ws_error = WsError(kWsConnectionError, io_error.message());
+        m_ws_error = WsError(io_error);
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -925,11 +921,7 @@ public:
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
     void set_recv_error(const IOError& io_error) {
-        if (IOError::contains(io_error.code(), kDisconnectError)) {
-            m_ws_error = WsError(kWsConnectionClosed, io_error.message());
-            return;
-        }
-        m_ws_error = WsError(kWsConnectionError, io_error.message());
+        m_ws_error = WsError(io_error);
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED

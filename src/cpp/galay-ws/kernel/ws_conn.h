@@ -15,6 +15,7 @@
 #include "ws_writer.h"
 #include "../../galay-http/kernel/http_conn.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/core/task.h"
 #include "../../galay-utils/buffer/bytes.hpp"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
@@ -1298,6 +1299,108 @@ public:
      * @return 为服务端连接时返回 true，否则返回 false
      */
     bool is_server() const { return m_is_server; }
+
+    /**
+     * @brief 读取下一条应用消息，并自动处理 Ping/Pong 空闲心跳与超时断连
+     * @param message 输出消息内容
+     * @param opcode 输出消息操作码
+     * @param heartbeat 心跳与超时策略配置
+     * @param reader_setting 读取器配置
+     * @param writer_setting 写入器配置（会自动按 m_is_server 同步 mask 标志）
+     * @return 成功读取应用消息返回 true，心跳超时返回 kWsTimeout，其它失败返回对应 WsError
+     */
+    galay::kernel::Task<std::expected<bool, WsError>> read_message_with_heartbeat(
+        std::string& message,
+        WsOpcode& opcode,
+        const WsHeartbeatConfig& heartbeat,
+        const WsReaderSetting& reader_setting = WsReaderSetting(),
+        WsWriterSetting writer_setting = WsWriterSetting::by_server())
+    {
+        auto reader = get_reader(reader_setting);
+        auto writer = get_writer(writer_setting);
+        auto res = co_await read_ws_message_with_heartbeat(reader, writer, message, opcode, heartbeat);
+        if (!res) {
+            co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
+        }
+        co_return std::move(*res);
+    }
+
+    /**
+     * @brief 在已持有的 reader/writer 上执行带 Ping/Pong 心跳与超时断连的消息读取
+     */
+    static galay::kernel::Task<std::expected<bool, WsError>> read_ws_message_with_heartbeat(
+        WsReaderImpl<SocketType>& reader,
+        WsWriterImpl<SocketType>& writer,
+        std::string& message,
+        WsOpcode& opcode,
+        const WsHeartbeatConfig& config)
+    {
+        if (config.ping_payload.size() > 125) {
+            co_return std::unexpected(
+                WsError(kWsControlFrameTooLarge, "Heartbeat ping payload exceeds 125 bytes"));
+        }
+
+        const bool idle_ping_enabled = config.ping_interval > std::chrono::milliseconds::zero();
+        const auto pong_timeout = config.pong_timeout > std::chrono::milliseconds::zero()
+            ? config.pong_timeout
+            : config.ping_interval;
+
+        bool awaiting_pong = false;
+        while (true) {
+            std::expected<bool, WsError> read_res = false;
+            if (awaiting_pong) {
+                read_res = co_await reader.get_message(message, opcode).timeout(pong_timeout);
+            } else if (idle_ping_enabled) {
+                read_res = co_await reader.get_message(message, opcode).timeout(config.ping_interval);
+            } else {
+                read_res = co_await reader.get_message(message, opcode);
+            }
+
+            if (!read_res) {
+                if (read_res.error().code() == kWsTimeout) {
+                    if (awaiting_pong) {
+                        if (config.close_on_timeout) {
+                            auto close_res = co_await writer.send_close(
+                                WsCloseCode::GoingAway, "heartbeat timeout");
+                            (void)close_res; // 心跳超时主动通知对端关闭，忽略发送错误以保留超时语义
+                        }
+                        co_return std::unexpected(
+                            WsError(kWsTimeout, "WebSocket heartbeat pong timeout"));
+                    }
+                    auto ping_res = co_await writer.send_ping(config.ping_payload);
+                    if (!ping_res) {
+                        co_return std::unexpected(std::move(ping_res.error()));
+                    }
+                    awaiting_pong = true;
+                    continue;
+                }
+                co_return std::unexpected(std::move(read_res.error()));
+            }
+
+            if (!read_res.value()) {
+                continue;
+            }
+
+            if (opcode == WsOpcode::Ping) {
+                awaiting_pong = false;
+                if (config.auto_reply_pong) {
+                    auto pong_res = co_await writer.send_pong(message);
+                    if (!pong_res) {
+                        co_return std::unexpected(std::move(pong_res.error()));
+                    }
+                    continue;
+                }
+                co_return true;
+            }
+
+            if (opcode == WsOpcode::Pong) {
+                awaiting_pong = false;
+                continue;
+            }
+
+            co_return true;
+        }
+    }
 
     // 允许WsServerImpl访问私有成员
     template<typename S>

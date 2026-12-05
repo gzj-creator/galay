@@ -44,6 +44,7 @@ enum WsErrorCode
     kWsConnectionError,          ///< 连接错误
     kWsSendError,                ///< 发送错误
     kWsUpgradeFailed,            ///< 升级失败
+    kWsTimeout,                  ///< 操作超时
     kWsUnknownError              ///< 未知错误
 };
 
@@ -75,7 +76,9 @@ public:
         , m_code(kWsConnectionError)
     {
         const uint64_t code = io_error.code();
-        if (galay::kernel::IOError::contains(code, galay::kernel::kDisconnectError)) {
+        if (galay::kernel::IOError::contains(code, galay::kernel::kTimeout)) {
+            m_code = kWsTimeout;
+        } else if (galay::kernel::IOError::contains(code, galay::kernel::kDisconnectError)) {
             m_code = kWsConnectionClosed;
         } else if (galay::kernel::IOError::contains(code, galay::kernel::kSendFailed) ||
                    galay::kernel::IOError::contains(code, galay::kernel::kWriteFailed)) {
@@ -93,7 +96,9 @@ public:
         : m_extra_msg(ssl_error.message())
         , m_code(kWsConnectionError)
     {
-        if (ssl_error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
+        if (ssl_error.code() == galay::ssl::SslErrorCode::kTimeout) {
+            m_code = kWsTimeout;
+        } else if (ssl_error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
             m_extra_msg = "Connection closed by peer";
             m_code = kWsConnectionClosed;
         }
@@ -190,6 +195,8 @@ private:
                 return "Send error";
             case kWsUpgradeFailed:
                 return "WebSocket upgrade failed";
+            case kWsTimeout:
+                return "Operation timed out";
             case kWsUnknownError:
                 return "Unknown error";
             default:
