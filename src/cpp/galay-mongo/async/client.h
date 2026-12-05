@@ -192,6 +192,18 @@ using MongoCommandAwaitable = Task<std::expected<MongoReply, MongoError>>;      
 using MongoPipelineAwaitable = Task<std::expected<std::vector<MongoPipelineResponse>, MongoError>>;    ///< pipeline 批量命令的协程返回类型
 
 /**
+ * @brief 异步 find 查询选项
+ */
+struct MongoFindOptions
+{
+    MongoDocument projection;               ///< 字段投影文档（空表示返回全部字段）
+    MongoDocument sort;                     ///< 排序文档（空表示默认顺序）
+    std::optional<int64_t> limit;           ///< 最大返回文档数
+    std::optional<int64_t> skip;            ///< 跳过文档数
+    std::optional<int32_t> batch_size;      ///< 单批次返回文档数
+};
+
+/**
  * @brief 异步 MongoDB 客户端
  * @details 基于 C++20 协程和 galay-kernel I/O 调度器的非阻塞 MongoDB 客户端。
  * 支持：
@@ -266,6 +278,132 @@ public:
      * @return 响应文档或错误
      */
     MongoCommandAwaitable ping(std::string database = "admin");
+
+    /**
+     * @brief 异步查询单条文档（limit=1）
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 查询过滤条件
+     * @param projection 可选字段投影
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable find_one(std::string database,
+                                   std::string collection,
+                                   MongoDocument filter = {},
+                                   MongoDocument projection = {});
+
+    /**
+     * @brief 异步查询多条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 查询过滤条件
+     * @param options 投影、排序、分页与批大小选项
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable find(std::string database,
+                               std::string collection,
+                               MongoDocument filter = {},
+                               MongoFindOptions options = {});
+
+    /**
+     * @brief 异步插入单条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param document 待插入文档
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable insert_one(std::string database,
+                                     std::string collection,
+                                     MongoDocument document);
+
+    /**
+     * @brief 异步批量插入多条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param documents 待插入文档集合（不能为空）
+     * @param ordered 是否按顺序执行，默认 true
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable insert_many(std::string database,
+                                      std::string collection,
+                                      std::vector<MongoDocument> documents,
+                                      bool ordered = true);
+
+    /**
+     * @brief 异步更新单条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 匹配条件
+     * @param update 更新操作符文档（如 $set）
+     * @param upsert 未命中时是否插入，默认 false
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable update_one(std::string database,
+                                     std::string collection,
+                                     MongoDocument filter,
+                                     MongoDocument update,
+                                     bool upsert = false);
+
+    /**
+     * @brief 异步更新多条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 匹配条件
+     * @param update 更新操作符文档（如 $set）
+     * @param upsert 未命中时是否插入，默认 false
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable update_many(std::string database,
+                                      std::string collection,
+                                      MongoDocument filter,
+                                      MongoDocument update,
+                                      bool upsert = false);
+
+    /**
+     * @brief 异步删除单条文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 匹配条件
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable delete_one(std::string database,
+                                     std::string collection,
+                                     MongoDocument filter);
+
+    /**
+     * @brief 异步删除多条匹配文档
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param filter 匹配条件
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable delete_many(std::string database,
+                                      std::string collection,
+                                      MongoDocument filter);
+
+    /**
+     * @brief 异步从服务端游标拉取下一批文档（getMore）
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param cursor_id 服务端返回的非零游标 ID
+     * @param batch_size 可选单批次最大文档数
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable get_more(std::string database,
+                                   std::string collection,
+                                   int64_t cursor_id,
+                                   std::optional<int32_t> batch_size = std::nullopt);
+
+    /**
+     * @brief 异步关闭服务端游标（killCursors）
+     * @param database 目标数据库
+     * @param collection 集合名
+     * @param cursor_ids 待关闭的游标 ID 列表（不能为空）
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable kill_cursors(std::string database,
+                                       std::string collection,
+                                       std::vector<int64_t> cursor_ids);
 
     /**
      * @brief 批量执行多条命令（pipeline 模式）

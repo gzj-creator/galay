@@ -1341,6 +1341,244 @@ MongoCommandAwaitable AsyncMongoClient::ping(std::string database)
     return command(std::move(database), std::move(ping_doc));
 }
 
+namespace
+{
+
+MongoCommandAwaitable immediate_command_error(MongoError error)
+{
+    co_return std::unexpected(std::move(error));
+}
+
+MongoDocument build_update_command(std::string collection,
+                                   MongoDocument filter,
+                                   MongoDocument update,
+                                   bool multi,
+                                   bool upsert)
+{
+    MongoDocument update_item;
+    update_item.append("q", std::move(filter));
+    update_item.append("u", std::move(update));
+    update_item.append("multi", multi);
+    update_item.append("upsert", upsert);
+
+    MongoArray updates;
+    updates.append(std::move(update_item));
+
+    MongoDocument cmd;
+    cmd.append("update", std::move(collection));
+    cmd.append("updates", std::move(updates));
+    cmd.append("ordered", true);
+    return cmd;
+}
+
+MongoDocument build_delete_command(std::string collection,
+                                   MongoDocument filter,
+                                   int32_t limit)
+{
+    MongoDocument delete_item;
+    delete_item.append("q", std::move(filter));
+    delete_item.append("limit", limit);
+
+    MongoArray deletes;
+    deletes.append(std::move(delete_item));
+
+    MongoDocument cmd;
+    cmd.append("delete", std::move(collection));
+    cmd.append("deletes", std::move(deletes));
+    cmd.append("ordered", true);
+    return cmd;
+}
+
+} // namespace
+
+MongoCommandAwaitable AsyncMongoClient::find_one(std::string database,
+                                                 std::string collection,
+                                                 MongoDocument filter,
+                                                 MongoDocument projection)
+{
+    MongoFindOptions options;
+    options.projection = std::move(projection);
+    options.limit = int64_t(1);
+    return find(std::move(database), std::move(collection), std::move(filter), std::move(options));
+}
+
+MongoCommandAwaitable AsyncMongoClient::find(std::string database,
+                                             std::string collection,
+                                             MongoDocument filter,
+                                             MongoFindOptions options)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    MongoDocument cmd;
+    cmd.append("find", std::move(collection));
+    cmd.append("filter", std::move(filter));
+    if (!options.projection.empty()) {
+        cmd.append("projection", std::move(options.projection));
+    }
+    if (!options.sort.empty()) {
+        cmd.append("sort", std::move(options.sort));
+    }
+    if (options.limit.has_value()) {
+        cmd.append("limit", *options.limit);
+    }
+    if (options.skip.has_value()) {
+        cmd.append("skip", *options.skip);
+    }
+    if (options.batch_size.has_value()) {
+        cmd.append("batchSize", *options.batch_size);
+    }
+    return command(std::move(database), std::move(cmd));
+}
+
+MongoCommandAwaitable AsyncMongoClient::insert_one(std::string database,
+                                                   std::string collection,
+                                                   MongoDocument document)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    MongoArray documents;
+    documents.append(std::move(document));
+
+    MongoDocument cmd;
+    cmd.append("insert", std::move(collection));
+    cmd.append("documents", std::move(documents));
+    cmd.append("ordered", true);
+    return command(std::move(database), std::move(cmd));
+}
+
+MongoCommandAwaitable AsyncMongoClient::insert_many(std::string database,
+                                                    std::string collection,
+                                                    std::vector<MongoDocument> documents,
+                                                    bool ordered)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    if (documents.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "insert_many requires at least one document"));
+    }
+    MongoArray array;
+    for (auto& doc : documents) {
+        array.append(std::move(doc));
+    }
+
+    MongoDocument cmd;
+    cmd.append("insert", std::move(collection));
+    cmd.append("documents", std::move(array));
+    cmd.append("ordered", ordered);
+    return command(std::move(database), std::move(cmd));
+}
+
+MongoCommandAwaitable AsyncMongoClient::update_one(std::string database,
+                                                   std::string collection,
+                                                   MongoDocument filter,
+                                                   MongoDocument update,
+                                                   bool upsert)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    return command(std::move(database),
+                   build_update_command(std::move(collection),
+                                        std::move(filter),
+                                        std::move(update),
+                                        false,
+                                        upsert));
+}
+
+MongoCommandAwaitable AsyncMongoClient::update_many(std::string database,
+                                                    std::string collection,
+                                                    MongoDocument filter,
+                                                    MongoDocument update,
+                                                    bool upsert)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    return command(std::move(database),
+                   build_update_command(std::move(collection),
+                                        std::move(filter),
+                                        std::move(update),
+                                        true,
+                                        upsert));
+}
+
+MongoCommandAwaitable AsyncMongoClient::delete_one(std::string database,
+                                                   std::string collection,
+                                                   MongoDocument filter)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    return command(std::move(database),
+                   build_delete_command(std::move(collection), std::move(filter), int32_t(1)));
+}
+
+MongoCommandAwaitable AsyncMongoClient::delete_many(std::string database,
+                                                    std::string collection,
+                                                    MongoDocument filter)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    return command(std::move(database),
+                   build_delete_command(std::move(collection), std::move(filter), int32_t(0)));
+}
+
+MongoCommandAwaitable AsyncMongoClient::get_more(std::string database,
+                                                 std::string collection,
+                                                 int64_t cursor_id,
+                                                 std::optional<int32_t> batch_size)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    if (cursor_id <= 0) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "get_more requires a positive cursor id"));
+    }
+    MongoDocument cmd;
+    cmd.append("getMore", cursor_id);
+    cmd.append("collection", std::move(collection));
+    if (batch_size.has_value()) {
+        cmd.append("batchSize", *batch_size);
+    }
+    return command(std::move(database), std::move(cmd));
+}
+
+MongoCommandAwaitable AsyncMongoClient::kill_cursors(std::string database,
+                                                     std::string collection,
+                                                     std::vector<int64_t> cursor_ids)
+{
+    if (collection.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "collection name must not be empty"));
+    }
+    if (cursor_ids.empty()) {
+        return immediate_command_error(MongoError(MongoErrorType::kInvalidParam,
+                                                  "kill_cursors requires at least one cursor id"));
+    }
+    MongoArray cursors;
+    for (int64_t id : cursor_ids) {
+        cursors.append(id);
+    }
+    MongoDocument cmd;
+    cmd.append("killCursors", std::move(collection));
+    cmd.append("cursors", std::move(cursors));
+    return command(std::move(database), std::move(cmd));
+}
+
 MongoPipelineAwaitable AsyncMongoClient::pipeline(std::string database,
                                                   std::span<const MongoDocument> commands)
 {
