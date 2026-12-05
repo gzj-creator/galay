@@ -490,4 +490,43 @@ void SslContext::disable_session_tickets()
     }
 }
 
+void SslContext::enable_session_tickets(size_t num_tickets)
+{
+    if (m_ctx) {
+        SSL_CTX_clear_options(m_ctx, SSL_OP_NO_TICKET);
+        (void)SSL_CTX_set_num_tickets(m_ctx, num_tickets);
+    }
+}
+
+std::expected<void, SslError> SslContext::enable_ktls(bool enable_tx_zerocopy_sendfile)
+{
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
+    }
+#ifdef SSL_OP_ENABLE_KTLS
+    uint64_t opts = SSL_OP_ENABLE_KTLS;
+#ifdef SSL_OP_ENABLE_KTLS_TX_ZEROCOPY_SENDFILE
+    if (enable_tx_zerocopy_sendfile) {
+        opts |= SSL_OP_ENABLE_KTLS_TX_ZEROCOPY_SENDFILE;
+    }
+#else
+    (void)enable_tx_zerocopy_sendfile;
+#endif
+    (void)SSL_CTX_set_options(m_ctx, opts);
+    return {};
+#else
+    (void)enable_tx_zerocopy_sendfile;
+    return std::unexpected(SslError(SslErrorCode::kUnknown));
+#endif
+}
+
+bool SslContext::is_ktls_enabled() const noexcept
+{
+#ifdef SSL_OP_ENABLE_KTLS
+    return m_ctx != nullptr && ((SSL_CTX_get_options(m_ctx) & SSL_OP_ENABLE_KTLS) != 0);
+#else
+    return false;
+#endif
+}
+
 } // namespace galay::ssl

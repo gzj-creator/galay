@@ -370,4 +370,30 @@ bool SslEngine::is_session_reused() const
     return SSL_session_reused(m_ssl) == 1;
 }
 
+bool SslEngine::is_ktls_send_enabled() const noexcept
+{
+#ifdef BIO_get_ktls_send
+    if (!m_ssl) {
+        return false;
+    }
+    BIO* wbio = SSL_get_wbio(m_ssl);
+    return wbio != nullptr && BIO_get_ktls_send(wbio) != 0;
+#else
+    return false;
+#endif
+}
+
+bool SslEngine::is_ktls_recv_enabled() const noexcept
+{
+#ifdef BIO_get_ktls_recv
+    if (!m_ssl) {
+        return false;
+    }
+    BIO* rbio = SSL_get_rbio(m_ssl);
+    return rbio != nullptr && BIO_get_ktls_recv(rbio) != 0;
+#else
+    return false;
+#endif
+}
+
 } // namespace galay::ssl

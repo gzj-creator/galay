@@ -234,6 +234,18 @@ public:
      */
     bool is_session_reused() const;
 
+    /**
+     * @brief 查询写方向 BIO 是否已激活内核态 kTLS 卸载
+     * @return 写方向 kTLS 已激活返回 true
+     */
+    bool is_ktls_send_enabled() const noexcept;
+
+    /**
+     * @brief 查询读方向 BIO 是否已激活内核态 kTLS 卸载
+     * @return 读方向 kTLS 已激活返回 true
+     */
+    bool is_ktls_recv_enabled() const noexcept;
+
 private:
     SSL* m_ssl;                         ///< OpenSSL SSL 对象
     SslContext* m_ctx;                  ///< SSL 上下文（不拥有）

@@ -256,6 +256,27 @@ public:
     void disable_session_tickets();
 
     /**
+     * @brief 显式启用 TLS session ticket 并设置服务端每连接签发数量
+     * @param num_tickets TLS 1.3 每次完整握手签发的 ticket 数量（默认 2）
+     * @return 无返回值
+     */
+    void enable_session_tickets(size_t num_tickets = 2);
+
+    /**
+     * @brief 尝试启用 OpenSSL Kernel TLS (kTLS) 卸载选项
+     * @param enable_tx_zerocopy_sendfile 是否同时启用 kTLS TX 零拷贝 sendfile 标志
+     * @return OpenSSL 支持 kTLS 且上下文有效时返回 void，否则返回 SslError
+     * @note 实际内核态卸载需配合 socket BIO 及已加载 Linux tls 内核模块；Memory BIO 模式下保持用户态回退。
+     */
+    std::expected<void, SslError> enable_ktls(bool enable_tx_zerocopy_sendfile = true);
+
+    /**
+     * @brief 查询上下文是否已配置 kTLS 选项
+     * @return 已配置 SSL_OP_ENABLE_KTLS 时返回 true
+     */
+    bool is_ktls_enabled() const noexcept;
+
+    /**
      * @brief 获取创建时的错误
      * @return const SslError& 只读引用
      */

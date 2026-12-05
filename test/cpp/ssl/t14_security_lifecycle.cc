@@ -152,6 +152,34 @@ void rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1()
     assert(decrypts_with_oaep(key.get(), *encrypted, EVP_sha1(), "galay-rsa-oaep-sha1"));
 }
 
+void ktls_and_session_tickets_controls_work()
+{
+    galay::ssl::SslContext serverCtx(galay::ssl::SslMethod::TLS_Server);
+    assert(serverCtx.is_valid());
+    assert(!serverCtx.is_ktls_enabled());
+    assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) != 0);
+    assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 0);
+
+    serverCtx.enable_session_tickets(2);
+    assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) == 0);
+    assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 2);
+
+    serverCtx.disable_session_tickets();
+    assert((SSL_CTX_get_options(serverCtx.native()) & SSL_OP_NO_TICKET) != 0);
+    assert(SSL_CTX_get_num_tickets(serverCtx.native()) == 0);
+
+#ifdef SSL_OP_ENABLE_KTLS
+    auto ktlsRes = serverCtx.enable_ktls(true);
+    assert(ktlsRes.has_value());
+    assert(serverCtx.is_ktls_enabled());
+#endif
+
+    galay::ssl::SslEngine engine(&serverCtx);
+    assert(engine.init_memory_bio().has_value());
+    assert(!engine.is_ktls_send_enabled());
+    assert(!engine.is_ktls_recv_enabled());
+}
+
 } // namespace
 
 int main()
@@ -161,6 +189,7 @@ int main()
     memory_bio_initialization_is_idempotent();
     rsa_oaep_uses_sha256_for_oaep_and_mgf1();
     rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1();
+    ktls_and_session_tickets_controls_work();
     std::cout << "T14-SslSecurityLifecycle PASS\n";
     return 0;
 }

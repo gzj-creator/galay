@@ -307,6 +307,18 @@ public:
      */
     bool is_session_reused() const { return m_engine.is_session_reused(); }
 
+    /**
+     * @brief 查询写方向是否已激活内核态 kTLS 卸载
+     * @return 已激活返回 true
+     */
+    bool is_ktls_send_enabled() const noexcept { return m_engine.is_ktls_send_enabled(); }
+
+    /**
+     * @brief 查询读方向是否已激活内核态 kTLS 卸载
+     * @return 已激活返回 true
+     */
+    bool is_ktls_recv_enabled() const noexcept { return m_engine.is_ktls_recv_enabled(); }
+
 private:
     /**
      * @brief 初始化 SSL 引擎
