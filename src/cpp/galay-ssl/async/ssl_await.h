@@ -775,6 +775,7 @@ private:
     struct ShutdownState {
         std::expected<void, SslError> result{};          ///< 关闭结果
         bool result_set = false;                         ///< 结果是否已设置
+        bool flush_success = false;                      ///< 是否已成功刷新对端关闭响应
         bool wait_read_after_write = false;              ///< 写入后是否等待读取
         bool read_pending = false;                       ///< 是否有待处理的读取
     } m_shutdown;
@@ -970,7 +971,7 @@ public:
 #else
     SequenceProgress prepare_for_submit(GHandle handle) override
     {
-        for (size_t i = 0; i < kInlineTransitionCap; ++i) {
+        for (size_t zero_progress_steps = 0; zero_progress_steps < kInlineTransitionCap;) {
             const SequenceProgress progress = pump();
             if (progress == SequenceProgress::kCompleted) {
                 return progress;
@@ -983,8 +984,10 @@ public:
                     return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(m_driver.recv_context().m_result);
+                const bool advanced = io_result.has_value() && io_result.value() > 0;
                 clear_active_task();
                 m_driver.on_read(std::move(io_result));
+                zero_progress_steps = advanced ? 0 : (zero_progress_steps + 1);
                 continue;
             }
             if (m_active_kind == ActiveKind::kWrite) {
@@ -992,8 +995,10 @@ public:
                     return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(m_driver.send_context().m_result);
+                const bool advanced = io_result.has_value() && io_result.value() > 0;
                 clear_active_task();
                 m_driver.on_write(std::move(io_result));
+                zero_progress_steps = advanced ? 0 : (zero_progress_steps + 1);
                 continue;
             }
             set_failure(SslError(SslErrorCode::kUnknown));
@@ -1090,18 +1095,25 @@ private:
         m_active_kind = ActiveKind::kNone;
     }
 
-    void deliver_driver_result()
+    bool deliver_driver_result()
     {
+        bool advanced_bytes = false;
         switch (m_running_signal) {
         case SslMachineSignal::kHandshake:
             m_machine.on_handshake(m_driver.take_handshake_result());
             break;
-        case SslMachineSignal::kRecv:
-            m_machine.on_recv(m_driver.take_recv_result());
+        case SslMachineSignal::kRecv: {
+            auto res = m_driver.take_recv_result();
+            advanced_bytes = res.has_value() && *res > 0;
+            m_machine.on_recv(std::move(res));
             break;
-        case SslMachineSignal::kSend:
-            m_machine.on_send(m_driver.take_send_result());
+        }
+        case SslMachineSignal::kSend: {
+            auto res = m_driver.take_send_result();
+            advanced_bytes = res.has_value() && *res > 0;
+            m_machine.on_send(std::move(res));
             break;
+        }
         case SslMachineSignal::kShutdown:
             m_machine.on_shutdown(m_driver.take_shutdown_result());
             break;
@@ -1110,6 +1122,7 @@ private:
             break;
         }
         m_running_signal = SslMachineSignal::kContinue;
+        return advanced_bytes;
     }
 
     SequenceProgress start_action(SslMachineAction<result_type> action)
@@ -1159,7 +1172,7 @@ private:
 
     SequenceProgress pump()
     {
-        for (size_t i = 0; i < kInlineTransitionCap; ++i) {
+        for (size_t zero_progress_steps = 0; zero_progress_steps < kInlineTransitionCap;) {
             if (m_result_set) {
                 return SequenceProgress::kCompleted;
             }
@@ -1170,7 +1183,8 @@ private:
             if (m_running_signal != SslMachineSignal::kContinue) {
                 const auto wait = m_driver.poll();
                 if (m_driver.completed()) {
-                    deliver_driver_result();
+                    const bool advanced = deliver_driver_result();
+                    zero_progress_steps = advanced ? 0 : (zero_progress_steps + 1);
                     continue;
                 }
                 if (wait.kind == SslOperationDriver::WaitKind::kRead) {
@@ -1190,7 +1204,7 @@ private:
             if (progress == SequenceProgress::kCompleted) {
                 return progress;
             }
-            continue;
+            ++zero_progress_steps;
         }
 
         set_failure(SslError(SslErrorCode::kUnknown));

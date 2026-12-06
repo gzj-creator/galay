@@ -1,5 +1,6 @@
 #include "ssl_engine.h"
 #include "../common/ssl_log.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <limits>
 #include <openssl/x509v3.h>
@@ -273,8 +274,10 @@ SslIOResult SslEngine::read(char* buffer, size_t length, size_t& bytesRead)
     }
 
     bytesRead = 0;
+    const int clamped_len = static_cast<int>(
+        std::min(length, static_cast<size_t>(std::numeric_limits<int>::max())));
     clear_open_ssl_error_queue_if_needed();
-    int ret = SSL_read(m_ssl, buffer, static_cast<int>(length));
+    int ret = SSL_read(m_ssl, buffer, clamped_len);
 
     if (ret > 0) {
         bytesRead = static_cast<size_t>(ret);
@@ -303,8 +306,10 @@ SslIOResult SslEngine::write(const char* buffer, size_t length, size_t& bytesWri
     }
 
     bytesWritten = 0;
+    const int clamped_len = static_cast<int>(
+        std::min(length, static_cast<size_t>(std::numeric_limits<int>::max())));
     clear_open_ssl_error_queue_if_needed();
-    int ret = SSL_write(m_ssl, buffer, static_cast<int>(length));
+    int ret = SSL_write(m_ssl, buffer, clamped_len);
 
     if (ret > 0) {
         bytesWritten = static_cast<size_t>(ret);

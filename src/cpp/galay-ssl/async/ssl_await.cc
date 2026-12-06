@@ -186,6 +186,7 @@ void SslOperationDriver::set_shutdown_success()
 {
     m_shutdown.result = {};
     m_shutdown.result_set = true;
+    m_shutdown.flush_success = false;
     m_shutdown.wait_read_after_write = false;
     m_shutdown.read_pending = false;
     reset_contexts();
@@ -537,6 +538,15 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_recv()
         }
         return {&m_send_context, WaitKind::kWrite};
     case RecvPollAction::kNeedRecv:
+        {
+            const size_t pending = m_socket->m_engine.pending_encrypted_output();
+            if (pending > 0) {
+                if (!prepare_recv_send_chunk(pending)) {
+                    return {};
+                }
+                return {&m_send_context, WaitKind::kWrite};
+            }
+        }
         if (!prepare_read_buffer(m_socket->m_cipher_buffer)) {
             set_recv_failure(SslError(SslErrorCode::kReadFailed));
             return {};
@@ -591,6 +601,17 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_shutdown()
     switch (ret) {
     case SslIOResult::Success:
     case SslIOResult::ZeroReturn:
+        {
+            const size_t pending = m_socket->m_engine.pending_encrypted_output();
+            if (pending > 0) {
+                if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kShutdownFailed)) {
+                    set_shutdown_success();
+                    return {};
+                }
+                m_shutdown.flush_success = true;
+                return {&m_send_context, WaitKind::kWrite};
+            }
+        }
         set_shutdown_success();
         return {};
     case SslIOResult::WantWrite:
@@ -840,6 +861,11 @@ void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result
         if (!prepare_write_from_pending(m_socket->m_cipher_buffer, pending, SslErrorCode::kShutdownFailed)) {
             set_shutdown_success();
         }
+        return;
+    }
+
+    if (m_shutdown.flush_success) {
+        set_shutdown_success();
         return;
     }
 

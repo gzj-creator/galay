@@ -3,23 +3,31 @@
  * @brief 锁定 OpenSSL 初始化、hostname 校验、RSA OAEP 和 BIO 生命周期边界。
  */
 
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-ssl/async/ssl_socket.h>
 #include <galay/cpp/galay-ssl/crypto/rsa.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_context.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_engine.h>
 
+#include <netinet/in.h>
 #include <openssl/bio.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
+#include <atomic>
 #include <cassert>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -190,6 +198,254 @@ void ktls_and_session_tickets_controls_work()
            "api.example.com");
 }
 
+bool pump_bio_bytes(galay::ssl::SslEngine& from, galay::ssl::SslEngine& to)
+{
+    std::vector<char> scratch(16384);
+    bool moved = false;
+    while (from.pending_encrypted_output() > 0) {
+        auto out = from.extract_encrypted_output(scratch.data(), scratch.size());
+        assert(out.has_value() && *out > 0);
+        auto in = to.feed_encrypted_input(scratch.data(), *out);
+        assert(in.has_value() && *in == *out);
+        moved = true;
+    }
+    return moved;
+}
+
+void complete_in_memory_handshake(galay::ssl::SslEngine& client, galay::ssl::SslEngine& server)
+{
+    for (int step = 0; step < 32; ++step) {
+        const auto c_res = client.is_handshake_completed()
+            ? galay::ssl::SslIOResult::Success
+            : client.do_handshake();
+        const bool c_moved = pump_bio_bytes(client, server);
+        const auto s_res = server.is_handshake_completed()
+            ? galay::ssl::SslIOResult::Success
+            : server.do_handshake();
+        const bool s_moved = pump_bio_bytes(server, client);
+        if (c_res == galay::ssl::SslIOResult::Success &&
+            s_res == galay::ssl::SslIOResult::Success &&
+            !c_moved && !s_moved) {
+            return;
+        }
+    }
+    assert(false && "in-memory TLS handshake did not converge");
+}
+
+void engine_read_write_clamp_oversized_length()
+{
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    galay::ssl::SslContext cli_ctx(galay::ssl::SslMethod::TLS_Client);
+    assert(srv_ctx.is_valid() && cli_ctx.is_valid());
+    assert(srv_ctx.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    cli_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    galay::ssl::SslEngine srv(&srv_ctx);
+    galay::ssl::SslEngine cli(&cli_ctx);
+    assert(srv.init_memory_bio().has_value());
+    assert(cli.init_memory_bio().has_value());
+    srv.set_accept_state();
+    cli.set_connect_state();
+    complete_in_memory_handshake(cli, srv);
+
+    const size_t oversized = static_cast<size_t>(std::numeric_limits<int>::max()) + 1024U;
+    char plain_buf[64]{};
+    size_t bytes_read = 99;
+    // Empty rbio with length > INT_MAX must clamp to INT_MAX and return WantRead, not Error.
+    assert(srv.read(plain_buf, oversized, bytes_read) == galay::ssl::SslIOResult::WantRead);
+    assert(bytes_read == 0);
+
+    size_t bytes_written = 0;
+    assert(cli.write("clamp", 5, bytes_written) == galay::ssl::SslIOResult::Success);
+    assert(bytes_written == 5);
+    assert(pump_bio_bytes(cli, srv));
+
+    assert(srv.read(plain_buf, oversized, bytes_read) == galay::ssl::SslIOResult::Success);
+    assert(bytes_read == 5);
+    assert(std::string_view(plain_buf, bytes_read) == "clamp");
+}
+
+void poll_recv_flushes_pending_wbio_before_read()
+{
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    galay::ssl::SslContext cli_ctx(galay::ssl::SslMethod::TLS_Client);
+    assert(srv_ctx.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    cli_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    galay::ssl::SslSocket cli_sock(&cli_ctx);
+    assert(cli_sock.is_valid());
+    galay::ssl::SslOperationDriver driver(&cli_sock);
+    driver.start_handshake();
+
+    galay::ssl::SslEngine srv(&srv_ctx);
+    assert(srv.init_memory_bio().has_value());
+    srv.set_accept_state();
+    complete_in_memory_handshake(*cli_sock.engine(), srv);
+
+    // Queue pending encrypted output in wbio while rbio is empty, simulating a post-handshake
+    // protocol record (e.g. TLS 1.3 KeyUpdate response) generated before SSL_read returns WantRead.
+    assert(SSL_key_update(cli_sock.engine()->native(), SSL_KEY_UPDATE_NOT_REQUESTED) == 1);
+    assert(cli_sock.engine()->do_handshake() == galay::ssl::SslIOResult::Success ||
+           cli_sock.engine()->pending_encrypted_output() > 0);
+    if (cli_sock.engine()->pending_encrypted_output() == 0) {
+        assert(BIO_write(SSL_get_wbio(cli_sock.engine()->native()), "pending", 7) == 7);
+    }
+    assert(cli_sock.engine()->pending_encrypted_output() > 0);
+
+    char recv_buf[32]{};
+    driver.start_recv(recv_buf, sizeof(recv_buf));
+    const auto action = driver.poll();
+    assert(action.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+    assert(driver.send_context().m_length > 0);
+
+    const int raw_fd = cli_sock.handle().fd;
+    if (raw_fd >= 0) {
+        assert(::close(raw_fd) == 0);
+    }
+}
+
+void large_payload_loopback_succeeds()
+{
+    static constexpr size_t kLargeSendBytes = 5 * 1024 * 1024; // > 4MB (80 x 64KB chunks > 64)
+    static constexpr size_t kLargeEchoBytes = 2 * 1024 * 1024; // > 1MB (128 x 16KB chunks > 64)
+
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    galay::ssl::SslContext cli_ctx(galay::ssl::SslMethod::TLS_Client);
+    assert(srv_ctx.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    cli_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(2)
+        .parallel_scheduler_count(0)
+        .build();
+    assert(rt.start().has_value());
+
+    galay::ssl::SslSocket listener(&srv_ctx);
+    assert(listener.is_valid());
+    assert(listener.option().handle_reuse_addr().has_value());
+    assert(listener.option().handle_non_block().has_value());
+    assert(listener.bind(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", 0)).has_value());
+    assert(listener.listen(16).has_value());
+
+    sockaddr_in bound{};
+    socklen_t bound_len = sizeof(bound);
+    assert(::getsockname(listener.handle().fd, reinterpret_cast<sockaddr*>(&bound), &bound_len) == 0);
+    const uint16_t port = ntohs(bound.sin_port);
+    assert(port != 0);
+
+    std::atomic<bool> server_ok{false};
+    auto server_join = rt.spawn_io([](galay::ssl::SslSocket accept_sock,
+                                      galay::ssl::SslContext* ctx_ptr,
+                                      std::atomic<bool>* ok_out) -> galay::kernel::Task<void> {
+        galay::kernel::Host client_host;
+        auto acc = co_await accept_sock.accept(&client_host);
+        if (!acc.has_value()) {
+            auto l_cl = co_await accept_sock.close();
+            assert(l_cl.has_value());
+            co_return;
+        }
+        galay::ssl::SslSocket conn(ctx_ptr, *acc);
+        if (!conn.option().handle_non_block().has_value() || !(co_await conn.handshake()).has_value()) {
+            auto c_cl = co_await conn.close();
+            auto l_cl = co_await accept_sock.close();
+            assert(c_cl.has_value() && l_cl.has_value());
+            co_return;
+        }
+
+        std::vector<char> received(kLargeSendBytes, '\0');
+        size_t offset = 0;
+        while (offset < received.size()) {
+            auto r = co_await conn.recv(received.data() + offset, received.size() - offset);
+            if (!r.has_value() || *r == 0) {
+                break;
+            }
+            offset += *r;
+        }
+
+        bool pattern_matches = (offset == kLargeSendBytes);
+        for (size_t i = 0; pattern_matches && i < received.size(); ++i) {
+            if (received[i] != static_cast<char>((i * 131U + 17U) & 0x7fU)) {
+                pattern_matches = false;
+            }
+        }
+
+        bool echo_sent = false;
+        if (pattern_matches) {
+            auto s = co_await conn.send(received.data(), kLargeEchoBytes);
+            echo_sent = s.has_value() && *s == kLargeEchoBytes;
+        }
+
+        auto sd = co_await conn.shutdown();
+        auto c_cl = co_await conn.close();
+        auto l_cl = co_await accept_sock.close();
+        if (sd.has_value() && c_cl.has_value() && l_cl.has_value() && echo_sent) {
+            ok_out->store(true, std::memory_order_release);
+        }
+        co_return;
+    }(std::move(listener), &srv_ctx, &server_ok));
+    assert(server_join.has_value());
+
+    auto client_ok = rt.block_on_io([&cli_ctx, port]() -> galay::kernel::Task<bool> {
+        galay::ssl::SslSocket client(&cli_ctx);
+        if (!client.is_valid() || !client.option().handle_non_block().has_value()) {
+            co_return false;
+        }
+        if (!(co_await client.connect(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", port))).has_value() ||
+            !(co_await client.handshake()).has_value()) {
+            auto cl = co_await client.close();
+            co_return cl.has_value() && false;
+        }
+
+        std::vector<char> payload(kLargeSendBytes);
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>((i * 131U + 17U) & 0x7fU);
+        }
+
+        // Single >4MB send() must not fail with SslErrorCode::kUnknown at 64 x 64KB chunks.
+        auto sent = co_await client.send(payload.data(), payload.size());
+        if (!sent.has_value() || *sent != payload.size()) {
+            auto cl = co_await client.close();
+            co_return cl.has_value() && false;
+        }
+
+        std::vector<char> echoed(kLargeEchoBytes, '\0');
+        size_t got = 0;
+        while (got < echoed.size()) {
+            auto r = co_await client.recv(echoed.data() + got, echoed.size() - got);
+            if (!r.has_value() || *r == 0) {
+                auto cl = co_await client.close();
+                co_return cl.has_value() && false;
+            }
+            got += *r;
+        }
+
+        for (size_t i = 0; i < echoed.size(); ++i) {
+            if (echoed[i] != payload[i]) {
+                auto cl = co_await client.close();
+                co_return cl.has_value() && false;
+            }
+        }
+
+        auto sd = co_await client.shutdown();
+        auto cl = co_await client.close();
+        co_return sd.has_value() && cl.has_value();
+    }());
+
+    assert(server_join->join().has_value());
+    rt.stop();
+    assert(client_ok.has_value() && *client_ok);
+    assert(server_ok.load(std::memory_order_acquire));
+}
+
 } // namespace
 
 int main()
@@ -200,6 +456,9 @@ int main()
     rsa_oaep_uses_sha256_for_oaep_and_mgf1();
     rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1();
     ktls_and_session_tickets_controls_work();
+    engine_read_write_clamp_oversized_length();
+    poll_recv_flushes_pending_wbio_before_read();
+    large_payload_loopback_succeeds();
     std::cout << "T14-SslSecurityLifecycle PASS\n";
     return 0;
 }
