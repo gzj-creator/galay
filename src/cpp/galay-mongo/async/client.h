@@ -471,6 +471,8 @@ private:
     std::string m_ping_encoded_template;                             ///< 预编码的 ping 命令模板
     size_t m_pipeline_reserve_per_command = 96;                      ///< pipeline 每条命令预留编码字节数
     int32_t m_next_request_id = 1;                                   ///< 下一个可分配的请求 ID
+    galay::kernel::IPType m_socket_ip_type = galay::kernel::IPType::IPV4; ///< 当前 socket 地址族
+    bool m_socket_used = false;                                      ///< 当前 socket 是否已使用过
     bool m_is_closed = true;                                         ///< 连接是否已关闭
 };
 

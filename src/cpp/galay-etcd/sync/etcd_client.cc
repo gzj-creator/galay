@@ -32,6 +32,7 @@ using namespace internal;
 namespace
 {
 
+constexpr size_t kMaxWatchHeaderBytes = 64 * 1024;
 constexpr size_t kMaxChunkedBodyBytes = 64 * 1024 * 1024;
 
 void append_unsigned_decimal(std::string& out, size_t value)
@@ -272,7 +273,8 @@ std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view 
                 if (len_ec != std::errc() || len_ptr != len_end) {
                     return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid content-length value"));
                 }
-                if (parsed > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+                if (parsed > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+                    parsed > kMaxChunkedBodyBytes) {
                     return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
                 }
                 headers.content_length = static_cast<size_t>(parsed);
@@ -328,10 +330,13 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
     while (true) {
         const size_t line_end = raw.find("\r\n", pos);
         if (line_end == std::string_view::npos) {
-            if (raw.size() - pos > kMaxChunkedBodyBytes) {
+            if (raw.size() - pos > kMaxWatchHeaderBytes) {
                 return make_error("chunk size line exceeds maximum size");
             }
             return result;
+        }
+        if (line_end - pos > kMaxWatchHeaderBytes) {
+            return make_error("chunk size line exceeds maximum size");
         }
 
         std::string_view size_line = trim_ascii(raw.substr(pos, line_end - pos));
@@ -355,7 +360,7 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
 
         pos = line_end + 2;
         if (chunk_size == 0) {
-            if (raw.size() < pos + 2) {
+            if (raw.size() - pos < 2) {
                 return result;
             }
             if (raw.compare(pos, 2, "\r\n") == 0) {
@@ -366,10 +371,13 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
             }
             const size_t trailer_end = raw.find("\r\n\r\n", pos);
             if (trailer_end == std::string_view::npos) {
-                if (raw.size() - pos > kMaxChunkedBodyBytes) {
+                if (raw.size() - pos > kMaxWatchHeaderBytes) {
                     return make_error("chunk trailer exceeds maximum size");
                 }
                 return result;
+            }
+            if (trailer_end - pos > kMaxWatchHeaderBytes) {
+                return make_error("chunk trailer exceeds maximum size");
             }
             result.state = ChunkDecodeState::Complete;
             result.body = std::move(decoded);
@@ -390,7 +398,7 @@ ChunkDecodeResult decode_chunked_body(std::string_view raw)
         if (decoded.size() > kMaxChunkedBodyBytes - body_size) {
             return make_error("chunked body exceeds maximum limit");
         }
-        if (raw.size() < pos + body_size + 2) {
+        if (raw.size() - pos < body_size + 2) {
             return result;
         }
 
@@ -446,20 +454,28 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
                     return std::unexpected(EtcdError(EtcdErrorType::kParse, chunked.error));
                 }
             } else if (headers->content_length.has_value()) {
-                const size_t total_needed = body_offset + headers->content_length.value();
-                if (raw.size() >= total_needed) {
+                const size_t content_length = headers->content_length.value();
+                if (content_length > kMaxChunkedBodyBytes) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
+                }
+                if (raw.size() >= body_offset && raw.size() - body_offset >= content_length) {
                     return HttpResponseData{
-                        .body = raw.substr(body_offset, headers->content_length.value()),
+                        .body = raw.substr(body_offset, content_length),
                         .status_code = headers->status_code,
                         .connection_close = headers->connection_close || peer_closed,
                     };
                 }
-            } else if (peer_closed) {
-                return HttpResponseData{
-                    .body = raw.substr(body_offset),
-                    .status_code = headers->status_code,
-                    .connection_close = true,
-                };
+            } else {
+                if (raw.size() > body_offset && raw.size() - body_offset > kMaxChunkedBodyBytes) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "response body exceeds maximum limit"));
+                }
+                if (peer_closed) {
+                    return HttpResponseData{
+                        .body = raw.substr(body_offset),
+                        .status_code = headers->status_code,
+                        .connection_close = true,
+                    };
+                }
             }
         }
 
@@ -468,12 +484,23 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
             raw.append(buffer.data(), static_cast<size_t>(recv_bytes));
             if (!headers.has_value()) {
                 header_end = raw.find("\r\n\r\n");
-                if (header_end != std::string::npos) {
+                if (header_end == std::string::npos) {
+                    if (raw.size() > kMaxWatchHeaderBytes) {
+                        return std::unexpected(EtcdError(EtcdErrorType::kParse, "http response header too large"));
+                    }
+                } else {
+                    if (header_end > kMaxWatchHeaderBytes) {
+                        return std::unexpected(EtcdError(EtcdErrorType::kParse, "http response header too large"));
+                    }
                     auto parsed = parse_http_headers(std::string_view(raw.data(), header_end));
                     if (!parsed.has_value()) {
                         return std::unexpected(parsed.error());
                     }
                     headers = parsed.value();
+                    if (headers->content_length.has_value() &&
+                        headers->content_length.value() > kMaxChunkedBodyBytes) {
+                        return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
+                    }
 
                     if (!headers->chunked &&
                         !headers->content_length.has_value() &&
@@ -507,17 +534,23 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
             }
 
             if (headers->content_length.has_value()) {
-                const size_t expected_size = body_offset + headers->content_length.value();
-                if (raw.size() < expected_size) {
+                const size_t content_length = headers->content_length.value();
+                if (content_length > kMaxChunkedBodyBytes) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
+                }
+                if (raw.size() < body_offset || raw.size() - body_offset < content_length) {
                     return std::unexpected(EtcdError(EtcdErrorType::kRecv, "connection closed before complete response body"));
                 }
                 return HttpResponseData{
-                    .body = raw.substr(body_offset, headers->content_length.value()),
+                    .body = raw.substr(body_offset, content_length),
                     .status_code = headers->status_code,
                     .connection_close = true,
                 };
             }
 
+            if (raw.size() > body_offset && raw.size() - body_offset > kMaxChunkedBodyBytes) {
+                return std::unexpected(EtcdError(EtcdErrorType::kParse, "response body exceeds maximum limit"));
+            }
             return HttpResponseData{
                 .body = raw.substr(body_offset),
                 .status_code = headers->status_code,

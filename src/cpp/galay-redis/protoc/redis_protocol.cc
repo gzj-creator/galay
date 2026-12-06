@@ -20,6 +20,7 @@ namespace galay::redis::protocol
         constexpr int64_t kMaxRespBulkLength = 512LL * 1024LL * 1024LL;
         constexpr int64_t kMaxRespAggregateLength = 512LL * 1024LL * 1024LL;
         constexpr int64_t kMaxRespMapPairs = kMaxRespAggregateLength / 2;
+        constexpr size_t kMaxConsecutiveRespAttributes = 16;
 
         const char* find_crlf_simd(const char* begin, const char* end)
         {
@@ -299,41 +300,80 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
-        char type_marker = data[0];
-        switch (type_marker) {
+        size_t offset = 0;
+        size_t attr_count = 0;
+        while (offset < length && data[offset] == '|') {
+            if (depth >= kMaxRespDepth || attr_count >= kMaxConsecutiveRespAttributes) {
+                return std::unexpected(ParseError::kInvalidFormat);
+            }
+            RedisReply discarded_attr;
+            auto attr_consumed = parse_map_fast(
+                data + offset, length - offset, &discarded_attr, RespType::Attribute, depth);
+            if (!attr_consumed) {
+                return std::unexpected(attr_consumed.error());
+            }
+            offset += attr_consumed.value();
+            ++attr_count;
+        }
+
+        if (offset >= length) {
+            return std::unexpected(ParseError::kIncomplete);
+        }
+
+        const char* value_data = data + offset;
+        const size_t value_length = length - offset;
+        std::expected<size_t, ParseError> value_consumed = std::unexpected(ParseError::kInvalidType);
+        switch (value_data[0]) {
             case '+':  // Simple String
-                return parse_simple_string_fast(data, length, out, RespType::SimpleString);
+                value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::SimpleString);
+                break;
             case '-':  // Error
-                return parse_error_fast(data, length, out);
+                value_consumed = parse_error_fast(value_data, value_length, out);
+                break;
             case ':':  // Integer
-                return parse_integer_fast(data, length, out);
+                value_consumed = parse_integer_fast(value_data, value_length, out);
+                break;
             case '$':  // Bulk String
-                return parse_bulk_string_fast(data, length, out, RespType::BulkString);
+                value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::BulkString);
+                break;
             case '*':  // Array
-                return parse_array_fast(data, length, out, RespType::Array, depth);
+                value_consumed = parse_array_fast(value_data, value_length, out, RespType::Array, depth);
+                break;
             case '_':  // Null (RESP3)
-                return parse_null_fast(data, length, out);
+                value_consumed = parse_null_fast(value_data, value_length, out);
+                break;
             case ',':  // Double (RESP3)
-                return parse_double_fast(data, length, out);
+                value_consumed = parse_double_fast(value_data, value_length, out);
+                break;
             case '#':  // Boolean (RESP3)
-                return parse_boolean_fast(data, length, out);
+                value_consumed = parse_boolean_fast(value_data, value_length, out);
+                break;
             case '%':  // Map (RESP3)
-                return parse_map_fast(data, length, out, RespType::Map, depth);
-            case '|':  // Attribute (RESP3)
-                return parse_map_fast(data, length, out, RespType::Attribute, depth);
+                value_consumed = parse_map_fast(value_data, value_length, out, RespType::Map, depth);
+                break;
             case '~':  // Set (RESP3)
-                return parse_set_fast(data, length, out, depth);
+                value_consumed = parse_set_fast(value_data, value_length, out, depth);
+                break;
             case '>':  // Push (RESP3)
-                return parse_array_fast(data, length, out, RespType::Push, depth);
+                value_consumed = parse_array_fast(value_data, value_length, out, RespType::Push, depth);
+                break;
             case '=':  // VerbatimString (RESP3)
-                return parse_bulk_string_fast(data, length, out, RespType::VerbatimString);
+                value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::VerbatimString);
+                break;
             case '(':  // BigNumber (RESP3)
-                return parse_simple_string_fast(data, length, out, RespType::BigNumber);
+                value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::BigNumber);
+                break;
             case '!':  // BlobError (RESP3)
-                return parse_bulk_string_fast(data, length, out, RespType::BlobError);
+                value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::BlobError);
+                break;
             default:
                 return std::unexpected(ParseError::kInvalidType);
         }
+
+        if (!value_consumed) {
+            return std::unexpected(value_consumed.error());
+        }
+        return offset + value_consumed.value();
     }
 
     std::expected<size_t, ParseError>

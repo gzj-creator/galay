@@ -169,7 +169,7 @@ private:
     bool m_connected;                               ///< 连接状态标志
 
     static constexpr size_t kDefaultBufferSize = 16384;           ///< 默认接收缓冲区大小
-    static constexpr size_t kMaxMessageSize = 128 * 1024 * 1024;  ///< 最大消息长度（128 MB）
+    static constexpr size_t kMaxMessageSize = 48 * 1024 * 1024;   ///< 最大消息长度（48 MB）
 };
 
 } // namespace galay::mongo::protocol

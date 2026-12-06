@@ -251,10 +251,13 @@ namespace galay::redis
         , m_parse_buffer(std::move(other.m_parse_buffer))
         , m_push_handler(std::move(other.m_push_handler))
         , m_scheduler(other.m_scheduler)
+        , m_socket_ip_type(other.m_socket_ip_type)
+        , m_socket_used(other.m_socket_used)
         , m_is_connected(other.m_is_connected)
         , m_is_closed(other.m_is_closed)
         , m_parser(std::move(other.m_parser))
     {
+        other.m_socket_used = true;
         other.m_is_connected = false;
         other.m_is_closed = true;
     }
@@ -263,6 +266,8 @@ namespace galay::redis
     RedisClient<Strategy>& RedisClient<Strategy>::operator=(RedisClient&& other) noexcept
     {
         if (this != &other) {
+            m_socket_ip_type = other.m_socket_ip_type;
+            m_socket_used = other.m_socket_used;
             m_is_connected = other.m_is_connected;
             m_is_closed = other.m_is_closed;
             m_socket = std::move(other.m_socket);
@@ -272,6 +277,7 @@ namespace galay::redis
             m_ring_buffer = std::move(other.m_ring_buffer);
             m_parse_buffer = std::move(other.m_parse_buffer);
             m_push_handler = std::move(other.m_push_handler);
+            other.m_socket_used = true;
             other.m_is_connected = false;
             other.m_is_closed = true;
         }
@@ -281,6 +287,10 @@ namespace galay::redis
     template<RingBufferBackendStrategy Strategy>
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::command(RedisEncodedCommand command_packet)
     {
+        if (!is_connected()) {
+            return make_error_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
         return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                    m_socket.controller(),
                    detail::RedisExchangeMachine<Strategy>(
@@ -292,6 +302,10 @@ namespace galay::redis
     template<RingBufferBackendStrategy Strategy>
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::command_borrowed(const RedisBorrowedCommand& packet)
     {
+        if (!is_connected()) {
+            return make_error_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
         return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                    m_socket.controller(),
                    detail::RedisExchangeMachine<Strategy>(
@@ -303,6 +317,10 @@ namespace galay::redis
     template<RingBufferBackendStrategy Strategy>
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::receive(size_t expected_replies)
     {
+        if (!is_connected()) {
+            return make_error_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
         return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                    m_socket.controller(),
                    detail::RedisExchangeMachine<Strategy>(
@@ -314,6 +332,10 @@ namespace galay::redis
     template<RingBufferBackendStrategy Strategy>
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::batch(std::span<const RedisCommandView> commands)
     {
+        if (!is_connected()) {
+            return make_error_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
         return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                    m_socket.controller(),
                    detail::RedisExchangeMachine<Strategy>(
@@ -325,6 +347,10 @@ namespace galay::redis
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::batch_borrowed(const std::string& encoded,
                                                                               size_t expected_replies)
     {
+        if (!is_connected()) {
+            return make_error_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
         return galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                    m_socket.controller(),
                    detail::RedisExchangeMachine<Strategy>(
@@ -348,7 +374,8 @@ namespace galay::redis
     template<RingBufferBackendStrategy Strategy>
     RedisConnectOperationFor<Strategy> RedisClient<Strategy>::connect(const std::string& url)
     {
-        std::regex pattern(R"(^redis://(?:([^:@]*)(?::([^@]*))?@)?([a-zA-Z0-9\-\.]+)(?::(\d+))?(?:/(\d+))?$)");
+        static const std::regex kPattern(
+            R"(^redis://(?:([^:@]*)(?::([^@]*))?@)?([a-zA-Z0-9\-\.]+)(?::(\d+))?(?:/(\d+))?$)");
         std::smatch matches;
         std::string username;
         std::string password;
@@ -356,7 +383,7 @@ namespace galay::redis
         int32_t port = 6379;
         int32_t db_index = 0;
 
-        if (std::regex_match(url, matches, pattern)) {
+        if (std::regex_match(url, matches, kPattern)) {
             if (matches.size() > 1 && !matches[1].str().empty()) {
                 username = matches[1];
             }
@@ -427,21 +454,32 @@ namespace galay::redis
     {
         const bool want_ipv6 = (options.version == 6) || (ip.find(':') != std::string::npos);
         const auto ip_type = want_ipv6 ? IPType::IPV6 : IPType::IPV4;
+        const bool need_recreate = m_is_closed || m_is_connected || m_socket_used ||
+                                   m_socket.handle().fd < 0 || m_socket_ip_type != ip_type;
         m_is_connected = false;
-        if (m_is_closed || m_socket.handle().fd < 0 || want_ipv6) {
+        if (need_recreate) {
+            if (const int old_fd = m_socket.handle().fd; old_fd >= 0) {
+                if (::shutdown(old_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+                    REDIS_LOG_DEBUG("[client]", "Shutdown previous TCP socket failed: {}", errno);
+                }
+            }
             m_socket = AsyncTcpSocket(ip_type);
-            m_is_closed = false;
-            m_parser = protocol::RespParser();
-            m_ring_buffer.clear();
-            m_parse_buffer.clear();
+            m_socket_ip_type = ip_type;
         }
+        m_socket_used = true;
+        m_is_closed = false;
+        m_parser = protocol::RespParser();
+        m_ring_buffer.clear();
+        m_parse_buffer.clear();
         detail::RedisConnectSharedState<Strategy> state(
             *this, ip, port, std::move(options.username), std::move(options.password),
             options.db_index, options.version);
         if (m_socket.handle().fd < 0) {
+            m_is_closed = true;
             state.result = std::unexpected(RedisError(RedisErrorType::kConnection, "Failed to create TCP socket"));
             state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
         } else if (auto opts = detail::configure_client_socket_options(m_socket, m_config.tcp_no_delay); !opts) {
+            m_is_closed = true;
             state.result = std::unexpected(std::move(opts.error()));
             state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
         }
@@ -504,7 +542,7 @@ namespace galay::redis
 
         bool resolve_redis_host(std::string_view host, std::string* resolved_host, int* version)
         {
-            if (!resolved_host || !version) {
+            if (!resolved_host || !version || host.empty()) {
                 return false;
             }
             using galay::utils::System;
@@ -655,9 +693,19 @@ namespace galay::redis
                 ring_buffer.clear();
             }
 
-            std::expected<void, RedisError> reset_socket(int version, std::string_view server_name)
+            std::expected<void, RedisError> reset_socket(std::string_view ip,
+                                                         int version,
+                                                         std::string_view server_name)
             {
-                const auto ip_type = version == 6 ? IPType::IPV6 : IPType::IPV4;
+                const bool want_ipv6 = (version == 6) || (ip.find(':') != std::string_view::npos);
+                const auto ip_type = want_ipv6 ? IPType::IPV6 : IPType::IPV4;
+                if (socket.has_value()) {
+                    if (const int old_fd = socket->handle().fd; old_fd >= 0) {
+                        if (::shutdown(old_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+                            REDIS_LOG_DEBUG("[client]", "Shutdown previous TLS socket failed: {}", errno);
+                        }
+                    }
+                }
                 socket.reset();
                 socket.emplace(&ssl_context, ip_type);
                 if (socket->handle().fd < 0) {
@@ -797,6 +845,11 @@ namespace galay::redis
                 set_error(RedisError(RedisErrorType::kInternal, "Rediss exchange machine in invalid state"));
                 return Action::complete(std::move(*m_state.result));
             case RedissExchangeSharedState::Phase::Start:
+                if (m_state.impl == nullptr || m_state.impl->is_closed) {
+                    set_error(RedisError(RedisErrorType::kConnectionClosed,
+                                         "Rediss client is not connected"));
+                    return Action::complete(std::move(*m_state.result));
+                }
                 if (m_state.expected_replies == 0) {
                     m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
                     m_state.phase = RedissExchangeSharedState::Phase::Done;
@@ -1264,7 +1317,7 @@ namespace galay::redis
                 return make_ready_connect_operation(
                     impl->ready_controller(), std::unexpected(*impl->boot_error));
             }
-            if (const auto reset = impl->reset_socket(options.version, server_name); !reset) {
+            if (const auto reset = impl->reset_socket(ip, options.version, server_name); !reset) {
                 return make_ready_connect_operation(
                     impl->ready_controller(), std::unexpected(reset.error()));
             }
@@ -1316,9 +1369,51 @@ namespace galay::redis
                                                          int32_t port,
                                                          RedisConnectOptions options)
     {
+        if (!m_impl) {
+            return detail::make_ready_connect_operation(
+                nullptr,
+                std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
+        }
+        if (m_impl->boot_error.has_value()) {
+            return detail::make_ready_connect_operation(
+                m_impl->ready_controller(), std::unexpected(*m_impl->boot_error));
+        }
+
+        std::string original_host = ip;
+        if (original_host.size() >= 2 &&
+            original_host.front() == '[' &&
+            original_host.back() == ']') {
+            original_host = original_host.substr(1, original_host.size() - 2);
+        }
+        if (original_host.empty()) {
+            return detail::make_ready_connect_operation(
+                m_impl->ready_controller(),
+                std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Empty redis host")));
+        }
+
+        std::string resolved_host;
+        int resolved_family = 2;
+        using galay::utils::System;
+        switch (System::check_address_type(original_host)) {
+        case System::AddressType::IPv4:
+        case System::AddressType::IPv6:
+            resolved_host = original_host;
+            break;
+        case System::AddressType::Domain:
+        case System::AddressType::Invalid:
+            if (!detail::resolve_redis_host(original_host, &resolved_host, &resolved_family)) {
+                return detail::make_ready_connect_operation(
+                    m_impl->ready_controller(),
+                    std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Failed to resolve redis host")));
+            }
+            break;
+        }
+
+        const std::string_view server_name = !m_impl->tls_config.server_name.empty()
+            ? std::string_view(m_impl->tls_config.server_name)
+            : std::string_view(original_host);
         return detail::build_rediss_connect(
-            m_impl.get(), ip, port, std::move(options),
-            m_impl ? std::string_view(m_impl->tls_config.server_name) : std::string_view{});
+            m_impl.get(), std::move(resolved_host), port, std::move(options), server_name);
     }
 
     detail::RedissExchangeOperation RedissClient::command(RedisEncodedCommand command_packet)
@@ -1374,10 +1469,13 @@ namespace galay::redis
 
     galay::kernel::CloseAwaitable RedissClient::close()
     {
+        if (!m_impl) {
+            return galay::kernel::CloseAwaitable(std::shared_ptr<galay::kernel::IOController>{});
+        }
         m_impl->is_closed = true;
         m_impl->reset_protocol_state();
         if (!m_impl->socket.has_value()) {
-            if (const auto reset = m_impl->reset_socket(2, std::string_view{}); !reset) {
+            if (const auto reset = m_impl->reset_socket(std::string_view{}, 2, std::string_view{}); !reset) {
                 REDIS_LOG_DEBUG("[client]", "Fallback TLS socket init on close failed: {}",
                                 reset.error().message());
                 return m_impl->ready_socket.close();

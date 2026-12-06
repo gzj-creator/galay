@@ -386,7 +386,8 @@ struct SendSegment
     size_t len = 0;
 };
 
-constexpr size_t kAsyncMaxMessageSize = 128 * 1024 * 1024;
+constexpr size_t kAsyncMaxMessageSize = 48 * 1024 * 1024;
+constexpr size_t kLargeFrameInitialChunkBytes = 64 * 1024;
 
 std::expected<std::optional<DecodeView>, MongoError>
 prepare_decode_view(std::span<const struct iovec> read_iovecs, std::string& parse_buffer)
@@ -852,12 +853,36 @@ struct AsyncMongoClientInternals
     static Task<std::expected<void, MongoError>> connect_socket(AsyncMongoClient& client,
                                                                const MongoConfig& config)
     {
+        const auto ip_type = (config.host.find(':') != std::string::npos)
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::IPV4;
+        if (client.m_socket_used ||
+            client.m_socket.handle().fd < 0 ||
+            client.m_socket_ip_type != ip_type) {
+            if (const int old_fd = client.m_socket.handle().fd; old_fd >= 0) {
+                if (::shutdown(old_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+                    MONGO_LOG_DEBUG("[connect]", "shutdown previous socket failed");
+                }
+                auto close_prev = co_await client.m_socket.close();
+                if (!close_prev.has_value()) {
+                    MONGO_LOG_DEBUG("[connect]", "close previous socket returned error");
+                }
+            }
+            auto created = AsyncTcpSocket::create(ip_type);
+            if (!created.has_value()) {
+                co_return std::unexpected(map_io_error(created.error(), MongoErrorType::kConnection));
+            }
+            client.m_socket = std::move(*created);
+            client.m_socket_ip_type = ip_type;
+        }
+        client.m_socket_used = true;
+
         auto non_block_result = client.m_socket.option().handle_non_block();
         if (!non_block_result.has_value()) {
             co_return std::unexpected(map_io_error(non_block_result.error(), MongoErrorType::kConnection));
         }
 
-        galay::kernel::Host host(galay::kernel::IPType::IPV4, config.host, config.port);
+        galay::kernel::Host host(ip_type, config.host, config.port);
         auto connect_result = (config.connect_timeout_ms > 0)
             ? co_await client.m_socket.connect(host).timeout(
                   std::chrono::milliseconds(config.connect_timeout_ms))
@@ -931,8 +956,14 @@ struct AsyncMongoClientInternals
 
                 const size_t frame_size = static_cast<size_t>(frame_len);
                 if (frame_size > client.m_ring_buffer.capacity()) {
-                    std::vector<char> large_frame(frame_size);
                     const size_t buffered = std::min(client.m_ring_buffer.readable(), frame_size);
+                    std::vector<char> large_frame;
+                    const size_t initial_alloc = std::min(
+                        frame_size,
+                        buffered <= frame_size - kLargeFrameInitialChunkBytes
+                            ? buffered + kLargeFrameInitialChunkBytes
+                            : frame_size);
+                    large_frame.resize(initial_alloc);
                     if (buffered > 0) {
                         copy_ring_prefix(client.m_ring_buffer, large_frame.data(), buffered);
                         client.m_ring_buffer.consume(buffered);
@@ -940,9 +971,18 @@ struct AsyncMongoClientInternals
 
                     size_t got = buffered;
                     while (got < frame_size) {
+                        if (got == large_frame.size()) {
+                            const size_t doubled = large_frame.size() <= (frame_size / 2)
+                                ? large_frame.size() * 2
+                                : frame_size;
+                            const size_t min_step = got <= frame_size - kLargeFrameInitialChunkBytes
+                                ? got + kLargeFrameInitialChunkBytes
+                                : frame_size;
+                            large_frame.resize(std::min(frame_size, std::max(doubled, min_step)));
+                        }
                         std::array<struct iovec, 2> direct_iovecs{};
                         direct_iovecs[0].iov_base = large_frame.data() + got;
-                        direct_iovecs[0].iov_len = frame_size - got;
+                        direct_iovecs[0].iov_len = large_frame.size() - got;
                         auto read_result = flatten_io_task_result(
                             co_await readv_once(client, direct_iovecs, 1),
                             io_error_type);
@@ -960,7 +1000,7 @@ struct AsyncMongoClientInternals
                     }
 
                     auto decoded = protocol::MongoProtocol::decode_message(
-                        large_frame.data(), large_frame.size());
+                        large_frame.data(), frame_size);
                     if (!decoded) {
                         mark_closed(client);
                         co_return std::unexpected(std::move(decoded.error()));
@@ -1391,14 +1431,19 @@ AsyncMongoClient::AsyncMongoClient(AsyncMongoClient&& other) noexcept
     , m_ping_encoded_template(std::move(other.m_ping_encoded_template))
     , m_pipeline_reserve_per_command(other.m_pipeline_reserve_per_command)
     , m_next_request_id(other.m_next_request_id)
+    , m_socket_ip_type(other.m_socket_ip_type)
+    , m_socket_used(other.m_socket_used)
     , m_is_closed(other.m_is_closed)
 {
+    other.m_socket_used = true;
     other.m_is_closed = true;
 }
 
 AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
 {
     if (this != &other) {
+        m_socket_ip_type = other.m_socket_ip_type;
+        m_socket_used = other.m_socket_used;
         m_is_closed = other.m_is_closed;
         m_config = std::move(other.m_config);
         m_socket = std::move(other.m_socket);
@@ -1408,6 +1453,7 @@ AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
         m_ping_encoded_template = std::move(other.m_ping_encoded_template);
         m_pipeline_reserve_per_command = other.m_pipeline_reserve_per_command;
         m_next_request_id = other.m_next_request_id;
+        other.m_socket_used = true;
         other.m_is_closed = true;
     }
     return *this;

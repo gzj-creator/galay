@@ -167,6 +167,12 @@
                 "Redis exchange machine in invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         case RedisExchangeSharedState<Strategy>::Phase::Start:
+            if (m_state.client == nullptr || !m_state.client->is_connected()) {
+                set_error(RedisError(
+                    RedisErrorType::kConnectionClosed,
+                    "Redis client is not connected"));
+                return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
+            }
             if (m_state.expected_replies == 0) {
                 m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
                 m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;

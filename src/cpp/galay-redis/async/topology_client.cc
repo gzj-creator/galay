@@ -1,5 +1,6 @@
 #include "topology_client.h"
 #include "../base/redis_log.h"
+#include "../../galay-utils/system/system.hpp"
 
 #include <algorithm>
 #include <array>
@@ -89,23 +90,63 @@ namespace galay::redis
             return true;
         }
 
+        std::string strip_ipv6_brackets(std::string_view host)
+        {
+            if (host.size() >= 2 && host.front() == '[' && host.back() == ']') {
+                return std::string(host.substr(1, host.size() - 2));
+            }
+            return std::string(host);
+        }
+
         std::optional<std::pair<std::string, int32_t>> parse_host_port(const std::string& host_port)
         {
             if (host_port.empty()) {
                 return std::nullopt;
             }
             const auto at_pos = host_port.find('@');
-            const auto endpoint = (at_pos == std::string::npos) ? host_port : host_port.substr(0, at_pos);
-            const auto colon_pos = endpoint.rfind(':');
-            if (colon_pos == std::string::npos || colon_pos == 0 || colon_pos == endpoint.size() - 1) {
+            const std::string_view endpoint = (at_pos == std::string::npos)
+                ? std::string_view(host_port)
+                : std::string_view(host_port).substr(0, at_pos);
+            if (endpoint.empty()) {
                 return std::nullopt;
             }
-            const std::string host = endpoint.substr(0, colon_pos);
+
+            std::string_view host_view;
+            std::string_view port_view;
+            if (endpoint.front() == '[') {
+                const auto close_bracket = endpoint.find(']');
+                if (close_bracket == std::string_view::npos ||
+                    close_bracket <= 1 ||
+                    close_bracket + 2 >= endpoint.size() ||
+                    endpoint[close_bracket + 1] != ':') {
+                    return std::nullopt;
+                }
+                host_view = endpoint.substr(1, close_bracket - 1);
+                if (host_view.find('[') != std::string_view::npos ||
+                    host_view.find(']') != std::string_view::npos) {
+                    return std::nullopt;
+                }
+                port_view = endpoint.substr(close_bracket + 2);
+            } else {
+                if (endpoint.find('[') != std::string_view::npos ||
+                    endpoint.find(']') != std::string_view::npos) {
+                    return std::nullopt;
+                }
+                const auto colon_pos = endpoint.rfind(':');
+                if (colon_pos == std::string_view::npos ||
+                    colon_pos == 0 ||
+                    colon_pos + 1 >= endpoint.size()) {
+                    return std::nullopt;
+                }
+                host_view = endpoint.substr(0, colon_pos);
+                port_view = endpoint.substr(colon_pos + 1);
+            }
+
             int32_t port = 0;
-            if (!parse_int32(std::string_view(endpoint).substr(colon_pos + 1), &port)) {
+            if (!parse_int32(port_view, &port) || port <= 0 || port > 65535) {
                 return std::nullopt;
             }
-            return std::make_pair(host, port);
+            return std::make_pair(std::string(host_view), port);
         }
 
         RedisEncodedCommand encode_command(std::string_view cmd,
@@ -118,52 +159,34 @@ namespace galay::redis
 
         RedisConnectOperation connect_to_address(RedisClient<>* client, const RedisNodeAddress& address)
         {
+            std::string target_ip = strip_ipv6_brackets(address.host);
+            using galay::utils::System;
+            if (!target_ip.empty() && System::check_address_type(target_ip) == System::AddressType::Domain) {
+                std::string resolved = System::resolve_host_ipv4(target_ip);
+                if (resolved.empty()) {
+                    resolved = System::resolve_host_ipv6(target_ip);
+                }
+                if (!resolved.empty()) {
+                    target_ip = std::move(resolved);
+                }
+            }
+            RedisConnectOptions options;
+            options.username = address.username;
+            options.password = address.password;
+            options.db_index = address.db_index;
+            options.version = address.version;
+            return client->connect(target_ip, address.port, std::move(options));
+        }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+        detail::RedissConnectOperation connect_to_address(RedissClient* client, const RedisNodeAddress& address)
+        {
             RedisConnectOptions options;
             options.username = address.username;
             options.password = address.password;
             options.db_index = address.db_index;
             options.version = address.version;
             return client->connect(address.host, address.port, std::move(options));
-        }
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-        std::string build_redis_url(std::string_view scheme, const RedisNodeAddress& address)
-        {
-            std::string url;
-            url.reserve(scheme.size() + address.host.size() + 32 + address.username.size() + address.password.size());
-            url.append(scheme.data(), scheme.size());
-            url.append("://");
-            if (!address.username.empty() || !address.password.empty()) {
-                url.append(address.username);
-                if (!address.password.empty()) {
-                    url.push_back(':');
-                    url.append(address.password);
-                }
-                url.push_back('@');
-            }
-            const bool needs_ipv6_brackets =
-                address.host.find(':') != std::string::npos &&
-                address.host.find('[') == std::string::npos &&
-                address.host.find(']') == std::string::npos;
-            if (needs_ipv6_brackets) {
-                url.push_back('[');
-                url.append(address.host);
-                url.push_back(']');
-            } else {
-                url.append(address.host);
-            }
-            url.push_back(':');
-            url.append(std::to_string(address.port));
-            if (address.db_index != 0) {
-                url.push_back('/');
-                url.append(std::to_string(address.db_index));
-            }
-            return url;
-        }
-
-        detail::RedissConnectOperation connect_to_address(RedissClient* client, const RedisNodeAddress& address)
-        {
-            return client->connect(build_redis_url("rediss", address));
         }
 #endif
 
@@ -285,6 +308,9 @@ namespace galay::redis
                                uint16_t slot_start,
                                uint16_t slot_end) noexcept
         {
+            if (slot_start > slot_end || slot_end > 16383) {
+                return;
+            }
             for (uint16_t slot = slot_start; slot <= slot_end; ++slot) {
                 slot_owner[slot] = owner_index;
                 if (slot == 16383) {
@@ -374,16 +400,24 @@ namespace galay::redis
                                                   int32_t port,
                                                   MakeClientFn&& make_client)
         {
+            const std::string normalized_host = strip_ipv6_brackets(host);
             for (auto& node : nodes) {
-                if (node.address.host == host && node.address.port == port) {
+                if (strip_ipv6_brackets(node.address.host) == normalized_host &&
+                    node.address.port == port) {
                     return &node;
                 }
             }
             ClusterNodeT node;
-            node.address.host = host;
+            if (!nodes.empty()) {
+                node.address.username = nodes.front().address.username;
+                node.address.password = nodes.front().address.password;
+                node.address.db_index = nodes.front().address.db_index;
+                node.address.version = nodes.front().address.version;
+            }
+            node.address.host = normalized_host;
             node.address.port = port;
-            node.address.slot_start = 0;
-            node.address.slot_end = 16383;
+            node.address.slot_start = 16383;
+            node.address.slot_end = 0;
             node.client = make_client();
             node.connected = false;
             nodes.push_back(std::move(node));
@@ -406,8 +440,10 @@ namespace galay::redis
                 return false;
             }
 
-            auto new_owner = slot_owner;
+            std::array<int, 16384> new_owner{};
             new_owner.fill(-1);
+            std::vector<bool> seen_in_reply(nodes.size(), false);
+            bool has_valid_slot_range = false;
 
             for (const auto& row : values[0].to_array()) {
                 if (!row.is_array()) {
@@ -427,22 +463,44 @@ namespace galay::redis
                 if (master_node.size() < 2) {
                     continue;
                 }
-                const auto host = value_to_string(master_node[0]);
+                const std::string host = strip_ipv6_brackets(value_to_string(master_node[0]));
                 int32_t port = 0;
-                if (host.empty() || !parse_int32(value_to_string(master_node[1]), &port)) {
+                if (host.empty() || !parse_int32(value_to_string(master_node[1]), &port) ||
+                    port <= 0 || port > 65535) {
                     continue;
                 }
                 auto* node = find_or_create(host, port);
                 if (!node) {
                     continue;
                 }
-                node->address.slot_start = static_cast<uint16_t>(std::min<int64_t>(node->address.slot_start, start));
-                node->address.slot_end = static_cast<uint16_t>(std::max<int64_t>(node->address.slot_end, end));
 
-                const int owner = static_cast<int>(node - nodes.data());
+                const size_t node_idx = static_cast<size_t>(node - nodes.data());
+                if (seen_in_reply.size() < nodes.size()) {
+                    seen_in_reply.resize(nodes.size(), false);
+                }
+                if (!seen_in_reply[node_idx]) {
+                    node->address.slot_start = static_cast<uint16_t>(start);
+                    node->address.slot_end = static_cast<uint16_t>(end);
+                    seen_in_reply[node_idx] = true;
+                } else {
+                    node->address.slot_start =
+                        static_cast<uint16_t>(std::min<int64_t>(node->address.slot_start, start));
+                    node->address.slot_end =
+                        static_cast<uint16_t>(std::max<int64_t>(node->address.slot_end, end));
+                }
+
+                const int owner = static_cast<int>(node_idx);
                 for (int64_t slot = start; slot <= end; ++slot) {
                     new_owner[slot] = owner;
                 }
+                has_valid_slot_range = true;
+            }
+
+            if (!has_valid_slot_range) {
+                if (error_message) {
+                    *error_message = "CLUSTER SLOTS response contained no valid slot ranges";
+                }
+                return false;
             }
 
             slot_owner = new_owner;
@@ -468,7 +526,14 @@ namespace galay::redis
                     RedisError(RedisErrorType::kConnection, "No available sentinel"));
             }
 
+            const std::vector<std::string> master_query_args{"get-master-addr-by-name", sentinel_master_name};
+            const RedisEncodedCommand master_query_cmd = encode_command("SENTINEL", master_query_args);
+
             NodeHandleT* selected = nullptr;
+            std::vector<RedisValue> master_values;
+            RedisNodeAddress latest_master = master_address;
+            RedisError last_error(RedisErrorType::kConnection, "No available sentinel");
+
             for (auto& sentinel : sentinels) {
                 if (!sentinel.client) {
                     continue;
@@ -479,39 +544,44 @@ namespace galay::redis
                     sentinel.connected = false;
                     auto connect_result = co_await connect_to_address(sentinel.client.get(), sentinel.address);
                     if (!connect_result) {
+                        last_error = connect_result.error();
                         continue;
                     }
                     sentinel.connected = true;
                 }
+
+                auto master_reply = co_await sentinel.client->command(master_query_cmd.clone());
+                if (!master_reply) {
+                    if (!sentinel.client->is_connected() || is_retryable_topology_error(master_reply.error())) {
+                        sentinel.connected = false;
+                    }
+                    last_error = master_reply.error();
+                    continue;
+                }
+                if (!master_reply.value().has_value()) {
+                    last_error = RedisError(RedisErrorType::kParse, "Sentinel master reply missing");
+                    continue;
+                }
+
+                RedisNodeAddress parsed_master = master_address;
+                if (!parse_sentinel_master_reply(master_reply.value().value(), master_address, &parsed_master)) {
+                    last_error = RedisError(RedisErrorType::kParse, "Failed to parse sentinel master address");
+                    continue;
+                }
+
                 selected = &sentinel;
+                latest_master = std::move(parsed_master);
+                master_values = std::move(master_reply.value().value());
                 break;
             }
+
             if (!selected) {
-                co_return std::unexpected(
-                    RedisError(RedisErrorType::kConnection, "No available sentinel"));
+                co_return std::unexpected(std::move(last_error));
             }
 
-            const std::vector<std::string> master_query_args{"get-master-addr-by-name", sentinel_master_name};
-            auto master_reply = co_await selected->client->command(
-                encode_command("SENTINEL", master_query_args));
-            if (!master_reply) {
-                if (is_retryable_topology_error(master_reply.error())) {
-                    selected->connected = false;
-                }
-                co_return std::unexpected(master_reply.error());
-            }
-            if (!master_reply.value().has_value()) {
-                co_return std::unexpected(RedisError(RedisErrorType::kParse, "Sentinel master reply missing"));
-            }
-
-            RedisNodeAddress latest_master = master_address;
-            if (!parse_sentinel_master_reply(master_reply.value().value(), master_address, &latest_master)) {
-                co_return std::unexpected(
-                    RedisError(RedisErrorType::kParse, "Failed to parse sentinel master address"));
-            }
-
-            const bool master_changed = latest_master.host != master_address.host ||
-                                        latest_master.port != master_address.port;
+            latest_master.host = strip_ipv6_brackets(latest_master.host);
+            const bool master_changed = strip_ipv6_brackets(master_address.host) != latest_master.host ||
+                                        master_address.port != latest_master.port;
             master_address = latest_master;
             if (master_changed) {
                 master_connected = false;
@@ -547,7 +617,7 @@ namespace galay::redis
                 }
             }
 
-            co_return std::move(master_reply.value().value());
+            co_return std::move(master_values);
         }
 
         template <typename ClientT, typename ChooseTargetFn, typename EnsureMasterFn, typename RefreshSentinelFn>
@@ -570,6 +640,7 @@ namespace galay::redis
                 RedisError(RedisErrorType::kConnection, "Command execution not started"));
 
             max_attempts = std::max<size_t>(1, max_attempts);
+            RedisEncodedCommand encoded_cmd = encode_command(cmd, args);
             for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
                 ClientT* target = prefer_read ? choose_target() : ensure_master_fn();
                 if (!target) {
@@ -596,7 +667,8 @@ namespace galay::redis
                         auto connect_result = co_await connect_to_address(target, master_address);
                         if (!connect_result) {
                             final_result = std::unexpected(connect_result.error());
-                            if (has_sentinels && (attempt + 1) < max_attempts && (co_await refresh_sentinel_fn())) {
+                            if (has_sentinels && (attempt + 1) < max_attempts &&
+                                unwrap_redis_command_task(co_await refresh_sentinel_fn()).has_value()) {
                                 continue;
                             }
                             break;
@@ -612,7 +684,8 @@ namespace galay::redis
                         auto connect_result = co_await connect_to_address(target, replica_addresses[replica_index]);
                         if (!connect_result) {
                             final_result = std::unexpected(connect_result.error());
-                            if (has_sentinels && (attempt + 1) < max_attempts && (co_await refresh_sentinel_fn())) {
+                            if (has_sentinels && (attempt + 1) < max_attempts &&
+                                unwrap_redis_command_task(co_await refresh_sentinel_fn()).has_value()) {
                                 continue;
                             }
                             break;
@@ -621,7 +694,8 @@ namespace galay::redis
                     }
                 }
 
-                auto exec_result = co_await target->command(encode_command(cmd, args));
+                auto exec_result = co_await target->command(
+                    (attempt + 1 == max_attempts) ? std::move(encoded_cmd) : encoded_cmd.clone());
                 if (exec_result && exec_result.value().has_value()) {
                     final_result = std::move(exec_result.value().value());
                     break;
@@ -637,7 +711,8 @@ namespace galay::redis
                     } else if (replica_index < replica_connected.size()) {
                         replica_connected[replica_index] = false;
                     }
-                    if (has_sentinels && (attempt + 1) < max_attempts && (co_await refresh_sentinel_fn())) {
+                    if (has_sentinels && (attempt + 1) < max_attempts &&
+                        unwrap_redis_command_task(co_await refresh_sentinel_fn()).has_value()) {
                         continue;
                     }
                 }
@@ -657,48 +732,52 @@ namespace galay::redis
                     RedisError(RedisErrorType::kConnection, "No cluster node configured"));
             }
 
-            ClusterNodeT* seed = nullptr;
-            for (auto& node : nodes) {
-                if (node.client) {
-                    seed = &node;
-                    break;
-                }
-            }
-            if (!seed) {
-                co_return std::unexpected(
-                    RedisError(RedisErrorType::kConnection, "No valid cluster client"));
-            }
-
-            if (seed->client->is_connected()) {
-                seed->connected = true;
-            } else {
-                seed->connected = false;
-                auto connect_result = co_await connect_to_address(seed->client.get(), seed->address);
-                if (!connect_result) {
-                    co_return std::unexpected(connect_result.error());
-                }
-                seed->connected = true;
-            }
-
             RedisCommandBuilder command_builder;
-            auto slots_result = co_await seed->client->command(command_builder.cluster_slots());
-            if (!slots_result) {
-                if (!seed->client->is_connected()) {
-                    seed->connected = false;
+            const RedisEncodedCommand slots_cmd = command_builder.cluster_slots();
+            RedisError last_error(RedisErrorType::kConnection, "No valid cluster client");
+            const size_t candidate_count = nodes.size();
+
+            for (size_t i = 0; i < candidate_count; ++i) {
+                auto& seed = nodes[i];
+                if (!seed.client) {
+                    continue;
                 }
-                co_return std::unexpected(slots_result.error());
-            }
-            if (!slots_result.value().has_value()) {
-                co_return std::unexpected(
-                    RedisError(RedisErrorType::kParse, "CLUSTER SLOTS returned empty payload"));
+
+                if (seed.client->is_connected()) {
+                    seed.connected = true;
+                } else {
+                    seed.connected = false;
+                    auto connect_result = co_await connect_to_address(seed.client.get(), seed.address);
+                    if (!connect_result) {
+                        last_error = connect_result.error();
+                        continue;
+                    }
+                    seed.connected = true;
+                }
+
+                auto slots_result = co_await seed.client->command(slots_cmd.clone());
+                if (!slots_result) {
+                    if (!seed.client->is_connected() || is_retryable_topology_error(slots_result.error())) {
+                        seed.connected = false;
+                    }
+                    last_error = slots_result.error();
+                    continue;
+                }
+                if (!slots_result.value().has_value()) {
+                    last_error = RedisError(RedisErrorType::kParse, "CLUSTER SLOTS returned empty payload");
+                    continue;
+                }
+
+                std::string parse_error;
+                auto values = std::move(slots_result.value().value());
+                if (!apply_slots(values, &parse_error)) {
+                    last_error = RedisError(RedisErrorType::kParse, std::move(parse_error));
+                    continue;
+                }
+                co_return std::move(values);
             }
 
-            std::string parse_error;
-            auto values = std::move(slots_result.value().value());
-            if (!apply_slots(values, &parse_error)) {
-                co_return std::unexpected(RedisError(RedisErrorType::kParse, parse_error));
-            }
-            co_return std::move(values);
+            co_return std::unexpected(std::move(last_error));
         }
 
         template <typename RedirectInfoT,
@@ -729,13 +808,15 @@ namespace galay::redis
             }
 
             if (allow_auto_refresh && should_refresh()) {
-                if (auto refresh_result = co_await refresh_slots_fn(); !refresh_result) {
+                if (auto refresh_result = unwrap_redis_command_task(co_await refresh_slots_fn()); !refresh_result) {
                     REDIS_LOG_DEBUG("[cluster]", "Best-effort initial slot refresh failed: {}",
                                     refresh_result.error().message());
                 }
             }
 
             max_attempts = std::max<size_t>(1, max_attempts);
+            const RedisEncodedCommand encoded_cmd = encode_command(cmd, args);
+            std::optional<RedisCommandBuilder> asking_builder;
             for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
                 ClusterNodeT* target = nullptr;
                 if (force_key_routing && !routing_key.empty()) {
@@ -761,7 +842,7 @@ namespace galay::redis
                     target->connected = true;
                 }
 
-                auto exec_result = co_await target->client->command(encode_command(cmd, args));
+                auto exec_result = co_await target->client->command(encoded_cmd.clone());
                 if (!exec_result) {
                     if (!target->client->is_connected()) {
                         target->connected = false;
@@ -800,7 +881,8 @@ namespace galay::redis
                 if (redirect->type == RedirectInfoT::Type::Moved) {
                     slot_owner[redirect->slot] = static_cast<int>(redirect_node - nodes.data());
                     if (allow_auto_refresh) {
-                        if (auto refresh_result = co_await refresh_slots_fn(); !refresh_result) {
+                        if (auto refresh_result = unwrap_redis_command_task(co_await refresh_slots_fn());
+                            !refresh_result) {
                             REDIS_LOG_DEBUG("[cluster]", "Best-effort MOVED slot refresh failed: {}",
                                             refresh_result.error().message());
                         }
@@ -809,18 +891,20 @@ namespace galay::redis
                 }
 
                 if (redirect->type == RedirectInfoT::Type::Ask) {
-                    RedisCommandBuilder asking_builder;
-                    asking_builder.reserve(2, 2 + args.size(), 64 + cmd.size());
-                    asking_builder.append("ASKING");
+                    if (!asking_builder.has_value()) {
+                        auto& builder = asking_builder.emplace();
+                        builder.reserve(2, 2 + args.size(), 64 + cmd.size());
+                        builder.append("ASKING");
 
-                    std::vector<std::string_view> cmd_args;
-                    cmd_args.reserve(args.size());
-                    for (const auto& arg : args) {
-                        cmd_args.emplace_back(arg);
+                        std::vector<std::string_view> cmd_args;
+                        cmd_args.reserve(args.size());
+                        for (const auto& arg : args) {
+                            cmd_args.emplace_back(arg);
+                        }
+                        builder.append(cmd, std::span<const std::string_view>(cmd_args));
                     }
-                    asking_builder.append(cmd, std::span<const std::string_view>(cmd_args));
 
-                    auto asking_result = co_await redirect_node->client->batch(asking_builder.commands());
+                    auto asking_result = co_await redirect_node->client->batch(asking_builder->commands());
                     if (!asking_result) {
                         if (!redirect_node->client->is_connected()) {
                             redirect_node->connected = false;
@@ -838,7 +922,18 @@ namespace galay::redis
                     const auto chained = parse_redirect_reply<RedirectInfoT>(final_values.front());
                     if (chained.has_value()) {
                         if (chained->type == RedirectInfoT::Type::Moved) {
-                            slot_owner[chained->slot] = static_cast<int>(redirect_node - nodes.data());
+                            if (auto* chained_node = find_or_create(chained->host, chained->port);
+                                chained_node != nullptr) {
+                                slot_owner[chained->slot] = static_cast<int>(chained_node - nodes.data());
+                            }
+                            if (allow_auto_refresh) {
+                                if (auto refresh_result = unwrap_redis_command_task(co_await refresh_slots_fn());
+                                    !refresh_result) {
+                                    REDIS_LOG_DEBUG("[cluster]",
+                                                    "Best-effort chained MOVED slot refresh failed: {}",
+                                                    refresh_result.error().message());
+                                }
+                            }
                         }
                         continue;
                     }
@@ -995,7 +1090,7 @@ namespace galay::redis
             !m_sentinels.empty(),
             [this] { return choose_read_client(); },
             [this] { return ensure_master(); },
-            [this] { return refresh_from_sentinel(); });
+            [this] { return refresh_sentinel_task(); });
     }
 
     // ======================== RedisClusterClient ========================
@@ -1155,7 +1250,7 @@ namespace galay::redis
             [this](uint16_t slot) { return choose_node_handle_by_slot(slot); },
             [this](const std::string& host, int32_t port) { return find_or_create_node(host, port); },
             [this] { return should_auto_refresh(); },
-            [this] { return refresh_slots(); });
+            [this] { return refresh_slots_task(); });
     }
 
     uint16_t RedisClusterClient::crc16(const uint8_t* data, size_t len) { return compute_crc16(data, len); }
@@ -1303,7 +1398,7 @@ namespace galay::redis
             !m_sentinels.empty(),
             [this] { return choose_read_client(); },
             [this] { return ensure_master(); },
-            [this] { return refresh_from_sentinel(); });
+            [this] { return refresh_sentinel_task(); });
     }
 
     // ======================== RedissClusterClient ========================
@@ -1467,7 +1562,7 @@ namespace galay::redis
             [this](uint16_t slot) { return choose_node_handle_by_slot(slot); },
             [this](const std::string& host, int32_t port) { return find_or_create_node(host, port); },
             [this] { return should_auto_refresh(); },
-            [this] { return refresh_slots(); });
+            [this] { return refresh_slots_task(); });
     }
 
     uint16_t RedissClusterClient::crc16(const uint8_t* data, size_t len) { return compute_crc16(data, len); }

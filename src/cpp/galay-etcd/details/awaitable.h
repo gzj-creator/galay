@@ -150,11 +150,20 @@ public:
 
     bool await_ready() const noexcept;
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> handle)
+    decltype(auto) await_suspend(std::coroutine_handle<Promise> handle)
     {
+        if (m_drain_await.has_value()) {
+            return m_drain_await->await_suspend(handle);
+        }
         return IoAwaitableBase::await_suspend(handle);
     }
     EtcdBoolResult await_resume();
+
+private:
+    using DrainWaitAwaitable =
+        decltype(std::declval<galay::kernel::AsyncWaiter<void>&>().wait());
+    std::shared_ptr<AsyncEtcdClient::WatchDrainState> m_drain_state;
+    std::optional<DrainWaitAwaitable> m_drain_await;
 };
 
 /**

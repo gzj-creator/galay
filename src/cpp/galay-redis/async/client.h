@@ -544,6 +544,8 @@ namespace galay::redis
             m_is_closed = closed;
             if (closed) {
                 m_is_connected = false;
+                m_ring_buffer.clear();
+                m_parse_buffer.clear();
             }
         }
 
@@ -557,6 +559,8 @@ namespace galay::redis
         auto close() {
             m_is_closed = true;
             m_is_connected = false;
+            m_ring_buffer.clear();
+            m_parse_buffer.clear();
             return m_socket.close();
         }
 
@@ -576,6 +580,8 @@ namespace galay::redis
         std::string m_parse_buffer;                           ///< 可复用的解析拼接缓冲区
         PushHandler m_push_handler;                           ///< RESP3 主动推送回调
         IOScheduler* m_scheduler;                             ///< IO 调度器
+        IPType m_socket_ip_type = IPType::IPV4;               ///< 当前套接字地址族
+        bool m_socket_used = false;                           ///< 当前套接字是否已发起过连接
         bool m_is_connected = false;                          ///< 是否已完成建连握手
         bool m_is_closed = false;                             ///< 连接关闭标志
         protocol::RespParser m_parser;                        ///< RESP 协议解析器

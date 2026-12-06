@@ -361,35 +361,63 @@ details::CloseAwaitable::CloseAwaitable(AsyncEtcdClient& client)
     : IoAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    if (m_client->m_socket == nullptr) {
-        m_client->m_http_session.reset();
-        m_client->m_connected = false;
+    if (!m_client->m_has_watch_workers.load(std::memory_order_acquire)) {
+        if (m_client->m_socket == nullptr) {
+            m_client->m_http_session.reset();
+            m_client->m_connected = false;
+            return;
+        }
+        start_io(m_client->m_socket->close());
         return;
     }
-    start_io(m_client->m_socket->close());
+
+    m_drain_state = m_client->begin_close_and_watch_drain();
+    if (m_drain_state != nullptr) {
+        m_drain_await.emplace(m_drain_state->waiter.wait());
+    }
 }
 
 bool details::CloseAwaitable::await_ready() const noexcept
 {
+    if (m_drain_await.has_value()) {
+        return m_drain_await->await_ready();
+    }
     return IoAwaitableBase::await_ready();
 }
 
 EtcdBoolResult details::CloseAwaitable::await_resume()
 {
     EtcdBoolResult result = true;
-    auto& io_awaitable = awaitable();
-    if (io_awaitable.has_value()) {
-        auto close_result = io_awaitable->await_resume();
-        if (!close_result.has_value()) {
-            EtcdError error = map_kernel_io_error(close_result.error());
+    if (m_drain_await.has_value()) {
+        auto drain_res = m_drain_await->await_resume();
+        if (!drain_res.has_value()) {
+            EtcdError error(EtcdErrorType::kInternal, drain_res.error().message());
             m_client->set_error(error);
-            ETCD_LOG_ERROR("[async] [close]", "close failed endpoint={} error={}",
-                           m_client->m_config.endpoint,
-                           error.message());
             result = std::unexpected(error);
+        } else if (m_drain_state != nullptr) {
+            while (m_drain_state->error_lock.test_and_set(std::memory_order_acquire)) {
+            }
+            if (m_drain_state->close_error.has_value()) {
+                m_client->set_error(*m_drain_state->close_error);
+                result = std::unexpected(*m_drain_state->close_error);
+            }
+            m_drain_state->error_lock.clear(std::memory_order_release);
         }
     } else {
-        result = m_client->current_bool_result();
+        auto& io_awaitable = awaitable();
+        if (io_awaitable.has_value()) {
+            auto close_result = io_awaitable->await_resume();
+            if (!close_result.has_value()) {
+                EtcdError error = map_kernel_io_error(close_result.error());
+                m_client->set_error(error);
+                ETCD_LOG_ERROR("[async] [close]", "close failed endpoint={} error={}",
+                               m_client->m_config.endpoint,
+                               error.message());
+                result = std::unexpected(error);
+            }
+        } else {
+            result = m_client->current_bool_result();
+        }
     }
 
     m_client->stop_watch_workers();

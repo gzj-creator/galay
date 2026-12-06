@@ -81,6 +81,9 @@
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
 #endif
+#if __has_include("../../galay-kernel/async/async_waiter.h")
+#include "../../galay-kernel/async/async_waiter.h"
+#endif
 #if __has_include("../../galay-kernel/common/concepts.h")
 #include "../../galay-kernel/common/concepts.h"
 #endif

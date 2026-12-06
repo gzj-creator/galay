@@ -25,6 +25,7 @@
 
 #include "../../galay-http/kernel/http_session.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/common/host.hpp"
 #include "../../galay-kernel/core/io_scheduler.hpp"
 
@@ -264,6 +265,13 @@ private:
     friend class details::RevokeLeaseAwaitable;
     friend class details::PipelineAwaitable;
 
+    struct WatchDrainState
+    {
+        std::atomic<size_t> remaining{0};
+        std::atomic_flag error_lock = ATOMIC_FLAG_INIT;
+        std::optional<EtcdError> close_error;
+        galay::kernel::AsyncWaiter<void> waiter;
+    };
     struct WatchWorkerState;
 
     void reset_last_operation();
@@ -283,6 +291,7 @@ private:
                                     EtcdWatchOptions options,
                                     std::function<void(EtcdWatchResponse)> dispatch);
     void stop_watch_workers();
+    std::shared_ptr<WatchDrainState> begin_close_and_watch_drain();
 
 private:
     galay::kernel::IOScheduler* m_scheduler;                              ///< IO 调度器指针

@@ -126,6 +126,16 @@ public:
         std::shared_ptr<AsyncMongoClient> client;
         while (m_idle.try_dequeue(client)) {
             m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            if (m_closed.load(std::memory_order_acquire)) {
+                if (client && !client->is_closed()) {
+                    auto close_res = co_await client->close();
+                    if (!close_res) {
+                        MONGO_LOG_DEBUG("[pool]", "close idle client on closed pool failed");
+                    }
+                }
+                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                     "MongoConnectionPool is closed"));
+            }
             if (client && !client->is_closed()) {
                 co_return MongoConnectionLease(this, std::move(client), std::move(permit));
             }
@@ -141,22 +151,54 @@ public:
         if (!conn_res.value()) {
             co_return std::unexpected(conn_res.value().error());
         }
+        if (m_closed.load(std::memory_order_acquire)) {
+            auto close_res = co_await fresh->close();
+            if (!close_res) {
+                MONGO_LOG_DEBUG("[pool]", "close fresh client after pool close failed");
+            }
+            co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                 "MongoConnectionPool is closed"));
+        }
         co_return MongoConnectionLease(this, std::move(fresh), std::move(permit));
     }
 
     void return_connection(std::shared_ptr<AsyncMongoClient> client, bool broken) noexcept
     {
-        if (!client || broken || client->is_closed() || m_closed.load(std::memory_order_acquire)) {
+        if (!client) {
             return;
         }
-        if (m_idle.enqueue(std::move(client))) {
-            m_idle_count.fetch_add(1, std::memory_order_acq_rel);
+        if (broken || client->is_closed() || m_closed.load(std::memory_order_acquire)) {
+            if (!client->is_closed()) {
+                close_client_sync(*client);
+            }
+            return;
+        }
+
+        m_idle_count.fetch_add(1, std::memory_order_acq_rel);
+        if (!m_idle.enqueue(client)) {
+            m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            if (!client->is_closed()) {
+                close_client_sync(*client);
+            }
+            return;
+        }
+        client.reset();
+
+        if (m_closed.load(std::memory_order_seq_cst)) {
+            std::shared_ptr<AsyncMongoClient> drained;
+            while (m_idle.try_dequeue(drained)) {
+                m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+                if (drained && !drained->is_closed()) {
+                    close_client_sync(*drained);
+                }
+                drained.reset();
+            }
         }
     }
 
     Task<void> close()
     {
-        m_closed.store(true, std::memory_order_release);
+        m_closed.store(true, std::memory_order_seq_cst);
         m_semaphore.close();
         std::shared_ptr<AsyncMongoClient> client;
         while (m_idle.try_dequeue(client)) {
@@ -167,6 +209,7 @@ public:
                     MONGO_LOG_DEBUG("[pool]", "close idle client failed");
                 }
             }
+            client.reset();
         }
         co_return;
     }
@@ -182,6 +225,18 @@ public:
     }
 
 private:
+    static void close_client_sync(AsyncMongoClient& client) noexcept
+    {
+        if (const int fd = client.socket().handle().fd; fd >= 0) {
+            if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+                MONGO_LOG_DEBUG("[pool]", "shutdown client socket failed");
+            }
+        }
+        auto close_op = client.close();
+        if (close_op.m_controller == nullptr) {
+            return;
+        }
+    }
     IOScheduler* m_scheduler = nullptr;
     MongoConnectionPoolConfig m_config;
     galay::kernel::AsyncSemaphore m_semaphore;

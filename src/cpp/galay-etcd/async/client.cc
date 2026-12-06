@@ -217,25 +217,41 @@ public:
         if (m_complete) {
             return true;
         }
-        if (encoded.size() > kMaxChunkedBodyBytes ||
-            m_buffer.size() > kMaxChunkedBodyBytes - encoded.size()) {
+        if (m_read_pos == m_buffer.size()) {
+            m_buffer.clear();
+            m_read_pos = 0;
+        }
+
+        const size_t unread = m_buffer.size() - m_read_pos;
+        if (encoded.size() > kMaxChunkBufferBytes ||
+            unread > kMaxChunkBufferBytes - encoded.size()) {
             error = "chunk buffer exceeds maximum limit";
             return false;
+        }
+        if (m_read_pos > 0 && m_buffer.size() > kMaxChunkBufferBytes - encoded.size()) {
+            m_buffer.erase(0, m_read_pos);
+            m_read_pos = 0;
         }
         m_buffer.append(encoded.data(), encoded.size());
 
         while (!m_complete) {
+            const size_t avail = m_buffer.size() - m_read_pos;
             if (m_state == State::ReadSize) {
-                const size_t line_end = m_buffer.find("\r\n");
+                const size_t line_end = m_buffer.find("\r\n", m_read_pos);
                 if (line_end == std::string::npos) {
-                    if (m_buffer.size() > kMaxWatchHeaderBytes) {
+                    if (avail > kMaxWatchHeaderBytes) {
                         error = "chunk size line too large";
                         return false;
                     }
-                    return true;
+                    break;
+                }
+                if (line_end - m_read_pos > kMaxWatchHeaderBytes) {
+                    error = "chunk size line too large";
+                    return false;
                 }
 
-                std::string_view size_line = trim_ascii(std::string_view(m_buffer.data(), line_end));
+                std::string_view size_line = trim_ascii(
+                    std::string_view(m_buffer.data() + m_read_pos, line_end - m_read_pos));
                 const size_t ext_sep = size_line.find(';');
                 if (ext_sep != std::string_view::npos) {
                     size_line = trim_ascii(size_line.substr(0, ext_sep));
@@ -264,50 +280,62 @@ public:
                     return false;
                 }
 
-                m_buffer.erase(0, line_end + 2);
+                m_read_pos = line_end + 2;
                 m_expected_size = static_cast<size_t>(chunk_size);
                 m_state = m_expected_size == 0 ? State::ReadTrailer : State::ReadData;
                 continue;
             }
 
             if (m_state == State::ReadData) {
-                if (m_buffer.size() < m_expected_size + 2) {
-                    return true;
+                if (avail < m_expected_size + 2) {
+                    break;
                 }
                 if (decoded.size() > kMaxChunkedBodyBytes - m_expected_size) {
                     error = "decoded chunk exceeds maximum limit";
                     return false;
                 }
-                decoded.append(m_buffer.data(), m_expected_size);
-                if (m_buffer.compare(m_expected_size, 2, "\r\n") != 0) {
+                if (m_buffer.compare(m_read_pos + m_expected_size, 2, "\r\n") != 0) {
                     error = "missing CRLF after chunk data";
                     return false;
                 }
-                m_buffer.erase(0, m_expected_size + 2);
+                decoded.append(m_buffer.data() + m_read_pos, m_expected_size);
+                m_read_pos += m_expected_size + 2;
                 m_expected_size = 0;
                 m_state = State::ReadSize;
                 continue;
             }
 
-            if (m_buffer.size() < 2) {
-                return true;
+            if (avail < 2) {
+                break;
             }
-            if (m_buffer.compare(0, 2, "\r\n") == 0) {
+            if (m_buffer.compare(m_read_pos, 2, "\r\n") == 0) {
                 m_complete = true;
-                m_buffer.erase(0, 2);
-                return true;
+                m_read_pos += 2;
+                break;
             }
-            const size_t trailer_end = m_buffer.find("\r\n\r\n");
+            const size_t trailer_end = m_buffer.find("\r\n\r\n", m_read_pos);
             if (trailer_end == std::string::npos) {
-                if (m_buffer.size() > kMaxWatchHeaderBytes) {
+                if (avail > kMaxWatchHeaderBytes) {
                     error = "chunk trailer too large";
                     return false;
                 }
-                return true;
+                break;
+            }
+            if (trailer_end - m_read_pos > kMaxWatchHeaderBytes) {
+                error = "chunk trailer too large";
+                return false;
             }
             m_complete = true;
-            m_buffer.erase(0, trailer_end + 4);
-            return true;
+            m_read_pos = trailer_end + 4;
+            break;
+        }
+
+        if (m_read_pos == m_buffer.size()) {
+            m_buffer.clear();
+            m_read_pos = 0;
+        } else if (m_read_pos >= 4096 && m_read_pos * 2 >= m_buffer.size()) {
+            m_buffer.erase(0, m_read_pos);
+            m_read_pos = 0;
         }
         return true;
     }
@@ -318,6 +346,9 @@ public:
     }
 
 private:
+    static constexpr size_t kMaxChunkBufferBytes =
+        kMaxChunkedBodyBytes + (kMaxWatchHeaderBytes * 2) + 16;
+
     enum class State
     {
         ReadSize,
@@ -326,6 +357,7 @@ private:
     };
 
     std::string m_buffer;
+    size_t m_read_pos = 0;
     size_t m_expected_size = 0;
     State m_state = State::ReadSize;
     bool m_complete = false;
@@ -581,6 +613,9 @@ struct AsyncEtcdClient::WatchWorkerState
 {
     std::atomic<int> fd{-1};
     std::atomic<bool> stop{false};
+    std::atomic_flag drain_lock = ATOMIC_FLAG_INIT;
+    bool exited = false;
+    std::shared_ptr<WatchDrainState> drain;
 };
 
 AsyncEtcdClient::AsyncEtcdClient(galay::kernel::IOScheduler* scheduler,
@@ -837,6 +872,27 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                         std::string key_name,
                         EtcdWatchOptions watch_options,
                         std::function<void(EtcdWatchResponse)> on_event) -> galay::kernel::Task<void> {
+        struct WatchExitGuard {
+            std::shared_ptr<WatchWorkerState> state;
+            ~WatchExitGuard() {
+                if (!state) {
+                    return;
+                }
+                std::shared_ptr<WatchDrainState> local_drain;
+                while (state->drain_lock.test_and_set(std::memory_order_acquire)) {
+                }
+                state->exited = true;
+                local_drain = std::move(state->drain);
+                state->drain_lock.clear(std::memory_order_release);
+                if (local_drain &&
+                    local_drain->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (!local_drain->waiter.notify()) {
+                        ETCD_LOG_DEBUG("[async] [watch]", "watch drain notify had no waiter");
+                    }
+                }
+            }
+        } exit_guard{worker_state};
+
         ETCD_LOG_INFO("[async] [watch]", "coroutine watch started key={} prefix={} host={} port={}",
                       key_name, watch_options.prefix, target_host.ip(), target_host.port());
 
@@ -873,7 +929,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
         };
 
         auto release_worker_fd = [&]() noexcept {
-            const int owned_fd = worker_state->fd.exchange(-1, std::memory_order_acq_rel);
+            const int owned_fd = worker_state->fd.exchange(-1, std::memory_order_seq_cst);
             if (owned_fd >= 0) {
                 if (::close(owned_fd) != 0 && errno != EBADF) {
                     ETCD_LOG_DEBUG("[async] [watch]", "close duplicated watch fd failed errno={}", errno);
@@ -982,8 +1038,8 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                 continue;
             }
 
-            worker_state->fd.store(watch_shutdown_fd, std::memory_order_release);
-            if (worker_state->stop.load(std::memory_order_acquire)) {
+            worker_state->fd.store(watch_shutdown_fd, std::memory_order_seq_cst);
+            if (worker_state->stop.load(std::memory_order_seq_cst)) {
                 release_worker_fd();
                 auto close_res = co_await socket.close();
                 if (!close_res) {
@@ -1089,15 +1145,23 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                     std::string_view incoming(buffer.data(), recv_bytes);
                     if (!headers.has_value()) {
                         raw_header.append(incoming.data(), incoming.size());
-                        if (raw_header.size() > kMaxWatchHeaderBytes) {
-                            body_error = true;
-                            ETCD_LOG_WARN("[async] [watch]", "watch response header too large key={} bytes={}",
-                                          key_name, raw_header.size());
-                            break;
-                        }
                         const size_t header_end = raw_header.find("\r\n\r\n");
                         if (header_end == std::string::npos) {
+                            if (raw_header.size() > kMaxWatchHeaderBytes) {
+                                body_error = true;
+                                ETCD_LOG_WARN("[async] [watch]",
+                                              "watch response header too large key={} bytes={}",
+                                              key_name, raw_header.size());
+                                break;
+                            }
                             continue;
+                        }
+                        if (header_end > kMaxWatchHeaderBytes) {
+                            body_error = true;
+                            ETCD_LOG_WARN("[async] [watch]",
+                                          "watch response header too large key={} bytes={}",
+                                          key_name, header_end);
+                            break;
                         }
 
                         auto parsed_headers = parse_http_headers(std::string_view(raw_header.data(), header_end));
@@ -1209,8 +1273,8 @@ void AsyncEtcdClient::stop_watch_workers()
 
     for (const auto& worker : workers) {
         if (worker != nullptr) {
-            worker->stop.store(true, std::memory_order_release);
-            const int fd = worker->fd.exchange(-1, std::memory_order_acq_rel);
+            worker->stop.store(true, std::memory_order_seq_cst);
+            const int fd = worker->fd.exchange(-1, std::memory_order_seq_cst);
             if (fd >= 0) {
                 int rc = 0;
                 do {
@@ -1225,6 +1289,77 @@ void AsyncEtcdClient::stop_watch_workers()
             }
         }
     }
+}
+
+std::shared_ptr<AsyncEtcdClient::WatchDrainState> AsyncEtcdClient::begin_close_and_watch_drain()
+{
+    std::vector<std::shared_ptr<WatchWorkerState>> workers;
+    workers.swap(m_watch_workers);
+    m_has_watch_workers.store(false, std::memory_order_release);
+
+    auto drain = std::make_shared<WatchDrainState>();
+    drain->remaining.store(1, std::memory_order_relaxed);
+
+    for (const auto& worker : workers) {
+        if (worker == nullptr) {
+            continue;
+        }
+        while (worker->drain_lock.test_and_set(std::memory_order_acquire)) {
+        }
+        if (!worker->exited) {
+            drain->remaining.fetch_add(1, std::memory_order_acq_rel);
+            worker->drain = drain;
+        }
+        worker->drain_lock.clear(std::memory_order_release);
+
+        worker->stop.store(true, std::memory_order_seq_cst);
+        const int fd = worker->fd.exchange(-1, std::memory_order_seq_cst);
+        if (fd >= 0) {
+            int rc = 0;
+            do {
+                rc = ::shutdown(fd, SHUT_RDWR);
+            } while (rc < 0 && errno == EINTR);
+            if (rc < 0 && errno != ENOTCONN) {
+                ETCD_LOG_DEBUG("[async] [watch]", "shutdown watch fd failed errno={}", errno);
+            }
+            if (::close(fd) != 0 && errno != EBADF) {
+                ETCD_LOG_DEBUG("[async] [watch]", "close watch shutdown fd failed errno={}", errno);
+            }
+        }
+    }
+
+    m_http_session.reset();
+    m_connected = false;
+    if (m_socket != nullptr) {
+        auto sock = std::move(m_socket);
+        if (m_scheduler != nullptr) {
+            drain->remaining.fetch_add(1, std::memory_order_acq_rel);
+            auto close_sock_task = [](std::unique_ptr<galay::async::AsyncTcpSocket> s,
+                                      std::shared_ptr<WatchDrainState> d) -> galay::kernel::Task<void> {
+                auto cl = co_await s->close();
+                if (!cl.has_value()) {
+                    while (d->error_lock.test_and_set(std::memory_order_acquire)) {
+                    }
+                    d->close_error.emplace(map_kernel_io_error(cl.error()));
+                    d->error_lock.clear(std::memory_order_release);
+                }
+                if (d->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    if (!d->waiter.notify()) {
+                        ETCD_LOG_DEBUG("[async] [close]", "socket close drain notify had no waiter");
+                    }
+                }
+                co_return;
+            };
+            if (!galay::kernel::schedule_task(m_scheduler, close_sock_task(std::move(sock), drain))) {
+                drain->remaining.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+    }
+
+    if (drain->remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        return nullptr;
+    }
+    return drain;
 }
 
 EtcdBoolResult AsyncEtcdClient::current_bool_result() const

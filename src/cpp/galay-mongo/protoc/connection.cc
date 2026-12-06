@@ -365,6 +365,10 @@ std::string Connection::consume_to_string(size_t len)
 
 std::expected<std::string, MongoError> Connection::recv_bytes(size_t expected_len)
 {
+    if (expected_len > kMaxMessageSize) {
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
+                                          "Mongo message exceeds max supported size"));
+    }
     if (expected_len <= m_recv_ring.capacity()) {
         auto ensured = ensure_data(expected_len);
         if (!ensured) {
@@ -374,18 +378,50 @@ std::expected<std::string, MongoError> Connection::recv_bytes(size_t expected_le
         return consume_to_string(expected_len);
     }
 
-    std::string data(expected_len, '\0');
-    size_t copied = 0;
+    constexpr size_t kLargeRecvChunkBytes = 64 * 1024;
     const size_t buffered = std::min(m_recv_ring.readable(), expected_len);
+    std::string data;
+    const size_t initial_alloc = std::min(
+        expected_len,
+        buffered <= expected_len - kLargeRecvChunkBytes
+            ? buffered + kLargeRecvChunkBytes
+            : expected_len);
+    data.resize(initial_alloc);
     if (buffered > 0) {
         copy_readable(0, data.data(), buffered);
         m_recv_ring.consume(buffered);
-        copied = buffered;
     }
 
-    auto direct_recv = recv_exact(data.data() + copied, expected_len - copied);
-    if (!direct_recv) {
-        return std::unexpected(direct_recv.error());
+    size_t got = buffered;
+    while (got < expected_len) {
+        if (got == data.size()) {
+            const size_t doubled = data.size() <= (expected_len / 2)
+                ? data.size() * 2
+                : expected_len;
+            const size_t min_step = got <= expected_len - kLargeRecvChunkBytes
+                ? got + kLargeRecvChunkBytes
+                : expected_len;
+            data.resize(std::min(expected_len, std::max(doubled, min_step)));
+        }
+        const ssize_t received = ::recv(
+            m_socket_fd, data.data() + got, data.size() - got, 0);
+        if (received < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            m_connected = false;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
+            }
+            return std::unexpected(MongoError(MongoErrorType::kRecv,
+                                              "Recv failed: " + std::string(std::strerror(errno))));
+        }
+        if (received == 0) {
+            m_connected = false;
+            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                              "Connection closed during recv"));
+        }
+        got += static_cast<size_t>(received);
     }
 
     return data;
@@ -407,31 +443,7 @@ std::expected<std::string, MongoError> Connection::recv_message_raw()
                                           std::to_string(message_len)));
     }
 
-    const size_t message_size = static_cast<size_t>(message_len);
-    if (message_size <= m_recv_ring.capacity()) {
-        ensured = ensure_data(message_size);
-        if (!ensured) {
-            return std::unexpected(ensured.error());
-        }
-        return consume_to_string(message_size);
-    }
-
-    std::string raw(message_size, '\0');
-    size_t copied = 0;
-
-    const size_t buffered = std::min(m_recv_ring.readable(), message_size);
-    if (buffered > 0) {
-        copy_readable(0, raw.data(), buffered);
-        m_recv_ring.consume(buffered);
-        copied = buffered;
-    }
-
-    auto direct_recv = recv_exact(raw.data() + copied, message_size - copied);
-    if (!direct_recv) {
-        return std::unexpected(direct_recv.error());
-    }
-
-    return raw;
+    return recv_bytes(static_cast<size_t>(message_len));
 }
 
 std::expected<MongoMessage, MongoError> Connection::recv_message()
