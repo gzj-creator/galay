@@ -99,9 +99,14 @@ net::Ipv4Address ArpResolver::resolve_next_hop(net::Ipv4Address destination) con
     return destination;
 }
 
-void ArpResolver::flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
+bool ArpResolver::has_pending_for(net::Ipv4Address ip) const noexcept {
+    return !m_pending.empty() &&
+           std::ranges::any_of(m_pending, [ip](const Pending& entry) { return entry.address == ip; });
+}
+
+bool ArpResolver::flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
     if (m_pending.empty()) {
-        return;
+        return false;
     }
     bool any_remaining_for_ip = false;
     size_t kept = 0;
@@ -124,6 +129,7 @@ void ArpResolver::flush_pending_for(QueueContext& context, net::Ipv4Address ip, 
     if (!any_remaining_for_ip && !m_solicitations.empty()) {
         std::erase_if(m_solicitations, [ip](const SolicitTracker& tracker) { return tracker.address == ip; });
     }
+    return any_remaining_for_ip;
 }
 
 bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac) {
@@ -141,7 +147,9 @@ bool ArpResolver::learn(QueueContext& context, net::Ipv4Address ip, net::MacAddr
         }
         m_broadcast_drops += dropped;
     }
-    flush_pending_for(context, ip, mac);
+    if (flush_pending_for(context, ip, mac) && !m_solicitations.empty()) {
+        std::erase_if(m_solicitations, [ip](const SolicitTracker& tracker) { return tracker.address == ip; });
+    }
     return true;
 }
 
@@ -176,6 +184,9 @@ std::expected<void, DpdkError> ArpResolver::solicit(QueueContext& context, net::
 
 arp::ArpLookupResult ArpResolver::resolve_for_tx(QueueContext& context, net::Ipv4Address destination) {
     const net::Ipv4Address next_hop = resolve_next_hop(destination);
+    if (has_pending_for(next_hop)) {
+        return {};
+    }
     const auto status = m_table.lookup_status(next_hop, context.now_tsc());
     if (status.mac && status.should_refresh && !context.tx_is_full()) {
         if (!solicit(context, next_hop, status.mac)) {
@@ -196,16 +207,12 @@ std::expected<void, DpdkError> ArpResolver::transmit(QueueContext& context, net:
     }
     const auto resolved = m_table.lookup_status(next_hop, context.now_tsc());
     if (resolved.mac) {
-        if (!m_pending.empty()) {
-            flush_pending_for(context, next_hop, *resolved.mac);
-            if (std::ranges::any_of(m_pending,
-                                    [next_hop](const Pending& entry) { return entry.address == next_hop; })) {
-                if (m_pending.size() == kMaxPending) {
-                    return std::unexpected(DpdkError{DpdkErrorCode::kArpPendingFull, ENOBUFS});
-                }
-                m_pending.push_back(Pending{next_hop, std::move(packet), context.now_tsc()});
-                return {};
+        if (flush_pending_for(context, next_hop, *resolved.mac)) {
+            if (m_pending.size() == kMaxPending) {
+                return std::unexpected(DpdkError{DpdkErrorCode::kArpPendingFull, ENOBUFS});
             }
+            m_pending.push_back(Pending{next_hop, std::move(packet), context.now_tsc()});
+            return {};
         }
         if (resolved.should_refresh && context.tx_free_slots() >= 2) {
             if (!solicit(context, next_hop, resolved.mac)) {

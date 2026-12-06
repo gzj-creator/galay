@@ -3,6 +3,7 @@
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_loop.h>
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
+#include <galay/cpp/galay-dpdk/tcp/endpoint.h>
 #include "udp_server.h"
 
 #include <algorithm>
@@ -294,6 +295,48 @@ int main() {
         CHECK(rep_ip && rep_ip->total_length() == 30);
         CHECK(rep_udp && rep_udp->length() == 10 && rep_udp->payload().size() == 2 &&
               rep_udp->payload()[0] == std::byte{'O'} && rep_udp->payload()[1] == std::byte{'K'});
+
+        // 3) 模拟网卡硬件 L4 校验将非零 RFC 1122 IP 尾部填充误判为 RTE_MBUF_F_RX_L4_CKSUM_BAD：
+        //    路由器必须回退软件校验并正常交付合法包，而真正损坏的填充包仍被拒绝计入 bad_checksum。
+        auto hw_false_bad = peer->allocate(0, 14 + 20 + 16);
+        CHECK(hw_false_bad);
+        auto hw_ok_frame = hw_false_bad->data();
+        std::ranges::fill(hw_ok_frame.subspan(44), std::byte{0xee});
+        hw_ok_frame[42] = std::byte{'O'};
+        hw_ok_frame[43] = std::byte{'K'};
+        CHECK(udp::write_udp(hw_ok_frame.subspan(34, 10), {fixture::kPeerPort, fixture::kEchoPort},
+                             fixture::kPeerIp, fixture::kLocalIp, false) == 10);
+        CHECK(net::write_ipv4(hw_ok_frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                        .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(hw_ok_frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        hw_false_bad->raw()->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_BAD;
+        const uint64_t bad_before_hw = router.stats().bad_checksum;
+        const uint64_t delivered_before_hw = router.stats().udp_delivered;
+        CHECK(peer->send(std::move(*hw_false_bad)) && peer->flush().sent == 1);
+        const auto hw_polled = loop.poll_once();
+        CHECK(hw_polled.received == 1 && hw_polled.tx.sent == 1);
+        CHECK(router.stats().bad_checksum == bad_before_hw &&
+              router.stats().udp_delivered == delivered_before_hw + 1);
+        std::array<dpdk::Mbuf, 1> hw_reply;
+        CHECK(peer->receive(hw_reply) == 1);
+        CHECK(fixture::verify_echo(hw_reply[0], std::array{std::byte{'O'}, std::byte{'K'}}));
+
+        auto hw_true_bad = peer->allocate(0, 14 + 20 + 16);
+        CHECK(hw_true_bad);
+        auto hw_bad_frame = hw_true_bad->data();
+        std::ranges::fill(hw_bad_frame.subspan(44), std::byte{0xee});
+        hw_bad_frame[42] = std::byte{'O'};
+        hw_bad_frame[43] = std::byte{'K'};
+        CHECK(udp::write_udp(hw_bad_frame.subspan(34, 10), {fixture::kPeerPort, fixture::kEchoPort},
+                             fixture::kPeerIp, fixture::kLocalIp, false) == 10);
+        CHECK(net::write_ipv4(hw_bad_frame.subspan(14), {.source = fixture::kPeerIp, .destination = fixture::kLocalIp,
+                                                         .protocol = net::kIpProtocolUdp}, false));
+        CHECK(net::write_ethernet(hw_bad_frame, fixture::kLocalMac, fixture::kPeerMac, net::kEtherTypeIpv4) == 14);
+        hw_bad_frame[42] ^= std::byte{0xff};
+        hw_true_bad->raw()->ol_flags |= RTE_MBUF_F_RX_L4_CKSUM_BAD;
+        CHECK(peer->send(std::move(*hw_true_bad)) && peer->flush().sent == 1);
+        CHECK(loop.poll_once().tx.sent == 0);
+        CHECK(router.stats().bad_checksum == bad_before_hw + 1);
     }
     // 验证 ArpResolver::transmit 在待发队列未排空时严格保持 FIFO 顺序，以及 ICMP Unreachable 独立守卫
     {
@@ -331,6 +374,52 @@ int main() {
         std::array<dpdk::Mbuf, 2> second_batch;
         CHECK(peer->receive(second_batch) == 2);
         CHECK(second_batch[0].data()[42] == std::byte{2} && second_batch[1].data()[42] == std::byte{3});
+
+        // 同样验证 TCP transmit_segment（即使连接槽位缓存或邻居表已命中，只要 m_pending 仍有该下一跳待发段也绝不能插队超车！）
+        constexpr net::Ipv4Address kTcpTargetIp{192, 0, 2, 78};
+        const std::array<std::byte, 4> tcp_payload{std::byte{'T'}, std::byte{'C'}, std::byte{'P'}, std::byte{'!'}};
+        const auto make_tcp_seg = [&](uint32_t seq) {
+            return galay::tcp::TcpSegment{
+                .flow = {fixture::kLocalIp, kTcpTargetIp, 40000, 8080},
+                .sequence = seq,
+                .acknowledgement = 1,
+                .window = 4096,
+                .flags = {.psh = true, .ack = true},
+                .connection = {0, 1},
+                .payload = galay::tcp::TcpPayload::borrow(tcp_payload),
+            };
+        };
+        dpdk::tcp::detail::TcpNeighborCacheEntry tcp_cache{};
+        CHECK(dpdk::tcp::detail::transmit_segment(*fifo_tx, fifo_arp, fixture::kLocalMac, make_tcp_seg(1000), &tcp_cache));
+        CHECK(dpdk::tcp::detail::transmit_segment(*fifo_tx, fifo_arp, fixture::kLocalMac, make_tcp_seg(1100), &tcp_cache));
+        CHECK(fifo_tx->flush().sent == 1);
+        CHECK(peer->receive(arp_req) == 1);
+
+        auto tcp_dummy = fifo_tx->allocate(0, 60);
+        CHECK(tcp_dummy && fifo_tx->send(std::move(*tcp_dummy)));
+        CHECK(fifo_arp.learn(*fifo_tx, kTcpTargetIp, fixture::kPeerMac));
+        CHECK(fifo_tx->flush().sent == 2);
+        CHECK(peer->receive(first_batch) == 2);
+        const auto tcp_ip1 = net::parse_ipv4(first_batch[1].data().subspan(14), false);
+        const auto tcp_w1 = tcp_ip1
+            ? galay::tcp::parse_tcp(tcp_ip1->payload(), tcp_ip1->source(), tcp_ip1->destination(), false)
+            : std::unexpected(tcp_ip1.error());
+        CHECK(tcp_w1 && tcp_w1->sequence() == 1000);
+
+        // 即使连接缓存已预热命中当前 epoch，由于 seq=1100 仍在 m_pending，seq=1200 仍须排在 seq=1100 之后发出！
+        tcp_cache = {fifo_arp.table().epoch(), fifo_tx->now_tsc() + rte_get_tsc_hz() * 30, 1, fixture::kPeerMac};
+        CHECK(dpdk::tcp::detail::transmit_segment(*fifo_tx, fifo_arp, fixture::kLocalMac, make_tcp_seg(1200), &tcp_cache));
+        CHECK(fifo_tx->flush().sent == 2);
+        CHECK(peer->receive(second_batch) == 2);
+        const auto tcp_ip2 = net::parse_ipv4(second_batch[0].data().subspan(14), false);
+        const auto tcp_ip3 = net::parse_ipv4(second_batch[1].data().subspan(14), false);
+        const auto tcp_w2 = tcp_ip2
+            ? galay::tcp::parse_tcp(tcp_ip2->payload(), tcp_ip2->source(), tcp_ip2->destination(), false)
+            : std::unexpected(tcp_ip2.error());
+        const auto tcp_w3 = tcp_ip3
+            ? galay::tcp::parse_tcp(tcp_ip3->payload(), tcp_ip3->source(), tcp_ip3->destination(), false)
+            : std::unexpected(tcp_ip3.error());
+        CHECK(tcp_w2 && tcp_w3 && tcp_w2->sequence() == 1100 && tcp_w3->sequence() == 1200);
 
         // 独立调用 reply_icmp_port_unreachable 时拒绝 127.x.x.x 回环源地址
         auto lo_pkt = peer->allocate(0, 14 + 20 + 8);

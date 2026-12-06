@@ -17,6 +17,18 @@ struct OwnedBytes {
     size_t refs = 1;
 };
 
+TcpPayload adopt_owned_bytes(OwnedBytes* owned) noexcept {
+    const auto size = static_cast<uint32_t>(owned->bytes.size());
+    return TcpPayload::adopt(owned->bytes, owned, [](void* owner) noexcept {
+        ++static_cast<OwnedBytes*>(owner)->refs;
+    }, [](void* owner) noexcept {
+        auto* buffer = static_cast<OwnedBytes*>(owner);
+        if (--buffer->refs == 0) {
+            delete buffer;
+        }
+    }, size);
+}
+
 size_t encode_options(const TcpSegment& segment, std::span<std::byte, 40> out) noexcept {
     size_t offset = 0;
     if (segment.flags.syn) {
@@ -121,15 +133,14 @@ TcpPayload TcpPayload::copy(std::span<const std::byte> bytes) {
     if (bytes.empty()) {
         return {};
     }
-    auto* owned = new OwnedBytes{{bytes.begin(), bytes.end()}};
-    return adopt(owned->bytes, owned, [](void* owner) noexcept {
-        ++static_cast<OwnedBytes*>(owner)->refs;
-    }, [](void* owner) noexcept {
-        auto* buffer = static_cast<OwnedBytes*>(owner);
-        if (--buffer->refs == 0) {
-            delete buffer;
-        }
-    }, static_cast<uint32_t>(bytes.size()));
+    return adopt_owned_bytes(new OwnedBytes{{bytes.begin(), bytes.end()}});
+}
+
+TcpPayload TcpPayload::from_vector(std::vector<std::byte>&& bytes) {
+    if (bytes.empty()) {
+        return {};
+    }
+    return adopt_owned_bytes(new OwnedBytes{std::move(bytes)});
 }
 
 TcpPayload TcpPayload::slice(size_t offset, size_t count) const noexcept {

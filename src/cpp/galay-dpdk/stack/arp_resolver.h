@@ -87,9 +87,11 @@ public:
     }
     /// @brief 借用底层邻居表（供连接缓存校验 epoch）。
     const arp::ArpTable& table() const noexcept { return m_table; }
+    /// @brief 判断当前是否存在待冲刷的 ARP 待发报文（供上层快速路径守卫 FIFO 顺序）。
+    bool has_pending() const noexcept { return !m_pending.empty(); }
 
     /** @brief 解析目的 IP 的下一跳 MAC；若命中且接近到期，自动触发一次后台单播预刷新。
-     *  @return 命中返回 MAC、当前表 epoch 和进入预刷新期的时间；未命中返回空。
+     *  @return 命中且该下一跳无排队待发报文时返回 MAC、当前表 epoch 和进入预刷新期的时间；否则返回空。
      */
     arp::ArpLookupResult resolve_for_tx(QueueContext& context, net::Ipv4Address destination);
 
@@ -127,7 +129,8 @@ private:
                                           std::optional<net::MacAddress> unicast_target = std::nullopt);
     /// @brief 填写二层目的 MAC 并提交给队列；仅成功入队才转移报文所有权。
     std::expected<void, DpdkError> send_resolved(QueueContext& context, net::MacAddress mac, Mbuf&& packet);
-    void flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
+    bool has_pending_for(net::Ipv4Address ip) const noexcept;
+    bool flush_pending_for(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
 
     net::Ipv4Address m_ip;
     net::MacAddress m_mac;

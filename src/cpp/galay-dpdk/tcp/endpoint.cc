@@ -43,10 +43,10 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_tcp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) != 0;
     const bool use_tso = segment.gso_mss > 0 && context.has_tso();
-    // 1. 优先命中连接槽位的 MAC 缓存；未命中时解析并回填缓存。
+    // 1. 优先命中连接槽位的 MAC 缓存；存在 ARP 待发队列或缓存未命中时走解析器以严格保持 FIFO 顺序。
     net::MacAddress dst_mac{};
     bool mac_resolved = false;
-    if (cache && cache->generation == segment.connection.generation &&
+    if (!arp.has_pending() && cache && cache->generation == segment.connection.generation &&
         cache->arp_epoch == arp.table().epoch() && context.now_tsc() < cache->refresh_at) {
         dst_mac = cache->mac;
         mac_resolved = true;

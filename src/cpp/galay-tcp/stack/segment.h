@@ -9,6 +9,8 @@
 
 #include "../protocol/tcp.h"
 
+#include <vector>
+
 namespace galay::tcp {
 
 /// @brief 紧凑 8 字节队列内连接句柄；支持 O(1) 槽位直接寻址与代次防悬挂。
@@ -46,6 +48,8 @@ public:
                             uint32_t truesize = 0) noexcept;
     /// @brief 复制字节到独立的共享缓冲区；空输入返回空载荷。
     static TcpPayload copy(std::span<const std::byte> bytes);
+    /// @brief 接管已有字节向量的所有权构造共享载荷，避免二次分配与拷贝；空输入返回空载荷。
+    static TcpPayload from_vector(std::vector<std::byte>&& bytes);
 
     /// @brief 取得子视图并保留相同的所有者引用；offset 和 count 须满足 span::subspan 的范围要求。
     TcpPayload slice(size_t offset, size_t count = std::dynamic_extent) const noexcept;

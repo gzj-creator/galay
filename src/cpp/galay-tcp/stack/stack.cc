@@ -606,14 +606,16 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
     const bool new_sack = update_sack(connection, segment);
 
     if (ack == connection.send_unacknowledged) {
-        // SACK 记分牌检测到丢包（即使在 RTO 恢复期间也能继续检测二次丢包！）
+        // SACK 记分牌检测到丢包（RTO 恢复期间 retries > 0 不重复减半 ssthresh 或抬高 cwnd）
         if (connection.sack && connection.lost_bytes > 0) {
-            if (connection.congestion.enter_sack_recovery(
-                    connection.send_next - ack, connection.send_next) ||
-                connection.congestion.in_recovery()) {
+            if (connection.retries == 0 &&
+                (connection.congestion.enter_sack_recovery(
+                     connection.send_next - ack, connection.send_next) ||
+                 connection.congestion.in_recovery())) {
                 enqueue_tx_ready(connection);
             }
-        } else if (!connection.flight.empty() && !connection.flight.front().payload.empty() &&
+        } else if (connection.retries == 0 &&
+                   !connection.flight.empty() && !connection.flight.front().payload.empty() &&
                    previous_window != 0 && connection.send_window != 0 &&
                    (new_sack || previous_window == connection.send_window) &&
                    segment.sequence_length() == 0) {
@@ -915,7 +917,7 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
                 break;
             }
         }
-        out_payload = TcpPayload::copy(combined);
+        out_payload = TcpPayload::from_vector(std::move(combined));
     }
     return true;
 }

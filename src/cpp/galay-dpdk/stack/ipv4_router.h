@@ -284,14 +284,14 @@ private:
 
     void dispatch_udp(QueueContext& context, Mbuf& packet, const Ipv4Ingress& ingress)
         requires (!std::same_as<Udp, void>) {
-        const auto transport_status = packet.l4_checksum();
-        if (transport_status == ChecksumStatus::kBad) {
-            ++m_stats.bad_checksum;
-            return;
-        }
         const auto ip_payload = ingress.ip.payload();
         const bool has_ip_padding = ip_payload.size() >= udp::UdpView::kHeaderLength &&
                                     net::read_be16(ip_payload, 4) < ip_payload.size();
+        const auto transport_status = packet.l4_checksum();
+        if (transport_status == ChecksumStatus::kBad && !has_ip_padding) {
+            ++m_stats.bad_checksum;
+            return;
+        }
         const bool skip_checksum = (transport_status == ChecksumStatus::kGood) && !has_ip_padding;
         const auto datagram = udp::parse_udp(ip_payload, ingress.ip.source(), ingress.ip.destination(),
                                               skip_checksum);

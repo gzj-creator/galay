@@ -456,6 +456,118 @@ int test_cubic_high_bdp_west_and_tso_software_cksum() {
     return 0;
 }
 
+int test_rto_dupack_sack_guard_and_pending_coalesce() {
+    constexpr size_t mss = 536;
+    // 1. 验证 RTO 恢复期间（retries > 0）到达的 SACK dupACK 不会再次触发 enter_sack_recovery 减半 ssthresh 或把 cwnd 抬回 ssthresh
+    for (const auto algo : {tcp::CongestionAlgorithm::kNewReno, tcp::CongestionAlgorithm::kCubic}) {
+        auto server_cfg = fixture::tcp_config();
+        auto client_cfg = fixture::tcp_config(fixture::kClientIp);
+        server_cfg.timestamps = client_cfg.timestamps = false;
+        server_cfg.delayed_ack_ms = 0;
+        client_cfg.congestion = algo;
+        auto server = tcp::TcpStack::create(server_cfg, 100);
+        auto client = tcp::TcpStack::create(client_cfg, 100);
+        CHECK(server && client);
+        fixture::Connection link{*client, *server};
+        CHECK(link.open());
+
+        std::vector<std::byte> batch(mss * 8, std::byte{0x42});
+        CHECK(client->send(link.client_id, batch) == batch.size());
+        client->drain(link.from_client);
+        CHECK(link.from_client.segments.size() == 8);
+        const auto originals = std::exchange(link.from_client.segments, {});
+
+        // 触发 RTO：ssthresh 按初始在途降窗一次（NewReno: 4*MSS=2144；CUBIC: ~0.7*8*MSS=3001），cwnd 降至 1*MSS
+        client->advance(130);
+        client->drain(link.from_client);
+        CHECK(link.from_client.segments.size() == 1 &&
+              link.from_client.segments[0].sequence == originals[0].sequence);
+        CHECK(client->connection_info(link.client_id)->congestion_window == mss);
+        const auto rto_seg0 = std::exchange(link.from_client.segments, {});
+
+        // 在重传的 seg[0] 被累计确认之前，先让对端收到 seg[6..7] 并回传 2 个携带 SACK 的 dupACK（此时 lost_bytes > 0）
+        for (size_t idx = 6; idx < 8; ++idx) {
+            server->input(fixture::flip(originals[idx]));
+            server->drain(link.from_server);
+            fixture::transfer(link.from_server, *client);
+        }
+        // RTO 期间收到 SACK dupACK 后，cwnd 必须严格维持 1*MSS，绝不能被抬回 ssthresh！
+        CHECK(client->connection_info(link.client_id)->congestion_window == mss);
+        client->drain(link.from_client);
+        CHECK(link.from_client.segments.empty());
+
+        // 送达 RTO 重传的 seg[0]，收到推进累计序号的 ACK 后退出 retries，按慢启动增长至 2*MSS
+        server->input(fixture::flip(rto_seg0[0]));
+        server->drain(link.from_server);
+        fixture::transfer(link.from_server, *client);
+        CHECK(client->connection_info(link.client_id)->congestion_window == 2 * mss);
+
+        // 继续补发剩余未 SACK 的 seg[1..5]，同时验证 ssthresh 未被二次缩减（CUBIC 慢启动可增长至 >= 5*MSS > 二次缩减后的 2550B）
+        client->drain(link.from_client);
+        CHECK(link.from_client.segments.size() == 2 &&
+              link.from_client.segments[0].sequence == originals[1].sequence &&
+              link.from_client.segments[1].sequence == originals[2].sequence);
+        for (auto& seg : std::exchange(link.from_client.segments, {})) {
+            server->input(fixture::flip(std::move(seg)));
+            server->drain(link.from_server);
+            fixture::transfer(link.from_server, *client);
+        }
+        CHECK(client->connection_info(link.client_id)->congestion_window == 4 * mss);
+
+        client->drain(link.from_client);
+        CHECK(link.from_client.segments.size() == 3 &&
+              link.from_client.segments[0].sequence == originals[3].sequence &&
+              link.from_client.segments[1].sequence == originals[4].sequence &&
+              link.from_client.segments[2].sequence == originals[5].sequence);
+        for (auto& seg : std::exchange(link.from_client.segments, {})) {
+            server->input(fixture::flip(std::move(seg)));
+            server->drain(link.from_server);
+            fixture::transfer(link.from_server, *client);
+        }
+        if (algo == tcp::CongestionAlgorithm::kCubic) {
+            CHECK(client->connection_info(link.client_id)->congestion_window >= 5 * mss);
+        }
+        CHECK(client->connection_info(link.client_id)->send_buffered == 0);
+        CHECK(server->consume(link.server_id, batch.size()));
+    }
+
+    // 2. 验证 TcpPayload::from_vector 零拷贝接管原 vector 缓冲区及小块 pending 发送单次合并
+    CHECK(tcp::TcpPayload::from_vector({}).empty());
+    std::vector<std::byte> raw_buf{std::byte{0x10}, std::byte{0x20}, std::byte{0x30}, std::byte{0x40}};
+    const std::byte* original_data_ptr = raw_buf.data();
+    auto moved_payload = tcp::TcpPayload::from_vector(std::move(raw_buf));
+    CHECK(moved_payload.owns_bytes() && moved_payload.size() == 4 &&
+          moved_payload.bytes().data() == original_data_ptr);
+    const auto sliced_payload = moved_payload.slice(1, 2);
+    CHECK(sliced_payload.size() == 2 && sliced_payload.bytes().data() == original_data_ptr + 1);
+
+    auto server = tcp::TcpStack::create(fixture::tcp_config(), 100);
+    auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp), 100);
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+
+    std::vector<std::byte> expected;
+    for (uint8_t chunk_idx = 0; chunk_idx < 5; ++chunk_idx) {
+        std::array<std::byte, 37> small_chunk{};
+        for (size_t i = 0; i < small_chunk.size(); ++i) {
+            small_chunk[i] = static_cast<std::byte>((chunk_idx * 41 + i) & 0xff);
+        }
+        expected.insert(expected.end(), small_chunk.begin(), small_chunk.end());
+        CHECK(client->send(link.client_id, small_chunk) == small_chunk.size());
+    }
+    client->drain(link.from_client);
+    CHECK(link.from_client.segments.size() == 1 &&
+          link.from_client.segments[0].payload.size() == expected.size());
+    CHECK(std::ranges::equal(link.from_client.segments[0].payload.bytes(), expected));
+    fixture::transfer(link.from_client, *server);
+    server->drain(link.from_server);
+    CHECK(link.from_server.events.size() == 1 &&
+          link.from_server.events[0].type == tcp::TcpEventType::kData &&
+          std::ranges::equal(link.from_server.events[0].data.bytes(), expected));
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -467,5 +579,6 @@ int main() {
            test_syn_cookie_and_time_wait_reuse() ||
            test_tso_partial_sack_and_single_mss_retransmit() ||
            test_cubic_congestion_control() ||
-           test_cubic_high_bdp_west_and_tso_software_cksum();
+           test_cubic_high_bdp_west_and_tso_software_cksum() ||
+           test_rto_dupack_sack_guard_and_pending_coalesce();
 }
