@@ -497,7 +497,8 @@ galay::kernel::Task<void> McpHttpServer::listen(
     auto params = object_params(request);
     if (!params) {
         detail::log_task_status(
-            co_await send_response(conn, error(request.request.id, params.error()), keep_alive),
+            co_await send_response(
+                conn, error(request.request.id, params.error()), keep_alive, !keep_alive),
             "send_response");
         co_return;
     }
@@ -505,19 +506,36 @@ galay::kernel::Task<void> McpHttpServer::listen(
         .transform_error([](const std::string& message) { return McpError::invalid_params(message); });
     if (!requested) {
         detail::log_task_status(
-            co_await send_response(conn, error(request.request.id, requested.error()), keep_alive),
+            co_await send_response(
+                conn, error(request.request.id, requested.error()), keep_alive, !keep_alive),
             "send_response");
         co_return;
     }
 
     auto operation = Operation::acquire(m_activeSubscriptions);
-    if (!operation) co_return;
+    if (!operation) {
+        detail::log_task_status(
+            co_await send_response(
+                conn,
+                error(request.request.id,
+                      McpError::connection_closed("HTTP server is not accepting subscriptions"),
+                      503),
+                false,
+                true),
+            "send_response");
+        co_return;
+    }
     auto state = std::unique_ptr<Subscription>(new (std::nothrow) Subscription{
         request.request.id, accepted_filter(requested.value())});
     if (!state) {
         detail::log_task_status(
-            co_await send_response(conn, error(request.request.id,
-                McpError::overload("subscription allocation failed")), keep_alive),
+            co_await send_response(
+                conn,
+                error(request.request.id,
+                      McpError::overload("subscription allocation failed"),
+                      503),
+                false,
+                true),
             "send_response");
         co_return;
     }
@@ -525,7 +543,11 @@ galay::kernel::Task<void> McpHttpServer::listen(
     auto submitted = submit_registration(std::move(state));
     if (!submitted) {
         detail::log_task_status(
-            co_await send_response(conn, error(request.request.id, submitted.error()), keep_alive),
+            co_await send_response(
+                conn,
+                error(request.request.id, submitted.error(), 503),
+                false,
+                true),
             "send_response");
         co_return;
     }
@@ -533,6 +555,15 @@ galay::kernel::Task<void> McpHttpServer::listen(
     if (!registered || !*registered) {
         subscription->finished.store(true, std::memory_order_release);
         wake_owner();
+        detail::log_task_status(
+            co_await send_response(
+                conn,
+                error(request.request.id,
+                      McpError::connection_closed("HTTP subscription registration failed"),
+                      503),
+                false,
+                true),
+            "send_response");
         co_return;
     }
 
@@ -592,77 +623,125 @@ galay::kernel::Task<void> McpHttpServer::listen(
     wake_owner();
 }
 
-galay::kernel::Task<void> McpHttpServer::send_response(http::HttpConn& conn,
-                                                       const HttpResult& result,
-                                                       bool keep_alive)
+galay::kernel::Task<void> McpHttpServer::send_response(
+    http::HttpConn& conn,
+    const HttpResult& result,
+    bool keep_alive,
+    bool close_after_send,
+    const detail::HttpConnectionLease* lease)
 {
     detail::log_task_status(
         co_await detail::send_http_json(
-            conn, result.status, m_serverName, m_serverVersion, result.body, keep_alive),
+            conn, result.status, m_serverName, m_serverVersion,
+            result.body, keep_alive, {}, close_after_send,
+            &m_connections, lease),
         "send_http_json");
 }
 
 galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
                                                  http::HttpRequest& request)
 {
-    const bool keep_alive = detail::should_keep_alive(request);
-    if (request.body_str().size() > m_policy.transport.max_http_body_bytes) {
+    auto conn_res = co_await m_connections.begin_request(conn);
+    if (!conn_res || !*conn_res) {
         detail::log_task_status(
-            co_await send_response(conn, error(std::nullopt,
-                ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400), keep_alive),
+            co_await send_response(
+                conn,
+                error(std::nullopt, ErrorCodes::INTERNAL_ERROR, "Connection lock failed", std::nullopt, 500),
+                false,
+                true),
             "send_response");
         co_return;
     }
+    const detail::HttpConnectionLease lease = **conn_res;
+    const bool keep_alive_limit_reached =
+        m_policy.transport.max_keep_alive_requests > 0 &&
+        lease.keep_alive_requests >= m_policy.transport.max_keep_alive_requests;
+    const bool keep_alive_exceeded =
+        detail::is_keep_alive_exceeded(lease.keep_alive_requests, m_policy.transport);
+    const bool close_after_send = keep_alive_exceeded || !lease.peer.is_valid();
+    const bool keep_alive =
+        detail::should_keep_alive(request, keep_alive_limit_reached, lease.peer.is_valid());
+
+    auto finish_and_send = [&](const HttpResult& res) -> galay::kernel::Task<void> {
+        detail::log_task_status(
+            co_await m_connections.finish_request(lease, keep_alive),
+            "finish_request");
+        detail::log_task_status(
+            co_await send_response(conn, res, keep_alive, close_after_send, &lease),
+            "send_response");
+    };
+
     if (!detail::is_valid_local_origin(request)) {
         detail::log_task_status(
-            co_await send_response(conn, error(std::nullopt,
-                ErrorCodes::INVALID_REQUEST, "Invalid Origin", std::nullopt, 403), keep_alive),
-            "send_response");
+            co_await finish_and_send(
+                error(std::nullopt, ErrorCodes::INVALID_REQUEST, "Invalid Origin", std::nullopt, 403)),
+            "finish_and_send");
         co_return;
     }
     if (auto auth = detail::validate_http_auth(m_policy.http_auth, request); !auth) {
         detail::log_task_status(
-            co_await send_response(conn, error(std::nullopt,
-                ErrorCodes::INVALID_REQUEST, auth.error().message(), std::nullopt, 401), keep_alive),
-            "send_response");
+            co_await finish_and_send(
+                error(std::nullopt, ErrorCodes::INVALID_REQUEST, auth.error().message(), std::nullopt, 401)),
+            "finish_and_send");
+        co_return;
+    }
+    if (keep_alive_exceeded) {
+        detail::log_task_status(
+            co_await finish_and_send(
+                error(std::nullopt,
+                      ErrorCodes::INVALID_REQUEST,
+                      "Keep-alive request limit exceeded",
+                      std::nullopt,
+                      400)),
+            "finish_and_send");
+        co_return;
+    }
+    if (request.body_str().size() > m_policy.transport.max_http_body_bytes) {
+        detail::log_task_status(
+            co_await finish_and_send(
+                error(std::nullopt, ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400)),
+            "finish_and_send");
         co_return;
     }
     auto inFlight = detail::InFlightLease::try_acquire(
         m_inFlightRequests, m_policy.transport.max_in_flight_requests);
     if (!inFlight) {
         detail::log_task_status(
-            co_await send_response(conn, error(std::nullopt,
-                McpError::overload("Too many in-flight requests"), 503), keep_alive),
-            "send_response");
+            co_await finish_and_send(
+                error(std::nullopt, McpError::overload("Too many in-flight requests"), 503)),
+            "finish_and_send");
         co_return;
     }
     auto parsed = parse_request(request.body_str());
     if (!parsed) {
         detail::log_task_status(
-            co_await send_response(conn, error(std::nullopt, parsed.error()), keep_alive),
-            "send_response");
+            co_await finish_and_send(error(std::nullopt, parsed.error())),
+            "finish_and_send");
         co_return;
     }
     if (auto headerValidation = validate_headers(request, parsed.value()); !headerValidation) {
         detail::log_task_status(
-            co_await send_response(conn, error(parsed->request.id,
+            co_await finish_and_send(error(parsed->request.id,
                 ErrorCodes::HEADER_MISMATCH, "Header mismatch",
-                headerValidation.error().details(), 400), keep_alive),
-            "send_response");
+                headerValidation.error().details(), 400)),
+            "finish_and_send");
         co_return;
     }
     if (parsed->request.meta.protocolVersion != MCP_VERSION) {
         detail::log_task_status(
-            co_await send_response(conn, HttpResult{
+            co_await finish_and_send(HttpResult{
                 400, make_unsupported_protocol_version_response(
                          parsed->request.id,
                          parsed->request.meta.protocolVersion,
-                         {MCP_VERSION})}, keep_alive),
-            "send_response");
+                         {MCP_VERSION})}),
+            "finish_and_send");
         co_return;
     }
     if (parsed->request.method == Methods::SUBSCRIPTIONS_LISTEN) {
         inFlight.release();
+        detail::log_task_status(
+            co_await m_connections.finish_request(lease, false),
+            "finish_request");
         detail::log_task_status(
             co_await listen(conn, parsed.value(), keep_alive),
             "listen");
@@ -675,7 +754,7 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
     if (result.body.size() > m_policy.transport.max_response_bytes) {
         result = error(std::nullopt, ErrorCodes::INVALID_REQUEST, "Payload too large", std::nullopt, 400);
     }
-    detail::log_task_status(co_await send_response(conn, result, keep_alive), "send_response");
+    detail::log_task_status(co_await finish_and_send(result), "finish_and_send");
 }
 
 void McpHttpServer::start()
@@ -703,6 +782,7 @@ void McpHttpServer::start()
     m_httpServer.start(std::move(router));
     if (!m_httpServer.is_running()) {
         m_httpServer.stop();
+        m_connections.clear();
         m_lifecycle.store(LifecycleState::kStopped, std::memory_order_release);
         m_lifecycle.notify_all();
         return;
@@ -744,6 +824,7 @@ void McpHttpServer::start()
         }
     }
     m_httpServer.stop();
+    m_connections.clear();
     m_lifecycle.store(LifecycleState::kStopped, std::memory_order_release);
     m_lifecycle.notify_all();
 }

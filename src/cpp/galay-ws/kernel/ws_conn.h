@@ -80,9 +80,14 @@ struct WsEchoDirectSendState {
 template<typename ConnT>
 inline bool try_prepare_ws_echo_zero_copy(ConnT* conn,
                                           const WsReaderSetting& reader_setting,
+                                          bool first_frame,
                                           WsEchoDirectSendState& direct_send,
                                           std::string& message,
                                           WsOpcode& opcode) {
+    if (!conn->m_is_server || !first_frame) {
+        return false;
+    }
+
     auto read_iovecs = borrow_read_iovecs(conn->m_ring_buffer);
     WsConsumeFastPathView view;
     if (!bind_ws_consume_fast_path_view(read_iovecs.data(), read_iovecs.size(), conn->m_is_server, view)) {
@@ -110,7 +115,7 @@ inline bool try_prepare_ws_echo_zero_copy(ConnT* conn,
 
     if (view.payload_iovecs.size() == 1 &&
         view.payload_data != nullptr &&
-        view.payload_offset >= header_size) {
+        view.contiguous_headroom >= header_size) {
         ws_apply_mask_in_place(view.payload_data, view.payload_length, view.masking_key);
         std::memcpy(view.payload_data - header_size, direct_send.header, header_size);
 
@@ -172,8 +177,12 @@ struct WsEchoMachine {
                        opcode,
                        conn->m_is_server,
                        !conn->m_is_server,
-                       nullptr)
-        , m_writer(resolve_writer_setting(conn, writer_setting), conn->m_socket)
+                       nullptr,
+                       true,
+                       conn->ensure_fragment_progress())
+        , m_writer(resolve_writer_setting(conn, writer_setting),
+                   conn->m_socket,
+                   conn->ensure_write_mutex())
         , m_message(&message)
         , m_opcode(&opcode)
         , m_preserve_message(preserve_message)
@@ -299,7 +308,7 @@ private:
 
         if (*m_opcode == WsOpcode::Text || *m_opcode == WsOpcode::Binary) {
             ++m_conn->m_echo_counters.composite_hits;
-            const auto frame = (*m_opcode == WsOpcode::Text)
+            auto frame = (*m_opcode == WsOpcode::Text)
                 ? (m_preserve_message
                        ? WsFrameParser::create_text_frame(*m_message)
                        : WsFrameParser::create_text_frame(std::move(*m_message)))
@@ -318,6 +327,9 @@ private:
                 return advance_write();
             }
             if (*m_opcode == WsOpcode::Close) {
+                if (m_conn->m_fragment_progress != nullptr) {
+                    m_conn->m_fragment_progress->reset();
+                }
                 m_writer.prepare_send_frame(WsFrameParser::create_close_frame(WsCloseCode::Normal));
                 m_close_after_send = true;
                 m_stage = Stage::kWrite;
@@ -389,7 +401,12 @@ private:
 
     bool try_prepare_zero_copy() {
         return try_prepare_ws_echo_zero_copy(
-            m_conn, m_reader_setting, m_direct_send, *m_message, *m_opcode);
+            m_conn,
+            m_reader_setting,
+            m_read_state.m_first_frame,
+            m_direct_send,
+            *m_message,
+            *m_opcode);
     }
 
     void finish_loop_message() {
@@ -441,8 +458,12 @@ struct WsSslEchoMachine {
                        opcode,
                        conn->m_is_server,
                        !conn->m_is_server,
-                       nullptr)
-        , m_writer(resolve_writer_setting(conn, writer_setting), conn->m_socket)
+                       nullptr,
+                       true,
+                       conn->ensure_fragment_progress())
+        , m_writer(resolve_writer_setting(conn, writer_setting),
+                   conn->m_socket,
+                   conn->ensure_write_mutex())
         , m_message_ptr(&message)
         , m_opcode_ptr(&opcode)
         , m_preserve_message(preserve_message)
@@ -596,6 +617,9 @@ private:
                 return advance_write();
             }
             if (*m_opcode_ptr == WsOpcode::Close) {
+                if (m_conn->m_fragment_progress != nullptr) {
+                    m_conn->m_fragment_progress->reset();
+                }
                 m_writer.prepare_send_frame(WsFrameParser::create_close_frame(WsCloseCode::Normal));
                 m_close_after_send = true;
                 m_stage = Stage::kWrite;
@@ -662,7 +686,12 @@ private:
 
     bool try_prepare_zero_copy() {
         return try_prepare_ws_echo_zero_copy(
-            m_conn, m_reader_setting, m_direct_send, *m_message_ptr, *m_opcode_ptr);
+            m_conn,
+            m_reader_setting,
+            m_read_state.m_first_frame,
+            m_direct_send,
+            *m_message_ptr,
+            *m_opcode_ptr);
     }
 
     void finish_loop_message() {
@@ -824,11 +853,8 @@ public:
     WsReaderImpl<SocketType> get_reader(const WsReaderSetting& setting = WsReaderSetting()) {
         // use_mask: 客户端需要mask，服务器不需要
         bool use_mask = !m_is_server;
-        if (!m_fragment_progress) {
-            m_fragment_progress = std::make_shared<detail::WsFragmentProgress>();
-        }
         return WsReaderImpl<SocketType>(
-            m_ring_buffer, setting, m_socket, m_is_server, use_mask, m_fragment_progress);
+            m_ring_buffer, setting, m_socket, m_is_server, use_mask, ensure_fragment_progress());
     }
 
     /**
@@ -839,10 +865,7 @@ public:
     WsWriterImpl<SocketType> get_writer(WsWriterSetting setting) {
         // 客户端需要mask，服务器不需要
         setting.use_mask = !m_is_server;
-        if (!m_write_mutex) {
-            m_write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
-        }
-        return WsWriterImpl<SocketType>(setting, m_socket, m_write_mutex);
+        return WsWriterImpl<SocketType>(setting, m_socket, ensure_write_mutex());
     }
 
     /**
@@ -1077,9 +1100,24 @@ private:
         }
     }
 
+    const std::shared_ptr<galay::kernel::AsyncMutex>& ensure_write_mutex() {
+        if (!m_write_mutex) {
+            m_write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+        }
+        return m_write_mutex;
+    }
+
+    const std::shared_ptr<detail::WsFragmentProgress>& ensure_fragment_progress() {
+        if (!m_fragment_progress) {
+            m_fragment_progress = std::make_shared<detail::WsFragmentProgress>();
+        }
+        return m_fragment_progress;
+    }
+
     friend bool detail::try_prepare_ws_echo_zero_copy<WsConnImpl<SocketType>>(
         WsConnImpl<SocketType>*,
         const WsReaderSetting&,
+        bool,
         detail::WsEchoDirectSendState&,
         std::string&,
         WsOpcode&);

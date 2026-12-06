@@ -111,7 +111,8 @@ private:
                                                  int status_code = 200,
                                                  std::string_view session_id = {},
                                                  bool keep_alive = true,
-                                                 bool close_after_send = false);
+                                                 bool close_after_send = false,
+                                                 const detail::HttpConnectionLease* lease = nullptr);
     galay::kernel::Task<void> process_request(const std::string& requestBody,
                                               std::string_view requestSessionId,
                                               std::string& responseJson,

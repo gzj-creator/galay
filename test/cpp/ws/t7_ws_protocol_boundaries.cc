@@ -365,7 +365,7 @@ void test_heartbeat_ping_pong_and_timeout()
         .build();
     check(runtime.start().has_value(), "ws heartbeat runtime start failed");
 
-    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+    auto hb_coro_fn = [&]() -> galay::kernel::Task<bool> {
         AsyncTcpSocket sock(::GHandle{.fd = fds[0]});
         if (!sock.option().handle_non_block()) {
             auto closed = co_await sock.close();
@@ -407,7 +407,8 @@ void test_heartbeat_ping_pong_and_timeout()
         const bool timed_out = r3.has_value() && !r3->has_value() && r3->error().code() == kWsTimeout;
         auto closed = co_await conn.close();
         co_return timed_out && closed.has_value();
-    }());
+    };
+    auto join = runtime.spawn_io(hb_coro_fn());
 
     bool server_ok = false;
     if (join) {
@@ -843,6 +844,544 @@ void test_writer_lock_handoff_no_message_drop()
           "writer lock handoff dropped or reordered frames");
 }
 
+std::string flatten_iovec_span(const struct iovec* iovecs, size_t count)
+{
+    std::string out;
+    for (size_t i = 0; i < count; ++i) {
+        out.append(static_cast<const char*>(iovecs[i].iov_base), iovecs[i].iov_len);
+    }
+    return out;
+}
+
+void test_echo_zero_copy_wrapped_header_and_gates()
+{
+    // 1. Wrapped 8-byte client frame header (7 bytes at end of RingBuffer, 1 byte at start of RingBuffer)
+    //    so payload (126 bytes) is contiguous at offset 1 of buffer (contiguous_headroom == 1 < header_size == 4).
+    {
+        const std::string payload(126, 'W');
+        const std::string encoded = encode_masked_frame(WsOpcode::Text, payload, true);
+        check(encoded.size() == 8 + 126, "126-byte masked frame must have 8-byte header");
+
+        RingBuffer ring(200);
+        const std::string pad(200 - 7, 'P');
+        write_all(ring, pad);
+        ring.consume(pad.size() - 10);
+        write_all(ring, encoded);
+        ring.consume(10);
+
+        auto read_iovs = galay::http::borrow_read_iovecs(ring);
+        galay::websocket::detail::WsConsumeFastPathView view;
+        check(galay::websocket::detail::bind_ws_consume_fast_path_view(
+                  read_iovs.data(), read_iovs.size(), true, view),
+              "wrapped-header frame should bind fast-path view");
+        check(view.payload_iovecs.size() == 1 && view.contiguous_headroom == 1,
+              "wrapped-header contiguous payload must report contiguous_headroom == 1");
+
+        AsyncTcpSocket socket;
+        WsConn conn(std::move(socket), std::move(ring), true);
+        std::string message;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> machine(
+            &conn, WsReaderSetting(), WsWriterSetting::by_server(), message, opcode, false);
+
+        const auto action = machine.advance();
+        check(action.signal == MachineSignal::kWaitWritev,
+              "wrapped-header echo should enter writev without underflowing ring buffer");
+        check(!machine.m_direct_send.use_contiguous() && machine.m_direct_send.use_cursor(),
+              "wrapped-header with insufficient headroom must use cursor instead of payload_data - header_size");
+        const std::string expected_echo = encode_unmasked_frame(WsOpcode::Text, payload, true);
+        check(flatten_iovec_span(action.iovecs, action.iov_count) == expected_echo,
+              "wrapped-header echo wire bytes mismatch");
+    }
+
+    // 2. Client connection (is_server == false) must NEVER emit unmasked server echo frames via zero-copy.
+    {
+        AsyncTcpSocket socket;
+        RingBuffer ring(512);
+        write_all(ring, encode_unmasked_frame(WsOpcode::Text, "client-side-echo", true));
+        WsConn client_conn(std::move(socket), std::move(ring), false);
+        std::string message;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> machine(
+            &client_conn, WsReaderSetting(), WsWriterSetting::by_client(), message, opcode, false);
+
+        const auto action = machine.advance();
+        check(action.signal == MachineSignal::kWaitWritev,
+              "client echo should prepare masked writev");
+        check(client_conn.m_echo_counters.zero_copy_hits == 0,
+              "client connection must not hit server unmasked zero-copy path");
+        const std::string wire = flatten_iovec_span(action.iovecs, action.iov_count);
+        check(wire.size() >= 6 && (static_cast<uint8_t>(wire[1]) & 0x80U) != 0,
+              "client echo must emit a masked frame");
+    }
+
+    // 3. Mid-fragmentation FIN=1 non-continuation data frame must fail with kWsProtocolError (not zero-copy echoed).
+    {
+        AsyncTcpSocket socket;
+        RingBuffer ring(512);
+        write_all(ring, encode_masked_frame(WsOpcode::Text, "frag-start", false));
+        write_all(ring, encode_masked_frame(WsOpcode::Ping, "p", true));
+        write_all(ring, encode_masked_frame(WsOpcode::Text, "illegal-fin1", true));
+        WsConn conn(std::move(socket), std::move(ring), true);
+        std::string message;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> machine(
+            &conn, WsReaderSetting(), WsWriterSetting::by_server(), message, opcode, false, true);
+
+        const auto pong_action = machine.advance();
+        check(pong_action.signal == MachineSignal::kWaitWritev,
+              "interleaved ping should schedule pong write");
+        const std::string pong_wire = flatten_iovec_span(pong_action.iovecs, pong_action.iov_count);
+        machine.on_write(std::expected<size_t, galay::kernel::IOError>(pong_wire.size()));
+
+        const auto err_action = machine.advance();
+        check(err_action.signal == MachineSignal::kComplete &&
+                  err_action.result.has_value() &&
+                  !err_action.result->has_value() &&
+                  err_action.result->error().code() == kWsProtocolError,
+              "mid-fragmentation FIN=1 Text frame must fail with kWsProtocolError");
+        check(conn.m_echo_counters.zero_copy_hits == 0,
+              "mid-fragmentation FIN=1 frame must not bypass protocol validation via zero-copy");
+    }
+
+    // 4. Non-zero-copy consume echo must move (not deep-copy) assembled payload into writer.
+    {
+        AsyncTcpSocket socket;
+        RingBuffer ring(1024);
+        write_all(ring, encode_masked_frame(WsOpcode::Text, std::string(160, 'M'), false));
+        write_all(ring, encode_masked_frame(WsOpcode::Continuation, std::string(160, 'N'), true));
+        WsConn conn(std::move(socket), std::move(ring), true);
+        std::string message;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> machine(
+            &conn, WsReaderSetting(), WsWriterSetting::by_server(), message, opcode, false, false);
+
+        const auto action = machine.advance();
+        check(action.signal == MachineSignal::kWaitWritev,
+              "fragmented consume echo should prepare writev");
+        check(message.empty(), "consume echo should move out of caller message buffer");
+        check(machine.m_writer.m_payload_buffer.size() == 320,
+              "writer payload buffer should own moved 320-byte payload");
+    }
+}
+
+void test_echo_interleaved_ping_during_fragmentation()
+{
+    // 1. echo_loop_consume preserves fragmentation across interleaved Ping
+    {
+        AsyncTcpSocket socket;
+        RingBuffer ring(1024);
+        write_all(ring, encode_masked_frame(WsOpcode::Text, "frag-A-", false));
+        write_all(ring, encode_masked_frame(WsOpcode::Ping, "ping-mid", true));
+        write_all(ring, encode_masked_frame(WsOpcode::Continuation, "frag-B", true));
+        write_all(ring, encode_masked_frame(WsOpcode::Close, std::string("\x03\xE8", 2), true));
+        WsConn conn(std::move(socket), std::move(ring), true);
+        std::string scratch;
+        WsOpcode opcode = WsOpcode::Close;
+        galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> machine(
+            &conn, WsReaderSetting(), WsWriterSetting::by_server(), scratch, opcode, false, true);
+
+        const auto a1 = machine.advance();
+        check(a1.signal == MachineSignal::kWaitWritev, "expected Pong writev");
+        const std::string w1 = flatten_iovec_span(a1.iovecs, a1.iov_count);
+        check(w1 == encode_unmasked_frame(WsOpcode::Pong, "ping-mid", true), "Pong wire mismatch");
+        machine.on_write(std::expected<size_t, galay::kernel::IOError>(w1.size()));
+
+        const auto a2 = machine.advance();
+        check(a2.signal == MachineSignal::kWaitWritev, "expected reassembled Text writev");
+        const std::string w2 = flatten_iovec_span(a2.iovecs, a2.iov_count);
+        check(w2 == encode_unmasked_frame(WsOpcode::Text, "frag-A-frag-B", true),
+              "echo_loop_consume failed to reassemble fragmented message across Ping");
+        machine.on_write(std::expected<size_t, galay::kernel::IOError>(w2.size()));
+
+        const auto a3 = machine.advance();
+        check(a3.signal == MachineSignal::kWaitWritev, "expected Close writev");
+        const std::string w3 = flatten_iovec_span(a3.iovecs, a3.iov_count);
+        machine.on_write(std::expected<size_t, galay::kernel::IOError>(w3.size()));
+
+        const auto a4 = machine.advance();
+        check(a4.signal == MachineSignal::kComplete && a4.result.has_value() &&
+                  a4.result->has_value() && *a4.result.value(),
+              "echo_loop_consume should complete cleanly after Close");
+    }
+
+    // 2. Consecutive echo_once operations share conn->m_fragment_progress across Ping fallback
+    {
+        AsyncTcpSocket socket;
+        RingBuffer ring(1024);
+        write_all(ring, encode_masked_frame(WsOpcode::Text, "once-1-", false));
+        write_all(ring, encode_masked_frame(WsOpcode::Ping, "p", true));
+        write_all(ring, encode_masked_frame(WsOpcode::Continuation, "once-2", true));
+        WsConn conn(std::move(socket), std::move(ring), true);
+
+        std::string msg1;
+        WsOpcode op1 = WsOpcode::Close;
+        {
+            galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> m1(
+                &conn, WsReaderSetting(), WsWriterSetting::by_server(), msg1, op1, true, false);
+            const auto r1 = m1.advance();
+            check(r1.signal == MachineSignal::kComplete && op1 == WsOpcode::Ping && msg1 == "p",
+                  "first echo_once should return interleaved Ping fallback");
+        }
+
+        std::string msg2;
+        WsOpcode op2 = WsOpcode::Close;
+        {
+            galay::websocket::detail::WsEchoMachine<AsyncTcpSocket> m2(
+                &conn, WsReaderSetting(), WsWriterSetting::by_server(), msg2, op2, true, false);
+            const auto r2 = m2.advance();
+            check(r2.signal == MachineSignal::kWaitWritev &&
+                      op2 == WsOpcode::Text && msg2 == "once-1-once-2",
+                  "second echo_once should resume stashed fragment progress from WsConn");
+        }
+    }
+}
+
+void test_multi_read_frame_limits_and_standalone_reader_lifetime()
+{
+    WsReaderSetting limit_setting;
+    limit_setting.max_frame_size = 100;
+    limit_setting.max_message_size = 100;
+
+    const std::string exact_payload(100, 'L');
+    const std::string exact_wire = encode_masked_frame(WsOpcode::Binary, exact_payload, true);
+    check(exact_wire.size() == 106, "100-byte masked binary frame wire size must be 106");
+
+    // 1. WsFrameReadState: valid 100-byte frame delivered across 2 reads (66 + 40 bytes) must succeed
+    {
+        RingBuffer ring(256);
+        WsFrame frame;
+        galay::websocket::detail::WsFrameReadState state(ring, limit_setting, frame, true);
+
+        check(state.prepare_recv_window(), "prepare_recv_window chunk 1");
+        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        check(!w1.empty() && w1[0].iov_len >= 66, "write iovec chunk 1");
+        std::memcpy(w1[0].iov_base, exact_wire.data(), 66);
+        state.on_bytes_received(66);
+        check(!state.parse_from_buffer(), "partial 100-byte frame should wait for more data");
+
+        check(state.prepare_recv_window(), "prepare_recv_window chunk 2");
+        const auto write_iovs = galay::http::borrow_write_iovecs(ring);
+        check(!write_iovs.empty() && write_iovs[0].iov_len >= 40, "write iovec space");
+        std::memcpy(write_iovs[0].iov_base, exact_wire.data() + 66, 40);
+        state.on_bytes_received(40);
+        check(state.parse_from_buffer(), "complete 100-byte frame should parse");
+        const auto res = state.take_result();
+        check(res.has_value() && frame.payload == exact_payload,
+              "multi-read frame == max_frame_size should succeed without double-counting");
+    }
+
+    // 2. WsMessageReadState: valid 100-byte frame across 2 reads succeeds; 101-byte partial frame fails
+    {
+        RingBuffer ring(256);
+        std::string msg;
+        WsOpcode op = WsOpcode::Close;
+        galay::websocket::detail::WsMessageReadState state(
+            ring, limit_setting, msg, op, true, false, nullptr);
+
+        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        check(!w1.empty() && w1[0].iov_len >= 70, "msg write iovec chunk 1");
+        std::memcpy(w1[0].iov_base, exact_wire.data(), 70);
+        state.on_bytes_received(70);
+        check(!state.parse_from_buffer(), "partial 100-byte message should wait for more data");
+
+        const auto write_iovs = galay::http::borrow_write_iovecs(ring);
+        std::memcpy(write_iovs[0].iov_base, exact_wire.data() + 70, 36);
+        state.on_bytes_received(36);
+        check(state.parse_from_buffer(), "complete 100-byte message should finish");
+        const auto res = state.take_result();
+        check(res.has_value() && msg == exact_payload,
+              "multi-read message == max_message_size should succeed");
+    }
+    {
+        const std::string over_wire = encode_masked_frame(WsOpcode::Binary, std::string(101, 'X'), true);
+        RingBuffer ring(256);
+        std::string msg;
+        WsOpcode op = WsOpcode::Close;
+        galay::websocket::detail::WsMessageReadState state(
+            ring, limit_setting, msg, op, true, false, nullptr);
+
+        const auto w1 = galay::http::borrow_write_iovecs(ring);
+        check(!w1.empty() && w1[0].iov_len >= 60, "over_wire write iovec");
+        std::memcpy(w1[0].iov_base, over_wire.data(), 60);
+        state.on_bytes_received(60);
+        check(state.parse_from_buffer(), "partial 101-byte message must fail immediately");
+        const auto res = state.take_result();
+        check(!res.has_value() && res.error().code() == kWsMessageTooLarge,
+              "partial 101-byte message must return kWsMessageTooLarge");
+    }
+
+    // 3. Standalone temporary WsReader destroyed before its awaitable runs must keep WsFragmentProgress alive
+    {
+        int fds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair standalone reader failed");
+
+        std::thread sender([peer_fd = fds[1]] {
+            send_all_fd(peer_fd, encode_masked_frame(WsOpcode::Text, "temp-", false));
+            send_all_fd(peer_fd, encode_masked_frame(WsOpcode::Continuation, "reader", true));
+        });
+
+        galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        check(runtime.start().has_value(), "standalone reader runtime start failed");
+
+        auto standalone_fn = [fd = fds[0]]() -> galay::kernel::Task<bool> {
+            AsyncTcpSocket sock(::GHandle{.fd = fd});
+            if (!sock.option().handle_non_block()) {
+                auto closed = co_await sock.close();
+                if (!closed) {
+                    std::cerr << "[T7] standalone close failed\n";
+                }
+                co_return false;
+            }
+            RingBuffer ring(1024);
+            std::string message;
+            WsOpcode opcode = WsOpcode::Close;
+            using ReadOp = decltype(std::declval<WsReader&>().get_message(message, opcode));
+            std::optional<ReadOp> op;
+            {
+                WsReader temp_reader(ring, WsReaderSetting(), sock, true, false);
+                op.emplace(temp_reader.get_message(message, opcode));
+            }
+            auto res = co_await std::move(*op);
+            auto closed = co_await sock.close();
+            co_return closed.has_value() && res.has_value() && *res &&
+                      opcode == WsOpcode::Text && message == "temp-reader";
+        };
+        auto join = runtime.spawn_io(standalone_fn());
+
+        bool ok = false;
+        if (join) {
+            auto joined = join->join();
+            ok = joined.has_value() && *joined;
+        }
+        runtime.stop();
+        sender.join();
+        ::close(fds[1]);
+        check(ok, "standalone temporary WsReader awaitable failed");
+    }
+}
+
+void test_session_upgrade_teardown_and_writer_slot_lifecycle()
+{
+    int fds[2]{-1, -1};
+    check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair lifecycle failed");
+
+    std::vector<std::string> peer_frames;
+    galay::kernel::AsyncWaiter<void> start_reading_peer;
+    std::atomic<bool> allow_peer_drain{false};
+
+    std::thread peer_thread([peer_fd = fds[1], &peer_frames, &allow_peer_drain] {
+        while (!allow_peer_drain.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        // Drain HTTP upgrade request bytes sent during armed upgrade teardown test, then read WS frames
+        char scratch[4096];
+        std::string raw;
+        while (true) {
+            const ssize_t n = ::recv(peer_fd, scratch, sizeof(scratch), 0);
+            if (n <= 0) {
+                break;
+            }
+            raw.append(scratch, static_cast<size_t>(n));
+        }
+        // Strip any HTTP "GET /..." upgrade headers at the front before decoding WS frames
+        while (raw.starts_with("GET ")) {
+            const auto end = raw.find("\r\n\r\n");
+            if (end == std::string::npos) {
+                return;
+            }
+            raw.erase(0, end + 4);
+        }
+        while (!raw.empty()) {
+            iovec iov{raw.data(), raw.size()};
+            WsFrame f;
+            auto parsed = WsFrameParser::from_io_vec(&iov, 1, f, false);
+            if (!parsed.has_value()) {
+                return;
+            }
+            raw.erase(0, *parsed);
+            peer_frames.push_back(std::move(f.payload));
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    check(runtime.start().has_value(), "lifecycle runtime start failed");
+
+    auto lifecycle_fn = [&runtime, fd = fds[0], &allow_peer_drain]() -> galay::kernel::Task<bool> {
+        AsyncTcpSocket sock(::GHandle{.fd = fd});
+        if (!sock.option().handle_non_block()) {
+            allow_peer_drain.store(true, std::memory_order_release);
+            auto closed = co_await sock.close();
+            if (!closed) {
+                std::cerr << "[T7] sock close failed\n";
+            }
+            co_return false;
+        }
+        auto parsed_url = WsUrl::parse("ws://127.0.0.1:8080/ws");
+        check(parsed_url.has_value(), "WsUrl::parse failed");
+
+        // A. Armed WsSessionUpgradeOperation move-assignment and destruction before m_flow UAF check
+        {
+            WsSession session(sock, *parsed_url, WsWriterSetting::by_client());
+            auto upgrader1 = session.upgrade();
+            auto upgrader2 = session.upgrade();
+            {
+                auto op1 = upgrader1();
+                // Simulate armed inner operation via timeout cancel (1ms timeout when peer has not replied)
+                auto r_timeout = co_await std::move(op1).timeout(std::chrono::milliseconds(5));
+                check(!r_timeout.has_value(), "upgrade without peer reply must time out");
+
+                // Also exercise move-assignment and unawaited destruction cleanly
+                auto op_a = upgrader1();
+                auto op_b = upgrader2();
+                op_a = std::move(op_b);
+            }
+            check(sock.controller()->m_sequence_owner[galay::kernel::IOController::READ] == nullptr &&
+                      sock.controller()->m_sequence_owner[galay::kernel::IOController::WRITE] == nullptr,
+                  "WsSessionUpgradeOperation teardown must release IOController sequence owners");
+        }
+
+        // B. WsWriter with nullptr write_mutex must allocate its own mutex + clean up abandoned operations
+        WsWriter writer(WsWriterSetting::by_server(), sock, nullptr);
+        check(writer.m_write_mutex != nullptr, "WsWriter must always allocate non-null m_write_mutex");
+
+        {
+            auto unawaited = writer.send_text("MUST-NOT-SEND-1");
+        }
+        check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
+              "unawaited SendOperation must reset pending state and unlock mutex");
+
+        {
+            auto timed_unawaited =
+                writer.send_text("MUST-NOT-SEND-2").timeout(std::chrono::milliseconds(100));
+            auto awaiter = std::move(timed_unawaited).operator co_await();
+            check(!awaiter.await_ready(), "timed awaiter with payload should not be trivially ready");
+        }
+        check(writer.get_remaining_bytes() == 0 && !writer.m_write_mutex->is_locked(),
+              "abandoned initial-suspend execute_send must reset pending state and unlock mutex");
+
+        allow_peer_drain.store(true, std::memory_order_release);
+
+        // Concurrent sends on writer (with auto-allocated m_write_mutex)
+        galay::kernel::AsyncWaiter<bool> c_done;
+        auto* sched = runtime.get_io_scheduler(0);
+        check(sched != nullptr, "scheduler missing");
+        check(galay::kernel::schedule_task(
+                  sched,
+                  [](WsWriter* w, galay::kernel::AsyncWaiter<bool>* done) -> galay::kernel::Task<void> {
+                      for (int i = 0; i < 4; ++i) {
+                          auto r = co_await w->send_text("conc-B-" + std::to_string(i));
+                          if (!r || !*r) {
+                              check(done->notify(false), "notify failed");
+                              co_return;
+                          }
+                      }
+                      check(done->notify(true), "notify failed");
+                      co_return;
+                  }(&writer, &c_done)),
+              "schedule concurrent writer failed");
+
+        for (int i = 0; i < 4; ++i) {
+            auto r = co_await writer.send_text("conc-A-" + std::to_string(i));
+            check(r.has_value() && *r, "concurrent send A failed");
+        }
+        auto b_ok = co_await c_done.wait();
+        auto closed = co_await sock.close();
+        co_return closed.has_value() && b_ok.has_value() && *b_ok;
+    };
+    auto join = runtime.spawn_io(lifecycle_fn());
+
+    bool main_ok = false;
+    if (join) {
+        auto joined = join->join();
+        main_ok = joined.has_value() && *joined;
+    }
+
+    // D. Dedicated socketpair for single-deadline .timeout(ms) budget across lock wait + blocked writev
+    bool deadline_ok = false;
+    {
+        int tfds[2]{-1, -1};
+        check(::socketpair(AF_UNIX, SOCK_STREAM, 0, tfds) == 0, "timeout socketpair failed");
+        int sndbuf = 4096;
+        if (::setsockopt(tfds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
+            std::cerr << "[T7] setsockopt SO_SNDBUF warning\n";
+        }
+        const std::string fill(65536, 'F');
+        while (::send(tfds[0], fill.data(), fill.size(), MSG_DONTWAIT) > 0) {
+        }
+
+        auto tcoro_fn = [&runtime, tfd = tfds[0]]() -> galay::kernel::Task<bool> {
+            AsyncTcpSocket tsock(::GHandle{.fd = tfd});
+            if (!tsock.option().handle_non_block()) {
+                auto closed = co_await tsock.close();
+                if (!closed) {
+                    std::cerr << "[T7] tsock close failed\n";
+                }
+                co_return false;
+            }
+            auto mtx = std::make_shared<galay::kernel::AsyncMutex>();
+            WsWriter twriter(WsWriterSetting::by_server(), tsock, mtx);
+            auto guard_lock = co_await mtx->lock();
+            check(guard_lock.has_value(), "manual mtx lock failed");
+
+            auto* sched = runtime.get_io_scheduler(0);
+            check(sched != nullptr, "timeout scheduler missing");
+            std::thread releaser([sched, mtx]() {
+                std::this_thread::sleep_for(std::chrono::milliseconds(45));
+                check(galay::kernel::schedule_task(
+                          sched,
+                          [](std::shared_ptr<galay::kernel::AsyncMutex> m) -> galay::kernel::Task<void> {
+                              m->unlock();
+                              co_return;
+                          }(mtx)),
+                      "schedule unlock failed");
+            });
+
+            const auto start = std::chrono::steady_clock::now();
+            auto res = co_await twriter
+                .send_text(std::string(256 * 1024, 'T'))
+                .timeout(std::chrono::milliseconds(80));
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            releaser.join();
+
+            const bool single_budget =
+                !res.has_value() &&
+                res.error().code() == kWsTimeout &&
+                elapsed_ms < 140 &&
+                twriter.get_remaining_bytes() == 0 &&
+                !mtx->is_locked();
+            auto closed = co_await tsock.close();
+            co_return closed.has_value() && single_budget;
+        };
+        auto tjoin = runtime.spawn_io(tcoro_fn());
+
+        if (tjoin) {
+            auto tjoined = tjoin->join();
+            deadline_ok = tjoined.has_value() && *tjoined;
+        }
+        ::close(tfds[1]);
+    }
+
+    runtime.stop();
+    peer_thread.join();
+    ::close(fds[1]);
+
+    check(main_ok, "session upgrade teardown / abandoned send / concurrent writer test failed");
+    check(deadline_ok, "writer .timeout(ms) did not enforce single deadline budget or leaked state");
+    check(peer_frames.size() == 8, "peer must receive exactly the 8 awaited concurrent frames");
+    for (const auto& frame_payload : peer_frames) {
+        check(frame_payload.starts_with("conc-A-") || frame_payload.starts_with("conc-B-"),
+              "abandoned or corrupted payload leaked onto wire: " + frame_payload);
+    }
+}
+
 } // namespace
 
 int main()
@@ -856,6 +1395,10 @@ int main()
     test_heartbeat_ping_pong_and_timeout();
     test_heartbeat_fragmented_message_and_concurrent_writes();
     test_writer_lock_handoff_no_message_drop();
+    test_echo_zero_copy_wrapped_header_and_gates();
+    test_echo_interleaved_ping_during_fragmentation();
+    test_multi_read_frame_limits_and_standalone_reader_lifetime();
+    test_session_upgrade_teardown_and_writer_slot_lifecycle();
 
     std::cout << "T7-WsProtocolBoundaries PASS\n";
     return 0;

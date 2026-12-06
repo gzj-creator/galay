@@ -4,7 +4,9 @@
  */
 
 #include <galay/cpp/galay-mcp/v2/server/http_server.h>
+#include <galay/cpp/galay-mcp/v2/client/client.h>
 #include <galay/cpp/galay-kernel/async/async_waiter.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <arpa/inet.h>
 #include <chrono>
@@ -17,6 +19,16 @@
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
+
+namespace galay::mcp::v2 {
+struct McpHttpServerTestAccess {
+    static void close_subscription_admission(McpHttpServer& s) noexcept
+    {
+        s.m_activeSubscriptions.fetch_or(
+            McpHttpServer::kAdmissionClosed, std::memory_order_acq_rel);
+    }
+};
+} // namespace galay::mcp::v2
 
 namespace {
 
@@ -459,6 +471,223 @@ int main()
                  "server shutdown did not close the listen stream gracefully")) {
         return 1;
     }
+
+    // Regression 1: v2 McpHttpServer must emit Connection: close when hitting max_keep_alive_requests
+    //               and return 503 + close on subscriptions/listen when admission is closed.
+    {
+        const uint16_t kaPort = port();
+        if (!require(kaPort != 0, "failed to select v2 keep-alive test port")) {
+            return 1;
+        }
+        galay::mcp::v2::McpHttpServer kaServer("127.0.0.1", kaPort, 1, 1);
+        galay::mcp::McpProductionPolicy kaPolicy;
+        kaPolicy.transport.max_keep_alive_requests = 2;
+        kaServer.set_production_policy(kaPolicy);
+
+        std::thread kaThread([&kaServer] { kaServer.start(); });
+        const int kaProbe = connect_to(kaPort);
+        if (!require(kaProbe >= 0, "v2 keep-alive server did not start")) {
+            kaServer.stop();
+            kaThread.join();
+            return 1;
+        }
+        ::close(kaProbe);
+
+        const int kaFd = connect_to(kaPort);
+        if (!require(kaFd >= 0, "v2 keep-alive client connect failed")) {
+            kaServer.stop();
+            kaThread.join();
+            return 1;
+        }
+        auto build_keep_alive_req = [&](std::string_view reqBody) {
+            std::string req =
+                "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                "Content-Type: application/json\r\n"
+                "Connection: keep-alive\r\n"
+                "Accept: application/json, text/event-stream\r\n"
+                "MCP-Protocol-Version: 2026-07-28\r\n"
+                "Mcp-Method: server/discover\r\n"
+                "Content-Length: ";
+            req += std::to_string(reqBody.size());
+            req += "\r\n\r\n";
+            req.append(reqBody.data(), reqBody.size());
+            return req;
+        };
+
+        auto read_one_http_resp = [](int fd) -> std::string {
+            std::string resp;
+            char buf[2048];
+            std::size_t totalExpected = 0;
+            while (true) {
+                const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                resp.append(buf, static_cast<std::size_t>(n));
+                if (totalExpected == 0) {
+                    const auto hdrEnd = resp.find("\r\n\r\n");
+                    if (hdrEnd != std::string::npos) {
+                        const auto clPos = resp.find("Content-Length: ");
+                        if (clPos != std::string::npos && clPos < hdrEnd) {
+                            const auto clLen = static_cast<std::size_t>(
+                                std::strtoull(resp.c_str() + clPos + 16, nullptr, 10));
+                            totalExpected = hdrEnd + 4 + clLen;
+                        }
+                    }
+                }
+                if (totalExpected > 0 && resp.size() >= totalExpected) {
+                    break;
+                }
+            }
+            return resp;
+        };
+
+        send_all(kaFd, build_keep_alive_req(discover));
+        const auto kaResp1 = read_one_http_resp(kaFd);
+        send_all(kaFd, build_keep_alive_req(discover));
+        const auto kaResp2 = read_one_http_resp(kaFd);
+        char eofCheck[8];
+        const ssize_t kaEof = ::recv(kaFd, eofCheck, sizeof(eofCheck), 0);
+        ::close(kaFd);
+
+        // Close subscription admission and verify listen() returns HTTP 503 + Connection: close instead of hanging
+        galay::mcp::v2::McpHttpServerTestAccess::close_subscription_admission(kaServer);
+        const int closedSubFd = open_listen(kaPort, listen);
+        std::string closedSubResp;
+        if (closedSubFd >= 0) {
+            char buf[2048];
+            while (true) {
+                const ssize_t n = ::recv(closedSubFd, buf, sizeof(buf), 0);
+                if (n <= 0) break;
+                closedSubResp.append(buf, static_cast<std::size_t>(n));
+            }
+            ::close(closedSubFd);
+        }
+
+        kaServer.stop();
+        kaThread.join();
+
+        if (!require(kaResp1.find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         kaResp1.find("Connection: keep-alive\r\n") != std::string::npos &&
+                         kaResp2.find("HTTP/1.1 200 OK\r\n") != std::string::npos &&
+                         kaResp2.find("Connection: close\r\n") != std::string::npos &&
+                         kaEof == 0,
+                     "v2 McpHttpServer must emit Connection: close when connection hits max_keep_alive_requests")) {
+            return 1;
+        }
+        if (!require(closedSubResp.find("HTTP/1.1 503 Service Unavailable\r\n") != std::string::npos &&
+                         closedSubResp.find("Connection: close\r\n") != std::string::npos,
+                     "v2 McpHttpServer::listen() must send 503 Service Unavailable + close when admission is closed")) {
+            return 1;
+        }
+    }
+
+    // Regression 2: McpHttpClient::listen() must detect premature 0\r\n\r\n as kConnectionClosed
+    //               and close its socket on all post-connect exit paths.
+    {
+        const int rawListenFd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (!require(rawListenFd >= 0, "raw SSE server socket failed")) {
+            return 1;
+        }
+        int reuse = 1;
+        if (::setsockopt(rawListenFd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) != 0) {
+            ::close(rawListenFd);
+            return 1;
+        }
+        sockaddr_in rawAddr{};
+        rawAddr.sin_family = AF_INET;
+        rawAddr.sin_port = 0;
+        if (::inet_pton(AF_INET, "127.0.0.1", &rawAddr.sin_addr) != 1 ||
+            ::bind(rawListenFd, reinterpret_cast<sockaddr*>(&rawAddr), sizeof(rawAddr)) != 0 ||
+            ::listen(rawListenFd, 2) != 0) {
+            ::close(rawListenFd);
+            return require(false, "raw SSE server bind/listen failed") ? 0 : 1;
+        }
+        socklen_t rawLen = sizeof(rawAddr);
+        if (::getsockname(rawListenFd, reinterpret_cast<sockaddr*>(&rawAddr), &rawLen) != 0) {
+            ::close(rawListenFd);
+            return require(false, "raw SSE server getsockname failed") ? 0 : 1;
+        }
+        const uint16_t rawPort = static_cast<uint16_t>(ntohs(rawAddr.sin_port));
+
+        std::atomic<bool> clientClosedSocket{false};
+        std::thread rawSseServer([rawListenFd, &clientClosedSocket] {
+            const int cfd = ::accept(rawListenFd, nullptr, nullptr);
+            ::close(rawListenFd);
+            if (cfd < 0) return;
+            timeval tv{2, 0};
+            if (::setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0) {
+                ::close(cfd);
+                return;
+            }
+            std::string req;
+            char buf[2048];
+            while (req.find("\r\n\r\n") == std::string::npos) {
+                const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n <= 0) {
+                    ::close(cfd);
+                    return;
+                }
+                req.append(buf, static_cast<std::size_t>(n));
+            }
+            // Send 200 OK chunked SSE header + immediate terminal chunk 0\r\n\r\n WITHOUT closing cfd yet!
+            const std::string prematureSse =
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "Transfer-Encoding: chunked\r\n"
+                "Connection: close\r\n\r\n"
+                "0\r\n\r\n";
+            send_all(cfd, prematureSse);
+            // Wait for McpHttpClient::listen() to close its socket (EOF == 0 on cfd within 2s SO_RCVTIMEO)
+            while (true) {
+                const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                if (n == 0) {
+                    clientClosedSocket.store(true, std::memory_order_release);
+                    break;
+                }
+                if (n < 0) {
+                    break;
+                }
+            }
+            ::close(cfd);
+        });
+
+        galay::kernel::Runtime clientRt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!require(clientRt.start().has_value(), "client runtime failed to start")) {
+            ::shutdown(rawListenFd, SHUT_RDWR);
+            rawSseServer.join();
+            return 1;
+        }
+
+        galay::mcp::v2::McpHttpClient mcpClient(
+            clientRt, "http://127.0.0.1:" + std::to_string(rawPort) + "/mcp");
+        std::expected<galay::mcp::v2::SubscriptionFilter, galay::mcp::McpError> listenOutcome;
+        auto listenJoin = clientRt.spawn_io(
+            [](galay::mcp::v2::McpHttpClient* c,
+               std::expected<galay::mcp::v2::SubscriptionFilter, galay::mcp::McpError>* out)
+                -> galay::kernel::Task<void> {
+                galay::mcp::v2::SubscriptionFilter f;
+                f.toolsListChanged = true;
+                co_await c->listen(std::move(f), [](std::string) { return true; }, *out);
+            }(&mcpClient, &listenOutcome));
+
+        bool joinOk = false;
+        if (listenJoin) {
+            joinOk = listenJoin->join().has_value();
+        }
+        clientRt.stop();
+        rawSseServer.join();
+
+        if (!require(joinOk &&
+                         !listenOutcome.has_value() &&
+                         listenOutcome.error().code() == galay::mcp::McpErrorCode::kConnectionClosed &&
+                         clientClosedSocket.load(std::memory_order_acquire),
+                     "McpHttpClient::listen() must fail with kConnectionClosed on premature 0\\r\\n\\r\\n and close socket")) {
+            return 1;
+        }
+    }
+
     std::cout << "T17-V2HttpServer PASS\n";
     return 0;
 }

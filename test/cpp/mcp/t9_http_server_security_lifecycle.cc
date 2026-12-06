@@ -705,6 +705,215 @@ int main()
         }
     }
 
+    // Regression 1: 401 Unauthorized responses must also count against max_keep_alive_requests and close on limit
+    {
+        const uint16_t authKaPort = pick_free_port();
+        galay::mcp::McpHttpServer authKaServer("127.0.0.1", authKaPort, 1, 1);
+        galay::mcp::McpProductionPolicy authKaPolicy;
+        authKaPolicy.http_auth.mode = galay::mcp::McpHttpAuthPolicy::Mode::BearerToken;
+        authKaPolicy.http_auth.bearer_token = "v1-keepalive-secret";
+        authKaPolicy.transport.max_keep_alive_requests = 2;
+        authKaServer.set_production_policy(authKaPolicy);
+
+        std::thread authKaThread([&authKaServer] { authKaServer.start(); });
+        auto stopAuthKa = [&] {
+            authKaServer.stop();
+            authKaThread.join();
+        };
+
+        if (!require(wait_until_listening(authKaPort), "v1 auth keep-alive server did not start")) {
+            stopAuthKa();
+            return 1;
+        }
+
+        const int kaFd = connect_with_retry(authKaPort);
+        if (!require(kaFd >= 0, "v1 auth keep-alive connect failed")) {
+            stopAuthKa();
+            return 1;
+        }
+        send_all(kaFd, make_post(initialize_body(401), "keep-alive"));
+        const auto r1 = read_http_response(kaFd);
+        send_all(kaFd, make_post(initialize_body(402), "keep-alive"));
+        const auto r2 = read_http_response(kaFd);
+        send_all(kaFd, make_post(initialize_body(403), "keep-alive"));
+        const auto r3 = read_http_response(kaFd);
+        char eofBuf[16];
+        const ssize_t eofRead = ::recv(kaFd, eofBuf, sizeof(eofBuf), 0);
+        ::close(kaFd);
+        stopAuthKa();
+
+        if (!require(r1.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos &&
+                         extract_header(r1, "Connection") == "keep-alive" &&
+                         r2.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos &&
+                         extract_header(r2, "Connection") == "keep-alive" &&
+                         r3.find("HTTP/1.1 401 Unauthorized\r\n") != std::string::npos &&
+                         extract_header(r3, "Connection") == "close" &&
+                         eofRead == 0,
+                     "401 Unauthorized responses must enforce max_keep_alive_requests and close the socket")) {
+            return 1;
+        }
+    }
+
+    // Regression 2: HttpConnectionTracker must never persist invalid getpeername endpoints or closed sockets
+    {
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!require(rt.start().has_value(), "tracker test runtime failed to start")) {
+            return 1;
+        }
+
+        auto trackerJoin = rt.spawn_io([]() -> galay::kernel::Task<bool> {
+            galay::mcp::detail::HttpConnectionTracker tracker;
+
+            // A. Unconnected TCP socket -> getpeername fails (!peer.is_valid()) -> must never leak initialized=true
+            const int unconnectedFd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (unconnectedFd < 0) {
+                co_return false;
+            }
+            galay::http::HttpConn unconnectedConn{
+                galay::async::AsyncTcpSocket(::GHandle{.fd = unconnectedFd})};
+            auto l1 = co_await tracker.begin_request(unconnectedConn);
+            if (!l1 || !*l1 || (*l1)->peer.is_valid() || (*l1)->initialized) {
+                auto closed = co_await unconnectedConn.close();
+                if (!closed) {
+                    std::cerr << "unconnectedConn close failed\n";
+                }
+                co_return false;
+            }
+            auto f1 = co_await tracker.finish_request(**l1, true, true);
+            if (!f1) {
+                auto closed = co_await unconnectedConn.close();
+                if (!closed) {
+                    std::cerr << "unconnectedConn close failed\n";
+                }
+                co_return false;
+            }
+            auto l2 = co_await tracker.begin_request(unconnectedConn);
+            const bool noInvalidPeerLeak =
+                l2.has_value() && l2->has_value() &&
+                !(*l2)->initialized && (*l2)->keep_alive_requests == 1;
+            auto closedUnconnected = co_await unconnectedConn.close();
+            if (!closedUnconnected || !noInvalidPeerLeak) {
+                co_return false;
+            }
+
+            // B. Connected loopback TCP pair -> send_http_json with close_after_send=true erases tracker entry
+            const int listenSock = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (listenSock < 0) {
+                co_return false;
+            }
+            sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_port = 0;
+            if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+                ::bind(listenSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+                ::listen(listenSock, 1) != 0) {
+                ::close(listenSock);
+                co_return false;
+            }
+            socklen_t addrLen = sizeof(addr);
+            if (::getsockname(listenSock, reinterpret_cast<sockaddr*>(&addr), &addrLen) != 0) {
+                ::close(listenSock);
+                co_return false;
+            }
+            const int clientSock = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (clientSock < 0 ||
+                ::connect(clientSock, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+                if (clientSock >= 0) ::close(clientSock);
+                ::close(listenSock);
+                co_return false;
+            }
+            const int serverAccepted = ::accept(listenSock, nullptr, nullptr);
+            ::close(listenSock);
+            if (serverAccepted < 0) {
+                ::close(clientSock);
+                co_return false;
+            }
+
+            galay::async::AsyncTcpSocket asyncAccepted(::GHandle{.fd = serverAccepted});
+            if (!asyncAccepted.option().handle_non_block()) {
+                ::close(clientSock);
+                auto c = co_await asyncAccepted.close();
+                if (!c) std::cerr << "asyncAccepted close failed\n";
+                co_return false;
+            }
+            galay::http::HttpConn trackedConn(std::move(asyncAccepted));
+            auto activeLeaseRes = co_await tracker.begin_request(trackedConn);
+            if (!activeLeaseRes || !*activeLeaseRes || !(*activeLeaseRes)->peer.is_valid()) {
+                ::close(clientSock);
+                auto c = co_await trackedConn.close();
+                if (!c) std::cerr << "trackedConn close failed\n";
+                co_return false;
+            }
+            const auto activeLease = **activeLeaseRes;
+            auto finOk = co_await tracker.finish_request(activeLease, true, true);
+            if (!finOk) {
+                ::close(clientSock);
+                auto c = co_await trackedConn.close();
+                if (!c) std::cerr << "trackedConn close failed\n";
+                co_return false;
+            }
+            // send_http_json closes trackedConn and must erase activeLease from tracker immediately
+            auto sendCloseOk = co_await galay::mcp::detail::send_http_json(
+                trackedConn, 200, "test", "1.0", "{}", false, {}, true, &tracker, &activeLease);
+            ::close(clientSock);
+            co_return sendCloseOk.has_value();
+        }());
+
+        bool trackerOk = false;
+        if (trackerJoin) {
+            auto joined = trackerJoin->join();
+            trackerOk = joined.has_value() && *joined;
+        }
+        rt.stop();
+        if (!require(trackerOk, "HttpConnectionTracker failed-getpeername / close erasure check failed")) {
+            return 1;
+        }
+    }
+
+    // Regression 3: v1 McpHttpServer::start() must stop and return promptly when bind fails
+    {
+        const int blockerFd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (!require(blockerFd >= 0, "blocker socket failed")) {
+            return 1;
+        }
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        if (::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) != 1 ||
+            ::bind(blockerFd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(blockerFd, 1) != 0) {
+            ::close(blockerFd);
+            return require(false, "blocker bind/listen failed") ? 0 : 1;
+        }
+        socklen_t len = sizeof(addr);
+        if (::getsockname(blockerFd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            ::close(blockerFd);
+            return require(false, "blocker getsockname failed") ? 0 : 1;
+        }
+        const uint16_t occupiedPort = static_cast<uint16_t>(ntohs(addr.sin_port));
+
+        // Invalid host string forces listener creation to fail deterministically even with SO_REUSEPORT
+        galay::mcp::McpHttpServer badBindServer("invalid.host.999.999.999.999", occupiedPort, 1, 0);
+        auto startDone = std::async(std::launch::async, [&badBindServer] {
+            badBindServer.start();
+        });
+        const bool returnedPromptly =
+            startDone.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+        if (!returnedPromptly) {
+            badBindServer.stop();
+        }
+        startDone.get();
+        ::close(blockerFd);
+
+        if (!require(returnedPromptly && !badBindServer.is_running(),
+                     "v1 McpHttpServer::start() must stop and return immediately when HttpServer fails to start")) {
+            return 1;
+        }
+    }
+
     std::cout << "T9-HttpServerSecurityLifecycle PASS\n";
     return 0;
 }

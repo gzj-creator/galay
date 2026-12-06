@@ -155,6 +155,10 @@ void McpHttpServer::start()
     m_httpServer = std::make_unique<http::HttpServer>(config);
     m_running = true;
     m_httpServer->start(std::move(*m_router));
+    if (!m_httpServer->is_running()) {
+        stop();
+        return;
+    }
 
     while (m_running) {
         std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -207,7 +211,7 @@ galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& con
                                              auth.error().message(), "");
     }
 
-    const bool keep_alive_exceeded = responseJson.empty() &&
+    const bool keep_alive_exceeded =
         detail::is_keep_alive_exceeded(lease.keep_alive_requests, m_policy.transport);
 
     if (!responseJson.empty()) {
@@ -248,13 +252,16 @@ galay::kernel::Task<void> McpHttpServer::handle_http_request(http::HttpConn& con
                                              "Payload too large", "");
     }
 
-    const bool keep_alive = detail::should_keep_alive(req, keep_alive_exceeded);
+    const bool close_connection = keep_alive_exceeded || !lease.peer.is_valid();
+    const bool keep_alive =
+        detail::should_keep_alive(req, keep_alive_exceeded, lease.peer.is_valid());
     detail::log_task_status(
         co_await m_connections.finish_request(lease, keep_alive, lease.initialized),
         "finish_request");
     detail::log_task_status(
         co_await send_json_response(
-            conn, responseJson, responseStatus, responseSessionId, keep_alive, keep_alive_exceeded),
+            conn, responseJson, responseStatus, responseSessionId,
+            keep_alive, close_connection, &lease),
         "send_json_response");
 }
 
@@ -267,36 +274,37 @@ galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& c
             co_await send_json_response(
                 conn,
                 create_error_response(0, ErrorCodes::INTERNAL_ERROR, "Connection lock failed", ""),
-                500, {}, false),
+                500, {}, false, true),
             "send_json_response");
         co_return;
     }
     const detail::HttpConnectionLease lease = **conn_res;
     const bool keep_alive_exceeded =
         detail::is_keep_alive_exceeded(lease.keep_alive_requests, m_policy.transport);
-    const bool keep_alive = detail::should_keep_alive(req, keep_alive_exceeded);
+    const bool close_connection = keep_alive_exceeded || !lease.peer.is_valid();
+    const bool keep_alive =
+        detail::should_keep_alive(req, keep_alive_exceeded, lease.peer.is_valid());
 
     detail::log_task_status(
         co_await m_connections.finish_request(lease, keep_alive, std::nullopt),
         "finish_request");
-
-    if (keep_alive_exceeded) {
-        detail::log_task_status(
-            co_await send_json_response(
-                conn,
-                create_error_response(0, ErrorCodes::INVALID_REQUEST,
-                                      "Keep-alive request limit exceeded", ""),
-                200, {}, false, true),
-            "send_json_response");
-        co_return;
-    }
 
     if (auto auth = detail::validate_http_auth(m_policy.http_auth, req); !auth) {
         detail::log_task_status(
             co_await send_json_response(
                 conn,
                 create_error_response(0, ErrorCodes::INVALID_REQUEST, auth.error().message(), ""),
-                401, {}, keep_alive),
+                401, {}, keep_alive, close_connection, &lease),
+            "send_json_response");
+        co_return;
+    }
+    if (keep_alive_exceeded) {
+        detail::log_task_status(
+            co_await send_json_response(
+                conn,
+                create_error_response(0, ErrorCodes::INVALID_REQUEST,
+                                      "Keep-alive request limit exceeded", ""),
+                200, {}, false, true, &lease),
             "send_json_response");
         co_return;
     }
@@ -305,7 +313,7 @@ galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& c
             co_await send_json_response(
                 conn,
                 create_error_response(0, ErrorCodes::INVALID_REQUEST, "Sessions not enabled", ""),
-                404, {}, keep_alive),
+                404, {}, keep_alive, close_connection, &lease),
             "send_json_response");
         co_return;
     }
@@ -317,7 +325,7 @@ galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& c
                 conn,
                 create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                       "Missing Mcp-Session-Id header", ""),
-                400, {}, keep_alive),
+                400, {}, keep_alive, close_connection, &lease),
             "send_json_response");
         co_return;
     }
@@ -328,7 +336,7 @@ galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& c
             co_await send_json_response(
                 conn,
                 create_error_response(0, ErrorCodes::INTERNAL_ERROR, "Session lock failed", ""),
-                500, {}, keep_alive),
+                500, {}, keep_alive, close_connection, &lease),
             "send_json_response");
         co_return;
     }
@@ -338,12 +346,12 @@ galay::kernel::Task<void> McpHttpServer::handle_delete_session(http::HttpConn& c
                 conn,
                 create_error_response(0, ErrorCodes::INVALID_REQUEST,
                                       "Session not found or expired", ""),
-                404, {}, keep_alive),
+                404, {}, keep_alive, close_connection, &lease),
             "send_json_response");
         co_return;
     }
     detail::log_task_status(
-        co_await send_json_response(conn, "{}", 200, {}, keep_alive),
+        co_await send_json_response(conn, "{}", 200, {}, keep_alive, close_connection, &lease),
         "send_json_response");
 }
 
@@ -352,12 +360,14 @@ galay::kernel::Task<void> McpHttpServer::send_json_response(http::HttpConn& conn
                                                             int status_code,
                                                             std::string_view session_id,
                                                             bool keep_alive,
-                                                            bool close_after_send)
+                                                            bool close_after_send,
+                                                            const detail::HttpConnectionLease* lease)
 {
     detail::log_task_status(
         co_await detail::send_http_json(
             conn, status_code, m_serverName, m_serverVersion,
-            responseJson, keep_alive, session_id, close_after_send),
+            responseJson, keep_alive, session_id, close_after_send,
+            &m_connections, lease),
         "send_http_json");
 }
 

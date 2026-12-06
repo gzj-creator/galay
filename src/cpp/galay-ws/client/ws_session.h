@@ -154,8 +154,30 @@ public:
 
     WsSessionUpgradeAwaitableBase(const WsSessionUpgradeAwaitableBase&) = delete;
     WsSessionUpgradeAwaitableBase& operator=(const WsSessionUpgradeAwaitableBase&) = delete;
-    WsSessionUpgradeAwaitableBase(WsSessionUpgradeAwaitableBase&&) noexcept = default;
-    WsSessionUpgradeAwaitableBase& operator=(WsSessionUpgradeAwaitableBase&&) noexcept = default;
+
+    WsSessionUpgradeAwaitableBase(WsSessionUpgradeAwaitableBase&& other) noexcept
+        : SequenceAwaitableBase(std::move(other))
+        , galay::kernel::TimeoutMethods<Derived>(std::move(other))
+        , m_result(std::move(other.m_result))
+        , m_inner_operation(std::move(other.m_inner_operation))
+        , m_ready(other.m_ready)
+        , m_inner_armed(std::exchange(other.m_inner_armed, false))
+        , m_inner_completed(std::exchange(other.m_inner_completed, false)) {}
+
+    WsSessionUpgradeAwaitableBase& operator=(WsSessionUpgradeAwaitableBase&& other) noexcept {
+        if (this != &other) {
+            cleanup_inner_if_armed();
+            m_inner_operation.reset();
+            SequenceAwaitableBase::operator=(std::move(other));
+            galay::kernel::TimeoutMethods<Derived>::operator=(std::move(other));
+            m_result = std::move(other.m_result);
+            m_inner_operation = std::move(other.m_inner_operation);
+            m_ready = other.m_ready;
+            m_inner_armed = std::exchange(other.m_inner_armed, false);
+            m_inner_completed = std::exchange(other.m_inner_completed, false);
+        }
+        return *this;
+    }
 
     bool await_ready() noexcept {
         return m_ready || (m_inner_operation != nullptr && m_inner_operation->await_ready());
@@ -400,6 +422,25 @@ public:
                 .template recv<&FlowType::on_recv>(m_flow->m_recv_buffer.data(), m_flow->m_recv_buffer.size())
                 .template parse<&FlowType::on_parse>()
                 .build());
+    }
+
+    ~WsSessionUpgradeOperation() {
+        this->cleanup_inner_if_armed();
+        this->m_inner_operation.reset();
+    }
+
+    WsSessionUpgradeOperation(const WsSessionUpgradeOperation&) = delete;
+    WsSessionUpgradeOperation& operator=(const WsSessionUpgradeOperation&) = delete;
+    WsSessionUpgradeOperation(WsSessionUpgradeOperation&&) noexcept = default;
+
+    WsSessionUpgradeOperation& operator=(WsSessionUpgradeOperation&& other) noexcept {
+        if (this != &other) {
+            this->cleanup_inner_if_armed();
+            this->m_inner_operation.reset();
+            Base::operator=(std::move(other));
+            m_flow = std::move(other.m_flow);
+        }
+        return *this;
     }
 
 private:

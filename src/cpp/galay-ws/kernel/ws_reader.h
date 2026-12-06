@@ -92,6 +92,7 @@ struct WsConsumeFastPathView {
     size_t payload_length = 0;
     size_t payload_offset = 0;
     size_t frame_length = 0;
+    size_t contiguous_headroom = 0;
     char* payload_data = nullptr;
     uint8_t masking_key[4] = {0, 0, 0, 0};
     BorrowedIovecs<2> payload_iovecs;
@@ -382,6 +383,7 @@ inline bool bind_ws_consume_fast_path_view(const struct iovec* iovecs,
     view.payload_length = static_cast<size_t>(prefix.payload_length);
     view.payload_offset = prefix.payload_offset;
     view.frame_length = prefix.frame_length;
+    view.contiguous_headroom = 0;
     view.payload_data = nullptr;
     std::memcpy(view.masking_key, prefix.masking_key, sizeof(view.masking_key));
     view.payload_iovecs.set_count(0);
@@ -389,6 +391,7 @@ inline bool bind_ws_consume_fast_path_view(const struct iovec* iovecs,
     size_t cursor = prefix.payload_offset;
     size_t remaining = view.payload_length;
     size_t out_count = 0;
+    size_t first_chunk_offset = 0;
     for (size_t i = 0; i < iovec_count && remaining > 0; ++i) {
         const auto& src = iovecs[i];
         if (cursor >= src.iov_len) {
@@ -396,6 +399,9 @@ inline bool bind_ws_consume_fast_path_view(const struct iovec* iovecs,
             continue;
         }
 
+        if (out_count == 0) {
+            first_chunk_offset = cursor;
+        }
         const size_t available = src.iov_len - cursor;
         const size_t take = std::min(available, remaining);
         view.payload_iovecs.storage()[out_count++] = {
@@ -415,7 +421,51 @@ inline bool bind_ws_consume_fast_path_view(const struct iovec* iovecs,
     view.payload_iovecs.set_count(out_count);
     if (out_count == 1) {
         view.payload_data = static_cast<char*>(view.payload_iovecs[0].iov_base);
+        view.contiguous_headroom = first_chunk_offset;
     }
+    return true;
+}
+
+inline bool peek_ws_incomplete_frame_payload_length(const struct iovec* iovecs,
+                                                    size_t iovec_count,
+                                                    uint64_t& payload_length,
+                                                    WsOpcode& opcode) noexcept {
+    const size_t total_length = ws_iovec_total_length(iovecs, iovec_count);
+    if (total_length < 2) {
+        return false;
+    }
+
+    uint8_t header_prefix[2] = {0, 0};
+    if (!ws_read_iovec_bytes(iovecs, iovec_count, 0, header_prefix, sizeof(header_prefix))) {
+        return false;
+    }
+
+    opcode = static_cast<WsOpcode>(header_prefix[0] & 0x0F);
+    uint64_t len = header_prefix[1] & 0x7F;
+    if (len == 126) {
+        if (total_length < 4) {
+            return false;
+        }
+        uint8_t ext[2] = {0, 0};
+        if (!ws_read_iovec_bytes(iovecs, iovec_count, 2, ext, sizeof(ext))) {
+            return false;
+        }
+        len = (static_cast<uint16_t>(ext[0]) << 8) | ext[1];
+    } else if (len == 127) {
+        if (total_length < 10) {
+            return false;
+        }
+        uint8_t ext[8] = {0};
+        if (!ws_read_iovec_bytes(iovecs, iovec_count, 2, ext, sizeof(ext))) {
+            return false;
+        }
+        len = 0;
+        for (size_t i = 0; i < sizeof(ext); ++i) {
+            len = (len << 8) | ext[i];
+        }
+    }
+
+    payload_length = len;
     return true;
 }
 
@@ -581,7 +631,6 @@ struct WsRingBufferReadBase {
     size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
 
     void on_bytes_received(size_t recv_bytes) {
-        m_total_received += recv_bytes;
         if (m_recv_staged) {
             size_t copied = 0;
             for (const auto& iov : m_write_iovecs) {
@@ -609,7 +658,6 @@ struct WsRingBufferReadBase {
     RingBufferType* m_ring_buffer;
     WsReaderSetting m_setting;
     bool m_is_server;
-    size_t m_total_received = 0;
     BorrowedIovecs<2> m_write_iovecs;
     std::vector<char> m_ssl_recv_scratch;
     bool m_recv_staged = false;
@@ -643,8 +691,11 @@ struct WsFrameReadState : WsRingBufferReadBase {
         if (!parse_result.has_value()) {
             WsError error = parse_result.error();
             if (error.code() == kWsIncomplete) {
-                const size_t buffered = m_ring_buffer->readable();
-                if (m_total_received + buffered > m_setting.max_frame_size) {
+                uint64_t declared_len = 0;
+                WsOpcode declared_opcode = WsOpcode::Close;
+                if (peek_ws_incomplete_frame_payload_length(
+                        read_iovecs.data(), read_iovecs.size(), declared_len, declared_opcode) &&
+                    declared_len > m_setting.max_frame_size) {
                     set_parse_error(WsError(kWsMessageTooLarge, "Frame size exceeds limit"));
                     return true;
                 }
@@ -711,7 +762,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
                        bool use_mask,
                        ControlFrameCallback control_frame_callback,
                        bool enable_fast_path = true,
-                       WsFragmentProgress* fragment_progress = nullptr,
+                       std::shared_ptr<WsFragmentProgress> fragment_progress = nullptr,
                        std::string* control_message = nullptr,
                        WsOpcode* control_opcode = nullptr,
                        bool* is_control_frame_out = nullptr)
@@ -721,7 +772,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
         , m_use_mask(use_mask)
         , m_control_frame_callback(std::move(control_frame_callback))
         , m_enable_fast_path(enable_fast_path)
-        , m_fragment_progress(fragment_progress)
+        , m_fragment_progress(std::move(fragment_progress))
         , m_control_message(control_message)
         , m_control_opcode(control_opcode)
         , m_is_control_frame_out(is_control_frame_out)
@@ -749,7 +800,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
         , m_fast_path_frames(other.m_fast_path_frames)
         , m_control_frame_callback(std::move(other.m_control_frame_callback))
         , m_enable_fast_path(other.m_enable_fast_path)
-        , m_fragment_progress(std::exchange(other.m_fragment_progress, nullptr))
+        , m_fragment_progress(std::move(other.m_fragment_progress))
         , m_control_message(std::exchange(other.m_control_message, nullptr))
         , m_control_opcode(std::exchange(other.m_control_opcode, nullptr))
         , m_is_control_frame_out(std::exchange(other.m_is_control_frame_out, nullptr))
@@ -769,7 +820,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
         m_fast_path_frames = other.m_fast_path_frames;
         m_control_frame_callback = std::move(other.m_control_frame_callback);
         m_enable_fast_path = other.m_enable_fast_path;
-        m_fragment_progress = std::exchange(other.m_fragment_progress, nullptr);
+        m_fragment_progress = std::move(other.m_fragment_progress);
         m_control_message = std::exchange(other.m_control_message, nullptr);
         m_control_opcode = std::exchange(other.m_control_opcode, nullptr);
         m_is_control_frame_out = std::exchange(other.m_is_control_frame_out, nullptr);
@@ -812,15 +863,9 @@ struct WsMessageReadState : WsRingBufferReadBase {
                             return false;
                         }
                         continue;
-                    case WsMessageFastPathStatus::kNeedMore: {
-                        const size_t buffered = m_ring_buffer->readable();
-                        const size_t accumulated = m_first_frame ? 0 : m_message->size();
-                        if (accumulated + m_total_received + buffered > m_setting.max_message_size) {
-                            set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
-                            return true;
-                        }
-                        return false;
-                    }
+                    case WsMessageFastPathStatus::kNeedMore:
+                        return exceeds_incomplete_frame_limits(
+                            read_iovecs.data(), read_iovecs.size());
                     case WsMessageFastPathStatus::kFallback:
                         break;
                 }
@@ -835,13 +880,8 @@ struct WsMessageReadState : WsRingBufferReadBase {
             if (!parse_result.has_value()) {
                 WsError error = parse_result.error();
                 if (error.code() == kWsIncomplete) {
-                    const size_t buffered = m_ring_buffer->readable();
-                    const size_t accumulated = m_first_frame ? 0 : m_message->size();
-                    if (accumulated + m_total_received + buffered > m_setting.max_message_size) {
-                        set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
-                        return true;
-                    }
-                    return false;
+                    return exceeds_incomplete_frame_limits(
+                        read_iovecs.data(), read_iovecs.size());
                 }
                 set_parse_error(std::move(error));
                 return true;
@@ -849,7 +889,6 @@ struct WsMessageReadState : WsRingBufferReadBase {
 
             const size_t consumed = parse_result.value();
             m_ring_buffer->consume(consumed);
-            m_total_received = (m_total_received > consumed) ? (m_total_received - consumed) : 0;
             if (frame.header.payload_length > m_setting.max_frame_size) {
                 set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
                 return true;
@@ -985,8 +1024,6 @@ struct WsMessageReadState : WsRingBufferReadBase {
         }
 
         m_ring_buffer->consume(prefix.frame_length);
-        m_total_received =
-            (m_total_received > prefix.frame_length) ? (m_total_received - prefix.frame_length) : 0;
         ++m_fast_path_frames;
 
         if (m_message->size() > m_setting.max_message_size) {
@@ -1055,14 +1092,43 @@ struct WsMessageReadState : WsRingBufferReadBase {
         m_ws_error = std::move(error);
     }
 
+    bool exceeds_incomplete_frame_limits(const struct iovec* iovecs, size_t iovec_count) {
+        uint64_t declared_len = 0;
+        WsOpcode declared_opcode = WsOpcode::Close;
+        if (!peek_ws_incomplete_frame_payload_length(
+                iovecs, iovec_count, declared_len, declared_opcode)) {
+            return false;
+        }
+        if (declared_len > m_setting.max_frame_size) {
+            set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
+            return true;
+        }
+        if (!is_control_frame(declared_opcode)) {
+            const size_t accumulated = m_first_frame ? 0 : m_message->size();
+            if (declared_len > m_setting.max_message_size ||
+                accumulated > m_setting.max_message_size - static_cast<size_t>(declared_len)) {
+                set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
+                return true;
+            }
+        }
+        return false;
+    }
+
     void reset_for_next_message() {
-        m_total_received = 0;
-        m_first_frame = true;
         m_fast_path_frames = 0;
         m_discard_fragments = false;
         m_recv_staged = false;
         m_ws_error.reset();
         m_write_iovecs.set_count(0);
+        if (m_fragment_progress != nullptr && m_fragment_progress->active &&
+            m_message != nullptr && m_opcode != nullptr) {
+            m_first_frame = false;
+            *m_opcode = m_fragment_progress->opcode;
+            *m_message = std::move(m_fragment_progress->payload);
+            m_fragment_progress->active = false;
+            return;
+        }
+        m_first_frame = true;
         if (m_fragment_progress != nullptr) {
             m_fragment_progress->reset();
         }
@@ -1078,7 +1144,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
     size_t m_fast_path_frames = 0;
     ControlFrameCallback m_control_frame_callback;
     bool m_enable_fast_path = true;
-    WsFragmentProgress* m_fragment_progress = nullptr;
+    std::shared_ptr<WsFragmentProgress> m_fragment_progress;
     std::string* m_control_message = nullptr;
     WsOpcode* m_control_opcode = nullptr;
     bool* m_is_control_frame_out = nullptr;
@@ -1221,11 +1287,11 @@ private:
         return true;
     }
 
-    detail::WsFragmentProgress* ensure_fragment_progress() {
+    const std::shared_ptr<detail::WsFragmentProgress>& ensure_fragment_progress() {
         if (m_fragment_progress == nullptr) {
             m_fragment_progress = std::make_shared<detail::WsFragmentProgress>();
         }
-        return m_fragment_progress.get();
+        return m_fragment_progress;
     }
 
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;

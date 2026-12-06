@@ -515,114 +515,152 @@ kernel::Task<void> McpHttpClient::listen(
             std::string(connected->error().message())));
         co_return;
     }
-    auto session = listenClient.get_session(64 * 1024);
-    if (!session) {
-        result = std::unexpected(McpError::connection_error(session.error().message()));
-        co_return;
-    }
-
-    const RequestId requestId = next_id();
-    auto fields = json::serialize(std::map<std::string, SubscriptionFilter>{{"notifications", filter}});
-    if (!fields) { result = std::unexpected(McpError::invalid_params(fields.error())); co_return; }
-    auto params = make_request_params(meta(), *fields);
-    if (!params) {
-        result = std::unexpected(params.error());
-        co_return;
-    }
-    JsonRpcRequest request;
-    request.id = requestId;
-    request.method = Methods::SUBSCRIPTIONS_LISTEN;
-    request.params = std::move(params.value());
-
-    std::string requestBody = request.encode();
-    http::HttpRequest httpRequest;
-    http::HttpRequestHeader httpHeader;
-    httpHeader.method() = http::HttpMethod::POST;
-    httpHeader.uri() = listenClient.url().path;
-    httpHeader.version() = http::HttpVersion::HttpVersion_1_1;
-    httpHeader.header_pairs().add_header_pair("Host", listenClient.url().host + ":" +
-                                           std::to_string(listenClient.url().port));
-    httpHeader.header_pairs().add_header_pair("Accept", "application/json, text/event-stream");
-    httpHeader.header_pairs().add_header_pair("Content-Type", "application/json");
-    httpHeader.header_pairs().add_header_pair("Connection", "close");
-    httpHeader.header_pairs().add_header_pair("MCP-Protocol-Version", MCP_VERSION);
-    httpHeader.header_pairs().add_header_pair("Mcp-Method", Methods::SUBSCRIPTIONS_LISTEN);
-    httpHeader.header_pairs().add_header_pair("Content-Length", std::to_string(requestBody.size()));
-    httpRequest.set_header(std::move(httpHeader));
-    httpRequest.set_body_str(std::move(requestBody));
-
-    auto writer = session.value()->get_writer();
-    auto sent = co_await writer.send_request(httpRequest);
-    if (!sent || !sent.value()) {
-        result = std::unexpected(McpError::connection_error(
-            sent ? "failed to send subscription request" : sent.error().message()));
-        co_return;
-    }
-    http::HttpResponseHeader response_header;
-    auto headerResult = co_await session.value()->get_response_header(response_header);
-    if (!headerResult || !headerResult.value() ||
-        response_header.code() != http::HttpStatusCode::OK_200 ||
-        !has_sse_content_type(response_header)) {
-        result = std::unexpected(McpError::invalid_response("invalid subscription SSE response"));
-        co_return;
-    }
-
-    http::ChunkParser chunkParser;
-    std::string chunk;
-    std::string sseBuffer;
-    bool acknowledged = false;
-    bool completed = false;
-    while (!completed) {
-        chunk.clear();
-        auto chunkResult = co_await session.value()->get_next_chunk(chunk, chunkParser);
-        if (!chunkResult) {
-            result = std::unexpected(McpError::connection_closed(chunkResult.error().message()));
-            co_return;
+    std::unique_ptr<http::HttpSession> http_session;
+    bool check_close_error = false;
+    do {
+        auto session = listenClient.get_session(64 * 1024);
+        if (!session) {
+            result = std::unexpected(McpError::connection_error(session.error().message()));
+            break;
         }
-        sseBuffer += chunk;
-        for (;;) {
-            std::size_t delimiter = sseBuffer.find("\n\n");
-            std::size_t delimiterSize = 2;
-            const std::size_t crlf = sseBuffer.find("\r\n\r\n");
-            if (crlf != std::string::npos && (delimiter == std::string::npos || crlf < delimiter)) {
-                delimiter = crlf;
-                delimiterSize = 4;
+        http_session = std::move(session.value());
+
+        const RequestId requestId = next_id();
+        auto fields = json::serialize(
+            std::map<std::string, SubscriptionFilter>{{"notifications", filter}});
+        if (!fields) {
+            result = std::unexpected(McpError::invalid_params(fields.error()));
+            break;
+        }
+        auto params = make_request_params(meta(), *fields);
+        if (!params) {
+            result = std::unexpected(params.error());
+            break;
+        }
+        JsonRpcRequest request;
+        request.id = requestId;
+        request.method = Methods::SUBSCRIPTIONS_LISTEN;
+        request.params = std::move(params.value());
+
+        std::string requestBody = request.encode();
+        http::HttpRequest httpRequest;
+        http::HttpRequestHeader httpHeader;
+        httpHeader.method() = http::HttpMethod::POST;
+        httpHeader.uri() = listenClient.url().path;
+        httpHeader.version() = http::HttpVersion::HttpVersion_1_1;
+        httpHeader.header_pairs().add_header_pair("Host", listenClient.url().host + ":" +
+                                               std::to_string(listenClient.url().port));
+        httpHeader.header_pairs().add_header_pair("Accept", "application/json, text/event-stream");
+        httpHeader.header_pairs().add_header_pair("Content-Type", "application/json");
+        httpHeader.header_pairs().add_header_pair("Connection", "close");
+        httpHeader.header_pairs().add_header_pair("MCP-Protocol-Version", MCP_VERSION);
+        httpHeader.header_pairs().add_header_pair("Mcp-Method", Methods::SUBSCRIPTIONS_LISTEN);
+        httpHeader.header_pairs().add_header_pair("Content-Length", std::to_string(requestBody.size()));
+        httpRequest.set_header(std::move(httpHeader));
+        httpRequest.set_body_str(std::move(requestBody));
+
+        auto writer = http_session->get_writer();
+        auto sent = co_await writer.send_request(httpRequest);
+        if (!sent || !sent.value()) {
+            result = std::unexpected(McpError::connection_error(
+                sent ? "failed to send subscription request" : sent.error().message()));
+            break;
+        }
+        http::HttpResponseHeader response_header;
+        auto headerResult = co_await http_session->get_response_header(response_header);
+        if (!headerResult || !headerResult.value() ||
+            response_header.code() != http::HttpStatusCode::OK_200 ||
+            !has_sse_content_type(response_header)) {
+            result = std::unexpected(McpError::invalid_response("invalid subscription SSE response"));
+            break;
+        }
+
+        http::ChunkParser chunkParser;
+        std::string chunk;
+        std::string sseBuffer;
+        bool acknowledged = false;
+        bool completed = false;
+        bool stream_failed = false;
+        while (!completed && !stream_failed) {
+            chunk.clear();
+            auto chunkResult = co_await http_session->get_next_chunk(chunk, chunkParser);
+            if (!chunkResult) {
+                result = std::unexpected(McpError::connection_closed(chunkResult.error().message()));
+                break;
             }
-            if (delimiter == std::string::npos) break;
-            const std::string event = sseBuffer.substr(0, delimiter + delimiterSize);
-            sseBuffer.erase(0, delimiter + delimiterSize);
-            auto parsedEvent = parse_sse_event(event);
-            if (!parsedEvent) {
-                result = std::unexpected(parsedEvent.error());
-                co_return;
-            }
-            if (!parsedEvent->has_value()) continue;
-            const auto message = std::move(parsedEvent->value());
-            if (!acknowledged) {
-                auto accepted = parse_acknowledged(message, requestId);
-                if (!accepted) {
-                    result = std::unexpected(accepted.error());
-                    co_return;
+            const bool is_last_chunk = chunkResult.value();
+            sseBuffer += chunk;
+            for (;;) {
+                std::size_t delimiter = sseBuffer.find("\n\n");
+                std::size_t delimiterSize = 2;
+                const std::size_t crlf = sseBuffer.find("\r\n\r\n");
+                if (crlf != std::string::npos && (delimiter == std::string::npos || crlf < delimiter)) {
+                    delimiter = crlf;
+                    delimiterSize = 4;
                 }
-                result = std::move(accepted.value());
-                acknowledged = true;
-                continue;
-            }
-            auto messageState = validate_subscription_message(message, requestId);
-            if (!messageState) {
-                result = std::unexpected(messageState.error());
-                co_return;
-            }
-            completed = !messageState.value();
-            if (!completed && !callback(std::string(message))) {
-                auto closed = co_await listenClient.close();
-                if (!closed) {
-                    result = std::unexpected(McpError::connection_error(
-                        std::string(closed.error().message())));
+                if (delimiter == std::string::npos) break;
+                const std::string event = sseBuffer.substr(0, delimiter + delimiterSize);
+                sseBuffer.erase(0, delimiter + delimiterSize);
+                auto parsedEvent = parse_sse_event(event);
+                if (!parsedEvent) {
+                    result = std::unexpected(parsedEvent.error());
+                    stream_failed = true;
+                    break;
                 }
-                co_return;
+                if (!parsedEvent->has_value()) continue;
+                const auto message = std::move(parsedEvent->value());
+                if (!acknowledged) {
+                    auto accepted = parse_acknowledged(message, requestId);
+                    if (!accepted) {
+                        result = std::unexpected(accepted.error());
+                        stream_failed = true;
+                        break;
+                    }
+                    result = std::move(accepted.value());
+                    acknowledged = true;
+                    continue;
+                }
+                auto messageState = validate_subscription_message(message, requestId);
+                if (!messageState) {
+                    result = std::unexpected(messageState.error());
+                    stream_failed = true;
+                    break;
+                }
+                completed = !messageState.value();
+                if (!completed && !callback(std::string(message))) {
+                    check_close_error = true;
+                    completed = true;
+                    break;
+                }
+                if (completed) break;
             }
-            if (completed) break;
+            if (!completed && !stream_failed && is_last_chunk) {
+                result = std::unexpected(McpError::connection_closed(
+                    "subscription SSE stream ended before completion"));
+                break;
+            }
+        }
+    } while (false);
+
+    http_session.reset();
+    auto closed = co_await listenClient.close();
+    if (!closed) {
+        if (check_close_error) {
+            result = std::unexpected(McpError::connection_error(
+                std::string(closed.error().message())));
+        } else {
+            MCP_LOG_DEBUG("[v2_http_client]", "listen close task failed error={}",
+                          closed.error().message());
+        }
+    } else if (!*closed &&
+               closed->error().code() != kernel::kNotReady &&
+               closed->error().code() != kernel::kClosed) {
+        if (check_close_error) {
+            result = std::unexpected(McpError::connection_error(
+                std::string(closed->error().message())));
+        } else {
+            MCP_LOG_DEBUG("[v2_http_client]", "listen socket close failed error={}",
+                          closed->error().message());
         }
     }
     co_return;

@@ -39,6 +39,7 @@ struct PeerEndpoint {
     uint16_t port = 0;
     std::array<uint8_t, 16> addr{};
 
+    bool is_valid() const noexcept { return family != 0; }
     bool operator==(const PeerEndpoint&) const noexcept = default;
 };
 
@@ -53,13 +54,14 @@ inline PeerEndpoint read_peer_endpoint(int fd) noexcept
     if (::getpeername(fd, reinterpret_cast<sockaddr*>(&storage), &len) != 0) {
         return out;
     }
-    out.family = static_cast<uint16_t>(storage.ss_family);
     if (storage.ss_family == AF_INET && len >= static_cast<socklen_t>(sizeof(sockaddr_in))) {
         const auto* in = reinterpret_cast<const sockaddr_in*>(&storage);
+        out.family = static_cast<uint16_t>(storage.ss_family);
         out.port = in->sin_port;
         std::memcpy(out.addr.data(), &in->sin_addr, sizeof(in->sin_addr));
     } else if (storage.ss_family == AF_INET6 && len >= static_cast<socklen_t>(sizeof(sockaddr_in6))) {
         const auto* in6 = reinterpret_cast<const sockaddr_in6*>(&storage);
+        out.family = static_cast<uint16_t>(storage.ss_family);
         out.port = in6->sin6_port;
         std::memcpy(out.addr.data(), &in6->sin6_addr, sizeof(in6->sin6_addr));
     }
@@ -211,6 +213,10 @@ public:
             co_return std::nullopt;
         }
         AsyncMutexGuard guard(&m_mutex);
+        if (!peer.is_valid()) {
+            m_connections.erase(fd);
+            co_return HttpConnectionLease{fd, peer, 1, false};
+        }
         const auto now = std::chrono::steady_clock::now();
         if (m_connections.size() >= 256) {
             for (auto it = m_connections.begin(); it != m_connections.end();) {
@@ -242,6 +248,10 @@ public:
             co_return;
         }
         AsyncMutexGuard guard(&m_mutex);
+        if (!lease.peer.is_valid()) {
+            m_connections.erase(lease.fd);
+            co_return;
+        }
         auto it = m_connections.find(lease.fd);
         if (it == m_connections.end() || it->second.peer != lease.peer) {
             co_return;
@@ -255,6 +265,38 @@ public:
             it->second.keep_alive_requests = lease.keep_alive_requests;
             it->second.last_active_at = std::chrono::steady_clock::now();
         }
+    }
+
+    galay::kernel::Task<void> erase(const HttpConnectionLease& lease)
+    {
+        if (lease.fd < 0) {
+            co_return;
+        }
+        auto locked = co_await m_mutex.lock();
+        if (!locked) {
+            co_return;
+        }
+        AsyncMutexGuard guard(&m_mutex);
+        auto it = m_connections.find(lease.fd);
+        if (it == m_connections.end()) {
+            co_return;
+        }
+        if (!lease.peer.is_valid() || it->second.peer == lease.peer) {
+            m_connections.erase(it);
+        }
+    }
+
+    galay::kernel::Task<void> erase_fd(int fd)
+    {
+        if (fd < 0) {
+            co_return;
+        }
+        auto locked = co_await m_mutex.lock();
+        if (!locked) {
+            co_return;
+        }
+        AsyncMutexGuard guard(&m_mutex);
+        m_connections.erase(fd);
     }
 
     void clear() { m_connections.clear(); }
@@ -374,9 +416,12 @@ inline bool is_keep_alive_exceeded(std::size_t keep_alive_requests,
            keep_alive_requests > limits.max_keep_alive_requests;
 }
 
-inline bool should_keep_alive(http::HttpRequest& req, bool keep_alive_exceeded = false)
+inline bool should_keep_alive(http::HttpRequest& req,
+                              bool keep_alive_exceeded = false,
+                              bool peer_valid = true)
 {
-    return req.header().is_keep_alive() &&
+    return peer_valid &&
+           req.header().is_keep_alive() &&
            !req.header().is_connection_close() &&
            !keep_alive_exceeded;
 }
@@ -445,7 +490,9 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
                                                 std::string_view response_json,
                                                 bool keep_alive,
                                                 std::string_view session_id = {},
-                                                bool close_after_send = false)
+                                                bool close_after_send = false,
+                                                HttpConnectionTracker* tracker = nullptr,
+                                                const HttpConnectionLease* lease = nullptr)
 {
     const std::string content_length = std::to_string(response_json.size());
     const std::string_view reason = http::http_status_code_to_string_view(
@@ -474,12 +521,26 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
     wire += "\r\n\r\n";
     wire.append(response_json.data(), response_json.size());
 
+    auto erase_tracked_connection = [&]() -> galay::kernel::Task<void> {
+        if (tracker == nullptr) {
+            co_return;
+        }
+        if (lease != nullptr) {
+            log_task_status(co_await tracker->erase(*lease), "erase_connection");
+        } else {
+            log_task_status(
+                co_await tracker->erase_fd(conn.get_socket().handle().fd),
+                "erase_connection");
+        }
+    };
+
     auto writer = conn.get_writer();
     while (true) {
         auto sent = co_await writer.send(std::move(wire));
         if (!sent) {
             MCP_LOG_DEBUG("[http_server]", "response send failed error={}",
                           sent.error().message());
+            log_task_status(co_await erase_tracked_connection(), "erase_tracked_connection");
             auto close_res = co_await conn.close();
             if (!close_res) {
                 MCP_LOG_DEBUG("[http_server]", "connection close after send failure failed error={}",
@@ -492,6 +553,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
         }
     }
     if (close_after_send) {
+        log_task_status(co_await erase_tracked_connection(), "erase_tracked_connection");
         auto close_res = co_await conn.close();
         if (!close_res) {
             MCP_LOG_DEBUG("[http_server]", "connection close failed error={}",

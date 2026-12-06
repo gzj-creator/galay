@@ -118,7 +118,9 @@ private:
                                      bool keep_alive = true);
     galay::kernel::Task<void> send_response(http::HttpConn& conn,
                                             const HttpResult& result,
-                                            bool keep_alive = true);
+                                            bool keep_alive = true,
+                                            bool close_after_send = false,
+                                            const detail::HttpConnectionLease* lease = nullptr);
     galay::kernel::Task<HttpResult> dispatch(const ParsedRequest& request);
     HttpResult error(const std::optional<RequestId>& id, int code, std::string_view message,
                      std::optional<std::string_view> data = std::nullopt,
@@ -155,6 +157,7 @@ private:
     std::atomic<std::uint64_t> m_wakeSequence{0};
     std::atomic<LifecycleState> m_lifecycle{LifecycleState::kStopped};
     std::atomic<bool> m_running{false};
+    detail::HttpConnectionTracker m_connections;
 };
 
 } // namespace galay::mcp::v2
