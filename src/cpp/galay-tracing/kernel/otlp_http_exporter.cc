@@ -418,6 +418,38 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
     return galay::kernel::IOError::contains(error.code(), galay::kernel::kTimeout);
 }
 
+using TransportClock = std::chrono::steady_clock;
+
+[[nodiscard]] std::string timeout_error_message() {
+    return std::string(galay::kernel::IOError(galay::kernel::kTimeout, 0).message());
+}
+
+[[nodiscard]] TransportClock::time_point compute_request_deadline(
+    std::chrono::milliseconds timeout) noexcept {
+    const auto now = TransportClock::now();
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return now;
+    }
+    const auto max_delta = std::chrono::duration_cast<std::chrono::milliseconds>(
+        TransportClock::time_point::max() - now);
+    if (timeout >= max_delta) {
+        return TransportClock::time_point::max();
+    }
+    return now + timeout;
+}
+
+[[nodiscard]] std::optional<std::chrono::milliseconds> remaining_timeout_budget(
+    TransportClock::time_point deadline) noexcept {
+    const auto now = TransportClock::now();
+    if (now >= deadline) {
+        return std::nullopt;
+    }
+    if (deadline == TransportClock::time_point::max()) {
+        return std::chrono::milliseconds::max();
+    }
+    return std::chrono::ceil<std::chrono::milliseconds>(deadline - now);
+}
+
 template <typename Res>
 [[nodiscard]] std::optional<std::string> unwrap_void_expected_error(const Res& res) {
     if (!res.has_value()) {
@@ -693,7 +725,7 @@ private:
         std::string& request_body,
         const std::string& content_type,
         const std::map<std::string, std::string>& headers,
-        std::chrono::milliseconds timeout,
+        TransportClock::time_point deadline,
         bool caller_requested_close,
         const char* proto_label) {
         for (int attempt = 0; attempt < 2; ++attempt) {
@@ -717,7 +749,7 @@ private:
             auto session_result = client_slot->get_session();
             if (!session_result) {
                 co_await close_persistent_client();
-                if (reused_existing && attempt == 0) {
+                if (reused_existing && attempt == 0 && remaining_timeout_budget(deadline).has_value()) {
                     continue;
                 }
                 co_return OtlpHttpResponse{
@@ -726,19 +758,29 @@ private:
                 };
             }
 
+            const auto post_budget = remaining_timeout_budget(deadline);
+            if (!post_budget.has_value()) {
+                co_await close_persistent_client();
+                co_return OtlpHttpResponse{
+                    .status_code = 0,
+                    .error = timeout_error_message(),
+                };
+            }
+
             std::string body_payload = (attempt == 0 && reused_existing)
                 ? request_body
                 : std::move(request_body);
             auto result = co_await session_result.value()->post(
                 path, std::move(body_payload), content_type, headers)
-                .timeout(timeout);
+                .timeout(*post_budget);
             if (!result || !result.value().has_value()) {
                 const bool timed_out = !result && is_http_timeout_error(result.error());
                 const std::string err_msg = !result
                     ? std::string(result.error().message())
                     : (std::string("incomplete OTLP ") + proto_label + " response");
                 co_await close_persistent_client();
-                if (reused_existing && attempt == 0 && !timed_out) {
+                if (reused_existing && attempt == 0 && !timed_out &&
+                    remaining_timeout_budget(deadline).has_value()) {
                     continue;
                 }
                 co_return OtlpHttpResponse{.status_code = 0, .error = err_msg};
@@ -762,14 +804,18 @@ private:
     galay::kernel::Task<std::optional<std::string>> ensure_https_client_connected(
         const std::string& endpoint,
         const std::string& origin,
-        std::chrono::milliseconds timeout) {
+        TransportClock::time_point deadline) {
+        const auto connect_budget = remaining_timeout_budget(deadline);
+        if (!connect_budget.has_value()) {
+            co_return timeout_error_message();
+        }
         auto builder = galay::http::HttpsClientBuilder().verify_peer(m_config.tls_verify_peer);
         if (!m_config.tls_ca_path.empty()) {
             builder.ca_path(m_config.tls_ca_path);
         }
         auto fresh_client = std::make_unique<galay::http::HttpsClient>(builder.build());
         auto connect_task = co_await connect_https_client_with_timeout(
-            *fresh_client, endpoint, timeout);
+            *fresh_client, endpoint, *connect_budget);
         if (!connect_task) {
             co_return std::string(connect_task.error().message());
         }
@@ -777,7 +823,13 @@ private:
             co_await close_http_client_logged(*fresh_client, "https-connect-fail");
             co_return std::move(*connect_task.value());
         }
-        auto handshake_task = co_await handshake_https_client_with_timeout(*fresh_client, timeout);
+        const auto handshake_budget = remaining_timeout_budget(deadline);
+        if (!handshake_budget.has_value()) {
+            co_await close_http_client_logged(*fresh_client, "https-handshake-deadline");
+            co_return timeout_error_message();
+        }
+        auto handshake_task = co_await handshake_https_client_with_timeout(
+            *fresh_client, *handshake_budget);
         if (!handshake_task) {
             co_await close_http_client_logged(*fresh_client, "https-handshake-task-fail");
             co_return std::string(handshake_task.error().message());
@@ -795,8 +847,12 @@ private:
     galay::kernel::Task<std::optional<std::string>> ensure_plain_client_connected(
         const galay::http::HttpUrl& parsed,
         const std::string& origin,
-        std::chrono::milliseconds timeout) {
-        auto connect_task = co_await connect_plain_client_with_timeout(parsed, timeout);
+        TransportClock::time_point deadline) {
+        const auto connect_budget = remaining_timeout_budget(deadline);
+        if (!connect_budget.has_value()) {
+            co_return timeout_error_message();
+        }
+        auto connect_task = co_await connect_plain_client_with_timeout(parsed, *connect_budget);
         if (!connect_task) {
             co_return std::string(connect_task.error().message());
         }
@@ -819,6 +875,7 @@ private:
     }
 
     galay::kernel::Task<OtlpHttpResponse> send_on_runtime(OtlpHttpRequest request) {
+        const auto deadline = compute_request_deadline(request.timeout);
         const std::string endpoint(request.endpoint);
         auto parsed = galay::http::HttpUrl::parse(endpoint);
         if (!parsed.has_value()) {
@@ -870,14 +927,14 @@ private:
         if (parsed->is_secure) {
             auto post_task = co_await post_with_persistent_retry(
                 m_https_client,
-                [this, &endpoint, &origin, timeout = request.timeout]() {
-                    return ensure_https_client_connected(endpoint, origin, timeout);
+                [this, &endpoint, &origin, deadline]() {
+                    return ensure_https_client_connected(endpoint, origin, deadline);
                 },
                 parsed->path,
                 request.body,
                 content_type,
                 headers,
-                request.timeout,
+                deadline,
                 caller_requested_close,
                 "HTTPS");
             if (!post_task) {
@@ -892,14 +949,14 @@ private:
 
         auto post_task = co_await post_with_persistent_retry(
             m_client,
-            [this, &parsed, &origin, timeout = request.timeout]() {
-                return ensure_plain_client_connected(*parsed, origin, timeout);
+            [this, &parsed, &origin, deadline]() {
+                return ensure_plain_client_connected(*parsed, origin, deadline);
             },
             parsed->path,
             request.body,
             content_type,
             headers,
-            request.timeout,
+            deadline,
             caller_requested_close,
             "HTTP");
         if (!post_task) {

@@ -4,11 +4,19 @@
 #include "../common/defn.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <functional>
 #include <new>
+#include <thread>
 #include <utility>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#endif
 
 /**
  * @file signal.hpp
@@ -38,7 +46,6 @@ public:
         if (!is_valid_signal(signal)) {
             return false;
         }
-        reclaim_retired();
 
         HandlerSlot* next_slot = nullptr;
         if (handler) {
@@ -48,25 +55,29 @@ public:
             }
         }
 
+        ControlLockGuard lock(m_control_lock, m_teardown_restore_failures);
+        reclaim_retired();
+
+        const auto idx = static_cast<size_t>(signal);
+        const bool prev_registered = m_registered[idx].exchange(true, std::memory_order_seq_cst);
+        HandlerSlot* prev = m_slots[idx].exchange(next_slot, std::memory_order_seq_cst);
+
 #if defined(_WIN32)
-        if (std::signal(signal, &SignalHandler::signal_callback) == SIG_ERR) {
-            delete next_slot;
-            return false;
-        }
+        const bool ok = std::signal(signal, &SignalHandler::signal_callback) != SIG_ERR;
 #else
         struct sigaction sa{};
         sa.sa_handler = &SignalHandler::signal_callback;
         sa.sa_flags = SA_RESTART;
         sigemptyset(&sa.sa_mask);
-        if (::sigaction(signal, &sa, nullptr) != 0) {
-            delete next_slot;
+        const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
+#endif
+        if (!ok) {
+            m_slots[idx].store(prev, std::memory_order_seq_cst);
+            m_registered[idx].store(prev_registered, std::memory_order_seq_cst);
+            retire_or_delete(signal, next_slot);
             return false;
         }
-#endif
 
-        const auto idx = static_cast<size_t>(signal);
-        m_registered[idx].store(true, std::memory_order_seq_cst);
-        HandlerSlot* prev = m_slots[idx].exchange(next_slot, std::memory_order_seq_cst);
         retire_or_delete(signal, prev);
         return true;
     }
@@ -82,11 +93,8 @@ public:
         if (!is_valid_signal(signal)) {
             return false;
         }
+        ControlLockGuard lock(m_control_lock, m_teardown_restore_failures);
         reclaim_retired();
-
-        const auto idx = static_cast<size_t>(signal);
-        HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
-        retire_or_delete(signal, prev);
 
 #if defined(_WIN32)
         const bool ok = std::signal(signal, SIG_DFL) != SIG_ERR;
@@ -96,10 +104,15 @@ public:
         sigemptyset(&sa.sa_mask);
         const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #endif
-        if (ok) {
-            m_registered[idx].store(false, std::memory_order_seq_cst);
+        if (!ok) {
+            return false;
         }
-        return ok;
+
+        const auto idx = static_cast<size_t>(signal);
+        m_registered[idx].store(false, std::memory_order_seq_cst);
+        HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
+        retire_or_delete(signal, prev);
+        return true;
     }
 
     bool restore_default(int signal) {
@@ -110,11 +123,8 @@ public:
         if (!is_valid_signal(signal)) {
             return false;
         }
+        ControlLockGuard lock(m_control_lock, m_teardown_restore_failures);
         reclaim_retired();
-
-        const auto idx = static_cast<size_t>(signal);
-        HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
-        retire_or_delete(signal, prev);
 
 #if defined(_WIN32)
         const bool ok = std::signal(signal, SIG_IGN) != SIG_ERR;
@@ -124,10 +134,15 @@ public:
         sigemptyset(&sa.sa_mask);
         const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #endif
-        if (ok) {
-            m_registered[idx].store(false, std::memory_order_seq_cst);
+        if (!ok) {
+            return false;
         }
-        return ok;
+
+        const auto idx = static_cast<size_t>(signal);
+        m_registered[idx].store(false, std::memory_order_seq_cst);
+        HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
+        retire_or_delete(signal, prev);
+        return true;
     }
 
     bool block_signal([[maybe_unused]] int signal) {
@@ -162,15 +177,71 @@ public:
         if (!is_valid_signal(signal)) {
             return false;
         }
-        const HandlerSlot* slot =
-            m_slots[static_cast<size_t>(signal)].load(std::memory_order_seq_cst);
-        return slot != nullptr && static_cast<bool>(slot->fn);
+        return m_slots[static_cast<size_t>(signal)].load(std::memory_order_acquire) != nullptr;
     }
 
 private:
     struct HandlerSlot {
         Handler fn{};
         HandlerSlot* next_retired = nullptr;
+    };
+
+    static void cpu_pause() noexcept {
+#if defined(_MSC_VER)
+        YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+        _mm_pause();
+#elif defined(__APPLE__) && defined(__aarch64__)
+        __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    class ControlLockGuard {
+    public:
+        ControlLockGuard(std::atomic_flag& lock,
+                         [[maybe_unused]] std::atomic<uint32_t>& restore_failures) noexcept
+            : m_lock(lock)
+#if !defined(_WIN32)
+            , m_restore_failures(restore_failures)
+#endif
+        {
+#if !defined(_WIN32)
+            sigset_t all_signals;
+            if (sigfillset(&all_signals) == 0 &&
+                pthread_sigmask(SIG_BLOCK, &all_signals, &m_saved_mask) == 0) {
+                m_mask_blocked = true;
+            }
+#endif
+            uint32_t spins = 0;
+            while (m_lock.test_and_set(std::memory_order_acquire)) {
+                cpu_pause();
+                if ((++spins & 0x3fU) == 0U) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        ~ControlLockGuard() {
+            m_lock.clear(std::memory_order_release);
+#if !defined(_WIN32)
+            if (m_mask_blocked && pthread_sigmask(SIG_SETMASK, &m_saved_mask, nullptr) != 0) {
+                m_restore_failures.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
+        }
+
+        ControlLockGuard(const ControlLockGuard&) = delete;
+        ControlLockGuard& operator=(const ControlLockGuard&) = delete;
+
+    private:
+        std::atomic_flag& m_lock;
+#if !defined(_WIN32)
+        std::atomic<uint32_t>& m_restore_failures;
+        sigset_t m_saved_mask{};
+        bool m_mask_blocked = false;
+#endif
     };
 
     static_assert(std::atomic<HandlerSlot*>::is_always_lock_free,
@@ -194,6 +265,13 @@ private:
                     m_teardown_restore_failures.fetch_add(1, std::memory_order_seq_cst);
                 }
 #endif
+            }
+        }
+        uint32_t spins = 0;
+        while (any_signal_in_flight()) {
+            cpu_pause();
+            if ((++spins & 0x3fU) == 0U) {
+                std::this_thread::yield();
             }
         }
         for (auto& slot_atomic : m_slots) {
@@ -267,7 +345,9 @@ private:
     }
 
     static void signal_callback(int signal) noexcept {
+        const int saved_errno = errno;
         if (!is_valid_signal(signal)) {
+            errno = saved_errno;
             return;
         }
         auto& self = instance();
@@ -278,8 +358,10 @@ private:
             slot->fn(signal);
         }
         self.m_in_signal[idx].fetch_sub(1, std::memory_order_seq_cst);
+        errno = saved_errno;
     }
 
+    std::atomic_flag m_control_lock = ATOMIC_FLAG_INIT;
     std::array<std::atomic<HandlerSlot*>, kMaxSignals> m_slots{};
     std::array<std::atomic<uint32_t>, kMaxSignals> m_in_signal{};
     std::array<std::atomic<bool>, kMaxSignals> m_registered{};

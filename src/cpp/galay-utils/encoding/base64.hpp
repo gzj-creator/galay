@@ -13,9 +13,9 @@
 
 #include <string>
 #include <algorithm>
-#include <cctype>
 #include <cstdint>
 #include <expected>
+#include <limits>
 
 #if __cplusplus >= 201703L
 #include <string_view>
@@ -179,9 +179,9 @@ namespace galay::utils
     private:
         static constexpr unsigned int invalid_char = 0xffU;
 
-        static bool is_decode_whitespace(unsigned char ch) noexcept
+        static constexpr bool is_decode_whitespace(unsigned char ch) noexcept
         {
-            return std::isspace(ch) != 0;
+            return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' || ch == '\v';
         }
 
         static constexpr bool is_padding_char(unsigned char ch) noexcept
@@ -218,7 +218,7 @@ namespace galay::utils
                     if (chars_in_chunk != 4) {
                         return std::unexpected(Base64Error::kInvalidLength);
                     }
-                    if (!is_padding_char(char_array_4[3])) {
+                    if (char_array_4[3] != char_array_4[2]) {
                         return std::unexpected(Base64Error::kInvalidCharacter);
                     }
                     saw_padding = true;
@@ -274,7 +274,7 @@ namespace galay::utils
 
             if (chars_in_chunk > 2) {
                 if (is_padding_char(char_array_4[2])) {
-                    if (chars_in_chunk != 4 || !is_padding_char(char_array_4[3])) {
+                    if (chars_in_chunk != 4 || char_array_4[3] != char_array_4[2]) {
                         return false;
                     }
                     saw_padding = true;
@@ -493,9 +493,17 @@ namespace galay::utils
     // Implementation of base64_encode functions
     inline std::string Base64Util::base64_encode(unsigned char const *bytes_to_encode, size_t in_len, bool url)
     {
-        const char *base64_chars_selected = base64_chars[url ? 1 : 0];
+        if (in_len == 0 || bytes_to_encode == nullptr) {
+            return {};
+        }
+        const size_t max_out = std::min(std::numeric_limits<size_t>::max(), std::string{}.max_size());
+        const size_t blocks = (in_len / 3) + ((in_len % 3 != 0) ? 1u : 0u);
+        if (blocks > max_out / 4) {
+            return {};
+        }
 
-        const size_t encoded_size = ((in_len + 2) / 3) * 4;
+        const char *base64_chars_selected = base64_chars[url ? 1 : 0];
+        const size_t encoded_size = blocks * 4;
         std::string ret(encoded_size, '\0');
         size_t output_pos = 0;
 

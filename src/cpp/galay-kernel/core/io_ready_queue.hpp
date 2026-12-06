@@ -7,6 +7,7 @@
 #define GALAY_KERNEL_IO_READY_QUEUE_HPP
 
 #include "scheduler.hpp"
+#include "../../galay-utils/common/cache_line.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -420,19 +421,19 @@ struct IOReadyQueue {
 
     std::optional<detail::ReadyEntry> ready_lifo_slot;  ///< 语言中立 LIFO ready 槽位
     LocalReadyRing local_ring;                          ///< owner 线程独占 FIFO 本地就绪环形队列
-    moodycamel::ConcurrentQueue<detail::ReadyEntry> ready_inject_queue;  ///< 跨线程注入队列
     std::vector<detail::ReadyEntry> ready_inject_buffer;  ///< ready_inject_queue 批量转移缓冲
-    detail::TaskResumeQueue ready_resume_queue;  ///< Waker 专用无分配跨线程恢复队列
     TaskState* ready_resume_local = nullptr;  ///< owner 已摘取、尚未搬入本地队列的恢复链
-
-    std::atomic<uint64_t> injected_outstanding{0};  ///< 尚未搬运到本地队列的跨线程远端任务总数（含注入与恢复）
-    std::atomic<uint64_t> normal_inject_outstanding{0};  ///< 尚未搬运的 ready_inject_queue 普通注入任务数
     uint32_t consecutive_lifo_polls = 0;  ///< 连续命中 ready_lifo_slot 的次数
     uint32_t lifo_poll_limit = 8;  ///< 允许连续走 LIFO 的最大次数
     uint32_t polls_since_inject = 0;  ///< 距离上次检查 ready_inject_queue 已轮询的任务数
     uint32_t inject_check_interval = 8;  ///< 检查 ready_inject_queue 的轮询间隔
     bool lifo_enabled = true;  ///< 是否允许优先从 ready_lifo_slot 取任务
     bool prefer_resume_on_single_slot = true;  ///< 普通注入与 resume 同时积压时轮换最后一个本地槽
+
+    alignas(::galay::utils::kCacheLineSize) detail::TaskResumeQueue ready_resume_queue;  ///< Waker 专用无分配跨线程恢复队列
+    alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> injected_outstanding{0};  ///< 尚未搬运到本地队列的跨线程远端任务总数（含注入与恢复）
+    std::atomic<uint64_t> normal_inject_outstanding{0};  ///< 尚未搬运的 ready_inject_queue 普通注入任务数
+    alignas(::galay::utils::kCacheLineSize) moodycamel::ConcurrentQueue<detail::ReadyEntry> ready_inject_queue;  ///< 跨线程注入队列
 
 private:
     void clear_pending_ready_entries() noexcept {

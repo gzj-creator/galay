@@ -28,6 +28,7 @@
 #include <expected>
 #include <memory>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace galay::kernel {
@@ -141,11 +142,16 @@ struct HandleRecycleGuard {
 };
 
 struct RecvBufferPool {
+    static constexpr uint32_t kRemoteEnd = UINT32_MAX;
+    static constexpr uint32_t kRemoteClosed = UINT32_MAX - 1u;
+
     RecvBufferPool(struct io_uring* target_ring,
                    uint16_t entries,
                    uint16_t bgid,
                    size_t buf_size)
         : ring(target_ring)
+        , owner_tid(std::this_thread::get_id())
+        , owner_tag(detail::current_sqe_arena_tag())
         , ring_entries(entries)
         , buffer_group(bgid)
         , buffer_size(buf_size)
@@ -153,6 +159,8 @@ struct RecvBufferPool {
     }
 
     std::expected<void, IOError> initialize() {
+        owner_tid = std::this_thread::get_id();
+        owner_tag = detail::current_sqe_arena_tag();
         int ret = 0;
         buf_ring = io_uring_setup_buf_ring(ring, ring_entries, buffer_group, 0, &ret);
         if (buf_ring == nullptr || ret < 0) {
@@ -164,7 +172,10 @@ struct RecvBufferPool {
 
         io_uring_buf_ring_init(buf_ring);
         slab = std::unique_ptr<char[]>(new (std::nothrow) char[static_cast<size_t>(ring_entries) * buffer_size]);
-        if (!slab) {
+        remote_next = std::unique_ptr<uint32_t[]>(new (std::nothrow) uint32_t[ring_entries]);
+        if (!slab || !remote_next) {
+            slab.reset();
+            remote_next.reset();
             const int free_ret = io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
             if (free_ret < 0) {
                 GALAY_KERNEL_LOG_WARN("[uring] [buf_ring]",
@@ -174,6 +185,7 @@ struct RecvBufferPool {
             return std::unexpected(IOError(kOpenFailed, ENOMEM));
         }
         for (uint16_t bid = 0; bid < ring_entries; ++bid) {
+            remote_next[bid] = kRemoteEnd;
             io_uring_buf_ring_add(buf_ring,
                                   slab.get() + static_cast<size_t>(bid) * buffer_size,
                                   static_cast<unsigned>(buffer_size),
@@ -181,6 +193,7 @@ struct RecvBufferPool {
                                   mask,
                                   bid);
         }
+        remote_head.store(kRemoteEnd, std::memory_order_relaxed);
         io_uring_buf_ring_advance(buf_ring, ring_entries);
         return {};
     }
@@ -194,8 +207,8 @@ struct RecvBufferPool {
         return slab.get() + static_cast<size_t>(bid) * buffer_size;
     }
 
-    void recycle(uint16_t bid) noexcept {
-        if (!active || buf_ring == nullptr || !slab || bid >= ring_entries) {
+    void recycle_local(uint16_t bid) noexcept {
+        if (!active.load(std::memory_order_relaxed) || buf_ring == nullptr || !slab || bid >= ring_entries) {
             return;
         }
         io_uring_buf_ring_add(buf_ring,
@@ -205,19 +218,71 @@ struct RecvBufferPool {
                               mask,
                               pending_advance++);
         if (pending_advance >= 64) {
-            flush();
+            io_uring_buf_ring_advance(buf_ring, pending_advance);
+            pending_advance = 0;
+        }
+    }
+
+    void recycle(uint16_t bid) noexcept {
+        if (bid >= ring_entries || !active.load(std::memory_order_acquire)) {
+            return;
+        }
+        if (std::this_thread::get_id() == owner_tid &&
+            detail::current_sqe_arena_tag() == owner_tag) {
+            recycle_local(bid);
+            return;
+        }
+        if (!remote_next) {
+            return;
+        }
+        uint32_t head = remote_head.load(std::memory_order_relaxed);
+        do {
+            if (head == kRemoteClosed) {
+                return;
+            }
+            remote_next[bid] = head;
+        } while (!remote_head.compare_exchange_weak(
+            head,
+            static_cast<uint32_t>(bid),
+            std::memory_order_release,
+            std::memory_order_relaxed));
+    }
+
+    void drain_remote_recycles() noexcept {
+        if (!remote_next) {
+            return;
+        }
+        uint32_t cur = remote_head.load(std::memory_order_relaxed);
+        if (cur == kRemoteEnd || cur == kRemoteClosed) {
+            return;
+        }
+        cur = remote_head.exchange(kRemoteEnd, std::memory_order_acq_rel);
+        if (cur == kRemoteClosed) {
+            remote_head.store(kRemoteClosed, std::memory_order_release);
+            return;
+        }
+        while (cur != kRemoteEnd && cur != kRemoteClosed) {
+            const uint32_t next = remote_next[cur];
+            remote_next[cur] = kRemoteEnd;
+            recycle_local(static_cast<uint16_t>(cur));
+            cur = next;
         }
     }
 
     void flush() noexcept {
-        if (active && buf_ring != nullptr && pending_advance > 0) {
+        if (!active.load(std::memory_order_relaxed) || buf_ring == nullptr) {
+            return;
+        }
+        drain_remote_recycles();
+        if (pending_advance > 0) {
             io_uring_buf_ring_advance(buf_ring, pending_advance);
             pending_advance = 0;
         }
     }
 
     void shutdown() noexcept {
-        active = false;
+        active.store(false, std::memory_order_release);
+        remote_head.store(kRemoteClosed, std::memory_order_release);
         pending_advance = 0;
         if (buf_ring != nullptr) {
             const int free_ret = io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
@@ -227,17 +292,22 @@ struct RecvBufferPool {
             }
             buf_ring = nullptr;
         }
+        ring = nullptr;
     }
 
     struct io_uring* ring = nullptr;
     struct io_uring_buf_ring* buf_ring = nullptr;
+    std::thread::id owner_tid{};
+    uint64_t owner_tag = 0;
     uint16_t ring_entries = 0;
     uint16_t buffer_group = 0;
     size_t buffer_size = 0;
     int mask = 0;
     int pending_advance = 0;
-    bool active = true;
+    std::atomic<bool> active{true};
+    std::atomic<uint32_t> remote_head{kRemoteEnd};
     std::unique_ptr<char[]> slab;
+    std::unique_ptr<uint32_t[]> remote_next;
 };
 
 inline void flush_recv_buffer_pool(const std::shared_ptr<void>& owner) noexcept {

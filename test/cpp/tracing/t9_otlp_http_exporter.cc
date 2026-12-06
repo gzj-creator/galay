@@ -11,6 +11,19 @@
 #include <utility>
 #include <vector>
 
+#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
+#include <arpa/inet.h>
+#include <cstdint>
+#include <filesystem>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#ifdef GALAY_SSL_FEATURE_ENABLED
+#include <openssl/ssl.h>
+#endif
+#endif
+
 namespace {
 
 static_assert(std::is_same_v<
@@ -222,6 +235,119 @@ void non_finite_double_attributes_emit_valid_json() {
     assert(captured);
 }
 
+#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
+struct LoopbackListener {
+    int fd{-1};
+    uint16_t port{0};
+
+    LoopbackListener() {
+        fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(fd >= 0);
+        int reuse = 1;
+        assert(::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)) == 0);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = 0;
+        assert(::inet_pton(AF_INET, "127.0.0.1", &addr.sin_addr) == 1);
+        assert(::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(fd, 4) == 0);
+        socklen_t len = sizeof(addr);
+        assert(::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        port = ntohs(addr.sin_port);
+    }
+
+    ~LoopbackListener() {
+        if (fd >= 0) {
+            ::close(fd);
+        }
+    }
+};
+
+void builtin_transport_enforces_single_request_deadline() {
+    // 1. Expired (0ms) timeout budget fails immediately without hanging.
+    {
+        LoopbackListener listener;
+        auto transport = galay::tracing::make_galay_http_otlp_transport();
+        const auto start = std::chrono::steady_clock::now();
+        const auto resp = transport(galay::tracing::OtlpHttpRequest{
+            .endpoint = "http://127.0.0.1:" + std::to_string(listener.port) + "/v1/traces",
+            .timeout = std::chrono::milliseconds(0),
+            .body = "{}",
+        });
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - start);
+        assert(resp.status_code == 0);
+        assert(!resp.error.empty());
+        assert(elapsed < std::chrono::milliseconds(150));
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    // 2. HTTPS connect + TLS handshake + HTTP POST share one 220ms deadline instead of 3 x 220ms:
+    //    TLS handshake takes ~130ms (< 220ms) and HTTP response takes ~150ms (< 220ms),
+    //    so total ~280ms > 220ms MUST time out under a single shared deadline.
+    {
+        const auto certs_dir =
+            std::filesystem::path(__FILE__).parent_path().parent_path() / "ssl" / "certs";
+        const std::string cert_path = (certs_dir / "server.crt").string();
+        const std::string key_path = (certs_dir / "server.key").string();
+        if (std::filesystem::exists(cert_path) && std::filesystem::exists(key_path)) {
+            LoopbackListener listener;
+            std::thread slow_tls_server([&]() {
+                const int conn = ::accept(listener.fd, nullptr, nullptr);
+                if (conn < 0) {
+                    return;
+                }
+                SSL_CTX* ctx = ::SSL_CTX_new(::TLS_server_method());
+                if (ctx != nullptr) {
+                    if (::SSL_CTX_use_certificate_file(ctx, cert_path.c_str(), SSL_FILETYPE_PEM) == 1 &&
+                        ::SSL_CTX_use_PrivateKey_file(ctx, key_path.c_str(), SSL_FILETYPE_PEM) == 1) {
+                        std::this_thread::sleep_for(std::chrono::milliseconds(130));
+                        SSL* ssl = ::SSL_new(ctx);
+                        if (ssl != nullptr) {
+                            ::SSL_set_fd(ssl, conn);
+                            if (::SSL_accept(ssl) == 1) {
+                                char req_buf[1024];
+                                if (::SSL_read(ssl, req_buf, sizeof(req_buf)) > 0) {
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                                    constexpr char kHttpOk[] =
+                                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                                    if (::SSL_write(ssl, kHttpOk, sizeof(kHttpOk) - 1) <= 0) {
+                                        ::SSL_shutdown(ssl);
+                                    }
+                                }
+                            }
+                            ::SSL_free(ssl);
+                        }
+                    }
+                    ::SSL_CTX_free(ctx);
+                }
+                ::close(conn);
+            });
+
+            galay::tracing::OtlpHttpExporterConfig cfg;
+            cfg.endpoint = "https://127.0.0.1:" + std::to_string(listener.port) + "/v1/traces";
+            cfg.timeout = std::chrono::milliseconds(220);
+            cfg.tls_verify_peer = false;
+
+            galay::tracing::OtlpHttpExporter exporter(std::move(cfg));
+            std::vector<galay::tracing::Span> spans;
+            spans.push_back(make_span("deadline-budget"));
+
+            const auto start = std::chrono::steady_clock::now();
+            const auto export_res = exporter.export_spans(std::span<const galay::tracing::Span>(spans));
+            const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start);
+            assert(exporter.shutdown(std::chrono::milliseconds(200)));
+            slow_tls_server.join();
+
+            assert(export_res == galay::tracing::ExportResult::kFailure);
+            assert(elapsed < std::chrono::milliseconds(450));
+        }
+    }
+#endif
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -232,4 +358,7 @@ int main() {
     semantic_span_fields_are_encoded();
     resource_and_scope_metadata_are_encoded();
     non_finite_double_attributes_emit_valid_json();
+#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
+    builtin_transport_enforces_single_request_deadline();
+#endif
 }

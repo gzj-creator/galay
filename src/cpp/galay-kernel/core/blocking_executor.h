@@ -209,17 +209,18 @@ private:
         size_t min_workers;
         size_t max_workers;
         std::chrono::milliseconds keep_alive;
+        std::atomic<bool> stopping{false};
 
         moodycamel::ConcurrentQueue<BlockingTask> tasks;
         alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> pending_tasks{0};
-        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> worker_count{0};
-        std::atomic<size_t> live_threads{0};
         // 低 32 位记录未认领停靠线程数，高 32 位记录已被认领但尚未出停靠区的唤醒数。
-        std::atomic<uint64_t> park_state{0};
+        alignas(::galay::utils::kCacheLineSize) std::atomic<uint64_t> park_state{0};
         std::atomic<size_t> pending_claims{0};
-        std::atomic<size_t> active_submits{0};
         std::atomic<uint32_t> wake_seq{0};
-        std::atomic<bool> stopping{false};
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> active_submits{0};
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> worker_count{0};
+        std::atomic<intptr_t> confirmed_workers{0};
+        std::atomic<size_t> live_threads{0};
 #if !defined(__linux__)
         std::counting_semaphore<> wake_sem{0};
 #endif
@@ -232,6 +233,9 @@ private:
     };
 
     static void* worker_thread_entry(void* arg) noexcept;
+#if defined(_WIN32)
+    static unsigned __stdcall worker_win_entry(void* arg) noexcept;
+#endif
     static bool spawn_worker(const std::shared_ptr<SharedState>& state, BlockingTask& initial_task) noexcept;
     static void worker_loop(SharedState& state, BlockingTask initial_task);
     static bool dequeue_task(SharedState& state, BlockingTask& task) noexcept;

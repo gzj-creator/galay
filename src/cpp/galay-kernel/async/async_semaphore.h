@@ -42,6 +42,7 @@ struct alignas(16) AsyncSemaphoreWaitNode
 
     Waker waker{};
     AsyncSemaphoreWaitNode* next = nullptr;
+    AsyncSemaphoreWaitNode* wake_next = nullptr;
     std::atomic<uint32_t> refs{0};
     std::atomic<uint8_t> state{kQueued};
 
@@ -49,6 +50,7 @@ struct alignas(16) AsyncSemaphoreWaitNode
     {
         waker = std::move(incoming_waker);
         next = nullptr;
+        wake_next = nullptr;
         refs.store(2, std::memory_order_relaxed);  // 1 awaitable + 1 semaphore stack
         state.store(kQueued, std::memory_order_relaxed);
     }
@@ -67,6 +69,7 @@ public:
 
     ~AsyncSemaphoreNodePool()
     {
+        m_alive = false;
         t_semaphore_node_pool_destroyed = true;
         while (m_count > 0) {
             delete m_free[--m_count];
@@ -76,7 +79,7 @@ public:
     AsyncSemaphoreWaitNode* acquire(Waker&& waker) noexcept
     {
         AsyncSemaphoreWaitNode* node = nullptr;
-        if (m_count > 0) {
+        if (m_alive && m_count > 0) {
             node = m_free[--m_count];
         } else {
             node = new (std::nothrow) AsyncSemaphoreWaitNode{};
@@ -94,7 +97,8 @@ public:
         }
         node->waker = Waker{};
         node->next = nullptr;
-        if (m_count < kMaxCached) {
+        node->wake_next = nullptr;
+        if (m_alive && m_count < kMaxCached) {
             m_free[m_count++] = node;
         } else {
             delete node;
@@ -104,6 +108,7 @@ public:
 private:
     AsyncSemaphoreWaitNode* m_free[kMaxCached]{};
     size_t m_count = 0;
+    bool m_alive = true;
 };
 
 inline AsyncSemaphoreNodePool& async_semaphore_node_pool() noexcept
@@ -402,22 +407,24 @@ public:
             return;
         }
         Waiter* fifo = reverse_list(reinterpret_cast<Waiter*>(prev));
+        Waiter* wake_head = nullptr;
+        Waiter* wake_tail = nullptr;
         while (fifo != nullptr) {
             Waiter* next = fifo->next;
             fifo->next = nullptr;
             uint8_t expected = Waiter::kQueued;
-            Waker waker{};
             if (fifo->state.compare_exchange_strong(
                     expected,
                     Waiter::kClosed,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                waker = std::move(fifo->waker);
+                append_wake_node(wake_head, wake_tail, fifo);
+            } else {
+                detail::release_semaphore_wait_node_ref(fifo);
             }
-            detail::release_semaphore_wait_node_ref(fifo);
-            waker.wake_up();
             fifo = next;
         }
+        wake_detached_nodes(wake_head);
     }
 
     [[nodiscard]] bool try_acquire(size_t permits = 1) noexcept
@@ -474,16 +481,6 @@ public:
         Waiter* detached_tail = nullptr;
         Waiter* wake_head = nullptr;
         Waiter* wake_tail = nullptr;
-        const auto append_to_wake = [&](Waiter* waiter) noexcept {
-            waiter->next = nullptr;
-            if (wake_tail == nullptr) {
-                wake_head = waiter;
-                wake_tail = waiter;
-            } else {
-                wake_tail->next = waiter;
-                wake_tail = waiter;
-            }
-        };
 
         for (;;) {
             while (remaining > 0 && detached != nullptr) {
@@ -500,7 +497,7 @@ public:
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
                     --remaining;
-                    append_to_wake(waiter);
+                    append_wake_node(wake_head, wake_tail, waiter);
                 } else {
                     detail::release_semaphore_wait_node_ref(waiter);
                 }
@@ -576,7 +573,7 @@ public:
                                 Waiter::kClosed,
                                 std::memory_order_acq_rel,
                                 std::memory_order_acquire)) {
-                            append_to_wake(w);
+                            append_wake_node(wake_head, wake_tail, w);
                         } else {
                             detail::release_semaphore_wait_node_ref(w);
                         }
@@ -649,14 +646,7 @@ public:
             }
         }
 
-        while (wake_head != nullptr) {
-            Waiter* waiter = wake_head;
-            wake_head = waiter->next;
-            waiter->next = nullptr;
-            Waker waker = std::move(waiter->waker);
-            detail::release_semaphore_wait_node_ref(waiter);
-            waker.wake_up();
-        }
+        wake_detached_nodes(wake_head);
     }
 
     [[nodiscard]] size_t available_permits() const noexcept
@@ -670,6 +660,29 @@ private:
     static constexpr uintptr_t kClosedState = 2u;
     static constexpr size_t kMaxPermits =
         static_cast<size_t>(std::numeric_limits<uintptr_t>::max() >> 1);
+
+    static void append_wake_node(Waiter*& head, Waiter*& tail, Waiter* node) noexcept
+    {
+        node->wake_next = nullptr;
+        if (tail != nullptr) {
+            tail->wake_next = node;
+        } else {
+            head = node;
+        }
+        tail = node;
+    }
+
+    static void wake_detached_nodes(Waiter* head) noexcept
+    {
+        while (head != nullptr) {
+            Waiter* node = head;
+            head = node->wake_next;
+            node->wake_next = nullptr;
+            Waker waker = std::move(node->waker);
+            detail::release_semaphore_wait_node_ref(node);
+            waker.wake_up();
+        }
+    }
 
     static Waiter* reverse_list(Waiter* head, Waiter** out_tail = nullptr) noexcept
     {

@@ -16,6 +16,9 @@
 
 #if defined(__unix__) || defined(__APPLE__)
 #include <pthread.h>
+#elif defined(_WIN32)
+#include <process.h>
+#include <windows.h>
 #endif
 
 #if defined(__linux__)
@@ -151,6 +154,16 @@ void* BlockingExecutor::worker_thread_entry(void* arg) noexcept
     return nullptr;
 }
 
+#if defined(_WIN32)
+unsigned __stdcall BlockingExecutor::worker_win_entry(void* arg) noexcept
+{
+    if (worker_thread_entry(arg) != nullptr) {
+        return 1u;
+    }
+    return 0u;
+}
+#endif
+
 bool BlockingExecutor::spawn_worker(const std::shared_ptr<SharedState>& state,
                                     BlockingTask& initial_task) noexcept
 {
@@ -181,10 +194,32 @@ bool BlockingExecutor::spawn_worker(const std::shared_ptr<SharedState>& state,
         finish_worker_thread(*state);
         return false;
     }
+    state->confirmed_workers.fetch_add(1, std::memory_order_seq_cst);
+    return true;
+#elif defined(_WIN32)
+    const uintptr_t handle = ::_beginthreadex(
+        nullptr,
+        0,
+        &BlockingExecutor::worker_win_entry,
+        bootstrap,
+        0,
+        nullptr);
+    if (handle == 0) {
+        initial_task = std::move(bootstrap->initial_task);
+        delete bootstrap;
+        finish_worker_thread(*state);
+        return false;
+    }
+    if (::CloseHandle(reinterpret_cast<HANDLE>(handle)) == 0) {
+        GALAY_KERNEL_LOG_WARN("[blocking] [win32]", "CloseHandle failed");
+    }
+    state->confirmed_workers.fetch_add(1, std::memory_order_seq_cst);
     return true;
 #else
-    std::thread(&BlockingExecutor::worker_thread_entry, bootstrap).detach();
-    return true;
+    initial_task = std::move(bootstrap->initial_task);
+    delete bootstrap;
+    finish_worker_thread(*state);
+    return false;
 #endif
 }
 
@@ -231,12 +266,14 @@ bool BlockingExecutor::try_retire_idle_worker(SharedState& state) noexcept
     while (cur > state.min_workers) {
         if (state.worker_count.compare_exchange_weak(
                 cur, cur - 1, std::memory_order_seq_cst, std::memory_order_acquire)) {
+            state.confirmed_workers.fetch_sub(1, std::memory_order_seq_cst);
             if (state.pending_tasks.load(std::memory_order_seq_cst) > 0 &&
                 !state.stopping.load(std::memory_order_acquire)) {
                 size_t wc = state.worker_count.load(std::memory_order_acquire);
                 while (wc < state.max_workers) {
                     if (state.worker_count.compare_exchange_weak(
                             wc, wc + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        state.confirmed_workers.fetch_add(1, std::memory_order_seq_cst);
                         return false;
                     }
                 }
@@ -263,22 +300,24 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
         return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kStopping));
     }
 
-    // 快速路径：原子认领一个空闲停靠线程，杜绝与超时退役竞争及并发突发提交漏扩容。
-    state.pending_claims.fetch_add(1, std::memory_order_acq_rel);
-    if (try_claim_idle_worker(state)) {
-        state.pending_tasks.fetch_add(1, std::memory_order_seq_cst);
-        const bool enqueued = state.tasks.enqueue(std::move(task));
-        if (!enqueued) {
-            state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+    // 快速路径：先轻量检查存在未认领停靠线程时再原子登记 pending_claims，避免全忙路径无谓 RMW。
+    if ((state.park_state.load(std::memory_order_acquire) & kIdleMask) != 0) {
+        state.pending_claims.fetch_add(1, std::memory_order_acq_rel);
+        if (try_claim_idle_worker(state)) {
+            state.pending_tasks.fetch_add(1, std::memory_order_seq_cst);
+            const bool enqueued = state.tasks.enqueue(std::move(task));
+            if (!enqueued) {
+                state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            state.pending_claims.fetch_sub(1, std::memory_order_release);
+            notify_parked_workers(state, 1);
+            if (!enqueued) {
+                return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
+            }
+            return {};
         }
         state.pending_claims.fetch_sub(1, std::memory_order_release);
-        notify_parked_workers(state, 1);
-        if (!enqueued) {
-            return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
-        }
-        return {};
     }
-    state.pending_claims.fetch_sub(1, std::memory_order_release);
 
     // 无可认领空闲线程时，在不超过 max_workers 的前提下原子扩容工作线程。
     size_t workers = state.worker_count.load(std::memory_order_acquire);
@@ -288,16 +327,40 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
             if (spawn_worker(m_state, task)) {
                 return {};
             }
-            state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
-            if (state.worker_count.load(std::memory_order_acquire) == 0) {
+            state.worker_count.fetch_sub(1, std::memory_order_seq_cst);
+            if (state.confirmed_workers.load(std::memory_order_seq_cst) <= 0 &&
+                state.worker_count.load(std::memory_order_seq_cst) == 0) {
                 return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
             }
             break;
         }
     }
 
-    // 线程池已满（或扩容失败但仍有活跃线程）：无锁入队并唤醒刚进入停靠区的线程。
+    // 先钉住 pending_tasks > 0 阻止存活工作线程退役，再确认至少存在 1 个已创建工作线程后才入队任务；
+    // 若全部工作线程已退役且拉起新线程失败，直接返回错误，绝不将任务遗留在无工作线程队列中。
     state.pending_tasks.fetch_add(1, std::memory_order_seq_cst);
+    while (state.confirmed_workers.load(std::memory_order_seq_cst) <= 0) {
+        if (state.stopping.load(std::memory_order_acquire)) {
+            state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+            return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kStopping));
+        }
+        size_t cur_workers = state.worker_count.load(std::memory_order_seq_cst);
+        if (cur_workers == 0) {
+            if (state.worker_count.compare_exchange_weak(
+                    cur_workers, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                if (spawn_worker(m_state, task)) {
+                    state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+                    return {};
+                }
+                state.worker_count.fetch_sub(1, std::memory_order_seq_cst);
+                state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
+                return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
+            }
+        } else {
+            std::this_thread::yield();
+        }
+    }
+
     if (!state.tasks.enqueue(std::move(task))) {
         state.pending_tasks.fetch_sub(1, std::memory_order_acq_rel);
         return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
@@ -306,22 +369,6 @@ std::expected<void, BlockingExecutorError> BlockingExecutor::submit(BlockingTask
 
     if (try_claim_idle_worker(state)) {
         notify_parked_workers(state, 1);
-        return {};
-    }
-
-    // 防止全部工作线程恰好在容量检查之后、任务入队之前同时超时退役（min_workers == 0）。
-    size_t cur_workers = state.worker_count.load(std::memory_order_seq_cst);
-    while (cur_workers == 0 &&
-           state.pending_tasks.load(std::memory_order_acquire) > 0 &&
-           !state.stopping.load(std::memory_order_acquire)) {
-        if (state.worker_count.compare_exchange_weak(
-                cur_workers, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            BlockingTask empty_task;
-            if (!spawn_worker(m_state, empty_task)) {
-                state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
-            }
-            break;
-        }
     }
     return {};
 }
@@ -402,6 +449,7 @@ void BlockingExecutor::worker_loop(SharedState& state, BlockingTask initial_task
             if (dequeue_task(state, task)) {
                 continue;
             }
+            state.confirmed_workers.fetch_sub(1, std::memory_order_seq_cst);
             state.worker_count.fetch_sub(1, std::memory_order_acq_rel);
             finish_worker_thread(state);
             return;

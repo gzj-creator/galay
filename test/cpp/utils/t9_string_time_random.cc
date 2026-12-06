@@ -2,6 +2,7 @@
 #include <galay/cpp/galay-utils/system/time.hpp>
 #include <galay/cpp/galay-utils/algorithm/random.hpp>
 #include <galay/cpp/galay-utils/common/type_name.hpp>
+#include <galay/cpp/galay-utils/encoding/base64.hpp>
 
 #include "test_common.hpp"
 
@@ -374,6 +375,54 @@ void test_type_name() {
 
 // ==================== Base64 Tests ====================
 
+void test_base64() {
+    std::cout << "=== Testing Base64 ===" << std::endl;
+
+    // 1. Overflow & nullptr guards on base64_encode(bytes, in_len)
+    const unsigned char probe = 0x41;
+    assert(Base64Util::base64_encode(nullptr, 0).empty());
+    assert(Base64Util::base64_encode(nullptr, 8).empty());
+    assert(Base64Util::base64_encode(&probe, std::numeric_limits<size_t>::max()).empty());
+    assert(Base64Util::base64_encode(&probe, std::numeric_limits<size_t>::max() - 1).empty());
+    assert(Base64Util::base64_encode(&probe, (std::numeric_limits<size_t>::max() / 4) * 3 + 1).empty());
+
+    // 2. Reject mixed "=. " / ".=" double padding while keeping "==" and ".." valid
+    const auto eq_pad = Base64Util::base64_decode_expected("QQ==");
+    assert(eq_pad.has_value() && *eq_pad == "A");
+    assert(Base64Util::base64_can_decode("QQ=="));
+
+    const auto dot_pad = Base64Util::base64_decode_expected("QQ..");
+    assert(dot_pad.has_value() && *dot_pad == "A");
+    assert(Base64Util::base64_can_decode("QQ.."));
+
+    for (std::string_view mixed : {std::string_view("QQ=."), std::string_view("QQ.=")}) {
+        const auto res_strict = Base64Util::base64_decode_expected(mixed, false);
+        assert(!res_strict.has_value() && res_strict.error() == Base64Error::kInvalidCharacter);
+        assert(!Base64Util::base64_can_decode_view(mixed, false));
+        assert(Base64Util::base64_decode_view(mixed, false).empty());
+
+        const auto res_ws = Base64Util::base64_decode_expected(mixed, true);
+        assert(!res_ws.has_value() && res_ws.error() == Base64Error::kInvalidCharacter);
+        assert(!Base64Util::base64_can_decode_view(mixed, true));
+        assert(Base64Util::base64_decode_view(mixed, true).empty());
+    }
+
+    // 3. Locale-independent ASCII whitespace check (non-ASCII 0xA0 NBSP must not be skipped)
+    const std::string ascii_ws_input = "SGVs\r\n\t\f\v bG8=";
+    const auto ascii_ws_ok = Base64Util::base64_decode_expected(ascii_ws_input, true);
+    assert(ascii_ws_ok.has_value() && *ascii_ws_ok == "Hello");
+    assert(Base64Util::base64_can_decode(ascii_ws_input, true));
+
+    std::string non_ascii_ws = "SGVs";
+    non_ascii_ws.push_back(static_cast<char>(0xA0));
+    non_ascii_ws.append("bG8=");
+    const auto nbsp_rejected = Base64Util::base64_decode_expected(non_ascii_ws, true);
+    assert(!nbsp_rejected.has_value() && nbsp_rejected.error() == Base64Error::kInvalidCharacter);
+    assert(!Base64Util::base64_can_decode(non_ascii_ws, true));
+
+    std::cout << "Base64 tests passed!" << std::endl;
+}
+
 int main() {
     std::cout << "\n=== string_time_random_test ===" << std::endl;
     try {
@@ -381,6 +430,7 @@ int main() {
         test_random();
         test_time_utilities();
         test_type_name();
+        test_base64();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << std::endl;

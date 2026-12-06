@@ -185,6 +185,20 @@ Task<void> semaphore_plain_acquire_close_waiter(AsyncSemaphore* sem,
     co_return;
 }
 
+Task<void> semaphore_race_waiter(AsyncSemaphore* sem,
+                                 std::atomic<int>* entered,
+                                 std::atomic<int>* granted,
+                                 std::atomic<int>* closed_wakes)
+{
+    entered->fetch_add(1, std::memory_order_acq_rel);
+    if (co_await sem->acquire()) {
+        granted->fetch_add(1, std::memory_order_acq_rel);
+    } else {
+        closed_wakes->fetch_add(1, std::memory_order_acq_rel);
+    }
+    co_return;
+}
+
 } // namespace
 
 int main()
@@ -654,6 +668,137 @@ int main()
                           << manual_resumed.load() << " avail=" << prune_sem.available_permits() << "\n";
                 return 1;
             }
+        }
+
+        // 8e. Multi-threaded cancel (early destroy) racing release() + close() racing release()
+        {
+            Runtime race_rt = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+            if (!race_rt.start()) {
+                std::cerr << "race_rt start failed\n";
+                return 1;
+            }
+
+            // Multi-threaded cancel racing release(): zero permit leaks and zero UAF
+            for (int round = 0; round < 32; ++round) {
+                constexpr int kManualWaiters = 16;
+                constexpr int kLiveWaiters = 8;
+                AsyncSemaphore cancel_race_sem(0);
+                std::atomic<int> manual_resumed{0};
+                std::vector<ManualSemaphoreCoro> manuals;
+                manuals.reserve(kManualWaiters);
+                for (int i = 0; i < kManualWaiters; ++i) {
+                    manuals.push_back(park_manual_semaphore_waiter(&cancel_race_sem, &manual_resumed));
+                    manuals.back().resume();
+                }
+
+                std::atomic<int> live_entered{0};
+                std::atomic<int> live_granted{0};
+                std::atomic<int> live_closed{0};
+                for (int i = 0; i < kLiveWaiters; ++i) {
+                    if (!race_rt.spawn_io(semaphore_race_waiter(
+                            &cancel_race_sem, &live_entered, &live_granted, &live_closed))) {
+                        race_rt.stop();
+                        std::cerr << "spawn semaphore_race_waiter failed\n";
+                        return 1;
+                    }
+                }
+                while (live_entered.load(std::memory_order_acquire) < kLiveWaiters) {
+                    std::this_thread::yield();
+                }
+
+                std::atomic<bool> start_cancel_race{false};
+                std::thread aborter([&]() {
+                    while (!start_cancel_race.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    manuals.clear();
+                });
+                std::thread releaser([&]() {
+                    while (!start_cancel_race.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    for (int i = 0; i < kLiveWaiters; ++i) {
+                        cancel_race_sem.release(1);
+                    }
+                });
+                start_cancel_race.store(true, std::memory_order_release);
+                aborter.join();
+                releaser.join();
+
+                for (int i = 0; i < 200 && live_granted.load(std::memory_order_acquire) < kLiveWaiters; ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                if (live_granted.load(std::memory_order_acquire) != kLiveWaiters ||
+                    live_closed.load(std::memory_order_acquire) != 0 ||
+                    manual_resumed.load(std::memory_order_acquire) != 0 ||
+                    cancel_race_sem.available_permits() != 0) {
+                    race_rt.stop();
+                    std::cerr << "multi-threaded cancel racing release() failed at round " << round
+                              << " granted=" << live_granted.load()
+                              << " avail=" << cancel_race_sem.available_permits() << "\n";
+                    return 1;
+                }
+            }
+
+            // close() racing release(): every waiter wakes cleanly with either true (<= released) or false
+            for (int round = 0; round < 32; ++round) {
+                constexpr int kWaiters = 16;
+                constexpr int kReleased = 6;
+                AsyncSemaphore close_race_sem(0);
+                std::atomic<int> entered{0};
+                std::atomic<int> granted{0};
+                std::atomic<int> closed_wakes{0};
+                for (int i = 0; i < kWaiters; ++i) {
+                    if (!race_rt.spawn_io(semaphore_race_waiter(
+                            &close_race_sem, &entered, &granted, &closed_wakes))) {
+                        race_rt.stop();
+                        std::cerr << "spawn close_race waiter failed\n";
+                        return 1;
+                    }
+                }
+                while (entered.load(std::memory_order_acquire) < kWaiters) {
+                    std::this_thread::yield();
+                }
+
+                std::atomic<bool> go{false};
+                std::thread releaser([&]() {
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    for (int i = 0; i < kReleased; ++i) {
+                        close_race_sem.release(1);
+                    }
+                });
+                std::thread closer([&]() {
+                    while (!go.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    close_race_sem.close();
+                });
+                go.store(true, std::memory_order_release);
+                releaser.join();
+                closer.join();
+
+                for (int i = 0;
+                     i < 200 && (granted.load(std::memory_order_acquire) +
+                                 closed_wakes.load(std::memory_order_acquire)) < kWaiters;
+                     ++i) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                const int total_woken =
+                    granted.load(std::memory_order_acquire) + closed_wakes.load(std::memory_order_acquire);
+                if (total_woken != kWaiters ||
+                    granted.load(std::memory_order_acquire) > kReleased ||
+                    !close_race_sem.is_closed()) {
+                    race_rt.stop();
+                    std::cerr << "close() racing release() failed at round " << round
+                              << " granted=" << granted.load()
+                              << " closed=" << closed_wakes.load() << "\n";
+                    return 1;
+                }
+            }
+
+            race_rt.stop();
         }
     }
 

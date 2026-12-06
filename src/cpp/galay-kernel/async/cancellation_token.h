@@ -222,24 +222,24 @@ private:
         curr = prev;
         while (curr != nullptr) {
             auto* next = curr->next;
+            curr->executing_thread.store(std::this_thread::get_id(),
+                                         std::memory_order_relaxed);
             uint8_t expected = CancellationNode::kActive;
             if (curr->state.compare_exchange_strong(
                     expected,
                     CancellationNode::kExecuting,
                     std::memory_order_acq_rel,
                     std::memory_order_acquire)) {
-                curr->executing_thread.store(std::this_thread::get_id(),
-                                             std::memory_order_release);
                 auto cb = std::move(curr->callback);
                 auto waker = std::move(curr->waker);
                 if (cb) {
                     cb();
                     cb = {};
                 }
-                waker.wake_up();
-                waker = {};
                 curr->state.store(CancellationNode::kInactive, std::memory_order_release);
                 curr->state.notify_all();
+                waker.wake_up();
+                waker = {};
             }
             CancellationNode::release(curr);
             curr = next;

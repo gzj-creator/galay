@@ -81,6 +81,10 @@
 #if __has_include(<dlfcn.h>)
 #include <dlfcn.h>
 #endif
+// GCC 的 x86 intrinsic 头从 <emmintrin.h> 引入 <mm_malloc.h>，其 TU-local 辅助函数一旦在 purview 内展开，GCC 报 "exporting declaration ... with internal linkage"。
+#if (defined(__x86_64__) || defined(__i386__)) && __has_include(<emmintrin.h>)
+#include <emmintrin.h>
+#endif
 #if __has_include(<execinfo.h>)
 #include <execinfo.h>
 #endif
@@ -102,6 +106,9 @@
 #endif
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
+#endif
+#if defined(_MSC_VER) && __has_include(<intrin.h>)
+#include <intrin.h>
 #endif
 #if __has_include(<iomanip>)
 #include <iomanip>

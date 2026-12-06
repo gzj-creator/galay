@@ -198,10 +198,16 @@ void* allocate_frame_storage_block(std::size_t size,
         alignment = std::bit_ceil(alignment);
     }
 
+    // C++20 协程在配置 get_return_object_on_allocation_failure() 时不会向
+    // promise_type::operator new 传递 std::align_val_t（GCC Bug 101118 / CWG 2556），
+    // 因此底层协程帧物理存储至少按缓存行边界（64B）对齐，确保内嵌缓存行对齐成员不触发未对齐访问。
+    const std::size_t physical_alignment =
+        std::max<std::size_t>(alignment, ::galay::utils::kCacheLineSize);
+
     // 在进入 sanitizer/libc 分配入口前拦截不可能的请求；部分分配器会在
     // nothrow 返回 nullptr 前直接诊断 SIZE_MAX 请求。
-    const auto extra = alignment > kFrameDefaultAlignment
-        ? alignment - 1
+    const auto extra = physical_alignment > kFrameDefaultAlignment
+        ? physical_alignment - 1
         : 0;
     if (extra > max - sizeof(FrameAllocationHeader) ||
         size > max - sizeof(FrameAllocationHeader) - extra) {
@@ -209,7 +215,7 @@ void* allocate_frame_storage_block(std::size_t size,
     }
 
     const auto total = size + sizeof(FrameAllocationHeader) + extra;
-    const auto globalAlignment = frame_global_alignment(alignment);
+    const auto globalAlignment = frame_global_alignment(physical_alignment);
     auto* base = ::operator new(total,
                                 globalAlignment,
                                 std::nothrow);
@@ -219,7 +225,7 @@ void* allocate_frame_storage_block(std::size_t size,
 
     const auto first = reinterpret_cast<std::uintptr_t>(base) +
         sizeof(FrameAllocationHeader);
-    const auto aligned = align_address(first, alignment);
+    const auto aligned = align_address(first, physical_alignment);
     auto* header = reinterpret_cast<FrameAllocationHeader*>(
         aligned - sizeof(FrameAllocationHeader));
     header->base = base;

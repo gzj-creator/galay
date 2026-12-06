@@ -313,21 +313,6 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
         return false;
     }
 
-    const int ret = io_submit(m_aio_ctx, static_cast<long>(m_pending_count), m_pending_ptrs.data());
-    if (ret < 0) {
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kWriteFailed, static_cast<uint32_t>(-ret)));
-        return false;
-    }
-    if (ret == 0) {
-        m_pending_count = 0;
-        m_result = std::vector<ssize_t>{};
-        return false;
-    }
-    if (static_cast<size_t>(ret) < m_pending_count) {
-        m_pending_count = static_cast<size_t>(ret);
-    }
-
     auto* io_scheduler = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
 
     m_controller->m_handle.fd = m_event_fd;
@@ -338,13 +323,52 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
     }
     const int add_ret = io_scheduler->add_file_read(m_controller);
     if (add_ret < 0) {
-        m_controller->remove_awaitable(FILEREAD);
+        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
+            m_controller->remove_awaitable(FILEREAD);
+        }
         const uint32_t sys_code = (add_ret != -1)
             ? static_cast<uint32_t>(-add_ret)
             : static_cast<uint32_t>(errno);
         m_result = std::unexpected(
             galay::kernel::IOError(galay::kernel::kReadFailed, sys_code));
         return false;
+    }
+
+    const auto rollback_registration = [&]() -> int {
+        const int remove_ret = io_scheduler->remove(m_controller, galay::kernel::IOController::READ);
+        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
+            m_controller->remove_awaitable(FILEREAD);
+        }
+        return remove_ret;
+    };
+
+    const int ret = io_submit(m_aio_ctx, static_cast<long>(m_pending_count), m_pending_ptrs.data());
+    if (ret < 0) {
+        const int remove_ret = rollback_registration();
+        const uint32_t submit_sys_code = static_cast<uint32_t>(-ret);
+        const uint32_t sys_code = (submit_sys_code != 0 || remove_ret >= 0)
+            ? submit_sys_code
+            : ((remove_ret != -1) ? static_cast<uint32_t>(-remove_ret) : static_cast<uint32_t>(errno));
+        m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kWriteFailed, sys_code));
+        return false;
+    }
+    if (ret == 0) {
+        const int remove_ret = rollback_registration();
+        m_pending_count = 0;
+        if (remove_ret < 0) {
+            const uint32_t sys_code = (remove_ret != -1)
+                ? static_cast<uint32_t>(-remove_ret)
+                : static_cast<uint32_t>(errno);
+            m_result = std::unexpected(
+                galay::kernel::IOError(galay::kernel::kReadFailed, sys_code));
+            return false;
+        }
+        m_result = std::vector<ssize_t>{};
+        return false;
+    }
+    if (static_cast<size_t>(ret) < m_pending_count) {
+        m_pending_count = static_cast<size_t>(ret);
     }
     return true;
 }

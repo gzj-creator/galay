@@ -81,25 +81,20 @@ class SqeHandleArenaBlockPool
 public:
     static constexpr size_t kMaxCached = 2048;
 
-    SqeHandleArenaBlockPool()
-    {
-        m_free.reserve(kMaxCached);
-    }
+    SqeHandleArenaBlockPool() noexcept = default;
 
     ~SqeHandleArenaBlockPool()
     {
         m_alive = false;
-        for (void* block : m_free) {
-            ::operator delete(block, std::align_val_t{m_align});
+        while (m_count > 0) {
+            ::operator delete(m_free[--m_count], std::align_val_t{m_align});
         }
     }
 
     void* acquire(size_t bytes, size_t alignment)
     {
-        if (m_bytes == bytes && m_align == alignment && !m_free.empty()) {
-            void* block = m_free.back();
-            m_free.pop_back();
-            return block;
+        if (m_alive && m_bytes == bytes && m_align == alignment && m_count > 0) {
+            return m_free[--m_count];
         }
         return ::operator new(bytes, std::align_val_t{alignment});
     }
@@ -116,16 +111,16 @@ public:
         if (m_alive &&
             m_bytes == bytes &&
             m_align == alignment &&
-            m_free.size() < kMaxCached &&
-            m_free.size() < m_free.capacity()) {
-            m_free.push_back(block);
+            m_count < kMaxCached) {
+            m_free[m_count++] = block;
         } else {
             ::operator delete(block, std::align_val_t{alignment});
         }
     }
 
 private:
-    std::vector<void*> m_free;
+    void* m_free[kMaxCached]{};
+    size_t m_count = 0;
     size_t m_bytes = 0;
     size_t m_align = 0;
     bool m_alive = true;
@@ -500,6 +495,11 @@ struct ReadyRecvChunk {
         return *this;
     }
 
+    ~ReadyRecvChunk() noexcept
+    {
+        release();
+    }
+
     std::shared_ptr<void> owner;  ///< 持有底层 buffer pool 生命周期
     char* data = nullptr;  ///< buffer 起始地址
     uint16_t bid = 0;  ///< provided buffer id 标识
@@ -575,6 +575,11 @@ struct ReadyRecvDatagram {
             move_from(std::move(other));
         }
         return *this;
+    }
+
+    ~ReadyRecvDatagram() noexcept
+    {
+        release();
     }
 
     sockaddr_storage source{};  ///< 数据报源地址；仅 Buffer 类型有效

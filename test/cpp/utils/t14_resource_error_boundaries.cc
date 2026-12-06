@@ -1,12 +1,19 @@
 #include <galay/cpp/galay-utils/buffer/bytes.hpp>
 #include <galay/cpp/galay-utils/encoding/base64.hpp>
 #include <galay/cpp/galay-utils/common/pool.hpp>
+#include <galay/cpp/galay-utils/system/signal.hpp>
 
+#include <atomic>
 #include <cassert>
+#include <cerrno>
+#include <csignal>
 #include <cstdlib>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -130,6 +137,90 @@ void test_bytes_terminator_allocation_overflow()
     }
 }
 
+void test_signal_handler_concurrency_and_rollback()
+{
+    auto& sh = galay::utils::SignalHandler::instance();
+
+#if !defined(_WIN32)
+    // 1. Uncatchable signal (SIGKILL) must fail sigaction and roll back m_slots / m_registered.
+    require_true(!sh.set_handler(SIGKILL, [](int) {}));
+    require_true(!sh.has_handler(SIGKILL));
+    require_true(!sh.remove_handler(SIGKILL));
+    require_true(!sh.ignore_signal(SIGKILL));
+
+    // 2. signal_callback must preserve thread-local errno across handler execution.
+    std::atomic<int> usr1_hits{0};
+    require_true(sh.set_handler(SIGUSR1, [&](int) {
+        errno = ENOENT;
+        usr1_hits.fetch_add(1, std::memory_order_acq_rel);
+    }));
+    require_true(sh.has_handler(SIGUSR1));
+    errno = EAGAIN;
+    require_true(::raise(SIGUSR1) == 0);
+    require_true(errno == EAGAIN);
+    require_true(usr1_hits.load(std::memory_order_acquire) == 1);
+    require_true(sh.remove_handler(SIGUSR1));
+    require_true(!sh.has_handler(SIGUSR1));
+
+    // 3. Concurrent set_handler / remove_handler / ignore_signal / has_handler / raise stress.
+    // SIGURG default disposition is SIG_IGN, so racing raise(SIGURG) with remove_handler(SIGURG)
+    // is safe and never terminates the process.
+    std::atomic<bool> stop{false};
+    std::atomic<int> handled{0};
+    auto shared_probe = std::make_shared<int>(99);
+
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 2; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int i = 0; i < 400; ++i) {
+                auto token = shared_probe;
+                if ((i + t) % 5 == 0) {
+                    require_true(sh.remove_handler(SIGURG));
+                } else if ((i + t) % 7 == 0) {
+                    require_true(sh.ignore_signal(SIGURG));
+                } else {
+                    require_true(sh.set_handler(SIGURG, [token, &handled](int) {
+                        if (*token == 99) {
+                            handled.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }));
+                }
+            }
+        });
+    }
+
+    std::atomic<size_t> inspect_true_count{0};
+    std::thread inspector([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            if (sh.has_handler(SIGURG)) {
+                inspect_true_count.fetch_add(1, std::memory_order_relaxed);
+            }
+            std::this_thread::yield();
+        }
+    });
+
+    std::thread raiser([&]() {
+        while (!stop.load(std::memory_order_acquire)) {
+            errno = EBUSY;
+            require_true(::raise(SIGURG) == 0);
+            require_true(errno == EBUSY);
+            std::this_thread::yield();
+        }
+    });
+
+    for (auto& w : workers) {
+        w.join();
+    }
+    stop.store(true, std::memory_order_release);
+    inspector.join();
+    raiser.join();
+
+    require_true(sh.remove_handler(SIGURG));
+    require_true(!sh.has_handler(SIGURG));
+    require_true(shared_probe.use_count() == 1);
+#endif
+}
+
 } // namespace
 
 int main()
@@ -139,5 +230,6 @@ int main()
     test_base64_crlf_whitespace_decode();
     test_bytes_owned_c_str_is_nul_terminated();
     test_bytes_terminator_allocation_overflow();
+    test_signal_handler_concurrency_and_rollback();
     return 0;
 }

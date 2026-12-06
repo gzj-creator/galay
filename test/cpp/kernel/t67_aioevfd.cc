@@ -28,18 +28,32 @@ Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passe
 {
     const char* path = "/tmp/galay_epoll_aio_eventfd_rearm_test.dat";
     galay::async::AsyncAio file;
-    auto open_result = file.open(path, galay::async::AioOpenMode::ReadWrite);
-    if (!open_result) {
-        done->store(true, std::memory_order_release);
-        co_return;
-    }
 
     char* write_buffer = galay::async::AsyncAio::alloc_aligned_buffer(4096);
     char* read_buffer = galay::async::AsyncAio::alloc_aligned_buffer(4096);
     if (!write_buffer || !read_buffer) {
         galay::async::AsyncAio::free_aligned_buffer(write_buffer);
         galay::async::AsyncAio::free_aligned_buffer(read_buffer);
-        std::remove(path);
+        done->store(true, std::memory_order_release);
+        co_return;
+    }
+
+    // Failed io_submit() on unopened fd (-1) must cleanly roll back FILEREAD registration.
+    file.pre_read(read_buffer, 4096, 0);
+    auto bad_submit = co_await file.commit();
+    if (bad_submit.has_value() ||
+        file.get_controller()->m_awaitable[IOController::READ] != nullptr ||
+        (static_cast<uint32_t>(file.get_controller()->m_type) & FILEREAD) != 0) {
+        galay::async::AsyncAio::free_aligned_buffer(write_buffer);
+        galay::async::AsyncAio::free_aligned_buffer(read_buffer);
+        done->store(true, std::memory_order_release);
+        co_return;
+    }
+
+    auto open_result = file.open(path, galay::async::AioOpenMode::ReadWrite);
+    if (!open_result) {
+        galay::async::AsyncAio::free_aligned_buffer(write_buffer);
+        galay::async::AsyncAio::free_aligned_buffer(read_buffer);
         done->store(true, std::memory_order_release);
         co_return;
     }
