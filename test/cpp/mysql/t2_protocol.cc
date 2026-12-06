@@ -7,10 +7,13 @@
 #include <limits>
 #include <memory>
 #include <thread>
+#include <type_traits>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/async/conn_pool.h>
@@ -19,6 +22,7 @@
 #include <galay/cpp/galay-mysql/protoc/mysql_packet.h>
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
+#include <galay/cpp/galay-ssl/ssl/ssl_bio_codec.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
@@ -1486,6 +1490,645 @@ void test_transaction_guard_and_pool_eviction()
     std::cout << "  PASSED" << std::endl;
 }
 
+void test_ssl_bio_session_and_tls_key_update_and_conflict()
+{
+    std::cout << "Testing SslMemoryBioSession, TLS 1.3 KeyUpdate flush, >64KB payload, and conflict safety..."
+              << std::endl;
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    static_assert(!std::is_copy_constructible_v<galay::ssl::SslMemoryBioSession>);
+    static_assert(!std::is_copy_assignable_v<galay::ssl::SslMemoryBioSession>);
+    static_assert(!std::is_move_constructible_v<galay::ssl::SslMemoryBioSession>);
+    static_assert(!std::is_move_assignable_v<galay::ssl::SslMemoryBioSession>);
+
+    {
+        galay::ssl::SslMemoryBioSession bio_session;
+        require(!bio_session.engine.is_valid(),
+                "SslMemoryBioSession default constructor must not allocate an unused SSL*");
+        require(!bio_session.has_pending_encrypted_output(),
+                "uninitialized SslMemoryBioSession must report no pending output");
+        auto empty_host = bio_session.configure_client_tls({}, {}, {}, "", true, true);
+        require(!empty_host.has_value() &&
+                    empty_host.error().code() == galay::ssl::SslErrorCode::kSNISetFailed,
+                "configure_client_tls with empty host and verify_identity=true must return kSNISetFailed");
+    }
+
+    using PkeyCtxPtr = std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)>;
+    using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+    using X509Ptr = std::unique_ptr<X509, decltype(&X509_free)>;
+    using SslCtxPtr = std::unique_ptr<SSL_CTX, decltype(&SSL_CTX_free)>;
+    using SslPtr = std::unique_ptr<SSL, decltype(&SSL_free)>;
+
+    PkeyCtxPtr kctx(EVP_PKEY_CTX_new_id(EVP_PKEY_RSA, nullptr), &EVP_PKEY_CTX_free);
+    require(kctx && EVP_PKEY_keygen_init(kctx.get()) > 0 &&
+                EVP_PKEY_CTX_set_rsa_keygen_bits(kctx.get(), 2048) > 0,
+            "mysql KeyUpdate TLS keygen init failed");
+    EVP_PKEY* raw_key = nullptr;
+    require(EVP_PKEY_keygen(kctx.get(), &raw_key) > 0 && raw_key != nullptr,
+            "mysql KeyUpdate TLS keygen failed");
+    PkeyPtr pkey(raw_key, &EVP_PKEY_free);
+
+    X509Ptr cert(X509_new(), &X509_free);
+    require(cert != nullptr, "mysql KeyUpdate TLS X509_new failed");
+    X509_set_version(cert.get(), 2);
+    ASN1_INTEGER_set(X509_get_serialNumber(cert.get()), 3);
+    X509_gmtime_adj(X509_get_notBefore(cert.get()), 0);
+    X509_gmtime_adj(X509_get_notAfter(cert.get()), 86400);
+    X509_set_pubkey(cert.get(), pkey.get());
+    X509_NAME* name = X509_get_subject_name(cert.get());
+    X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+                               reinterpret_cast<const unsigned char*>("localhost"), -1, -1, 0);
+    X509_set_issuer_name(cert.get(), name);
+    X509V3_CTX v3ctx;
+    X509V3_set_ctx_nodb(&v3ctx);
+    X509V3_set_ctx(&v3ctx, cert.get(), cert.get(), nullptr, nullptr, 0);
+    if (X509_EXTENSION* san = X509V3_EXT_conf_nid(nullptr, &v3ctx, NID_subject_alt_name,
+                                                  "DNS:localhost,IP:127.0.0.1");
+        san != nullptr) {
+        X509_add_ext(cert.get(), san, -1);
+        X509_EXTENSION_free(san);
+    }
+    require(X509_sign(cert.get(), pkey.get(), EVP_sha256()) > 0,
+            "mysql KeyUpdate TLS cert sign failed");
+
+    const auto ca_path = std::filesystem::temp_directory_path() /
+                         ("galay_mysql_tls_ku_ca_" + std::to_string(static_cast<long>(::getpid())) + ".pem");
+    struct TempFileGuard {
+        std::filesystem::path path;
+        ~TempFileGuard() {
+            std::error_code ec;
+            std::filesystem::remove(path, ec);
+        }
+    } ca_guard{ca_path};
+    {
+        FILE* fp = std::fopen(ca_path.c_str(), "wb");
+        require(fp != nullptr && PEM_write_X509(fp, cert.get()) == 1, "write mysql KU CA PEM failed");
+        std::fclose(fp);
+    }
+
+    SslCtxPtr server_ctx(SSL_CTX_new(TLS_server_method()), &SSL_CTX_free);
+    require(server_ctx != nullptr &&
+                SSL_CTX_set_min_proto_version(server_ctx.get(), TLS1_3_VERSION) == 1 &&
+                SSL_CTX_use_certificate(server_ctx.get(), cert.get()) == 1 &&
+                SSL_CTX_use_PrivateKey(server_ctx.get(), pkey.get()) == 1,
+            "mysql KeyUpdate server SSL_CTX init failed");
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "mysql KeyUpdate listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "mysql KeyUpdate setsockopt failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 4) == 0,
+            "mysql KeyUpdate bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "mysql KeyUpdate getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+
+    std::atomic<bool> conflicts_checked{false};
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        int cfd = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd < 0) return;
+
+        std::string hs_payload;
+        hs_payload.push_back(10);
+        hs_payload.append("8.0.36-galay-mock");
+        hs_payload.push_back('\0');
+        write_uint32(hs_payload, 1);
+        hs_payload.append("12345678", 8);
+        hs_payload.push_back('\0');
+        const uint32_t caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+                              CLIENT_PLUGIN_AUTH | CLIENT_SSL |
+                              CLIENT_TRANSACTIONS | CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        write_uint16(hs_payload, static_cast<uint16_t>(caps & 0xFFFFU));
+        hs_payload.push_back(static_cast<char>(CHARSET_UTF8MB4_GENERAL_CI));
+        write_uint16(hs_payload, 0x0002);
+        write_uint16(hs_payload, static_cast<uint16_t>((caps >> 16) & 0xFFFFU));
+        hs_payload.push_back(21);
+        hs_payload.append(10, '\0');
+        hs_payload.append("901234567890", 12);
+        hs_payload.push_back('\0');
+        hs_payload.append("mysql_native_password");
+        hs_payload.push_back('\0');
+
+        std::string hs_pkt;
+        write_uint24(hs_pkt, static_cast<uint32_t>(hs_payload.size()));
+        hs_pkt.push_back(0);
+        hs_pkt.append(hs_payload);
+        if (::send(cfd, hs_pkt.data(), hs_pkt.size(), 0) != static_cast<ssize_t>(hs_pkt.size())) {
+            ::close(cfd);
+            return;
+        }
+
+        char ssl_req_wire[36]{};
+        if (::recv(cfd, ssl_req_wire, sizeof(ssl_req_wire), MSG_WAITALL) !=
+            static_cast<ssize_t>(sizeof(ssl_req_wire))) {
+            ::close(cfd);
+            return;
+        }
+
+        SslPtr ssl(SSL_new(server_ctx.get()), &SSL_free);
+        if (!ssl || SSL_set_fd(ssl.get(), cfd) != 1 || SSL_accept(ssl.get()) != 1) {
+            ::close(cfd);
+            return;
+        }
+
+        auto ssl_read_exact = [&](char* buf, size_t n) -> bool {
+            size_t got = 0;
+            while (got < n) {
+                const int r = SSL_read(ssl.get(), buf + got, static_cast<int>(n - got));
+                if (r <= 0) return false;
+                got += static_cast<size_t>(r);
+            }
+            return true;
+        };
+        auto ssl_write_all = [&](std::string_view data) -> bool {
+            size_t sent = 0;
+            while (sent < data.size()) {
+                const int w = SSL_write(ssl.get(), data.data() + sent,
+                                        static_cast<int>(data.size() - sent));
+                if (w <= 0) return false;
+                sent += static_cast<size_t>(w);
+            }
+            return true;
+        };
+
+        char hdr[4]{};
+        if (!ssl_read_exact(hdr, 4)) { ::close(cfd); return; }
+        std::string auth_body(read_uint24(hdr), '\0');
+        if (!ssl_read_exact(auth_body.data(), auth_body.size())) { ::close(cfd); return; }
+
+        const char auth_ok_raw[11] = {0x07, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+        if (!ssl_write_all(std::string_view(auth_ok_raw, sizeof(auth_ok_raw)))) {
+            ::close(cfd);
+            return;
+        }
+
+        // Read >64 KB COM_QUERY
+        if (!ssl_read_exact(hdr, 4)) { ::close(cfd); return; }
+        std::string big_query(read_uint24(hdr), '\0');
+        if (!ssl_read_exact(big_query.data(), big_query.size()) || big_query.size() < 70000) {
+            ::close(cfd);
+            return;
+        }
+
+        // Wait until client has tested conflicting query() and connect() while query is in-flight
+        for (int spin = 0; spin < 200 && !conflicts_checked.load(std::memory_order_acquire); ++spin) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+
+        auto wrap_pkt = [](std::string_view payload, uint8_t seq) {
+            std::string pkt;
+            write_uint24(pkt, static_cast<uint32_t>(payload.size()));
+            pkt.push_back(static_cast<char>(seq));
+            pkt.append(payload);
+            return pkt;
+        };
+
+        // Queue TLS 1.3 KeyUpdate(REQUESTED), flush via SSL_do_handshake, then send first packet!
+        if (SSL_key_update(ssl.get(), SSL_KEY_UPDATE_REQUESTED) != 1 ||
+            SSL_do_handshake(ssl.get()) != 1) {
+            ::close(cfd);
+            return;
+        }
+        const std::string col_cnt_pkt = wrap_pkt(std::string_view("\x01", 1), 1);
+        if (!ssl_write_all(col_cnt_pkt)) {
+            ::close(cfd);
+            return;
+        }
+
+        // Client MUST flush its pending KeyUpdate response from wbio BEFORE blocking on readv!
+        pollfd pfd{.fd = cfd, .events = POLLIN, .revents = 0};
+        if (::poll(&pfd, 1, 2000) <= 0 || (pfd.revents & POLLIN) == 0) {
+            ::close(cfd);
+            return;
+        }
+
+        // Now send remaining result set packets (col_def + EOF + row + EOF)
+        std::string rest;
+        std::string col_def;
+        write_len_enc_string(col_def, "def");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "k");
+        write_len_enc_string(col_def, "k");
+        col_def.push_back(0x0c);
+        write_uint16(col_def, CHARSET_UTF8MB4_GENERAL_CI);
+        write_uint32(col_def, 32);
+        col_def.push_back(static_cast<char>(galay::mysql::MysqlFieldType::VAR_STRING));
+        write_uint16(col_def, 0);
+        col_def.push_back(0);
+        write_uint16(col_def, 0);
+        rest.append(wrap_pkt(col_def, 2));
+
+        const char eof_payload[5] = {'\xFE', '\x00', '\x00', '\x02', '\x00'};
+        rest.append(wrap_pkt(std::string_view(eof_payload, sizeof(eof_payload)), 3));
+        std::string row_payload;
+        write_len_enc_string(row_payload, "key-updated");
+        rest.append(wrap_pkt(row_payload, 4));
+        rest.append(wrap_pkt(std::string_view(eof_payload, sizeof(eof_payload)), 5));
+        if (!ssl_write_all(rest)) {
+            ::close(cfd);
+            return;
+        }
+
+        // Read follow-up COM_PING encrypted under rotated client traffic secret
+        char ping_wire[5]{};
+        if (!ssl_read_exact(ping_wire, 5) ||
+            read_uint24(ping_wire) != 1U ||
+            static_cast<uint8_t>(ping_wire[4]) != static_cast<uint8_t>(CommandType::COM_PING)) {
+            ::close(cfd);
+            return;
+        }
+        const char ping_ok_raw[11] = {0x07, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+        if (ssl_write_all(std::string_view(ping_ok_raw, sizeof(ping_ok_raw)))) {
+            server_ok = true;
+        }
+        SSL_shutdown(ssl.get());
+        ::close(cfd);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "mysql KeyUpdate runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::mysql::AsyncMysqlClient<> client(scheduler);
+        auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
+        cfg.ssl_mode = galay::mysql::MysqlSslMode::kVerifyIdentity;
+        cfg.ssl_ca_path = ca_path.string();
+        cfg.ssl_server_name = "localhost";
+
+        auto conn = co_await client.connect(cfg);
+        if (!conn || !conn->has_value() || !client.is_tls_active()) {
+            co_return false;
+        }
+
+        auto held_done = std::make_shared<
+            galay::kernel::AsyncWaiter<std::expected<std::optional<galay::mysql::MysqlResultSet>,
+                                                     galay::mysql::MysqlError>>>();
+        std::string large_sql = "SELECT '";
+        large_sql.append(70000, 'Q');
+        large_sql.push_back('\'');
+
+        auto spawn_held = [](galay::mysql::AsyncMysqlClient<>* c,
+                             std::string sql,
+                             auto waiter) -> galay::kernel::Task<void> {
+            waiter->notify(co_await c->query(sql));
+        };
+        if (!galay::kernel::schedule_task(scheduler, spawn_held(&client, std::move(large_sql), held_done))) {
+            co_return false;
+        }
+        co_yield true;
+
+        // Conflicting query() and connect() while TLS query is in-flight:
+        // must fail with kInternal, must NOT prematurely SSL_write in SharedState, and must NOT close/clear_tls()!
+        auto overlap_q = co_await client.query("SELECT conflict");
+        const bool q_conflict_ok = !overlap_q.has_value() &&
+                                   overlap_q.error().type() == galay::mysql::MysqlErrorType::kInternal &&
+                                   !client.is_closed() &&
+                                   client.is_tls_active();
+
+        auto overlap_conn = co_await client.connect(cfg);
+        const bool conn_conflict_ok = !overlap_conn.has_value() &&
+                                      overlap_conn.error().type() == galay::mysql::MysqlErrorType::kInternal &&
+                                      !client.is_closed() &&
+                                      client.is_tls_active();
+        conflicts_checked.store(true, std::memory_order_release);
+
+        auto held_res = co_await held_done->wait();
+        const bool held_ok = held_res.has_value() && held_res->has_value() &&
+                             held_res->value().has_value() &&
+                             held_res->value()->row_count() == 1 &&
+                             held_res->value()->row(0).get_string(0) == "key-updated";
+
+        auto ping_res = co_await client.ping();
+        const bool ping_ok = ping_res.has_value() && ping_res->has_value();
+        auto cl = co_await client.close();
+        co_return q_conflict_ok && conn_conflict_ok && held_ok && ping_ok &&
+                  (cl.has_value() || client.is_closed());
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(listen_fd);
+
+    require(client_ok && server_ok,
+            "mysql SslMemoryBioSession / TLS 1.3 KeyUpdate / >64KB / conflict check failed");
+#endif
+    std::cout << "  PASSED" << std::endl;
+}
+
+void test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect()
+{
+    std::cout << "Testing mid-pipeline kServer drain, empty/0xFB/col_count bounds, ring wrap, and reconnect..."
+              << std::endl;
+
+    auto wrap_pkt = [](std::string_view payload, uint8_t seq) {
+        std::string pkt;
+        write_uint24(pkt, static_cast<uint32_t>(payload.size()));
+        pkt.push_back(static_cast<char>(seq));
+        pkt.append(payload);
+        return pkt;
+    };
+
+    auto recv_one_mysql_pkt = [](int fd) -> bool {
+        char hdr[4]{};
+        if (::recv(fd, hdr, 4, MSG_WAITALL) != 4) return false;
+        const uint32_t len = read_uint24(hdr);
+        std::string body(len, '\0');
+        return len == 0 || ::recv(fd, body.data(), len, MSG_WAITALL) == static_cast<ssize_t>(len);
+    };
+
+    int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    require(listen_fd >= 0, "mysql bounds/pipeline listen socket failed");
+    int opt = 1;
+    require(::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt)) == 0,
+            "mysql bounds/pipeline setsockopt failed");
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    require(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                ::listen(listen_fd, 8) == 0,
+            "mysql bounds/pipeline bind/listen failed");
+    socklen_t addr_len = sizeof(addr);
+    require(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len) == 0,
+            "mysql bounds/pipeline getsockname failed");
+    const uint16_t port = ntohs(addr.sin_port);
+
+    auto accept_and_handshake = [&]() -> int {
+        int cfd = ::accept(listen_fd, nullptr, nullptr);
+        if (cfd < 0) return -1;
+        std::string hs_payload;
+        hs_payload.push_back(10);
+        hs_payload.append("8.0.36-galay-mock");
+        hs_payload.push_back('\0');
+        write_uint32(hs_payload, 1);
+        hs_payload.append("12345678", 8);
+        hs_payload.push_back('\0');
+        const uint32_t caps = CLIENT_PROTOCOL_41 | CLIENT_SECURE_CONNECTION |
+                              CLIENT_PLUGIN_AUTH | CLIENT_TRANSACTIONS |
+                              CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
+        write_uint16(hs_payload, static_cast<uint16_t>(caps & 0xFFFFU));
+        hs_payload.push_back(static_cast<char>(CHARSET_UTF8MB4_GENERAL_CI));
+        write_uint16(hs_payload, 0x0002);
+        write_uint16(hs_payload, static_cast<uint16_t>((caps >> 16) & 0xFFFFU));
+        hs_payload.push_back(21);
+        hs_payload.append(10, '\0');
+        hs_payload.append("901234567890", 12);
+        hs_payload.push_back('\0');
+        hs_payload.append("mysql_native_password");
+        hs_payload.push_back('\0');
+
+        const std::string hs_pkt = wrap_pkt(hs_payload, 0);
+        if (::send(cfd, hs_pkt.data(), hs_pkt.size(), 0) != static_cast<ssize_t>(hs_pkt.size()) ||
+            !recv_one_mysql_pkt(cfd)) {
+            ::close(cfd);
+            return -1;
+        }
+        const uint8_t auth_ok[11] = {0x07, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00};
+        if (::send(cfd, auth_ok, sizeof(auth_ok), 0) != static_cast<ssize_t>(sizeof(auth_ok))) {
+            ::close(cfd);
+            return -1;
+        }
+        return cfd;
+    };
+
+    auto make_single_col_result = [&](std::span<const std::string> values) {
+        std::string out;
+        out.append(wrap_pkt(std::string_view("\x01", 1), 1));
+        std::string col_def;
+        write_len_enc_string(col_def, "def");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "");
+        write_len_enc_string(col_def, "v");
+        write_len_enc_string(col_def, "v");
+        col_def.push_back(0x0c);
+        write_uint16(col_def, CHARSET_UTF8MB4_GENERAL_CI);
+        write_uint32(col_def, 64);
+        col_def.push_back(static_cast<char>(galay::mysql::MysqlFieldType::VAR_STRING));
+        write_uint16(col_def, 0);
+        col_def.push_back(0);
+        write_uint16(col_def, 0);
+        out.append(wrap_pkt(col_def, 2));
+        const char eof_payload[5] = {'\xFE', '\x00', '\x00', '\x02', '\x00'};
+        out.append(wrap_pkt(std::string_view(eof_payload, sizeof(eof_payload)), 3));
+        uint8_t seq = 4;
+        for (const auto& val : values) {
+            std::string row_payload;
+            write_len_enc_string(row_payload, val);
+            out.append(wrap_pkt(row_payload, seq++));
+        }
+        out.append(wrap_pkt(std::string_view(eof_payload, sizeof(eof_payload)), seq++));
+        return out;
+    };
+
+    bool server_ok = false;
+    std::thread server_thread([&] {
+        // Conn 1: pipeline (OK + ERR + ResultSet) + follow-up PING + wrapped ring-buffer ResultSet + empty-payload packet
+        int fd1 = accept_and_handshake();
+        if (fd1 < 0) return;
+
+        // 3 pipelined commands
+        if (!recv_one_mysql_pkt(fd1) || !recv_one_mysql_pkt(fd1) || !recv_one_mysql_pkt(fd1)) {
+            ::close(fd1);
+            return;
+        }
+        std::string pipe_wire;
+        // Reply 1: OK
+        const char ok_payload[7] = {'\x00', '\x01', '\x00', '\x02', '\x00', '\x00', '\x00'};
+        pipe_wire.append(wrap_pkt(std::string_view(ok_payload, sizeof(ok_payload)), 1));
+        // Reply 2: ERR (0xFF, 1064, #42000, "syntax error")
+        std::string err_payload;
+        err_payload.push_back(static_cast<char>(0xFF));
+        write_uint16(err_payload, 1064);
+        err_payload.push_back('#');
+        err_payload.append("42000");
+        err_payload.append("syntax error in cmd 2");
+        pipe_wire.append(wrap_pkt(err_payload, 1));
+        // Reply 3: 1-row result set (must be drained so connection stays in sync!)
+        const std::array<std::string, 1> third_rows{"drained-row"};
+        pipe_wire.append(make_single_col_result(third_rows));
+        if (::send(fd1, pipe_wire.data(), pipe_wire.size(), 0) != static_cast<ssize_t>(pipe_wire.size())) {
+            ::close(fd1);
+            return;
+        }
+
+        // Follow-up COM_PING on same connection proving pipeline did not desync
+        if (!recv_one_mysql_pkt(fd1)) { ::close(fd1); return; }
+        const std::string ping_ok = wrap_pkt(std::string_view(ok_payload, sizeof(ok_payload)), 1);
+        if (::send(fd1, ping_ok.data(), ping_ok.size(), 0) != static_cast<ssize_t>(ping_ok.size())) {
+            ::close(fd1);
+            return;
+        }
+
+        // Wrapped ring-buffer multi-row query
+        if (!recv_one_mysql_pkt(fd1)) { ::close(fd1); return; }
+        const std::array<std::string, 6> wrap_rows{
+            std::string(40, 'A'),
+            std::string(40, 'B'),
+            std::string(40, 'C'),
+            std::string(40, 'D'),
+            std::string(40, 'E'),
+            std::string(40, 'F'),
+        };
+        const std::string wrap_reply = make_single_col_result(wrap_rows);
+        if (::send(fd1, wrap_reply.data(), wrap_reply.size(), 0) != static_cast<ssize_t>(wrap_reply.size())) {
+            ::close(fd1);
+            return;
+        }
+
+        // Empty-payload packet (payload_len == 0) -> client must reject with kProtocol and close
+        if (!recv_one_mysql_pkt(fd1)) { ::close(fd1); return; }
+        const uint8_t empty_pkt[4] = {0x00, 0x00, 0x00, 0x01};
+        if (::send(fd1, empty_pkt, sizeof(empty_pkt), 0) != 4) { ::close(fd1); return; }
+        ::close(fd1);
+
+        // Conn 2 (reconnected on SAME AsyncMysqlClient without calling close()): 0xFB LOCAL_INFILE -> kProtocol
+        int fd2 = accept_and_handshake();
+        if (fd2 < 0) return;
+        if (!recv_one_mysql_pkt(fd2)) { ::close(fd2); return; }
+        const std::string local_infile = wrap_pkt(std::string_view("\xFB/etc/passwd", 12), 1);
+        if (::send(fd2, local_infile.data(), local_infile.size(), 0) !=
+            static_cast<ssize_t>(local_infile.size())) {
+            ::close(fd2);
+            return;
+        }
+        ::close(fd2);
+
+        // Conn 3 (reconnected again): column_count == 0 (0xFC 0x00 0x00) -> kProtocol
+        int fd3 = accept_and_handshake();
+        if (fd3 < 0) return;
+        if (!recv_one_mysql_pkt(fd3)) { ::close(fd3); return; }
+        const std::string zero_cols = wrap_pkt(std::string_view("\xFC\x00\x00", 3), 1);
+        if (::send(fd3, zero_cols.data(), zero_cols.size(), 0) != static_cast<ssize_t>(zero_cols.size())) {
+            ::close(fd3);
+            return;
+        }
+        ::close(fd3);
+
+        // Conn 4 (reconnected again): column_count == 70000 (> 65535, 0xFD 0x70 0x11 0x01) -> kProtocol
+        int fd4 = accept_and_handshake();
+        if (fd4 < 0) return;
+        if (!recv_one_mysql_pkt(fd4)) { ::close(fd4); return; }
+        const std::string huge_cols = wrap_pkt(std::string_view("\xFD\x70\x11\x01", 4), 1);
+        if (::send(fd4, huge_cols.data(), huge_cols.size(), 0) == static_cast<ssize_t>(huge_cols.size())) {
+            server_ok = true;
+        }
+        ::close(fd4);
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    require(runtime.start().has_value(), "mysql bounds/pipeline runtime start failed");
+    auto* scheduler = runtime.get_io_scheduler(0);
+    auto join = runtime.spawn_io([&]() -> galay::kernel::Task<bool> {
+        galay::mysql::AsyncMysqlConfig async_cfg = galay::mysql::AsyncMysqlConfig::no_timeout();
+        async_cfg.buffer_size = 4096;
+        galay::mysql::AsyncMysqlClient<> client(scheduler, async_cfg);
+        const auto cfg = galay::mysql::MysqlConfig::create("127.0.0.1", port, "root", "pw", "");
+
+        auto conn1 = co_await client.connect(cfg);
+        if (!conn1 || !conn1->has_value()) co_return false;
+
+        // 1) Mid-pipeline kServer error must drain remaining results and keep connection usable
+        const std::array<std::string_view, 3> cmds{"DO 1", "BAD SQL", "SELECT 'drained-row'"};
+        auto pipe_res = co_await client.pipeline(cmds);
+        if (pipe_res.has_value() ||
+            pipe_res.error().type() != galay::mysql::MysqlErrorType::kServer ||
+            client.is_closed()) {
+            co_return false;
+        }
+
+        auto ping_after_pipe = co_await client.ping();
+        if (!ping_after_pipe || !ping_after_pipe->has_value()) {
+            co_return false;
+        }
+
+        // 2) Position ring buffer right before wrap boundary so response straddles end of ring
+        if (client.ring_buffer().readable() != 0) co_return false;
+        const size_t shift = client.ring_buffer().capacity() - 120;
+        client.ring_buffer().produce(shift);
+        client.ring_buffer().consume(shift);
+
+        auto wrapped_res = co_await client.query("SELECT wrap_rows");
+        if (!wrapped_res || !wrapped_res->has_value() ||
+            wrapped_res->value().row_count() != 6 ||
+            wrapped_res->value().row(0).get_string(0) != std::string(40, 'A') ||
+            wrapped_res->value().row(5).get_string(0) != std::string(40, 'F')) {
+            co_return false;
+        }
+
+        // 3) Empty-payload packet -> kProtocol & closed
+        auto empty_res = co_await client.query("SELECT empty_pkt");
+        if (empty_res.has_value() ||
+            empty_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+            !client.is_closed()) {
+            co_return false;
+        }
+
+        // 4) Reconnect SAME client without close() -> must recreate socket (no EISCONN/EINVAL) + reject 0xFB
+        auto conn2 = co_await client.connect(cfg);
+        if (!conn2 || !conn2->has_value()) co_return false;
+        auto infile_res = co_await client.query("LOAD DATA LOCAL INFILE");
+        if (infile_res.has_value() ||
+            infile_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+            !client.is_closed()) {
+            co_return false;
+        }
+
+        // 5) Reconnect SAME client -> reject column_count == 0
+        auto conn3 = co_await client.connect(cfg);
+        if (!conn3 || !conn3->has_value()) co_return false;
+        auto zero_col_res = co_await client.query("SELECT zero_cols");
+        if (zero_col_res.has_value() ||
+            zero_col_res.error().type() != galay::mysql::MysqlErrorType::kProtocol ||
+            !client.is_closed()) {
+            co_return false;
+        }
+
+        // 6) Reconnect SAME client -> reject column_count > 65535
+        auto conn4 = co_await client.connect(cfg);
+        if (!conn4 || !conn4->has_value()) co_return false;
+        auto huge_col_res = co_await client.query("SELECT huge_cols");
+        const bool huge_ok = !huge_col_res.has_value() &&
+                             huge_col_res.error().type() == galay::mysql::MysqlErrorType::kProtocol &&
+                             client.is_closed();
+        auto cl = co_await client.close();
+        co_return huge_ok && (cl.has_value() || client.is_closed());
+    }());
+
+    bool client_ok = false;
+    if (join) {
+        auto joined = join->join();
+        client_ok = joined.has_value() && *joined;
+    }
+    runtime.stop();
+    server_thread.join();
+    ::close(listen_fd);
+
+    require(client_ok && server_ok,
+            "mysql mid-pipeline kServer drain / bounds / ring wrap / reconnect check failed");
+    std::cout << "  PASSED" << std::endl;
+}
+
 int main()
 {
     std::cout << "=== T1: MySQL Protocol Tests ===" << std::endl;
@@ -1511,6 +2154,8 @@ int main()
     test_ssl_request_codec_and_async_tls_upgrade();
     test_tls_large_result_and_plaintext_injection();
     test_transaction_guard_and_pool_eviction();
+    test_ssl_bio_session_and_tls_key_update_and_conflict();
+    test_pipeline_mid_error_protocol_bounds_wrap_and_reconnect();
 
     std::cout << "\nAll protocol tests PASSED!" << std::endl;
     return 0;

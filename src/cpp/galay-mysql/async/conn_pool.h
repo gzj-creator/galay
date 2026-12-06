@@ -45,8 +45,10 @@ struct MysqlPoolWaiter {
                              void* waiter_awaitable = nullptr,
                              void* waiter_scheduler = nullptr,
                              ReconnectRunner runner = nullptr,
-                             ReconnectScheduler scheduler_fn = nullptr)
-        : waker(std::move(waiter_waker))
+                             ReconnectScheduler scheduler_fn = nullptr,
+                             std::shared_ptr<std::atomic<MysqlConnectionPool*>> alive_token = nullptr)
+        : pool_token(std::move(alive_token))
+        , waker(std::move(waiter_waker))
         , awaitable(waiter_awaitable)
         , scheduler(waiter_scheduler)
         , run_reconnect(runner)
@@ -54,8 +56,11 @@ struct MysqlPoolWaiter {
     {
     }
 
+    ~MysqlPoolWaiter();
+
+    std::shared_ptr<std::atomic<MysqlConnectionPool*>> pool_token; ///< 关联连接池存活令牌
     galay::kernel::Waker waker;                 ///< 等待协程唤醒器
-    void* awaitable = nullptr;                  ///< 关联的获取等待体指针
+    std::atomic<void*> awaitable{nullptr};      ///< 关联的获取等待体指针
     void* scheduler = nullptr;                  ///< 等待协程所属调度器指针
     ReconnectRunner run_reconnect = nullptr;    ///< 在所属调度器上发起异步重连的回调
     ReconnectScheduler schedule_reconnect = nullptr; ///< 将重连跳板任务投递回所属调度器的回调
@@ -211,6 +216,7 @@ public:
 
 private:
     friend struct detail::MysqlPoolAwaitableTraits;
+    friend struct detail::MysqlPoolWaiter;
 
     /**
      * @brief 尝试从空闲队列获取连接
@@ -228,6 +234,11 @@ private:
      * @return 无返回值
      */
     void recycle_disconnected(AsyncMysqlClient<>* client);
+    /**
+     * @brief 将已重置的断连槽位重新放回待重连队列
+     * @param client 已重置的客户端槽位指针
+     */
+    void return_disconnected_slot(AsyncMysqlClient<>* client);
     /**
      * @brief 检查当前是否存在空闲连接或可分配槽位
      * @return 存在可用连接或可分配槽位时返回 true
@@ -255,6 +266,7 @@ private:
     AsyncMysqlConfig m_async_config;                 ///< 异步配置
     size_t m_min_connections;                        ///< 最小连接数
     size_t m_max_connections;                        ///< 最大连接数
+    std::shared_ptr<std::atomic<MysqlConnectionPool*>> m_alive_token; ///< 连接池存活共享令牌
 
     moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_idle_clients; ///< 空闲客户端队列（无锁）
     moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_disconnected_clients; ///< 已断连可重建客户端槽位队列（无锁）
@@ -264,6 +276,7 @@ private:
     std::atomic<size_t> m_total_connections{0};              ///< 总连接数
     std::atomic<size_t> m_idle_connections{0};               ///< 空闲连接数
     std::atomic<size_t> m_disconnected_connections{0};       ///< 已回收待重连连接数
+    std::atomic<size_t> m_waiter_count{0};                   ///< 队列中等待节点计数
 
 };
 

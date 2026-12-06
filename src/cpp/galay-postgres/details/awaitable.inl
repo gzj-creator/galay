@@ -18,6 +18,8 @@ struct AsyncPostgresClient<Strategy>::TlsState
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     : galay::ssl::SslMemoryBioSession
 {
+    std::string rx_triggered_tx;
+    size_t rx_triggered_tx_sent = 0;
 };
 #else
 {
@@ -34,27 +36,6 @@ namespace galay::postgres::details
 
 namespace detail
 {
-
-template<RingBufferBackendStrategy Strategy>
-std::string_view linearize_ring_buffer(const RingBuffer<Strategy, std::dynamic_extent>& ring,
-                                       std::string& scratch)
-{
-    std::array<struct iovec, 2> iovecs{};
-    const size_t count = ring.get_read_iovecs(iovecs);
-    if (count == 0) {
-        return {};
-    }
-    if (count == 1) {
-        return {static_cast<const char*>(iovecs[0].iov_base), iovecs[0].iov_len};
-    }
-
-    scratch.clear();
-    scratch.reserve(iovecs[0].iov_len + iovecs[1].iov_len);
-    for (size_t index = 0; index < count; ++index) {
-        scratch.append(static_cast<const char*>(iovecs[index].iov_base), iovecs[index].iov_len);
-    }
-    return scratch;
-}
 
 inline PostgresError protocol_error(std::string_view message)
 {
@@ -184,7 +165,7 @@ bool prepare_read_window(AsyncPostgresClient<Strategy>& client,
 
 template<RingBufferBackendStrategy Strategy, typename ParseFn>
 std::expected<bool, PostgresError>
-parse_and_drain_tls(AsyncPostgresClient<Strategy>& client, ParseFn&& parse_fn)
+parse_and_drain_tls([[maybe_unused]] AsyncPostgresClient<Strategy>& client, ParseFn&& parse_fn)
 {
     while (true) {
         auto parsed = parse_fn();
@@ -231,14 +212,57 @@ encrypt_outbound([[maybe_unused]] AsyncPostgresClient<Strategy>& client,
 {
 #if defined(GALAY_SSL_FEATURE_ENABLED)
     if (auto* tls = client.tls_state(); tls != nullptr && tls->active) {
+        std::string prefix;
+        if (tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
+            prefix.assign(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
+                          tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
+            tls->rx_triggered_tx.clear();
+            tls->rx_triggered_tx_sent = 0;
+        }
         if (auto enc = tls->encrypt_in_place(payload); !enc) {
+            client.set_closed(true);
             return std::unexpected(PostgresError(
                 PostgresErrorType::kSend,
                 "PostgreSQL TLS write failed: " + enc.error().message()));
         }
+        if (!prefix.empty()) {
+            prefix.append(payload);
+            payload = std::move(prefix);
+        }
     }
 #endif
     return {};
+}
+
+template<RingBufferBackendStrategy Strategy, typename SetIoErrFn, typename SetErrFn>
+bool try_handle_tls_rx_write(
+    [[maybe_unused]] AsyncPostgresClient<Strategy>& client,
+    [[maybe_unused]] const std::expected<size_t, galay::kernel::IOError>& result,
+    [[maybe_unused]] const char* zero_msg,
+    [[maybe_unused]] SetIoErrFn&& set_io_err_fn,
+    [[maybe_unused]] SetErrFn&& set_err_fn)
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    if (auto* tls = client.tls_state();
+        tls != nullptr && tls->active &&
+        tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
+        if (!result) {
+            set_io_err_fn(result.error(), PostgresErrorType::kSend);
+            return true;
+        }
+        if (*result == 0) {
+            set_err_fn(PostgresError(PostgresErrorType::kSend, zero_msg));
+            return true;
+        }
+        tls->rx_triggered_tx_sent += *result;
+        if (tls->rx_triggered_tx_sent >= tls->rx_triggered_tx.size()) {
+            tls->rx_triggered_tx.clear();
+            tls->rx_triggered_tx_sent = 0;
+        }
+        return true;
+    }
+#endif
+    return false;
 }
 
 inline void append_fields(PostgresResultSet& result,
@@ -275,18 +299,75 @@ template<RingBufferBackendStrategy Strategy>
 std::expected<std::optional<protocol::MessageView>, PostgresError>
 peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch)
 {
-    const std::string_view bytes = linearize_ring_buffer(client.ring_buffer(), scratch);
-    if (bytes.empty()) {
+    std::array<struct iovec, 2> iovecs{};
+    const size_t count = client.ring_buffer().get_read_iovecs(iovecs);
+    if (count == 0) {
         return std::optional<protocol::MessageView>{};
     }
-    auto message = client.parser().extract_message(bytes.data(), bytes.size());
-    if (!message) {
-        if (message.error() == protocol::ParseError::kIncomplete) {
-            return std::optional<protocol::MessageView>{};
-        }
+
+    const size_t first_len = iovecs[0].iov_len;
+    const size_t second_len = count > 1 ? iovecs[1].iov_len : 0;
+    const size_t total_readable = first_len + second_len;
+    if (total_readable < protocol::kMessageHeaderSize) {
+        return std::optional<protocol::MessageView>{};
+    }
+
+    const char* first_ptr = static_cast<const char*>(iovecs[0].iov_base);
+    std::expected<protocol::MessageHeader, protocol::ParseError> header =
+        std::unexpected(protocol::ParseError::kIncomplete);
+    if (first_len >= protocol::kMessageHeaderSize) {
+        header = client.parser().parse_header(first_ptr, first_len);
+    } else {
+        char hdr_buf[protocol::kMessageHeaderSize];
+        std::memcpy(hdr_buf, first_ptr, first_len);
+        std::memcpy(hdr_buf + first_len,
+                    iovecs[1].iov_base,
+                    protocol::kMessageHeaderSize - first_len);
+        header = client.parser().parse_header(hdr_buf, sizeof(hdr_buf));
+    }
+    if (!header) {
         return std::unexpected(protocol_error("Malformed PostgreSQL message frame"));
     }
-    return std::optional<protocol::MessageView>(*message);
+
+    const size_t total_length = 1 + static_cast<size_t>(header->length);
+    if (total_readable < total_length) {
+        return std::optional<protocol::MessageView>{};
+    }
+
+    const uint32_t payload_len =
+        header->length - static_cast<uint32_t>(protocol::kLengthFieldSize);
+    if (first_len >= total_length) {
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = first_ptr + protocol::kMessageHeaderSize,
+            .consumed = total_length,
+            .payload_len = payload_len,
+            .type = header->type,
+        });
+    }
+    if (first_len < protocol::kMessageHeaderSize) {
+        const size_t second_offset = protocol::kMessageHeaderSize - first_len;
+        return std::optional<protocol::MessageView>(protocol::MessageView{
+            .payload = static_cast<const char*>(iovecs[1].iov_base) + second_offset,
+            .consumed = total_length,
+            .payload_len = payload_len,
+            .type = header->type,
+        });
+    }
+
+    const size_t first_payload_bytes = first_len - protocol::kMessageHeaderSize;
+    scratch.clear();
+    scratch.reserve(payload_len);
+    if (first_payload_bytes > 0) {
+        scratch.append(first_ptr + protocol::kMessageHeaderSize, first_payload_bytes);
+    }
+    scratch.append(static_cast<const char*>(iovecs[1].iov_base),
+                   static_cast<size_t>(payload_len) - first_payload_bytes);
+    return std::optional<protocol::MessageView>(protocol::MessageView{
+        .payload = scratch.data(),
+        .consumed = total_length,
+        .payload_len = payload_len,
+        .type = header->type,
+    });
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -481,10 +562,58 @@ parse_single_result_stream(AsyncPostgresClient<Strategy>& client,
     }
 }
 
+template<typename ResultT, typename StateT, typename ParseFn, typename PrepFn, typename SetErrFn>
+galay::kernel::MachineAction<ResultT>
+advance_tls_receive_phase(StateT& state,
+                          ParseFn&& parse_fn,
+                          PrepFn&& prep_fn,
+                          SetErrFn&& set_err_fn)
+{
+    using Action = galay::kernel::MachineAction<ResultT>;
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    if (auto* tls = state.client->tls_state();
+        tls != nullptr && tls->active &&
+        tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
+        return Action::wait_write(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
+                                  tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
+    }
+#endif
+    auto parsed = parse_and_drain_tls(*state.client, std::forward<ParseFn>(parse_fn));
+    if (!parsed) {
+        set_err_fn(std::move(parsed.error()));
+        return Action::complete(std::move(*state.result));
+    }
+    if (*parsed) {
+        return Action::continue_();
+    }
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    if (auto* tls = state.client->tls_state(); tls != nullptr && tls->active) {
+        if (tls->has_pending_encrypted_output()) {
+            if (auto drained = tls->drain_wbio(tls->rx_triggered_tx); !drained) {
+                state.client->set_closed(true);
+                set_err_fn(PostgresError(
+                    PostgresErrorType::kSend,
+                    "PostgreSQL TLS write failed: " + drained.error().message()));
+                return Action::complete(std::move(*state.result));
+            }
+        }
+        if (tls->rx_triggered_tx_sent < tls->rx_triggered_tx.size()) {
+            return Action::wait_write(tls->rx_triggered_tx.data() + tls->rx_triggered_tx_sent,
+                                      tls->rx_triggered_tx.size() - tls->rx_triggered_tx_sent);
+        }
+    }
+#endif
+    if (!prep_fn()) {
+        return Action::complete(std::move(*state.result));
+    }
+    return Action::wait_readv(state.read_iovecs.data(), state.read_iov_count);
+}
+
 template<typename ResultT, typename StateT, typename PhaseT, typename ParseFn, typename PrepFn, typename SetErrFn, typename DoneFn>
 galay::kernel::MachineAction<ResultT>
 advance_command_machine(StateT& state,
-                        const std::string& outbound,
+                        std::string& outbound,
+                        bool has_io_scheduler,
                         PhaseT invalid_phase,
                         PhaseT send_phase,
                         PhaseT recv_phase,
@@ -500,11 +629,27 @@ advance_command_machine(StateT& state,
     if (state.result.has_value()) {
         return Action::complete(std::move(*state.result));
     }
+    if (!has_io_scheduler) {
+        return Action::fail(galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
+    }
     if (state.phase == invalid_phase) {
         set_err_fn(PostgresError(PostgresErrorType::kInternal, invalid_msg));
         return Action::complete(std::move(*state.result));
     }
     if (state.phase == send_phase) {
+        if (!state.outbound_ready) {
+            if (state.client->is_closed()) {
+                set_err_fn(PostgresError(PostgresErrorType::kConnectionClosed,
+                                         "PostgreSQL connection is closed"));
+                return Action::complete(std::move(*state.result));
+            }
+            if (auto enc = encrypt_outbound(*state.client, outbound); !enc) {
+                state.client->set_closed(true);
+                set_err_fn(std::move(enc.error()));
+                return Action::complete(std::move(*state.result));
+            }
+            state.outbound_ready = true;
+        }
         if (state.sent >= outbound.size()) {
             state.phase = recv_phase;
             return Action::continue_();
@@ -512,18 +657,11 @@ advance_command_machine(StateT& state,
         return Action::wait_write(outbound.data() + state.sent, outbound.size() - state.sent);
     }
     if (state.phase == recv_phase) {
-        auto parsed = parse_and_drain_tls(*state.client, std::forward<ParseFn>(parse_fn));
-        if (!parsed) {
-            set_err_fn(std::move(parsed.error()));
-            return Action::complete(std::move(*state.result));
-        }
-        if (*parsed) {
-            return Action::continue_();
-        }
-        if (!prep_fn()) {
-            return Action::complete(std::move(*state.result));
-        }
-        return Action::wait_readv(state.read_iovecs.data(), state.read_iov_count);
+        return advance_tls_receive_phase<ResultT>(
+            state,
+            std::forward<ParseFn>(parse_fn),
+            std::forward<PrepFn>(prep_fn),
+            std::forward<SetErrFn>(set_err_fn));
     }
     if (state.phase == done_phase) {
         done_fn();
@@ -533,11 +671,10 @@ advance_command_machine(StateT& state,
     return Action::complete(std::move(*state.result));
 }
 
-template<typename StateT, typename ParseFn, typename SetIoErrFn, typename SetErrFn>
+template<typename StateT, typename SetIoErrFn, typename SetErrFn>
 void handle_command_read(std::expected<size_t, galay::kernel::IOError> result,
                          StateT& state,
                          const char* closed_msg,
-                         ParseFn&& parse_fn,
                          SetIoErrFn&& set_io_err_fn,
                          SetErrFn&& set_err_fn)
 {
@@ -555,10 +692,6 @@ void handle_command_read(std::expected<size_t, galay::kernel::IOError> result,
     }
     if (auto consumed = consume_read_bytes(*state.client, *result); !consumed) {
         set_err_fn(std::move(consumed.error()));
-        return;
-    }
-    if (auto parsed = parse_fn(); !parsed) {
-        set_err_fn(std::move(parsed.error()));
     }
 }
 
@@ -570,6 +703,9 @@ void handle_command_write(std::expected<size_t, galay::kernel::IOError> result,
                           SetErrFn&& set_err_fn)
 {
     if (state.result.has_value()) {
+        return;
+    }
+    if (try_handle_tls_rx_write(*state.client, result, zero_msg, set_io_err_fn, set_err_fn)) {
         return;
     }
     if (!result) {
@@ -879,6 +1015,9 @@ PostgresConnectAwaitable<Strategy>::Machine::advance()
     if (m_state.result.has_value()) {
         return Action::complete(std::move(*m_state.result));
     }
+    if (!m_has_io_scheduler) {
+        return Action::fail(galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
+    }
 
     switch (m_state.phase) {
     case Phase::Invalid:
@@ -903,6 +1042,7 @@ PostgresConnectAwaitable<Strategy>::Machine::advance()
                 return Action::complete(std::move(*m_state.result));
             }
         }
+        m_state.client->m_socket_used = true;
         return Action::wait_connect(m_state.host);
     }
     case Phase::SslRequestWrite:
@@ -981,21 +1121,12 @@ PostgresConnectAwaitable<Strategy>::Machine::advance()
         }
         return Action::wait_write(m_state.outgoing.data() + m_state.sent,
                                   m_state.outgoing.size() - m_state.sent);
-    case Phase::AuthRead: {
-        auto parsed = detail::parse_and_drain_tls(
-            *m_state.client, [this] { return parse_from_ring_buffer(); });
-        if (!parsed) {
-            set_error(std::move(parsed.error()));
-            return Action::complete(std::move(*m_state.result));
-        }
-        if (*parsed) {
-            return Action::continue_();
-        }
-        if (!prepare_read_window()) {
-            return Action::complete(std::move(*m_state.result));
-        }
-        return Action::wait_readv(m_state.read_iovecs.data(), m_state.read_iov_count);
-    }
+    case Phase::AuthRead:
+        return detail::advance_tls_receive_phase<result_type>(
+            m_state,
+            [this] { return parse_from_ring_buffer(); },
+            [this] { return prepare_read_window(); },
+            [this](PostgresError err) { set_error(std::move(err)); });
     case Phase::StartupComplete:
         complete_success();
         return Action::continue_();
@@ -1085,10 +1216,6 @@ void PostgresConnectAwaitable<Strategy>::Machine::on_read(
 #endif
     if (auto consumed = detail::consume_read_bytes(*m_state.client, *result); !consumed) {
         set_error(std::move(consumed.error()));
-        return;
-    }
-    if (auto parsed = parse_from_ring_buffer(); !parsed) {
-        set_error(std::move(parsed.error()));
     }
 }
 
@@ -1139,9 +1266,6 @@ PostgresQueryAwaitable<Strategy>::SharedState::SharedState(
         result = std::unexpected(PostgresError(PostgresErrorType::kInvalidParam,
                                                "Invalid PostgreSQL query"));
         phase = Phase::Invalid;
-    } else if (auto enc = detail::encrypt_outbound(client_in, encoded_cmd); !enc) {
-        result = std::unexpected(std::move(enc.error()));
-        phase = Phase::Invalid;
     } else if (!row_view_callback && client_in.async_config().result_row_reserve_hint != 0) {
         result_set.reserve_rows(client_in.async_config().result_row_reserve_hint);
     }
@@ -1187,7 +1311,7 @@ galay::kernel::MachineAction<typename PostgresQueryAwaitable<Strategy>::Result>
 PostgresQueryAwaitable<Strategy>::Machine::advance()
 {
     return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd,
+        m_state, m_state.encoded_cmd, m_has_io_scheduler,
         Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
         "PostgreSQL query machine entered invalid state",
         "Unknown PostgreSQL query machine state",
@@ -1207,7 +1331,6 @@ void PostgresQueryAwaitable<Strategy>::Machine::on_read(
 {
     detail::handle_command_read(
         std::move(result), m_state, "Connection closed during PostgreSQL query",
-        [this] { return parse_from_ring_buffer(); },
         [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
         [this](PostgresError err) { set_error(std::move(err)); });
 }
@@ -1285,10 +1408,6 @@ PostgresPrepareAwaitable<Strategy>::SharedState::SharedState(
     parse += describe;
     parse += sync;
     encoded_cmd = std::move(parse);
-    if (auto enc = detail::encrypt_outbound(*client, encoded_cmd); !enc) {
-        result = std::unexpected(std::move(enc.error()));
-        phase = Phase::Invalid;
-    }
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -1396,7 +1515,7 @@ galay::kernel::MachineAction<typename PostgresPrepareAwaitable<Strategy>::Result
 PostgresPrepareAwaitable<Strategy>::Machine::advance()
 {
     return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd,
+        m_state, m_state.encoded_cmd, m_has_io_scheduler,
         Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
         "PostgreSQL prepare machine entered invalid state",
         "Unknown PostgreSQL prepare machine state",
@@ -1412,7 +1531,6 @@ void PostgresPrepareAwaitable<Strategy>::Machine::on_read(
 {
     detail::handle_command_read(
         std::move(result), m_state, "Connection closed during PostgreSQL prepare",
-        [this] { return parse_from_ring_buffer(); },
         [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
         [this](PostgresError err) { set_error(std::move(err)); });
 }
@@ -1478,11 +1596,6 @@ PostgresExecuteAwaitable<Strategy>::SharedState::SharedState(
         phase = Phase::Invalid;
         return;
     }
-    if (auto enc = detail::encrypt_outbound(*client, encoded_cmd); !enc) {
-        result = std::unexpected(std::move(enc.error()));
-        phase = Phase::Invalid;
-        return;
-    }
     if (!row_view_callback && client->async_config().result_row_reserve_hint != 0) {
         result_set.reserve_rows(client->async_config().result_row_reserve_hint);
     }
@@ -1528,7 +1641,7 @@ galay::kernel::MachineAction<typename PostgresExecuteAwaitable<Strategy>::Result
 PostgresExecuteAwaitable<Strategy>::Machine::advance()
 {
     return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_cmd,
+        m_state, m_state.encoded_cmd, m_has_io_scheduler,
         Phase::Invalid, Phase::SendCommand, Phase::Receiving, Phase::Done,
         "PostgreSQL execute machine entered invalid state",
         "Unknown PostgreSQL execute machine state",
@@ -1544,7 +1657,6 @@ void PostgresExecuteAwaitable<Strategy>::Machine::on_read(
 {
     detail::handle_command_read(
         std::move(result), m_state, "Connection closed during PostgreSQL execute",
-        [this] { return parse_from_ring_buffer(); },
         [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
         [this](PostgresError err) { set_error(std::move(err)); });
 }
@@ -1619,11 +1731,6 @@ PostgresPipelineAwaitable<Strategy>::SharedState::SharedState(
     encoded_commands.reserve(bytes);
     for (const auto& command : commands) {
         encoded_commands.append(command.encoded);
-    }
-    if (auto enc = detail::encrypt_outbound(*client, encoded_commands); !enc) {
-        result = std::unexpected(std::move(enc.error()));
-        phase = Phase::Invalid;
-        return;
     }
     results.reserve(expected_ready);
     if (client->async_config().result_row_reserve_hint != 0) {
@@ -1749,7 +1856,7 @@ galay::kernel::MachineAction<typename PostgresPipelineAwaitable<Strategy>::Resul
 PostgresPipelineAwaitable<Strategy>::Machine::advance()
 {
     return detail::advance_command_machine<result_type>(
-        m_state, m_state.encoded_commands,
+        m_state, m_state.encoded_commands, m_has_io_scheduler,
         Phase::Invalid, Phase::SendCommands, Phase::Receiving, Phase::Done,
         "PostgreSQL pipeline machine entered invalid state",
         "Unknown PostgreSQL pipeline machine state",
@@ -1765,7 +1872,6 @@ void PostgresPipelineAwaitable<Strategy>::Machine::on_read(
 {
     detail::handle_command_read(
         std::move(result), m_state, "Connection closed during PostgreSQL pipeline",
-        [this] { return parse_from_ring_buffer(); },
         [this](const galay::kernel::IOError& err, PostgresErrorType fb) { set_io_error(err, fb); },
         [this](PostgresError err) { set_error(std::move(err)); });
 }

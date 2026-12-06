@@ -80,14 +80,16 @@ struct MysqlPoolAwaitableTraits
                 awaitable,
                 static_cast<void*>(belong_sched),
                 runner,
-                &dispatch_reconnect_trampoline<BelongSchedulerPtr>);
+                &dispatch_reconnect_trampoline<BelongSchedulerPtr>,
+                pool.m_alive_token);
         }
         return std::make_shared<Waiter>(
             galay::kernel::Waker(handle),
             awaitable,
             static_cast<void*>(pool.m_scheduler),
             runner,
-            &dispatch_reconnect_trampoline<galay::kernel::IOScheduler*>);
+            &dispatch_reconnect_trampoline<galay::kernel::IOScheduler*>,
+            pool.m_alive_token);
     }
 
     static Client* try_acquire(Pool& pool) { return pool.try_acquire(); }
@@ -111,9 +113,9 @@ struct MysqlPoolAwaitableTraits
         return pool.m_mysql_config;
     }
 
-    static Client* waiter_client(Waiter& waiter) noexcept
+    static Client* take_waiter_client(Waiter& waiter) noexcept
     {
-        return waiter.client.load(std::memory_order_acquire);
+        return waiter.client.exchange(nullptr, std::memory_order_acq_rel);
     }
 
     static bool waiter_needs_reconnect(Waiter& waiter) noexcept
@@ -123,7 +125,17 @@ struct MysqlPoolAwaitableTraits
 
     static void* waiter_awaitable(Waiter& waiter) noexcept
     {
-        return waiter.awaitable;
+        return waiter.awaitable.load(std::memory_order_acquire);
+    }
+
+    static void set_waiter_awaitable(Waiter& waiter, void* awaitable) noexcept
+    {
+        waiter.awaitable.store(awaitable, std::memory_order_release);
+    }
+
+    static void clear_waiter_awaitable(Waiter& waiter) noexcept
+    {
+        waiter.awaitable.store(nullptr, std::memory_order_release);
     }
 
     static std::atomic<galay::utils::detail::PoolWaiterPhase>&
@@ -135,6 +147,21 @@ struct MysqlPoolAwaitableTraits
     static void wake_waiter(Waiter& waiter) noexcept
     {
         waiter.waker.wake_up();
+    }
+
+    static void release_client(Pool& pool, Client* client)
+    {
+        pool.release(client);
+    }
+
+    static void recycle_waiter_orphan(Waiter& waiter, Client* client)
+    {
+        if (client == nullptr || waiter.pool_token == nullptr) {
+            return;
+        }
+        if (auto* pool = waiter.pool_token->load(std::memory_order_acquire); pool != nullptr) {
+            on_connect_failure(*pool, client);
+        }
     }
 
     /** @brief MySQL 建连失败时把客户端槽位放回可重建队列，并尝试唤醒后续等待者避免池永久卡死。 */

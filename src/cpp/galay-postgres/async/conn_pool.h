@@ -34,8 +34,10 @@ struct PostgresPoolWaiter
                                 void* waiter_awaitable = nullptr,
                                 void* waiter_scheduler = nullptr,
                                 ReconnectRunner runner = nullptr,
-                                ReconnectScheduler scheduler_fn = nullptr)
-        : waker(std::move(waiter_waker))
+                                ReconnectScheduler scheduler_fn = nullptr,
+                                std::shared_ptr<std::atomic<PostgresConnectionPool*>> alive_token = nullptr)
+        : pool_token(std::move(alive_token))
+        , waker(std::move(waiter_waker))
         , awaitable(waiter_awaitable)
         , scheduler(waiter_scheduler)
         , run_reconnect(runner)
@@ -43,8 +45,11 @@ struct PostgresPoolWaiter
     {
     }
 
+    ~PostgresPoolWaiter();
+
+    std::shared_ptr<std::atomic<PostgresConnectionPool*>> pool_token;
     galay::kernel::Waker waker;
-    void* awaitable = nullptr;
+    std::atomic<void*> awaitable{nullptr};
     void* scheduler = nullptr;
     ReconnectRunner run_reconnect = nullptr;
     ReconnectScheduler schedule_reconnect = nullptr;
@@ -123,10 +128,12 @@ public:
 
 private:
     friend struct detail::PostgresPoolAwaitableTraits;
+    friend struct detail::PostgresPoolWaiter;
 
     AsyncPostgresClient<>* try_acquire();
     AsyncPostgresClient<>* create_client();
     void recycle_disconnected(AsyncPostgresClient<>* client);
+    void return_disconnected_slot(AsyncPostgresClient<>* client);
     [[nodiscard]] bool has_available_slot() const noexcept;
     bool enqueue_waiter(std::shared_ptr<detail::PostgresPoolWaiter> waiter);
     bool wake_one_waiter();
@@ -137,6 +144,7 @@ private:
     AsyncPostgresConfig m_async_config;
     size_t m_min_connections = 0;
     size_t m_max_connections = 0;
+    std::shared_ptr<std::atomic<PostgresConnectionPool*>> m_alive_token;
 
     moodycamel::ConcurrentQueue<AsyncPostgresClient<>*> m_idle_clients;
     moodycamel::ConcurrentQueue<AsyncPostgresClient<>*> m_disconnected_clients;
@@ -146,6 +154,7 @@ private:
     std::atomic<size_t> m_total_connections{0};
     std::atomic<size_t> m_idle_connections{0};
     std::atomic<size_t> m_disconnected_connections{0};
+    std::atomic<size_t> m_waiter_count{0};
 };
 
 } // namespace galay::postgres

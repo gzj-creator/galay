@@ -88,6 +88,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
         galay::kernel::MachineAction<result_type> advance();
         void on_connect(std::expected<void, galay::kernel::IOError> result);
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
@@ -101,6 +106,7 @@ private:
         void complete_success() noexcept;
 
         SharedState m_state;
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
@@ -147,6 +153,7 @@ private:
         size_t sent = 0;
         size_t read_iov_count = 0;
         Phase phase = Phase::SendCommand;
+        bool outbound_ready = false;
     };
 
     struct Machine
@@ -157,6 +164,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -168,6 +180,7 @@ private:
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
         SharedState m_state;
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
@@ -231,6 +244,7 @@ private:
         size_t sent = 0;
         size_t read_iov_count = 0;
         Phase phase = Phase::SendCommand;
+        bool outbound_ready = false;
     };
 
     struct Machine
@@ -241,6 +255,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -252,6 +271,7 @@ private:
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
         SharedState m_state;
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
@@ -300,6 +320,7 @@ private:
         size_t sent = 0;
         size_t read_iov_count = 0;
         Phase phase = Phase::SendCommand;
+        bool outbound_ready = false;
     };
 
     struct Machine
@@ -310,6 +331,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -321,6 +347,7 @@ private:
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
         SharedState m_state;
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
@@ -367,6 +394,7 @@ private:
         size_t sent = 0;
         size_t read_iov_count = 0;
         Phase phase = Phase::SendCommands;
+        bool outbound_ready = false;
     };
 
     struct Machine
@@ -377,6 +405,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
         galay::kernel::MachineAction<result_type> advance();
         void on_read(std::expected<size_t, galay::kernel::IOError> result);
         void on_write(std::expected<size_t, galay::kernel::IOError> result);
@@ -388,6 +421,7 @@ private:
         void set_io_error(const galay::kernel::IOError& error, PostgresErrorType fallback) noexcept;
 
         SharedState m_state;
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;

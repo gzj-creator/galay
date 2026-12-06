@@ -7,6 +7,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <coroutine>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <netinet/in.h>
@@ -196,6 +198,209 @@ galay::kernel::Task<bool> test_cross_scheduler_disconnected_handoff(
     co_return true;
 }
 
+struct MockTaskCoro
+{
+    struct promise_type
+    {
+        galay::kernel::TaskRef task_ref{};
+        const galay::kernel::TaskRef& task_ref_view() const noexcept { return task_ref; }
+        MockTaskCoro get_return_object() noexcept
+        {
+            return MockTaskCoro{std::coroutine_handle<promise_type>::from_promise(*this)};
+        }
+        std::suspend_always initial_suspend() noexcept { return {}; }
+        std::suspend_always final_suspend() noexcept { return {}; }
+        void return_void() noexcept {}
+        void unhandled_exception() noexcept { std::abort(); }
+    };
+
+    std::coroutine_handle<promise_type> handle{};
+    MockTaskCoro() = default;
+    explicit MockTaskCoro(std::coroutine_handle<promise_type> h) noexcept : handle(h) {}
+    MockTaskCoro(const MockTaskCoro&) = delete;
+    MockTaskCoro& operator=(const MockTaskCoro&) = delete;
+    MockTaskCoro(MockTaskCoro&& other) noexcept : handle(std::exchange(other.handle, {})) {}
+    ~MockTaskCoro()
+    {
+        if (handle) {
+            handle.destroy();
+        }
+    }
+};
+
+struct CurrentTaskRefAwaitable
+{
+    galay::kernel::TaskRef ref{};
+    bool await_ready() const noexcept { return false; }
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> h) noexcept
+    {
+        ref = h.promise().task_ref_view();
+        return false;
+    }
+    galay::kernel::TaskRef await_resume() noexcept { return std::move(ref); }
+};
+
+MockTaskCoro make_suspended_lease_coro(PostgresConnectionPool* pool)
+{
+    auto leased = co_await pool->lease();
+    if (leased && leased->has_value()) {
+        leased->value().release();
+    }
+}
+
+galay::kernel::Task<bool> test_pool_awaitable_cancellation_and_stopped_waiter_skip(
+    galay::kernel::IOScheduler* scheduler0,
+    galay::kernel::IOScheduler* scheduler1,
+    uint16_t port)
+{
+    PostgresConnectionPoolConfig cfg;
+    cfg.postgres_config = PostgresConfig::create("127.0.0.1", port, "postgres", "", "postgres");
+    cfg.min_connections = 0;
+    cfg.max_connections = 1;
+    PostgresConnectionPool pool(scheduler0, cfg);
+
+    // 1) Destroy LeaseAwaitable while genuinely suspended in State::kCreating (before await_resume):
+    //    must clean up m_connect_awaitable and call on_connect_failure so max_connections=1
+    //    remains reusable by the next lease() on the same pool!
+    {
+        auto current_ref = co_await CurrentTaskRefAwaitable{};
+        MockTaskCoro creating_coro = make_suspended_lease_coro(&pool);
+        creating_coro.handle.promise().task_ref = std::move(current_ref);
+        creating_coro.handle.resume();
+        if (pool.size() != 1 || creating_coro.handle.done()) {
+            co_return false;
+        }
+        // Destroy creating_coro while suspended in State::kCreating!
+    }
+    if (pool.size() != 1 || pool.idle_count() != 0) {
+        co_return false;
+    }
+
+    // Connect and return one healthy idle connection to the pool (reusing that exact slot!)
+    {
+        auto warm = co_await pool.lease();
+        if (!warm || !warm->has_value()) {
+            co_return false;
+        }
+    }
+    if (pool.size() != 1 || pool.idle_count() != 1) {
+        co_return false;
+    }
+
+    // 2) Destroy LeaseAwaitable in State::kReady before await_resume:
+    //    must return m_client to idle pool instead of leaking it!
+    {
+        auto unawaited_ready = pool.lease();
+        if (!unawaited_ready.await_ready() || pool.idle_count() != 0) {
+            co_return false;
+        }
+    }
+    if (pool.idle_count() != 1) {
+        co_return false;
+    }
+
+    // 3) Cancel/destroy LeaseAwaitable in State::kWaiting before idle slot release:
+    //    wake_one_waiter() must skip cancelled waiter and return idle connection cleanly.
+    {
+        auto held = co_await pool.lease();
+        if (!held || !held->has_value()) {
+            co_return false;
+        }
+        {
+            MockTaskCoro cancelled_waiter = make_suspended_lease_coro(&pool);
+            cancelled_waiter.handle.resume();
+            // Destroy cancelled_waiter while suspended in State::kWaiting!
+        }
+        held->value().release();
+    }
+    if (pool.idle_count() != 1) {
+        co_return false;
+    }
+    {
+        auto close_idle = co_await pool.lease();
+        if (!close_idle || !close_idle->has_value()) {
+            co_return false;
+        }
+        auto cl = co_await (*close_idle)->get()->close();
+        if (!cl || (!cl->has_value() && !(*close_idle)->get()->is_closed())) {
+            co_return false;
+        }
+    }
+
+    // 4) Unschedulable (null-scheduler) waiter suspended ahead of a live waiter:
+    //    when a disconnected slot is released, wake_one_waiter() must reclaim the slot on
+    //    failed schedule_reconnect and continue to wake the live waiter behind it!
+    {
+        PostgresConnectionPool null_sched_pool(nullptr, cfg);
+        auto held = co_await null_sched_pool.lease();
+        if (!held || !held->has_value()) {
+            co_return false;
+        }
+
+        // null task_ref + null pool default scheduler -> schedule_reconnect returns false
+        MockTaskCoro unschedulable_waiter = make_suspended_lease_coro(&null_sched_pool);
+        unschedulable_waiter.handle.resume();
+
+        auto live_ok = std::make_shared<std::atomic<bool>>(false);
+        auto live_done = std::make_shared<galay::kernel::AsyncWaiter<void>>();
+        if (!galay::kernel::schedule_task(
+                scheduler1, waiter_reconnect_task(&null_sched_pool, live_ok.get(), live_done))) {
+            co_return false;
+        }
+        co_await galay::kernel::sleep(15ms);
+
+        auto closed = co_await (*held)->get()->close();
+        if (!closed || (!closed->has_value() && !(*held)->get()->is_closed())) {
+            co_return false;
+        }
+        held->value().release();
+
+        auto waited = co_await live_done->wait().timeout(3s);
+        if (!waited.has_value() || !live_ok->load(std::memory_order_acquire)) {
+            co_return false;
+        }
+    }
+
+    // 5) Deterministic mid-handoff cancellation:
+    //    wake_one_waiter() schedules reconnect_trampoline on scheduler0 (PoolWaiterPhase::kReconnecting),
+    //    and LeaseAwaitable is destroyed BEFORE reconnect_trampoline executes!
+    //    reconnect_trampoline must NOT dereference the destroyed awaitable and must recycle the slot!
+    {
+        auto held = co_await pool.lease();
+        if (!held || !held->has_value()) {
+            co_return false;
+        }
+        auto closed = co_await (*held)->get()->close();
+        if (!closed || (!closed->has_value() && !(*held)->get()->is_closed())) {
+            co_return false;
+        }
+
+        auto current_ref = co_await CurrentTaskRefAwaitable{};
+        {
+            MockTaskCoro handoff_waiter = make_suspended_lease_coro(&pool);
+            handoff_waiter.handle.promise().task_ref = std::move(current_ref);
+            handoff_waiter.handle.resume();
+
+            // Schedules reconnect_trampoline onto scheduler0's queue while we are still running
+            held->value().release();
+
+            // Destroy handoff_waiter BEFORE reconnect_trampoline runs on scheduler0!
+        }
+
+        // Allow queued reconnect_trampoline to run and recycle the orphaned slot
+        co_await galay::kernel::sleep(15ms);
+    }
+
+    auto final_lease = co_await pool.lease();
+    if (!final_lease || !final_lease->has_value()) {
+        co_return false;
+    }
+    auto final_close = co_await (*final_lease)->get()->close();
+    co_return final_close.has_value() &&
+              (final_close->has_value() || (*final_lease)->get()->is_closed());
+}
+
 } // namespace
 
 static_assert(!std::is_copy_constructible_v<PostgresPoolLease>);
@@ -249,9 +454,16 @@ int main()
     }
     auto cross_ok = runtime.block_on_io(
         test_cross_scheduler_disconnected_handoff(scheduler0, scheduler1, mock_pg.port()));
-    runtime.stop();
     if (!cross_ok || !*cross_ok) {
+        runtime.stop();
         return 7;
+    }
+    auto cancel_ok = runtime.block_on_io(
+        test_pool_awaitable_cancellation_and_stopped_waiter_skip(
+            scheduler0, scheduler1, mock_pg.port()));
+    runtime.stop();
+    if (!cancel_ok || !*cancel_ok) {
+        return 8;
     }
     return 0;
 }

@@ -381,9 +381,14 @@ public:
     {
         m_is_closed = true;
         m_in_transaction = false;
+        m_socket_used = false;
         clear_tls();
         return m_socket.close();
     }
+    /**
+     * @brief 检查底层控制器是否仍有未完成的并发 IO 操作
+     */
+    [[nodiscard]] bool has_in_flight_io() noexcept;
     /**
      * @brief 检查连接是否已关闭
      * @return 满足所检查条件时返回 true，否则返回 false
@@ -494,6 +499,7 @@ private:
     protocol::MysqlParser m_parser;                 ///< 协议解析器
     protocol::MysqlEncoder m_encoder;               ///< 协议编码器
     std::unique_ptr<TlsState> m_tls;                ///< 可选 TLS 传输状态
+    bool m_socket_used = false;                     ///< 当前底层套接字是否已发起过连接
     bool m_in_transaction = false;                  ///< 当前连接是否处于活跃事务中
     bool m_is_closed = false;                       ///< 是否已关闭
 

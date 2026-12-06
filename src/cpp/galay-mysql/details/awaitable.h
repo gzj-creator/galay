@@ -100,6 +100,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
 
         /**
          * @brief 推进状态机执行
@@ -173,6 +178,7 @@ private:
         void complete_success() noexcept;
 
         SharedState m_state; ///< 内联状态
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
@@ -271,6 +277,7 @@ private:
         size_t read_iov_count = 0;                       ///< 读取iovec数量
         Phase phase = Phase::SendCommand;                ///< 当前阶段
         bool expect_response = true;                     ///< 是否等待服务端响应报文
+        bool outbound_ready = false;                     ///< 出站报文是否已完成加密准备
     };
 
     /**
@@ -283,6 +290,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
 
         /**
          * @brief 推进状态机
@@ -333,6 +345,7 @@ private:
         void set_recv_error(const IOError& io_error) noexcept;
 
         SharedState m_state; ///< 内联状态
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
@@ -451,6 +464,7 @@ private:
         size_t columns_received = 0;                     ///< 已接收列数
         size_t read_iov_count = 0;                       ///< 读取iovec数量
         Phase phase = Phase::SendCommand;                ///< 当前阶段
+        bool outbound_ready = false;                     ///< 出站报文是否已完成加密准备
     };
 
     /**
@@ -463,6 +477,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
 
         /**
          * @brief 推进状态机
@@ -513,6 +532,7 @@ private:
         void set_recv_error(const IOError& io_error) noexcept;
 
         SharedState m_state; ///< 内联状态
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
@@ -583,6 +603,7 @@ private:
         size_t columns_received = 0;                     ///< 已接收列数
         size_t read_iov_count = 0;                       ///< 读取iovec数量
         Phase phase = Phase::SendCommand;                ///< 当前阶段
+        bool outbound_ready = false;                     ///< 出站报文是否已完成加密准备
     };
 
     /**
@@ -595,6 +616,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
 
         /**
          * @brief 推进状态机
@@ -645,6 +671,7 @@ private:
         void set_recv_error(const IOError& io_error) noexcept;
 
         SharedState m_state; ///< 内联状态
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型
@@ -724,12 +751,15 @@ private:
         size_t next_command_index = 0;                          ///< 下一个待处理命令索引
         std::vector<MysqlResultSet> results;                    ///< 结果集合
         MysqlResultSet current_result;                          ///< 当前正在构建的结果集
+        std::optional<MysqlError> first_error;                  ///< 流水线中首个服务端错误
         std::array<struct iovec, 2> read_iovecs{};              ///< 读取iovec数组
         std::optional<Result> result;                           ///< 最终结果
         uint64_t column_count = 0;                              ///< 当前列数
         size_t columns_received = 0;                            ///< 已接收列数
+        size_t completed_results = 0;                           ///< 已接收完成的结果数
         size_t read_iov_count = 0;                              ///< 读取iovec数量
         Phase phase = Phase::SendCommands;                      ///< 当前阶段
+        bool outbound_ready = false;                            ///< 出站报文是否已完成加密准备
     };
 
     /**
@@ -742,6 +772,11 @@ private:
 
         explicit Machine(SharedState state);
         [[nodiscard]] bool is_invalid() const noexcept { return m_state.phase == Phase::Invalid; }
+        void on_await_context(const galay::kernel::AwaitContext& ctx) noexcept
+        {
+            m_has_io_scheduler =
+                (ctx.scheduler != nullptr && ctx.scheduler->type() == galay::kernel::kIOScheduler);
+        }
 
         /**
          * @brief 推进状态机
@@ -818,6 +853,7 @@ private:
         void set_recv_error(const IOError& io_error) noexcept;
 
         SharedState m_state; ///< 内联状态
+        bool m_has_io_scheduler = true;
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>; ///< 内部状态机等待体类型

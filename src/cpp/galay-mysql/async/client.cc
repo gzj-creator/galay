@@ -29,9 +29,11 @@ AsyncMysqlClient<Strategy>::AsyncMysqlClient(AsyncMysqlClient<Strategy>&& other)
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
     , m_tls(std::move(other.m_tls))
+    , m_socket_used(other.m_socket_used)
     , m_in_transaction(other.m_in_transaction)
     , m_is_closed(other.m_is_closed)
 {
+    other.m_socket_used = false;
     other.m_in_transaction = false;
     other.m_is_closed = true;
 }
@@ -49,12 +51,25 @@ AsyncMysqlClient<Strategy>& AsyncMysqlClient<Strategy>::operator=(AsyncMysqlClie
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);
         m_tls = std::move(other.m_tls);
+        m_socket_used = other.m_socket_used;
         m_in_transaction = other.m_in_transaction;
         m_is_closed = other.m_is_closed;
+        other.m_socket_used = false;
         other.m_in_transaction = false;
         other.m_is_closed = true;
     }
     return *this;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncMysqlClient<Strategy>::has_in_flight_io() noexcept
+{
+    const auto* ctrl = m_socket.controller();
+    return ctrl != nullptr &&
+           (ctrl->m_sequence_owner[galay::kernel::IOController::READ] != nullptr ||
+            ctrl->m_sequence_owner[galay::kernel::IOController::WRITE] != nullptr ||
+            ctrl->m_awaitable[galay::kernel::IOController::READ] != nullptr ||
+            ctrl->m_awaitable[galay::kernel::IOController::WRITE] != nullptr);
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -118,8 +133,15 @@ AsyncMysqlClient<Strategy>::init_tls([[maybe_unused]] const MysqlConfig& config)
 template<RingBufferBackendStrategy Strategy>
 MysqlConnectAwaitable<Strategy> AsyncMysqlClient<Strategy>::connect(MysqlConfig config)
 {
-    if (m_socket.handle() == GHandle::invalid()) {
+    const bool config_valid =
+        !config.host.empty() &&
+        config.port != 0 &&
+        Host(IPType::IPV4, config.host, config.port).valid();
+    if (m_socket.handle() == GHandle::invalid() ||
+        (!has_in_flight_io() && config_valid &&
+         (m_socket_used || m_socket.peer_addr().has_value()))) {
         m_socket = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
+        m_socket_used = false;
     }
     return MysqlConnectAwaitable<Strategy>(*this, std::move(config));
 }

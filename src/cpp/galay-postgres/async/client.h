@@ -137,6 +137,7 @@ public:
     QueryAwaitable ping();
 
     galay::kernel::Task<PostgresVoidResult> close();
+    [[nodiscard]] bool has_in_flight_io() noexcept;
     [[nodiscard]] bool is_closed() const noexcept;
     [[nodiscard]] bool is_tls_active() const noexcept;
     [[nodiscard]] bool is_tls_peer_closed() const noexcept;
@@ -214,6 +215,7 @@ private:
     protocol::PostgresEncoder m_encoder;
     std::unique_ptr<TlsState> m_tls;
     char m_transaction_status = 'I';
+    bool m_socket_used = false;
     bool m_is_closed = true;
 };
 

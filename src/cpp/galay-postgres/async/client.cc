@@ -85,10 +85,12 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     , m_encoder(std::move(other.m_encoder))
     , m_tls(std::move(other.m_tls))
     , m_transaction_status(other.m_transaction_status)
+    , m_socket_used(other.m_socket_used)
     , m_is_closed(other.m_is_closed)
 {
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
+    other.m_socket_used = false;
     other.m_is_closed = true;
 }
 
@@ -113,12 +115,25 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_encoder = std::move(other.m_encoder);
     m_tls = std::move(other.m_tls);
     m_transaction_status = other.m_transaction_status;
+    m_socket_used = other.m_socket_used;
     m_is_closed = other.m_is_closed;
 
     other.m_scheduler = nullptr;
     other.m_transaction_status = 'I';
+    other.m_socket_used = false;
     other.m_is_closed = true;
     return *this;
+}
+
+template<RingBufferBackendStrategy Strategy>
+bool AsyncPostgresClient<Strategy>::has_in_flight_io() noexcept
+{
+    const auto* ctrl = m_socket.controller();
+    return ctrl != nullptr &&
+           (ctrl->m_sequence_owner[galay::kernel::IOController::READ] != nullptr ||
+            ctrl->m_sequence_owner[galay::kernel::IOController::WRITE] != nullptr ||
+            ctrl->m_awaitable[galay::kernel::IOController::READ] != nullptr ||
+            ctrl->m_awaitable[galay::kernel::IOController::WRITE] != nullptr);
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -183,8 +198,16 @@ template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::ConnectAwaitable
 AsyncPostgresClient<Strategy>::connect(PostgresConfig config)
 {
-    if (m_socket.handle() == GHandle::invalid()) {
+    const bool config_valid =
+        !config.host.empty() &&
+        !config.username.empty() &&
+        config.port != 0 &&
+        galay::kernel::Host(galay::kernel::IPType::IPV4, config.host, config.port).valid();
+    if (m_socket.handle() == GHandle::invalid() ||
+         (!has_in_flight_io() && config_valid &&
+          (m_socket_used || m_socket.peer_addr().has_value()))) {
         m_socket = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
+        m_socket_used = false;
     }
     return ConnectAwaitable(*this, std::move(config));
 }
@@ -393,7 +416,22 @@ typename AsyncPostgresClient<Strategy>::QueryAwaitable AsyncPostgresClient<Strat
 template<RingBufferBackendStrategy Strategy>
 galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
 {
+    if (has_in_flight_io()) {
+        co_return std::unexpected(PostgresError(
+            PostgresErrorType::kInternal,
+            "PostgreSQL close conflicts with an in-flight operation"));
+    }
+
     if (m_is_closed) {
+        if (m_socket.handle() != GHandle::invalid()) {
+            auto close_result = co_await m_socket.close();
+            if (!close_result) {
+                co_return std::unexpected(details::detail::map_io_error(
+                    close_result.error(), PostgresErrorType::kConnection));
+            }
+        }
+        set_closed(true);
+        m_socket_used = false;
         co_return PostgresVoidResult{};
     }
 
@@ -443,10 +481,19 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
         sent += *send_result;
     }
 
-    auto close_result = co_await m_socket.close();
+    bool socket_closed = (m_socket.handle() == GHandle::invalid());
+    if (!socket_closed) {
+        auto close_result = co_await m_socket.close();
+        if (close_result) {
+            socket_closed = true;
+        } else if (!first_error.has_value()) {
+            first_error.emplace(details::detail::map_io_error(
+                close_result.error(), PostgresErrorType::kConnection));
+        }
+    }
     set_closed(true);
-    if (!close_result && !first_error.has_value()) {
-        first_error.emplace(PostgresErrorType::kConnection, close_result.error().message());
+    if (socket_closed) {
+        m_socket_used = false;
     }
     if (first_error.has_value()) {
         co_return std::unexpected(std::move(*first_error));
