@@ -5598,6 +5598,8 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
             target.if_none_match = std::forward<decltype(field)>(field).value;
         } else if (field.name == "range") {
             target.range = std::forward<decltype(field)>(field).value;
+        } else if (field.name == "if-range") {
+            target.if_range = std::forward<decltype(field)>(field).value;
         }
     });
     if (!status) {

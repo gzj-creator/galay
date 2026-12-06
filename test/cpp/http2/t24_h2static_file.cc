@@ -421,7 +421,8 @@ int main()
         return 1;
     }
 
-    // Cross-thread lookups must share canonical Entry/encoded_headers/body_cache_slot (no per-thread body duplication)
+    // Cross-thread lookups must share canonical Entry/encoded_headers/body_cache_slot (no per-thread body duplication),
+    // and destroying an H2StaticFileCache on thread A must let thread B purge its dead L1 bucket & cached body.
     {
         std::shared_ptr<const std::string> other_thread_headers;
         std::shared_ptr<H2StaticFileBodyCacheSlot> other_thread_slot;
@@ -433,6 +434,43 @@ int main()
         worker.join();
         if (other_thread_headers != hit.encoded_headers || other_thread_slot != hit.body_cache_slot) {
             std::cerr << "[T89] H2StaticFileCache must share Entry and body_cache_slot across IO threads\n";
+            return 1;
+        }
+
+        auto transient_cache = std::make_unique<H2StaticFileCache>(H2StaticFileConfig{
+            .root = root,
+            .small_file_threshold = 64 * 1024,
+        });
+        std::weak_ptr<const std::string> cached_body_weak;
+        std::atomic<int> phase{0};
+        std::thread cross_thread([&]() {
+            auto local_hit = transient_cache->lookup(H2StaticFileRequest{.path = "/hello.txt"});
+            assert(local_hit.status == 200 && local_hit.body_cache_slot != nullptr);
+            auto body_ptr = std::make_shared<const std::string>("hello");
+            cached_body_weak = body_ptr;
+            const bool stored = local_hit.body_cache_slot->store_if_empty(std::move(body_ptr));
+            assert(stored);
+            // Populate thread-local L1 request_path_cache and drop local strong refs
+            const auto fast = transient_cache->lookup_fast200("/hello.txt");
+            assert(fast.has_value() && fast->body_cached);
+            phase.store(1, std::memory_order_release);
+            while (phase.load(std::memory_order_acquire) < 2) {
+                std::this_thread::yield();
+            }
+            // Touch another live cache on this worker thread -> dead bucket for transient_cache must be swept
+            const auto other_fast = other_cache.lookup_fast200("/hello.txt");
+            assert(other_fast.has_value());
+            phase.store(3, std::memory_order_release);
+        });
+        while (phase.load(std::memory_order_acquire) < 1) {
+            std::this_thread::yield();
+        }
+        // Destroy H2StaticFileCache on main thread while worker thread still holds L1 bucket
+        transient_cache.reset();
+        phase.store(2, std::memory_order_release);
+        cross_thread.join();
+        if (!cached_body_weak.expired()) {
+            std::cerr << "[T89] dead thread-local bucket leaked Entry/body after cross-thread ~H2StaticFileCache\n";
             return 1;
         }
     }

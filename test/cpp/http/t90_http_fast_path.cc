@@ -657,7 +657,10 @@ bool test_response_fast_parser()
             HttpResponse resp204;
             resp204.header().version() = HttpVersion::HttpVersion_1_1;
             resp204.header().code() = HttpStatusCode::NoContent_204;
-            (void)resp204.header().header_pairs().add_header_pair("Content-Length", "42");
+            if (!require(resp204.header().header_pairs().add_header_pair("Content-Length", "42") == kNoError,
+                         "setup Content-Length on 204 response failed")) {
+                return false;
+            }
             resp204.set_body_str("should-drop");
             std::string out_204;
             append_http_response_to_buffer(out_204, resp204, true, false);

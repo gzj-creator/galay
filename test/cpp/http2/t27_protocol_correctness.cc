@@ -406,10 +406,15 @@ void test_buffered_hpack_decode_error_sends_goaway()
     const bool ok = manager.complete_received_headers(stream, true);
     require(!ok, "buffered HPACK decode error must abort header completion");
     require(manager.m_pending_spawns.empty(), "HPACK decode error must not spawn handler");
+    require(conn.stream_count() == 0, "buffered HPACK decode error must retire broken stream");
+    require(stream->is_frame_queue_closed() && stream->state() == Http2StreamState::Closed,
+            "buffered HPACK decode error must close stream frame queue and mark Closed");
     require(!manager.m_pending_actions.empty() &&
             manager.m_pending_actions.back().type == PendingAction::Type::SendGoaway &&
             manager.m_pending_actions.back().error_code == Http2ErrorCode::kCompressionError,
             "buffered HPACK decode error must enqueue GOAWAY(COMPRESSION_ERROR)");
+    require(manager.find_or_create_headers_stream(3) == nullptr,
+            "new streams must be refused after HPACK compression error");
 }
 
 void test_padded_data_frame_counts_padding_in_flow_control()

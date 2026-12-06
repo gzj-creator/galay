@@ -1088,6 +1088,7 @@ private:
 
             const bool keep_running = process_parsed_frame_batch(*frames_result);
             process_pending_actions();
+            drain_retired_streams();
             flush_active_streams();
             if (!m_pending_spawns.empty()) {
                 co_await spawn_pending_handlers(handler);
@@ -1148,6 +1149,7 @@ private:
                     flush_static_response_batch();
                     had_ready_active_streams = had_ready_active_streams || !m_active_batch.empty();
                     process_pending_actions();
+                    drain_retired_streams();
                     flush_active_streams();
                     if (exit_loop) {
                         break;
@@ -1640,10 +1642,17 @@ private:
         }
     }
 
+    void retire_stream_now(uint32_t stream_id) {
+        if (stream_id == 0) {
+            return;
+        }
+        clear_hot_stream(stream_id);
+        m_conn.remove_stream(stream_id);
+    }
+
     void drain_retired_streams() {
         while (auto stream_id = m_retire_stream_channel.try_recv()) {
-            clear_hot_stream(*stream_id);
-            m_conn.remove_stream(*stream_id);
+            retire_stream_now(*stream_id);
         }
     }
 
@@ -1677,6 +1686,7 @@ private:
             enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return nullptr;
         }
+        drain_retired_streams();
         if (m_conn.stream_count() >= m_conn.local_settings().max_concurrent_streams) {
             enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
             return nullptr;
@@ -1692,6 +1702,11 @@ private:
         stream->clear_header_block();
         m_conn.set_expecting_continuation(false);
         if (!fields) {
+            m_reject_new_streams = true;
+            stream->on_rst_stream_received();
+            mark_stream_active(stream, Http2StreamEvent::Reset);
+            stream->close_frame_queue();
+            retire_stream_now(stream->stream_id());
             enqueue_goaway_action(fields.error());
             return false;
         }
@@ -2362,10 +2377,12 @@ private:
 
         if (!are_decoded_request_headers_valid(stream->decoded_headers(), initial_headers)) {
             stream->on_rst_stream_sent();
+            if (!initial_headers) {
+                mark_stream_active(stream, Http2StreamEvent::Reset);
+            }
             stream->close_frame_queue();
             enqueue_rst_stream_action(stream->stream_id(), Http2ErrorCode::kProtocolError);
-            clear_hot_stream(stream->stream_id());
-            m_conn.remove_stream(stream->stream_id());
+            retire_stream_now(stream->stream_id());
             return;
         }
 
@@ -2501,6 +2518,7 @@ private:
                 enqueue_goaway_action(Http2ErrorCode::kProtocolError);
                 return true;
             }
+            drain_retired_streams();
             if (m_conn.stream_count() >= m_conn.local_settings().max_concurrent_streams) {
                 enqueue_rst_stream_action(stream_id, Http2ErrorCode::kRefusedStream);
                 return true;
@@ -2521,6 +2539,7 @@ private:
                         payload.size(),
                         target_view);
                     if (!indexed_target) {
+                        m_reject_new_streams = true;
                         enqueue_goaway_action(indexed_target.error());
                         return true;
                     }
@@ -2533,6 +2552,7 @@ private:
                 auto fields = m_conn.decoder().decode(
                     reinterpret_cast<const uint8_t*>(payload.data()), payload.size());
                 if (!fields) {
+                    m_reject_new_streams = true;
                     enqueue_goaway_action(fields.error());
                     return true;
                 }
@@ -2696,7 +2716,9 @@ private:
 
     void handle_data_frame(Http2Frame::uptr frame, uint32_t stream_id) {
         auto* data = frame->as_data();
-        auto stream = accept_incoming_data(stream_id, data->flow_controlled_length(), data->is_end_stream());
+        const size_t flow_controlled_bytes =
+            std::max<size_t>(frame->header().length, data->flow_controlled_length());
+        auto stream = accept_incoming_data(stream_id, flow_controlled_bytes, data->is_end_stream());
         if (!stream) {
             return;
         }
@@ -2758,7 +2780,7 @@ private:
         push_stream_frame_if_needed(stream, std::move(frame));
     }
 
-    void handle_push_promise_frame(Http2Frame::uptr frame, uint32_t stream_id) {
+    void handle_push_promise_frame(Http2Frame::uptr frame, [[maybe_unused]] uint32_t stream_id) {
         if (!m_conn.is_client()) {
             enqueue_goaway_action(Http2ErrorCode::kProtocolError);
             return;
@@ -2933,7 +2955,7 @@ private:
     }
 
     void push_stream_frame_if_needed(const Http2Stream::ptr& stream, Http2Frame::uptr frame) {
-        if (!stream) {
+        if (!stream || stream->is_frame_queue_closed()) {
             return;
         }
         if (m_active_conn_mode) {

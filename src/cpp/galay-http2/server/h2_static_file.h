@@ -38,10 +38,10 @@ struct H2StaticFileConfig {
 };
 
 struct H2StaticFileRequest {
-    std::string path;
-    std::string if_none_match;
-    std::string range;
-    std::string if_range;
+    std::string path{};
+    std::string if_none_match{};
+    std::string range{};
+    std::string if_range{};
 };
 
 /**
@@ -181,8 +181,39 @@ private:
         }
     };
 
-    struct SharedState {
-        std::unordered_map<std::string, std::string, TransparentStringHash, std::equal_to<>> request_path_cache;
+    class AtomicSpinLock {
+    public:
+        void lock() noexcept {
+            while (m_flag.test_and_set(std::memory_order_acquire)) {
+                while (m_flag.test(std::memory_order_relaxed)) {
+#if defined(__x86_64__) || defined(__i386__)
+                    __builtin_ia32_pause();
+#endif
+                }
+            }
+        }
+
+        void unlock() noexcept {
+            m_flag.clear(std::memory_order_release);
+        }
+
+    private:
+        std::atomic_flag m_flag = ATOMIC_FLAG_INIT;
+    };
+
+    class SpinLockGuard {
+    public:
+        explicit SpinLockGuard(AtomicSpinLock& lock) noexcept : m_lock(lock) { m_lock.lock(); }
+        ~SpinLockGuard() { m_lock.unlock(); }
+        SpinLockGuard(const SpinLockGuard&) = delete;
+        SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+
+    private:
+        AtomicSpinLock& m_lock;
+    };
+
+    struct SharedStore {
+        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> request_path_cache;
         std::deque<std::string> request_path_order;
         std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> entries;
         std::deque<std::string> entry_order;
@@ -215,9 +246,9 @@ private:
     H2StaticFileConfig m_config;
     std::filesystem::path m_root;
     uint64_t m_cache_id = 0;
-    std::shared_ptr<int> m_alive;
-    std::atomic<uint64_t> m_generation{1};
-    std::atomic<std::shared_ptr<const SharedState>> m_shared;
+    std::shared_ptr<std::atomic<bool>> m_alive;
+    mutable AtomicSpinLock m_store_lock;
+    SharedStore m_store;
 };
 
 } // namespace galay::http2

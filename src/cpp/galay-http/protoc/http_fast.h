@@ -27,6 +27,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -450,6 +451,10 @@ inline HttpErrorCode decode_chunked_body_contiguous(const char* data,
         }
         if (data[pos + chunk_size] != '\r' || data[pos + chunk_size + 1] != '\n') {
             return kInvalidChunkFormat;
+        }
+        if (body_out.size() > std::numeric_limits<size_t>::max() - chunk_size ||
+            chunk_size > body_out.max_size() - body_out.size()) {
+            return kRequestEntityTooLarge;
         }
         body_out.append(data + pos, chunk_size);
         pos += chunk_size + 2;
@@ -1734,13 +1739,21 @@ inline void append_http_response_to_buffer(std::string& out,
         }
     }
 
-    (void)pairs.add_header_pair("Connection", keep_alive ? "keep-alive" : "close");
+    const HttpErrorCode conn_err =
+        pairs.add_header_pair("Connection", keep_alive ? "keep-alive" : "close");
+    if (conn_err != kNoError) {
+        return;
+    }
     if (!suppress_body && !header.is_chunked() && !pairs.has_key("content-length")) {
         char len_buf[32];
         const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), body_str.size());
         if (ec == std::errc{}) {
-            (void)pairs.add_header_pair("Content-Length",
-                                        std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
+            const HttpErrorCode cl_err = pairs.add_header_pair(
+                "Content-Length",
+                std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
+            if (cl_err != kNoError) {
+                return;
+            }
         }
     }
 

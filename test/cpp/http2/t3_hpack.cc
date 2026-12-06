@@ -162,10 +162,13 @@ int main() {
         const auto ok_pad3 = HpackHuffman::decode(valid_pad3, sizeof(valid_pad3));
         assert(ok_pad3.has_value() && *ok_pad3 == "a");
 
-        // 'a' (00011) + 11 ones = 0x1F, 0xFF (invalid: padding > 7 bits)
-        const uint8_t bad_pad11[] = {0x1F, 0xFF};
-        const auto err_pad11 = HpackHuffman::decode(bad_pad11, sizeof(bad_pad11));
-        assert(!err_pad11.has_value() && err_pad11.error() == Http2ErrorCode::kCompressionError);
+        // 'a' (00011) + 11 / 19 / 27 ones = 0x1F followed by 1..3 0xFF bytes (invalid: padding > 7 bits)
+        for (size_t extra_ones_bytes : {size_t{1}, size_t{2}, size_t{3}}) {
+            std::vector<uint8_t> bad_pad = {0x1F};
+            bad_pad.insert(bad_pad.end(), extra_ones_bytes, 0xFF);
+            const auto err_pad = HpackHuffman::decode(bad_pad.data(), bad_pad.size());
+            assert(!err_pad.has_value() && err_pad.error() == Http2ErrorCode::kCompressionError);
+        }
 
         // 8 / 16 / 24 all-ones without any symbol (invalid: padding > 7 bits)
         for (size_t n : {size_t{1}, size_t{2}, size_t{3}, size_t{4}}) {
@@ -188,10 +191,16 @@ int main() {
         const auto mid_res = strict_decoder.decode(mid_block_update, sizeof(mid_block_update));
         assert(!mid_res.has_value() && mid_res.error() == Http2ErrorCode::kCompressionError);
 
-        // At beginning of block is valid
-        const uint8_t start_block_update[] = {0x20, 0x82};
+        // At beginning of block (including two consecutive size updates per RFC 7541 §4.2) is valid
+        const uint8_t start_block_update[] = {0x20, 0x3F, 0x01, 0x82};
         const auto start_res = strict_decoder.decode(start_block_update, sizeof(start_block_update));
         assert(start_res.has_value() && start_res->size() == 1);
+
+        // Dynamic table size update after a literal header field must also fail
+        std::string literal_then_update = encoder.encode_stateless({{"x-k", "v"}});
+        literal_then_update.push_back(static_cast<char>(0x20));
+        const auto lit_mid_res = strict_decoder.decode(literal_then_update);
+        assert(!lit_mid_res.has_value() && lit_mid_res.error() == Http2ErrorCode::kCompressionError);
     }
 
     std::cout << "T32-H2Hpack PASS\n";
