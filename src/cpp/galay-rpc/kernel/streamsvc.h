@@ -25,6 +25,8 @@
 #include <limits>
 #include <optional>
 #include <string>
+#include <utility>
+#include <vector>
 #include <sys/socket.h>
 
 #if defined(__linux__)
@@ -265,15 +267,22 @@ public:
             return std::unexpected(std::move(error));
         }
 
-        m_listener_fd = listener.handle().fd;
-        m_running.store(true, std::memory_order_release);
+        {
+            FdSpinGuard lock(m_fd_lock);
+            m_listener_fd = listener.handle().fd;
+            m_client_fds.clear();
+            m_running.store(true, std::memory_order_release);
+        }
         auto* scheduler = m_runtime.get_next_io_scheduler();
-        if (!schedule_task(scheduler, accept_loop(std::move(listener)))) {
+        if (scheduler == nullptr || !schedule_task(scheduler, accept_loop(std::move(listener)))) {
             RpcError error(RpcErrorCode::kInternalError,
                            "Failed to schedule stream accept loop");
             RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "accept-loop");
-            m_running.store(false, std::memory_order_release);
-            shutdown_listener();
+            {
+                FdSpinGuard lock(m_fd_lock);
+                m_running.store(false, std::memory_order_release);
+                shutdown_tracked_fds_locked();
+            }
             m_runtime.stop();
             return std::unexpected(std::move(error));
         }
@@ -285,9 +294,16 @@ public:
      * @return 无返回值
      */
     void stop() {
-        if (m_running.exchange(false, std::memory_order_acq_rel)) {
+        bool should_stop = false;
+        {
+            FdSpinGuard lock(m_fd_lock);
+            should_stop = m_running.exchange(false, std::memory_order_acq_rel);
+            if (should_stop) {
+                shutdown_tracked_fds_locked();
+            }
+        }
+        if (should_stop) {
             RPC_LOG_INFO("[stream-server] [stop]", "port={}", m_config.port);
-            shutdown_listener();
             m_runtime.stop();
         }
     }
@@ -315,8 +331,70 @@ public:
 
 private:
     static constexpr uint32_t kNoErrorSentinel = std::numeric_limits<uint32_t>::max();
+    static constexpr size_t kInvalidSlot = std::numeric_limits<size_t>::max();
     static constexpr uint64_t kServiceHashOffset = 1469598103934665603ull;
     static constexpr uint64_t kServiceHashPrime = 1099511628211ull;
+
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    struct FdSpinGuard {
+        std::atomic_flag& flag;
+        explicit FdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
+        }
+        ~FdSpinGuard() { flag.clear(std::memory_order_release); }
+        FdSpinGuard(const FdSpinGuard&) = delete;
+        FdSpinGuard& operator=(const FdSpinGuard&) = delete;
+    };
+
+    class ClientFdGuard {
+    public:
+        ClientFdGuard(RpcStreamServer& server, int fd) noexcept : m_server(&server) {
+            if (fd < 0) {
+                return;
+            }
+            FdSpinGuard lock(server.m_fd_lock);
+            if (!server.m_running.load(std::memory_order_acquire)) {
+                return;
+            }
+            for (size_t i = 0; i < server.m_client_fds.size(); ++i) {
+                if (server.m_client_fds[i] < 0) {
+                    server.m_client_fds[i] = fd;
+                    m_slot = i;
+                    return;
+                }
+            }
+            m_slot = server.m_client_fds.size();
+            server.m_client_fds.push_back(fd);
+        }
+        ClientFdGuard(const ClientFdGuard&) = delete;
+        ClientFdGuard& operator=(const ClientFdGuard&) = delete;
+        ~ClientFdGuard() { release(); }
+
+        [[nodiscard]] bool active() const noexcept { return m_slot != kInvalidSlot; }
+
+        void release() noexcept {
+            const size_t slot = std::exchange(m_slot, kInvalidSlot);
+            if (slot != kInvalidSlot && m_server != nullptr) {
+                FdSpinGuard lock(m_server->m_fd_lock);
+                if (slot < m_server->m_client_fds.size()) {
+                    m_server->m_client_fds[slot] = -1;
+                }
+            }
+        }
+
+    private:
+        RpcStreamServer* m_server = nullptr;
+        size_t m_slot = kInvalidSlot;
+    };
 
     static size_t service_bucket_index(std::string_view service_name) {
         uint64_t hash = kServiceHashOffset;
@@ -350,6 +428,9 @@ private:
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
             if (!accept_result) {
+                if (!m_running.load(std::memory_order_acquire)) {
+                    break;
+                }
                 const RpcError accept_err = RpcError::from(accept_result.error());
                 record_last_error(accept_err);
                 RPC_LOG_WARN("[stream-server] [accept] [fail]",
@@ -357,9 +438,17 @@ private:
                              accept_err.message());
                 continue;
             }
+            if (!m_running.load(std::memory_order_acquire)) {
+                AsyncTcpSocket rejected(accept_result.value());
+                auto close_result = co_await rejected.close();
+                if (!close_result) {
+                    record_last_error(RpcError::from(close_result.error()));
+                }
+                break;
+            }
 
             auto* scheduler = m_runtime.get_next_io_scheduler();
-            if (!schedule_task(scheduler, handle_connection(accept_result.value()))) {
+            if (scheduler == nullptr || !schedule_task(scheduler, handle_connection(accept_result.value()))) {
                 record_last_error(RpcErrorCode::kInternalError);
                 RPC_LOG_ERROR("[stream-server] [schedule] [fail]", "connection-handler");
                 AsyncTcpSocket socket(accept_result.value());
@@ -415,6 +504,15 @@ private:
             }
         }
 
+        ClientFdGuard fd_guard(*this, socket.handle().fd);
+        if (!fd_guard.active()) {
+            auto close_result = co_await socket.close();
+            if (!close_result) {
+                record_last_error(RpcError::from(close_result.error()));
+            }
+            co_return;
+        }
+
         RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring_buffer(m_config.ring_buffer_size == 0 ? 128 * 1024 : m_config.ring_buffer_size);
         StreamReader reader(ring_buffer, socket, m_config.stream_limits);
 
@@ -428,15 +526,7 @@ private:
                              "code={} error={}",
                              static_cast<int>(recv_err.code()),
                              recv_err.message());
-                auto close_result = co_await socket.close();
-                if (!close_result) {
-                    const RpcError close_err = RpcError::from(close_result.error());
-                    record_last_error(close_err);
-                    RPC_LOG_WARN("[stream-server] [close] [fail]",
-                                 "error={}",
-                                 close_err.message());
-                }
-                co_return;
+                break;
             }
 
             const uint32_t stream_id = init_frame.stream_id();
@@ -456,15 +546,7 @@ private:
                                  "stream_id={} error={}",
                                  stream_id,
                                  cancel_err.message());
-                    auto close_result = co_await socket.close();
-                    if (!close_result) {
-                        const RpcError close_err = RpcError::from(close_result.error());
-                        record_last_error(close_err);
-                        RPC_LOG_WARN("[stream-server] [close] [fail]",
-                                     "error={}",
-                                     close_err.message());
-                    }
-                    co_return;
+                    break;
                 }
                 continue;
             }
@@ -484,15 +566,7 @@ private:
                                  "stream_id={} error={}",
                                  stream_id,
                                  cancel_err.message());
-                    auto close_result = co_await socket.close();
-                    if (!close_result) {
-                        const RpcError close_err = RpcError::from(close_result.error());
-                        record_last_error(close_err);
-                        RPC_LOG_WARN("[stream-server] [close] [fail]",
-                                     "error={}",
-                                     close_err.message());
-                    }
-                    co_return;
+                    break;
                 }
                 continue;
             }
@@ -514,15 +588,7 @@ private:
                                  "stream_id={} error={}",
                                  stream_id,
                                  cancel_err.message());
-                    auto close_result = co_await socket.close();
-                    if (!close_result) {
-                        const RpcError close_err = RpcError::from(close_result.error());
-                        record_last_error(close_err);
-                        RPC_LOG_WARN("[stream-server] [close] [fail]",
-                                     "error={}",
-                                     close_err.message());
-                    }
-                    co_return;
+                    break;
                 }
                 continue;
             }
@@ -537,21 +603,14 @@ private:
                              "stream_id={} error={}",
                              stream_id,
                              send_err.message());
-                auto close_result = co_await socket.close();
-                if (!close_result) {
-                    const RpcError close_err = RpcError::from(close_result.error());
-                    record_last_error(close_err);
-                    RPC_LOG_WARN("[stream-server] [close] [fail]",
-                                 "error={}",
-                                 close_err.message());
-                }
-                co_return;
+                break;
             }
 
             auto* handler = handler_result.value();
             co_await (*handler)(stream);
         }
 
+        fd_guard.release();
         auto close_result = co_await socket.close();
         if (!close_result) {
             const RpcError close_err = RpcError::from(close_result.error());
@@ -576,26 +635,35 @@ private:
         record_last_error(error.code());
     }
 
-    void shutdown_listener() noexcept {
-        if (m_listener_fd >= 0) {
-            int rc = 0;
-            do {
-                rc = ::shutdown(m_listener_fd, SHUT_RDWR);
-            } while (rc < 0 && errno == EINTR);
-            if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
-                RPC_LOG_DEBUG("[stream-server] [shutdown-listener] [fail]",
-                              "fd={} errno={}",
-                              m_listener_fd,
-                              errno);
-            }
-            m_listener_fd = -1;
+    static void shutdown_raw_fd(int fd) noexcept {
+        if (fd < 0) {
+            return;
+        }
+        int rc = 0;
+        do {
+            rc = ::shutdown(fd, SHUT_RDWR);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
+            RPC_LOG_DEBUG("[stream-server] [shutdown-fd] [fail]",
+                          "fd={} errno={}",
+                          fd,
+                          errno);
+        }
+    }
+
+    void shutdown_tracked_fds_locked() noexcept {
+        shutdown_raw_fd(std::exchange(m_listener_fd, -1));
+        for (int& fd : m_client_fds) {
+            shutdown_raw_fd(std::exchange(fd, -1));
         }
     }
 
     RpcStreamServerConfig m_config;         ///< 服务器配置
     Runtime m_runtime;                      ///< 运行时
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
+    std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;  ///< 活跃套接字fd表无锁自旋保护
     int m_listener_fd = -1;                 ///< 监听套接字fd，用于stop()主动唤醒accept
+    std::vector<int> m_client_fds;          ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最近一次错误码（原子无锁）
     std::atomic<bool> m_running{false};     ///< 运行标志
 };

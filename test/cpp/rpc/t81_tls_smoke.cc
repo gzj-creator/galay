@@ -8,6 +8,7 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
+#include <openssl/ssl.h>
 #include <openssl/x509.h>
 #include <openssl/x509v3.h>
 #include <atomic>
@@ -279,7 +280,154 @@ galay::kernel::Task<bool> run_tls_client(uint16_t port, std::string ca_path) {
         std::cerr << "In-flight TLS call did not terminate cleanly on concurrent close\n";
         co_return false;
     }
+
+    // 回归验证 1：畸形 HEARTBEAT（m_body_length != 0）必须被服务端立即拒绝，不得回包 pong
+    galay::ssl::SslContext raw_ctx(galay::ssl::SslMethod::TLS_Client);
+    if (!raw_ctx.is_valid() || !raw_ctx.load_ca_certificate(ca_path).has_value()) {
+        std::cerr << "Failed to initialize raw SSL client context\n";
+        co_return false;
+    }
+    raw_ctx.set_verify_mode(galay::ssl::SslVerifyMode::Peer);
+    galay::ssl::SslSocket raw_sock(&raw_ctx, galay::kernel::IPType::IPV4);
+    if (!raw_sock.is_valid() ||
+        !raw_sock.option().handle_non_block().has_value() ||
+        !raw_sock.set_hostname("127.0.0.1").has_value()) {
+        std::cerr << "Failed to configure raw SSL client socket\n";
+        co_return false;
+    }
+    if (!(co_await raw_sock.connect(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", port))).has_value() ||
+        !(co_await raw_sock.handshake()).has_value()) {
+        std::cerr << "Raw SSL client connect/handshake failed\n";
+        auto cl = co_await raw_sock.close();
+        if (!cl.has_value()) {
+            std::cerr << "Raw SSL close failed\n";
+        }
+        co_return false;
+    }
+    char bad_hb[galay::rpc::RPC_HEADER_SIZE + 4]{};
+    galay::rpc::RpcHeader bad_hdr;
+    bad_hdr.m_type = static_cast<uint8_t>(galay::rpc::RpcMessageType::HEARTBEAT);
+    bad_hdr.m_request_id = 99;
+    bad_hdr.m_body_length = 4;
+    bad_hdr.serialize(bad_hb);
+    std::memcpy(bad_hb + galay::rpc::RPC_HEADER_SIZE, "junk", 4);
+    auto sent_bad = co_await galay::rpc::tls_detail::write_exact(raw_sock, bad_hb, sizeof(bad_hb));
+    if (!sent_bad.has_value() || !sent_bad->has_value()) {
+        std::cerr << "Failed to send malformed heartbeat frame\n";
+        auto cl = co_await raw_sock.close();
+        if (!cl.has_value()) {
+            std::cerr << "Raw SSL close failed\n";
+        }
+        co_return false;
+    }
+    char reply_probe[galay::rpc::RPC_HEADER_SIZE]{};
+    auto probe_res = co_await raw_sock.recv(reply_probe, sizeof(reply_probe));
+    auto raw_closed = co_await raw_sock.close();
+    if (!raw_closed.has_value()) {
+        std::cerr << "Raw SSL close after malformed heartbeat failed\n";
+        co_return false;
+    }
+    if (probe_res.has_value() && *probe_res != 0) {
+        std::cerr << "Server failed to reject HEARTBEAT frame with non-zero body length\n";
+        co_return false;
+    }
+
     co_return true;
+}
+
+galay::kernel::Task<bool> verify_graceful_close_sends_close_notify(std::string cert_path,
+                                                                   std::string key_path) {
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_Server);
+    if (!srv_ctx.is_valid() ||
+        !srv_ctx.load_certificate(cert_path).has_value() ||
+        !srv_ctx.load_private_key(key_path).has_value()) {
+        co_return false;
+    }
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    auto listener_res = galay::async::AsyncTcpSocket::create(galay::kernel::IPType::IPV4);
+    if (!listener_res.has_value()) {
+        co_return false;
+    }
+    auto listener = std::move(*listener_res);
+    if (!listener.option().handle_reuse_addr().has_value() ||
+        !listener.option().handle_non_block().has_value() ||
+        !listener.bind(galay::kernel::Host(galay::kernel::IPType::IPV4, "127.0.0.1", 0)).has_value() ||
+        !listener.listen(8).has_value()) {
+        auto cl = co_await listener.close();
+        co_return cl.has_value() && false;
+    }
+    auto bound = listener.local_addr();
+    if (!bound.has_value()) {
+        auto cl = co_await listener.close();
+        co_return cl.has_value() && false;
+    }
+
+    auto rt = galay::kernel::RuntimeHandle::current();
+    if (!rt.has_value()) {
+        auto cl = co_await listener.close();
+        co_return cl.has_value() && false;
+    }
+
+    std::atomic<bool> peer_done{false};
+    std::atomic<bool> received_close_notify{false};
+    auto peer_task = rt->spawn_io([](galay::async::AsyncTcpSocket accept_sock,
+                                     galay::ssl::SslContext* ctx_ptr,
+                                     std::atomic<bool>* notify_out,
+                                     std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
+        galay::kernel::Host peer_host;
+        auto acc = co_await accept_sock.accept(&peer_host);
+        if (acc.has_value()) {
+            galay::ssl::SslSocket ssl_peer(ctx_ptr, *acc);
+            if (ssl_peer.is_valid() && ssl_peer.option().handle_non_block().has_value()) {
+                if ((co_await ssl_peer.handshake()).has_value()) {
+                    char buf[16]{};
+                    auto r = co_await ssl_peer.recv(buf, sizeof(buf));
+                    if (r.has_value() && *r == 0 &&
+                        (SSL_get_shutdown(ssl_peer.engine()->native()) & SSL_RECEIVED_SHUTDOWN) != 0) {
+                        notify_out->store(true, std::memory_order_release);
+                    }
+                    auto sd = co_await ssl_peer.shutdown();
+                    if (!sd.has_value()) {
+                        notify_out->store(false, std::memory_order_release);
+                    }
+                }
+            }
+            auto peer_cl = co_await ssl_peer.close();
+            if (!peer_cl.has_value()) {
+                notify_out->store(false, std::memory_order_release);
+            }
+        }
+        auto l_cl = co_await accept_sock.close();
+        if (!l_cl.has_value()) {
+            notify_out->store(false, std::memory_order_release);
+        }
+        done_out->store(true, std::memory_order_release);
+        co_return;
+    }(std::move(listener), &srv_ctx, &received_close_notify, &peer_done));
+
+    if (!peer_task.has_value()) {
+        co_return false;
+    }
+
+    galay::rpc::RpcTlsConfig cli_cfg;
+    cli_cfg.enabled = true;
+    cli_cfg.ca_path = cert_path;
+    cli_cfg.verify_peer = true;
+    galay::rpc::RpcTlsClient cli(cli_cfg);
+    auto conn = co_await cli.connect("127.0.0.1", bound->port());
+    if (!conn.has_value() || !conn->has_value()) {
+        co_return false;
+    }
+    auto cl = co_await cli.close();
+    if (!cl.has_value() || !cl->has_value()) {
+        co_return false;
+    }
+    for (int i = 0; i < 200 && !peer_done.load(std::memory_order_acquire); ++i) {
+        co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+    }
+    co_return peer_done.load(std::memory_order_acquire) &&
+              received_close_notify.load(std::memory_order_acquire);
 }
 
 } // namespace
@@ -339,6 +487,17 @@ int main()
         client_rt.stop();
         server.stop();
         std::cerr << "RPC TLS loopback test FAILED\n";
+        return 1;
+    }
+
+    auto close_notify_join = client_rt.spawn_io(
+        verify_graceful_close_sends_close_notify(files.cert_path.string(), files.key_path.string()));
+    assert(close_notify_join.has_value());
+    auto close_notify_ok = close_notify_join->join();
+    if (!close_notify_ok.has_value() || !*close_notify_ok) {
+        client_rt.stop();
+        server.stop();
+        std::cerr << "RpcTlsClient::close() did not deliver TLS close_notify\n";
         return 1;
     }
 

@@ -127,12 +127,14 @@ private:
 template<typename SocketType, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class RpcClientImpl {
 public:
+    using ChannelType = RpcChannelImpl<SocketType, Strategy>;
+
     /**
      * @brief 构造函数
      * @param config 客户端配置
      */
     explicit RpcClientImpl(const RpcClientConfig& config = RpcClientConfig())
-        : m_channel(std::make_unique<RpcChannelImpl<SocketType, Strategy>>(
+        : m_channel(std::make_shared<ChannelType>(
               config.reader_setting,
               config.writer_setting,
               config.ring_buffer_size,
@@ -161,10 +163,16 @@ public:
      */
     Task<std::expected<void, IOError>> connect(const std::string& host, uint16_t port) {
         RPC_LOG_INFO("[client] [connect]", "host={} port={}", host, port);
+        auto lock_res = co_await m_connect_mutex.lock();
+        if (!lock_res.has_value()) {
+            co_return std::unexpected(lock_res.error());
+        }
+        UnlockGuard guard{&m_connect_mutex};
+
         m_host = host;
         m_port = port;
-        m_has_endpoint = true;
-        auto result = co_await connect_with_policy();
+        m_has_endpoint.store(true, std::memory_order_release);
+        auto result = co_await connect_with_policy_locked();
         if (!result.has_value()) {
             co_return std::unexpected(IOError(kConnectFailed, 0));
         }
@@ -372,6 +380,21 @@ public:
     }
 
     /**
+     * @brief 调用远程方法（移动拥有参数，避免二次拷贝）
+     */
+    RpcCallAwaitableImpl<SocketType> call_owned(std::string service,
+                                                std::string method,
+                                                std::vector<char> payload,
+                                                RpcCallOptions options = {}) {
+        return call_with_mode_owned(std::move(service),
+                                    std::move(method),
+                                    RpcCallMode::UNARY,
+                                    true,
+                                    std::move(payload),
+                                    std::move(options));
+    }
+
+    /**
      * @brief 发送一次HEARTBEAT并等待pong
      * @return 协程任务，完成后返回 RpcHeartbeatResult 结果
      */
@@ -381,7 +404,12 @@ public:
                 RpcErrorCode::kInvalidRequest,
                 "Cannot send unary heartbeat on RpcClient after stream creation")));
         }
-        auto hb_res = co_await m_channel->send_heartbeat();
+        auto channel = load_channel();
+        if (!channel || !m_connected.load(std::memory_order_acquire)) {
+            co_return RpcHeartbeatResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
+        }
+        auto hb_res = co_await channel->send_heartbeat();
         if (!hb_res.has_value()) {
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC heartbeat")));
@@ -415,7 +443,8 @@ public:
     std::expected<RpcStreamImpl<SocketType, Strategy>, RpcError> create_stream(uint32_t stream_id,
                                                                                const std::string& service = {},
                                                                                const std::string& method = {}) {
-        if (!m_channel || !m_connected.load(std::memory_order_acquire) || !m_channel->ready()) {
+        auto channel = load_channel();
+        if (!channel || !m_connected.load(std::memory_order_acquire) || !channel->ready()) {
             RPC_LOG_WARN("[client] [stream] [not-connected]",
                          "stream_id={} service={} method={}",
                          stream_id,
@@ -424,13 +453,13 @@ public:
             return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
                                             "Client is not connected"));
         }
-        if (m_channel->loops_started()) {
+        if (channel->loops_started()) {
             return std::unexpected(RpcError(
                 RpcErrorCode::kInvalidRequest,
                 "Cannot create stream on RpcClient after unary channel loops have started"));
         }
         m_stream_created.store(true, std::memory_order_release);
-        return RpcStreamImpl<SocketType, Strategy>(m_channel->socket(), m_channel->ring_buffer(), stream_id, service, method);
+        return RpcStreamImpl<SocketType, Strategy>(channel->socket(), channel->ring_buffer(), stream_id, service, method);
     }
 
     /**
@@ -438,12 +467,19 @@ public:
      * @return 协程任务，完成后返回 std::expected<void, IOError> 结果
      */
     Task<std::expected<void, IOError>> close() {
+        auto lock_res = co_await m_connect_mutex.lock();
+        if (!lock_res.has_value()) {
+            co_return std::unexpected(lock_res.error());
+        }
+        UnlockGuard guard{&m_connect_mutex};
+
         m_connected.store(false, std::memory_order_release);
         m_stream_created.store(false, std::memory_order_release);
-        if (!m_channel) {
+        auto channel = load_channel();
+        if (!channel) {
             co_return std::expected<void, IOError>{};
         }
-        auto result = co_await m_channel->close();
+        auto result = co_await channel->close();
         if (!result.has_value()) {
             co_return std::unexpected(IOError(kDisconnectError, 0));
         }
@@ -455,7 +491,7 @@ public:
      * @return 绑定当前连接的读取器
      */
     RpcReaderImpl<SocketType, Strategy> get_reader() {
-        return m_channel->get_reader();
+        return load_channel()->get_reader();
     }
 
     /**
@@ -463,20 +499,20 @@ public:
      * @return 绑定当前连接的写入器
      */
     RpcWriterImpl<SocketType> get_writer() {
-        return m_channel->get_writer();
+        return load_channel()->get_writer();
     }
 
     /**
      * @brief 获取底层socket
      * @return SocketType& 引用
      */
-    SocketType& socket() { return m_channel->socket(); }
+    SocketType& socket() { return load_channel()->socket(); }
 
     /**
      * @brief 获取RingBuffer
      * @return RingBuffer<Strategy, std::dynamic_extent>& 引用
      */
-    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_channel->ring_buffer(); }
+    RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return load_channel()->ring_buffer(); }
 
     /**
      * @brief 获取读取配置
@@ -488,10 +524,58 @@ public:
      * @brief 当前是否处于已连接且底层通道就绪状态
      */
     bool is_connected() const noexcept {
-        return m_connected.load(std::memory_order_acquire) && m_channel && m_channel->ready();
+        if (!m_connected.load(std::memory_order_acquire)) {
+            return false;
+        }
+        auto channel = load_channel();
+        return channel != nullptr && channel->ready() && !channel->is_closed();
     }
 
 private:
+    struct UnlockGuard {
+        AsyncMutex* mutex;
+        ~UnlockGuard() {
+            if (mutex != nullptr) {
+                mutex->unlock();
+            }
+        }
+    };
+
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    struct ChannelSpinGuard {
+        std::atomic_flag& flag;
+        explicit ChannelSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
+        }
+        ~ChannelSpinGuard() { flag.clear(std::memory_order_release); }
+        ChannelSpinGuard(const ChannelSpinGuard&) = delete;
+        ChannelSpinGuard& operator=(const ChannelSpinGuard&) = delete;
+    };
+
+    std::shared_ptr<ChannelType> load_channel() const noexcept {
+        ChannelSpinGuard lock(m_channel_lock);
+        return m_channel;
+    }
+
+    void store_channel(std::shared_ptr<ChannelType> channel) noexcept {
+        ChannelSpinGuard lock(m_channel_lock);
+        m_channel = std::move(channel);
+    }
+
+    std::shared_ptr<ChannelType> exchange_channel(std::shared_ptr<ChannelType> channel) noexcept {
+        ChannelSpinGuard lock(m_channel_lock);
+        return std::exchange(m_channel, std::move(channel));
+    }
+
     static std::vector<char> copy_payload(const char* payload, size_t payload_len) {
         if (payload == nullptr || payload_len == 0) {
             return {};
@@ -522,22 +606,27 @@ private:
                 RpcErrorCode::kInvalidRequest,
                 "Cannot perform unary RPC call on RpcClient after stream creation")));
         }
-        auto call_result = co_await m_channel->call_with_mode_owned(std::move(service),
-                                                                    std::move(method),
-                                                                    mode,
-                                                                    end_of_stream,
-                                                                    std::move(payload),
-                                                                    std::move(options));
+        auto channel = load_channel();
+        if (!channel) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
+        }
+        auto call_result = co_await channel->call_with_mode_owned(std::move(service),
+                                                                  std::move(method),
+                                                                  mode,
+                                                                  end_of_stream,
+                                                                  std::move(payload),
+                                                                  std::move(options));
         if (!call_result.has_value()) {
             co_return RpcCallResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC call")));
         }
-        mark_disconnected_if_connection_error(call_result.value());
+        mark_disconnected_if_connection_error(call_result.value(), channel);
         co_return std::move(call_result.value());
     }
 
-    std::unique_ptr<RpcChannelImpl<SocketType, Strategy>> make_channel() const {
-        return std::make_unique<RpcChannelImpl<SocketType, Strategy>>(
+    std::shared_ptr<ChannelType> make_channel() const {
+        return std::make_shared<ChannelType>(
             m_config.reader_setting,
             m_config.writer_setting,
             m_config.ring_buffer_size,
@@ -545,19 +634,19 @@ private:
             m_config.tcp_no_delay);
     }
 
-    Task<std::expected<void, IOError>> connect_with_policy() {
+    Task<std::expected<void, IOError>> connect_with_policy_locked() {
         std::expected<void, IOError> last_error = {};
         const size_t attempts = m_reconnect_policy.max_attempts == 0 ? 1 : m_reconnect_policy.max_attempts;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            if (m_channel) {
-                auto close_result = co_await m_channel->close();
+            m_connected.store(false, std::memory_order_release);
+            if (auto old_channel = exchange_channel(nullptr); old_channel != nullptr) {
+                auto close_result = co_await old_channel->close();
                 // kClosed 表示旧通道已被之前的 close() 释放，重连可直接继续
                 if (!close_result.has_value() ||
                     (!close_result.value().has_value() &&
                      close_result.value().error().code() != kClosed)) {
                     co_return std::unexpected(IOError(kDisconnectError, 0));
                 }
-                m_channel.reset();
             }
             m_stream_created.store(false, std::memory_order_release);
             auto channel = make_channel();
@@ -573,7 +662,7 @@ private:
 
             auto result = std::move(task_result.value());
             if (result.has_value()) {
-                m_channel = std::move(channel);
+                store_channel(std::move(channel));
                 m_stream_created.store(false, std::memory_order_release);
                 m_connected.store(true, std::memory_order_release);
                 co_return std::move(result);
@@ -592,53 +681,51 @@ private:
         if (m_connected.load(std::memory_order_acquire)) {
             co_return std::expected<void, IOError>{};
         }
-        if (!m_has_endpoint || m_reconnect_policy.max_attempts <= 1) {
+        if (!m_has_endpoint.load(std::memory_order_acquire) || m_reconnect_policy.max_attempts <= 1) {
             co_return std::unexpected(IOError(kConnectFailed, 0));
         }
         auto lock_res = co_await m_connect_mutex.lock();
         if (!lock_res.has_value()) {
             co_return std::unexpected(lock_res.error());
         }
-        struct UnlockGuard {
-            AsyncMutex* mutex;
-            ~UnlockGuard() {
-                if (mutex != nullptr) {
-                    mutex->unlock();
-                }
-            }
-        } guard{&m_connect_mutex};
+        UnlockGuard guard{&m_connect_mutex};
 
         if (m_connected.load(std::memory_order_acquire)) {
             co_return std::expected<void, IOError>{};
         }
-        if (!m_has_endpoint || m_reconnect_policy.max_attempts <= 1) {
+        if (!m_has_endpoint.load(std::memory_order_acquire) || m_reconnect_policy.max_attempts <= 1) {
             co_return std::unexpected(IOError(kConnectFailed, 0));
         }
-        auto result = co_await connect_with_policy();
+        auto result = co_await connect_with_policy_locked();
         if (!result.has_value()) {
             co_return std::unexpected(IOError(kConnectFailed, 0));
         }
         co_return std::move(result.value());
     }
 
-    void mark_disconnected_if_connection_error(const RpcCallResult& result) {
+    void mark_disconnected_if_connection_error(const RpcCallResult& result,
+                                               const std::shared_ptr<ChannelType>& used_channel) {
         if (result.has_value()) {
             return;
         }
         const auto code = result.error().code();
         if (code == RpcErrorCode::kConnectionClosed || code == RpcErrorCode::kUnavailable) {
-            m_connected.store(false, std::memory_order_release);
+            ChannelSpinGuard lock(m_channel_lock);
+            if (m_channel == used_channel) {
+                m_connected.store(false, std::memory_order_release);
+            }
         }
     }
 
-    std::unique_ptr<RpcChannelImpl<SocketType, Strategy>> m_channel;  ///< 一元RPC连接通道
+    mutable std::atomic_flag m_channel_lock = ATOMIC_FLAG_INIT;  ///< m_channel 快照读写自旋保护
+    std::shared_ptr<ChannelType> m_channel;       ///< 一元RPC连接通道
     RpcClientConfig m_config;                     ///< 客户端配置
-    AsyncMutex m_connect_mutex;                   ///< 串行化自动重连避免并发替换通道
+    AsyncMutex m_connect_mutex;                   ///< 串行化连接/关闭/自动重连避免并发替换通道
     std::atomic<uint32_t> m_stream_id;            ///< 自增流ID
     RpcReconnectPolicy m_reconnect_policy;        ///< opt-in重连策略
     std::string m_host;                            ///< 最近一次连接地址
     uint16_t m_port = 0;                           ///< 最近一次连接端口
-    bool m_has_endpoint = false;                   ///< 是否已有可重连端点
+    std::atomic<bool> m_has_endpoint{false};       ///< 是否已有可重连端点
     std::atomic<bool> m_connected{false};          ///< 最近一次连接是否成功
     std::atomic<bool> m_stream_created{false};     ///< 当前连接是否已创建流会话
 };

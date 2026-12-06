@@ -27,10 +27,18 @@ public:
         : RpcService("ManagedService")
     {
         register_method("echo", &ManagedService::echo);
+        register_method("slow_echo", &ManagedService::slow_echo);
     }
 
     Task<void> echo(RpcContext& ctx)
     {
+        ctx.set_payload(ctx.request().payload_view());
+        co_return;
+    }
+
+    Task<void> slow_echo(RpcContext& ctx)
+    {
+        co_await sleep(std::chrono::milliseconds(30));
         ctx.set_payload(ctx.request().payload_view());
         co_return;
     }
@@ -335,6 +343,215 @@ std::expected<void, std::string> run_multi_scheduler_managed_checks(uint16_t por
     return {};
 }
 
+Task<bool> run_pool_shutdown_race_checks()
+{
+    RpcConnectionPoolConfig cfg;
+    cfg.max_connections_per_endpoint = 1;
+    cfg.max_in_flight_per_connection = 1;
+    cfg.max_waiters_per_endpoint = 4;
+    RpcConnectionPool pool(cfg);
+    const RpcEndpoint ep{"127.0.0.1", 19091};
+
+    auto first_task = co_await pool.acquire(ep);
+    if (!first_task.has_value() || !first_task->has_value()) {
+        co_return false;
+    }
+    auto first_lease = std::move(**first_task);
+
+    auto rt = RuntimeHandle::current();
+    if (!rt.has_value()) {
+        auto rel = pool.release(std::move(first_lease));
+        co_return rel.has_value() && false;
+    }
+
+    std::atomic<bool> waiter_done{false};
+    std::atomic<bool> waiter_rejected{false};
+    auto spawned = rt->spawn_io([](RpcConnectionPool* pool_ptr,
+                                   RpcEndpoint endpoint,
+                                   std::atomic<bool>* done_ptr,
+                                   std::atomic<bool>* rejected_ptr) -> Task<void> {
+        auto res = co_await pool_ptr->acquire(endpoint);
+        if (res.has_value() && !res->has_value() &&
+            res->error().code() == RpcErrorCode::kConnectionClosed) {
+            rejected_ptr->store(true, std::memory_order_release);
+        }
+        done_ptr->store(true, std::memory_order_release);
+        co_return;
+    }(&pool, ep, &waiter_done, &waiter_rejected));
+    if (!spawned.has_value()) {
+        auto rel = pool.release(std::move(first_lease));
+        co_return rel.has_value() && false;
+    }
+
+    while (pool.waiter_count(ep) == 0 && !waiter_done.load(std::memory_order_acquire)) {
+        co_await sleep(std::chrono::milliseconds(1));
+    }
+
+    // Release hands the lease to the queued waiter, then shutdown runs before the waiter resumes:
+    // acquire() must re-check m_shutdown, reclaim the lease, and return kConnectionClosed.
+    auto rel_res = pool.release(std::move(first_lease));
+    auto sd_res = pool.shutdown();
+    if (!rel_res.has_value() || !sd_res.has_value()) {
+        co_return false;
+    }
+
+    while (!waiter_done.load(std::memory_order_acquire)) {
+        co_await sleep(std::chrono::milliseconds(1));
+    }
+    co_return waiter_rejected.load(std::memory_order_acquire) &&
+              pool.in_use_count(ep) == 0 &&
+              pool.total_tracked_connections(ep) == 0;
+}
+
+std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks()
+{
+    const auto port_res = loopback_port();
+    if (!port_res.has_value()) {
+        return std::unexpected("failed to allocate stale-pool port: " + port_res.error());
+    }
+    const uint16_t port = *port_res;
+
+    ManagedService service;
+    auto server1 = std::make_unique<RpcServer>(RpcServerBuilder()
+        .host("127.0.0.1")
+        .port(port)
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build_config());
+    if (!server1->register_service(service).has_value() || !server1->start().has_value()) {
+        return std::unexpected("failed to start initial server for stale-pool check");
+    }
+
+    {
+        Runtime single_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!single_rt.start().has_value()) {
+            server1->stop();
+            return std::unexpected("failed to start single-io runtime for pool shutdown check");
+        }
+        auto pool_race_ok = single_rt.block_on_io(run_pool_shutdown_race_checks());
+        single_rt.stop();
+        if (!pool_race_ok.has_value() || !*pool_race_ok) {
+            server1->stop();
+            return std::unexpected("RpcConnectionPool post-shutdown lease check failed");
+        }
+    }
+
+    Runtime rt = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+    if (!rt.start().has_value()) {
+        server1->stop();
+        return std::unexpected("failed to start runtime for stale-pool check");
+    }
+
+    RpcStaticDiscovery discovery;
+    discovery.set("ManagedService", {RpcEndpoint{"127.0.0.1", port}});
+
+    RpcManagedClientConfig cfg;
+    cfg.pool.max_connections_per_endpoint = 4;
+    cfg.pool.max_in_flight_per_connection = 1;
+    cfg.pool.max_waiters_per_endpoint = 16;
+    RpcManagedClient client(discovery, cfg);
+
+    // Warm up 4 distinct pooled connections concurrently.
+    std::atomic<int> warm_done{0};
+    std::atomic<int> warm_ok{0};
+    for (int i = 0; i < 4; ++i) {
+        auto sp = rt.spawn_io([](RpcManagedClient* client_ptr,
+                                 int idx,
+                                 std::atomic<int>* ok_ptr,
+                                 std::atomic<int>* done_ptr) -> Task<void> {
+            const std::string msg = "warm-" + std::to_string(idx);
+            auto r = co_await client_ptr->call("ManagedService", "slow_echo", msg);
+            if (payload_equals(r, msg)) {
+                ok_ptr->fetch_add(1, std::memory_order_relaxed);
+            }
+            done_ptr->fetch_add(1, std::memory_order_acq_rel);
+            co_return;
+        }(&client, i, &warm_ok, &warm_done));
+        if (!sp.has_value()) {
+            auto sd = client.shutdown();
+            rt.stop();
+            server1->stop();
+            return std::unexpected(sd.has_value() ? "failed to spawn warm-up call"
+                                                  : "failed to spawn warm-up call and shutdown");
+        }
+    }
+    for (int i = 0; i < 300 && warm_done.load(std::memory_order_acquire) < 4; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    if (warm_ok.load(std::memory_order_acquire) != 4 || client.pooled_client_count() < 3) {
+        auto sd = client.shutdown();
+        rt.stop();
+        server1->stop();
+        return std::unexpected(sd.has_value() ? "failed to populate >= 3 pooled connections"
+                                              : "failed to populate >= 3 pooled connections and shutdown");
+    }
+
+    // Restart server so all >= 3 idle pooled connections become stale simultaneously.
+    server1->stop();
+    server1.reset();
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+
+    auto server2 = std::make_unique<RpcServer>(RpcServerBuilder()
+        .host("127.0.0.1")
+        .port(port)
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build_config());
+    if (!server2->register_service(service).has_value() || !server2->start().has_value()) {
+        auto sd = client.shutdown();
+        rt.stop();
+        return std::unexpected(sd.has_value() ? "failed to restart server for stale-pool check"
+                                              : "failed to restart server and shutdown");
+    }
+
+    auto recovered_ok = rt.block_on_io([](RpcManagedClient* client_ptr, uint16_t srv_port) -> Task<bool> {
+        auto res = co_await client_ptr->call("ManagedService", "echo", "after-restart");
+        if (!payload_equals(res, "after-restart")) {
+            co_return false;
+        }
+        // Also verify RpcClient send_heartbeat() after failed connect never null-derefs m_channel.
+        RpcClient disconnected_client;
+        auto bad_conn = co_await disconnected_client.connect("127.0.0.1", 1);
+        if (!bad_conn.has_value()) {
+            co_return false;
+        }
+        auto hb = co_await disconnected_client.send_heartbeat();
+        if (!hb.has_value() || hb->has_value() ||
+            hb->error().code() != RpcErrorCode::kConnectionClosed) {
+            co_return false;
+        }
+        // Verify cross-scheduler channel close + concurrent close/call safety on RpcClient.
+        RpcClient shared_client;
+        auto good_conn = co_await shared_client.connect("127.0.0.1", srv_port);
+        if (!good_conn.has_value() || !good_conn->has_value()) {
+            co_return false;
+        }
+        auto call_res = co_await shared_client.call("ManagedService", "echo", "ok");
+        if (!payload_equals(call_res, "ok")) {
+            auto cl = co_await shared_client.close();
+            co_return cl.has_value() && false;
+        }
+        auto cl = co_await shared_client.close();
+        co_return cl.has_value() && cl->has_value();
+    }(&client, port));
+
+    auto closed = rt.block_on_io([](RpcManagedClient* client_ptr) -> Task<bool> {
+        auto r = co_await client_ptr->close_async();
+        co_return r.has_value() && r->has_value();
+    }(&client));
+
+    rt.stop();
+    server2->stop();
+
+    if (!recovered_ok.has_value() || !*recovered_ok) {
+        return std::unexpected("managed client failed to evict >= 3 stale pooled connections cleanly");
+    }
+    if (!closed.has_value() || !*closed) {
+        return std::unexpected("managed client close_async failed after stale eviction");
+    }
+    return {};
+}
+
 } // namespace
 
 int main()
@@ -402,6 +619,12 @@ int main()
     }
     if (!multi_sched_result.has_value()) {
         std::cerr << multi_sched_result.error() << "\n";
+        return 1;
+    }
+
+    const auto stale_evict_result = run_stale_pool_eviction_and_client_race_checks();
+    if (!stale_evict_result.has_value()) {
+        std::cerr << stale_evict_result.error() << "\n";
         return 1;
     }
 

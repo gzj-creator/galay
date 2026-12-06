@@ -845,6 +845,16 @@ public:
                 shutdown_error.emplace(kDisconnectError, errno);
             }
         }
+        // Serialize with any in-flight ensure_loops_started() so close() cannot
+        // observe m_active_loops == 0 while m_loops_drained_waiter and loop tasks
+        // are mid-publication. ensure_loops_started() checks m_shutdown_requested
+        // under this lock, and writer_loop/reader_loop never acquire it.
+        auto lock_res = co_await m_loops_start_mutex.lock();
+        if (!lock_res.has_value()) {
+            co_return std::unexpected(lock_res.error());
+        }
+        m_loops_start_mutex.unlock();
+
         // The reader owns awaitables that reference the socket's IOController.
         // Drain both background loops before destroying that controller; closing
         // the socket first lets a pending timeout resume into freed state.
@@ -854,7 +864,25 @@ public:
         }
         std::expected<void, IOError> close_result = {};
         if (m_socket) {
-            close_result = co_await m_socket->close();
+            Scheduler* owner = m_io_scheduler.load(std::memory_order_acquire);
+            Scheduler* current_sched = co_await detail::CurrentSchedulerAwaitable{};
+            if (current_sched == nullptr) {
+                current_sched = galay::kernel::detail::current_scheduler();
+            }
+            bool closed_on_owner = false;
+            if (owner != nullptr && owner != current_sched) {
+                auto waiter = std::make_shared<AsyncWaiter<OwnerCloseSignal>>();
+                if (schedule_task(owner, close_socket_on_owner(m_socket.get(), OwnerCloseGuard(waiter)))) {
+                    auto wait_res = co_await waiter->wait();
+                    if (wait_res.has_value() && wait_res->executed && wait_res->close_result.has_value()) {
+                        close_result = std::move(*wait_res->close_result);
+                        closed_on_owner = true;
+                    }
+                }
+            }
+            if (!closed_on_owner) {
+                close_result = co_await m_socket->close();
+            }
         }
         if (close_result && shutdown_error) {
             co_return std::unexpected(*shutdown_error);
@@ -894,6 +922,12 @@ public:
         return m_loops_started.load(std::memory_order_acquire) ||
                m_loops_ready.load(std::memory_order_acquire);
     }
+    /// @brief 通道是否已请求关闭或因对端关闭退出
+    bool is_closed() const noexcept {
+        return m_shutdown_requested.load(std::memory_order_acquire) ||
+               m_writer_closed.load(std::memory_order_acquire) ||
+               m_peer_closed.load(std::memory_order_acquire);
+    }
 
 private:
     struct OutboundCall {
@@ -912,6 +946,53 @@ private:
 
     static size_t estimate_request_bytes(const RpcRequest& request) {
         return RPC_HEADER_SIZE + request.serialized_body_size();
+    }
+
+    struct OwnerCloseSignal {
+        std::optional<std::expected<void, IOError>> close_result;
+        bool executed = false;
+    };
+
+    class OwnerCloseGuard {
+    public:
+        explicit OwnerCloseGuard(std::shared_ptr<AsyncWaiter<OwnerCloseSignal>> waiter) noexcept
+            : m_waiter(std::move(waiter))
+        {
+        }
+
+        OwnerCloseGuard(const OwnerCloseGuard&) = delete;
+        OwnerCloseGuard& operator=(const OwnerCloseGuard&) = delete;
+
+        OwnerCloseGuard(OwnerCloseGuard&& other) noexcept
+            : m_waiter(std::move(other.m_waiter))
+            , m_signal(std::move(other.m_signal))
+        {
+        }
+
+        OwnerCloseGuard& operator=(OwnerCloseGuard&&) = delete;
+
+        ~OwnerCloseGuard() {
+            if (m_waiter != nullptr) {
+                if (!m_waiter->notify(std::move(m_signal))) {
+                    RPC_LOG_DEBUG("[channel] [close] [owner-waiter-already-done]", "state={}", 1);
+                }
+            }
+        }
+
+        void complete(std::expected<void, IOError> result) noexcept {
+            m_signal.executed = true;
+            m_signal.close_result = std::move(result);
+        }
+
+    private:
+        std::shared_ptr<AsyncWaiter<OwnerCloseSignal>> m_waiter;
+        OwnerCloseSignal m_signal{};
+    };
+
+    static Task<void> close_socket_on_owner(SocketType* socket, OwnerCloseGuard guard) {
+        auto res = co_await socket->close();
+        guard.complete(std::move(res));
+        co_return;
     }
 
     Task<bool> ensure_loops_started(Scheduler* fallback_scheduler) {

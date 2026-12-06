@@ -209,7 +209,25 @@ public:
             co_return RpcPoolAcquireResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, wait_result.error().message())));
         }
-        co_return std::move(wait_result.value());
+        auto acquired = std::move(wait_result.value());
+        if (acquired.has_value()) {
+            bool is_shutdown = false;
+            {
+                SpinGuard lock(m_lock);
+                is_shutdown = m_shutdown;
+            }
+            if (is_shutdown) {
+                auto release_res = release(std::move(*acquired));
+                if (!release_res.has_value()) {
+                    RPC_LOG_DEBUG("[pool] [acquire] [post-shutdown-release-failed]",
+                                  "error={}",
+                                  release_res.error().message());
+                }
+                co_return RpcPoolAcquireResult(std::unexpected(
+                    RpcError(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down")));
+            }
+        }
+        co_return std::move(acquired);
     }
 
     /**
@@ -238,45 +256,27 @@ public:
                                                 "RPC pooled endpoint is unknown"));
             }
 
-            if (bucket->in_use > 0) {
-                --bucket->in_use;
-            }
-
-            if (m_shutdown) {
-                bucket->connections.clear();
-                bucket->total = 0;
-                return {};
-            }
-
-            for (auto it = bucket->connections.begin(); it != bucket->connections.end(); ++it) {
-                if (it->id != conn_id) {
-                    continue;
-                }
-                if (it->in_flight > 0) {
-                    --it->in_flight;
-                }
-                if (is_broken && !it->broken) {
-                    it->broken = true;
-                    if (bucket->total > 0) {
-                        --bucket->total;
-                    }
-                }
-                if (it->broken && it->in_flight == 0) {
-                    bucket->connections.erase(it);
-                }
-                break;
-            }
-
+            return_lease_locked(*bucket, conn_id, is_broken);
             collect_wake_waiters_locked(*bucket, to_wake);
         }
 
-        for (auto& [waiter, lease] : to_wake) {
-            const RpcEndpoint ep = lease.endpoint();
-            if (!waiter->waiter.notify(RpcPoolAcquireResult(std::move(lease)))) {
-                RPC_LOG_DEBUG("[pool] [wake] [waiter-already-done]",
-                              "host={} port={}",
-                              ep.host,
-                              ep.port);
+        while (!to_wake.empty()) {
+            auto batch = std::move(to_wake);
+            to_wake.clear();
+            for (auto& [waiter, lease] : batch) {
+                const RpcEndpoint ep = lease.endpoint();
+                const uint64_t lease_id = lease.id();
+                if (!waiter->waiter.notify(RpcPoolAcquireResult(std::move(lease)))) {
+                    RPC_LOG_DEBUG("[pool] [wake] [waiter-already-done]",
+                                  "host={} port={}",
+                                  ep.host,
+                                  ep.port);
+                    SpinGuard lock(m_lock);
+                    if (auto* bucket = find_bucket_mutable(ep); bucket != nullptr) {
+                        return_lease_locked(*bucket, lease_id, false);
+                        collect_wake_waiters_locked(*bucket, to_wake);
+                    }
+                }
             }
         }
         return {};
@@ -364,10 +364,20 @@ public:
     }
 
 private:
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
     struct SpinGuard {
         std::atomic_flag& flag;
         explicit SpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {}
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
         }
         ~SpinGuard() { flag.clear(std::memory_order_release); }
         SpinGuard(const SpinGuard&) = delete;
@@ -503,6 +513,35 @@ private:
         }
         return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                         "RPC connection pool is exhausted"));
+    }
+
+    void return_lease_locked(EndpointBucket& bucket, uint64_t conn_id, bool is_broken) {
+        if (bucket.in_use > 0) {
+            --bucket.in_use;
+        }
+        if (m_shutdown) {
+            bucket.connections.clear();
+            bucket.total = 0;
+            return;
+        }
+        for (auto it = bucket.connections.begin(); it != bucket.connections.end(); ++it) {
+            if (it->id != conn_id) {
+                continue;
+            }
+            if (it->in_flight > 0) {
+                --it->in_flight;
+            }
+            if (is_broken && !it->broken) {
+                it->broken = true;
+                if (bucket.total > 0) {
+                    --bucket.total;
+                }
+            }
+            if (it->broken && it->in_flight == 0) {
+                bucket.connections.erase(it);
+            }
+            break;
+        }
     }
 
     void collect_wake_waiters_locked(

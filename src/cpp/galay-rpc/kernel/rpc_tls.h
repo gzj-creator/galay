@@ -111,6 +111,14 @@ inline auto unwrap_task(TaskRes&& res, const char* msg = "TLS task failed")
     return *std::forward<TaskRes>(res);
 }
 
+inline void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
 inline void shutdown_raw_fd(int fd, const char* stage) noexcept {
     if (fd < 0) {
         return;
@@ -195,6 +203,7 @@ read_rpc_frame(Stream& stream,
     if (!header.deserialize(header_buf) ||
         (header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0 ||
         header.m_body_length > RPC_MAX_BODY_SIZE ||
+        (header.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT) && header.m_body_length != 0) ||
         (expected_type.has_value()
              ? header.m_type != static_cast<uint8_t>(*expected_type)
              : (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST) &&
@@ -330,17 +339,31 @@ public:
         if (!ctx_res) {
             co_return std::unexpected(ctx_res.error());
         }
-        mark_disconnected_and_abort();
+        const bool aborted_inflight = mark_disconnected_and_abort_if_busy();
         if (auto lock_err = tls_detail::unwrap_task(co_await acquire_io_lock()); !lock_err) {
             co_return std::unexpected(lock_err.error());
         }
         UnlockGuard guard{&m_io_mutex};
 
         m_connected.store(false, std::memory_order_release);
-        m_raw_fd.store(-1, std::memory_order_release);
         if (m_socket) {
-            co_await tls_detail::close_ssl_socket_logged(*m_socket, "reconnect-cleanup", true);
+            if (!aborted_inflight && m_socket->is_handshake_completed()) {
+                IoActiveGuard io_guard = enter_raw_fd_io(m_socket->handle().fd);
+                if (auto sd_res = co_await m_socket->shutdown(); !sd_res) {
+                    RPC_LOG_DEBUG("[tls] [reconnect-cleanup] [shutdown-skip]",
+                                  "reason={}",
+                                  sd_res.error().message());
+                }
+            }
+            clear_raw_fd();
+            if (auto cl_res = co_await m_socket->close(); !cl_res) {
+                RPC_LOG_DEBUG("[tls] [reconnect-cleanup] [close-fail]",
+                              "reason={}",
+                              cl_res.error().message());
+            }
             m_socket.reset();
+        } else {
+            clear_raw_fd();
         }
         m_ssl_ctx.emplace(std::move(*ctx_res));
 
@@ -352,7 +375,7 @@ public:
         const std::string& sni = m_tls_config.sni_hostname.empty() ? host : m_tls_config.sni_hostname;
         std::optional<RpcError> err = configure_client_socket(*sock, sni);
         if (!err.has_value()) {
-            m_raw_fd.store(sock->handle().fd, std::memory_order_release);
+            IoActiveGuard connect_io_guard = enter_raw_fd_io(sock->handle().fd);
             if (auto conn_res = co_await sock->connect(Host(IPType::IPV4, host, port)); !conn_res) {
                 err.emplace(RpcError::from(conn_res.error(), RpcErrorCode::kUnavailable));
             } else if (auto hs_res = co_await sock->handshake(); !hs_res) {
@@ -360,14 +383,17 @@ public:
             }
         }
         if (err.has_value()) {
-            m_raw_fd.store(-1, std::memory_order_release);
+            clear_raw_fd();
             co_await tls_detail::close_ssl_socket_logged(*sock, "client-connect", false);
             co_return std::unexpected(std::move(*err));
         }
 
-        m_raw_fd.store(sock->handle().fd, std::memory_order_release);
         m_socket = std::move(sock);
-        m_connected.store(true, std::memory_order_release);
+        {
+            RawFdSpinGuard fd_lock(m_fd_lock);
+            m_raw_fd = m_socket->handle().fd;
+            m_connected.store(true, std::memory_order_release);
+        }
         co_return std::expected<void, RpcError>{};
     }
 
@@ -384,6 +410,10 @@ public:
         UnlockGuard guard{&m_io_mutex};
         if (auto post = check_call_preconditions(cancel_token, deadline, "TLS RPC client closed"); !post) {
             co_return std::unexpected(post.error());
+        }
+        auto io_guard = try_enter_connected_io();
+        if (!io_guard.has_value()) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client closed"));
         }
 
         const uint32_t req_id = m_next_request_id.fetch_add(1, std::memory_order_relaxed);
@@ -459,7 +489,8 @@ public:
             co_return std::unexpected(lock_err.error());
         }
         UnlockGuard guard{&m_io_mutex};
-        if (!is_connected()) {
+        auto io_guard = try_enter_connected_io();
+        if (!io_guard.has_value()) {
             co_return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed, "TLS RPC client closed"));
         }
 
@@ -481,19 +512,23 @@ public:
     }
 
     Task<std::expected<void, RpcError>> close() {
-        mark_disconnected_and_abort();
+        const bool aborted_inflight = mark_disconnected_and_abort_if_busy();
         if (auto lock_err = tls_detail::unwrap_task(co_await acquire_io_lock()); !lock_err) {
             co_return std::unexpected(lock_err.error());
         }
         UnlockGuard guard{&m_io_mutex};
         m_connected.store(false, std::memory_order_release);
-        m_raw_fd.store(-1, std::memory_order_release);
         if (!m_socket) {
+            clear_raw_fd();
             co_return std::expected<void, RpcError>{};
         }
-        if (auto sd_res = co_await m_socket->shutdown(); !sd_res) {
-            RPC_LOG_DEBUG("[tls] [client-close] [shutdown-skip]", "reason={}", sd_res.error().message());
+        if (!aborted_inflight && m_socket->is_handshake_completed()) {
+            IoActiveGuard io_guard = enter_raw_fd_io(m_socket->handle().fd);
+            if (auto sd_res = co_await m_socket->shutdown(); !sd_res) {
+                RPC_LOG_DEBUG("[tls] [client-close] [shutdown-skip]", "reason={}", sd_res.error().message());
+            }
         }
+        clear_raw_fd();
         auto close_res = co_await m_socket->close();
         m_socket.reset();
         co_return close_res ? std::expected<void, RpcError>{}
@@ -514,6 +549,62 @@ private:
             }
         }
     };
+
+    struct RawFdSpinGuard {
+        std::atomic_flag& flag;
+        explicit RawFdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                tls_detail::spin_pause();
+            }
+        }
+        ~RawFdSpinGuard() { flag.clear(std::memory_order_release); }
+        RawFdSpinGuard(const RawFdSpinGuard&) = delete;
+        RawFdSpinGuard& operator=(const RawFdSpinGuard&) = delete;
+    };
+
+    class IoActiveGuard {
+    public:
+        IoActiveGuard() noexcept = default;
+        explicit IoActiveGuard(RpcTlsClient* client) noexcept : m_client(client) {}
+        IoActiveGuard(const IoActiveGuard&) = delete;
+        IoActiveGuard& operator=(const IoActiveGuard&) = delete;
+        IoActiveGuard(IoActiveGuard&& other) noexcept
+            : m_client(std::exchange(other.m_client, nullptr)) {}
+        IoActiveGuard& operator=(IoActiveGuard&&) = delete;
+        ~IoActiveGuard() { release(); }
+
+        void release() noexcept {
+            if (auto* client = std::exchange(m_client, nullptr); client != nullptr) {
+                RawFdSpinGuard lock(client->m_fd_lock);
+                client->m_io_active = false;
+            }
+        }
+
+    private:
+        RpcTlsClient* m_client = nullptr;
+    };
+
+    IoActiveGuard enter_raw_fd_io(int fd) noexcept {
+        RawFdSpinGuard lock(m_fd_lock);
+        m_raw_fd = fd;
+        m_io_active = true;
+        return IoActiveGuard(this);
+    }
+
+    std::optional<IoActiveGuard> try_enter_connected_io() noexcept {
+        RawFdSpinGuard lock(m_fd_lock);
+        if (!m_connected.load(std::memory_order_acquire) || m_socket == nullptr) {
+            return std::nullopt;
+        }
+        m_io_active = true;
+        return IoActiveGuard(this);
+    }
+
+    void clear_raw_fd() noexcept {
+        RawFdSpinGuard lock(m_fd_lock);
+        m_raw_fd = -1;
+        m_io_active = false;
+    }
 
     std::optional<RpcError> configure_client_socket(galay::ssl::SslSocket& sock, const std::string& sni) const {
         if (auto r = sock.option().handle_non_block(); !r) {
@@ -570,8 +661,19 @@ private:
     }
 
     void mark_disconnected_and_abort() noexcept {
+        RawFdSpinGuard lock(m_fd_lock);
         m_connected.store(false, std::memory_order_release);
-        tls_detail::shutdown_raw_fd(m_raw_fd.load(std::memory_order_acquire), "client-abort");
+        tls_detail::shutdown_raw_fd(m_raw_fd, "client-abort");
+    }
+
+    bool mark_disconnected_and_abort_if_busy() noexcept {
+        RawFdSpinGuard lock(m_fd_lock);
+        m_connected.store(false, std::memory_order_release);
+        if (m_io_active && m_raw_fd >= 0) {
+            tls_detail::shutdown_raw_fd(m_raw_fd, "client-abort");
+            return true;
+        }
+        return false;
     }
 
     RpcTlsConfig m_tls_config;
@@ -579,8 +681,10 @@ private:
     std::optional<galay::ssl::SslContext> m_ssl_ctx; // 先于 m_socket 声明，确保 m_socket 先析构
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
     AsyncMutex m_io_mutex;
+    mutable std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;
+    int m_raw_fd = -1;
+    bool m_io_active = false;
     std::atomic<uint32_t> m_next_request_id{1};
-    std::atomic<int> m_raw_fd{-1};
     std::atomic<bool> m_connected{false};
 };
 
@@ -671,17 +775,34 @@ public:
         }
 
         auto* scheduler = m_runtime.get_next_io_scheduler();
+        m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
         if (scheduler == nullptr || !schedule_task(scheduler, accept_loop(std::move(listener)))) {
-            m_running.store(false, std::memory_order_release);
-            shutdown_tracked_fds();
+            m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                FdSpinGuard lock(m_fd_lock);
+                m_running.store(false, std::memory_order_release);
+                shutdown_tracked_fds_locked();
+            }
             return fail_start(RpcError(RpcErrorCode::kInternalError, "Failed to schedule TLS accept loop"));
         }
         return {};
     }
 
     void stop() {
-        if (m_running.exchange(false, std::memory_order_acq_rel)) {
-            shutdown_tracked_fds();
+        bool should_stop = false;
+        {
+            FdSpinGuard lock(m_fd_lock);
+            should_stop = m_running.exchange(false, std::memory_order_acq_rel);
+            if (should_stop) {
+                shutdown_tracked_fds_locked();
+            }
+        }
+        if (should_stop) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (m_active_tasks.load(std::memory_order_acquire) > 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             m_runtime.stop();
         }
     }
@@ -698,9 +819,13 @@ private:
     struct FdSpinGuard {
         std::atomic_flag& flag;
         explicit FdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {}
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                tls_detail::spin_pause();
+            }
         }
         ~FdSpinGuard() { flag.clear(std::memory_order_release); }
+        FdSpinGuard(const FdSpinGuard&) = delete;
+        FdSpinGuard& operator=(const FdSpinGuard&) = delete;
     };
 
     class ClientFdGuard {
@@ -767,15 +892,20 @@ private:
                                   : std::unexpected(RpcErrorCode::kMethodNotFound);
     }
 
-    void shutdown_tracked_fds() noexcept {
-        FdSpinGuard lock(m_fd_lock);
+    void shutdown_tracked_fds_locked() noexcept {
         tls_detail::shutdown_raw_fd(std::exchange(m_listener_fd, -1), "server-listener");
-        for (int fd : m_client_fds) {
-            tls_detail::shutdown_raw_fd(fd, "server-client");
+        for (int& fd : m_client_fds) {
+            tls_detail::shutdown_raw_fd(std::exchange(fd, -1), "server-client");
         }
     }
 
+    struct ActiveTaskGuard {
+        std::atomic<size_t>& counter;
+        ~ActiveTaskGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
     Task<void> accept_loop(AsyncTcpSocket listener) {
+        ActiveTaskGuard task_guard{m_active_tasks};
         while (m_running.load(std::memory_order_acquire)) {
             Host client_host;
             auto acc = co_await listener.accept(&client_host);
@@ -788,7 +918,9 @@ private:
                 break;
             }
             auto* scheduler = m_runtime.get_next_io_scheduler();
+            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
             if (scheduler == nullptr || !schedule_task(scheduler, handle_tls_connection(*acc))) {
+                m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
                 AsyncTcpSocket fallback(*acc);
                 co_await tls_detail::close_tcp_socket_logged(fallback, "accept-schedule-fail");
             }
@@ -798,6 +930,7 @@ private:
     }
 
     Task<void> handle_tls_connection(GHandle accepted_handle) {
+        ActiveTaskGuard task_guard{m_active_tasks};
         galay::ssl::SslSocket sock(&*m_ssl_ctx, accepted_handle);
         if (!sock.is_valid()) {
             AsyncTcpSocket fallback(accepted_handle);
@@ -869,13 +1002,23 @@ private:
                             break;
                         }
                     }
+                    if (handshaked && m_running.load(std::memory_order_acquire)) {
+                        if (auto sd_res = co_await sock.shutdown(); !sd_res) {
+                            RPC_LOG_DEBUG("[tls] [shutdown] [skip]",
+                                          "stage=server-conn-exit reason={}",
+                                          sd_res.error().message());
+                        }
+                    }
                 }
                 fd_guard.release();
             }
         }
 
-        co_await tls_detail::close_ssl_socket_logged(
-            sock, "server-conn-exit", handshaked && m_running.load(std::memory_order_acquire));
+        if (auto cl_res = co_await sock.close(); !cl_res) {
+            RPC_LOG_DEBUG("[tls] [close] [fail]",
+                          "stage=server-conn-exit reason={}",
+                          cl_res.error().message());
+        }
         co_return;
     }
 
@@ -888,6 +1031,7 @@ private:
     int m_listener_fd = -1;
     std::vector<int> m_client_fds;
     std::atomic<bool> m_running{false};
+    std::atomic<size_t> m_active_tasks{0};
     uint16_t m_bound_port = 0;
 };
 

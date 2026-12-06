@@ -306,8 +306,10 @@ public:
                 }
                 for (size_t i = 0; i < io_count; ++i) {
                     auto* scheduler = m_runtime.get_io_scheduler(i);
+                    m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
                     if (scheduler == nullptr ||
                         !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler))) {
+                        m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
                         RpcError error(RpcErrorCode::kInternalError,
                                        "Failed to schedule accept loop");
                         RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
@@ -315,6 +317,11 @@ public:
                             FdSpinGuard lock(m_fd_lock);
                             m_running.store(false, std::memory_order_release);
                             shutdown_tracked_fds_locked();
+                        }
+                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+                        while (m_active_tasks.load(std::memory_order_acquire) > 0 &&
+                               std::chrono::steady_clock::now() < deadline) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
                         }
                         m_runtime.stop();
                         return std::unexpected(std::move(error));
@@ -346,7 +353,10 @@ public:
             m_running.store(true, std::memory_order_release);
         }
         auto* scheduler = m_runtime.get_next_io_scheduler();
-        if (!schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
+        m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
+        if (scheduler == nullptr ||
+            !schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
+            m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
             RpcError error(RpcErrorCode::kInternalError,
                            "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
@@ -376,6 +386,11 @@ public:
         }
         if (should_stop) {
             RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+            while (m_active_tasks.load(std::memory_order_acquire) > 0 &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
             m_runtime.stop();
         }
     }
@@ -416,10 +431,20 @@ private:
     static constexpr uint64_t kFnvOffset = 1469598103934665603ull;
     static constexpr uint64_t kFnvPrime = 1099511628211ull;
 
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
     struct FdSpinGuard {
         std::atomic_flag& flag;
         explicit FdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {}
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
         }
         ~FdSpinGuard() { flag.clear(std::memory_order_release); }
         FdSpinGuard(const FdSpinGuard&) = delete;
@@ -713,7 +738,13 @@ private:
      * @param listener 监听 socket
      * @return 执行该操作的协程任务，完成后无结果值
      */
+    struct ActiveTaskGuard {
+        std::atomic<size_t>& counter;
+        ~ActiveTaskGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+    };
+
     Task<void> accept_loop(AsyncTcpSocket listener, Scheduler* pinned_scheduler) {
+        ActiveTaskGuard task_guard{m_active_tasks};
         while (m_running.load(std::memory_order_acquire)) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
@@ -741,7 +772,10 @@ private:
             auto* scheduler = pinned_scheduler != nullptr
                 ? pinned_scheduler
                 : m_runtime.get_next_io_scheduler();
-            if (!schedule_task(scheduler, handle_connection(accept_result.value(), scheduler))) {
+            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
+            if (scheduler == nullptr ||
+                !schedule_task(scheduler, handle_connection(accept_result.value(), scheduler))) {
+                m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
                 record_last_error(RpcErrorCode::kInternalError);
                 RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
                 GHandle accepted = accept_result.value();
@@ -916,6 +950,7 @@ private:
      * @return 执行该操作的协程任务，完成后无结果值
      */
     Task<void> handle_connection(GHandle handle, Scheduler* scheduler = nullptr) {
+        ActiveTaskGuard task_guard{m_active_tasks};
         if (scheduler == nullptr) {
             scheduler = galay::kernel::detail::current_scheduler();
         }
@@ -1141,7 +1176,10 @@ private:
                     slot->request.request_id(), slot->request.call_mode(), true, RpcErrorCode::kOk);
 
                 RpcMethodHandler* handler = nullptr;
-                auto intercept_result = m_config.interceptor(slot->request);
+                std::expected<void, RpcError> intercept_result{};
+                if (m_config.interceptor) {
+                    intercept_result = m_config.interceptor(slot->request);
+                }
                 if (!intercept_result.has_value()) {
                     slot->response.error_code(intercept_result.error().code());
                 } else {
@@ -1331,6 +1369,7 @@ private:
     std::vector<int> m_client_fds;     ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最后一次错误码（跨调度器无锁原子快照）
     std::atomic<bool> m_running{false}; ///< 运行标志
+    std::atomic<size_t> m_active_tasks{0}; ///< 活跃服务端协程数
 };
 
 inline RpcServer RpcServerBuilder::build() const { return RpcServer(m_config); }

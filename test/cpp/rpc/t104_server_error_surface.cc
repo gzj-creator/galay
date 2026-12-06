@@ -5,6 +5,7 @@
 
 #include "result_writer.h"
 
+#include <galay/cpp/galay-rpc/kernel/rpc_client.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/streamsvc.h>
 
@@ -315,6 +316,148 @@ void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
             close_rc == 0);
 }
 
+void test_stream_server_stop_wakes_idle_connections(test::TestResultWriter& writer)
+{
+    auto port_res = allocate_ephemeral_port();
+    if (!port_res.has_value()) {
+        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
+        return;
+    }
+    const uint16_t port = *port_res;
+
+    RpcStreamServer server = RpcStreamServerBuilder()
+                                 .host("127.0.0.1")
+                                 .port(port)
+                                 .io_scheduler_count(1)
+                                 .parallel_scheduler_count(0)
+                                 .build();
+    EmptyService svc("stream-idle-stop");
+    auto reg = server.register_service(svc);
+    auto started = server.start();
+    if (!reg.has_value() || !started.has_value()) {
+        server.stop();
+        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
+        return;
+    }
+
+    const int client_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (client_fd < 0) {
+        server.stop();
+        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
+        return;
+    }
+
+    timeval io_timeout{};
+    io_timeout.tv_sec = 2;
+    io_timeout.tv_usec = 0;
+    const bool sockopt_ok =
+        (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)) == 0) &&
+        (::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)) == 0);
+
+    sockaddr_in peer{};
+    peer.sin_family = AF_INET;
+    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    peer.sin_port = htons(port);
+    const bool connected = sockopt_ok &&
+        (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
+
+    // Send a non-STREAM_INIT frame so RpcStreamServer replies STREAM_CANCEL and re-enters idle get_message().
+    char bad_frame[RPC_HEADER_SIZE]{};
+    RpcHeader hdr;
+    hdr.m_type = static_cast<uint8_t>(RpcMessageType::STREAM_DATA);
+    hdr.m_request_id = 11;
+    hdr.m_body_length = 0;
+    hdr.serialize(bad_frame);
+
+    char cancel_reply[RPC_HEADER_SIZE]{};
+    RpcHeader reply_hdr;
+    const bool active_ok = connected &&
+        send_all_bytes(client_fd, bad_frame, sizeof(bad_frame)) &&
+        recv_all_bytes(client_fd, cancel_reply, sizeof(cancel_reply)) &&
+        reply_hdr.deserialize(cancel_reply) &&
+        reply_hdr.m_type == static_cast<uint8_t>(RpcMessageType::STREAM_CANCEL);
+
+    const auto stop_begin = std::chrono::steady_clock::now();
+    server.stop();
+    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+
+    char eof_probe = 0;
+    const ssize_t eof_rc = active_ok ? ::recv(client_fd, &eof_probe, 1, 0) : -1;
+    const int close_rc = ::close(client_fd);
+
+    writer.write_test_case(
+        "RpcStreamServer stop wakes and closes idle client connections",
+        active_ok &&
+            !server.is_running() &&
+            stop_elapsed < std::chrono::seconds(2) &&
+            eof_rc == 0 &&
+            close_rc == 0);
+}
+
+class SimpleUnaryService final : public RpcService {
+public:
+    SimpleUnaryService()
+        : RpcService("NullInterceptorSvc")
+    {
+        register_method("ping", &SimpleUnaryService::ping);
+    }
+
+    Task<void> ping(RpcContext& ctx)
+    {
+        ctx.set_payload("pong");
+        co_return;
+    }
+};
+
+void test_null_interceptor_request_handling(test::TestResultWriter& writer)
+{
+    auto port_res = allocate_ephemeral_port();
+    if (!port_res.has_value()) {
+        writer.write_test_case("RpcServer with empty interceptor handles unary request", false);
+        return;
+    }
+    const uint16_t port = *port_res;
+
+    RpcServer server = RpcServerBuilder()
+                           .host("127.0.0.1")
+                           .port(port)
+                           .io_scheduler_count(1)
+                           .parallel_scheduler_count(0)
+                           .interceptor({})
+                           .build();
+    SimpleUnaryService svc;
+    if (!server.register_service(svc).has_value() || !server.start().has_value()) {
+        server.stop();
+        writer.write_test_case("RpcServer with empty interceptor handles unary request", false);
+        return;
+    }
+
+    Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    auto call_ok = rt.block_on_io([port]() -> Task<bool> {
+        RpcClient client;
+        auto conn = co_await client.connect("127.0.0.1", port);
+        if (!conn.has_value() || !conn->has_value()) {
+            co_return false;
+        }
+        auto resp = co_await client.call("NullInterceptorSvc", "ping", "");
+        auto cl = co_await client.close();
+        if (!cl.has_value() || !cl->has_value()) {
+            co_return false;
+        }
+        if (!resp.has_value() || !resp->has_value() || !resp->value().has_value()) {
+            co_return false;
+        }
+        const auto& p = resp->value()->payload();
+        co_return resp->value()->is_ok() && std::string(p.begin(), p.end()) == "pong";
+    }());
+    rt.stop();
+    server.stop();
+
+    writer.write_test_case(
+        "RpcServer with empty interceptor handles unary request",
+        call_ok.has_value() && *call_ok);
+}
+
 } // namespace
 
 int main()
@@ -324,6 +467,8 @@ int main()
     test_service_capacity(writer);
     test_bind_failure_propagation(writer);
     test_stop_wakes_idle_connections(writer);
+    test_stream_server_stop_wakes_idle_connections(writer);
+    test_null_interceptor_request_handling(writer);
     writer.write_summary();
     return writer.failed() == 0 ? 0 : 1;
 }

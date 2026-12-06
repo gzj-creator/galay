@@ -221,11 +221,7 @@ public:
                                     const char* payload,
                                     size_t payload_len,
                                     const RpcCallOptions& options = {}) {
-        std::string owned_payload;
-        if (payload != nullptr && payload_len > 0) {
-            owned_payload.assign(payload, payload_len);
-        }
-        return call_owned(service, method, std::move(owned_payload), options);
+        return call_owned(service, method, copy_payload(payload, payload_len), options);
     }
 
     /// @brief 字符串payload一元调用
@@ -238,7 +234,7 @@ public:
                                     const std::string& method,
                                     const std::string& payload,
                                     const RpcCallOptions& options = {}) {
-        return call_owned(service, method, payload, options);
+        return call_owned(service, method, copy_payload(payload.data(), payload.size()), options);
     }
 
     /// @brief 无payload一元调用
@@ -249,7 +245,7 @@ public:
     Task<RpcManagedCallResult> call(const std::string& service,
                                     const std::string& method,
                                     const RpcCallOptions& options) {
-        return call_owned(service, method, std::string{}, options);
+        return call_owned(service, method, std::vector<char>{}, options);
     }
 
     /// @brief 关闭连接池并唤醒等待者；若在运行时上下文中，异步排空并关闭已缓存的复用连接
@@ -345,15 +341,32 @@ public:
     }
 
 private:
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
     struct StateSpinGuard {
         std::atomic_flag& flag;
         explicit StateSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {}
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
         }
         ~StateSpinGuard() { flag.clear(std::memory_order_release); }
         StateSpinGuard(const StateSpinGuard&) = delete;
         StateSpinGuard& operator=(const StateSpinGuard&) = delete;
     };
+
+    static std::vector<char> copy_payload(const char* payload, size_t payload_len) {
+        if (payload == nullptr || payload_len == 0) {
+            return {};
+        }
+        return std::vector<char>(payload, payload + payload_len);
+    }
 
     struct ServiceSnapshot {
         RpcEndpointList endpoints;
@@ -380,7 +393,7 @@ private:
 
     Task<RpcManagedCallResult> call_owned(std::string service,
                                          std::string method,
-                                         std::string payload,
+                                         std::vector<char> payload,
                                          RpcCallOptions options) {
         auto guarded = m_governance.try_acquire();
         if (!guarded.has_value()) {
@@ -397,8 +410,11 @@ private:
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kDeadlineExceeded, "RPC retry deadline exceeded")));
             }
-            const char* payload_data = payload.empty() ? nullptr : payload.data();
-            auto once_task_result = co_await call_once(service, method, payload_data, payload.size(), options);
+            auto once_task_result = co_await call_once_owned(
+                std::move(service),
+                std::move(method),
+                std::move(payload),
+                std::move(options));
             if (!once_task_result.has_value()) {
                 m_governance.on_failure();
                 m_governance.release();
@@ -413,8 +429,7 @@ private:
                               method = std::move(method),
                               payload = std::move(payload),
                               options = std::move(options)]() mutable {
-                const char* payload_data = payload.empty() ? nullptr : payload.data();
-                return call_once(service, method, payload_data, payload.size(), options);
+                return call_once(service, method, payload, options);
             };
             auto retry_task_result = co_await RpcRetryController::run_async<RpcManagedCallResult>(
                 m_config.retry,
@@ -449,11 +464,10 @@ private:
                         primary.to_string() + "; cleanup failed: " + cleanup.to_string());
     }
 
-    Task<RpcManagedCallResult> call_once(const std::string& service,
-                                        const std::string& method,
-                                        const char* payload,
-                                        size_t payload_len,
-                                        const RpcCallOptions& options) {
+    Task<RpcManagedCallResult> call_once_owned(std::string service,
+                                               std::string method,
+                                               std::vector<char> payload,
+                                               RpcCallOptions options) {
         auto count_result = ensure_endpoint_count(service);
         if (!count_result.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(count_result.error()));
@@ -467,7 +481,13 @@ private:
                 co_return RpcManagedCallResult(std::unexpected(selected.error()));
             }
 
-            auto endpoint_task_result = co_await call_endpoint(*selected, service, method, payload, payload_len, options);
+            auto endpoint_task_result = (attempt + 1 == attempts)
+                ? co_await call_endpoint_owned(*selected,
+                                               std::move(service),
+                                               std::move(method),
+                                               std::move(payload),
+                                               std::move(options))
+                : co_await call_endpoint_owned(*selected, service, method, payload, options);
             if (!endpoint_task_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
@@ -482,12 +502,44 @@ private:
         co_return RpcManagedCallResult(std::unexpected(last_error));
     }
 
-    Task<RpcManagedCallResult> call_endpoint(const RpcEndpoint& endpoint,
-                                            const std::string& service,
-                                            const std::string& method,
-                                            const char* payload,
-                                            size_t payload_len,
-                                            const RpcCallOptions& options) {
+    Task<RpcManagedCallResult> call_once(const std::string& service,
+                                         const std::string& method,
+                                         const std::vector<char>& payload,
+                                         const RpcCallOptions& options) {
+        auto count_result = ensure_endpoint_count(service);
+        if (!count_result.has_value()) {
+            co_return RpcManagedCallResult(std::unexpected(count_result.error()));
+        }
+        const size_t attempts = std::max<size_t>(1, count_result.value());
+        RpcError last_error(RpcErrorCode::kUnavailable, "RPC service has no allowed endpoints");
+
+        for (size_t attempt = 0; attempt < attempts; ++attempt) {
+            auto selected = select_endpoint(service);
+            if (!selected.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(selected.error()));
+            }
+
+            auto endpoint_task_result =
+                co_await call_endpoint_owned(*selected, service, method, payload, options);
+            if (!endpoint_task_result.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
+            }
+            auto call_result = std::move(endpoint_task_result.value());
+            if (call_result.has_value() || !is_endpoint_failure(call_result.error())) {
+                co_return std::move(call_result);
+            }
+            last_error = call_result.error();
+        }
+
+        co_return RpcManagedCallResult(std::unexpected(last_error));
+    }
+
+    Task<RpcManagedCallResult> call_endpoint_owned(const RpcEndpoint& endpoint,
+                                                   std::string service,
+                                                   std::string method,
+                                                   std::vector<char> payload,
+                                                   RpcCallOptions options) {
         auto acquired_task = co_await m_pool.acquire(endpoint);
         if (!acquired_task.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(
@@ -506,7 +558,9 @@ private:
 
         std::shared_ptr<ClientEntry> entry;
         bool need_connect = false;
-        for (size_t lease_attempt = 0; lease_attempt < 2 && !entry; ++lease_attempt) {
+        const size_t max_lease_attempts =
+            std::max<size_t>(2, m_config.pool.max_connections_per_endpoint + 1);
+        for (size_t lease_attempt = 0; lease_attempt < max_lease_attempts && !entry; ++lease_attempt) {
             std::shared_ptr<ConnectWaiter> waiter;
             std::shared_ptr<ClientEntry> stale_entry;
             bool claim_stale_close = false;
@@ -588,7 +642,7 @@ private:
             if (!release_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(std::move(release_result.error())));
             }
-            if (lease_attempt + 1 >= 2) {
+            if (lease_attempt + 1 >= max_lease_attempts) {
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kUnavailable, "RPC managed client lease retry exhausted")));
             }
@@ -668,7 +722,11 @@ private:
         }
 
         auto client = entry->client;
-        auto call_result = co_await client->call(service, method, payload, payload_len, options);
+        auto call_result = co_await client->call_owned(
+            std::move(service),
+            std::move(method),
+            std::move(payload),
+            std::move(options));
         const bool broken_call =
             !call_result.has_value() ||
             (!call_result->has_value() &&
