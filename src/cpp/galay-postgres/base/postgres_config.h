@@ -35,6 +35,9 @@ struct PostgresConfig
     std::string ssl_key_path;
     std::string ssl_server_name;
     uint32_t connect_timeout_ms = 5000;
+    uint32_t read_timeout_ms = 30000;
+    uint32_t write_timeout_ms = 30000;
+    size_t max_packet_size = 64ULL * 1024ULL * 1024ULL;
     uint16_t port = 5432;
     PostgresSslMode ssl_mode = PostgresSslMode::kDisable;
     bool tcp_no_delay = true;
@@ -65,6 +68,7 @@ struct AsyncPostgresConfig
     std::chrono::milliseconds send_timeout{-1};
     std::chrono::milliseconds recv_timeout{-1};
     size_t buffer_size = 16384;
+    size_t max_packet_size = 64ULL * 1024ULL * 1024ULL;
     size_t result_row_reserve_hint = 0;
     bool tcp_no_delay = true;
 

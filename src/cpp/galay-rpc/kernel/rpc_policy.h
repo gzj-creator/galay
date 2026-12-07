@@ -179,7 +179,8 @@ public:
                     co_return Result(std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                               "RPC retry deadline exceeded")));
                 }
-                if (delay > std::chrono::milliseconds::zero() && now + delay >= *deadline) {
+                if (delay > std::chrono::milliseconds::zero() &&
+                    detail::saturating_add_time_point(now, delay) >= *deadline) {
                     co_return Result(std::unexpected(RpcError(RpcErrorCode::kDeadlineExceeded,
                                                               "RPC retry deadline exceeded")));
                 }
@@ -255,26 +256,41 @@ public:
      * @return 成功或RATE_LIMITED/CIRCUIT_OPEN
      */
     std::expected<void, RpcError> try_acquire() {
-        if (m_policy.circuit_breaker.enabled &&
-            m_breaker.state() == utils::CircuitState::Open &&
-            !m_open_observed.exchange(true, std::memory_order_acq_rel)) {
-            return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
-        }
-        if (m_policy.circuit_breaker.enabled && !m_breaker.allow_request()) {
-            return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+        if (m_policy.circuit_breaker.enabled) {
+            const auto current_state = m_breaker.state();
+            if (current_state == utils::CircuitState::Open &&
+                !m_open_observed.exchange(true, std::memory_order_acq_rel)) {
+                return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+            }
+            const size_t max_probes = std::max<size_t>(1, m_policy.circuit_breaker.half_open_max_requests);
+            if (current_state == utils::CircuitState::HalfOpen &&
+                m_half_open_in_flight.load(std::memory_order_acquire) >= max_probes) {
+                return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+            }
         }
 
-        if (!m_policy.rate_limit.enabled) {
-            m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
-            return {};
+        bool rate_permit_acquired = false;
+        if (m_policy.rate_limit.enabled) {
+            rate_permit_acquired = m_policy.rate_limit.refill_per_second > 0.0
+                ? m_bucket.try_acquire()
+                : m_semaphore.try_acquire();
+            if (!rate_permit_acquired) {
+                return std::unexpected(RpcError(RpcErrorCode::kRateLimited, "RPC rate limited"));
+            }
         }
 
-        const bool acquired = m_policy.rate_limit.refill_per_second > 0.0
-            ? m_bucket.try_acquire()
-            : m_semaphore.try_acquire();
-        if (!acquired) {
-            return std::unexpected(RpcError(RpcErrorCode::kRateLimited, "RPC rate limited"));
+        if (m_policy.circuit_breaker.enabled) {
+            if (!m_breaker.allow_request()) {
+                if (rate_permit_acquired && m_policy.rate_limit.refill_per_second <= 0.0) {
+                    m_semaphore.release();
+                }
+                return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+            }
+            if (m_breaker.state() == utils::CircuitState::HalfOpen) {
+                m_half_open_in_flight.fetch_add(1, std::memory_order_acq_rel);
+            }
         }
+
         m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
         return {};
     }
@@ -285,7 +301,10 @@ public:
         if (m_policy.circuit_breaker.enabled) {
             m_breaker.on_success();
             if (m_breaker.state() == utils::CircuitState::Closed) {
+                m_half_open_in_flight.store(0, std::memory_order_release);
                 m_open_observed.store(false, std::memory_order_release);
+            } else {
+                decrement_half_open_in_flight();
             }
         }
     }
@@ -296,7 +315,10 @@ public:
         if (m_policy.circuit_breaker.enabled) {
             m_breaker.on_failure();
             if (m_breaker.state() == utils::CircuitState::Open) {
+                m_half_open_in_flight.store(0, std::memory_order_release);
                 m_open_observed.store(false, std::memory_order_release);
+            } else {
+                decrement_half_open_in_flight();
             }
         }
     }
@@ -332,11 +354,22 @@ private:
         return config;
     }
 
+    void decrement_half_open_in_flight() noexcept {
+        size_t cur = m_half_open_in_flight.load(std::memory_order_relaxed);
+        while (cur > 0) {
+            if (m_half_open_in_flight.compare_exchange_weak(
+                    cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
     RpcGovernancePolicy m_policy;
     utils::CountingSemaphore m_semaphore;
     utils::TokenBucketLimiter m_bucket;
     utils::CircuitBreaker m_breaker;
     std::atomic<size_t> m_acquired_rate_permits{0};
+    std::atomic<size_t> m_half_open_in_flight{0};
     std::atomic<bool> m_open_observed{false};
 };
 

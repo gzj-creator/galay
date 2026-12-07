@@ -34,7 +34,7 @@ constexpr int kImmediateReady = 1;
 uint32_t io_type_to_epoll_events(IOEventType type) {
     uint32_t events = EPOLLET;
     const uint32_t t = static_cast<uint32_t>(type);
-    if (t & (ACCEPT | RECV | READV | RECVFROM | FILEREAD | FILEWATCH)) {
+    if (t & (ACCEPT | RECV | READV | RECVFROM | FILEREAD | FILEWATCH | AIO)) {
         events |= EPOLLIN;
     }
     if (t & (CONNECT | SEND | WRITEV | SENDTO | SENDFILE | FILEWRITE)) {
@@ -601,6 +601,30 @@ void EpollReactor::stop_accepts() {
     }
 }
 
+void EpollReactor::stop_non_accepts() {
+    std::vector<IOController*> controllers;
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
+            continue;
+        }
+        for (auto& entry : *chunk) {
+            if (entry.controller != nullptr) {
+                controllers.push_back(entry.controller);
+            }
+        }
+    }
+
+    std::vector<Waker> wakers;
+    for (auto* controller : controllers) {
+        detail::fail_parked_controller_awaitables(controller, wakers);
+        sync_events(controller);
+    }
+    (void)flush_pending_changes();
+    for (auto& waker : wakers) {
+        waker.wake_up();
+    }
+}
+
 int EpollReactor::add_connect(IOController* controller) {
     auto* awaitable = controller->get_awaitable<ConnectAwaitable>();
     if (awaitable == nullptr) return -1;
@@ -613,7 +637,8 @@ int EpollReactor::add_connect(IOController* controller) {
 int EpollReactor::add_recv(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
     return arm_persistent_read(controller);
@@ -622,7 +647,8 @@ int EpollReactor::add_recv(IOController* controller) {
 int EpollReactor::add_send(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
     return arm_persistent_write(controller);
@@ -631,7 +657,8 @@ int EpollReactor::add_send(IOController* controller) {
 int EpollReactor::add_readv(IOController* controller) {
     auto* awaitable = controller->get_awaitable<ReadvAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
     return arm_persistent_read(controller);
@@ -640,7 +667,8 @@ int EpollReactor::add_readv(IOController* controller) {
 int EpollReactor::add_writev(IOController* controller) {
     auto* awaitable = controller->get_awaitable<WritevAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
     return arm_persistent_write(controller);
@@ -649,10 +677,11 @@ int EpollReactor::add_writev(IOController* controller) {
 int EpollReactor::add_send_file(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendFileAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
-    return apply_events(controller, build_events(controller));
+    return arm_persistent_write(controller);
 }
 
 int EpollReactor::add_close(IOController* controller) {
@@ -702,19 +731,21 @@ int EpollReactor::add_file_write(IOController* controller) {
 int EpollReactor::add_recv_from(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvFromAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
-    return apply_events(controller, build_events(controller));
+    return arm_persistent_read(controller);
 }
 
 int EpollReactor::add_send_to(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendToAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
     }
-    return apply_events(controller, build_events(controller));
+    return arm_persistent_write(controller);
 }
 
 int EpollReactor::add_file_watch(IOController* controller) {
@@ -751,9 +782,10 @@ int EpollReactor::remove(IOController* controller, IOController::Index slot) {
         return 0;
     }
     const uint32_t direction = (slot == IOController::READ) ? EPOLLIN : EPOLLOUT;
-    controller->m_persistent_events &= ~direction;
-    // 超时 awaitable 此时仍在 m_type 中（remove_awaitable 在其后执行），显式清掉该方向位。
-    return apply_events(controller, build_events(controller) & ~direction);
+    // 持久事件（m_persistent_events）跨超时继续保留，避免超时后重复 epoll_ctl；
+    // 非持久单次事件（如 CONNECT/FILEWATCH/AIO）则清除该方向位。
+    const uint32_t preserved = controller->m_persistent_events & direction;
+    return apply_events(controller, (build_events(controller) & ~direction) | preserved);
 }
 
 int EpollReactor::process_sequence(IOEventType type, IOController* controller) {
@@ -806,7 +838,7 @@ void EpollReactor::poll(const timespec& timeout, WakeCoordinator& wake_coordinat
             continue;
         }
 
-        if (ev.events & EPOLLERR) {
+        if (ev.events & (EPOLLERR | EPOLLHUP)) {
             ev.events |= (EPOLLIN | EPOLLOUT);
         }
 
@@ -875,18 +907,22 @@ void EpollReactor::process_event(struct epoll_event& ev) {
         } else if (t & RECVFROM) {
             complete_one_shot(controller->get_awaitable<RecvFromAwaitable>(), RECVFROM);
         } else if (t & FILEREAD) {
+            complete_one_shot(controller->get_awaitable<FileReadAwaitable>(), FILEREAD);
+        } else if (t & AIO) {
             auto* aio_awaitable =
-                static_cast<galay::async::AioCommitAwaitable*>(controller->m_awaitable[IOController::READ]);
+                static_cast<galay::async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
             if (aio_awaitable) {
                 bool should_wake = false;
                 uint64_t completed = 0;
                 const ssize_t n = read(controller->m_handle.fd, &completed, sizeof(completed));
                 if (n == static_cast<ssize_t>(sizeof(completed)) && completed > 0) {
                     const size_t expected_events = aio_awaitable->m_pending_count;
-                    aio_awaitable->m_results.reserve(expected_events);
+                    if (aio_awaitable->m_results.size() != expected_events) {
+                        aio_awaitable->m_results.assign(expected_events, 0);
+                    }
 
-                    while (aio_awaitable->m_results.size() < expected_events) {
-                        const size_t remaining = expected_events - aio_awaitable->m_results.size();
+                    while (aio_awaitable->m_completed_count < expected_events) {
+                        const size_t remaining = expected_events - aio_awaitable->m_completed_count;
                         std::vector<struct io_event> events(remaining);
                         timespec timeout{0, 0};
                         const int num_events = io_getevents(aio_awaitable->m_aio_ctx,
@@ -904,11 +940,16 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                             break;
                         }
                         for (int i = 0; i < num_events; ++i) {
-                            aio_awaitable->m_results.push_back(events[static_cast<size_t>(i)].res);
+                            const auto& io_ev = events[static_cast<size_t>(i)];
+                            const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_ev.data));
+                            if (idx < expected_events) {
+                                aio_awaitable->m_results[idx] = static_cast<ssize_t>(io_ev.res);
+                            }
+                            ++aio_awaitable->m_completed_count;
                         }
                     }
 
-                    if (aio_awaitable->m_results.size() == expected_events) {
+                    if (!should_wake && aio_awaitable->m_completed_count >= expected_events) {
                         aio_awaitable->m_result = std::move(aio_awaitable->m_results);
                         should_wake = true;
                     }
@@ -922,10 +963,12 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                 if (!should_wake) {
                     return;
                 }
-                controller->remove_awaitable(FILEREAD);
+                aio_awaitable->m_registered = false;
+                Waker aio_waker = std::move(aio_awaitable->m_waker);
+                controller->remove_awaitable(AIO);
                 sync_events(controller);
                 flush_after_completion();
-                aio_awaitable->m_waker.wake_up();
+                aio_waker.wake_up();
                 return;
             }
         } else if (t & FILEWATCH) {

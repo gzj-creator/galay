@@ -9,26 +9,16 @@ struct ClientRunState {
     std::atomic<bool> done{false};
 };
 
-static void finish_client_run(int code, int& exitCode, ClientRunState* state) {
-    exitCode = code;
+static void finish_client_run(int code, int& exit_code, ClientRunState* state) {
+    exit_code = code;
     state->done.store(true, std::memory_order_release);
 }
 
-/**
- * @brief 简单的HTTP服务器示例
- *
- * 创建一个HTTP MCP服务器，提供基本的工具和资源
- * @return 无返回值
- */
 void run_http_server() {
-    // 创建服务器（监听 0.0.0.0:8080）
-    McpHttpServer server("0.0.0.0", 8080);
+    v2::McpHttpServer server("0.0.0.0", 8080);
+    server.set_server_info("example-http-server", "2.0.0");
 
-    // 设置服务器信息
-    server.set_server_info("example-http-server", "1.0.0");
-
-    // 添加一个简单的计算器工具
-    auto calcSchema = json::SchemaBuilder()
+    auto calc_schema = json::SchemaBuilder()
         .add_enum("operation", "运算类型", {"add", "subtract", "multiply", "divide"}, true)
         .add_number("a", "第一个操作数", true)
         .add_number("b", "第二个操作数", true)
@@ -36,59 +26,23 @@ void run_http_server() {
     server.add_tool(
         "calculate",
         "执行基本的数学计算",
-        calcSchema,
+        calc_schema,
         [](const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
             if (!args.is_object()) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Invalid arguments"
-                ));
+                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
                 co_return;
             }
-
             auto op = args.at("operation").as_string();
-            if (!op) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Missing required parameters"
-                ));
+            auto a_num = args.at("a").as_double();
+            auto b_num = args.at("b").as_double();
+            if (!op || !a_num || !b_num) {
+                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid or missing parameters"));
                 co_return;
             }
-
-            auto aVal = args.at("a");
-            auto bVal = args.at("b");
-            if (!aVal.valid() || !bVal.valid()) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Missing required parameters"
-                ));
-                co_return;
-            }
-
-            auto aNum = aVal.as_double();
-            auto bNum = bVal.as_double();
-            if (!aNum) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Invalid parameter 'a'"
-                ));
-                co_return;
-            }
-
-            if (!bNum) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Invalid parameter 'b'"
-                ));
-                co_return;
-            }
-
-            double a = *aNum;
-            double b = *bNum;
-            std::string operation(*op);
-
+            const double a = *a_num;
+            const double b = *b_num;
+            const std::string operation(*op);
             double answer = 0.0;
-
             if (operation == "add") {
                 answer = a + b;
             } else if (operation == "subtract") {
@@ -96,278 +50,196 @@ void run_http_server() {
             } else if (operation == "multiply") {
                 answer = a * b;
             } else if (operation == "divide") {
-                if (b == 0) {
-                    result = std::unexpected(McpError(
-                        McpErrorCode::kInvalidParams,
-                        "Division by zero"
-                    ));
+                if (b == 0.0) {
+                    result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Division by zero"));
                     co_return;
                 }
                 answer = a / b;
             } else {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Invalid operation"
-                ));
+                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid operation"));
                 co_return;
             }
 
-            std::string resultJson;
-            auto resWriter = json::stream::StreamWriter{[&resultJson](std::string_view chunk) -> json::result<void> { resultJson.append(chunk); return {}; }};
+            std::string result_json;
+            auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
+                result_json.append(chunk);
+                return {};
+            }};
             // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-            (void)resWriter.start_object();
-            (void)resWriter.key("result");
-            (void)resWriter.number(answer);
-            (void)resWriter.key("operation");
-            (void)resWriter.string(operation);
-            (void)resWriter.end_object();
-            if (!resWriter.finish()) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInternalError,
-                    "Failed to encode result"
-                ));
+            (void)res_writer.start_object();
+            (void)res_writer.key("result");
+            (void)res_writer.number(answer);
+            (void)res_writer.key("operation");
+            (void)res_writer.string(operation);
+            (void)res_writer.end_object();
+            if (!res_writer.finish()) {
+                result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
                 co_return;
             }
-            result = std::move(resultJson);
+            result = std::move(result_json);
             co_return;
         }
     );
 
-    // 添加一个时间资源
     server.add_resource(
         "example://time",
         "current-time",
         "获取当前时间",
         "text/plain",
-        [](const std::string& uri, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
+        [](const std::string&, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
             auto now = std::chrono::system_clock::now();
-            auto time_t = std::chrono::system_clock::to_time_t(now);
-            result = std::ctime(&time_t);
+            auto now_time_t = std::chrono::system_clock::to_time_t(now);
+            result = std::ctime(&now_time_t);
             co_return;
         }
     );
 
-    // 添加一个提示
-    auto promptArgs = PromptArgumentBuilder()
-        .add_argument("language", "编程语言", true)
-        .build();
+    std::vector<v2::PromptArgument> prompt_args{
+        v2::PromptArgument{.name = "language", .description = "编程语言", .required = true}
+    };
     server.add_prompt(
         "code_review",
         "生成代码审查提示",
-        promptArgs,
-        [](const std::string& name, const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
+        std::move(prompt_args),
+        [](const std::string&, const json::Json& args, std::expected<std::string, McpError>& result) -> galay::kernel::Task<void> {
             if (!args.is_object()) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Invalid arguments"
-                ));
+                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Invalid arguments"));
                 co_return;
             }
-
             auto lang = args.at("language").as_string();
             if (!lang) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInvalidParams,
-                    "Missing 'language' parameter"
-                ));
+                result = std::unexpected(McpError(McpErrorCode::kInvalidParams, "Missing 'language' parameter"));
                 co_return;
             }
-
-            std::string resultJson;
-            auto resWriter = json::stream::StreamWriter{[&resultJson](std::string_view chunk) -> json::result<void> { resultJson.append(chunk); return {}; }};
+            std::string result_json;
+            auto res_writer = json::stream::StreamWriter{[&result_json](std::string_view chunk) -> json::result<void> {
+                result_json.append(chunk);
+                return {};
+            }};
             // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-            (void)resWriter.start_object();
-            (void)resWriter.key("description");
-            (void)resWriter.string("Code review prompt for " + std::string(*lang));
-            (void)resWriter.key("messages");
-            (void)resWriter.start_array();
-            (void)resWriter.start_object();
-            (void)resWriter.key("role");
-            (void)resWriter.string("user");
-            (void)resWriter.key("content");
-            (void)resWriter.string("Please review this " + std::string(*lang) + " code for best practices and potential issues.");
-            (void)resWriter.end_object();
-            (void)resWriter.end_array();
-            (void)resWriter.end_object();
-            if (!resWriter.finish()) {
-                result = std::unexpected(McpError(
-                    McpErrorCode::kInternalError,
-                    "Failed to encode result"
-                ));
+            (void)res_writer.start_object();
+            (void)res_writer.key("description");
+            (void)res_writer.string("Code review prompt for " + std::string(*lang));
+            (void)res_writer.key("messages");
+            (void)res_writer.start_array();
+            (void)res_writer.start_object();
+            (void)res_writer.key("role");
+            (void)res_writer.string("user");
+            (void)res_writer.key("content");
+            (void)res_writer.start_object();
+            (void)res_writer.key("type");
+            (void)res_writer.string("text");
+            (void)res_writer.key("text");
+            (void)res_writer.string("Please review this " + std::string(*lang) + " code for best practices and potential issues.");
+            (void)res_writer.end_object();
+            (void)res_writer.end_object();
+            (void)res_writer.end_array();
+            (void)res_writer.end_object();
+            if (!res_writer.finish()) {
+                result = std::unexpected(McpError(McpErrorCode::kInternalError, "Failed to encode result"));
                 co_return;
             }
-            result = std::move(resultJson);
+            result = std::move(result_json);
             co_return;
         }
     );
 
-    // 启动服务器
     std::cout << "HTTP MCP Server starting on http://0.0.0.0:8080/mcp" << std::endl;
-    std::cout << "Press Ctrl+C to stop" << std::endl;
     server.start();
 }
 
-// 客户端测试协程
-galay::kernel::Task<void> run_client_test(McpClient& client,
-                        const std::string& url,
-                        int& exitCode,
-                        ClientRunState* state) {
-    // 连接到服务器
+galay::kernel::Task<void> run_client_test(v2::McpHttpClient& client,
+                                          const std::string& url,
+                                          int& exit_code,
+                                          ClientRunState* state) {
     std::cout << "Connecting to " << url << "..." << std::endl;
-    auto connectResult = co_await client.connect();
-    if (!connectResult) {
-        std::cerr << "Failed to connect: " << connectResult.error().message() << std::endl;
-        finish_client_run(1, exitCode, state);
+    auto connect_task = client.connect();
+    if (!connect_task) {
+        std::cerr << "Failed to create connect task: " << connect_task.error().message() << std::endl;
+        finish_client_run(1, exit_code, state);
+        co_return;
+    }
+    auto connected = co_await std::move(*connect_task);
+    if (!connected || !*connected) {
+        std::cerr << "Failed to connect" << std::endl;
+        finish_client_run(1, exit_code, state);
         co_return;
     }
 
-    // 初始化
-    std::cout << "Initializing..." << std::endl;
-    std::expected<void, McpError> initResult;
-    co_await client.initialize("example-http-client", "1.0.0", initResult);
-    if (!initResult) {
-        std::cerr << "Failed to initialize: " << initResult.error().message() << std::endl;
-        finish_client_run(1, exitCode, state);
+    std::expected<v2::DiscoverResult, McpError> discover_res;
+    auto d_status = co_await client.discover(discover_res);
+    if (!d_status || !discover_res) {
+        std::cerr << "Failed to discover server" << std::endl;
+        finish_client_run(1, exit_code, state);
         co_return;
     }
+    if (discover_res->serverInfo) {
+        std::cout << "Connected to: " << discover_res->serverInfo->name << std::endl;
+    }
 
-    std::cout << "Connected to: " << client.get_server_info().name << std::endl;
-
-    // 列出工具
-    std::cout << "\n=== Available Tools ===" << std::endl;
-    std::expected<std::vector<Tool>, McpError> toolsResult;
-    co_await client.list_tools(toolsResult);
-    if (toolsResult) {
-        for (const auto& tool : toolsResult.value()) {
-            std::cout << "  - " << tool.name << ": " << tool.description << std::endl;
+    std::expected<std::vector<v2::Tool>, McpError> tools_res;
+    (void)co_await client.list_tools(tools_res);
+    if (tools_res) {
+        for (const auto& tool : tools_res.value()) {
+            std::cout << "  - " << tool.name << ": " << tool.description.value_or("") << std::endl;
         }
     }
 
-    // 调用计算器工具
-    std::cout << "\n=== Calling Calculator Tool ===" << std::endl;
-    std::string calcArgs;
-    auto calcArgsWriter = json::stream::StreamWriter{[&calcArgs](std::string_view chunk) -> json::result<void> { calcArgs.append(chunk); return {}; }};
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)calcArgsWriter.start_object();
-    (void)calcArgsWriter.key("operation");
-    (void)calcArgsWriter.string("multiply");
-    (void)calcArgsWriter.key("a");
-    (void)calcArgsWriter.number(static_cast<int64_t>(12));
-    (void)calcArgsWriter.key("b");
-    (void)calcArgsWriter.number(static_cast<int64_t>(8));
-    (void)calcArgsWriter.end_object();
-    if (!calcArgsWriter.finish()) {
-        std::cerr << "Failed to encode calculator arguments" << std::endl;
-        finish_client_run(1, exitCode, state);
-        co_return;
-    }
-    std::expected<std::string, McpError> calcResult;
-    co_await client.call_tool("calculate", calcArgs, calcResult);
-    if (calcResult) {
-        auto docExp = json::parse(calcResult.value());
-        if (docExp) {
-            const json::Json& root = docExp.value();
-            if (root.is_object()) {
-                auto resultVal = root.at("result");
-                if (resultVal.valid()) {
-                    auto resultNum = resultVal.as_double();
-                    if (resultNum) {
-                        std::cout << "12 * 8 = " << *resultNum << std::endl;
-                    } else {
-                        std::cout << "Result: " << calcResult.value() << std::endl;
-                    }
-                }
-            }
-        } else {
-            std::cout << "Result: " << calcResult.value() << std::endl;
-        }
+    std::expected<std::string, McpError> calc_res;
+    (void)co_await client.call_tool("calculate", R"({"operation":"multiply","a":12,"b":8})", calc_res);
+    if (calc_res) {
+        std::cout << "Result: " << calc_res.value() << std::endl;
     }
 
-    // 列出资源
-    std::cout << "\n=== Available Resources ===" << std::endl;
-    std::expected<std::vector<Resource>, McpError> resourcesResult;
-    co_await client.list_resources(resourcesResult);
-    if (resourcesResult) {
-        for (const auto& resource : resourcesResult.value()) {
+    std::expected<std::vector<v2::Resource>, McpError> resources_res;
+    (void)co_await client.list_resources(resources_res);
+    if (resources_res) {
+        for (const auto& resource : resources_res.value()) {
             std::cout << "  - " << resource.uri << ": " << resource.name << std::endl;
         }
     }
 
-    // 读取时间资源
-    std::cout << "\n=== Reading Time Resource ===" << std::endl;
-    std::expected<std::string, McpError> timeResult;
-    co_await client.read_resource("example://time", timeResult);
-    if (timeResult) {
-        std::cout << "Current time: " << timeResult.value();
+    std::expected<std::string, McpError> time_res;
+    (void)co_await client.read_resource("example://time", time_res);
+    if (time_res) {
+        std::cout << "Current time: " << time_res.value();
     }
 
-    // 列出提示
-    std::cout << "\n=== Available Prompts ===" << std::endl;
-    std::expected<std::vector<Prompt>, McpError> promptsResult;
-    co_await client.list_prompts(promptsResult);
-    if (promptsResult) {
-        for (const auto& prompt : promptsResult.value()) {
-            std::cout << "  - " << prompt.name << ": " << prompt.description << std::endl;
+    std::expected<std::vector<v2::Prompt>, McpError> prompts_res;
+    (void)co_await client.list_prompts(prompts_res);
+    if (prompts_res) {
+        for (const auto& prompt : prompts_res.value()) {
+            std::cout << "  - " << prompt.name << ": " << prompt.description.value_or("") << std::endl;
         }
     }
 
-    // 获取提示
-    std::cout << "\n=== Getting Code Review Prompt ===" << std::endl;
-    std::string promptArgs;
-    auto promptArgsWriter = json::stream::StreamWriter{[&promptArgs](std::string_view chunk) -> json::result<void> { promptArgs.append(chunk); return {}; }};
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)promptArgsWriter.start_object();
-    (void)promptArgsWriter.key("language");
-    (void)promptArgsWriter.string("C++");
-    (void)promptArgsWriter.end_object();
-    if (!promptArgsWriter.finish()) {
-        std::cerr << "Failed to encode prompt arguments" << std::endl;
-        finish_client_run(1, exitCode, state);
-        co_return;
-    }
-    std::expected<std::string, McpError> prompt_result;
-    co_await client.get_prompt("code_review", promptArgs, prompt_result);
-    if (prompt_result) {
-        std::cout << "Prompt: " << prompt_result.value() << std::endl;
+    std::expected<std::string, McpError> prompt_res;
+    (void)co_await client.get_prompt("code_review", R"({"language":"C++"})", prompt_res);
+    if (prompt_res) {
+        std::cout << "Prompt: " << prompt_res.value() << std::endl;
     }
 
-    // 测试ping
-    std::cout << "\n=== Testing Ping ===" << std::endl;
-    std::expected<void, McpError> pingResult;
-    co_await client.ping(pingResult);
-    if (pingResult) {
-        std::cout << "Ping successful!" << std::endl;
+    if (auto close_task = client.close()) {
+        (void)co_await std::move(*close_task);
     }
-
-    // 断开连接
-    co_await client.disconnect_async();
-    std::cout << "\nClient disconnected." << std::endl;
-
-    finish_client_run(0, exitCode, state);
+    finish_client_run(0, exit_code, state);
     co_return;
 }
 
-/**
- * @brief 简单的HTTP客户端示例
- *
- * 创建一个HTTP MCP客户端，连接到服务器并调用功能
- * @param url 目标 URL
- * @return 进程退出码；0 表示成功，非 0 表示失败
- */
 int run_http_client(const std::string& url) {
-    // 创建Runtime
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(1).build();
     runtime.start();
 
-    // 创建客户端
-    McpClient client(runtime, McpHttpClientConfig{.url = url});
+    v2::ClientConfig config;
+    config.clientName = "example-http-client";
+    config.clientVersion = "2.0.0";
+    v2::McpHttpClient client(runtime, url, std::move(config));
 
-    int exitCode = 0;
+    int exit_code = 0;
     ClientRunState state;
 
-    // 在IO调度器上运行测试协程
-    auto* scheduler = runtime.get_next_io_scheduler();
-    if (!scheduler || !schedule_task(scheduler, run_client_test(client, url, exitCode, &state))) {
+    auto* scheduler = client.owner();
+    if (!scheduler || !schedule_task(scheduler, run_client_test(client, url, exit_code, &state))) {
         std::cerr << "Failed to schedule HTTP MCP client task" << std::endl;
         runtime.stop();
         return 1;
@@ -379,43 +251,29 @@ int run_http_client(const std::string& url) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 
-    // 停止Runtime
     runtime.stop();
     if (!state.done.load(std::memory_order_acquire)) {
         std::cerr << "HTTP MCP client example timed out" << std::endl;
         return 1;
     }
-    return exitCode;
+    return exit_code;
 }
 
 int main(int argc, char* argv[]) {
     if (argc < 2) {
-        std::cout << "Usage:" << std::endl;
-        std::cout << "  " << argv[0] << " server              - Run as server" << std::endl;
-        std::cout << "  " << argv[0] << " client [url]        - Run as client" << std::endl;
-        std::cout << std::endl;
-        std::cout << "Example:" << std::endl;
-        std::cout << "  Terminal 1: " << argv[0] << " server" << std::endl;
-        std::cout << "  Terminal 2: " << argv[0] << " client http://127.0.0.1:8080/mcp" << std::endl;
+        std::cout << "Usage:\n  " << argv[0] << " server\n  " << argv[0] << " client [url]\n";
         return 1;
     }
-
-    std::string mode = argv[1];
-
+    const std::string mode = argv[1];
     if (mode == "server") {
         run_http_server();
     } else if (mode == "client") {
-        std::string url = "http://127.0.0.1:8080/mcp";
-        if (argc > 2) {
-            url = argv[2];
-        }
+        std::string url = argc > 2 ? argv[2] : "http://127.0.0.1:8080/mcp";
         return run_http_client(url);
     } else {
         std::cerr << "Invalid mode: " << mode << std::endl;
-        std::cerr << "Use 'server' or 'client'" << std::endl;
         return 1;
     }
-
     return 0;
 }
 

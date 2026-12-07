@@ -5,6 +5,11 @@ module;
 #include "../core/eal.h"
 #include "../stack/udp_receiver.h"
 #include "../tcp/endpoint.h"
+#if (defined(USE_IOURING) || defined(USE_EPOLL) || defined(USE_KQUEUE)) && \
+    __has_include("../../galay-kernel/async/async_byte_stream.h")
+#define GALAY_DPDK_MODULE_HAS_ASYNC_STREAM 1
+#include "../tcp/async_stream.h"
+#endif
 
 export module galay.dpdk;
 
@@ -61,6 +66,11 @@ using ::galay::dpdk::stack::send_udp;
 }
 
 export namespace galay::dpdk::tcp {
+#if defined(GALAY_DPDK_MODULE_HAS_ASYNC_STREAM)
+using ::galay::dpdk::tcp::DpdkAsyncByteStream;
+using ::galay::dpdk::tcp::DpdkStreamHub;
+using ::galay::dpdk::tcp::DpdkStreamHubStats;
+#endif
 using ::galay::dpdk::tcp::EphemeralPorts;
 using ::galay::dpdk::tcp::SourcePortPool;
 using ::galay::dpdk::tcp::TcpApplication;

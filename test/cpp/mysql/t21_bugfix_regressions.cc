@@ -1,0 +1,625 @@
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-mysql/async/client.h>
+#include <galay/cpp/galay-mysql/async/conn_pool.h>
+#include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
+#include <galay/cpp/galay-mysql/sync/mysql_client.h>
+
+#include <arpa/inet.h>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <memory>
+#include <netinet/in.h>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <sys/socket.h>
+#include <thread>
+#include <unistd.h>
+#include <vector>
+
+using namespace galay::kernel;
+using namespace galay::mysql;
+using namespace std::chrono_literals;
+
+namespace
+{
+
+void require_true(bool cond, std::string_view msg)
+{
+    if (!cond) {
+        std::cerr << "[mysql_t21] FAIL: " << msg << '\n';
+        std::exit(EXIT_FAILURE);
+    }
+}
+
+void append_lenenc_int(std::string& out, uint64_t val)
+{
+    if (val < 251) {
+        out.push_back(static_cast<char>(val));
+    } else if (val < 65536) {
+        out.push_back(static_cast<char>(0xFC));
+        out.push_back(static_cast<char>(val & 0xFF));
+        out.push_back(static_cast<char>((val >> 8) & 0xFF));
+    } else {
+        out.push_back(static_cast<char>(0xFD));
+        out.push_back(static_cast<char>(val & 0xFF));
+        out.push_back(static_cast<char>((val >> 8) & 0xFF));
+        out.push_back(static_cast<char>((val >> 16) & 0xFF));
+    }
+}
+
+void append_lenenc_str(std::string& out, std::string_view s)
+{
+    append_lenenc_int(out, s.size());
+    out.append(s);
+}
+
+std::string wrap_pkt(std::string_view payload, uint8_t seq)
+{
+    return protocol::wrap_mysql_payload(payload, seq);
+}
+
+std::string make_handshake_packet()
+{
+    std::string p;
+    p.push_back(10); // protocol_version
+    p.append("8.0.36-mock\0", 12);
+    // connection_id = 1
+    p.append("\x01\x00\x00\x00", 4);
+    // auth_plugin_data_part_1 (8 bytes) + filler
+    p.append("12345678\0", 9);
+    // capability_flags_lower: CLIENT_PROTOCOL_41 (0x0200) | CLIENT_TRANSACTIONS (0x2000) | CLIENT_SECURE_CONNECTION (0x8000)
+    const uint16_t cap_lo = 0x0200U | 0x2000U | 0x8000U;
+    p.push_back(static_cast<char>(cap_lo & 0xFF));
+    p.push_back(static_cast<char>((cap_lo >> 8) & 0xFF));
+    p.push_back(static_cast<char>(33)); // utf8
+    // status_flags = SERVER_STATUS_AUTOCOMMIT (0x0002)
+    p.append("\x02\x00", 2);
+    // capability_flags_upper: CLIENT_PLUGIN_AUTH (0x0008) | CLIENT_DEPRECATE_EOF (0x0100) | CLIENT_MULTI_RESULTS (0x0002)
+    const uint16_t cap_hi = 0x0008U | 0x0100U | 0x0002U;
+    p.push_back(static_cast<char>(cap_hi & 0xFF));
+    p.push_back(static_cast<char>((cap_hi >> 8) & 0xFF));
+    p.push_back(static_cast<char>(21)); // auth_plugin_data_len
+    p.append(10, '\0');                 // reserved
+    p.append("901234567890\0", 13);     // auth_plugin_data_part_2 (12 + NUL)
+    p.append("mysql_native_password\0", 22);
+    return wrap_pkt(p, 0);
+}
+
+std::string make_ok_packet(uint8_t seq, uint16_t status_flags = protocol::SERVER_STATUS_AUTOCOMMIT)
+{
+    std::string p;
+    p.push_back(0x00); // OK header
+    p.push_back(0x00); // affected_rows = 0
+    p.push_back(0x00); // last_insert_id = 0
+    p.push_back(static_cast<char>(status_flags & 0xFF));
+    p.push_back(static_cast<char>((status_flags >> 8) & 0xFF));
+    p.append("\x00\x00", 2); // warnings = 0
+    return wrap_pkt(p, seq);
+}
+
+std::string make_err_packet(uint8_t seq, uint16_t code, std::string_view sql_state, std::string_view msg)
+{
+    std::string p;
+    p.push_back(static_cast<char>(0xFF));
+    p.push_back(static_cast<char>(code & 0xFF));
+    p.push_back(static_cast<char>((code >> 8) & 0xFF));
+    p.push_back('#');
+    p.append(sql_state.substr(0, 5));
+    p.append(msg);
+    return wrap_pkt(p, seq);
+}
+
+std::string make_col_def_packet(uint8_t seq, std::string_view name)
+{
+    std::string p;
+    append_lenenc_str(p, "def");
+    append_lenenc_str(p, "");
+    append_lenenc_str(p, "");
+    append_lenenc_str(p, "");
+    append_lenenc_str(p, name);
+    append_lenenc_str(p, name);
+    p.push_back(0x0C);
+    p.append("\x21\x00", 2);         // charset = 33
+    p.append("\xFF\xFF\x00\x00", 4); // col_len
+    p.push_back(static_cast<char>(MysqlFieldType::VAR_STRING));
+    p.append("\x00\x00", 2); // flags
+    p.push_back(0x00);       // decimals
+    p.append("\x00\x00", 2); // filler
+    return wrap_pkt(p, seq);
+}
+
+std::string make_single_text_result(std::string_view col_name,
+                                    std::string_view cell_val,
+                                    uint8_t start_seq,
+                                    uint16_t eof_status_flags,
+                                    uint8_t* next_seq_out = nullptr)
+{
+    uint8_t seq = start_seq;
+    std::string out;
+    std::string cnt(1, '\x01');
+    out += wrap_pkt(cnt, seq++);
+    out += make_col_def_packet(seq++, col_name);
+
+    std::string row;
+    append_lenenc_str(row, cell_val);
+    out += wrap_pkt(row, seq++);
+
+    // Deprecate-EOF resultset terminator (0xFE with payload >= 7 bytes)
+    std::string eof;
+    eof.push_back(static_cast<char>(0xFE));
+    eof.push_back(0x00); // affected_rows
+    eof.push_back(0x00); // last_insert_id
+    eof.push_back(static_cast<char>(eof_status_flags & 0xFF));
+    eof.push_back(static_cast<char>((eof_status_flags >> 8) & 0xFF));
+    eof.append("\x00\x00", 2); // warnings
+    out += wrap_pkt(eof, seq++);
+    if (next_seq_out != nullptr) {
+        *next_seq_out = seq;
+    }
+    return out;
+}
+
+bool recv_exact(int fd, char* buf, size_t n)
+{
+    size_t got = 0;
+    while (got < n) {
+        const ssize_t r = ::recv(fd, buf + got, n - got, 0);
+        if (r <= 0) {
+            return false;
+        }
+        got += static_cast<size_t>(r);
+    }
+    return true;
+}
+
+bool recv_mysql_packet(int fd, std::string* payload, uint8_t* seq_out = nullptr)
+{
+    char hdr[4]{};
+    if (!recv_exact(fd, hdr, 4)) {
+        return false;
+    }
+    const uint32_t len = static_cast<uint8_t>(hdr[0]) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(hdr[1])) << 8) |
+                         (static_cast<uint32_t>(static_cast<uint8_t>(hdr[2])) << 16);
+    if (seq_out != nullptr) {
+        *seq_out = static_cast<uint8_t>(hdr[3]);
+    }
+    payload->resize(len);
+    return len == 0 || recv_exact(fd, payload->data(), len);
+}
+
+bool send_all_fd(int fd, std::string_view data)
+{
+    size_t sent = 0;
+    while (sent < data.size()) {
+        const ssize_t n = ::send(fd, data.data() + sent, data.size() - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+void test_protocol_and_value_regressions()
+{
+    // DB-B3: multi_statements disabled by default
+    const auto def_cfg = MysqlConfig::default_config();
+    require_true(!def_cfg.multi_statements, "multi_statements must be false by default");
+    require_true(def_cfg.max_packet_size == protocol::MYSQL_DEFAULT_MAX_PACKET_SIZE,
+                 "default max_packet_size must be 64 MiB");
+
+    // DB-B9: strict full-string numeric conversions
+    std::vector<std::optional<std::string>> vals{
+        std::string("123abc"),
+        std::string("456xyz"),
+        std::string("3.14tail"),
+        std::string("-9876543210"),
+    };
+    MysqlRow row(std::move(vals));
+    require_true(row.get_int64(0, -1) == -1, "get_int64 must reject trailing garbage");
+    require_true(row.get_uint64(1, 77) == 77, "get_uint64 must reject trailing garbage");
+    require_true(row.get_double(2, -2.5) == -2.5, "get_double must reject trailing garbage");
+    require_true(row.get_int64(3, -1) == -9876543210LL, "get_int64 must accept valid integer");
+
+    // DB-B9: binary DATETIME with dlen==4 -> "YYYY-MM-DD 00:00:00" + strict length checks
+    protocol::MysqlParser parser;
+    std::vector<MysqlField> dt_fields;
+    dt_fields.emplace_back("ts", MysqlFieldType::DATETIME, 0, 19, 0);
+
+    std::string bin_dt;
+    bin_dt.push_back(0x00); // packet header
+    bin_dt.push_back(0x00); // null bitmap (1 col, offset 2 -> 1 byte)
+    bin_dt.push_back(4);    // dlen = 4
+    const uint16_t year = 2026;
+    bin_dt.push_back(static_cast<char>(year & 0xFF));
+    bin_dt.push_back(static_cast<char>((year >> 8) & 0xFF));
+    bin_dt.push_back(8); // month
+    bin_dt.push_back(9); // day
+    auto parsed_dt = parser.parse_binary_row(bin_dt.data(), bin_dt.size(), dt_fields);
+    require_true(parsed_dt.has_value() && parsed_dt->size() == 1 && (*parsed_dt)[0].has_value(),
+                 "valid dlen==4 binary DATETIME should parse");
+    require_true(*(*parsed_dt)[0] == "2026-08-09 00:00:00",
+                 "dlen==4 DATETIME must include 00:00:00 time component");
+
+    // Trailing extra byte must be rejected (pos != len)
+    std::string bin_dt_trailing = bin_dt;
+    bin_dt_trailing.push_back(0x01);
+    require_true(!parser.parse_binary_row(
+                     bin_dt_trailing.data(), bin_dt_trailing.size(), dt_fields).has_value(),
+                 "binary row with trailing unconsumed bytes must fail");
+
+    // Invalid dlen == 5 must be rejected
+    std::string bin_dt_bad = bin_dt;
+    bin_dt_bad[2] = 5;
+    bin_dt_bad.push_back(0);
+    require_true(!parser.parse_binary_row(
+                     bin_dt_bad.data(), bin_dt_bad.size(), dt_fields).has_value(),
+                 "binary DATETIME with dlen==5 must fail");
+
+    // DB-B8: typed binary parameter encoding in encode_stmt_execute
+    protocol::MysqlEncoder encoder;
+    std::vector<std::optional<std::string_view>> params{
+        std::string_view("42"),
+        std::string_view("2026-08-09"),
+    };
+    std::array<uint8_t, 2> param_types{
+        static_cast<uint8_t>(MysqlFieldType::LONGLONG),
+        static_cast<uint8_t>(MysqlFieldType::DATE),
+    };
+    const std::string exec_pkt = encoder.encode_stmt_execute(7, params, param_types, 0);
+    // Header(4) + cmd(1) + stmt_id(4) + flags(1) + iter(4) + null_bitmap(1) + bound_flag(1) + types(4) + int64(8) + date(5) = 33 bytes
+    require_true(exec_pkt.size() == 33, "typed binary COM_STMT_EXECUTE packet length mismatch");
+
+    // DB-B5: 0xFFFFFF multi-packet splitting & NUL validation
+    std::string exact_16mb(protocol::MYSQL_MAX_PACKET_SIZE, 'A');
+    const std::string split_wire = protocol::wrap_mysql_payload(exact_16mb, 0);
+    require_true(split_wire.size() == 4 + protocol::MYSQL_MAX_PACKET_SIZE + 4,
+                 "exact 0xFFFFFF payload must emit trailing 0-length continuation packet");
+    require_true(static_cast<uint8_t>(split_wire[split_wire.size() - 1]) == 1,
+                 "continuation packet sequence id must increment");
+
+    protocol::HandshakeResponse41 hs_req{};
+    hs_req.capability_flags = 0x0008FFFFU;
+    hs_req.max_packet_size = 16 * 1024 * 1024;
+    hs_req.character_set = 33;
+    hs_req.username.assign("bad\0user", 8);
+    hs_req.auth_plugin_name = "mysql_native_password";
+    const std::string bad_hs = encoder.encode_handshake_response(hs_req, 1);
+    require_true(bad_hs.empty(), "handshake response with embedded NUL in username must fail");
+
+    // PERF-HIGH-1: zero-alloc parse_text_row_view_into & arena-backed MysqlResultSet
+    std::string text_row;
+    append_lenenc_str(text_row, "alpha");
+    text_row.push_back(static_cast<char>(0xFB)); // NULL
+    append_lenenc_str(text_row, "omega");
+
+    std::vector<std::optional<std::string_view>> view_scratch;
+    view_scratch.reserve(8);
+    const auto* orig_data = view_scratch.data();
+    const auto vr = parser.parse_text_row_view_into(text_row.data(), text_row.size(), 3, view_scratch);
+    require_true(vr == protocol::ParseError::kSuccess &&
+                     view_scratch.data() == orig_data &&
+                     view_scratch.size() == 3,
+                 "parse_text_row_view_into must reuse caller buffer without reallocating");
+    require_true(view_scratch[0] == "alpha" && !view_scratch[1].has_value() && view_scratch[2] == "omega",
+                 "parse_text_row_view_into content mismatch");
+
+    MysqlResultSet arena_rs;
+    arena_rs.add_field(MysqlField("c1", MysqlFieldType::VAR_STRING, 0, 64, 0));
+    arena_rs.add_field(MysqlField("c2", MysqlFieldType::VAR_STRING, 0, 64, 0));
+    arena_rs.add_field(MysqlField("c3", MysqlFieldType::VAR_STRING, 0, 64, 0));
+    const auto ar = parser.parse_text_row_into_result(text_row.data(), text_row.size(), 3, arena_rs);
+    require_true(ar == protocol::ParseError::kSuccess && arena_rs.row_count() == 1,
+                 "arena text row parse failed");
+    require_true(arena_rs.row(0).get_string(0) == "alpha" &&
+                     arena_rs.row(0).is_null(1) &&
+                     arena_rs.row(0).get_string(2) == "omega",
+                 "arena text row values mismatch");
+}
+
+class MockMysqlRegressionServer
+{
+public:
+    MockMysqlRegressionServer()
+    {
+        m_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        require_true(m_listen_fd >= 0, "socket() failed");
+        const int one = 1;
+        (void)::setsockopt(m_listen_fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        socklen_t len = sizeof(addr);
+        require_true(::bind(m_listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                         ::listen(m_listen_fd, 8) == 0 &&
+                         ::getsockname(m_listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
+                     "bind/listen failed");
+        m_port = ntohs(addr.sin_port);
+        m_thread = std::thread([this]() { serve(); });
+    }
+
+    ~MockMysqlRegressionServer()
+    {
+        m_stop.store(true, std::memory_order_release);
+        if (m_listen_fd >= 0) {
+            (void)::shutdown(m_listen_fd, SHUT_RDWR);
+        }
+        if (m_thread.joinable()) {
+            m_thread.join();
+        }
+        if (m_listen_fd >= 0) {
+            (void)::close(m_listen_fd);
+            m_listen_fd = -1;
+        }
+    }
+
+    [[nodiscard]] uint16_t port() const noexcept { return m_port; }
+
+private:
+    void handle_client(int fd)
+    {
+        timeval tv{.tv_sec = 3, .tv_usec = 0};
+        (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        (void)::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+        if (!send_all_fd(fd, make_handshake_packet())) {
+            (void)::close(fd);
+            return;
+        }
+        std::string hs_resp;
+        if (!recv_mysql_packet(fd, &hs_resp)) {
+            (void)::close(fd);
+            return;
+        }
+        if (!send_all_fd(fd, make_ok_packet(2))) {
+            (void)::close(fd);
+            return;
+        }
+
+        std::string cmd;
+        while (recv_mysql_packet(fd, &cmd)) {
+            if (cmd.empty()) {
+                break;
+            }
+            const auto cmd_type = static_cast<uint8_t>(cmd[0]);
+            if (cmd_type == static_cast<uint8_t>(protocol::CommandType::COM_QUIT)) {
+                break;
+            }
+            const std::string_view sql(cmd.data() + 1, cmd.size() - 1);
+            if (sql == "CALL proc()") {
+                uint8_t next_seq = 1;
+                std::string reply = make_single_text_result(
+                    "proc_col",
+                    "proc_val",
+                    1,
+                    protocol::SERVER_STATUS_AUTOCOMMIT | protocol::SERVER_MORE_RESULTS_EXISTS,
+                    &next_seq);
+                reply += make_ok_packet(next_seq, protocol::SERVER_STATUS_AUTOCOMMIT);
+                if (!send_all_fd(fd, reply)) {
+                    break;
+                }
+            } else if (sql == "SELECT large") {
+                const std::string big_val(32 * 1024, 'L');
+                if (!send_all_fd(
+                        fd,
+                        make_single_text_result(
+                            "big", big_val, 1, protocol::SERVER_STATUS_AUTOCOMMIT))) {
+                    break;
+                }
+            } else if (sql == "BEGIN") {
+                if (!send_all_fd(
+                        fd,
+                        make_ok_packet(
+                            1, protocol::SERVER_STATUS_AUTOCOMMIT | protocol::SERVER_STATUS_IN_TRANS))) {
+                    break;
+                }
+            } else if (sql == "COMMIT") {
+                if (m_fail_next_commit.exchange(false, std::memory_order_acq_rel)) {
+                    if (!send_all_fd(fd, make_err_packet(1, 1213, "40001", "mock commit failure"))) {
+                        break;
+                    }
+                } else if (!send_all_fd(fd, make_ok_packet(1, protocol::SERVER_STATUS_AUTOCOMMIT))) {
+                    break;
+                }
+            } else if (sql == "ROLLBACK") {
+                if (!send_all_fd(fd, make_ok_packet(1, protocol::SERVER_STATUS_AUTOCOMMIT))) {
+                    break;
+                }
+            } else {
+                if (!send_all_fd(
+                        fd,
+                        make_single_text_result(
+                            "v", "42", 1, protocol::SERVER_STATUS_AUTOCOMMIT))) {
+                    break;
+                }
+            }
+        }
+        (void)::close(fd);
+    }
+
+    void serve()
+    {
+        while (!m_stop.load(std::memory_order_acquire)) {
+            const int client_fd = ::accept(m_listen_fd, nullptr, nullptr);
+            if (client_fd < 0) {
+                break;
+            }
+            handle_client(client_fd);
+        }
+    }
+
+public:
+    std::atomic<bool> m_fail_next_commit{false};
+
+private:
+    int m_listen_fd = -1;
+    uint16_t m_port = 0;
+    std::atomic<bool> m_stop{false};
+    std::thread m_thread;
+};
+
+void test_sync_client_regressions(uint16_t port)
+{
+    // DB-B6: sync client must reject ssl_mode != kDisable instead of silently downgrading
+    MysqlClient ssl_client;
+    MysqlConfig ssl_cfg = MysqlConfig::create("127.0.0.1", port, "root", "", "test");
+    ssl_cfg.ssl_mode = MysqlSslMode::kRequire;
+    auto ssl_res = ssl_client.connect(ssl_cfg);
+    require_true(!ssl_res.has_value() && ssl_res.error().type() == MysqlErrorType::kConnection,
+                 "sync MysqlClient must reject ssl_mode != kDisable");
+
+    // localhost DNS + DB-B3 multi-result CALL proc() draining
+    MysqlClient client;
+    MysqlConfig cfg = MysqlConfig::create("localhost", port, "root", "", "test");
+    auto conn = client.connect(cfg);
+    require_true(conn.has_value(), "sync MysqlClient connect(localhost) failed");
+
+    auto call_res = client.query("CALL proc()");
+    require_true(call_res.has_value() && call_res->row_count() == 1 &&
+                     call_res->row(0).get_string(0) == "proc_val",
+                 "sync CALL proc() result mismatch");
+
+    auto after_call = client.query("SELECT 42");
+    require_true(after_call.has_value() && after_call->row_count() == 1 &&
+                     after_call->row(0).get_string(0) == "42",
+                 "sync query after CALL proc() failed (trailing OK packet not drained)");
+    client.close();
+}
+
+Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
+                                          IOScheduler* sched1,
+                                          MockMysqlRegressionServer* server)
+{
+#if defined(GALAY_SSL_FEATURE_ENABLED)
+    {
+        AsyncMysqlClient<> tls_client(sched0);
+        MysqlConfig tls_cfg = MysqlConfig::create("127.0.0.1", server->port(), "root", "", "test");
+        tls_cfg.ssl_mode = MysqlSslMode::kPrefer;
+        auto inited = tls_client.init_tls(tls_cfg);
+        if (!inited) {
+            co_return 10;
+        }
+        tls_client.set_closed(true);
+        if (tls_client.tls_state() == nullptr || !tls_client.is_closed()) {
+            co_return 11;
+        }
+    }
+#endif
+
+    // POOL-B1: max_connections == 0 -> kInvalidParam
+    {
+        MysqlConnectionPoolConfig zero_cfg;
+        zero_cfg.max_connections = 0;
+        MysqlConnectionPool zero_pool(sched0, zero_cfg);
+        auto zero_res = co_await zero_pool.acquire_lease();
+        if (zero_res || zero_res.error().type() != MysqlErrorType::kInvalidParam) {
+            co_return 12;
+        }
+    }
+
+    // POOL-B1: MysqlPoolLease outliving ~MysqlConnectionPool() must not UAF
+    {
+        MysqlPoolLease outliving_lease;
+        {
+            MysqlConnectionPoolConfig pool_cfg;
+            pool_cfg.mysql_config =
+                MysqlConfig::create("localhost", server->port(), "root", "", "test");
+            pool_cfg.min_connections = 0;
+            pool_cfg.max_connections = 1;
+            auto pool = std::make_unique<MysqlConnectionPool>(sched0, pool_cfg);
+            auto leased = co_await pool->acquire_lease().timeout(3s);
+            if (!leased || !leased->has_value()) {
+                co_return 13;
+            }
+            outliving_lease = std::move(**leased);
+            pool.reset();
+        }
+        auto closed = co_await outliving_lease->close();
+        if (!closed) {
+            co_return 14;
+        }
+        outliving_lease.release();
+    }
+    (void)sched1;
+
+    // DB-B3, DB-B4, DB-B5 on 256-byte RingBuffer via "localhost"
+    AsyncMysqlConfig async_cfg = AsyncMysqlConfig::no_timeout();
+    async_cfg.buffer_size = 256;
+    AsyncMysqlClient<> client(sched0, async_cfg);
+    auto connected = co_await client
+                         .connect(MysqlConfig::create("localhost", server->port(), "root", "", "test"))
+                         .timeout(3s);
+    if (!connected || !connected->has_value()) {
+        co_return 15;
+    }
+
+    // DB-B5: 32 KiB row over 256-byte RingBuffer
+    auto large_res = co_await client.query("SELECT large").timeout(3s);
+    if (!large_res || !large_res->has_value() || large_res->value().row_count() != 1 ||
+        large_res->value().row(0).get_string(0).size() != 32 * 1024) {
+        co_return 16;
+    }
+
+    // DB-B3: CALL proc() drains trailing OK packet
+    auto call_res = co_await client.query("CALL proc()").timeout(3s);
+    if (!call_res || !call_res->has_value() || call_res->value().row_count() != 1 ||
+        call_res->value().row(0).get_string(0) != "proc_val" || client.has_more_results()) {
+        co_return 17;
+    }
+    auto next_res = co_await client.query("SELECT 42").timeout(3s);
+    if (!next_res || !next_res->has_value() || next_res->value().row_count() != 1) {
+        co_return 18;
+    }
+
+    // DB-B4: MysqlTransactionGuard remains active if COMMIT fails while still in transaction
+    {
+        MysqlTransactionGuard<> guard(client);
+        auto b = co_await guard.begin();
+        if (!b || !b->has_value() || !guard.is_active()) {
+            co_return 19;
+        }
+        server->m_fail_next_commit.store(true, std::memory_order_release);
+        auto c = co_await guard.commit();
+        if (!c || c->has_value() || !guard.is_active()) {
+            co_return 20;
+        }
+        auto rb = co_await guard.rollback();
+        if (!rb || !rb->has_value() || guard.is_active()) {
+            co_return 21;
+        }
+    }
+
+    auto cl = co_await client.close();
+    if (!cl) {
+        co_return 22;
+    }
+    co_return 0;
+}
+
+} // namespace
+
+int main()
+{
+    test_protocol_and_value_regressions();
+
+    MockMysqlRegressionServer server;
+    test_sync_client_regressions(server.port());
+
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+    require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");
+    auto* sched0 = runtime.get_io_scheduler(0);
+    auto* sched1 = runtime.get_io_scheduler(1);
+    auto rc = runtime.block_on_io(test_async_and_pool_regressions(sched0, sched1, &server));
+    runtime.stop();
+    require_true(rc.has_value() && *rc == 0,
+                 "async/pool regressions failed with code " + std::to_string(rc ? *rc : -1));
+    return EXIT_SUCCESS;
+}

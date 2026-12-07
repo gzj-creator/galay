@@ -507,16 +507,21 @@ public:
      * @return 按函数说明处理后的字符串
      */
     template<typename... Args>
-    static std::string format(const char* fmt, Args&&... args) {
+    static std::string format(const char* fmt, const Args&... args) {
         if (fmt == nullptr) {
             return {};
         }
 
-        int size = std::snprintf(nullptr, 0, fmt, std::forward<Args>(args)...);
-        if (size <= 0) return "";
-        std::string result(size + 1, '\0');
-        std::snprintf(result.data(), result.size(), fmt, std::forward<Args>(args)...);
-        result.resize(size);
+        const int size = std::snprintf(nullptr, 0, fmt, args...);
+        if (size <= 0) {
+            return {};
+        }
+        std::string result(static_cast<size_t>(size) + 1, '\0');
+        const int written = std::snprintf(result.data(), result.size(), fmt, args...);
+        if (written <= 0) {
+            return {};
+        }
+        result.resize(static_cast<size_t>(std::min(size, written)));
         return result;
     }
 

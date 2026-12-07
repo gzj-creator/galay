@@ -1,6 +1,7 @@
 #include "mongo_value.h"
 
 #include <cmath>
+#include <cstring>
 #include <string_view>
 
 namespace galay::mongo
@@ -37,62 +38,120 @@ bool parse_hex_object_id(std::string_view oid, MongoValue::ObjectIdBytes& out) n
 } // namespace
 
 const std::string MongoValue::kEmptyString{};
-const MongoValue::Binary MongoValue::kEmptyBinary{};
+const MongoBinary MongoValue::kEmptyMongoBinary{};
 const MongoValue::ObjectIdBytes MongoValue::kEmptyObjectId{};
+const MongoValue::Decimal128Bytes MongoValue::kEmptyDecimal128{};
+const MongoRegex MongoValue::kEmptyRegex{};
 
-MongoValue::MongoValue()
+MongoValue::MongoValue() noexcept
     : m_storage(nullptr)
+    , m_type_tag(MongoValueType::Null)
 {
 }
 
-MongoValue::MongoValue(std::nullptr_t)
+MongoValue::MongoValue(std::nullptr_t) noexcept
     : m_storage(nullptr)
+    , m_type_tag(MongoValueType::Null)
 {
 }
 
-MongoValue::MongoValue(bool value)
+MongoValue::MongoValue(bool value) noexcept
     : m_storage(value)
+    , m_type_tag(MongoValueType::Bool)
 {
 }
 
-MongoValue::MongoValue(int32_t value)
+MongoValue::MongoValue(int32_t value) noexcept
     : m_storage(value)
+    , m_type_tag(MongoValueType::Int32)
 {
 }
 
-MongoValue::MongoValue(int64_t value)
+MongoValue::MongoValue(int64_t value) noexcept
     : m_storage(value)
+    , m_type_tag(MongoValueType::Int64)
 {
 }
 
-MongoValue::MongoValue(double value)
+MongoValue::MongoValue(double value) noexcept
     : m_storage(value)
+    , m_type_tag(MongoValueType::Double)
 {
 }
 
-MongoValue::MongoValue(std::string value)
+MongoValue::MongoValue(std::string value) noexcept
     : m_storage(std::move(value))
+    , m_type_tag(MongoValueType::String)
 {
 }
 
 MongoValue::MongoValue(const char* value)
     : m_storage(std::string(value == nullptr ? "" : value))
+    , m_type_tag(MongoValueType::String)
 {
 }
 
-MongoValue::MongoValue(Binary value)
+MongoValue::MongoValue(Binary value) noexcept
+    : m_storage(MongoBinary{std::move(value), MongoBinary::kSubtypeGeneric})
+    , m_type_tag(MongoValueType::Binary)
+{
+}
+
+MongoValue::MongoValue(Binary value, uint8_t subtype) noexcept
+    : m_storage(MongoBinary{std::move(value), subtype})
+    , m_type_tag(MongoValueType::Binary)
+{
+}
+
+MongoValue::MongoValue(MongoBinary value) noexcept
     : m_storage(std::move(value))
+    , m_type_tag(MongoValueType::Binary)
 {
 }
 
 MongoValue::MongoValue(MongoDocument value)
-    : m_storage(std::make_shared<MongoDocument>(std::move(value)))
+    : m_storage(std::make_unique<MongoDocument>(std::move(value)))
+    , m_type_tag(MongoValueType::Document)
 {
 }
 
 MongoValue::MongoValue(MongoArray value)
-    : m_storage(std::make_shared<MongoArray>(std::move(value)))
+    : m_storage(std::make_unique<MongoArray>(std::move(value)))
+    , m_type_tag(MongoValueType::Array)
 {
+}
+
+MongoValue::MongoValue(MongoRegex value)
+    : m_storage(std::make_unique<MongoRegex>(std::move(value)))
+    , m_type_tag(MongoValueType::Regex)
+{
+}
+
+MongoValue::MongoValue(MongoDecimal128 value) noexcept
+    : m_storage(value.bytes)
+    , m_type_tag(MongoValueType::Decimal128)
+{
+}
+
+MongoValue::~MongoValue() noexcept = default;
+
+MongoValue::MongoValue(MongoValue&& other) noexcept
+    : m_storage(std::move(other.m_storage))
+    , m_type_tag(other.m_type_tag)
+{
+    other.m_storage = nullptr;
+    other.m_type_tag = MongoValueType::Null;
+}
+
+MongoValue& MongoValue::operator=(MongoValue&& other) noexcept
+{
+    if (this != &other) {
+        m_storage = std::move(other.m_storage);
+        m_type_tag = other.m_type_tag;
+        other.m_storage = nullptr;
+        other.m_type_tag = MongoValueType::Null;
+    }
+    return *this;
 }
 
 MongoValue::MongoValue(ObjectIdTag, ObjectIdBytes oid) noexcept
@@ -101,16 +160,39 @@ MongoValue::MongoValue(ObjectIdTag, ObjectIdBytes oid) noexcept
 {
 }
 
-MongoValue::MongoValue(DateTimeTag, int64_t millis)
+MongoValue::MongoValue(DateTimeTag, int64_t millis) noexcept
     : m_storage(millis)
     , m_type_tag(MongoValueType::DateTime)
 {
 }
 
-MongoValue::MongoValue(TimestampTag, uint64_t ts)
+MongoValue::MongoValue(TimestampTag, uint64_t ts) noexcept
     : m_storage(static_cast<int64_t>(ts))
     , m_type_tag(MongoValueType::Timestamp)
 {
+}
+
+MongoValue::MongoValue(Decimal128Tag, Decimal128Bytes bytes) noexcept
+    : m_storage(bytes)
+    , m_type_tag(MongoValueType::Decimal128)
+{
+}
+
+MongoValue::MongoValue(JavaScriptTag, std::string code) noexcept
+    : m_storage(std::move(code))
+    , m_type_tag(MongoValueType::JavaScript)
+{
+}
+
+MongoValue::MongoValue(SentinelTag, MongoValueType sentinel_type) noexcept
+    : m_storage(nullptr)
+    , m_type_tag(sentinel_type)
+{
+}
+
+MongoValue MongoValue::from_binary(Binary bytes, uint8_t subtype) noexcept
+{
+    return MongoValue(MongoBinary{std::move(bytes), subtype});
 }
 
 std::expected<MongoValue, std::string> MongoValue::from_object_id(std::string_view oid)
@@ -127,19 +209,59 @@ MongoValue MongoValue::from_object_id_bytes(const ObjectIdBytes& bytes) noexcept
     return MongoValue(ObjectIdTag{}, bytes);
 }
 
-MongoValue MongoValue::from_date_time(int64_t millis)
+MongoValue MongoValue::from_date_time(int64_t millis) noexcept
 {
     return MongoValue(DateTimeTag{}, millis);
 }
 
-MongoValue MongoValue::from_timestamp(uint64_t ts)
+MongoValue MongoValue::from_timestamp(uint64_t ts) noexcept
 {
     return MongoValue(TimestampTag{}, ts);
 }
 
+MongoValue MongoValue::from_decimal128(const Decimal128Bytes& bytes) noexcept
+{
+    return MongoValue(Decimal128Tag{}, bytes);
+}
+
+MongoValue MongoValue::from_decimal128(uint64_t low_le, uint64_t high_le) noexcept
+{
+    Decimal128Bytes bytes{};
+    for (size_t i = 0; i < 8; ++i) {
+        bytes[i] = static_cast<uint8_t>((low_le >> (8 * i)) & 0xFFu);
+        bytes[8 + i] = static_cast<uint8_t>((high_le >> (8 * i)) & 0xFFu);
+    }
+    return MongoValue(Decimal128Tag{}, bytes);
+}
+
+MongoValue MongoValue::from_regex(std::string pattern, std::string options)
+{
+    return MongoValue(MongoRegex{std::move(pattern), std::move(options)});
+}
+
+MongoValue MongoValue::from_javascript(std::string code) noexcept
+{
+    return MongoValue(JavaScriptTag{}, std::move(code));
+}
+
+MongoValue MongoValue::from_min_key() noexcept
+{
+    return MongoValue(SentinelTag{}, MongoValueType::MinKey);
+}
+
+MongoValue MongoValue::from_max_key() noexcept
+{
+    return MongoValue(SentinelTag{}, MongoValueType::MaxKey);
+}
+
+MongoValue MongoValue::from_undefined() noexcept
+{
+    return MongoValue(SentinelTag{}, MongoValueType::Undefined);
+}
+
 MongoValue MongoValue::clone() const
 {
-    switch (type()) {
+    switch (m_type_tag) {
     case MongoValueType::Null:
         return MongoValue(nullptr);
     case MongoValueType::Bool:
@@ -153,7 +275,7 @@ MongoValue MongoValue::clone() const
     case MongoValueType::String:
         return MongoValue(std::get<std::string>(m_storage));
     case MongoValueType::Binary:
-        return MongoValue(std::get<Binary>(m_storage));
+        return MongoValue(std::get<MongoBinary>(m_storage));
     case MongoValueType::Document:
         return MongoValue(to_document().clone());
     case MongoValueType::Array:
@@ -164,38 +286,21 @@ MongoValue MongoValue::clone() const
         return MongoValue(DateTimeTag{}, std::get<int64_t>(m_storage));
     case MongoValueType::Timestamp:
         return MongoValue(TimestampTag{}, static_cast<uint64_t>(std::get<int64_t>(m_storage)));
+    case MongoValueType::Decimal128:
+        return MongoValue(Decimal128Tag{}, std::get<Decimal128Bytes>(m_storage));
+    case MongoValueType::Regex:
+        return MongoValue(to_regex());
+    case MongoValueType::MinKey:
+        return from_min_key();
+    case MongoValueType::MaxKey:
+        return from_max_key();
+    case MongoValueType::Undefined:
+        return from_undefined();
+    case MongoValueType::JavaScript:
+        return MongoValue(JavaScriptTag{}, std::get<std::string>(m_storage));
     }
     return MongoValue(nullptr);
 }
-
-MongoValueType MongoValue::type() const
-{
-    if (std::holds_alternative<ObjectIdBytes>(m_storage)) return MongoValueType::ObjectId;
-    if (m_type_tag == MongoValueType::DateTime) return MongoValueType::DateTime;
-    if (m_type_tag == MongoValueType::Timestamp) return MongoValueType::Timestamp;
-    if (std::holds_alternative<std::nullptr_t>(m_storage)) return MongoValueType::Null;
-    if (std::holds_alternative<bool>(m_storage)) return MongoValueType::Bool;
-    if (std::holds_alternative<int32_t>(m_storage)) return MongoValueType::Int32;
-    if (std::holds_alternative<int64_t>(m_storage)) return MongoValueType::Int64;
-    if (std::holds_alternative<double>(m_storage)) return MongoValueType::Double;
-    if (std::holds_alternative<std::string>(m_storage)) return MongoValueType::String;
-    if (std::holds_alternative<Binary>(m_storage)) return MongoValueType::Binary;
-    if (std::holds_alternative<DocumentPtr>(m_storage)) return MongoValueType::Document;
-    return MongoValueType::Array;
-}
-
-bool MongoValue::is_null() const { return std::holds_alternative<std::nullptr_t>(m_storage); }
-bool MongoValue::is_bool() const { return std::holds_alternative<bool>(m_storage); }
-bool MongoValue::is_int32() const { return std::holds_alternative<int32_t>(m_storage); }
-bool MongoValue::is_int64() const { return std::holds_alternative<int64_t>(m_storage); }
-bool MongoValue::is_double() const { return std::holds_alternative<double>(m_storage); }
-bool MongoValue::is_string() const { return std::holds_alternative<std::string>(m_storage); }
-bool MongoValue::is_binary() const { return std::holds_alternative<Binary>(m_storage); }
-bool MongoValue::is_document() const { return std::holds_alternative<DocumentPtr>(m_storage); }
-bool MongoValue::is_array() const { return std::holds_alternative<ArrayPtr>(m_storage); }
-bool MongoValue::is_object_id() const { return std::holds_alternative<ObjectIdBytes>(m_storage); }
-bool MongoValue::is_date_time() const { return m_type_tag == MongoValueType::DateTime; }
-bool MongoValue::is_timestamp() const { return m_type_tag == MongoValueType::Timestamp; }
 
 bool MongoValue::to_bool(bool default_value) const
 {
@@ -209,7 +314,9 @@ bool MongoValue::to_bool(bool default_value) const
 int32_t MongoValue::to_int32(int32_t default_value) const
 {
     if (is_int32()) return std::get<int32_t>(m_storage);
-    if (is_int64()) return static_cast<int32_t>(std::get<int64_t>(m_storage));
+    if (is_int64() || is_date_time() || is_timestamp()) {
+        return static_cast<int32_t>(std::get<int64_t>(m_storage));
+    }
     if (is_double()) return static_cast<int32_t>(std::get<double>(m_storage));
     if (is_bool()) return std::get<bool>(m_storage) ? 1 : 0;
     return default_value;
@@ -217,17 +324,29 @@ int32_t MongoValue::to_int32(int32_t default_value) const
 
 int64_t MongoValue::to_int64(int64_t default_value) const
 {
-    if (is_int64()) return std::get<int64_t>(m_storage);
+    if (is_int64() || is_date_time() || is_timestamp()) {
+        return std::get<int64_t>(m_storage);
+    }
     if (is_int32()) return std::get<int32_t>(m_storage);
     if (is_double()) return static_cast<int64_t>(std::get<double>(m_storage));
     if (is_bool()) return std::get<bool>(m_storage) ? 1 : 0;
     return default_value;
 }
 
+uint64_t MongoValue::to_timestamp(uint64_t default_value) const noexcept
+{
+    if (is_timestamp()) {
+        return static_cast<uint64_t>(std::get<int64_t>(m_storage));
+    }
+    return default_value;
+}
+
 double MongoValue::to_double(double default_value) const
 {
     if (is_double()) return std::get<double>(m_storage);
-    if (is_int64()) return static_cast<double>(std::get<int64_t>(m_storage));
+    if (is_int64() || is_date_time() || is_timestamp()) {
+        return static_cast<double>(std::get<int64_t>(m_storage));
+    }
     if (is_int32()) return static_cast<double>(std::get<int32_t>(m_storage));
     if (is_bool()) return std::get<bool>(m_storage) ? 1.0 : 0.0;
     return default_value;
@@ -235,14 +354,32 @@ double MongoValue::to_double(double default_value) const
 
 const std::string& MongoValue::to_string() const
 {
-    if (is_string()) return std::get<std::string>(m_storage);
+    if (is_string() || is_javascript()) return std::get<std::string>(m_storage);
+    return kEmptyString;
+}
+
+const std::string& MongoValue::to_javascript() const noexcept
+{
+    if (is_javascript()) return std::get<std::string>(m_storage);
     return kEmptyString;
 }
 
 const MongoValue::Binary& MongoValue::to_binary() const
 {
-    if (is_binary()) return std::get<Binary>(m_storage);
-    return kEmptyBinary;
+    if (is_binary()) return std::get<MongoBinary>(m_storage).bytes;
+    return kEmptyMongoBinary.bytes;
+}
+
+uint8_t MongoValue::binary_subtype() const noexcept
+{
+    if (is_binary()) return std::get<MongoBinary>(m_storage).subtype;
+    return MongoBinary::kSubtypeGeneric;
+}
+
+const MongoBinary& MongoValue::to_mongo_binary() const noexcept
+{
+    if (is_binary()) return std::get<MongoBinary>(m_storage);
+    return kEmptyMongoBinary;
 }
 
 const MongoDocument& MongoValue::to_document() const
@@ -288,18 +425,46 @@ std::string MongoValue::to_object_id_hex() const
     return out;
 }
 
+const MongoValue::Decimal128Bytes& MongoValue::to_decimal128_bytes() const noexcept
+{
+    if (is_decimal128()) {
+        return std::get<Decimal128Bytes>(m_storage);
+    }
+    return kEmptyDecimal128;
+}
+
+MongoDecimal128 MongoValue::to_decimal128() const noexcept
+{
+    return MongoDecimal128{to_decimal128_bytes()};
+}
+
+const MongoRegex& MongoValue::to_regex() const noexcept
+{
+    if (is_regex()) {
+        const auto& ptr = std::get<RegexPtr>(m_storage);
+        if (ptr) return *ptr;
+    }
+    return kEmptyRegex;
+}
+
 MongoDocument& MongoValue::as_document()
 {
-    if (!is_document() || !std::get<DocumentPtr>(m_storage)) {
-        m_storage = std::make_shared<MongoDocument>();
+    if (!is_document() ||
+        !std::holds_alternative<DocumentPtr>(m_storage) ||
+        !std::get<DocumentPtr>(m_storage)) {
+        m_storage = std::make_unique<MongoDocument>();
+        m_type_tag = MongoValueType::Document;
     }
     return *std::get<DocumentPtr>(m_storage);
 }
 
 MongoArray& MongoValue::as_array()
 {
-    if (!is_array() || !std::get<ArrayPtr>(m_storage)) {
-        m_storage = std::make_shared<MongoArray>();
+    if (!is_array() ||
+        !std::holds_alternative<ArrayPtr>(m_storage) ||
+        !std::get<ArrayPtr>(m_storage)) {
+        m_storage = std::make_unique<MongoArray>();
+        m_type_tag = MongoValueType::Array;
     }
     return *std::get<ArrayPtr>(m_storage);
 }
@@ -393,12 +558,12 @@ void MongoDocument::set(std::string key, MongoValue value)
     append(std::move(key), std::move(value));
 }
 
-bool MongoDocument::has(const std::string& key) const
+bool MongoDocument::has(std::string_view key) const noexcept
 {
     return find(key) != nullptr;
 }
 
-const MongoValue* MongoDocument::find(const std::string& key) const
+const MongoValue* MongoDocument::find(std::string_view key) const noexcept
 {
     for (const auto& [name, value] : m_fields) {
         if (name == key) {
@@ -408,7 +573,7 @@ const MongoValue* MongoDocument::find(const std::string& key) const
     return nullptr;
 }
 
-MongoValue* MongoDocument::find(const std::string& key)
+MongoValue* MongoDocument::find(std::string_view key) noexcept
 {
     for (auto& [name, value] : m_fields) {
         if (name == key) {
@@ -418,43 +583,46 @@ MongoValue* MongoDocument::find(const std::string& key)
     return nullptr;
 }
 
-std::expected<std::reference_wrapper<const MongoValue>, std::string> MongoDocument::at(const std::string& key) const
+std::expected<std::reference_wrapper<const MongoValue>, std::string>
+MongoDocument::at(std::string_view key) const
 {
     const auto* value = find(key);
     if (!value) {
-        return std::unexpected("MongoDocument key not found: " + key);
+        std::string message = "MongoDocument key not found: ";
+        message.append(key.data(), key.size());
+        return std::unexpected(std::move(message));
     }
     return std::cref(*value);
 }
 
-std::string MongoDocument::get_string(const std::string& key, std::string default_value) const
+std::string MongoDocument::get_string(std::string_view key, std::string_view default_value) const
 {
     const auto* value = find(key);
     if (!value || !value->is_string()) {
-        return default_value;
+        return std::string(default_value);
     }
     return value->to_string();
 }
 
-int32_t MongoDocument::get_int32(const std::string& key, int32_t default_value) const
+int32_t MongoDocument::get_int32(std::string_view key, int32_t default_value) const
 {
     const auto* value = find(key);
     return value ? value->to_int32(default_value) : default_value;
 }
 
-int64_t MongoDocument::get_int64(const std::string& key, int64_t default_value) const
+int64_t MongoDocument::get_int64(std::string_view key, int64_t default_value) const
 {
     const auto* value = find(key);
     return value ? value->to_int64(default_value) : default_value;
 }
 
-double MongoDocument::get_double(const std::string& key, double default_value) const
+double MongoDocument::get_double(std::string_view key, double default_value) const
 {
     const auto* value = find(key);
     return value ? value->to_double(default_value) : default_value;
 }
 
-bool MongoDocument::get_bool(const std::string& key, bool default_value) const
+bool MongoDocument::get_bool(std::string_view key, bool default_value) const
 {
     const auto* value = find(key);
     return value ? value->to_bool(default_value) : default_value;
@@ -480,14 +648,15 @@ std::vector<MongoDocument::Field>& MongoDocument::fields()
     return m_fields;
 }
 
-MongoReply::MongoReply(MongoDocument document)
+MongoReply::MongoReply(MongoDocument document, int32_t flags) noexcept
     : m_document(std::move(document))
+    , m_flags(flags)
 {
 }
 
 MongoReply MongoReply::clone() const
 {
-    return MongoReply(m_document.clone());
+    return MongoReply(m_document.clone(), m_flags);
 }
 
 const MongoDocument& MongoReply::document() const

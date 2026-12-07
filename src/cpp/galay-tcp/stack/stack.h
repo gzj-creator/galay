@@ -130,6 +130,7 @@ public:
     std::expected<void, TcpErrorCode> listen(TcpListener listener);
     bool unlisten(uint16_t port) noexcept;
     bool port_available(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_port) const noexcept;
+    bool port_reusable_time_wait(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_port) const noexcept;
     std::expected<ConnectionId, TcpErrorCode> connect(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_port);
     std::expected<size_t, TcpErrorCode> send(ConnectionId id, std::span<const std::byte> bytes);
     std::expected<size_t, TcpErrorCode> send(ConnectionId id, const TcpPayload& bytes);
@@ -261,14 +262,13 @@ private:
 
     class StatelessTxRing {
     public:
+        static constexpr size_t kMaxCapacity = 2048;
+
         bool empty() const noexcept { return m_count == 0; }
+        size_t size() const noexcept { return m_count; }
 
         TcpSegment& front() noexcept { return m_buffer[m_head]; }
         const TcpSegment& front() const noexcept { return m_buffer[m_head]; }
-
-        TcpSegment& back() noexcept {
-            return m_buffer[(m_head + m_count - 1u) & (m_buffer.size() - 1u)];
-        }
 
         void pop_front() noexcept {
             m_buffer[m_head] = TcpSegment{};
@@ -280,6 +280,9 @@ private:
         }
 
         void emplace_back(TcpSegment segment) {
+            if (m_count == kMaxCapacity) {
+                return;
+            }
             if (m_count == m_buffer.size()) {
                 grow();
             }
@@ -290,7 +293,7 @@ private:
 
     private:
         void grow() {
-            const size_t new_cap = m_buffer.empty() ? 16u : m_buffer.size() * 2u;
+            const size_t new_cap = m_buffer.empty() ? 64u : std::min<size_t>(m_buffer.size() * 2u, kMaxCapacity);
             std::vector<TcpSegment> next(new_cap);
             for (size_t i = 0; i < m_count; ++i) {
                 next[i] = std::move(m_buffer[(m_head + i) & (m_buffer.size() - 1u)]);
@@ -358,7 +361,7 @@ private:
     void established(Control& connection);
     void receive_new_connection(const TcpSegment& segment);
     void receive_syn_sent(Control& connection, const TcpSegment& segment);
-    bool acknowledge(Control& connection, const TcpSegment& segment);
+    bool acknowledge(Control& connection, const TcpSegment& segment, bool unscaled_window = false);
     bool acceptable(const Control& connection, const TcpSegment& segment) const noexcept;
     void receive_data(Control& connection, TcpSegment& segment);
     void receive_fin(Control& connection);
@@ -450,6 +453,7 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
                 return emitted;
             }
             first.retransmitted = true;
+            first.retransmitted_seq = connection.send_next;
         } else if (!connection.pending.empty()) {
             auto& first = connection.pending.front();
             auto probe = first.slice(0, 1);
@@ -489,55 +493,79 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
         connection.state != TcpState::kTimeWait) {
         const bool handshake = connection.state == TcpState::kSynSent || connection.state == TcpState::kSynReceived;
         const uint32_t window = handshake ? std::numeric_limits<uint32_t>::max() : effective_send_window(connection);
-        for (auto& sent : connection.flight) {
+        for (auto it = connection.flight.begin(); it != connection.flight.end(); ++it) {
             if (emitted >= quota) {
                 break;
             }
-            if (!sent.lost || sent.sacked) {
+            if (!it->lost || it->sacked) {
                 continue;
             }
             const uint32_t pipe = compute_pipe(connection);
-            if (!handshake && pipe >= window && sent.sequence != connection.send_unacknowledged) {
+            const bool snd_una_fast_retransmit =
+                !handshake && it->sequence == connection.send_unacknowledged && connection.send_window > 0;
+            if (!handshake && pipe >= window && !snd_una_fast_retransmit) {
                 break;
             }
-            const uint32_t seq_len = sent.seq_len();
-            const uint32_t allow = handshake ? seq_len : std::max<uint32_t>(1, window > pipe ? window - pipe : 0);
+            const uint32_t seq_len = it->seq_len();
+            const uint32_t allow = handshake
+                ? seq_len
+                : (snd_una_fast_retransmit
+                       ? std::max<uint32_t>(window > pipe ? window - pipe : 0,
+                                            std::min<uint32_t>(seq_len, connection.send_window))
+                       : std::max<uint32_t>(1, window > pipe ? window - pipe : 0));
             if (!handshake && window == 0) {
                 break;
             }
             const uint16_t eff_mss = static_cast<uint16_t>(
                 std::max<uint32_t>(1, std::min<uint32_t>(connection.send_mss,
                                                          m_config.mtu - (connection.timestamps ? 52 : 40))));
-            if (allow < seq_len && !handshake && !sent.payload.empty()) {
-                // 窗口不足以重传整段且当前无在途数据时，先发可容纳前缀；已有在途则等待 ACK 腾窗。
+            if (allow < seq_len && !handshake && !it->payload.empty()) {
+                // 窗口不足以重传整段且当前无在途数据时，先发可容纳前缀并将未发后缀拆留在 flight 保持 lost=true。
                 if (pipe > 0) {
                     break;
                 }
-                const uint32_t part_len = std::min<uint32_t>(allow, static_cast<uint32_t>(sent.payload.size()));
-                auto flags = sent.flags;
+                const uint32_t part_len = std::min<uint32_t>(allow, static_cast<uint32_t>(it->payload.size()));
+                auto flags = it->flags;
                 flags.fin = false;
                 flags.psh = false;
                 const uint16_t retransmit_gso = part_len > eff_mss ? eff_mss : uint16_t{0};
-                const auto seg = build_segment(connection, sent.sequence, flags,
-                                               sent.payload.slice(0, part_len), retransmit_gso);
+                const auto seg = build_segment(connection, it->sequence, flags,
+                                               it->payload.slice(0, part_len), retransmit_gso);
                 if (!try_send(seg)) {
                     return emitted;
                 }
-                sent.retransmitted = true;
-                sent.lost = false;
-                connection.lost_bytes -= std::min(connection.lost_bytes, seq_len);
+                TcpFlags suffix_flags = it->flags;
+                suffix_flags.syn = false;
+                detail::TcpTransmission suffix{
+                    .sequence = it->sequence + part_len,
+                    .flags = suffix_flags,
+                    .payload = part_len < it->payload.size() ? it->payload.slice(part_len) : TcpPayload{},
+                    .sent_at = it->sent_at,
+                    .retransmitted_seq = it->retransmitted_seq,
+                    .retransmitted = it->retransmitted,
+                    .sacked = false,
+                    .lost = true,
+                };
+                it->flags = flags;
+                it->payload = it->payload.slice(0, part_len);
+                it->retransmitted = true;
+                it->retransmitted_seq = connection.send_next;
+                it->lost = false;
+                connection.lost_bytes -= std::min(connection.lost_bytes, part_len);
+                connection.flight.insert(it + 1, std::move(suffix));
                 if (connection.rto_at == detail::kNoDeadline) {
                     connection.rto_at = m_now + connection.rto;
                 }
                 break;
             }
-            const uint16_t retransmit_gso = sent.payload.size() > eff_mss ? eff_mss : uint16_t{0};
-            const auto seg = build_segment(connection, sent.sequence, sent.flags, sent.payload, retransmit_gso);
+            const uint16_t retransmit_gso = it->payload.size() > eff_mss ? eff_mss : uint16_t{0};
+            const auto seg = build_segment(connection, it->sequence, it->flags, it->payload, retransmit_gso);
             if (!try_send(seg)) {
                 return emitted;
             }
-            sent.retransmitted = true;
-            sent.lost = false;
+            it->retransmitted = true;
+            it->retransmitted_seq = connection.send_next;
+            it->lost = false;
             connection.lost_bytes -= std::min(connection.lost_bytes, seq_len);
             if (connection.rto_at == detail::kNoDeadline) {
                 connection.rto_at = m_now + connection.rto;
@@ -558,8 +586,17 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
                 return emitted;
             }
             tail.retransmitted = true;
+            tail.retransmitted_seq = connection.send_next;
         }
         connection.pending_tlp_probe = false;
+    }
+
+    // 5b. 存在乱序片段待回报 SACK 块时，优先于新数据发送纯 SACK ACK，防止数据段无 SACK 捎带吞没 SACK 反馈
+    if (emitted < quota && connection.pending_ack && connection.sack && !connection.out_of_order.empty()) {
+        const auto seg = build_segment(connection, connection.send_next, {.ack = true}, {});
+        if (!try_send(seg)) {
+            return emitted;
+        }
     }
 
     // 6. 新数据发送（支持 Nagle 与硬件 TSO 超大段）及延迟 FIN

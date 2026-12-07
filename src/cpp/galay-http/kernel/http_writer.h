@@ -297,15 +297,26 @@ public:
     auto send_response(HttpResponse& response) {
         if (m_remaining_bytes == 0) {
             log_response_status(response.header().code());
+            const int status_int = static_cast<int>(response.header().code());
+            const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
+            const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
             const std::string& body = response.body_str();
-            if (!response.header().is_chunked()) {
+            if (is_1xx_or_204) {
+                (void)response.header().header_pairs().remove_header_pair("Content-Length");
+                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+            } else if (status_int == 205) {
+                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+                (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
+            } else if (!suppress_body && !response.header().is_chunked()) {
                 ensure_content_length(response.header().header_pairs(), body.size());
             }
 
+            const std::string_view effective_body =
+                suppress_body ? std::string_view{} : std::string_view(body);
             if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_copy(response.header(), body);
+                prepare_tcp_message_copy(response.header(), effective_body);
             } else {
-                prepare_ssl_message(response.header(), body);
+                prepare_ssl_message(response.header(), effective_body);
             }
         }
 
@@ -326,15 +337,26 @@ public:
     auto send_response(HttpResponse&& response) {
         if (m_remaining_bytes == 0) {
             log_response_status(response.header().code());
+            const int status_int = static_cast<int>(response.header().code());
+            const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
+            const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
             const size_t body_size = response.body_str().size();
-            if (!response.header().is_chunked()) {
+            if (is_1xx_or_204) {
+                (void)response.header().header_pairs().remove_header_pair("Content-Length");
+                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+            } else if (status_int == 205) {
+                (void)response.header().header_pairs().remove_header_pair("Transfer-Encoding");
+                (void)response.header().header_pairs().set_header_pair("Content-Length", "0");
+            } else if (!suppress_body && !response.header().is_chunked()) {
                 ensure_content_length(response.header().header_pairs(), body_size);
             }
 
             if constexpr (is_tcp_socket_v<SocketType>) {
-                prepare_tcp_message_move(response.header(), response.get_body_str());
+                prepare_tcp_message_move(response.header(),
+                                         suppress_body ? std::string{} : response.get_body_str());
             } else {
-                prepare_ssl_message(response.header(), response.body_str());
+                prepare_ssl_message(response.header(),
+                                    suppress_body ? std::string_view{} : std::string_view(response.body_str()));
             }
         }
 

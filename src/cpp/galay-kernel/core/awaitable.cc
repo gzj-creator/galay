@@ -11,6 +11,9 @@
 #include "awaitable.h"
 #include "../common/error.h"
 #include "io_scheduler.hpp"
+#ifdef USE_EPOLL
+#include "../async/async_aio.h"
+#endif
 #include <cerrno>
 
 namespace galay::kernel
@@ -101,6 +104,92 @@ std::expected<void, IOError> remove_timed_out_io_registration(
     return first_result;
 }
 
+namespace
+{
+
+template <typename AwaitableT>
+void abort_leaf_awaitable(IOController* controller,
+                          AwaitableT* target,
+                          IOEventType event,
+                          std::vector<Waker>& wakers) noexcept
+{
+    if (target == nullptr) {
+        return;
+    }
+    target->m_result = std::unexpected(IOError(kClosed, 0));
+    target->cancel_bound_timeout_timer();
+    controller->remove_awaitable(event);
+    wakers.push_back(std::move(target->m_waker));
+}
+
+} // namespace
+
+void fail_parked_controller_awaitables(IOController* controller,
+                                       std::vector<Waker>& wakers) noexcept
+{
+    if (controller == nullptr) {
+        return;
+    }
+
+    const uint32_t type_bits = static_cast<uint32_t>(controller->m_type);
+    if (controller->m_awaitable[IOController::READ] != nullptr &&
+        controller->m_awaitable[IOController::READ] != controller->m_sequence_owner[IOController::READ]) {
+        if ((type_bits & RECV) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<RecvAwaitable>(), RECV, wakers);
+        } else if ((type_bits & READV) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<ReadvAwaitable>(), READV, wakers);
+        } else if ((type_bits & RECVFROM) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<RecvFromAwaitable>(), RECVFROM, wakers);
+        } else if ((type_bits & FILEREAD) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<FileReadAwaitable>(), FILEREAD, wakers);
+        } else if ((type_bits & FILEWATCH) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<FileWatchAwaitable>(), FILEWATCH, wakers);
+        }
+#ifdef USE_EPOLL
+        else if ((type_bits & AIO) != 0) {
+            auto* aio_batch =
+                static_cast<galay::async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
+            if (aio_batch != nullptr) {
+                aio_batch->m_registered = false;
+                aio_batch->m_result = std::unexpected(IOError(kClosed, 0));
+                controller->remove_awaitable(AIO);
+                wakers.push_back(std::move(aio_batch->m_waker));
+            }
+        }
+#endif
+    }
+
+    if (controller->m_awaitable[IOController::WRITE] != nullptr &&
+        controller->m_awaitable[IOController::WRITE] != controller->m_sequence_owner[IOController::WRITE]) {
+        if ((type_bits & CONNECT) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<ConnectAwaitable>(), CONNECT, wakers);
+        } else if ((type_bits & SEND) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<SendAwaitable>(), SEND, wakers);
+        } else if ((type_bits & WRITEV) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<WritevAwaitable>(), WRITEV, wakers);
+        } else if ((type_bits & SENDFILE) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<SendFileAwaitable>(), SENDFILE, wakers);
+        } else if ((type_bits & FILEWRITE) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<FileWriteAwaitable>(), FILEWRITE, wakers);
+        } else if ((type_bits & SENDTO) != 0) {
+            abort_leaf_awaitable(controller, controller->get_awaitable<SendToAwaitable>(), SENDTO, wakers);
+        }
+    }
+
+    auto* seq_read = controller->m_sequence_owner[IOController::READ];
+    auto* seq_write = controller->m_sequence_owner[IOController::WRITE];
+    if (seq_read != nullptr) {
+        seq_read->m_error = IOError(kClosed, 0);
+        seq_read->on_completed();
+        wakers.push_back(std::move(seq_read->m_waker));
+    }
+    if (seq_write != nullptr && seq_write != seq_read) {
+        seq_write->m_error = IOError(kClosed, 0);
+        seq_write->on_completed();
+        wakers.push_back(std::move(seq_write->m_waker));
+    }
+}
+
 } // namespace detail
 
 /**
@@ -153,14 +242,34 @@ bool AcceptAwaitable::select_ready(GHandle handle) {
     // CQE/cache transfers ownership even if peer lookup or completion loses.
     Host peer;
     if (m_host) {
-        sockaddr_storage address{};
+        Host::AddrStorage address{};
         socklen_t length = sizeof(address);
-        if (::getpeername(handle.fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-            const auto error = static_cast<uint32_t>(errno);
-            AcceptedConnection unconsumed(handle, std::move(peer));
-            return select_error(CompletionReason::kBackendError, IOError(kAcceptFailed, error));
+        if (::getpeername(handle.fd, &address.sa, &length) != 0) {
+            const int saved_err = errno;
+            bool allow_disconnected_peer = false;
+            if (saved_err == ENOTCONN) {
+                int accept_conn = 0;
+                socklen_t opt_len = sizeof(accept_conn);
+                Host::AddrStorage local_addr{};
+                socklen_t local_len = sizeof(local_addr);
+                if (::getsockopt(handle.fd, SOL_SOCKET, SO_ACCEPTCONN, &accept_conn, &opt_len) == 0 &&
+                    accept_conn == 0 &&
+                    ::getsockname(handle.fd, &local_addr.sa, &local_len) == 0) {
+                    if (local_addr.sa.sa_family == AF_INET) {
+                        allow_disconnected_peer = (local_addr.v4.sin_port != 0);
+                    } else if (local_addr.sa.sa_family == AF_INET6) {
+                        allow_disconnected_peer = (local_addr.v6.sin6_port != 0);
+                    }
+                }
+            }
+            if (!allow_disconnected_peer) {
+                const auto error = static_cast<uint32_t>(saved_err);
+                AcceptedConnection unconsumed(handle, std::move(peer));
+                return select_error(CompletionReason::kBackendError, IOError(kAcceptFailed, error));
+            }
+        } else {
+            peer = Host::from_sock_addr(&address.sa, length);
         }
-        peer = Host::from_sock_addr(address);
     }
     return m_operation->try_complete(CompletionReason::kReady,
         AcceptedConnection(handle, std::move(peer)));
@@ -219,7 +328,11 @@ bool RecvAwaitable::await_ready() {
 #ifdef USE_IOURING
     return m_controller->try_consume_ready_recv(m_buffer, m_length, m_result);
 #else
-    return handle_complete(m_controller->m_handle);
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
 #endif
 }
 
@@ -247,11 +360,6 @@ bool SendAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    // Preserve io_uring send_zc path for payloads >= kSendZcThreshold (4096).
-    static constexpr size_t kOptimisticSendLimit = 4096;
-    if (m_length >= kOptimisticSendLimit) {
-        return false;
-    }
     const ssize_t sent = ::send(m_controller->m_handle.fd,
                                 m_buffer,
                                 m_length,
@@ -266,7 +374,11 @@ bool SendAwaitable::await_ready() {
     m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
     return true;
 #else
-    return handle_complete(m_controller->m_handle);
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
 #endif
 }
 
@@ -299,7 +411,11 @@ bool ReadvAwaitable::await_ready() {
 #ifdef USE_IOURING
     return m_controller->try_consume_ready_readv(m_iovecs.data(), m_iovecs.size(), m_result);
 #else
-    return handle_complete(m_controller->m_handle);
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
 #endif
 }
 
@@ -330,14 +446,6 @@ bool WritevAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    static constexpr size_t kOptimisticSendLimit = 4096;
-    size_t total_len = 0;
-    for (const auto& iov : m_iovecs) {
-        total_len += iov.iov_len;
-        if (total_len >= kOptimisticSendLimit) {
-            return false;
-        }
-    }
     struct msghdr msg{};
     msg.msg_iov = const_cast<struct iovec*>(m_iovecs.data());
     msg.msg_iovlen = m_iovecs.size();
@@ -354,7 +462,11 @@ bool WritevAwaitable::await_ready() {
     m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
     return true;
 #else
-    return handle_complete(m_controller->m_handle);
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
 #endif
 }
 
@@ -399,12 +511,64 @@ std::expected<size_t, IOError> FileWriteAwaitable::await_resume() {
     return detail::resume_io_awaitable<FILEWRITE>(*this);
 }
 
+bool RecvFromAwaitable::await_ready() {
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::READ] != nullptr ||
+        m_controller->m_awaitable[IOController::READ] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    return m_controller->try_consume_ready_recv_from(m_buffer, m_length, m_from, m_result);
+#else
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
+#endif
+}
+
 /**
  * @brief 恢复 recvfrom awaitable 并返回已接收字节数
  * @return 成功时返回已接收字节数，失败时返回 IOError
  */
 std::expected<size_t, IOError> RecvFromAwaitable::await_resume() {
     return detail::resume_io_awaitable<RECVFROM>(*this);
+}
+
+bool SendToAwaitable::await_ready() {
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::WRITE] != nullptr ||
+        m_controller->m_awaitable[IOController::WRITE] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    return false;
+#else
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
+#endif
 }
 
 /**
@@ -421,6 +585,32 @@ std::expected<size_t, IOError> SendToAwaitable::await_resume() {
  */
 std::expected<FileWatchResult, IOError> FileWatchAwaitable::await_resume() {
     return detail::resume_io_awaitable<FILEWATCH>(*this);
+}
+
+bool SendFileAwaitable::await_ready() {
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::WRITE] != nullptr ||
+        m_controller->m_awaitable[IOController::WRITE] != nullptr) {
+        return false;
+    }
+    auto* scheduler = detail::current_scheduler();
+    auto* task_state = detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
+        return false;
+    }
+#ifdef USE_IOURING
+    return false;
+#else
+    if (handle_complete(m_controller->m_handle)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
+#endif
 }
 
 /**

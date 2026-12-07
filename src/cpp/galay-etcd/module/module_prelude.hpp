@@ -12,6 +12,13 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
 #if __has_include("../../galay-http/common/http_log.h")
 #include "../../galay-http/common/http_log.h"
 #endif
@@ -110,6 +117,9 @@
 #endif
 #if __has_include("../../galay-kernel/common/scheduler_config.h")
 #include "../../galay-kernel/common/scheduler_config.h"
+#endif
+#if __has_include("../../galay-kernel/common/sleep.hpp")
+#include "../../galay-kernel/common/sleep.hpp"
 #endif
 #if __has_include("../../galay-kernel/common/timer.hpp")
 #include "../../galay-kernel/common/timer.hpp"

@@ -25,9 +25,11 @@ SslEngine::SslEngine(SslContext* ctx)
     , m_handshakeState(SslHandshakeState::NotStarted)
 {
     if (ctx && ctx->is_valid()) {
+        ERR_clear_error();
         m_ssl = SSL_new(ctx->native());
     }
     if (!m_ssl) {
+        ERR_clear_error();
         SSL_LOG_ERROR("[engine] [create]", "SSL_new failed");
     }
 }
@@ -46,12 +48,14 @@ SslEngine::SslEngine(SslEngine&& other) noexcept
     , m_rbio(other.m_rbio)
     , m_wbio(other.m_wbio)
     , m_handshakeState(other.m_handshakeState)
+    , m_input_eof(other.m_input_eof)
 {
     other.m_ssl = nullptr;
     other.m_ctx = nullptr;
     other.m_handshakeState = SslHandshakeState::NotStarted;
     other.m_rbio = nullptr;
     other.m_wbio = nullptr;
+    other.m_input_eof = false;
 }
 
 SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
@@ -65,11 +69,13 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
         m_handshakeState = other.m_handshakeState;
         m_rbio = other.m_rbio;
         m_wbio = other.m_wbio;
+        m_input_eof = other.m_input_eof;
         other.m_ssl = nullptr;
         other.m_ctx = nullptr;
         other.m_handshakeState = SslHandshakeState::NotStarted;
         other.m_rbio = nullptr;
         other.m_wbio = nullptr;
+        other.m_input_eof = false;
     }
     return *this;
 }
@@ -80,6 +86,11 @@ std::expected<void, SslError> SslEngine::set_fd(int fd)
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
     }
 
+    // SSL_set_fd replaces and frees any previously attached BIOs on m_ssl.
+    m_rbio = nullptr;
+    m_wbio = nullptr;
+    m_input_eof = false;
+    ERR_clear_error();
     if (SSL_set_fd(m_ssl, fd) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kSslSetFdFailed));
     }
@@ -99,9 +110,11 @@ std::expected<void, SslError> SslEngine::init_memory_bio()
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
     }
 
+    ERR_clear_error();
     m_rbio = BIO_new(BIO_s_mem());
     m_wbio = BIO_new(BIO_s_mem());
     if (!m_rbio || !m_wbio) {
+        ERR_clear_error();
         SSL_LOG_ERROR("[engine] [bio]", "BIO_new failed");
         if (m_rbio) BIO_free(m_rbio);
         if (m_wbio) BIO_free(m_wbio);
@@ -110,6 +123,7 @@ std::expected<void, SslError> SslEngine::init_memory_bio()
         return std::unexpected(SslError(SslErrorCode::kSslCreateFailed));
     }
 
+    m_input_eof = false;
     // SSL_set_bio 接管 BIO 生命周期，SSL_free 时自动释放
     SSL_set_bio(m_ssl, m_rbio, m_wbio);
     return {};
@@ -124,6 +138,7 @@ std::expected<size_t, SslError> SslEngine::feed_encrypted_input(const char* data
         return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
     }
 
+    clear_open_ssl_error_queue_if_needed();
     const int written = BIO_write(m_rbio, data, static_cast<int>(length));
     if (written < 0) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kReadFailed));
@@ -140,6 +155,7 @@ std::expected<size_t, SslError> SslEngine::extract_encrypted_output(char* buffer
         return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
     }
 
+    ERR_clear_error();
     const int read = BIO_read(m_wbio, buffer, static_cast<int>(length));
     if (read < 0) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
@@ -151,6 +167,60 @@ size_t SslEngine::pending_encrypted_output() const
 {
     if (!m_wbio) return 0;
     return BIO_ctrl_pending(m_wbio);
+}
+
+std::string_view SslEngine::peek_encrypted_output() const noexcept
+{
+    if (!m_wbio) {
+        return {};
+    }
+    char* ptr = nullptr;
+    const long len = BIO_get_mem_data(m_wbio, &ptr);
+    if (len <= 0 || ptr == nullptr) {
+        return {};
+    }
+    return std::string_view(ptr, static_cast<size_t>(len));
+}
+
+void SslEngine::consume_encrypted_output(size_t bytes) noexcept
+{
+    if (!m_wbio || bytes == 0) {
+        return;
+    }
+    const size_t pending = BIO_ctrl_pending(m_wbio);
+    size_t remaining = std::min(bytes, pending);
+    char scratch[4096];
+    while (remaining > 0) {
+        const int chunk = static_cast<int>(std::min(remaining, sizeof(scratch)));
+        const int consumed = BIO_read(m_wbio, scratch, chunk);
+        if (consumed <= 0) {
+            break;
+        }
+        remaining -= static_cast<size_t>(consumed);
+    }
+}
+
+size_t SslEngine::pending_encrypted_input() const noexcept
+{
+    if (!m_rbio) {
+        return 0;
+    }
+    return BIO_ctrl_pending(m_rbio);
+}
+
+void SslEngine::mark_input_eof() noexcept
+{
+    if (!m_rbio) {
+        return;
+    }
+    // BIO_set_mem_eof_return(0) signals real transport EOF to OpenSSL record layer.
+    (void)BIO_set_mem_eof_return(m_rbio, 0);
+    m_input_eof = true;
+}
+
+bool SslEngine::has_received_close_notify() const noexcept
+{
+    return m_ssl != nullptr && (SSL_get_shutdown(m_ssl) & SSL_RECEIVED_SHUTDOWN) != 0;
 }
 
 namespace {
@@ -247,6 +317,7 @@ SslIOResult SslEngine::do_handshake()
 
     m_handshakeState = SslHandshakeState::InProgress;
 
+    ERR_clear_error();
     int ret = SSL_do_handshake(m_ssl);
     if (ret == 1) {
         m_handshakeState = SslHandshakeState::Completed;
@@ -286,12 +357,7 @@ SslIOResult SslEngine::read(char* buffer, size_t length, size_t& bytesRead)
 
     int err = SSL_get_error(m_ssl, ret);
 
-    // 当 ret == 0 且 err == SSL_ERROR_SYSCALL 且 errno == 0 时表示 EOF
-    if (ret == 0 && err == SSL_ERROR_SYSCALL && errno == 0) {
-        return SslIOResult::ZeroReturn;
-    }
-
-    // 当 ret == 0 且 err == SSL_ERROR_ZERO_RETURN 时表示对端正常关闭
+    // 当 ret == 0 且 err == SSL_ERROR_ZERO_RETURN 时表示对端发送了 close_notify 正常关闭
     if (ret == 0 && err == SSL_ERROR_ZERO_RETURN) {
         return SslIOResult::ZeroReturn;
     }
@@ -325,6 +391,7 @@ SslIOResult SslEngine::shutdown()
         return SslIOResult::Success;
     }
 
+    ERR_clear_error();
     int ret = SSL_shutdown(m_ssl);
 
     if (ret == 1) {

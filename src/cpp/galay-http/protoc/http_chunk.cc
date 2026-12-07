@@ -15,12 +15,54 @@ namespace galay::http
 namespace {
 
 constexpr size_t kMaxChunkLineSize = 1024;
+constexpr size_t kMaxChunkTrailerLines = 64;
+
+bool is_valid_trailer_tchar(unsigned char c) noexcept
+{
+    if ((c >= '0' && c <= '9') ||
+        (c >= 'A' && c <= 'Z') ||
+        (c >= 'a' && c <= 'z')) {
+        return true;
+    }
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool is_valid_chunk_trailer_line(std::string_view line) noexcept
+{
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon > 256) {
+        return false;
+    }
+    for (size_t i = 0; i < colon; ++i) {
+        if (!is_valid_trailer_tchar(static_cast<unsigned char>(line[i]))) {
+            return false;
+        }
+    }
+    for (size_t i = colon + 1; i < line.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(line[i]);
+        if (ch == '\0' || ch == '\r' || ch == '\n') {
+            return false;
+        }
+    }
+    return true;
+}
 
 std::expected<size_t, HttpError> parse_chunk_size_line(const std::string& size_buffer)
 {
     const size_t extension_pos = size_buffer.find(';');
     std::string_view size_text(size_buffer.data(),
                                extension_pos == std::string::npos ? size_buffer.size() : extension_pos);
+    // RFC 9112 §7.1: chunk-ext allows BWS (*( SP / HTAB )) before ';' (and OWS at end of size).
+    while (!size_text.empty() && (size_text.back() == ' ' || size_text.back() == '\t')) {
+        size_text.remove_suffix(1);
+    }
     if (size_text.empty()) {
         return std::unexpected(HttpError(kChunkSizeConvertError));
     }
@@ -99,24 +141,41 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
 
         // 检查是否是最后一个chunk
         if (chunk_size == 0) {
-            // 最后一个chunk，需要消费trailing \r\n
-            std::string trailing_buffer;
-            size_t trailing_consumed = 0;
-            if (!find_crlf(iovecs, iov_idx, byte_idx, trailing_buffer, trailing_consumed)) {
-                // trailing CRLF不完整
-                if (has_parsed_chunk) {
-                    return std::pair<bool, size_t>{false, total_consumed};
+            // 最后一个chunk，跳过可选 RFC 9112 trailer-section 直至空行 CRLF
+            size_t trailer_lines = 0;
+            size_t trailers_consumed_total = 0;
+            while (true) {
+                std::string trailing_buffer;
+                size_t trailing_consumed = 0;
+                if (!find_crlf(iovecs, iov_idx, byte_idx, trailing_buffer, trailing_consumed)) {
+                    if (has_parsed_chunk) {
+                        return std::pair<bool, size_t>{false, total_consumed - consumed};
+                    }
+                    return std::unexpected(HttpError(kIncomplete));
                 }
-                return std::unexpected(HttpError(kIncomplete));
-            }
+                trailers_consumed_total += trailing_consumed;
+                size_t adv = trailing_consumed;
+                while (adv > 0 && iov_idx < iovecs.size()) {
+                    const size_t avail = iovecs[iov_idx].iov_len - byte_idx;
+                    if (avail <= adv) {
+                        adv -= avail;
+                        iov_idx++;
+                        byte_idx = 0;
+                    } else {
+                        byte_idx += adv;
+                        adv = 0;
+                    }
+                }
 
-            if (!trailing_buffer.empty()) {
-                // trailing应该是空的
-                return std::unexpected(HttpError(kInvalidChunkFormat));
+                if (trailing_buffer.empty()) {
+                    total_consumed += trailers_consumed_total;
+                    return std::pair<bool, size_t>{true, total_consumed};
+                }
+                if (++trailer_lines > kMaxChunkTrailerLines ||
+                    !is_valid_chunk_trailer_line(trailing_buffer)) {
+                    return std::unexpected(HttpError(kInvalidChunkFormat));
+                }
             }
-
-            total_consumed += trailing_consumed;
-            return std::pair<bool, size_t>{true, total_consumed};
         }
 
         // 计算剩余可用数据
@@ -319,11 +378,16 @@ ChunkParser::parse(const std::vector<iovec>& iovecs,
                     if (c != '\n') {
                         return std::unexpected(HttpError(kInvalidChunkFormat));
                     }
-                    if (!m_line_buffer.empty()) {
+                    if (m_line_buffer.empty()) {
+                        m_phase = Phase::kDone;
+                        return std::pair<bool, size_t>{true, consumed};
+                    }
+                    if (++m_trailer_count > kMaxChunkTrailerLines ||
+                        !is_valid_chunk_trailer_line(m_line_buffer)) {
                         return std::unexpected(HttpError(kInvalidChunkFormat));
                     }
-                    m_phase = Phase::kDone;
-                    return std::pair<bool, size_t>{true, consumed};
+                    m_line_buffer.clear();
+                    continue;
                 }
 
                 if (c == '\r') {
@@ -355,6 +419,7 @@ ChunkParser ChunkParser::clone() const
     copy.m_phase = m_phase;
     copy.m_pending_cr = m_pending_cr;
     copy.m_last_consumed = m_last_consumed;
+    copy.m_trailer_count = m_trailer_count;
     copy.m_last_produced_chunk = m_last_produced_chunk;
     return copy;
 }
@@ -367,6 +432,7 @@ void ChunkParser::reset()
     m_current_chunk_read = 0;
     m_pending_cr = false;
     m_last_consumed = 0;
+    m_trailer_count = 0;
     m_last_produced_chunk = false;
 }
 

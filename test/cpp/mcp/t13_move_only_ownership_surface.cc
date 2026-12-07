@@ -92,7 +92,8 @@ bool moved_parsed_response_keeps_views_readable()
     }
 
     ParsedJsonRpcResponse moved = std::move(parsed.value());
-    if (!require(moved.response.id == 8 && moved.response.hasResult, "moved response lost metadata")) {
+    if (!require(moved.response.id == galay::mcp::RequestId{int64_t{8}} && moved.response.hasResult,
+                 "moved response lost metadata")) {
         return false;
     }
 

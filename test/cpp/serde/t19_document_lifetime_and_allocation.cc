@@ -70,10 +70,10 @@ void* operator new(std::size_t size)
     if (g_count_allocations.load(std::memory_order_relaxed)) {
         g_allocations.fetch_add(1, std::memory_order_relaxed);
     }
-    if (void* ptr = std::malloc(size)) {
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
         return ptr;
     }
-    throw std::bad_alloc();
+    std::abort();
 }
 
 void* operator new[](std::size_t size)
@@ -81,31 +81,75 @@ void* operator new[](std::size_t size)
     if (g_count_allocations.load(std::memory_order_relaxed)) {
         g_allocations.fetch_add(1, std::memory_order_relaxed);
     }
-    if (void* ptr = std::malloc(size)) {
+    if (void* ptr = std::malloc(size == 0 ? 1 : size)) {
         return ptr;
     }
-    throw std::bad_alloc();
+    std::abort();
 }
 
-void operator delete(void* ptr) noexcept
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept
 {
-    std::free(ptr);
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    return std::malloc(size == 0 ? 1 : size);
 }
 
-void operator delete(void* ptr, std::size_t) noexcept
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept
 {
-    std::free(ptr);
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    return std::malloc(size == 0 ? 1 : size);
 }
 
-void operator delete[](void* ptr) noexcept
+void* operator new(std::size_t size, std::align_val_t alignment)
 {
-    std::free(ptr);
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::size_t align_val = static_cast<std::size_t>(alignment);
+    const std::size_t effective_align = align_val < sizeof(void*) ? sizeof(void*) : align_val;
+    const std::size_t rounded = ((size == 0 ? 1 : size) + effective_align - 1) & ~(effective_align - 1);
+    if (void* ptr = std::aligned_alloc(effective_align, rounded)) {
+        return ptr;
+    }
+    std::abort();
 }
 
-void operator delete[](void* ptr, std::size_t) noexcept
+void* operator new[](std::size_t size, std::align_val_t alignment)
 {
-    std::free(ptr);
+    return ::operator new(size, alignment);
 }
+
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept
+{
+    if (g_count_allocations.load(std::memory_order_relaxed)) {
+        g_allocations.fetch_add(1, std::memory_order_relaxed);
+    }
+    const std::size_t align_val = static_cast<std::size_t>(alignment);
+    const std::size_t effective_align = align_val < sizeof(void*) ? sizeof(void*) : align_val;
+    const std::size_t rounded = ((size == 0 ? 1 : size) + effective_align - 1) & ~(effective_align - 1);
+    return std::aligned_alloc(effective_align, rounded);
+}
+
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t& tag) noexcept
+{
+    return ::operator new(size, alignment, tag);
+}
+
+void operator delete(void* ptr) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
 
 int main()
 {

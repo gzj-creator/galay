@@ -36,13 +36,19 @@ enum class BsonType : uint8_t
     Document = 0x03,    ///< 嵌套文档
     Array = 0x04,       ///< 数组
     Binary = 0x05,      ///< 二进制数据
+    Undefined = 0x06,   ///< BSON Undefined（已弃用）
     ObjectId = 0x07,    ///< 12 字节 ObjectId
     Bool = 0x08,        ///< 布尔值
     DateTime = 0x09,    ///< UTC 日期时间（毫秒时间戳）
     Null = 0x0A,        ///< 空值
+    Regex = 0x0B,       ///< 正则表达式（pattern cstring + options cstring）
+    JavaScript = 0x0D,  ///< JavaScript 代码字符串
     Int32 = 0x10,       ///< 32 位整数
     Timestamp = 0x11,   ///< MongoDB 内部时间戳
     Int64 = 0x12,       ///< 64 位整数
+    Decimal128 = 0x13,  ///< 128 位十进制浮点数
+    MaxKey = 0x7F,      ///< 比较最大哨兵键
+    MinKey = 0xFF,      ///< 比较最小哨兵键
 };
 
 /**

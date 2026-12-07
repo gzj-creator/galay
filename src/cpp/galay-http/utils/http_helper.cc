@@ -23,6 +23,16 @@ HttpResponse build_html_response(HttpStatusCode code, std::string body)
         .build_move();
 }
 
+HttpResponse build_bodiless_response(HttpStatusCode code, bool with_zero_content_length = false)
+{
+    Http1_1ResponseBuilder builder;
+    builder.status(code).header("Server", GALAY_SERVER);
+    if (with_zero_content_length) {
+        builder.header("Content-Length", "0");
+    }
+    return builder.build_move();
+}
+
 } // namespace
 
     HttpRequest HttpHelper::default_get(std::string_view uri)
@@ -130,22 +140,22 @@ HttpResponse build_html_response(HttpStatusCode code, std::string body)
 
     HttpResponse HttpHelper::default_continue()
     {
-        return build_html_response(HttpStatusCode::Continue_100, "<html><body><h1>100 Continue</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::Continue_100);
     }
 
     HttpResponse HttpHelper::default_switching_protocol()
     {
-        return build_html_response(HttpStatusCode::SwitchingProtocol_101, "<html><body><h1>101 Switching Protocol</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::SwitchingProtocol_101);
     }
 
     HttpResponse HttpHelper::default_processing()
     {
-        return build_html_response(HttpStatusCode::Processing_102, "<html><body><h1>102 Processing</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::Processing_102);
     }
 
     HttpResponse HttpHelper::default_early_hints()
     {
-        return build_html_response(HttpStatusCode::EarlyHints_103, "<html><body><h1>103 Early Hints</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::EarlyHints_103);
     }
 
     HttpResponse HttpHelper::default_created()
@@ -165,12 +175,12 @@ HttpResponse build_html_response(HttpStatusCode code, std::string body)
 
     HttpResponse HttpHelper::default_no_content()
     {
-        return build_html_response(HttpStatusCode::NoContent_204, "<html><body><h1>204 No Content</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::NoContent_204);
     }
 
     HttpResponse HttpHelper::default_reset_content()
     {
-        return build_html_response(HttpStatusCode::ResetContent_205, "<html><body><h1>205 Reset Content</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::ResetContent_205, true);
     }
 
     HttpResponse HttpHelper::default_partial_content()
@@ -215,7 +225,7 @@ HttpResponse build_html_response(HttpStatusCode code, std::string body)
 
     HttpResponse HttpHelper::default_not_modified()
     {
-        return build_html_response(HttpStatusCode::NotModified_304, "<html><body><h1>304 Not Modified</h1></body></html>");
+        return build_bodiless_response(HttpStatusCode::NotModified_304);
     }
 
     HttpResponse HttpHelper::default_use_proxy()

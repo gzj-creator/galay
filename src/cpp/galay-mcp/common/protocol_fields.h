@@ -86,12 +86,13 @@ constexpr auto reflect_fields(std::type_identity<ToolCallResult>) {
 }
 constexpr auto reflect_fields(std::type_identity<JsonRpcRequest>) {
     return std::make_tuple(json::make_field("jsonrpc", &JsonRpcRequest::jsonrpc),
-        json::make_field("id", &JsonRpcRequest::id, json::FieldPolicy{.omit_empty = true}),
+        json::make_field("id", &JsonRpcRequest::id, json::FieldPolicy{.omit_empty = true, .reject_null = true}),
         json::make_field("method", &JsonRpcRequest::method),
         json::make_field("params", &JsonRpcRequest::params, json::FieldPolicy{.raw = true, .omit_empty = true}));
 }
 constexpr auto reflect_fields(std::type_identity<JsonRpcResponse>) {
-    return std::make_tuple(json::make_field("jsonrpc", &JsonRpcResponse::jsonrpc), json::make_field("id", &JsonRpcResponse::id),
+    return std::make_tuple(json::make_field("jsonrpc", &JsonRpcResponse::jsonrpc),
+        json::make_field("id", &JsonRpcResponse::id),
         json::make_field("result", &JsonRpcResponse::result, json::FieldPolicy{.raw = true, .omit_empty = true}),
         json::make_field("error", &JsonRpcResponse::error, json::FieldPolicy{.raw = true, .omit_empty = true}));
 }

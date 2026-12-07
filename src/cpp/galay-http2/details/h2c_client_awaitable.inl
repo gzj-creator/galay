@@ -198,9 +198,19 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
     if (manager == nullptr) {
         return false;
     }
+    // RFC 9113 / RFC 7540 §3.2: HTTP/1.1 Upgrade request occupies Stream 1
+    // (already HalfClosedLocal); subsequent client streams MUST start at Stream 3.
+    client.m_next_stream_id = 3;
+    manager->set_next_local_stream_id(3);
+    auto upgrade_stream = client.m_conn->create_stream(1);
+    upgrade_stream->set_state(Http2StreamState::HalfClosedLocal);
+    upgrade_stream->set_end_stream_sent();
+    client.m_upgrade_stream = std::move(upgrade_stream);
+
     if (!manager->start_with_scheduler(
             scheduler,
             [](Http2Stream::ptr) -> Task<void> { co_return; })) {
+        client.m_upgrade_stream.reset();
         client.m_upgrade_result = false;
         return false;
     }

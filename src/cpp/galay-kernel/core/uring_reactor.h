@@ -174,6 +174,11 @@ public:
      * @return 无返回值
      */
     void stop_accepts();
+    /**
+     * @brief owner 停机入口：唤醒所有挂起的非 accept awaitable 并注入 kClosed
+     * @return 无返回值
+     */
+    void stop_non_accepts();
 
     /**
      * @brief 等待完成事件并通过 wake coordinator 分发唤醒
@@ -238,12 +243,17 @@ private:
      * @param flags 协议或操作标志
      * @return 无返回值
      */
+    int add_recv_one_shot(IOController* controller, RecvAwaitable* awaitable);
+    int add_readv_one_shot(IOController* controller, ReadvAwaitable* awaitable);
+    SqeRequestHandle* make_tracked_request(IOController* controller, IOController::Index slot);
+    int submit_ring() noexcept;
     void prepare_send_sqe(struct io_uring_sqe* sqe,
                         SqeRequestHandle* handle,
                         int fd,
                         const void* buffer,
                         size_t length,
-                        int flags);
+                        int flags,
+                        bool buffer_owned = false);
     /**
      * @brief 为 sequence awaitable 提交指定槽位的 SQE
      * @param slot 队列槽位
@@ -321,9 +331,12 @@ private:
     static constexpr uint16_t kRecvFromBufferCount = 256;  ///< UDP provided buffer ring 的 buffer 数量
     static constexpr size_t kRecvFromBufferSize =
         65536 + sizeof(uint32_t) * 4 + sizeof(sockaddr_storage);  ///< 覆盖最大 UDP payload 与 recvmsg 元数据
-    static constexpr size_t kSendZcThreshold = 4096;  ///< 大于等于该阈值的 send 请求优先尝试 send_zc
+    static constexpr size_t kSendZcThreshold = 4096;  ///< 大于等于该阈值的自有缓冲 send 请求优先尝试 send_zc
+    static constexpr size_t kReadyRecvHighWaterMark = 16;  ///< 无等待者时单连接缓存的 ready recv 块数高水位
 
     struct io_uring m_ring {};  ///< io_uring ring 实例
+    std::vector<std::weak_ptr<SqeHandleArena>> m_tracked_arenas;  ///< 连接级 SqeHandleArena 弱引用表（热路径零写）
+    uint64_t m_submit_epoch = 1;  ///< 每次向内核提交 SQ 时递增，用于区分未提交 SQE 与已提交 SQE
     int m_queue_depth = 0;  ///< ring 队列深度
     int m_event_fd = -1;  ///< 跨线程唤醒用 eventfd
     uint64_t m_eventfd_buf = 0;  ///< eventfd 读缓冲

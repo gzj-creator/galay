@@ -344,6 +344,7 @@ void verify_request_limits() {
 
     const std::string oversized_body =
         "POST /ok HTTP/1.1\r\n"
+        "Host: a\r\n"
         "Content-Length: 5\r\n"
         "\r\n"
         "12345";
@@ -438,6 +439,7 @@ void verify_route_mode_limit_responses()
     g_stage = 9;
     assert_contains(send_raw_http(port,
         "POST /ok HTTP/1.1\r\n"
+        "Host: a\r\n"
         "Content-Length: 5\r\n"
         "Connection: close\r\n"
         "\r\n"

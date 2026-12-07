@@ -872,51 +872,51 @@ public:
 
     static void* operator new(std::size_t size) noexcept
     {
-        return detail::allocate_frame_storage(size, alignof(std::max_align_t));
+        return detail::allocate_task_frame_storage(size, alignof(std::max_align_t));
     }
 
     static void* operator new(std::size_t size,
                               std::align_val_t alignment) noexcept
     {
-        return detail::allocate_frame_storage(size,
-                                            static_cast<std::size_t>(alignment));
+        return detail::allocate_task_frame_storage(size,
+                                                   static_cast<std::size_t>(alignment));
     }
 
     static void operator delete(void* ptr) noexcept
     {
-        detail::release_frame_storage(ptr, 0, alignof(std::max_align_t));
+        detail::release_task_frame_storage(ptr, 0, alignof(std::max_align_t));
     }
 
     static void operator delete(void* ptr, std::size_t size) noexcept
     {
-        detail::release_frame_storage(ptr, size, alignof(std::max_align_t));
+        detail::release_task_frame_storage(ptr, size, alignof(std::max_align_t));
     }
 
     static void operator delete(void* ptr, std::align_val_t alignment) noexcept
     {
-        detail::release_frame_storage(ptr, 0, static_cast<std::size_t>(alignment));
+        detail::release_task_frame_storage(ptr, 0, static_cast<std::size_t>(alignment));
     }
 
     static void operator delete(void* ptr,
                                 std::size_t size,
                                 std::align_val_t alignment) noexcept
     {
-        detail::release_frame_storage(ptr,
-                                     size,
-                                     static_cast<std::size_t>(alignment));
+        detail::release_task_frame_storage(ptr,
+                                           size,
+                                           static_cast<std::size_t>(alignment));
     }
 
     static void* operator new(std::size_t size, const std::nothrow_t&) noexcept
     {
-        return detail::allocate_frame_storage(size, alignof(std::max_align_t));
+        return detail::allocate_task_frame_storage(size, alignof(std::max_align_t));
     }
 
     static void* operator new(std::size_t size,
                               std::align_val_t alignment,
                               const std::nothrow_t&) noexcept
     {
-        return detail::allocate_frame_storage(size,
-                                            static_cast<std::size_t>(alignment));
+        return detail::allocate_task_frame_storage(size,
+                                                   static_cast<std::size_t>(alignment));
     }
 
     /**
@@ -935,7 +935,7 @@ public:
     {
         auto* promise = static_cast<Promise*>(this);
         auto handle = std::coroutine_handle<Promise>::from_promise(*promise);
-        auto* state = new (std::nothrow) TaskState(handle);
+        auto* state = detail::allocate_task_state_for_frame(handle.address(), handle);
         if (state == nullptr) {
             return {};
         }

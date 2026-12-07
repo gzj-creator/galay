@@ -106,10 +106,11 @@ int main() {
         "int EpollReactor::remove(IOController* controller, IOController::Index slot)",
         "int EpollReactor::process_sequence");
     passed = expect_token(remove,
-                         "controller->m_persistent_events &= ~direction;",
+                         "controller->m_persistent_events & direction",
                          "remove") && passed;
-    if (contains(remove, "controller->m_persistent_events = 0;")) {
-        std::cerr << "[T149] remove path must not clear both directions\n";
+    if (contains(remove, "controller->m_persistent_events &= ~direction;") ||
+        contains(remove, "controller->m_persistent_events = 0;")) {
+        std::cerr << "[T149] remove path must keep m_persistent_events armed across timeouts\n";
         passed = false;
     }
 

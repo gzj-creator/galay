@@ -257,7 +257,9 @@ void test_ring_buffer() {
 void test_byte_meta_data_helpers() {
     std::cout << "=== Testing ByteMetaData helpers ===" << std::endl;
 
-    ByteMetaData meta = malloc_bytes(8);
+    auto meta_res = malloc_bytes(8);
+    assert(meta_res.has_value());
+    ByteMetaData meta = *meta_res;
     assert(meta.data != nullptr);
     assert(meta.size == 0);
     assert(meta.capacity == 8);
@@ -265,14 +267,17 @@ void test_byte_meta_data_helpers() {
     std::memcpy(meta.data, "abcd", 4);
     meta.size = 4;
 
-    ByteMetaData copy = deep_copy_bytes(meta);
+    auto copy_res = deep_copy_bytes(meta);
+    assert(copy_res.has_value());
+    ByteMetaData copy = *copy_res;
     assert(copy.data != nullptr);
     assert(copy.data != meta.data);
     assert(copy.size == 4);
     assert(copy.capacity == 8);
     assert(std::memcmp(copy.data, "abcd", 4) == 0);
 
-    realloc_bytes(copy, 2);
+    auto realloc_res = realloc_bytes(copy, 2);
+    assert(realloc_res.has_value());
     assert(copy.size == 2);
     assert(copy.capacity == 2);
     assert(std::memcmp(copy.data, "ab", 2) == 0);
@@ -296,14 +301,18 @@ void test_bytes_container() {
     std::cout << "=== Testing Bytes ===" << std::endl;
 
     std::string source = "hello";
-    Bytes owned(source);
+    auto owned_res = Bytes::create(source);
+    assert(owned_res.has_value());
+    Bytes owned = std::move(*owned_res);
     source[0] = 'H';
     assert(owned.to_string() == "hello");
     assert(owned.size() == 5);
     assert(owned.capacity() == 5);
     assert(!owned.empty());
 
-    Bytes literal("hello", 5);
+    auto literal_res = Bytes::create("hello", 5);
+    assert(literal_res.has_value());
+    Bytes literal = std::move(*literal_res);
     assert(owned == literal);
     assert(!(owned != literal));
 
@@ -322,7 +331,9 @@ void test_bytes_container() {
     assert(owned.empty());
     assert(owned.data() == nullptr);
 
-    Bytes assigned(4);
+    auto assigned_res = Bytes::with_capacity(4);
+    assert(assigned_res.has_value());
+    Bytes assigned = std::move(*assigned_res);
     assigned = std::move(moved);
     assert(assigned.to_string() == "hello");
     assert(moved.empty());

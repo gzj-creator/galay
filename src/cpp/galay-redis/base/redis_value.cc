@@ -2,7 +2,79 @@
 
 namespace galay::redis
 {
-    // RedisValue实现
+    RedisArrayView RedisValueView::to_array() const noexcept
+    {
+        if (m_reply && m_reply->is_array()) {
+            return RedisArrayView(m_reply->as_array());
+        }
+        return RedisArrayView{};
+    }
+
+    std::map<std::string, RedisValue> RedisValueView::to_map() const
+    {
+        std::map<std::string, RedisValue> result;
+        if (m_reply && (m_reply->is_map() || m_reply->is_attribute())) {
+            for (const auto& [key, value] : m_reply->as_map()) {
+                result.emplace(key.as_string(), RedisValue(value.clone()));
+            }
+        }
+        return result;
+    }
+
+    std::vector<RedisValue> RedisValueView::to_set() const
+    {
+        std::vector<RedisValue> result;
+        if (m_reply && m_reply->is_set()) {
+            const auto& set_data = m_reply->as_array();
+            result.reserve(set_data.size());
+            for (const auto& elem : set_data) {
+                result.emplace_back(elem.clone());
+            }
+        }
+        return result;
+    }
+
+    std::vector<RedisValue> RedisValueView::to_push() const
+    {
+        std::vector<RedisValue> result;
+        if (m_reply && m_reply->is_push()) {
+            const auto& push_data = m_reply->as_array();
+            result.reserve(push_data.size());
+            for (const auto& elem : push_data) {
+                result.emplace_back(elem.clone());
+            }
+        }
+        return result;
+    }
+
+    const protocol::RedisReply& RedisValueView::get_reply() const noexcept
+    {
+        static const protocol::RedisReply empty;
+        return m_reply ? *m_reply : empty;
+    }
+
+    RedisValue RedisValueView::clone() const
+    {
+        return m_reply ? RedisValue(m_reply->clone()) : RedisValue{};
+    }
+
+    RedisValueView::operator RedisValue() const
+    {
+        return clone();
+    }
+
+    std::vector<RedisValue> RedisArrayView::to_vector() const
+    {
+        std::vector<RedisValue> result;
+        result.reserve(m_span.size());
+        for (const auto& elem : m_span) {
+            result.emplace_back(elem.clone());
+        }
+        return result;
+    }
+
+    // ======================== RedisValue ========================
+
     RedisValue::RedisValue()
         : m_reply()
     {
@@ -31,7 +103,6 @@ namespace galay::redis
         return RedisValue(m_reply.clone());
     }
 
-    // 静态工厂方法：创建错误类型的RedisValue
     RedisValue RedisValue::from_error(const std::string& error_msg)
     {
         protocol::RedisReply reply(protocol::RespType::Error, error_msg);
@@ -103,17 +174,12 @@ namespace galay::redis
         return m_reply.is_array();
     }
 
-    std::vector<RedisValue> RedisValue::to_array() const &
+    RedisArrayView RedisValue::to_array() const & noexcept
     {
-        std::vector<RedisValue> result;
         if (m_reply.is_array()) {
-            const auto& arr = m_reply.as_array();
-            result.reserve(arr.size());
-            for (const auto& elem : arr) {
-                result.emplace_back(elem.clone());
-            }
+            return RedisArrayView(m_reply.as_array());
         }
-        return result;
+        return RedisArrayView{};
     }
 
     std::vector<RedisValue> RedisValue::to_array() &&
@@ -187,10 +253,10 @@ namespace galay::redis
     {
         std::vector<RedisValue> result;
         if (m_reply.is_set()) {
-            const auto& set_data = m_reply.as_array();  // Set uses array internally
+            const auto& set_data = m_reply.as_array();
             result.reserve(set_data.size());
             for (const auto& elem : set_data) {
-                result.push_back(RedisValue(elem.clone()));
+                result.emplace_back(elem.clone());
             }
         }
         return result;
@@ -226,7 +292,7 @@ namespace galay::redis
             const auto& push_data = m_reply.as_array();
             result.reserve(push_data.size());
             for (const auto& elem : push_data) {
-                result.push_back(RedisValue(elem.clone()));
+                result.emplace_back(elem.clone());
             }
         }
         return result;
@@ -265,7 +331,8 @@ namespace galay::redis
         return m_reply.is_verbatim_string() ? m_reply.as_string() : std::string{};
     }
 
-    // RedisAsyncValue实现
+    // ======================== RedisAsyncValue ========================
+
     RedisAsyncValue::RedisAsyncValue()
         : RedisValue()
     {
@@ -291,4 +358,5 @@ namespace galay::redis
     {
         return RedisAsyncValue(m_reply.clone());
     }
-}
+
+} // namespace galay::redis

@@ -216,7 +216,18 @@ std::expected<void, DpdkError> detail::reply_arp(QueueContext& context, Mbuf& pa
         fresh->set_tx_offload(0, 0, 0);
         return context.send(std::move(*fresh));
     }
+    constexpr size_t arp_frame_size = net::EthernetView::kHeaderLength + arp::ArpMessage::kWireSize;
     auto frame = packet.data();
+    if (frame.size() < arp_frame_size) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    if (frame.size() > arp_frame_size) {
+        const auto trimmed = packet.trim(frame.size() - arp_frame_size);
+        if (!trimmed) {
+            return std::unexpected(trimmed.error());
+        }
+        frame = packet.data();
+    }
     if (!net::write_ethernet(frame, request.sender_mac, mac, net::kEtherTypeArp) ||
         !arp::write_arp(frame.subspan(net::EthernetView::kHeaderLength),
                         {arp::ArpOperation::kReply, mac, address, request.sender_mac, request.sender_ip})) {

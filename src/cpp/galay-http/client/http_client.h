@@ -13,6 +13,7 @@
 
 #include "../kernel/http_session.h"
 #include "../common/http_log.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/task.h"
 #include "../protoc/http_header.h"
@@ -69,7 +70,14 @@ struct HttpUrl {
         result.is_secure = (result.scheme == "https");
 
         const size_t authority_begin = scheme_end + 3;
-        const size_t path_begin = url.find('/', authority_begin);
+        const size_t slash_pos = url.find('/', authority_begin);
+        const size_t query_pos = url.find('?', authority_begin);
+        size_t path_begin = std::string::npos;
+        if (slash_pos != std::string::npos && query_pos != std::string::npos) {
+            path_begin = std::min(slash_pos, query_pos);
+        } else {
+            path_begin = (slash_pos != std::string::npos) ? slash_pos : query_pos;
+        }
         const std::string authority = path_begin == std::string::npos
             ? url.substr(authority_begin)
             : url.substr(authority_begin, path_begin - authority_begin);
@@ -77,24 +85,51 @@ struct HttpUrl {
             return std::nullopt;
         }
 
-        const size_t colon = authority.find(':');
-        if (colon == std::string::npos) {
-            result.host = authority;
-            result.port = result.is_secure ? 443 : 80;
+        if (authority.front() == '[') {
+            const size_t close_bracket = authority.find(']');
+            if (close_bracket == std::string::npos || close_bracket == 1) {
+                return std::nullopt;
+            }
+            result.host = authority.substr(1, close_bracket - 1);
+            if (close_bracket + 1 == authority.size()) {
+                result.port = result.is_secure ? 443 : 80;
+            } else if (authority[close_bracket + 1] == ':') {
+                const std::string port_text = authority.substr(close_bracket + 2);
+                if (port_text.empty()) {
+                    return std::nullopt;
+                }
+                int port = 0;
+                const auto* begin = port_text.data();
+                const auto* end = begin + port_text.size();
+                auto [ptr, ec] = std::from_chars(begin, end, port);
+                if (ec != std::errc{} || ptr != end || port <= 0 || port > 65535) {
+                    return std::nullopt;
+                }
+                result.port = port;
+            } else {
+                return std::nullopt;
+            }
         } else {
-            result.host = authority.substr(0, colon);
-            const std::string port_text = authority.substr(colon + 1);
-            if (result.host.empty() || port_text.empty()) {
-                return std::nullopt;
+            const size_t colon = authority.find(':');
+            if (colon == std::string::npos) {
+                result.host = authority;
+                result.port = result.is_secure ? 443 : 80;
+            } else {
+                result.host = authority.substr(0, colon);
+                const std::string port_text = authority.substr(colon + 1);
+                if (result.host.empty() || port_text.empty() ||
+                    port_text.find(':') != std::string::npos) {
+                    return std::nullopt;
+                }
+                int port = 0;
+                const auto* begin = port_text.data();
+                const auto* end = begin + port_text.size();
+                auto [ptr, ec] = std::from_chars(begin, end, port);
+                if (ec != std::errc{} || ptr != end || port <= 0 || port > 65535) {
+                    return std::nullopt;
+                }
+                result.port = port;
             }
-            int port = 0;
-            const auto* begin = port_text.data();
-            const auto* end = begin + port_text.size();
-            auto [ptr, ec] = std::from_chars(begin, end, port);
-            if (ec != std::errc{} || ptr != end || port <= 0 || port > 65535) {
-                return std::nullopt;
-            }
-            result.port = port;
         }
 
         if (result.host.empty()) {
@@ -103,11 +138,23 @@ struct HttpUrl {
 
         if (path_begin == std::string::npos) {
             result.path = "/";
+        } else if (url[path_begin] == '?') {
+            result.path = "/" + url.substr(path_begin);
         } else {
             result.path = url.substr(path_begin);
         }
 
         return result;
+    }
+
+    std::string host_header_value() const {
+        const bool is_ipv6_literal = host.find(':') != std::string::npos;
+        const std::string formatted_host = is_ipv6_literal ? ("[" + host + "]") : host;
+        const int default_port = is_secure ? 443 : 80;
+        if (port == default_port || port <= 0) {
+            return formatted_host;
+        }
+        return formatted_host + ":" + std::to_string(port);
     }
 };
 
@@ -203,7 +250,14 @@ public:
             }
         }
 
-        m_socket.reset(new (std::nothrow) SocketType(IPType::IPV4));
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket.reset(new (std::nothrow) SocketType(ip_type));
         if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
@@ -211,20 +265,22 @@ public:
 
         auto nonblock_result = m_socket->option().handle_non_block();
         if (!nonblock_result) {
+            (void)co_await m_socket->close();
             m_socket.reset();
             co_return std::unexpected(nonblock_result.error());
         }
         if (m_config.tcp_no_delay) {
             auto nodelay_result = m_socket->option().handle_tcp_no_delay();
             if (!nodelay_result) {
+                (void)co_await m_socket->close();
                 m_socket.reset();
                 co_return std::unexpected(nodelay_result.error());
             }
         }
 
-        Host server_host(IPType::IPV4, m_url.host, m_url.port);
-        auto connect_result = co_await m_socket->connect(server_host);
+        auto connect_result = co_await m_socket->connect(*resolved);
         if (!connect_result) {
+            (void)co_await m_socket->close();
             m_socket.reset();
             co_return std::unexpected(connect_result.error());
         }
@@ -247,7 +303,7 @@ public:
             return std::unexpected(HttpError(kTcpConnectError, "Client not connected"));
         }
         return std::make_unique<HttpSessionImpl<SocketType>>(
-            *m_socket, ring_buffer_size, reader_setting, writer_setting);
+            *m_socket, ring_buffer_size, reader_setting, writer_setting, m_url.host_header_value());
     }
 
     /**
@@ -384,7 +440,14 @@ public:
             HTTP_LOG_WARN("[connect] [scheme]", "non-secure URL used with HttpsClient");
         }
 
-        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx));
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
         if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
@@ -392,26 +455,30 @@ public:
 
         auto nonblock_result = m_socket->option().handle_non_block();
         if (!nonblock_result) {
+            (void)co_await m_socket->close();
             m_socket.reset();
             co_return std::unexpected(nonblock_result.error());
         }
         if (m_https_config.tcp_no_delay) {
             auto nodelay_result = m_socket->option().handle_tcp_no_delay();
             if (!nodelay_result) {
+                (void)co_await m_socket->close();
                 m_socket.reset();
                 co_return std::unexpected(nodelay_result.error());
             }
         }
 
-        // 设置 SNI (Server Name Indication)
-        auto sni_result = m_socket->set_hostname(m_url.host);
-        if (!sni_result) {
-            HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", m_url.host);
+        // RFC 6066 §3: 仅对域名设置 SNI，IP 字面量不发送 SNI
+        if (!Host(IPType::AUTO, m_url.host, 0).valid()) {
+            auto sni_result = m_socket->set_hostname(m_url.host);
+            if (!sni_result) {
+                HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", m_url.host);
+            }
         }
 
-        Host server_host(IPType::IPV4, m_url.host, m_url.port);
-        auto connect_result = co_await m_socket->connect(server_host);
+        auto connect_result = co_await m_socket->connect(*resolved);
         if (!connect_result) {
+            (void)co_await m_socket->close();
             m_socket.reset();
             co_return std::unexpected(connect_result.error());
         }
@@ -450,6 +517,13 @@ private:
             auto result = m_ssl_ctx.load_ca_certificate(m_https_config.ca_path);
             if (!result) {
                 HTTP_LOG_ERROR("[ssl] [ca] [fail]", "path={}", m_https_config.ca_path);
+                m_ssl_context_ready = false;
+                return;
+            }
+        } else if (m_https_config.verify_peer) {
+            auto default_ca_res = m_ssl_ctx.use_default_ca();
+            if (!default_ca_res) {
+                HTTP_LOG_ERROR("[ssl] [default-ca] [fail]", "err={}", default_ca_res.error().message());
                 m_ssl_context_ready = false;
                 return;
             }

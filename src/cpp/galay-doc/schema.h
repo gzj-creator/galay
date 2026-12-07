@@ -9,6 +9,7 @@
 #define GALAY_DOC_SCHEMA_H
 
 #include <galay/cpp/galay-http/server/schema_model.h>
+#include <serde/json/json.hpp>
 #include <serde/reflect/reflect.hpp>
 
 #include <algorithm>
@@ -127,17 +128,61 @@ ApiResult<void> enum_contract() {
     return {};
 }
 
+template<class T>
+struct UnwrapInlineTable {
+    static constexpr bool value = false;
+    using type = T;
+};
+template<class T>
+struct UnwrapInlineTable<common::InlineTable<T>> {
+    static constexpr bool value = true;
+    using type = T;
+};
+
+template<class T>
+constexpr bool is_raw_json_carrier(SchemaUse use) noexcept {
+    return std::same_as<T, json::RawValue> ||
+           std::same_as<T, std::string> ||
+           (use == SchemaUse::output && std::same_as<T, std::string_view>);
+}
+
+inline bool same_wire_policy(const json::FieldPolicy& left, const json::FieldPolicy& right) noexcept {
+    return left.raw == right.raw &&
+           left.optional == right.optional &&
+           left.omit_empty == right.omit_empty &&
+           left.omit_false == right.omit_false &&
+           left.object_only == right.object_only &&
+           left.array_only == right.array_only &&
+           left.presence_object == right.presence_object &&
+           left.empty_object == right.empty_object &&
+           left.reject_null == right.reject_null;
+}
+
 template<class Static, class Runtime>
 bool same_field(const Static& stable, const Runtime& current) {
     if constexpr (requires { stable.pointer == current.pointer; stable.name; current.name; }) {
         if (stable.pointer == nullptr || current.pointer == nullptr ||
             stable.name != current.name || stable.pointer != current.pointer) return false;
+        if constexpr ((requires { stable.options; }) != (requires { current.options; })) {
+            return false;
+        }
         if constexpr (requires { stable.options; current.options; }) {
-            return stable.options.description == current.options.description &&
-                stable.options.minimum == current.options.minimum && stable.options.maximum == current.options.maximum &&
-                stable.options.min_length == current.options.min_length && stable.options.max_length == current.options.max_length &&
-                stable.options.min_items == current.options.min_items && stable.options.max_items == current.options.max_items;
-        } else return !(requires { stable.options; }) && !(requires { current.options; });
+            if (!(stable.options.description == current.options.description &&
+                  stable.options.minimum == current.options.minimum && stable.options.maximum == current.options.maximum &&
+                  stable.options.min_length == current.options.min_length && stable.options.max_length == current.options.max_length &&
+                  stable.options.min_items == current.options.min_items && stable.options.max_items == current.options.max_items)) {
+                return false;
+            }
+        }
+        if constexpr ((requires { stable.wire_policy; }) != (requires { current.wire_policy; })) {
+            return false;
+        }
+        if constexpr (requires { stable.wire_policy; current.wire_policy; }) {
+            if (!same_wire_policy(stable.wire_policy, current.wire_policy)) {
+                return false;
+            }
+        }
+        return true;
     }
     return false;
 }
@@ -157,6 +202,8 @@ constexpr bool needs_instance_contract_walk() {
     using U = std::remove_cvref_t<T>;
     if constexpr ((std::same_as<U, Seen> || ...) || sizeof...(Seen) >= 128) {
         return false;
+    } else if constexpr (UnwrapInlineTable<U>::value) {
+        return needs_instance_contract_walk<typename UnwrapInlineTable<U>::type, Seen..., U>();
     } else if constexpr (reflect::is_optional_v<U>) {
         return needs_instance_contract_walk<typename reflect::is_optional<U>::value_type, Seen..., U>();
     } else if constexpr (Sequence<U>::value) {
@@ -176,6 +223,9 @@ ApiResult<void> contract(const T* value) {
     using U = std::remove_cvref_t<T>;
     if constexpr ((std::same_as<U, Seen> || ...) || sizeof...(Seen) >= 128) {
         return std::unexpected(error(ApiErrorCode::kInvalidSchema, "recursive contract is unsupported"));
+    } else if constexpr (UnwrapInlineTable<U>::value) {
+        using Inner = typename UnwrapInlineTable<U>::type;
+        return contract<Inner, Seen..., U>(value ? std::addressof(value->value) : nullptr);
     } else if constexpr (reflect::is_optional_v<U>) {
         using Member = typename reflect::is_optional<U>::value_type;
         return contract<Member, Seen..., U>(value && *value ? std::addressof(**value) : nullptr);
@@ -252,11 +302,116 @@ ApiResult<Schema> build(SchemaUse use);
 
 template<class Member, class... Seen, class Descriptor>
 ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
+    if (use != SchemaUse::input && use != SchemaUse::output) {
+        return std::unexpected(error(ApiErrorCode::kInvalidMetadata, "invalid schema use"));
+    }
     if (auto checked = validate_metadata<Member>(descriptor); !checked) {
         return std::unexpected(std::move(checked.error()));
     }
+    if constexpr (requires { descriptor.wire_policy; }) {
+        const json::FieldPolicy& policy = descriptor.wire_policy;
+        using Value = Unwrapped<Member>;
+        if (!Sequence<Value>::value && policy.object_only && policy.array_only) {
+            return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                "field '" + std::string(descriptor.name) + "': wire_policy cannot require both object_only and array_only"));
+        }
+        if (policy.presence_object) {
+            if constexpr (!std::same_as<std::remove_cvref_t<Member>, bool>) {
+                return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                    "field '" + std::string(descriptor.name) + "': presence_object wire_policy requires a bool member"));
+            } else {
+                if (policy.array_only) {
+                    return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                        "field '" + std::string(descriptor.name) + "': presence_object cannot be array_only"));
+                }
+                Schema schema;
+                schema.type = "object";
+                schema.allow_additional_properties = (use == SchemaUse::input);
+                schema.preserve_additional_properties = (use == SchemaUse::input);
+                schema.nullable = false;
+                return schema;
+            }
+        }
+        if (policy.raw) {
+            if constexpr (Sequence<Value>::value) {
+                if constexpr (Sequence<Value>::fixed) {
+                    return std::unexpected(error(ApiErrorCode::kUnsupportedType,
+                        "field '" + std::string(descriptor.name) + "': raw wire_policy requires std::vector rather than std::array"));
+                } else {
+                    using Elem = std::remove_cvref_t<typename Sequence<Value>::element>;
+                    if (!is_raw_json_carrier<Elem>(use)) {
+                        return std::unexpected(error(ApiErrorCode::kUnsupportedType,
+                            "field '" + std::string(descriptor.name) + "': raw vector items must hold serialized JSON"));
+                    }
+                    Schema schema;
+                    schema.type = "array";
+                    schema.nullable = reflect::is_optional_v<Member> && !policy.reject_null;
+                    auto item = std::make_shared<Schema>();
+                    if (policy.object_only) {
+                        item->type = "object";
+                        item->allow_additional_properties = true;
+                        item->preserve_additional_properties = true;
+                    } else {
+                        item->any_value = true;
+                        item->nullable = true;
+                    }
+                    schema.items = std::move(item);
+                    return schema;
+                }
+            } else {
+                if (!is_raw_json_carrier<Value>(use)) {
+                    return std::unexpected(error(ApiErrorCode::kUnsupportedType,
+                        "field '" + std::string(descriptor.name) + "': raw wire_policy requires string or json::RawValue"));
+                }
+                if (policy.object_only) {
+                    Schema schema;
+                    schema.type = "object";
+                    schema.allow_additional_properties = true;
+                    schema.preserve_additional_properties = true;
+                    schema.nullable = false;
+                    return schema;
+                }
+                if (policy.array_only) {
+                    Schema schema;
+                    schema.type = "array";
+                    schema.nullable = false;
+                    auto item = std::make_shared<Schema>();
+                    item->any_value = true;
+                    item->nullable = true;
+                    schema.items = std::move(item);
+                    return schema;
+                }
+                Schema schema;
+                schema.any_value = true;
+                schema.nullable = !policy.reject_null;
+                return schema;
+            }
+        }
+    }
     auto schema = build<Member, Seen...>(use);
     if (!schema) return schema;
+    if constexpr (requires { descriptor.wire_policy; }) {
+        const json::FieldPolicy& policy = descriptor.wire_policy;
+        using Value = Unwrapped<Member>;
+        if (policy.reject_null) {
+            schema->nullable = false;
+        }
+        if (policy.object_only) {
+            if constexpr (Sequence<Value>::value) {
+                if (Sequence<Value>::fixed || !schema->items || schema->items->type != "object") {
+                    return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                        "field '" + std::string(descriptor.name) + "': object_only requires an object or vector of objects"));
+                }
+            } else if (schema->type != "object") {
+                return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                    "field '" + std::string(descriptor.name) + "': object_only requires an object schema"));
+            }
+        }
+        if (policy.array_only && schema->type != "array") {
+            return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                "field '" + std::string(descriptor.name) + "': array_only requires an array schema"));
+        }
+    }
     if constexpr (requires { descriptor.options; }) {
         const auto& options = descriptor.options;
         schema->description = options.description;
@@ -312,9 +467,36 @@ ApiResult<Schema> build(SchemaUse use) {
         return std::unexpected(error(ApiErrorCode::kInvalidSchema, "recursive type cannot be represented by an inline schema"));
     } else if constexpr (sizeof...(Seen) >= 128) {
         return std::unexpected(error(ApiErrorCode::kInvalidSchema, "inline schema nesting exceeds 128 types"));
+    } else if constexpr (UnwrapInlineTable<U>::value) {
+        return build<typename UnwrapInlineTable<U>::type, Seen..., U>(use);
     } else if constexpr (reflect::is_optional_v<U>) {
         auto schema = build<typename reflect::is_optional<U>::value_type, Seen..., U>(use);
         if (schema) schema->nullable = true;
+        return schema;
+    } else if constexpr (std::same_as<U, json::RawValue>) {
+        Schema schema;
+        schema.any_value = true;
+        schema.nullable = true;
+        return schema;
+    } else if constexpr (std::same_as<U, common::date>) {
+        Schema schema;
+        schema.type = "string";
+        schema.format = "date";
+        return schema;
+    } else if constexpr (std::same_as<U, common::time>) {
+        Schema schema;
+        schema.type = "string";
+        schema.format = "time";
+        return schema;
+    } else if constexpr (std::same_as<U, common::local_date_time>) {
+        Schema schema;
+        schema.type = "string";
+        schema.format = "local-date-time";
+        return schema;
+    } else if constexpr (std::same_as<U, common::offset_date_time>) {
+        Schema schema;
+        schema.type = "string";
+        schema.format = "date-time";
         return schema;
     } else if constexpr (std::same_as<U, bool>) {
         Schema schema;
@@ -419,7 +601,29 @@ ApiResult<Schema> build(SchemaUse use) {
                     status = std::unexpected(error(ApiErrorCode::kInvalidMetadata, "duplicate DTO field name: " + position->first));
                     return;
                 }
-                if (use == SchemaUse::output || !reflect::is_optional_v<Member>) schema.required.push_back(position->first);
+                bool field_required = false;
+                if (use == SchemaUse::input) {
+                    bool wire_optional = false;
+                    if constexpr (requires { descriptor.wire_policy; }) {
+                        wire_optional = descriptor.wire_policy.optional;
+                    }
+                    field_required = !reflect::is_optional_v<Member> && !wire_optional;
+                } else {
+                    bool wire_omitted = false;
+                    if constexpr (requires { descriptor.wire_policy; }) {
+                        const auto& wp = descriptor.wire_policy;
+                        if (wp.omit_empty && (reflect::is_optional_v<Member> || requires(const Member& m) { m.empty(); })) {
+                            wire_omitted = true;
+                        }
+                        if constexpr (std::same_as<Member, bool>) {
+                            if (wp.omit_false || wp.presence_object) {
+                                wire_omitted = true;
+                            }
+                        }
+                    }
+                    field_required = !wire_omitted;
+                }
+                if (field_required) schema.required.push_back(position->first);
             };
             (add.template operator()<Index>(), ...);
         }(std::make_index_sequence<std::tuple_size_v<decltype(descriptors)>>{});

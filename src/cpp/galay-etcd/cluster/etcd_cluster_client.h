@@ -20,37 +20,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
+#include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace galay::etcd
 {
-
-/**
- * @brief etcd 端点健康状态
- */
-enum class EtcdEndpointHealthState
-{
-    Unknown,   ///< 尚未有请求结果
-    Healthy,   ///< 最近一次请求成功
-    Unhealthy, ///< 最近一次网络级失败，当前被抑制
-};
-
-/**
- * @brief 单个 etcd 端点的健康快照
- */
-struct EtcdEndpointHealthSnapshot
-{
-    std::string endpoint;                                                ///< 端点地址
-    std::optional<EtcdError> last_error = std::nullopt;                  ///< 最近一次错误
-    std::optional<std::chrono::system_clock::time_point> last_failure_time = std::nullopt; ///< 最近失败时间
-    std::optional<std::chrono::system_clock::time_point> last_success_time = std::nullopt; ///< 最近成功时间
-    std::optional<std::chrono::system_clock::time_point> last_probe_time = std::nullopt; ///< 最近主动探测时间
-    size_t consecutive_failures = 0;                                     ///< 连续失败次数
-    EtcdEndpointHealthState state = EtcdEndpointHealthState::Unknown;    ///< 当前健康状态
-};
 
 /**
  * @brief 管理 cluster policy、health snapshot 与统计快照
@@ -270,6 +248,7 @@ public:
     EtcdClusterClientBuilder& request_timeout(std::chrono::milliseconds timeout);
     EtcdClusterClientBuilder& production_config(EtcdProductionConfig config);
     EtcdClusterClientBuilder& connections_per_endpoint(size_t count);
+    EtcdClusterClientBuilder& credentials(EtcdCredentialConfig credentials);
     EtcdClusterClientBuilder& config(EtcdConfig config);
 
     /**
@@ -324,24 +303,105 @@ public:
     [[nodiscard]] EtcdClientAcquireResult acquire_connected();
 
     /**
-     * @brief 使用一个已连接的独占 client 执行同步操作
+     * @brief 使用已连接的独占 client 执行同步操作（集成端点健康追踪、故障转移与退避重试）
      * @tparam Fn 可调用对象类型，签名为 `std::expected<T, EtcdError>(EtcdClient&)`
      * @param fn 要执行的同步操作
      * @return 操作结果；池获取、建连或操作失败均通过 EtcdError 返回
-     * @note 租约在成功和所有错误路径上都会自动归还；该方法可能同步阻塞。
      */
     template <class Fn>
     [[nodiscard]] auto with_client(Fn&& fn)
         -> std::expected<
-            typename std::invoke_result_t<Fn, EtcdClient&>::value_type,
+            typename std::invoke_result_t<Fn&, EtcdClient&>::value_type,
             EtcdError>
     {
-        auto lease = acquire_connected();
-        if (!lease.has_value()) {
-            return std::unexpected(lease.error());
+        using ValueType = typename std::invoke_result_t<Fn&, EtcdClient&>::value_type;
+        const size_t attempts = max_retry_attempts();
+        std::optional<size_t> excluded_endpoint = std::nullopt;
+        EtcdError last_error(EtcdErrorType::kConnection, "cluster operation failed");
+
+        probe_due_endpoints();
+
+        for (size_t attempt = 0; attempt < attempts; ++attempt) {
+            size_t endpoint_index = 0;
+            auto lease_res = acquire_for_attempt(attempt > 0, excluded_endpoint, endpoint_index);
+            if (!lease_res.has_value()) {
+                return std::unexpected(lease_res.error());
+            }
+
+            auto lease = std::move(*lease_res);
+            if (!lease->connected()) {
+                auto connected = lease->connect();
+                if (!connected.has_value()) {
+                    last_error = connected.error();
+                    const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+                    auto decision = record_attempt_failure(
+                        endpoint_index, last_error, unhealthy, attempt);
+                    lease.release();
+                    if (decision == EtcdRetryDecision::FailFast) {
+                        return std::unexpected(last_error);
+                    }
+                    excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
+                        ? std::optional<size_t>(endpoint_index)
+                        : std::nullopt;
+                    const auto backoff = retry_backoff_for_attempt(attempt);
+                    if (backoff.count() > 0) {
+                        std::this_thread::sleep_for(backoff);
+                    }
+                    continue;
+                }
+            }
+
+            auto op_res = std::invoke(fn, *lease);
+            if (op_res.has_value()) {
+                record_attempt_success(endpoint_index);
+                if constexpr (std::is_void_v<ValueType>) {
+                    return {};
+                } else {
+                    return std::move(*op_res);
+                }
+            }
+
+            last_error = op_res.error();
+            const bool unhealthy = is_endpoint_unhealthy_error(last_error);
+            if (unhealthy) {
+                // 网络错误主动关闭底层坏连接，确保下次重连重建干净会话。
+                (void)lease->close();
+            }
+            auto decision = record_attempt_failure(
+                endpoint_index, last_error, unhealthy, attempt);
+            lease.release();
+            if (decision == EtcdRetryDecision::FailFast) {
+                return std::unexpected(last_error);
+            }
+            excluded_endpoint = (decision == EtcdRetryDecision::RetryNextEndpoint)
+                ? std::optional<size_t>(endpoint_index)
+                : std::nullopt;
+            const auto backoff = retry_backoff_for_attempt(attempt);
+            if (backoff.count() > 0) {
+                std::this_thread::sleep_for(backoff);
+            }
         }
-        return std::invoke(std::forward<Fn>(fn), **lease);
+
+        return std::unexpected(last_error);
     }
+
+    EtcdBoolResult put(const std::string& key,
+                       const std::string& value,
+                       std::optional<int64_t> lease_id = std::nullopt);
+    EtcdGetResult get(const std::string& key,
+                      bool prefix = false,
+                      std::optional<int64_t> limit = std::nullopt);
+    EtcdGetResult get_prefix(const std::string& prefix_key,
+                             std::optional<int64_t> limit = std::nullopt);
+    EtcdDeleteResult del(const std::string& key, bool prefix = false);
+    EtcdLeaseGrantResult grant_lease(int64_t ttl_seconds);
+    EtcdLeaseGrantResult keep_alive_once(int64_t lease_id);
+    EtcdBoolResult revoke_lease(int64_t lease_id);
+    EtcdPipelineResult pipeline(std::span<const PipelineOp> operations);
+    EtcdPipelineResult pipeline(std::vector<PipelineOp> operations);
+
+    [[nodiscard]] EtcdClientStats get_stats() const;
+    [[nodiscard]] std::vector<EtcdEndpointHealthSnapshot> get_endpoint_snapshots() const;
 
     /**
      * @brief 返回池持有的 client 总数。
@@ -355,6 +415,21 @@ public:
     [[nodiscard]] size_t idle_count() const noexcept;
 
 private:
+    [[nodiscard]] static bool is_endpoint_unhealthy_error(const EtcdError& error) noexcept;
+    [[nodiscard]] size_t max_retry_attempts() const noexcept;
+    [[nodiscard]] std::chrono::milliseconds retry_backoff_for_attempt(size_t attempt) const noexcept;
+    void probe_due_endpoints();
+    [[nodiscard]] EtcdClientAcquireResult acquire_for_attempt(
+        bool is_retry,
+        std::optional<size_t> excluded_endpoint,
+        size_t& out_endpoint_index);
+    void record_attempt_success(size_t endpoint_index);
+    [[nodiscard]] EtcdRetryDecision record_attempt_failure(
+        size_t endpoint_index,
+        const EtcdError& error,
+        bool endpoint_unhealthy,
+        size_t attempt);
+
     std::shared_ptr<details::EtcdClientPoolState> m_state;
 };
 

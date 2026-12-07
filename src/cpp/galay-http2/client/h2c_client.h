@@ -14,10 +14,12 @@
 #include "../kernel/http2_conn.h"
 #include "../kernel/http2_stream.h"
 #include "../kernel/stream_manager.h"
+#include "../details/h2_client_awaitable.h"
 #include "../../galay-http/common/iovec_utils.h"
 #include "../../galay-http/protoc/http_request.h"
 #include "../../galay-http/protoc/http_response.h"
 #include "../../galay-http/builder/http_builder.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #include "../../galay-kernel/core/awaitable.h"
@@ -45,6 +47,7 @@ using ::galay::utils::RingBufferBackendStrategy;
 struct H2cClientConfig
 {
     bool tcp_no_delay = true;
+    bool prior_knowledge = false;
     uint32_t max_concurrent_streams = 100;
     uint32_t initial_window_size = 65535;
     uint32_t max_frame_size = 16384;
@@ -65,6 +68,7 @@ class H2cClient;
 class H2cClientBuilder {
 public:
     H2cClientBuilder& tcp_no_delay(bool v)              { m_config.tcp_no_delay = v; return *this; }
+    H2cClientBuilder& prior_knowledge(bool v = true)    { m_config.prior_knowledge = v; return *this; }
     H2cClientBuilder& max_concurrent_streams(uint32_t v)  { m_config.max_concurrent_streams = v; return *this; }
     H2cClientBuilder& initial_window_size(uint32_t v)    { m_config.initial_window_size = v; return *this; }
     H2cClientBuilder& max_frame_size(uint32_t v)         { m_config.max_frame_size = v; return *this; }
@@ -115,14 +119,43 @@ public:
     H2cClient& operator=(H2cClient&&) noexcept = default;
 
     auto connect(const std::string& host, uint16_t port) {
-        return connect_impl(host, port);
+        return connect_impl(host, port, m_config.prior_knowledge);
     }
 
-    Task<std::expected<void, IOError>> connect_impl(const std::string& host, uint16_t port) {
+    auto connect(const std::string& host, uint16_t port, bool prior_knowledge) {
+        return connect_impl(host, port, prior_knowledge);
+    }
+
+    auto connect_prior_knowledge(const std::string& host, uint16_t port) {
+        return connect_impl(host, port, true);
+    }
+
+    Task<std::expected<void, IOError>> connect_impl(
+        const std::string& host,
+        uint16_t port,
+        bool prior_knowledge = false) {
         m_host = host;
         m_port = port;
-        m_authority = m_host + ":" + std::to_string(m_port);
-        m_socket = std::make_unique<AsyncTcpSocket>(IPType::IPV4);
+        if (m_host.find(':') != std::string::npos &&
+            !(m_host.front() == '[' && m_host.back() == ']')) {
+            m_authority = "[" + m_host + "]:" + std::to_string(m_port);
+        } else {
+            m_authority = m_host + ":" + std::to_string(m_port);
+        }
+        m_upgraded = false;
+        m_next_stream_id = 1;
+        m_upgrade_stream.reset();
+        m_conn.reset();
+        m_scheduler = nullptr;
+
+        co_await detail::CaptureSchedulerAwaitable(&m_scheduler);
+
+        auto resolved = co_await galay::kernel::async_resolve_host(host, port);
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket = std::make_unique<AsyncTcpSocket>(ip_type);
         m_ring_buffer = std::make_unique<RingBuffer<Strategy, std::dynamic_extent>>(m_ring_buffer_size);
         auto r = m_socket->option().handle_non_block();
         if (!r) {
@@ -138,11 +171,74 @@ public:
                 co_return std::unexpected(nodelay_result.error());
             }
         }
-        Host server_host(IPType::IPV4, host, port);
-        co_return co_await m_socket->connect(server_host);
+        auto connect_res = co_await m_socket->connect(*resolved);
+        if (!connect_res) {
+            m_socket.reset();
+            m_ring_buffer.reset();
+            co_return std::unexpected(connect_res.error());
+        }
+        if (prior_knowledge && !init_prior_knowledge()) {
+            if (m_socket && m_socket->handle().fd >= 0) {
+                const int cr = ::close(m_socket->handle().fd);
+                (void)cr;
+            }
+            m_socket.reset();
+            m_ring_buffer.reset();
+            co_return std::unexpected(IOError(kConnectFailed, 0));
+        }
+        co_return std::expected<void, IOError>{};
+    }
+
+    bool init_prior_knowledge() {
+        if (m_conn && m_conn->stream_manager()) {
+            return true;
+        }
+        if (!m_socket || !m_ring_buffer || !m_scheduler) {
+            return false;
+        }
+        m_conn = std::make_unique<Http2ConnImpl<AsyncTcpSocket, Strategy>>(
+            std::move(*m_socket), std::move(*m_ring_buffer));
+        m_socket.reset();
+        m_ring_buffer.reset();
+
+        auto local_settings = Http2Conn::make_settings_frame_from_config(m_config, 0);
+        local_settings.header().stream_id = 0;
+        if (m_conn->apply_local_settings(local_settings) != Http2ErrorCode::kNoError) {
+            m_conn.reset();
+            return false;
+        }
+        m_conn->runtime_config().from(m_config);
+        m_conn->set_is_client(true);
+        m_conn->init_stream_manager();
+        auto* manager = m_conn->stream_manager();
+        if (manager == nullptr) {
+            m_conn.reset();
+            return false;
+        }
+        m_next_stream_id = 1;
+        manager->set_next_local_stream_id(1);
+
+        // 0-RTT Prior-Knowledge: pipeline client connection preface + initial SETTINGS
+        // directly into the outgoing frame channel ahead of the first stream HEADERS.
+        std::string preface_and_settings(
+            kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
+        preface_and_settings.append(local_settings.serialize());
+        manager->enqueue_send_bytes(std::move(preface_and_settings));
+        m_conn->mark_settings_sent();
+
+        if (!manager->start_with_scheduler(
+                m_scheduler,
+                [](Http2Stream::ptr) -> Task<void> { co_return; })) {
+            m_conn.reset();
+            return false;
+        }
+        m_upgraded = true;
+        return true;
     }
 
     H2cUpgradeAwaitable<Strategy> upgrade(const std::string& path = "/");
+    Http2Stream::ptr upgrade_stream() const { return m_upgrade_stream; }
+    uint32_t next_stream_id() const noexcept { return m_next_stream_id; }
     Http2Stream::ptr get(const std::string& path);
     Http2Stream::ptr post(const std::string& path,
                           const std::string& body,
@@ -161,9 +257,12 @@ private:
     std::string m_authority;
     uint16_t m_port;
     size_t m_ring_buffer_size;
+    uint32_t m_next_stream_id = 1;
+    Scheduler* m_scheduler = nullptr;
     std::unique_ptr<AsyncTcpSocket> m_socket;
     std::unique_ptr<RingBuffer<Strategy, std::dynamic_extent>> m_ring_buffer;
     std::unique_ptr<Http2ConnImpl<AsyncTcpSocket, Strategy>> m_conn;
+    Http2Stream::ptr m_upgrade_stream;
     std::optional<Http2SettingsFrame> m_pending_peer_settings;
     bool m_upgraded;
     std::expected<bool, Http2Error> m_upgrade_result{true};
@@ -533,18 +632,27 @@ inline H2cClient<> H2cClientBuilder::build() const {
 
 template<RingBufferBackendStrategy Strategy>
 inline Http2Stream::ptr H2cClient<Strategy>::get(const std::string& path) {
+    if (!m_conn && m_socket != nullptr) {
+        if (!init_prior_knowledge()) {
+            return nullptr;
+        }
+    }
     if (!m_conn || !m_conn->stream_manager()) {
         return nullptr;
     }
     auto* mgr = m_conn->stream_manager();
     auto stream = mgr->allocate_stream();
+    m_next_stream_id = mgr->next_local_stream_id_value();
     std::vector<Http2HeaderField> headers;
     headers.reserve(4);
     headers.push_back({":method", "GET"});
     headers.push_back({":scheme", "http"});
     headers.push_back({":authority", m_authority});
     headers.push_back({":path", path.empty() ? "/" : path});
-    stream->send_headers(headers, true);
+    if (!stream->try_send_headers(headers, true)) {
+        m_conn->remove_stream(stream->stream_id());
+        return nullptr;
+    }
     return stream;
 }
 
@@ -552,11 +660,17 @@ template<RingBufferBackendStrategy Strategy>
 inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
                                                   const std::string& body,
                                                   const std::string& content_type) {
+    if (!m_conn && m_socket != nullptr) {
+        if (!init_prior_knowledge()) {
+            return nullptr;
+        }
+    }
     if (!m_conn || !m_conn->stream_manager()) {
         return nullptr;
     }
     auto* mgr = m_conn->stream_manager();
     auto stream = mgr->allocate_stream();
+    m_next_stream_id = mgr->next_local_stream_id_value();
     std::vector<Http2HeaderField> headers;
     headers.reserve(5);
     headers.push_back({":method", "POST"});
@@ -564,8 +678,15 @@ inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
     headers.push_back({":authority", m_authority});
     headers.push_back({":path", path.empty() ? "/" : path});
     headers.push_back({"content-type", content_type});
-    stream->send_headers(headers, false);
-    stream->send_data(body, true);
+    const bool has_body = !body.empty();
+    if (!stream->try_send_headers(headers, !has_body)) {
+        m_conn->remove_stream(stream->stream_id());
+        return nullptr;
+    }
+    if (has_body && !stream->try_send_data(body, true)) {
+        m_conn->remove_stream(stream->stream_id());
+        return nullptr;
+    }
     return stream;
 }
 
@@ -584,6 +705,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient<Strategy>::shutdown() {
         }
     }
 
+    m_upgrade_stream.reset();
     m_conn.reset();
     m_socket.reset();
     m_ring_buffer.reset();

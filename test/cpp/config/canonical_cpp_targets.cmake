@@ -16,6 +16,7 @@ set(canonical_modules
     kernel
     ssl
     http
+    doc
     ws
     http2
     redis

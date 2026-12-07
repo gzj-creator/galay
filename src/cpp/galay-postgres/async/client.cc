@@ -40,6 +40,12 @@ AsyncPostgresClientBuilder& AsyncPostgresClientBuilder::buffer_size(size_t size)
     return *this;
 }
 
+AsyncPostgresClientBuilder& AsyncPostgresClientBuilder::max_packet_size(size_t size) noexcept
+{
+    m_config.max_packet_size = size;
+    return *this;
+}
+
 AsyncPostgresClientBuilder&
 AsyncPostgresClientBuilder::result_row_reserve_hint(size_t hint) noexcept
 {
@@ -62,6 +68,9 @@ template<RingBufferBackendStrategy Strategy>
 AsyncPostgresClient<Strategy>::AsyncPostgresClient(galay::kernel::IOScheduler* scheduler,
                                                    AsyncPostgresConfig config)
     : m_ring_buffer(config.buffer_size)
+    , m_active_max_packet_size(config.max_packet_size > 0
+                                   ? config.max_packet_size
+                                   : protocol::kDefaultMaxPacketSize)
     , m_config(std::move(config))
     , m_scheduler(scheduler)
 {
@@ -75,6 +84,9 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     : m_socket(std::move(other.m_socket))
     , m_ring_buffer(std::move(other.m_ring_buffer))
     , m_parse_scratch(std::move(other.m_parse_scratch))
+    , m_large_frame_buf(std::move(other.m_large_frame_buf))
+    , m_large_frame_expected(std::exchange(other.m_large_frame_expected, 0))
+    , m_active_max_packet_size(other.m_active_max_packet_size)
     , m_row_view_scratch(std::move(other.m_row_view_scratch))
     , m_server_parameters(std::move(other.m_server_parameters))
     , m_prepared_fields(std::move(other.m_prepared_fields))
@@ -84,6 +96,7 @@ AsyncPostgresClient<Strategy>::AsyncPostgresClient(AsyncPostgresClient&& other) 
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
     , m_tls(std::move(other.m_tls))
+    , m_socket_ip_type(other.m_socket_ip_type)
     , m_transaction_status(other.m_transaction_status)
     , m_socket_used(other.m_socket_used)
     , m_is_closed(other.m_is_closed)
@@ -105,6 +118,9 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_socket = std::move(other.m_socket);
     m_ring_buffer = std::move(other.m_ring_buffer);
     m_parse_scratch = std::move(other.m_parse_scratch);
+    m_large_frame_buf = std::move(other.m_large_frame_buf);
+    m_large_frame_expected = std::exchange(other.m_large_frame_expected, 0);
+    m_active_max_packet_size = other.m_active_max_packet_size;
     m_row_view_scratch = std::move(other.m_row_view_scratch);
     m_server_parameters = std::move(other.m_server_parameters);
     m_prepared_fields = std::move(other.m_prepared_fields);
@@ -114,6 +130,7 @@ AsyncPostgresClient<Strategy>::operator=(AsyncPostgresClient&& other) noexcept
     m_parser = std::move(other.m_parser);
     m_encoder = std::move(other.m_encoder);
     m_tls = std::move(other.m_tls);
+    m_socket_ip_type = other.m_socket_ip_type;
     m_transaction_status = other.m_transaction_status;
     m_socket_used = other.m_socket_used;
     m_is_closed = other.m_is_closed;
@@ -161,6 +178,16 @@ void AsyncPostgresClient<Strategy>::clear_tls() noexcept
 }
 
 template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::deactivate_tls_without_free() noexcept
+{
+    if (m_tls != nullptr) {
+        m_tls->active = false;
+        m_tls->peer_closed = true;
+        m_tls->has_pending_plaintext = false;
+    }
+}
+
+template<RingBufferBackendStrategy Strategy>
 std::expected<void, PostgresError>
 AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& config)
 {
@@ -195,19 +222,47 @@ AsyncPostgresClient<Strategy>::init_tls([[maybe_unused]] const PostgresConfig& c
 }
 
 template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::ensure_socket_for_ip_type(
+    galay::kernel::IPType ip_type,
+    bool force_recreate)
+{
+    const galay::kernel::IPType effective =
+        (ip_type == galay::kernel::IPType::IPV6)
+            ? galay::kernel::IPType::IPV6
+            : galay::kernel::IPType::IPV4;
+    if (force_recreate ||
+        m_socket.handle() == GHandle::invalid() ||
+        m_socket_ip_type != effective ||
+        m_socket_used ||
+        m_socket.peer_addr().has_value()) {
+        m_socket = galay::async::AsyncTcpSocket(effective);
+        m_socket_ip_type = effective;
+        m_socket_used = false;
+    }
+}
+
+template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::ConnectAwaitable
 AsyncPostgresClient<Strategy>::connect(PostgresConfig config)
 {
-    const bool config_valid =
-        !config.host.empty() &&
+    const bool config_syntactically_valid =
+        details::detail::is_syntactically_valid_host(config.host) &&
         !config.username.empty() &&
-        config.port != 0 &&
-        galay::kernel::Host(galay::kernel::IPType::IPV4, config.host, config.port).valid();
-    if (m_socket.handle() == GHandle::invalid() ||
-         (!has_in_flight_io() && config_valid &&
-          (m_socket_used || m_socket.peer_addr().has_value()))) {
-        m_socket = galay::async::AsyncTcpSocket(galay::kernel::IPType::IPV4);
-        m_socket_used = false;
+        config.port != 0;
+    if (!has_in_flight_io() && config_syntactically_valid) {
+        std::expected<galay::kernel::Host, galay::kernel::IOError> fast_host{
+            std::unexpected(galay::kernel::IOError(galay::kernel::kNotReady, 0))};
+        if (galay::kernel::detail::try_resolve_host_fast(
+                config.host, config.port, galay::kernel::IPType::AUTO, fast_host) &&
+            fast_host && fast_host->valid()) {
+            ensure_socket_for_ip_type(
+                fast_host->is_ipv6()
+                    ? galay::kernel::IPType::IPV6
+                    : galay::kernel::IPType::IPV4,
+                false);
+        } else if (m_socket.handle() == GHandle::invalid()) {
+            ensure_socket_for_ip_type(galay::kernel::IPType::IPV4, false);
+        }
     }
     return ConnectAwaitable(*this, std::move(config));
 }
@@ -227,6 +282,7 @@ AsyncPostgresClient<Strategy>::connect(std::string_view host,
     config.password.assign(password);
     config.database.assign(database);
     config.tcp_no_delay = m_config.tcp_no_delay;
+    config.max_packet_size = m_config.max_packet_size;
     return connect(std::move(config));
 }
 
@@ -256,8 +312,15 @@ template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::PipelineAwaitable
 AsyncPostgresClient<Strategy>::pipeline(std::span<const std::string_view> sqls)
 {
+    if (sqls.empty()) {
+        return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, true);
+    }
+    const size_t max_packet = effective_max_packet_size();
     size_t encoded_bytes = 0;
     for (std::string_view sql : sqls) {
+        if (sql.size() + 1 > max_packet) {
+            return PipelineAwaitable(*this, protocol::PostgresEncodedBatch{}, false);
+        }
         encoded_bytes += protocol::kMessageHeaderSize + sql.size() + 1;
     }
 
@@ -266,7 +329,7 @@ AsyncPostgresClient<Strategy>::pipeline(std::span<const std::string_view> sqls)
     for (std::string_view sql : sqls) {
         builder.append_query(sql);
     }
-    return batch(builder.commands());
+    return PipelineAwaitable(*this, builder.release(), false);
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -343,7 +406,7 @@ AsyncPostgresClient<Strategy>::close_prepared(std::string_view name)
     builder.reserve(2, protocol::kMessageHeaderSize + name.size() + 2 + protocol::kMessageHeaderSize);
     builder.append_close_statement(name);
     builder.append_sync();
-    return batch(builder.commands());
+    return PipelineAwaitable(*this, builder.release(), false);
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -359,10 +422,11 @@ void AsyncPostgresClient<Strategy>::cache_prepared_fields(
     for (const auto& field : fields) {
         copy.push_back(field.clone());
     }
+    auto shared = std::make_shared<const std::vector<PostgresField>>(std::move(copy));
     if (auto it = m_prepared_fields.find(name); it != m_prepared_fields.end()) {
-        it->second = std::move(copy);
+        it->second = std::move(shared);
     } else {
-        m_prepared_fields.emplace(std::string(name), std::move(copy));
+        m_prepared_fields.emplace(std::string(name), std::move(shared));
     }
 }
 
@@ -378,6 +442,12 @@ void AsyncPostgresClient<Strategy>::erase_prepared_fields(std::string_view name)
 }
 
 template<RingBufferBackendStrategy Strategy>
+void AsyncPostgresClient<Strategy>::clear_prepared_fields() noexcept
+{
+    m_prepared_fields.clear();
+}
+
+template<RingBufferBackendStrategy Strategy>
 const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_fields(
     std::string_view name) const noexcept
 {
@@ -385,7 +455,18 @@ const std::vector<PostgresField>* AsyncPostgresClient<Strategy>::find_prepared_f
         return nullptr;
     }
     const auto it = m_prepared_fields.find(name);
-    return it == m_prepared_fields.end() ? nullptr : &it->second;
+    return (it == m_prepared_fields.end() || it->second == nullptr) ? nullptr : it->second.get();
+}
+
+template<RingBufferBackendStrategy Strategy>
+std::shared_ptr<const std::vector<PostgresField>>
+AsyncPostgresClient<Strategy>::find_prepared_fields_shared(std::string_view name) const noexcept
+{
+    if (name.empty()) {
+        return nullptr;
+    }
+    const auto it = m_prepared_fields.find(name);
+    return it == m_prepared_fields.end() ? nullptr : it->second;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -398,7 +479,7 @@ AsyncPostgresClient<Strategy>::begin_transaction()
 template<RingBufferBackendStrategy Strategy>
 typename AsyncPostgresClient<Strategy>::QueryAwaitable AsyncPostgresClient<Strategy>::commit()
 {
-    return query("COMMIT");
+    return QueryAwaitable::for_commit(*this);
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -431,6 +512,9 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
             }
         }
         set_closed(true);
+        if (!has_in_flight_io()) {
+            clear_tls();
+        }
         m_socket_used = false;
         co_return PostgresVoidResult{};
     }
@@ -492,6 +576,9 @@ galay::kernel::Task<PostgresVoidResult> AsyncPostgresClient<Strategy>::close()
         }
     }
     set_closed(true);
+    if (!has_in_flight_io()) {
+        clear_tls();
+    }
     if (socket_closed) {
         m_socket_used = false;
     }

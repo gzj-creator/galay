@@ -100,6 +100,8 @@ public:
      * @return 无返回值
      */
     void clear() noexcept;
+    void set_max_packet_size(size_t max_packet_size) noexcept { m_max_packet_size = max_packet_size; }
+    [[nodiscard]] size_t max_packet_size() const noexcept { return m_max_packet_size; }
 
     /**
      * @brief 预分配空间
@@ -281,6 +283,7 @@ private:
     std::vector<CommandMeta> m_commands;                  ///< 命令元数据列表
     mutable std::vector<MysqlCommandView> m_command_views;///< 命令视图缓存
     mutable bool m_views_dirty = true;                    ///< 视图是否需要重建
+    size_t m_max_packet_size = MYSQL_DEFAULT_MAX_PACKET_SIZE; ///< 最大逻辑命令包字节数
 
     MysqlCommandBuilder(const MysqlCommandBuilder&) = delete;
     MysqlCommandBuilder& operator=(const MysqlCommandBuilder&) = delete;

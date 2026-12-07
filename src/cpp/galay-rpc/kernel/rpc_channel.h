@@ -19,19 +19,23 @@
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
 #include "../../galay-kernel/common/sleep.hpp"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/async/async_mutex.h"
 #include "../../galay-kernel/concurrency/mpsc/unbounded_channel.h"
 #include "../../galay-kernel/core/scheduler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <expected>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <sys/socket.h>
@@ -65,6 +69,7 @@ struct RpcChannelPendingCall {
     std::string service;                 ///< 指标使用的服务名
     std::string method;                  ///< 指标使用的方法名
     std::chrono::steady_clock::time_point started_at{};  ///< 调用开始时间
+    void* pool_node = nullptr;           ///< 关联池化节点（外部直接构造时为空）
     uint32_t request_id = 0;             ///< 请求ID
     std::atomic<bool> completed{false};  ///< 是否已被通知
 };
@@ -85,6 +90,14 @@ struct RpcChannelPendingHeartbeat {
  */
 class RpcChannelState {
 public:
+    using RawReleaseFn = void (*)(void* ctx, RpcChannelPendingCall* pending) noexcept;
+
+    struct DispatchedMetricInfo {
+        std::string service;
+        std::string method;
+        std::chrono::steady_clock::time_point started_at{};
+    };
+
     explicit RpcChannelState(RpcChannelOptions options = {})
         : m_options(options)
     {
@@ -92,6 +105,28 @@ public:
             ? 4096
             : std::max<size_t>(16, m_options.max_in_flight * 2);
         init_table(next_power_of_two(desired));
+    }
+
+    ~RpcChannelState() {
+        for (auto& slot : m_slots) {
+            if (slot.occupied) {
+                release_slot_payload(slot);
+            }
+        }
+    }
+
+    /**
+     * @brief 分配一个当前不在 pending 表中的非零 request_id（防止 32 位回绕冲突）
+     */
+    uint32_t allocate_free_request_id(std::atomic<uint32_t>& generator) const noexcept {
+        const size_t max_probes = m_slots.size() + 2;
+        for (size_t probe = 0; probe < max_probes; ++probe) {
+            const uint32_t candidate = generator.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (candidate != 0 && find_slot_index(candidate) == kNpos) {
+                return candidate;
+            }
+        }
+        return generator.fetch_add(1, std::memory_order_relaxed) + 1u;
     }
 
     /**
@@ -127,12 +162,38 @@ public:
         }
 
         maybe_grow();
-        insert_unchecked(request_id, pending);
-        return pending;
+        RpcChannelPendingCall* raw = pending.get();
+        insert_unchecked(request_id, raw, std::move(pending), nullptr, nullptr);
+        return m_slots[find_slot_index(request_id)].value;
     }
 
     /**
-     * @brief 根据响应request_id通知对应pending waiter
+     * @brief 注册池化/内联生命周期托管的原始 pending 指针（0 shared_ptr 分配）
+     */
+    std::expected<void, RpcError> register_raw_pending(
+        RpcChannelPendingCall* pending,
+        RawReleaseFn release_fn = nullptr,
+        void* release_ctx = nullptr) {
+        if (pending == nullptr) {
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
+                                            "RPC pending call is null"));
+        }
+        const uint32_t request_id = pending->request_id;
+        if (m_size >= m_options.max_in_flight) {
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
+                                            "RPC channel max in-flight exceeded"));
+        }
+        if (find_slot_index(request_id) != kNpos) {
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
+                                            "Duplicate RPC request id"));
+        }
+        maybe_grow();
+        insert_unchecked(request_id, pending, nullptr, release_fn, release_ctx);
+        return {};
+    }
+
+    /**
+     * @brief 根据响应request_id通知对应pending waiter（兼容单元测试接口）
      * @param response 收到的响应
      * @return 成功或INVALID_RESPONSE
      */
@@ -143,19 +204,97 @@ public:
                                             "Response request id has no pending call"));
         }
 
-        auto pending = std::move(m_slots[idx].value);
+        RpcChannelPendingCall* raw = m_slots[idx].raw;
+        auto owned = std::move(m_slots[idx].value);
+        RawReleaseFn rel_fn = m_slots[idx].release_fn;
+        void* rel_ctx = m_slots[idx].release_ctx;
+        m_slots[idx].raw = nullptr;
+        m_slots[idx].release_fn = nullptr;
+        m_slots[idx].release_ctx = nullptr;
         erase_at(idx);
-        if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
-            return pending;
+
+        if (!raw->completed.exchange(true, std::memory_order_acq_rel)) {
+            const bool notified = raw->waiter.notify(
+                RpcCallResult(std::optional<RpcResponse>(std::move(response))));
+            if (!notified) {
+                RPC_LOG_WARN("[channel] [recv] [notify-duplicate]",
+                             "request_id={}",
+                             raw->request_id);
+            }
         }
-        const bool notified = pending->waiter.notify(
-            RpcCallResult(std::optional<RpcResponse>(std::move(response))));
-        if (!notified) {
-            RPC_LOG_WARN("[channel] [recv] [notify-duplicate]",
-                         "request_id={}",
-                         pending->request_id);
+        if (rel_fn != nullptr) {
+            rel_fn(rel_ctx, raw);
         }
-        return pending;
+        return owned;
+    }
+
+    /**
+     * @brief 快速分发响应并在唤醒前捕获可选指标字段（零 shared_ptr）
+     */
+    std::expected<bool, RpcError> dispatch_response_fast(
+        RpcResponse response,
+        bool capture_metrics,
+        DispatchedMetricInfo* metric_out) {
+        const size_t idx = find_slot_index(response.request_id());
+        if (idx == kNpos) {
+            return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse,
+                                            "Response request id has no pending call"));
+        }
+
+        RpcChannelPendingCall* raw = m_slots[idx].raw;
+        auto owned = std::move(m_slots[idx].value);
+        RawReleaseFn rel_fn = m_slots[idx].release_fn;
+        void* rel_ctx = m_slots[idx].release_ctx;
+        m_slots[idx].raw = nullptr;
+        m_slots[idx].release_fn = nullptr;
+        m_slots[idx].release_ctx = nullptr;
+        erase_at(idx);
+
+        bool notified = false;
+        if (!raw->completed.exchange(true, std::memory_order_acq_rel)) {
+            if (capture_metrics && metric_out != nullptr) {
+                metric_out->service = raw->service;
+                metric_out->method = raw->method;
+                metric_out->started_at = raw->started_at;
+            }
+            notified = raw->waiter.notify(
+                RpcCallResult(std::optional<RpcResponse>(std::move(response))));
+            if (!notified) {
+                RPC_LOG_WARN("[channel] [recv] [notify-duplicate]",
+                             "request_id={}",
+                             raw->request_id);
+            }
+        }
+        if (rel_fn != nullptr) {
+            rel_fn(rel_ctx, raw);
+        }
+        (void)owned; // 保活至 notify 完成后在作用域末尾释放
+        return notified;
+    }
+
+    /**
+     * @brief 静默移除已被调用侧取消/超时的 pending 槽位（不重复触发 waiter.notify）
+     */
+    bool erase_pending_silent(uint32_t request_id) noexcept {
+        const size_t idx = find_slot_index(request_id);
+        if (idx == kNpos) {
+            return false;
+        }
+        RpcChannelPendingCall* raw = m_slots[idx].raw;
+        auto owned = std::move(m_slots[idx].value);
+        RawReleaseFn rel_fn = m_slots[idx].release_fn;
+        void* rel_ctx = m_slots[idx].release_ctx;
+        m_slots[idx].raw = nullptr;
+        m_slots[idx].release_fn = nullptr;
+        m_slots[idx].release_ctx = nullptr;
+        erase_at(idx);
+
+        raw->completed.store(true, std::memory_order_release);
+        if (rel_fn != nullptr) {
+            rel_fn(rel_ctx, raw);
+        }
+        (void)owned; // 作用域末尾释放
+        return true;
     }
 
     /**
@@ -170,17 +309,28 @@ public:
             return false;
         }
 
-        auto pending = std::move(m_slots[idx].value);
+        RpcChannelPendingCall* raw = m_slots[idx].raw;
+        auto owned = std::move(m_slots[idx].value);
+        RawReleaseFn rel_fn = m_slots[idx].release_fn;
+        void* rel_ctx = m_slots[idx].release_ctx;
+        m_slots[idx].raw = nullptr;
+        m_slots[idx].release_fn = nullptr;
+        m_slots[idx].release_ctx = nullptr;
         erase_at(idx);
-        if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
-            return false;
+
+        bool notified = false;
+        if (!raw->completed.exchange(true, std::memory_order_acq_rel)) {
+            notified = raw->waiter.notify(RpcCallResult(std::unexpected(error)));
+            if (!notified) {
+                RPC_LOG_WARN("[channel] [fail] [notify-duplicate]",
+                             "request_id={}",
+                             raw->request_id);
+            }
         }
-        const bool notified = pending->waiter.notify(RpcCallResult(std::unexpected(error)));
-        if (!notified) {
-            RPC_LOG_WARN("[channel] [fail] [notify-duplicate]",
-                         "request_id={}",
-                         pending->request_id);
+        if (rel_fn != nullptr) {
+            rel_fn(rel_ctx, raw);
         }
+        (void)owned; // 保活至 notify 完成
         return notified;
     }
 
@@ -193,29 +343,45 @@ public:
         if (m_size == 0) {
             return 0;
         }
-        std::vector<std::shared_ptr<RpcChannelPendingCall>> pending_calls;
+        struct Extracted {
+            RpcChannelPendingCall* raw = nullptr;
+            std::shared_ptr<RpcChannelPendingCall> owned;
+            RawReleaseFn release_fn = nullptr;
+            void* release_ctx = nullptr;
+        };
+        std::vector<Extracted> pending_calls;
         pending_calls.reserve(m_size);
         for (auto& slot : m_slots) {
             if (slot.occupied) {
-                pending_calls.push_back(std::move(slot.value));
+                pending_calls.push_back(Extracted{
+                    slot.raw,
+                    std::move(slot.value),
+                    slot.release_fn,
+                    slot.release_ctx
+                });
                 slot.occupied = false;
                 slot.key = 0;
+                slot.raw = nullptr;
+                slot.release_fn = nullptr;
+                slot.release_ctx = nullptr;
             }
         }
         m_size = 0;
 
         size_t notified_count = 0;
-        for (auto& pending : pending_calls) {
-            if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
-                continue;
+        for (auto& item : pending_calls) {
+            if (!item.raw->completed.exchange(true, std::memory_order_acq_rel)) {
+                const bool notified = item.raw->waiter.notify(RpcCallResult(std::unexpected(error)));
+                if (notified) {
+                    ++notified_count;
+                } else {
+                    RPC_LOG_WARN("[channel] [fail-all] [notify-duplicate]",
+                                 "request_id={}",
+                                 item.raw->request_id);
+                }
             }
-            const bool notified = pending->waiter.notify(RpcCallResult(std::unexpected(error)));
-            if (notified) {
-                ++notified_count;
-            } else {
-                RPC_LOG_WARN("[channel] [fail-all] [notify-duplicate]",
-                             "request_id={}",
-                             pending->request_id);
+            if (item.release_fn != nullptr) {
+                item.release_fn(item.release_ctx, item.raw);
             }
         }
         return notified_count;
@@ -224,6 +390,8 @@ public:
     /// @brief 当前pending请求数量
     /// @return 对应的大小或数量
     size_t pending_count() const { return m_size; }
+    /// @brief 是否已达最大未完成上限
+    bool at_capacity() const noexcept { return m_size >= m_options.max_in_flight; }
     /// @brief 指定request_id是否仍在pending表中
     /// @param request_id 请求标识符
     /// @return 指定请求仍待响应时返回 true，否则返回 false
@@ -238,8 +406,24 @@ private:
     struct Slot {
         uint32_t key = 0;
         bool occupied = false;
+        RpcChannelPendingCall* raw = nullptr;
         std::shared_ptr<RpcChannelPendingCall> value;
+        RawReleaseFn release_fn = nullptr;
+        void* release_ctx = nullptr;
     };
+
+    static void release_slot_payload(Slot& slot) noexcept {
+        RpcChannelPendingCall* raw = std::exchange(slot.raw, nullptr);
+        auto owned = std::move(slot.value);
+        RawReleaseFn rel_fn = std::exchange(slot.release_fn, nullptr);
+        void* rel_ctx = std::exchange(slot.release_ctx, nullptr);
+        slot.occupied = false;
+        slot.key = 0;
+        if (rel_fn != nullptr && raw != nullptr) {
+            rel_fn(rel_ctx, raw);
+        }
+        (void)owned;
+    }
 
     static size_t next_power_of_two(size_t value) noexcept {
         size_t cap = 16;
@@ -273,7 +457,12 @@ private:
         init_table(old_slots.size() * 2);
         for (auto& slot : old_slots) {
             if (slot.occupied) {
-                insert_unchecked(slot.key, std::move(slot.value));
+                insert_unchecked(
+                    slot.key,
+                    slot.raw,
+                    std::move(slot.value),
+                    slot.release_fn,
+                    slot.release_ctx);
             }
         }
     }
@@ -292,14 +481,21 @@ private:
         return kNpos;
     }
 
-    void insert_unchecked(uint32_t key, std::shared_ptr<RpcChannelPendingCall> value) {
+    void insert_unchecked(uint32_t key,
+                          RpcChannelPendingCall* raw,
+                          std::shared_ptr<RpcChannelPendingCall> value,
+                          RawReleaseFn release_fn,
+                          void* release_ctx) {
         size_t idx = hash_slot(key);
         while (m_slots[idx].occupied) {
             idx = (idx + 1) & m_mask;
         }
         m_slots[idx].key = key;
         m_slots[idx].occupied = true;
+        m_slots[idx].raw = raw;
         m_slots[idx].value = std::move(value);
+        m_slots[idx].release_fn = release_fn;
+        m_slots[idx].release_ctx = release_ctx;
         ++m_size;
     }
 
@@ -316,7 +512,10 @@ private:
         }
         m_slots[cur].occupied = false;
         m_slots[cur].key = 0;
+        m_slots[cur].raw = nullptr;
         m_slots[cur].value.reset();
+        m_slots[cur].release_fn = nullptr;
+        m_slots[cur].release_ctx = nullptr;
         --m_size;
     }
 
@@ -381,6 +580,18 @@ public:
     /// @brief 当前预约字节数
     /// @return 当前已预约的发送字节数
     size_t queued_bytes() const { return m_queued_bytes.load(std::memory_order_acquire); }
+    /// @brief 是否允许直接发送指定大小帧（遵循 0 容量/最大字节配置）
+    std::expected<void, RpcError> check_direct_allowance(size_t bytes) const {
+        if (m_options.max_outbound_queue == 0) {
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
+                                            "RPC outbound queue limit exceeded"));
+        }
+        if (bytes > m_options.max_outbound_bytes) {
+            return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
+                                            "RPC outbound byte limit exceeded"));
+        }
+        return {};
+    }
 
 private:
     bool reserve_count() {
@@ -493,6 +704,10 @@ public:
     {
     }
 
+    ~RpcChannelImpl() {
+        destroy_pending_slabs();
+    }
+
     RpcChannelImpl(const RpcChannelImpl&) = delete;
     RpcChannelImpl& operator=(const RpcChannelImpl&) = delete;
     RpcChannelImpl(RpcChannelImpl&&) = delete;
@@ -511,7 +726,12 @@ public:
             connect_scheduler = galay::kernel::detail::current_scheduler();
         }
         m_io_scheduler.store(nullptr, std::memory_order_release);
-        m_socket = std::make_unique<SocketType>(IPType::IPV4);
+        auto resolved_host = co_await galay::kernel::async_resolve_host(host, port, IPType::AUTO);
+        if (!resolved_host.has_value()) {
+            co_return std::unexpected(resolved_host.error());
+        }
+        const IPType sock_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket = std::make_unique<SocketType>(sock_ip_type);
         m_ring_buffer = std::make_unique<RingBuffer<Strategy, std::dynamic_extent>>(m_ring_buffer_size);
         auto nonblock_result = m_socket->option().handle_non_block();
         if (!nonblock_result) {
@@ -527,8 +747,7 @@ public:
                 co_return std::unexpected(nodelay_result.error());
             }
         }
-        Host server_host(IPType::IPV4, host, port);
-        auto connect_result = co_await m_socket->connect(server_host);
+        auto connect_result = co_await m_socket->connect(*resolved_host);
         if (!connect_result) {
             m_socket.reset();
             m_ring_buffer.reset();
@@ -539,38 +758,47 @@ public:
     }
 
     /**
-     * @brief 发起一元或兼容模式调用
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param mode 操作模式
-     * @param end_of_stream 是否结束当前流
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @param options 操作选项
-     * @return 调用结果；错误通过RpcError返回
-     *
-     * @details 调用方协程只把请求发送到MPSC队列并等待pending waiter，实际socket写入
-     *          和响应读取由通道单writer/single-reader loop完成。
-     * @note 取消 source 属于调用方 owner，必须活到调用返回；外部线程应向该 owner
-     *       投递取消。writer 只访问 pending 的完成标志，不借用取消域。
+     * @brief 零二次拷贝视图入口：在调用点直接构建内联/紧凑帧并发起 RPC 调用
      */
-    Task<RpcCallResult> call_with_mode(const std::string& service,
-                                     const std::string& method,
-                                     RpcCallMode mode,
-                                     bool end_of_stream,
-                                     const char* payload,
-                                     size_t payload_len,
-                                     const RpcCallOptions& options = {}) {
-        std::vector<char> owned_payload;
-        if (payload != nullptr && payload_len > 0) {
-            owned_payload.assign(payload, payload + payload_len);
+    Task<RpcCallResult> call_with_mode_view(std::string_view service,
+                                            std::string_view method,
+                                            RpcCallMode mode,
+                                            bool end_of_stream,
+                                            const char* payload,
+                                            size_t payload_len,
+                                            const RpcCallOptions& options = {},
+                                            std::shared_ptr<void> owner_keepalive = nullptr) {
+        SmallWireFrame frame;
+        auto encode_res = frame.encode(
+            0, mode, end_of_stream, service, method, options.metadata(), payload, payload_len);
+        if (!encode_res.has_value()) {
+            return make_immediate_error_call(std::move(encode_res.error()));
         }
-        return call_with_mode_owned(service,
-                                    method,
-                                    mode,
-                                    end_of_stream,
-                                    std::move(owned_payload),
-                                    options);
+        std::string metric_service;
+        std::string metric_method;
+        if (m_metrics.enabled()) {
+            metric_service.assign(service.data(), service.size());
+            metric_method.assign(method.data(), method.size());
+        }
+        return execute_encoded_call(
+            std::move(frame),
+            std::move(metric_service),
+            std::move(metric_method),
+            options,
+            std::move(owner_keepalive));
+    }
+
+    /**
+     * @brief 发起一元或兼容模式调用
+     */
+    Task<RpcCallResult> call_with_mode(std::string_view service,
+                                       std::string_view method,
+                                       RpcCallMode mode,
+                                       bool end_of_stream,
+                                       const char* payload,
+                                       size_t payload_len,
+                                       const RpcCallOptions& options = {}) {
+        return call_with_mode_view(service, method, mode, end_of_stream, payload, payload_len, options);
     }
 
     /**
@@ -582,157 +810,51 @@ public:
                                              bool end_of_stream,
                                              std::vector<char> payload,
                                              RpcCallOptions options = {}) {
+        SmallWireFrame frame;
+        auto encode_res = frame.encode(
+            0,
+            mode,
+            end_of_stream,
+            service,
+            method,
+            options.metadata(),
+            payload.empty() ? nullptr : payload.data(),
+            payload.size());
+        if (!encode_res.has_value()) {
+            return make_immediate_error_call(std::move(encode_res.error()));
+        }
+        std::string metric_service;
+        std::string metric_method;
+        if (m_metrics.enabled()) {
+            metric_service = std::move(service);
+            metric_method = std::move(method);
+        }
+        return execute_encoded_call(
+            std::move(frame),
+            std::move(metric_service),
+            std::move(metric_method),
+            std::move(options));
+    }
+
+    /**
+     * @brief 发送一次HEARTBEAT ping并等待pong（支持超时与取消）
+     * @return pong到达时成功；发送/连接/超时错误通过RpcError返回
+     */
+    Task<RpcHeartbeatResult> send_heartbeat(const RpcCallOptions& options = {}) {
         if (!m_socket || !m_ring_buffer) {
-            co_return RpcCallResult(std::unexpected(
+            co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
         }
 
         auto cancellation_token = options.cancellation_token();
         if (cancellation_token.has_value() && cancellation_token->cancelled()) {
-            co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kCancelled, "RPC call cancelled before send")));
-        }
-
-        if (!m_loops_ready.load(std::memory_order_acquire)) {
-            auto* scheduler = m_io_scheduler.load(std::memory_order_acquire);
-            if (scheduler == nullptr) {
-                scheduler = co_await detail::CurrentSchedulerAwaitable{};
-            }
-            if (scheduler == nullptr) {
-                co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
-            }
-            auto loops_started = co_await ensure_loops_started(scheduler);
-            if (!loops_started.has_value() || !loops_started.value()) {
-                if (m_shutdown_requested.load(std::memory_order_acquire) ||
-                    m_writer_closed.load(std::memory_order_acquire)) {
-                    co_return RpcCallResult(std::unexpected(
-                        RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
-                }
-                co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
-            }
-        }
-        if (m_shutdown_requested.load(std::memory_order_acquire) ||
-            m_writer_closed.load(std::memory_order_acquire)) {
-            co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
-        }
-
-        const uint32_t request_id = m_request_id.fetch_add(1, std::memory_order_relaxed);
-        OutboundCall outbound;
-        outbound.request.request_id(request_id);
-        outbound.request.call_mode(mode);
-        outbound.request.end_of_stream(end_of_stream);
-        outbound.request.metadata() = options.metadata();
-        if (!payload.empty()) {
-            outbound.request.payload(std::move(payload));
-        }
-        const bool metrics_enabled = m_metrics.enabled();
-        outbound.pending_hint = std::make_shared<RpcChannelPendingCall>();
-        outbound.pending_hint->request_id = request_id;
-        if (metrics_enabled) {
-            outbound.started_at = std::chrono::steady_clock::now();
-            outbound.pending_hint->service = service;
-            outbound.pending_hint->method = method;
-            outbound.pending_hint->started_at = outbound.started_at;
-        }
-        outbound.request.service_name(std::move(service));
-        outbound.request.method_name(std::move(method));
-        outbound.reserved_bytes = estimate_request_bytes(outbound.request);
-        auto reserve_result = m_outbound_backpressure.reserve(outbound.reserved_bytes);
-        if (!reserve_result.has_value()) {
-            co_return RpcCallResult(std::unexpected(reserve_result.error()));
-        }
-        if (m_shutdown_requested.load(std::memory_order_acquire) ||
-            m_writer_closed.load(std::memory_order_acquire)) {
-            m_outbound_backpressure.release(outbound.reserved_bytes);
-            co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
-        }
-        auto pending = outbound.pending_hint;
-        // 注册在调用协程中析构；pending 的最后一个引用可能在 reader/writer 线程释放。
-        RpcCancellationRegistration cancellation_registration;
-        if (cancellation_token.has_value()) {
-            cancellation_registration = cancellation_token->register_callback([pending = pending.get()] {
-                if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
-                    return;
-                }
-                const bool notified = pending->waiter.notify(
-                    RpcCallResult(std::unexpected(
-                        RpcError(RpcErrorCode::kCancelled, "RPC call cancelled"))));
-                if (!notified) {
-                    RPC_LOG_WARN("[channel] [cancel] [notify-duplicate]",
-                                 "request_id={}",
-                                 pending->request_id);
-                }
-            });
-        }
-
-        const size_t reserved_bytes = outbound.reserved_bytes;
-        if (!m_outbound.send(std::move(outbound))) {
-            m_outbound_backpressure.release(reserved_bytes);
-            co_return RpcCallResult(std::unexpected(
-                RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected call")));
-        }
-        if (m_writer_closed.load(std::memory_order_seq_cst)) {
-            drain_outbound_after_writer_exit();
-            if (!pending->completed.exchange(true, std::memory_order_acq_rel)) {
-                co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::kConnectionClosed, "RPC channel closed")));
-            }
-        }
-
-        auto deadline = options.effective_deadline(RpcClock::now());
-        std::expected<RpcCallResult, IOError> wait_result;
-        if (deadline.has_value()) {
-            auto now = RpcClock::now();
-            if (*deadline <= now) {
-                pending->completed.store(true, std::memory_order_release);
-                request_pending_cleanup(request_id,
-                                      RpcError(RpcErrorCode::kDeadlineExceeded,
-                                               "RPC deadline exceeded"));
-                co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
-            }
-            auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
-            if (timeout.count() <= 0) {
-                timeout = std::chrono::milliseconds(1);
-            }
-            wait_result = co_await pending->waiter.wait().timeout(timeout);
-        } else {
-            wait_result = co_await pending->waiter.wait();
-        }
-        if (!wait_result.has_value()) {
-            if (IOError::contains(wait_result.error().code(), kTimeout)) {
-                pending->completed.store(true, std::memory_order_release);
-                request_pending_cleanup(request_id,
-                                      RpcError(RpcErrorCode::kDeadlineExceeded,
-                                               "RPC deadline exceeded"));
-                co_return RpcCallResult(std::unexpected(
-                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
-            }
-            co_return RpcCallResult(std::unexpected(
-                RpcError::from(wait_result.error(), RpcErrorCode::kInternalError)));
-        }
-        if (!wait_result.value().has_value() &&
-            wait_result.value().error().code() == RpcErrorCode::kCancelled) {
-            request_pending_cleanup(request_id,
-                                  RpcError(RpcErrorCode::kCancelled, "RPC call cancelled"));
-        }
-        co_return std::move(wait_result.value());
-    }
-
-    /**
-     * @brief 发送一次HEARTBEAT ping并等待pong
-     * @return pong到达时成功；发送/连接错误通过RpcError返回
-     *
-     * @note 使用通道单writer和单reader loop，不会与一元调用竞争socket读取。
-     */
-    Task<RpcHeartbeatResult> send_heartbeat() {
-        if (!m_socket || !m_ring_buffer) {
             co_return RpcHeartbeatResult(std::unexpected(
-                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
+                RpcError(RpcErrorCode::kCancelled, "RPC heartbeat cancelled before send")));
+        }
+        auto deadline = options.effective_deadline(RpcClock::now());
+        if (deadline.has_value() && *deadline <= RpcClock::now()) {
+            co_return RpcHeartbeatResult(std::unexpected(
+                RpcError(RpcErrorCode::kDeadlineExceeded, "RPC heartbeat deadline exceeded")));
         }
 
         if (!m_loops_ready.load(std::memory_order_acquire)) {
@@ -761,13 +883,15 @@ public:
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
 
+        const uint32_t hb_id = next_nonzero_id();
+        auto pending = std::make_shared<RpcChannelPendingHeartbeat>();
+        pending->request_id = hb_id;
+
         OutboundCall outbound;
-        outbound.heartbeat = true;
-        outbound.heartbeat_id = m_request_id.fetch_add(1, std::memory_order_relaxed);
-        outbound.heartbeat_pending = std::make_shared<RpcChannelPendingHeartbeat>();
-        outbound.heartbeat_pending->request_id = outbound.heartbeat_id;
+        outbound.kind = OutboundKind::kHeartbeat;
+        outbound.request_id = hb_id;
+        outbound.heartbeat_pending = pending;
         outbound.reserved_bytes = RPC_HEADER_SIZE;
-        auto pending = outbound.heartbeat_pending;
 
         auto reserve_result = m_outbound_backpressure.reserve(outbound.reserved_bytes);
         if (!reserve_result.has_value()) {
@@ -779,24 +903,71 @@ public:
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
         }
+
+        bool cancelled_by_caller = false;
+        RpcCancellationRegistration cancellation_registration;
+        if (cancellation_token.has_value()) {
+            cancellation_registration = cancellation_token->register_callback(
+                [pending = pending.get(), &cancelled_by_caller] {
+                    cancelled_by_caller = true;
+                    if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                        return;
+                    }
+                    const bool notified = pending->waiter.notify(
+                        RpcHeartbeatResult(std::unexpected(
+                            RpcError(RpcErrorCode::kCancelled, "RPC heartbeat cancelled"))));
+                    if (!notified) {
+                        RPC_LOG_WARN("[channel] [heartbeat-cancel] [notify-duplicate]",
+                                     "request_id={}",
+                                     pending->request_id);
+                    }
+                });
+        }
+
         const size_t reserved_bytes = outbound.reserved_bytes;
+        m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
         if (!m_outbound.send(std::move(outbound))) {
+            m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
             m_outbound_backpressure.release(reserved_bytes);
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected heartbeat")));
         }
+        HeartbeatWaitGuard hb_guard(this, pending, hb_id);
         if (m_writer_closed.load(std::memory_order_seq_cst)) {
             drain_outbound_after_writer_exit();
             if (!pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                hb_guard.disarm_cleanup();
                 co_return RpcHeartbeatResult(std::unexpected(
                     RpcError(RpcErrorCode::kConnectionClosed, "RPC channel closed")));
             }
         }
 
-        auto wait_result = co_await pending->waiter.wait();
+        std::expected<RpcHeartbeatResult, IOError> wait_result;
+        if (deadline.has_value()) {
+            const auto now = RpcClock::now();
+            if (*deadline <= now) {
+                co_return RpcHeartbeatResult(std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC heartbeat deadline exceeded")));
+            }
+            auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
+            if (timeout.count() <= 0) {
+                timeout = std::chrono::milliseconds(1);
+            }
+            wait_result = co_await pending->waiter.wait().timeout(timeout);
+        } else {
+            wait_result = co_await pending->waiter.wait();
+        }
+        cancellation_registration.deactivate();
         if (!wait_result.has_value()) {
+            if (IOError::contains(wait_result.error().code(), kTimeout)) {
+                co_return RpcHeartbeatResult(std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC heartbeat deadline exceeded")));
+            }
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError::from(wait_result.error(), RpcErrorCode::kInternalError)));
+        }
+        if (wait_result.value().has_value() || !cancelled_by_caller) {
+            hb_guard.disarm_cleanup();
         }
         co_return std::move(wait_result.value());
     }
@@ -818,8 +989,10 @@ public:
                 }
             }
             OutboundCall shutdown;
-            shutdown.shutdown = true;
+            shutdown.kind = OutboundKind::kShutdown;
+            m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
             if (!m_outbound.send(std::move(shutdown))) {
+                m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
                 RPC_LOG_WARN("[channel] [shutdown] [enqueue-failed]", "state={}", 1);
             }
         }
@@ -930,22 +1103,567 @@ public:
     }
 
 private:
-    struct OutboundCall {
-        RpcRequest request;
-        std::optional<RpcError> cleanup_error;
-        std::shared_ptr<RpcChannelPendingCall> pending_hint;
-        std::shared_ptr<RpcChannelPendingHeartbeat> heartbeat_pending;
-        std::chrono::steady_clock::time_point started_at{};
-        size_t reserved_bytes = 0;
-        uint32_t heartbeat_id = 0;
-        uint32_t cleanup_request_id = 0;
-        bool heartbeat = false;
-        bool cleanup_pending = false;
-        bool shutdown = false;
+    enum class OutboundKind : uint8_t {
+        kCall = 0,
+        kHeartbeat = 1,
+        kWakeup = 2,
+        kShutdown = 3,
     };
 
-    static size_t estimate_request_bytes(const RpcRequest& request) {
-        return RPC_HEADER_SIZE + request.serialized_body_size();
+    struct SmallWireFrame {
+        static constexpr size_t kInlineCapacity = 256;
+        std::array<char, kInlineCapacity> inline_buf{};
+        std::vector<char> heap_buf;
+        size_t length = 0;
+
+        SmallWireFrame() = default;
+        SmallWireFrame(SmallWireFrame&& other) noexcept
+            : heap_buf(std::move(other.heap_buf))
+            , length(std::exchange(other.length, 0))
+        {
+            if (heap_buf.empty() && length > 0) {
+                std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
+            }
+        }
+        SmallWireFrame& operator=(SmallWireFrame&& other) noexcept {
+            if (this != &other) {
+                heap_buf = std::move(other.heap_buf);
+                length = std::exchange(other.length, 0);
+                if (heap_buf.empty() && length > 0) {
+                    std::memcpy(inline_buf.data(), other.inline_buf.data(), length);
+                }
+            }
+            return *this;
+        }
+        SmallWireFrame(const SmallWireFrame&) = delete;
+        SmallWireFrame& operator=(const SmallWireFrame&) = delete;
+
+        std::expected<void, RpcError> encode(uint32_t request_id,
+                                             RpcCallMode call_mode,
+                                             bool end_of_stream,
+                                             std::string_view service,
+                                             std::string_view method,
+                                             const RpcMetadata& metadata,
+                                             const char* payload,
+                                             size_t payload_len) {
+            auto prefix_res = detail::calc_request_prefix_size(service, method, metadata, payload_len);
+            if (!prefix_res.has_value()) {
+                return std::unexpected(prefix_res.error());
+            }
+            const size_t prefix_size = *prefix_res;
+            const size_t total = prefix_size + payload_len;
+            char* dst = nullptr;
+            if (total <= kInlineCapacity) {
+                heap_buf.clear();
+                dst = inline_buf.data();
+            } else {
+                heap_buf.resize(total);
+                dst = heap_buf.data();
+            }
+            length = total;
+            detail::write_request_prefix_unchecked(
+                dst, request_id, call_mode, end_of_stream, service, method, metadata, payload_len);
+            if (payload_len > 0 && payload != nullptr) {
+                std::memcpy(dst + prefix_size, payload, payload_len);
+            }
+            return {};
+        }
+
+        void patch_request_id(uint32_t request_id) noexcept {
+            const uint32_t net_id = rpc_htonl(request_id);
+            std::memcpy(mutable_data() + 8, &net_id, sizeof(net_id));
+        }
+
+        char* mutable_data() noexcept {
+            return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
+        }
+        const char* data() const noexcept {
+            return heap_buf.empty() ? inline_buf.data() : heap_buf.data();
+        }
+        size_t size() const noexcept { return length; }
+    };
+
+    struct PendingNode {
+        union {
+            char uninit;
+            RpcChannelPendingCall call;
+        };
+        std::atomic<uint8_t> refs{0};
+        PendingNode* next_free = nullptr;
+        bool constructed = false;
+
+        PendingNode() noexcept : uninit(0) {}
+        ~PendingNode() {
+            if (constructed) {
+                call.~RpcChannelPendingCall();
+                constructed = false;
+            }
+        }
+        PendingNode(const PendingNode&) = delete;
+        PendingNode& operator=(const PendingNode&) = delete;
+
+        void construct_call(uint32_t request_id) {
+            if (constructed) {
+                call.~RpcChannelPendingCall();
+                constructed = false;
+            }
+            new (&call) RpcChannelPendingCall();
+            call.pool_node = this;
+            call.request_id = request_id;
+            constructed = true;
+        }
+
+        void destroy_call() noexcept {
+            if (constructed) {
+                call.~RpcChannelPendingCall();
+                constructed = false;
+            }
+        }
+    };
+
+    static constexpr size_t kPendingSlabChunkSize = 64;
+
+    struct PendingSlabChunk {
+        std::array<PendingNode, kPendingSlabChunkSize> nodes{};
+    };
+
+    struct OutboundCall {
+        SmallWireFrame wire_frame;
+        PendingNode* pending_node = nullptr;
+        std::shared_ptr<RpcChannelPendingHeartbeat> heartbeat_pending;
+        size_t reserved_bytes = 0;
+        uint32_t request_id = 0;
+        OutboundKind kind = OutboundKind::kCall;
+        bool already_registered = false;
+    };
+
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    struct CleanupSpinGuard {
+        std::atomic_flag& flag;
+        explicit CleanupSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
+        }
+        ~CleanupSpinGuard() { flag.clear(std::memory_order_release); }
+        CleanupSpinGuard(const CleanupSpinGuard&) = delete;
+        CleanupSpinGuard& operator=(const CleanupSpinGuard&) = delete;
+    };
+
+    PendingNode* acquire_pending_node(uint32_t request_id) {
+        PendingNode* node = nullptr;
+        {
+            CleanupSpinGuard lock(m_pool_lock);
+            if (m_free_pending_head == nullptr) {
+                auto chunk = std::make_unique<PendingSlabChunk>();
+                for (size_t i = 0; i < kPendingSlabChunkSize; ++i) {
+                    PendingNode* item = &chunk->nodes[kPendingSlabChunkSize - 1 - i];
+                    item->next_free = m_free_pending_head;
+                    m_free_pending_head = item;
+                }
+                m_pending_slabs.push_back(std::move(chunk));
+            }
+            node = m_free_pending_head;
+            m_free_pending_head = node->next_free;
+            node->next_free = nullptr;
+        }
+        node->construct_call(request_id);
+        node->refs.store(2, std::memory_order_release);
+        return node;
+    }
+
+    void release_pending_node(PendingNode* node) noexcept {
+        if (node == nullptr) {
+            return;
+        }
+        if (node->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+            return;
+        }
+        node->destroy_call();
+        CleanupSpinGuard lock(m_pool_lock);
+        node->next_free = m_free_pending_head;
+        m_free_pending_head = node;
+    }
+
+    static PendingNode* node_from_call(RpcChannelPendingCall* call_ptr) noexcept {
+        return call_ptr != nullptr ? static_cast<PendingNode*>(call_ptr->pool_node) : nullptr;
+    }
+
+    static void release_pending_callback(void* ctx, RpcChannelPendingCall* call_ptr) noexcept {
+        if (ctx != nullptr && call_ptr != nullptr) {
+            static_cast<RpcChannelImpl*>(ctx)->release_pending_node(node_from_call(call_ptr));
+        }
+    }
+
+    void destroy_pending_slabs() noexcept {
+        CleanupSpinGuard lock(m_pool_lock);
+        m_free_pending_head = nullptr;
+        m_pending_slabs.clear();
+    }
+
+    uint32_t next_nonzero_id() noexcept {
+        for (;;) {
+            const uint32_t id = m_request_id.fetch_add(1, std::memory_order_relaxed) + 1u;
+            if (id != 0) {
+                return id;
+            }
+        }
+    }
+
+    static Task<RpcCallResult> make_immediate_error_call(RpcError err) {
+        co_return RpcCallResult(std::unexpected(std::move(err)));
+    }
+
+    class PendingWaitGuard {
+    public:
+        PendingWaitGuard(RpcChannelImpl* channel, PendingNode* node, uint32_t request_id) noexcept
+            : m_channel(channel)
+            , m_node(node)
+            , m_request_id(request_id)
+        {
+        }
+
+        PendingWaitGuard(const PendingWaitGuard&) = delete;
+        PendingWaitGuard& operator=(const PendingWaitGuard&) = delete;
+
+        ~PendingWaitGuard() {
+            if (m_node != nullptr) {
+                if (m_needs_slot_cleanup) {
+                    m_node->call.completed.store(true, std::memory_order_release);
+                    if (m_channel != nullptr) {
+                        m_channel->cleanup_abandoned_call(m_request_id);
+                    }
+                }
+                if (m_channel != nullptr) {
+                    m_channel->release_pending_node(m_node);
+                }
+            }
+        }
+
+        void arm_cleanup(uint32_t request_id) noexcept {
+            m_request_id = request_id;
+            m_needs_slot_cleanup = true;
+        }
+
+        void disarm_cleanup() noexcept { m_needs_slot_cleanup = false; }
+
+    private:
+        RpcChannelImpl* m_channel = nullptr;
+        PendingNode* m_node = nullptr;
+        uint32_t m_request_id = 0;
+        bool m_needs_slot_cleanup = false;
+    };
+
+    class HeartbeatWaitGuard {
+    public:
+        HeartbeatWaitGuard(RpcChannelImpl* channel,
+                           std::shared_ptr<RpcChannelPendingHeartbeat> pending,
+                           uint32_t hb_id) noexcept
+            : m_channel(channel)
+            , m_pending(std::move(pending))
+            , m_hb_id(hb_id)
+        {
+        }
+
+        HeartbeatWaitGuard(const HeartbeatWaitGuard&) = delete;
+        HeartbeatWaitGuard& operator=(const HeartbeatWaitGuard&) = delete;
+
+        ~HeartbeatWaitGuard() {
+            if (m_needs_slot_cleanup && m_pending != nullptr) {
+                m_pending->completed.store(true, std::memory_order_release);
+                if (m_channel != nullptr) {
+                    m_channel->cleanup_abandoned_heartbeat(m_hb_id);
+                }
+            }
+        }
+
+        void disarm_cleanup() noexcept { m_needs_slot_cleanup = false; }
+
+    private:
+        RpcChannelImpl* m_channel = nullptr;
+        std::shared_ptr<RpcChannelPendingHeartbeat> m_pending;
+        uint32_t m_hb_id = 0;
+        bool m_needs_slot_cleanup = true;
+    };
+
+    Task<RpcCallResult> execute_encoded_call(SmallWireFrame frame,
+                                             std::string metric_service,
+                                             std::string metric_method,
+                                             RpcCallOptions options,
+                                             std::shared_ptr<void> owner_keepalive = nullptr) {
+        (void)owner_keepalive; // 协程帧按值持有通道共享所有权直至调用结束
+        if (!m_socket || !m_ring_buffer) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
+        }
+
+        auto cancellation_token = options.cancellation_token();
+        if (cancellation_token.has_value() && cancellation_token->cancelled()) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kCancelled, "RPC call cancelled before send")));
+        }
+
+        if (!m_loops_ready.load(std::memory_order_acquire)) {
+            auto* scheduler = m_io_scheduler.load(std::memory_order_acquire);
+            if (scheduler == nullptr) {
+                scheduler = co_await detail::CurrentSchedulerAwaitable{};
+            }
+            if (scheduler == nullptr) {
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "RPC channel has no scheduler")));
+            }
+            auto loops_started = co_await ensure_loops_started(scheduler);
+            if (!loops_started.has_value() || !loops_started.value()) {
+                if (m_shutdown_requested.load(std::memory_order_acquire) ||
+                    m_writer_closed.load(std::memory_order_acquire)) {
+                    co_return RpcCallResult(std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+                }
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, "Failed to start RPC channel loops")));
+            }
+        }
+        if (m_shutdown_requested.load(std::memory_order_acquire) ||
+            m_writer_closed.load(std::memory_order_acquire)) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+        }
+
+        auto deadline = options.effective_deadline(RpcClock::now());
+        if (deadline.has_value() && *deadline <= RpcClock::now()) {
+            co_return RpcCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
+        }
+
+        Scheduler* owner_sched = m_io_scheduler.load(std::memory_order_acquire);
+        const bool on_owner_scheduler =
+            (owner_sched != nullptr && galay::kernel::detail::current_scheduler() == owner_sched);
+
+        if (on_owner_scheduler) {
+            drain_pending_cleanups_on_owner();
+        }
+
+        uint32_t request_id = on_owner_scheduler
+            ? m_state.allocate_free_request_id(m_request_id)
+            : next_nonzero_id();
+        frame.patch_request_id(request_id);
+
+        PendingNode* node = acquire_pending_node(request_id);
+        PendingWaitGuard wait_guard(this, node, request_id);
+        RpcChannelPendingCall* pending = &node->call;
+        if (m_metrics.enabled()) {
+            pending->started_at = std::chrono::steady_clock::now();
+            pending->service = std::move(metric_service);
+            pending->method = std::move(metric_method);
+        }
+
+        bool cancelled_by_caller = false;
+        RpcCancellationRegistration cancellation_registration;
+        if (cancellation_token.has_value()) {
+            cancellation_registration = cancellation_token->register_callback(
+                [pending, &cancelled_by_caller] {
+                    cancelled_by_caller = true;
+                    if (pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                        return;
+                    }
+                    const bool notified = pending->waiter.notify(
+                        RpcCallResult(std::unexpected(
+                            RpcError(RpcErrorCode::kCancelled, "RPC call cancelled"))));
+                    if (!notified) {
+                        RPC_LOG_WARN("[channel] [cancel] [notify-duplicate]",
+                                     "request_id={}",
+                                     pending->request_id);
+                    }
+                });
+            if (cancelled_by_caller) {
+                release_pending_node(node);
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kCancelled, "RPC call cancelled")));
+            }
+        }
+
+        bool sent_via_fast_path = false;
+        bool already_registered_on_owner = false;
+        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+            if (on_owner_scheduler &&
+                !m_writer_sending_now &&
+                m_direct_remainder.empty() &&
+                m_outbound_inflight.load(std::memory_order_acquire) == 0 &&
+                !m_shutdown_requested.load(std::memory_order_acquire) &&
+                !m_writer_closed.load(std::memory_order_acquire)) {
+                auto allow_res = m_outbound_backpressure.check_direct_allowance(frame.size());
+                if (!allow_res.has_value()) {
+                    cancellation_registration.deactivate();
+                    release_pending_node(node);
+                    co_return RpcCallResult(std::unexpected(allow_res.error()));
+                }
+                auto reg_res = m_state.register_raw_pending(
+                    pending, &RpcChannelImpl::release_pending_callback, this);
+                if (!reg_res.has_value()) {
+                    cancellation_registration.deactivate();
+                    release_pending_node(node);
+                    co_return RpcCallResult(std::unexpected(reg_res.error()));
+                }
+                m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                wait_guard.arm_cleanup(request_id);
+                already_registered_on_owner = true;
+
+                const int fd = m_socket->handle().fd;
+                size_t direct_sent = 0;
+                const size_t frame_total = frame.size();
+                bool eagain_hit = false;
+                while (direct_sent < frame_total) {
+                    const ssize_t n = ::send(
+                        fd,
+                        frame.data() + direct_sent,
+                        frame_total - direct_sent,
+                        MSG_DONTWAIT | MSG_NOSIGNAL);
+                    if (n > 0) {
+                        direct_sent += static_cast<size_t>(n);
+                        continue;
+                    }
+                    if (n < 0 && errno == EINTR) {
+                        continue;
+                    }
+                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        eagain_hit = true;
+                        break;
+                    }
+                    const int err_no = n == 0 ? 0 : errno;
+                    const RpcError send_err = RpcError::from(
+                        IOError(kSendFailed, static_cast<uint32_t>(err_no)),
+                        RpcErrorCode::kInternalError);
+                    cancellation_registration.deactivate();
+                    m_state.erase_pending_silent(request_id);
+                    m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                    wait_guard.disarm_cleanup();
+                    m_peer_closed.store(true, std::memory_order_release);
+                    request_shutdown();
+                    co_return RpcCallResult(std::unexpected(send_err));
+                }
+
+                if (!eagain_hit) {
+                    sent_via_fast_path = true;
+                } else if (direct_sent > 0) {
+                    // 部分字节已写入内核发送缓冲：将剩余字节放入 m_direct_remainder，
+                    // writer_loop 保证在任何 m_outbound 批次前优先刷完该尾部，杜绝帧交错。
+                    m_direct_remainder.insert(
+                        m_direct_remainder.end(),
+                        frame.data() + direct_sent,
+                        frame.data() + frame_total);
+                    m_direct_remainder_ids.push_back(request_id);
+                    OutboundCall wakeup;
+                    wakeup.kind = OutboundKind::kWakeup;
+                    m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
+                    if (!m_outbound.send(std::move(wakeup))) {
+                        m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                    }
+                    sent_via_fast_path = true;
+                }
+            }
+        }
+
+        if (!sent_via_fast_path) {
+            const size_t reserved_bytes = frame.size();
+            auto reserve_result = m_outbound_backpressure.reserve(reserved_bytes);
+            if (!reserve_result.has_value()) {
+                cancellation_registration.deactivate();
+                if (already_registered_on_owner) {
+                    m_state.erase_pending_silent(request_id);
+                    m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                    wait_guard.disarm_cleanup();
+                } else {
+                    release_pending_node(node);
+                }
+                co_return RpcCallResult(std::unexpected(reserve_result.error()));
+            }
+            if (m_shutdown_requested.load(std::memory_order_acquire) ||
+                m_writer_closed.load(std::memory_order_acquire)) {
+                m_outbound_backpressure.release(reserved_bytes);
+                cancellation_registration.deactivate();
+                if (already_registered_on_owner) {
+                    m_state.erase_pending_silent(request_id);
+                    m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                    wait_guard.disarm_cleanup();
+                } else {
+                    release_pending_node(node);
+                }
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is shutting down")));
+            }
+
+            OutboundCall outbound;
+            outbound.kind = OutboundKind::kCall;
+            outbound.wire_frame = std::move(frame);
+            outbound.pending_node = already_registered_on_owner ? nullptr : node;
+            outbound.request_id = request_id;
+            outbound.reserved_bytes = reserved_bytes;
+            outbound.already_registered = already_registered_on_owner;
+
+            m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
+            if (!m_outbound.send(std::move(outbound))) {
+                m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
+                m_outbound_backpressure.release(reserved_bytes);
+                cancellation_registration.deactivate();
+                if (already_registered_on_owner) {
+                    m_state.erase_pending_silent(request_id);
+                    m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+                    wait_guard.disarm_cleanup();
+                } else {
+                    release_pending_node(node);
+                }
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kResourceExhausted, "RPC outbound queue rejected call")));
+            }
+            wait_guard.arm_cleanup(request_id);
+            if (m_writer_closed.load(std::memory_order_seq_cst)) {
+                drain_outbound_after_writer_exit();
+                if (!pending->completed.exchange(true, std::memory_order_acq_rel)) {
+                    cancellation_registration.deactivate();
+                    wait_guard.disarm_cleanup();
+                    co_return RpcCallResult(std::unexpected(
+                        RpcError(RpcErrorCode::kConnectionClosed, "RPC channel closed")));
+                }
+            }
+        }
+
+        std::expected<RpcCallResult, IOError> wait_result;
+        if (deadline.has_value()) {
+            auto now = RpcClock::now();
+            if (*deadline <= now) {
+                cancellation_registration.deactivate();
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
+            }
+            auto timeout = std::chrono::duration_cast<std::chrono::milliseconds>(*deadline - now);
+            if (timeout.count() <= 0) {
+                timeout = std::chrono::milliseconds(1);
+            }
+            wait_result = co_await pending->waiter.wait().timeout(timeout);
+        } else {
+            wait_result = co_await pending->waiter.wait();
+        }
+        cancellation_registration.deactivate();
+        if (!wait_result.has_value()) {
+            if (IOError::contains(wait_result.error().code(), kTimeout)) {
+                co_return RpcCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "RPC deadline exceeded")));
+            }
+            co_return RpcCallResult(std::unexpected(
+                RpcError::from(wait_result.error(), RpcErrorCode::kInternalError)));
+        }
+        if (wait_result.value().has_value() || !cancelled_by_caller) {
+            // 响应已由 reader_loop 分发，或错误已由 writer_loop / close 摘除并通知
+            wait_guard.disarm_cleanup();
+        }
+        co_return std::move(wait_result.value());
     }
 
     struct OwnerCloseSignal {
@@ -1087,7 +1805,8 @@ private:
             }
             co_return std::expected<void, IOError>{};
         }
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        const auto deadline = detail::saturating_add_time_point(
+            std::chrono::steady_clock::now(), timeout);
         while (m_active_loops.load(std::memory_order_acquire) != 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 co_return std::unexpected(IOError(kTimeout, 0));
@@ -1095,6 +1814,43 @@ private:
             co_await sleep(std::chrono::milliseconds(1));
         }
         co_return std::expected<void, IOError>{};
+    }
+
+    Task<std::optional<RpcError>> send_buffer_with_timeout(const char* data, size_t total_len) {
+        struct SendingFlagGuard {
+            bool& flag;
+            explicit SendingFlagGuard(bool& f) noexcept : flag(f) { flag = true; }
+            ~SendingFlagGuard() { flag = false; }
+        } sending_guard{m_writer_sending_now};
+
+        size_t sent = 0;
+        while (sent < total_len) {
+            std::expected<size_t, IOError> sr;
+            if (m_writer_setting.write_timeout_ms > 0) {
+                if constexpr (requires {
+                    m_socket->send(data + sent, total_len - sent)
+                        .timeout(std::chrono::milliseconds(1));
+                }) {
+                    sr = co_await m_socket->send(data + sent, total_len - sent)
+                        .timeout(std::chrono::milliseconds(m_writer_setting.write_timeout_ms));
+                } else {
+                    sr = co_await m_socket->send(data + sent, total_len - sent);
+                }
+            } else {
+                sr = co_await m_socket->send(data + sent, total_len - sent);
+            }
+            if (!sr.has_value()) {
+                if (IOError::contains(sr.error().code(), kTimeout)) {
+                    co_return RpcError(RpcErrorCode::kDeadlineExceeded, "RPC channel write timeout");
+                }
+                co_return RpcError::from(sr.error(), RpcErrorCode::kInternalError);
+            }
+            if (sr.value() == 0) {
+                co_return RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError);
+            }
+            sent += sr.value();
+        }
+        co_return std::optional<RpcError>{};
     }
 
     Task<void> writer_loop() {
@@ -1113,7 +1869,7 @@ private:
         in_flight_writes.reserve(kMaxWriteBatch);
 
         struct ImmediateReject {
-            std::shared_ptr<RpcChannelPendingCall> call;
+            PendingNode* call_node = nullptr;
             std::shared_ptr<RpcChannelPendingHeartbeat> heartbeat;
             RpcError error;
         };
@@ -1126,78 +1882,77 @@ private:
             if (!recv_result.has_value() || batch.empty()) {
                 continue;
             }
+            m_outbound_inflight.fetch_sub(batch.size(), std::memory_order_acq_rel);
+
+            drain_pending_cleanups_on_owner();
 
             write_buf.clear();
             in_flight_writes.clear();
             rejects.clear();
+
+            if (!m_direct_remainder.empty()) {
+                write_buf.insert(
+                    write_buf.end(), m_direct_remainder.begin(), m_direct_remainder.end());
+                m_direct_remainder.clear();
+                for (uint32_t rem_id : m_direct_remainder_ids) {
+                    in_flight_writes.push_back(InFlightWrite{rem_id, false});
+                }
+                m_direct_remainder_ids.clear();
+            }
+
             size_t batch_release_count = 0;
             size_t batch_release_bytes = 0;
             bool should_shutdown = m_shutdown_requested.load(std::memory_order_acquire);
             if (!should_shutdown) {
                 for (const auto& item : batch) {
-                    if (item.shutdown) {
+                    if (item.kind == OutboundKind::kShutdown) {
                         should_shutdown = true;
                         break;
                     }
                 }
             }
 
-            // writer_loop 和 reader_loop 始终调度在同一个单线程 IOScheduler 上，
-            // 且此处无 co_await 挂起点，直接访问 m_state / m_pending_heartbeats 无需 AsyncMutex。
             if (should_shutdown) {
                 const RpcError closed_err(RpcErrorCode::kConnectionClosed, "RPC channel closed");
                 for (auto& outbound : batch) {
-                    if (outbound.shutdown) {
-                        continue;
-                    }
-                    if (outbound.cleanup_pending) {
-                        if (outbound.cleanup_error.has_value()) {
-                            if (!m_state.fail_pending(
-                                    outbound.cleanup_request_id, *outbound.cleanup_error)) {
-                                RPC_LOG_DEBUG("[channel] [cleanup] [pending-missing]",
-                                              "request_id={}",
-                                              outbound.cleanup_request_id);
-                            }
-                        }
+                    if (outbound.kind == OutboundKind::kShutdown ||
+                        outbound.kind == OutboundKind::kWakeup) {
                         continue;
                     }
                     ++batch_release_count;
                     batch_release_bytes += outbound.reserved_bytes;
-                    if (outbound.heartbeat) {
+                    if (outbound.kind == OutboundKind::kHeartbeat) {
                         rejects.push_back(ImmediateReject{
                             nullptr,
                             std::move(outbound.heartbeat_pending),
                             closed_err
                         });
-                    } else if (outbound.pending_hint &&
-                               !outbound.pending_hint->completed.load(std::memory_order_acquire)) {
+                    } else if (outbound.already_registered) {
+                        m_state.fail_pending(outbound.request_id, closed_err);
+                    } else if (outbound.pending_node != nullptr) {
                         rejects.push_back(ImmediateReject{
-                            std::move(outbound.pending_hint),
+                            std::exchange(outbound.pending_node, nullptr),
                             nullptr,
                             closed_err
                         });
                     }
                 }
+                write_buf.clear();
             } else {
                 for (size_t i = 0; i < batch.size(); ++i) {
                     auto& outbound = batch[i];
-                    if (outbound.cleanup_pending) {
-                        if (outbound.cleanup_error.has_value()) {
-                            const bool failed = m_state.fail_pending(outbound.cleanup_request_id,
-                                                                     *outbound.cleanup_error);
-                            if (!failed) {
-                                RPC_LOG_DEBUG("[channel] [cleanup] [pending-missing]",
-                                              "request_id={}",
-                                              outbound.cleanup_request_id);
-                            }
-                        }
+                    if (outbound.kind == OutboundKind::kWakeup ||
+                        outbound.kind == OutboundKind::kShutdown) {
                         continue;
                     }
-                    if (outbound.heartbeat) {
+                    if (outbound.kind == OutboundKind::kHeartbeat) {
                         ++batch_release_count;
                         batch_release_bytes += outbound.reserved_bytes;
-                        const bool inserted = register_heartbeat_locked(outbound.heartbeat_id,
-                                                                        outbound.heartbeat_pending);
+                        if (outbound.heartbeat_pending->completed.load(std::memory_order_acquire)) {
+                            continue;
+                        }
+                        const bool inserted = register_heartbeat_locked(
+                            outbound.request_id, outbound.heartbeat_pending);
                         if (!inserted) {
                             rejects.push_back(ImmediateReject{
                                 nullptr,
@@ -1210,66 +1965,82 @@ private:
                         write_buf.resize(base + RPC_HEADER_SIZE);
                         RpcHeader hb_header;
                         hb_header.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
-                        hb_header.m_request_id = outbound.heartbeat_id;
+                        hb_header.m_request_id = outbound.request_id;
                         hb_header.m_body_length = 0;
                         hb_header.serialize(write_buf.data() + base);
-                        in_flight_writes.push_back(InFlightWrite{outbound.heartbeat_id, true});
+                        in_flight_writes.push_back(InFlightWrite{outbound.request_id, true});
                         continue;
                     }
 
                     ++batch_release_count;
                     batch_release_bytes += outbound.reserved_bytes;
-                    if (outbound.pending_hint->completed.load(std::memory_order_acquire)) {
+
+                    if (outbound.already_registered) {
+                        if (!m_state.contains_pending(outbound.request_id)) {
+                            continue;
+                        }
+                        const size_t base = write_buf.size();
+                        write_buf.resize(base + outbound.wire_frame.size());
+                        std::memcpy(
+                            write_buf.data() + base,
+                            outbound.wire_frame.data(),
+                            outbound.wire_frame.size());
+                        in_flight_writes.push_back(InFlightWrite{outbound.request_id, false});
                         continue;
                     }
 
-                    auto valid = outbound.request.validate_for_write();
-                    if (!valid.has_value()) {
-                        rejects.push_back(ImmediateReject{
-                            std::move(outbound.pending_hint),
-                            nullptr,
-                            valid.error()
-                        });
+                    PendingNode* node = std::exchange(outbound.pending_node, nullptr);
+                    if (node == nullptr) {
+                        continue;
+                    }
+                    if (node->call.completed.load(std::memory_order_acquire)) {
+                        release_pending_node(node);
                         continue;
                     }
 
-                    auto registered = m_state.register_pending(outbound.pending_hint);
+                    if (m_state.contains_pending(outbound.request_id)) {
+                        const uint32_t reassigned = m_state.allocate_free_request_id(m_request_id);
+                        outbound.request_id = reassigned;
+                        node->call.request_id = reassigned;
+                        outbound.wire_frame.patch_request_id(reassigned);
+                    }
+
+                    auto registered = m_state.register_raw_pending(
+                        &node->call, &RpcChannelImpl::release_pending_callback, this);
                     if (!registered.has_value()) {
                         rejects.push_back(ImmediateReject{
-                            std::move(outbound.pending_hint),
+                            node,
                             nullptr,
                             registered.error()
                         });
                         continue;
                     }
 
-                    auto appended = outbound.request.append_serialized(write_buf);
-                    if (!appended.has_value()) {
-                        if (!m_state.fail_pending(
-                                outbound.request.request_id(), appended.error())) {
-                            RPC_LOG_DEBUG("[channel] [encode] [pending-already-completed]",
-                                          "request_id={}",
-                                          outbound.request.request_id());
-                        }
-                        continue;
-                    }
-                    in_flight_writes.push_back(InFlightWrite{outbound.request.request_id(), false});
+                    const size_t base = write_buf.size();
+                    write_buf.resize(base + outbound.wire_frame.size());
+                    std::memcpy(
+                        write_buf.data() + base,
+                        outbound.wire_frame.data(),
+                        outbound.wire_frame.size());
+                    in_flight_writes.push_back(InFlightWrite{outbound.request_id, false});
                 }
             }
 
             m_pending_count.store(m_state.pending_count(), std::memory_order_release);
 
             for (auto& reject : rejects) {
-                if (reject.call) {
-                    if (!reject.call->completed.exchange(true, std::memory_order_acq_rel)) {
-                        const bool notified = reject.call->waiter.notify(
+                if (reject.call_node != nullptr) {
+                    PendingNode* node = reject.call_node;
+                    if (!node->call.completed.exchange(true, std::memory_order_acq_rel)) {
+                        const bool notified = node->call.waiter.notify(
                             RpcCallResult(std::unexpected(reject.error)));
                         if (!notified) {
                             RPC_LOG_WARN("[channel] [register] [notify-duplicate]",
                                          "request_id={}",
-                                         reject.call->request_id);
+                                         node->call.request_id);
                         }
                     }
+                    release_pending_node(node);
                 } else if (reject.heartbeat) {
                     if (!reject.heartbeat->completed.exchange(true, std::memory_order_acq_rel)) {
                         const bool notified = reject.heartbeat->waiter.notify(
@@ -1284,41 +2055,27 @@ private:
             }
 
             if (!write_buf.empty()) {
-                std::optional<RpcError> send_error;
-                size_t sent = 0;
-                while (sent < write_buf.size()) {
-                    auto sr = co_await m_socket->send(write_buf.data() + sent, write_buf.size() - sent);
-                    if (!sr.has_value()) {
-                        send_error = RpcError::from(sr.error(), RpcErrorCode::kInternalError);
-                        break;
-                    }
-                    if (sr.value() == 0) {
-                        send_error = RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError);
-                        break;
-                    }
-                    sent += sr.value();
-                }
+                auto send_res = co_await send_buffer_with_timeout(write_buf.data(), write_buf.size());
+                std::optional<RpcError> send_error = send_res.has_value()
+                    ? std::move(*send_res)
+                    : std::optional<RpcError>(
+                          RpcError(RpcErrorCode::kInternalError, send_res.error().message()));
 
-                m_outbound_backpressure.release_batch(batch_release_count, batch_release_bytes);
+                if (batch_release_count > 0) {
+                    m_outbound_backpressure.release_batch(batch_release_count, batch_release_bytes);
+                }
 
                 if (send_error.has_value()) {
                     for (const auto& entry : in_flight_writes) {
                         if (entry.is_heartbeat) {
-                            if (!fail_heartbeat(entry.id, *send_error)) {
-                                RPC_LOG_DEBUG("[channel] [heartbeat] [fail-missing]",
-                                              "request_id={}",
-                                              entry.id);
-                            }
+                            (void)fail_heartbeat(entry.id, *send_error); // 缺失表示已先取消或先完成
                         } else {
-                            if (!m_state.fail_pending(entry.id, *send_error)) {
-                                RPC_LOG_DEBUG("[channel] [send] [fail-pending-missing]",
-                                              "request_id={}",
-                                              entry.id);
-                            }
+                            (void)m_state.fail_pending(entry.id, *send_error); // 缺失表示已先取消或先完成
                         }
                     }
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
                     m_peer_closed.store(true, std::memory_order_release);
+                    fail_all_waiters_locked(*send_error);
                     request_shutdown();
                     break;
                 }
@@ -1333,6 +2090,7 @@ private:
 
         m_writer_closed.store(true, std::memory_order_seq_cst);
         drain_outbound_after_writer_exit();
+        drain_pending_cleanups_on_owner();
         const RpcError exit_error = m_peer_closed.load(std::memory_order_acquire)
             ? RpcError(RpcErrorCode::kConnectionClosed, "Connection closed")
             : RpcError(RpcErrorCode::kUnavailable, "RPC channel closed");
@@ -1348,7 +2106,7 @@ private:
         std::vector<uint32_t> ready_heartbeats;
         ready_heartbeats.reserve(8);
         struct MetricRecord {
-            std::shared_ptr<RpcChannelPendingCall> pending;
+            RpcChannelState::DispatchedMetricInfo info;
             RpcErrorCode status = RpcErrorCode::kOk;
             size_t pending_count = 0;
         };
@@ -1375,7 +2133,9 @@ private:
             }
             for (auto& response : ready_responses) {
                 const auto metric_status = response.error_code();
-                auto dispatch_result = m_state.dispatch_response(std::move(response));
+                RpcChannelState::DispatchedMetricInfo metric_info;
+                auto dispatch_result = m_state.dispatch_response_fast(
+                    std::move(response), metrics_enabled, &metric_info);
                 if (!dispatch_result.has_value()) {
                     RPC_LOG_WARN("[channel] [recv] [late-or-unknown-response]",
                                  "code={} error={}",
@@ -1383,9 +2143,9 @@ private:
                                  dispatch_result.error().message());
                     continue;
                 }
-                if (metrics_enabled) {
+                if (metrics_enabled && dispatch_result.value()) {
                     metrics_batch.push_back(MetricRecord{
-                        std::move(dispatch_result.value()),
+                        std::move(metric_info),
                         metric_status,
                         m_state.pending_count()
                     });
@@ -1400,7 +2160,7 @@ private:
                 return;
             }
             for (const auto& rec : metrics_batch) {
-                emit_metric(*rec.pending, rec.status, rec.pending_count);
+                emit_metric_snapshot(rec.info, rec.status, rec.pending_count);
             }
             metrics_batch.clear();
         };
@@ -1685,62 +2445,145 @@ private:
         }
     }
 
-    void emit_metric(const RpcChannelPendingCall& pending, RpcErrorCode status, size_t pending_count) {
+    bool erase_heartbeat_silent(uint32_t request_id) noexcept {
+        for (size_t i = 0; i < m_pending_heartbeats.size(); ++i) {
+            if (m_pending_heartbeats[i].first == request_id) {
+                if (i + 1 < m_pending_heartbeats.size()) {
+                    m_pending_heartbeats[i] = std::move(m_pending_heartbeats.back());
+                }
+                m_pending_heartbeats.pop_back();
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void emit_metric_snapshot(const RpcChannelState::DispatchedMetricInfo& info,
+                              RpcErrorCode status,
+                              size_t pending_count) {
         RpcMetricEvent event;
-        event.service = pending.service;
-        event.method = pending.method;
+        event.service = info.service;
+        event.method = info.method;
         event.pending_calls = pending_count;
-        event.latency = std::chrono::steady_clock::now() - pending.started_at;
+        event.latency = std::chrono::steady_clock::now() - info.started_at;
         event.status = status;
         m_metrics.emit(event);
     }
 
-    void request_pending_cleanup(uint32_t request_id, RpcError error) {
+    void drain_pending_cleanups_on_owner() noexcept {
+        std::vector<uint32_t> call_ids;
+        std::vector<uint32_t> hb_ids;
+        {
+            CleanupSpinGuard lock(m_cleanup_lock);
+            if (m_pending_call_cleanups.empty() && m_pending_hb_cleanups.empty()) {
+                m_cleanup_wakeup_queued.store(false, std::memory_order_release);
+                return;
+            }
+            call_ids.swap(m_pending_call_cleanups);
+            hb_ids.swap(m_pending_hb_cleanups);
+            m_cleanup_wakeup_queued.store(false, std::memory_order_release);
+        }
+        bool changed = false;
+        for (uint32_t id : call_ids) {
+            if (m_state.erase_pending_silent(id)) {
+                changed = true;
+            }
+        }
+        for (uint32_t id : hb_ids) {
+            (void)erase_heartbeat_silent(id); // 若未入表或已响应则静默跳过
+        }
+        if (changed) {
+            m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+        }
+    }
+
+    void cleanup_abandoned_call(uint32_t request_id) noexcept {
         if (m_writer_closed.load(std::memory_order_acquire)) {
             return;
         }
-        OutboundCall cleanup;
-        cleanup.cleanup_pending = true;
-        cleanup.cleanup_request_id = request_id;
-        cleanup.cleanup_error = std::move(error);
-        if (!m_outbound.send(std::move(cleanup))) {
-            RPC_LOG_WARN("[channel] [cleanup] [enqueue-failed]",
-                         "request_id={}",
-                         request_id);
+        Scheduler* owner = m_io_scheduler.load(std::memory_order_acquire);
+        if (owner != nullptr && galay::kernel::detail::current_scheduler() == owner) {
+            if (m_state.erase_pending_silent(request_id)) {
+                m_pending_count.store(m_state.pending_count(), std::memory_order_release);
+            }
+            return;
+        }
+        bool should_wake = false;
+        {
+            CleanupSpinGuard lock(m_cleanup_lock);
+            m_pending_call_cleanups.push_back(request_id);
+            if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
+                should_wake = true;
+            }
+        }
+        if (should_wake && !m_writer_closed.load(std::memory_order_acquire)) {
+            OutboundCall wakeup;
+            wakeup.kind = OutboundKind::kWakeup;
+            m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
+            if (!m_outbound.send(std::move(wakeup))) {
+                m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+    }
+
+    void cleanup_abandoned_heartbeat(uint32_t hb_id) noexcept {
+        if (m_writer_closed.load(std::memory_order_acquire)) {
+            return;
+        }
+        Scheduler* owner = m_io_scheduler.load(std::memory_order_acquire);
+        if (owner != nullptr && galay::kernel::detail::current_scheduler() == owner) {
+            (void)erase_heartbeat_silent(hb_id); // 若仍在出站队列中则由 writer_loop 识别 completed 跳过
+            return;
+        }
+        bool should_wake = false;
+        {
+            CleanupSpinGuard lock(m_cleanup_lock);
+            m_pending_hb_cleanups.push_back(hb_id);
+            if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
+                should_wake = true;
+            }
+        }
+        if (should_wake && !m_writer_closed.load(std::memory_order_acquire)) {
+            OutboundCall wakeup;
+            wakeup.kind = OutboundKind::kWakeup;
+            m_outbound_inflight.fetch_add(1, std::memory_order_acq_rel);
+            if (!m_outbound.send(std::move(wakeup))) {
+                m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
+            }
         }
     }
 
     void reject_outbound_item(OutboundCall& item, const RpcError& error) noexcept {
-        if (item.shutdown || item.cleanup_pending) {
+        if (item.kind == OutboundKind::kShutdown || item.kind == OutboundKind::kWakeup) {
             return;
         }
         m_outbound_backpressure.release(item.reserved_bytes);
-        if (item.heartbeat) {
+        if (item.kind == OutboundKind::kHeartbeat) {
             if (item.heartbeat_pending &&
                 !item.heartbeat_pending->completed.exchange(true, std::memory_order_acq_rel)) {
                 if (!item.heartbeat_pending->waiter.notify(
                         RpcHeartbeatResult(std::unexpected(error)))) {
                     RPC_LOG_DEBUG("[channel] [drain] [heartbeat-already-notified]",
                                   "heartbeat_id={}",
-                                  item.heartbeat_id);
+                                  item.request_id);
                 }
             }
             return;
         }
-        if (item.pending_hint &&
-            !item.pending_hint->completed.exchange(true, std::memory_order_acq_rel)) {
-            if (!item.pending_hint->waiter.notify(
-                    RpcCallResult(std::unexpected(error)))) {
-                RPC_LOG_DEBUG("[channel] [drain] [call-already-notified]",
-                              "request_id={}",
-                              item.pending_hint->request_id);
+        if (item.pending_node != nullptr) {
+            PendingNode* node = std::exchange(item.pending_node, nullptr);
+            if (!node->call.completed.exchange(true, std::memory_order_acq_rel)) {
+                if (!node->call.waiter.notify(RpcCallResult(std::unexpected(error)))) {
+                    RPC_LOG_DEBUG("[channel] [drain] [call-already-notified]",
+                                  "request_id={}",
+                                  node->call.request_id);
+                }
             }
+            release_pending_node(node);
         }
     }
 
     void drain_outbound_after_writer_exit() noexcept {
-        // 仅在 m_writer_closed 发布后调用；无锁认领唯一消费者身份（0->1，重入标记 1->2），
-        // 严格维持 UnboundedChannel::try_recv() 的单消费者前置条件。
         uint32_t state = m_drain_state.load(std::memory_order_acquire);
         for (;;) {
             if (state == 0) {
@@ -1761,6 +2604,7 @@ private:
         const RpcError closed_err(RpcErrorCode::kConnectionClosed, "RPC channel closed");
         for (;;) {
             while (auto item = m_outbound.try_recv()) {
+                m_outbound_inflight.fetch_sub(1, std::memory_order_acq_rel);
                 reject_outbound_item(*item, closed_err);
             }
             uint32_t expected = 1;
@@ -1805,6 +2649,16 @@ private:
         RpcChannelImpl& m_channel;
     };
 
+    mutable std::atomic_flag m_pool_lock = ATOMIC_FLAG_INIT;   ///< PendingNode slab池自旋锁
+    std::vector<std::unique_ptr<PendingSlabChunk>> m_pending_slabs;  ///< 持久化的pending节点块
+    PendingNode* m_free_pending_head = nullptr;                ///< 空闲pending节点链表头
+    mutable std::atomic_flag m_cleanup_lock = ATOMIC_FLAG_INIT; ///< 跨线程取消ID聚合锁
+    std::vector<uint32_t> m_pending_call_cleanups;             ///< 待摘除的跨线程取消请求ID
+    std::vector<uint32_t> m_pending_hb_cleanups;               ///< 待摘除的跨线程取消心跳ID
+    std::vector<char> m_direct_remainder;                      ///< owner线程直发遇到EAGAIN的尾部余量
+    std::vector<uint32_t> m_direct_remainder_ids;              ///< 尾部余量关联的请求ID
+    std::atomic<size_t> m_outbound_inflight{0};                ///< 已入队未由writer取出的条目数
+    std::atomic<bool> m_cleanup_wakeup_queued{false};          ///< 是否已排队清理唤醒标记
     std::unique_ptr<SocketType> m_socket;       ///< 底层socket
     std::unique_ptr<RingBuffer<Strategy, std::dynamic_extent>> m_ring_buffer;  ///< 读取ring buffer
     RpcReaderSetting m_reader_setting;         ///< 读取配置
@@ -1827,6 +2681,7 @@ private:
     std::atomic<bool> m_shutdown_requested{false};  ///< 是否请求关闭
     std::atomic<bool> m_writer_closed{false};  ///< writer_loop 是否已退出
     std::atomic<bool> m_peer_closed{false};    ///< 是否因对端关闭或传输异常退出
+    bool m_writer_sending_now = false;         ///< owner线程writer是否正处于send挂起窗口
     bool m_tcp_no_delay = true;                ///< 是否为连接 socket 启用 TCP_NODELAY
 };
 

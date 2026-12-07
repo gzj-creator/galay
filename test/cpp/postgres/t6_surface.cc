@@ -98,9 +98,21 @@ int main()
     if (!invalid_user.is_invalid()) {
         return 4;
     }
-    auto invalid_address = client.connect("not-an-ip-address", 5432, "user", "password");
+    auto invalid_address = client.connect("[invalid-ipv6", 5432, "user", "password");
     if (!invalid_address.is_invalid()) {
         return 5;
+    }
+    auto localhost_connect = client.connect("localhost", 5432, "user", "password");
+    if (localhost_connect.is_invalid()) {
+        return 9;
+    }
+    auto ipv6_connect = client.connect("[::1]", 5432, "user", "password");
+    if (ipv6_connect.is_invalid()) {
+        return 10;
+    }
+    auto k8s_connect = client.connect("postgres-primary", 5432, "user", "password");
+    if (k8s_connect.is_invalid()) {
+        return 11;
     }
 
     std::array<protocol::PostgresCommandView, 1> invalid_commands{

@@ -4,12 +4,11 @@
  */
 
 details::PostJsonAwaitable::Context::Context(AsyncEtcdClient& client,
-                                             std::string api_path,
-                                             std::string body,
+                                             std::string serialized_http_request,
                                              std::optional<std::chrono::milliseconds> timeout)
     : awaitable([&]() -> std::variant<HttpSerializedRequestAwaitable, HttpSerializedRequestTimeoutAwaitable> {
         auto op = client.m_http_session->send_serialized_request(
-            client.build_serialized_post_request(api_path, body));
+            std::move(serialized_http_request));
         if (timeout.has_value()) {
             return std::move(op).timeout(timeout.value());
         }
@@ -24,9 +23,12 @@ details::PostJsonAwaitable::PostJsonAwaitable(
     std::string api_path,
     std::string body,
     std::optional<std::chrono::milliseconds> force_timeout)
-    : m_ctx(std::nullopt)
+    : m_client(&client)
+    , m_ctx(std::nullopt)
 {
+    ++client.m_stats.requests;
     if (!client.m_connected || client.m_socket == nullptr || client.m_http_session == nullptr) {
+        ++client.m_stats.request_failures;
         client.set_error(EtcdErrorType::kNotConnected, "etcd client is not connected");
         return;
     }
@@ -36,16 +38,81 @@ details::PostJsonAwaitable::PostJsonAwaitable(
         effective_timeout = client.m_network_config.request_timeout;
     }
 
-    m_ctx.emplace(client, std::move(api_path), std::move(body), effective_timeout);
+    if (client.needs_password_auth_flow()) {
+        m_auth_api_path = std::move(api_path);
+        m_auth_body = std::move(body);
+        m_auth_timeout = effective_timeout;
+        m_use_auth_task = true;
+        return;
+    }
+
+    m_ctx.emplace(
+        client,
+        client.build_serialized_post_request(api_path, body),
+        effective_timeout);
+}
+
+details::PostJsonAwaitable::PostJsonAwaitable(
+    PreSerializedTag,
+    AsyncEtcdClient& client,
+    std::string serialized_http_request,
+    std::optional<std::chrono::milliseconds> force_timeout)
+    : m_client(&client)
+    , m_ctx(std::nullopt)
+{
+    ++client.m_stats.requests;
+    if (!client.m_connected || client.m_socket == nullptr || client.m_http_session == nullptr) {
+        ++client.m_stats.request_failures;
+        client.set_error(EtcdErrorType::kNotConnected, "etcd client is not connected");
+        return;
+    }
+
+    std::optional<std::chrono::milliseconds> effective_timeout = force_timeout;
+    if (!effective_timeout.has_value() && client.m_network_config.is_request_timeout_enabled()) {
+        effective_timeout = client.m_network_config.request_timeout;
+    }
+
+    m_ctx.emplace(client, std::move(serialized_http_request), effective_timeout);
 }
 
 bool details::PostJsonAwaitable::await_ready() const noexcept
 {
+    if (m_use_auth_task) {
+        return false;
+    }
     return !m_ctx.has_value();
 }
 
 std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
 {
+    if (m_use_auth_task) {
+        if (!m_auth_waiter.has_value()) {
+            if (m_client != nullptr) {
+                ++m_client->m_stats.request_failures;
+                if (!m_client->m_last_error.is_ok()) {
+                    return std::unexpected(m_client->m_last_error);
+                }
+            }
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInternal, "failed to schedule async auth request"));
+        }
+        auto waited = m_auth_waiter->await_resume();
+        m_auth_waiter.reset();
+        if (!waited.has_value()) {
+            EtcdError err = map_kernel_io_error(waited.error(), EtcdErrorType::kInternal);
+            if (m_client != nullptr) {
+                ++m_client->m_stats.request_failures;
+                m_client->set_error(err);
+            }
+            return std::unexpected(std::move(err));
+        }
+        if (!waited->has_value() && m_client != nullptr) {
+            ++m_client->m_stats.request_failures;
+            m_client->set_error(waited->error());
+        }
+        return std::move(*waited);
+    }
+
     if (!m_ctx.has_value()) {
         ETCD_LOG_WARN("[async] [request]", "request rejected error=etcd client is not connected");
         return std::unexpected(EtcdError(EtcdErrorType::kNotConnected, "etcd client is not connected"));
@@ -54,9 +121,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
     AsyncEtcdClient* const owner = m_ctx->owner;
     auto reset_connection = [this, owner]() {
         m_ctx.reset();
-        owner->m_http_session.reset();
-        owner->m_socket.reset();
-        owner->m_connected = false;
+        owner->retire_client_socket();
     };
 
     auto response_result = std::visit(
@@ -65,6 +130,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
     if (!response_result.has_value()) {
         const auto mapped = map_http_error(response_result.error());
         reset_connection();
+        ++owner->m_stats.request_failures;
         owner->set_error(mapped);
         ETCD_LOG_ERROR("[async] [request]", "http request failed endpoint={} error={}",
                        owner->m_config.endpoint,
@@ -75,6 +141,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
     if (!response_result->has_value()) {
         EtcdError error(EtcdErrorType::kInternal, "http response incomplete");
         reset_connection();
+        ++owner->m_stats.request_failures;
         owner->set_error(error);
         ETCD_LOG_ERROR("[async] [request]", "http response incomplete endpoint={}",
                        owner->m_config.endpoint);
@@ -100,6 +167,7 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
             EtcdErrorType::kServer,
             "HTTP status=" + std::to_string(status_code) +
             ", body=" + response_body);
+        ++owner->m_stats.request_failures;
         owner->set_error(error);
         ETCD_LOG_WARN("[async] [request]", "unexpected http status endpoint={} status={} body_size={}",
                       owner->m_config.endpoint,
@@ -129,6 +197,17 @@ void details::JsonOpAwaitableBase::start_post(
     m_post_awaitable.emplace(*m_client, std::move(api_path), std::move(body), force_timeout);
 }
 
+void details::JsonOpAwaitableBase::start_preserialized_post(
+    std::string serialized_request,
+    std::optional<std::chrono::milliseconds> force_timeout)
+{
+    m_post_awaitable.emplace(
+        PostJsonAwaitable::PreSerializedTag{},
+        *m_client,
+        std::move(serialized_request),
+        force_timeout);
+}
+
 bool details::JsonOpAwaitableBase::await_ready() const noexcept
 {
     return !m_post_awaitable.has_value() || m_post_awaitable->await_ready();
@@ -147,13 +226,32 @@ details::PutAwaitable::PutAwaitable(AsyncEtcdClient& client,
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    auto body = build_put_request_body(key, value, lease_id);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_put_request_body(key, value, lease_id);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/kv/put", std::move(body.value()));
         return;
     }
 
-    start_post("/kv/put", std::move(body.value()));
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_put_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        key,
+        value,
+        lease_id);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 bool details::PutAwaitable::await_ready() const noexcept
@@ -170,6 +268,7 @@ EtcdBoolResult details::PutAwaitable::await_resume()
 
     auto put_result = parse_put_response(response_body.value());
     if (!put_result.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(put_result.error());
         return std::unexpected(put_result.error());
     }
@@ -210,6 +309,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         return;
     }
 
+    client->retire_client_socket();
     client->m_socket.reset(new (std::nothrow) galay::async::AsyncTcpSocket(client->m_ip_type));
     if (!client->m_socket || client->m_socket->handle().fd < 0) {
         EtcdError error(EtcdErrorType::kConnection, "Failed to create TCP socket");
@@ -217,9 +317,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         ETCD_LOG_ERROR("[async] [connect]", "prepare connect failed endpoint={} error={}",
                        client->m_config.endpoint,
                        error.message());
-        client->m_http_session.reset();
-        client->m_socket.reset();
-        client->m_connected = false;
+        client->retire_client_socket();
         result = std::unexpected(error);
         return;
     }
@@ -231,8 +329,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
         ETCD_LOG_ERROR("[async] [connect]", "set nonblocking failed endpoint={} error={}",
                        client->m_config.endpoint,
                        error.message());
-        client->m_socket.reset();
-        client->m_connected = false;
+        client->retire_client_socket();
         result = std::unexpected(error);
         return;
     }
@@ -245,8 +342,7 @@ details::ConnectAwaitable::SharedState::SharedState(AsyncEtcdClient& owner)
             ETCD_LOG_ERROR("[async] [connect]", "set TCP_NODELAY failed endpoint={} error={}",
                            client->m_config.endpoint,
                            error.message());
-            client->m_socket.reset();
-            client->m_connected = false;
+            client->retire_client_socket();
             result = std::unexpected(error);
             return;
         }
@@ -287,9 +383,7 @@ void details::ConnectAwaitable::Machine::on_connect(
         ETCD_LOG_ERROR("[async] [connect]", "connect failed endpoint={} error={}",
                        m_state.client->m_config.endpoint,
                        error.message());
-        m_state.client->m_http_session.reset();
-        m_state.client->m_socket.reset();
-        m_state.client->m_connected = false;
+        m_state.client->retire_client_socket();
         m_state.result = std::unexpected(error);
         m_state.phase = Phase::Done;
         return;
@@ -305,13 +399,12 @@ void details::ConnectAwaitable::Machine::on_connect(
         ETCD_LOG_ERROR("[async] [connect]", "create http session failed endpoint={} error={}",
                        m_state.client->m_config.endpoint,
                        error.message());
-        m_state.client->m_http_session.reset();
-        m_state.client->m_socket.reset();
-        m_state.client->m_connected = false;
+        m_state.client->retire_client_socket();
         m_state.result = std::unexpected(error);
         m_state.phase = Phase::Done;
         return;
     }
+    (void)m_state.client->ensure_watch_alive_gate();
     m_state.client->m_connected = true;
     m_state.result = true;
     ETCD_LOG_INFO("[async] [connect]", "connected endpoint={}",
@@ -343,50 +436,70 @@ details::ConnectAwaitable::build_inner(AsyncEtcdClient& client)
 }
 
 details::ConnectAwaitable::ConnectAwaitable(AsyncEtcdClient& client)
-    : m_inner(build_inner(client))
+    : m_client(&client)
 {
+    if (client.m_scheduler != nullptr &&
+        client.m_endpoint_valid &&
+        !(client.m_connected && client.m_socket != nullptr && client.m_http_session != nullptr) &&
+        (!client.m_server_host.has_value() || client.needs_password_auth_flow())) {
+        m_use_async_flow = true;
+        return;
+    }
+    m_inner.emplace(build_inner(client));
 }
 
 bool details::ConnectAwaitable::await_ready() noexcept
 {
-    return m_inner.await_ready();
+    if (m_use_async_flow) {
+        return false;
+    }
+    return m_inner->await_ready();
 }
 
 EtcdBoolResult details::ConnectAwaitable::await_resume()
 {
-    return m_inner.await_resume();
+    if (m_use_async_flow) {
+        if (!m_async_waiter.has_value()) {
+            if (m_client != nullptr && !m_client->m_last_error.is_ok()) {
+                return std::unexpected(m_client->m_last_error);
+            }
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInternal, "failed to start async connect flow"));
+        }
+        auto waited = m_async_waiter->await_resume();
+        m_async_waiter.reset();
+        if (!waited.has_value()) {
+            EtcdError err = map_kernel_io_error(waited.error());
+            if (m_client != nullptr) {
+                m_client->set_error(err);
+            }
+            return std::unexpected(std::move(err));
+        }
+        return std::move(*waited);
+    }
+    return m_inner->await_resume();
 }
 
 details::CloseAwaitable::CloseAwaitable(AsyncEtcdClient& client)
     : IoAwaitableBase(client)
+    , m_already_closed(!client.m_connected &&
+                       client.m_socket == nullptr &&
+                       !client.has_active_watch_workers())
 {
-    m_client->reset_last_operation();
-    if (!m_client->m_has_watch_workers.load(std::memory_order_acquire)) {
-        if (m_client->m_socket == nullptr) {
-            m_client->m_http_session.reset();
-            m_client->m_connected = false;
-            return;
-        }
-        start_io(m_client->m_socket->close());
-        return;
-    }
-
-    m_drain_state = m_client->begin_close_and_watch_drain();
-    if (m_drain_state != nullptr) {
-        m_drain_await.emplace(m_drain_state->waiter.wait());
-    }
 }
 
 bool details::CloseAwaitable::await_ready() const noexcept
 {
-    if (m_drain_await.has_value()) {
-        return m_drain_await->await_ready();
-    }
-    return IoAwaitableBase::await_ready();
+    return m_already_closed;
 }
 
 EtcdBoolResult details::CloseAwaitable::await_resume()
 {
+    if (m_already_closed) {
+        m_client->reset_last_operation();
+        return true;
+    }
+
     EtcdBoolResult result = true;
     if (m_drain_await.has_value()) {
         auto drain_res = m_drain_await->await_resume();
@@ -421,9 +534,7 @@ EtcdBoolResult details::CloseAwaitable::await_resume()
     }
 
     m_client->stop_watch_workers();
-    m_client->m_http_session.reset();
-    m_client->m_socket.reset();
-    m_client->m_connected = false;
+    m_client->retire_client_socket();
     ETCD_LOG_INFO("[async] [close]", "closed endpoint={}", m_client->m_config.endpoint);
     return result;
 }
@@ -435,13 +546,32 @@ details::GetAwaitable::GetAwaitable(AsyncEtcdClient& client,
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    auto body = build_get_request_body(key, prefix, limit);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_get_request_body(key, prefix, limit);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/kv/range", std::move(body.value()));
         return;
     }
 
-    start_post("/kv/range", std::move(body.value()));
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_get_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        key,
+        prefix,
+        limit);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 bool details::GetAwaitable::await_ready() const noexcept
@@ -458,11 +588,12 @@ EtcdGetResult details::GetAwaitable::await_resume()
 
     auto kvs_result = parse_get_response_kvs(response_body.value());
     if (!kvs_result.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(kvs_result.error());
         return std::unexpected(kvs_result.error());
     }
 
-    return kvs_result.value();
+    return std::move(kvs_result.value());
 }
 
 details::DeleteAwaitable::DeleteAwaitable(AsyncEtcdClient& client,
@@ -471,13 +602,31 @@ details::DeleteAwaitable::DeleteAwaitable(AsyncEtcdClient& client,
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    auto body = build_delete_request_body(key, prefix);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_delete_request_body(key, prefix);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/kv/deleterange", std::move(body.value()));
         return;
     }
 
-    start_post("/kv/deleterange", std::move(body.value()));
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_delete_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        key,
+        prefix);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 bool details::DeleteAwaitable::await_ready() const noexcept
@@ -494,6 +643,7 @@ EtcdDeleteResult details::DeleteAwaitable::await_resume()
 
     auto deleted_result = parse_delete_response_deleted_count(response_body.value());
     if (!deleted_result.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(deleted_result.error());
         return std::unexpected(deleted_result.error());
     }
@@ -506,13 +656,30 @@ details::GrantLeaseAwaitable::GrantLeaseAwaitable(
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    auto body = build_lease_grant_request_body(ttl_seconds);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_lease_grant_request_body(ttl_seconds);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/lease/grant", std::move(body.value()));
         return;
     }
 
-    start_post("/lease/grant", std::move(body.value()));
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_lease_grant_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        ttl_seconds);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 bool details::GrantLeaseAwaitable::await_ready() const noexcept
@@ -529,6 +696,7 @@ EtcdLeaseGrantResult details::GrantLeaseAwaitable::await_resume()
 
     auto lease_result = parse_lease_grant_response_id(response_body.value());
     if (!lease_result.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(lease_result.error());
         return std::unexpected(lease_result.error());
     }
@@ -542,18 +710,38 @@ details::KeepAliveAwaitable::KeepAliveAwaitable(
     , m_lease_id(lease_id)
 {
     m_client->reset_last_operation();
-    auto body = build_lease_keep_alive_request_body(m_lease_id);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
-        return;
-    }
-
     std::optional<std::chrono::milliseconds> timeout = std::nullopt;
     if (!m_client->m_network_config.is_request_timeout_enabled()) {
         timeout = std::chrono::seconds(5);
     }
 
-    start_post("/lease/keepalive", std::move(body.value()), timeout);
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_lease_keep_alive_request_body(m_lease_id);
+        if (!body.has_value()) {
+            ++m_client->m_stats.lease_keepalive_failures;
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/lease/keepalive", std::move(body.value()), timeout);
+        return;
+    }
+
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_lease_id_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        "lease/keepalive",
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        m_lease_id);
+    if (!built.has_value()) {
+        ++m_client->m_stats.lease_keepalive_failures;
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized), timeout);
 }
 
 bool details::KeepAliveAwaitable::await_ready() const noexcept
@@ -565,15 +753,19 @@ EtcdLeaseGrantResult details::KeepAliveAwaitable::await_resume()
 {
     auto response_body = resume_post();
     if (!response_body.has_value()) {
+        ++m_client->m_stats.lease_keepalive_failures;
         return std::unexpected(response_body.error());
     }
 
     auto keepalive_result = parse_lease_keep_alive_response_id(response_body.value(), m_lease_id);
     if (!keepalive_result.has_value()) {
+        ++m_client->m_stats.request_failures;
+        ++m_client->m_stats.lease_keepalive_failures;
         m_client->set_error(keepalive_result.error());
         return std::unexpected(keepalive_result.error());
     }
 
+    ++m_client->m_stats.lease_keepalive_successes;
     return keepalive_result.value();
 }
 
@@ -583,13 +775,31 @@ details::RevokeLeaseAwaitable::RevokeLeaseAwaitable(
     : JsonOpAwaitableBase(client)
 {
     m_client->reset_last_operation();
-    auto body = build_lease_revoke_request_body(lease_id);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_lease_revoke_request_body(lease_id);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/lease/revoke", std::move(body.value()));
         return;
     }
 
-    start_post("/lease/revoke", std::move(body.value()));
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_lease_id_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        "lease/revoke",
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        lease_id);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 bool details::RevokeLeaseAwaitable::await_ready() const noexcept
@@ -606,6 +816,7 @@ EtcdBoolResult details::RevokeLeaseAwaitable::await_resume()
 
     auto revoke_result = parse_lease_revoke_response(response_body.value());
     if (!revoke_result.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(revoke_result.error());
         return std::unexpected(revoke_result.error());
     }
@@ -623,12 +834,30 @@ details::PipelineAwaitable::PipelineAwaitable(AsyncEtcdClient& client,
         m_operation_types.push_back(op.type);
     }
 
-    auto body = build_txn_body(operations);
-    if (!body.has_value()) {
-        m_client->set_error(body.error());
+    if (m_client->needs_password_auth_flow()) {
+        auto body = build_txn_body(operations);
+        if (!body.has_value()) {
+            m_client->set_error(body.error());
+            return;
+        }
+        start_post("/kv/txn", std::move(body.value()));
         return;
     }
-    start_post("/kv/txn", std::move(body.value()));
+
+    std::string serialized;
+    const std::string token = m_client->current_auth_token();
+    auto built = serialize_txn_http_request(
+        serialized,
+        m_client->m_api_prefix,
+        m_client->m_host_header,
+        m_client->m_network_config.keepalive,
+        token,
+        operations);
+    if (!built.has_value()) {
+        m_client->set_error(built.error());
+        return;
+    }
+    start_preserialized_post(std::move(serialized));
 }
 
 details::PipelineAwaitable::PipelineAwaitable(AsyncEtcdClient& client,
@@ -653,9 +882,10 @@ EtcdPipelineResult details::PipelineAwaitable::await_resume()
         response_body.value(),
         std::span<const PipelineOpType>(m_operation_types.data(), m_operation_types.size()));
     if (!pipeline_results.has_value()) {
+        ++m_client->m_stats.request_failures;
         m_client->set_error(pipeline_results.error());
         return std::unexpected(pipeline_results.error());
     }
 
-    return pipeline_results.value();
+    return std::move(pipeline_results.value());
 }

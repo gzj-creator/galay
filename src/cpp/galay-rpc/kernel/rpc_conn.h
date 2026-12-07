@@ -41,8 +41,8 @@ template<typename SocketType, RingBufferBackendStrategy Strategy> class RpcConnI
 template<typename SocketType, RingBufferBackendStrategy Strategy> class RpcReaderImpl;
 template<typename SocketType> class RpcWriterImpl;
 
-/// @brief RPC连接默认环形缓冲区大小（8KB）
-inline constexpr size_t kDefaultRpcRingBufferSize = 8 * 1024;
+/// @brief RPC连接默认环形缓冲区大小（64KB）
+inline constexpr size_t kDefaultRpcRingBufferSize = 64 * 1024;
 
 namespace detail {
 
@@ -315,7 +315,7 @@ struct RpcReaderSetting {
  * @brief RPC写入器配置
  */
 struct RpcWriterSetting {
-    // 预留扩展
+    uint64_t write_timeout_ms = 5000;  ///< 单次发送超时（毫秒，0表示不启用超时）
 };
 
 /**
@@ -349,19 +349,39 @@ public:
     /// @return 解析完成或已记录错误时返回 true；需要更多数据时返回 false，实际成功或错误由 take_result() 获取
     bool parse_from_ring_buffer()
     {
-        if (this->ring_buffer().readable() == 0) {
+        auto& rb = this->ring_buffer();
+        if (m_reading_oversized) {
+            if (this->direct_read_remaining() > 0) {
+                return false;
+            }
+            m_reading_oversized = false;
+            const bool has_metadata = (m_oversized_header.m_reserved & RPC_RESERVED_METADATA) != 0;
+            m_request->request_id(m_oversized_header.m_request_id);
+            m_request->call_mode(rpc_decode_call_mode(m_oversized_header.m_flags));
+            m_request->end_of_stream(rpc_is_end_stream(m_oversized_header.m_flags));
+            if (!m_request->deserialize_body(
+                    m_oversized_body.data(), m_oversized_body.size(), has_metadata)) {
+                this->set_read_error(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
+                return true;
+            }
+            m_oversized_body.clear();
+            return true;
+        }
+
+        if (rb.readable() == 0) {
             return false;
         }
 
         std::array<struct iovec, 2> read_iovecs{};
-        const size_t read_iovecs_count = this->ring_buffer().get_read_iovecs(read_iovecs);
+        const size_t read_iovecs_count = rb.get_read_iovecs(read_iovecs);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         const std::span<const iovec> read_span(read_iovecs.data(), read_iovecs_count);
+        const size_t readable = iovecs_readable_bytes(read_span);
         auto parse_result = try_parse_request_message(read_span,
-                                                   iovecs_readable_bytes(read_span),
+                                                   readable,
                                                    m_setting->max_message_size,
                                                    *m_request);
         if (!parse_result.has_value()) {
@@ -369,17 +389,45 @@ public:
             return true;
         }
 
-        if (parse_result.value() == 0) {
-            return false;
+        if (parse_result.value() > 0) {
+            rb.consume(parse_result.value());
+            return true;
         }
 
-        this->ring_buffer().consume(parse_result.value());
-        return true;
+        if (readable >= RPC_HEADER_SIZE) {
+            char header_buf[RPC_HEADER_SIZE];
+            copy_from_iovecs(read_span, 0, header_buf, RPC_HEADER_SIZE);
+            if (m_oversized_header.deserialize(header_buf)) {
+                const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(m_oversized_header.m_body_length);
+                if (msg_len > rb.capacity() &&
+                    static_cast<size_t>(m_oversized_header.m_body_length) <= m_setting->max_message_size) {
+                    rb.consume(RPC_HEADER_SIZE);
+                    const size_t body_len = m_oversized_header.m_body_length;
+                    m_oversized_body.resize(body_len);
+                    const size_t buffered = std::min(rb.readable(), body_len);
+                    if (buffered > 0) {
+                        const size_t rem_iov_cnt = rb.get_read_iovecs(read_iovecs);
+                        copy_from_iovecs(std::span<const iovec>(read_iovecs.data(), rem_iov_cnt),
+                                         0, m_oversized_body.data(), buffered);
+                        rb.consume(buffered);
+                    }
+                    m_reading_oversized = true;
+                    this->set_direct_read_target(m_oversized_body.data() + buffered, body_len - buffered);
+                    if (buffered == body_len) {
+                        return parse_from_ring_buffer();
+                    }
+                }
+            }
+        }
+        return false;
     }
 
 private:
     const RpcReaderSetting* m_setting = nullptr;  ///< 读取配置
     RpcRequest* m_request = nullptr;              ///< 输出请求对象
+    RpcHeader m_oversized_header{};               ///< 超大帧暂存消息头
+    std::vector<char> m_oversized_body;           ///< 超大帧暂存消息体
+    bool m_reading_oversized = false;             ///< 是否处于超大帧直读阶段
 };
 
 /**
@@ -406,19 +454,37 @@ public:
     /// @return 解析完成或已记录错误时返回 true；需要更多数据时返回 false，实际成功或错误由 take_result() 获取
     bool parse_from_ring_buffer()
     {
-        if (this->ring_buffer().readable() == 0) {
+        auto& rb = this->ring_buffer();
+        if (m_reading_oversized) {
+            if (this->direct_read_remaining() > 0) {
+                return false;
+            }
+            m_reading_oversized = false;
+            m_response->request_id(m_oversized_header.m_request_id);
+            m_response->call_mode(rpc_decode_call_mode(m_oversized_header.m_flags));
+            m_response->end_of_stream(rpc_is_end_stream(m_oversized_header.m_flags));
+            if (!m_response->deserialize_body(m_oversized_body.data(), m_oversized_body.size())) {
+                this->set_read_error(RpcError(RpcErrorCode::kDeserializationError, "Invalid response body"));
+                return true;
+            }
+            m_oversized_body.clear();
+            return true;
+        }
+
+        if (rb.readable() == 0) {
             return false;
         }
 
         std::array<struct iovec, 2> read_iovecs{};
-        const size_t read_iovecs_count = this->ring_buffer().get_read_iovecs(read_iovecs);
+        const size_t read_iovecs_count = rb.get_read_iovecs(read_iovecs);
         if (read_iovecs_count == 0) {
             return false;
         }
 
         const std::span<const iovec> read_span(read_iovecs.data(), read_iovecs_count);
+        const size_t readable = iovecs_readable_bytes(read_span);
         auto parse_result = try_parse_response_message(read_span,
-                                                    iovecs_readable_bytes(read_span),
+                                                    readable,
                                                     m_setting->max_message_size,
                                                     *m_response);
         if (!parse_result.has_value()) {
@@ -426,17 +492,51 @@ public:
             return true;
         }
 
-        if (parse_result.value() == 0) {
-            return false;
+        if (parse_result.value() > 0) {
+            // 在 RingBuffer consume 释放借用区间前实体化响应负载，防止悬空视图。
+            m_response->materialize_payload();
+            rb.consume(parse_result.value());
+            return true;
         }
 
-        this->ring_buffer().consume(parse_result.value());
-        return true;
+        if (readable >= RPC_HEADER_SIZE) {
+            char header_buf[RPC_HEADER_SIZE];
+            copy_from_iovecs(read_span, 0, header_buf, RPC_HEADER_SIZE);
+            if (m_oversized_header.deserialize(header_buf)) {
+                const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(m_oversized_header.m_body_length);
+                if (msg_len > rb.capacity() &&
+                    static_cast<size_t>(m_oversized_header.m_body_length) <= m_setting->max_message_size) {
+                    if (m_oversized_header.m_body_length < sizeof(uint16_t)) {
+                        this->set_read_error(RpcError(RpcErrorCode::kDeserializationError, "Response body too short"));
+                        return true;
+                    }
+                    rb.consume(RPC_HEADER_SIZE);
+                    const size_t body_len = m_oversized_header.m_body_length;
+                    m_oversized_body.resize(body_len);
+                    const size_t buffered = std::min(rb.readable(), body_len);
+                    if (buffered > 0) {
+                        const size_t rem_iov_cnt = rb.get_read_iovecs(read_iovecs);
+                        copy_from_iovecs(std::span<const iovec>(read_iovecs.data(), rem_iov_cnt),
+                                         0, m_oversized_body.data(), buffered);
+                        rb.consume(buffered);
+                    }
+                    m_reading_oversized = true;
+                    this->set_direct_read_target(m_oversized_body.data() + buffered, body_len - buffered);
+                    if (buffered == body_len) {
+                        return parse_from_ring_buffer();
+                    }
+                }
+            }
+        }
+        return false;
     }
 
 private:
     const RpcReaderSetting* m_setting = nullptr;  ///< 读取配置
     RpcResponse* m_response = nullptr;            ///< 输出响应对象
+    RpcHeader m_oversized_header{};               ///< 超大帧暂存消息头
+    std::vector<char> m_oversized_body;           ///< 超大帧暂存消息体
+    bool m_reading_oversized = false;             ///< 是否处于超大帧直读阶段
 };
 
 /**
@@ -511,21 +611,36 @@ public:
     /// @return 所需消息或数据读取完成时返回 true，否则返回 false
     bool parse_from_ring_buffer()
     {
-        std::array<struct iovec, 2> read_iovecs{};
-        const size_t read_iovecs_count = this->ring_buffer().get_read_iovecs(read_iovecs);
-        const std::span<const iovec> read_span(read_iovecs.data(), read_iovecs_count);
-        if (iovecs_readable_bytes(read_span) < m_body_len) {
-            return false;
+        if (m_direct_started) {
+            return this->direct_read_remaining() == 0;
         }
-
-        copy_from_iovecs(read_span, 0, m_body, m_body_len);
-        this->ring_buffer().consume(m_body_len);
-        return true;
+        auto& rb = this->ring_buffer();
+        if (m_offset < m_body_len && rb.readable() > 0) {
+            std::array<struct iovec, 2> read_iovecs{};
+            const size_t read_iovecs_count = rb.get_read_iovecs(read_iovecs);
+            const std::span<const iovec> read_span(read_iovecs.data(), read_iovecs_count);
+            const size_t available = iovecs_readable_bytes(read_span);
+            const size_t take = std::min(available, m_body_len - m_offset);
+            if (take > 0) {
+                copy_from_iovecs(read_span, 0, m_body + m_offset, take);
+                rb.consume(take);
+                m_offset += take;
+            }
+        }
+        if (m_offset >= m_body_len) {
+            return true;
+        }
+        // RingBuffer 已排空：剩余消息体直接读入调用方缓冲区，支持超过 RingBuffer 容量的帧。
+        m_direct_started = true;
+        this->set_direct_read_target(m_body + m_offset, m_body_len - m_offset);
+        return false;
     }
 
 private:
     char* m_body = nullptr;      ///< 输出缓冲区
     size_t m_body_len = 0;       ///< 体长度
+    size_t m_offset = 0;         ///< 已拷贝字节数
+    bool m_direct_started = false; ///< 是否已切换为直读模式
 };
 
 /**

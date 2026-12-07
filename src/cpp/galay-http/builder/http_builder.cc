@@ -40,36 +40,62 @@ Http1_1RequestBuilder& Http1_1RequestBuilder::uri(const std::string& uri)
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::header(const std::string& key, const std::string& value)
 {
-    m_request.header().header_pairs().add_header_pair(key, value);
+    HttpErrorCode add_err = m_request.header().header_pairs().add_header_pair(key, value);
+    (void)add_err;
     return *this;
 }
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::headers(const std::map<std::string, std::string>& headers)
 {
     for (const auto& [key, value] : headers) {
-        m_request.header().header_pairs().add_header_pair(key, value);
+        (void)m_request.header().header_pairs().add_header_pair(key, value);
     }
     return *this;
 }
 
+namespace {
+
+void append_form_percent_encoded(std::string& out, std::string_view input)
+{
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    for (const char raw_ch : input) {
+        const auto ch = static_cast<unsigned char>(raw_ch);
+        if (ch <= 0x20 || ch >= 0x7F ||
+            raw_ch == '%' || raw_ch == '&' || raw_ch == '=' ||
+            raw_ch == '+' || raw_ch == '?' || raw_ch == '#') {
+            out.push_back('%');
+            out.push_back(kHex[(ch >> 4) & 0x0F]);
+            out.push_back(kHex[ch & 0x0F]);
+        } else {
+            out.push_back(raw_ch);
+        }
+    }
+}
+
+} // namespace
+
 Http1_1RequestBuilder& Http1_1RequestBuilder::host(const std::string& host)
 {
-    return header("Host", host);
+    (void)m_request.header().header_pairs().set_header_pair("Host", host);
+    return *this;
 }
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::content_type(const std::string& content_type)
 {
-    return header("Content-Type", content_type);
+    (void)m_request.header().header_pairs().set_header_pair("Content-Type", content_type);
+    return *this;
 }
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::user_agent(const std::string& user_agent)
 {
-    return header("User-Agent", user_agent);
+    (void)m_request.header().header_pairs().set_header_pair("User-Agent", user_agent);
+    return *this;
 }
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::connection(const std::string& connection)
 {
-    return header("Connection", connection);
+    (void)m_request.header().header_pairs().set_header_pair("Connection", connection);
+    return *this;
 }
 
 Http1_1RequestBuilder& Http1_1RequestBuilder::body(const std::string& body)
@@ -95,17 +121,19 @@ Http1_1RequestBuilder& Http1_1RequestBuilder::form(const std::map<std::string, s
 {
     content_type("application/x-www-form-urlencoded");
 
-    std::ostringstream oss;
+    std::string encoded;
     bool first = true;
     for (const auto& [key, value] : form) {
         if (!first) {
-            oss << "&";
+            encoded.push_back('&');
         }
-        oss << key << "=" << value;  // TODO: URL encode
+        append_form_percent_encoded(encoded, key);
+        encoded.push_back('=');
+        append_form_percent_encoded(encoded, value);
         first = false;
     }
 
-    m_body = oss.str();
+    m_body = std::move(encoded);
     return *this;
 }
 
@@ -205,21 +233,22 @@ Http1_1ResponseBuilder& Http1_1ResponseBuilder::status(HttpStatusCode code)
 
 Http1_1ResponseBuilder& Http1_1ResponseBuilder::header(const std::string& key, const std::string& value)
 {
-    m_response.header().header_pairs().add_header_pair(key, value);
+    (void)m_response.header().header_pairs().add_header_pair(key, value);
     return *this;
 }
 
 Http1_1ResponseBuilder& Http1_1ResponseBuilder::headers(const std::map<std::string, std::string>& headers)
 {
     for (const auto& [key, value] : headers) {
-        m_response.header().header_pairs().add_header_pair(key, value);
+        (void)m_response.header().header_pairs().add_header_pair(key, value);
     }
     return *this;
 }
 
 Http1_1ResponseBuilder& Http1_1ResponseBuilder::content_type(const std::string& content_type)
 {
-    return header("Content-Type", content_type);
+    (void)m_response.header().header_pairs().set_header_pair("Content-Type", content_type);
+    return *this;
 }
 
 Http1_1ResponseBuilder& Http1_1ResponseBuilder::body(const std::string& body)

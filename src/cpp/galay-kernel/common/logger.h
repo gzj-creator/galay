@@ -162,7 +162,7 @@ public:
      */
     static void set(BaseLogger::uptr logger)
     {
-        m_owned = std::move(logger);
+        auto previous = std::exchange(m_owned, std::move(logger));
         m_instance.store(m_owned.get(), std::memory_order_release);
     }
 

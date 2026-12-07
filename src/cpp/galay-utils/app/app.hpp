@@ -52,7 +52,9 @@ public:
      */
     App& version(std::string text, char shortName = '\0') {
         m_versionText = std::move(text);
-        m_versionOption = &flag("version", shortName, "show version");
+        if (m_versionOption == nullptr) {
+            m_versionOption = &flag("version", shortName, "show version");
+        }
         return *this;
     }
 
@@ -66,7 +68,7 @@ public:
      */
     int run(int argc, const char* const* argv, std::ostream& out = std::cout,
             std::ostream& err = std::cerr) {
-        if (argc <= 1) {
+        if (argc <= 1 || argv == nullptr) {
             print_help(out);
             return 0;
         }

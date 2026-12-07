@@ -85,9 +85,11 @@ void test_thread() {
     // Add tasks with futures
     std::vector<std::future<int>> futures;
     for (int i = 0; i < 10; ++i) {
-        futures.push_back(pool.add_task([i]() {
+        auto fut = pool.add_task([i]() {
             return i * i;
-        }));
+        });
+        assert(fut.has_value());
+        futures.push_back(std::move(*fut));
     }
 
     // Check results
@@ -100,13 +102,32 @@ void test_thread() {
     std::atomic<int> counter{0};
 
     for (int i = 0; i < 5; ++i) {
-        waiter.add_task(pool, [&counter]() {
+        auto submitted = waiter.add_task(pool, [&counter]() {
             ++counter;
         });
+        assert(submitted.has_value());
     }
 
     waiter.wait();
     assert(counter == 5);
+
+    // TaskWaiter wait_for timeout + early destruction safety (no UAF when worker finishes later)
+    std::atomic<bool> release_slow_task{false};
+    std::atomic<bool> slow_task_done{false};
+    {
+        TaskWaiter transient_waiter;
+        auto submitted = transient_waiter.add_task(pool, [&]() {
+            while (!release_slow_task.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            slow_task_done.store(true, std::memory_order_release);
+        });
+        assert(submitted.has_value());
+        assert(!transient_waiter.wait_for(std::chrono::milliseconds(2)));
+    }
+    release_slow_task.store(true, std::memory_order_release);
+    pool.wait_all();
+    assert(slow_task_done.load(std::memory_order_acquire));
 
     // Edge cases for thread pool
     // Zero thread pool
@@ -116,24 +137,19 @@ void test_thread() {
     // Empty task list
     TaskWaiter emptyWaiter;
     emptyWaiter.wait(); // Should not hang
+    assert(emptyWaiter.wait_for(std::chrono::milliseconds(1)));
 
     ThreadPool stoppedPool(1);
     stoppedPool.stop();
 
-    bool addTaskRejected = false;
-    try {
-        if (stoppedPool.add_task([] { return 1; }).valid()) {
-            std::abort();
-        }
-    } catch (const std::runtime_error&) {
-        addTaskRejected = true;
-    }
-    assert(addTaskRejected);
+    auto rejected = stoppedPool.add_task([] { return 1; });
+    assert(!rejected.has_value());
+    assert(rejected.error() == ThreadPoolError::kStopped);
 
     std::atomic<int> ignored{0};
-    stoppedPool.execute([&ignored] {
+    assert(!stoppedPool.execute([&ignored] {
         ++ignored;
-    });
+    }));
     assert(ignored == 0);
 
     std::cout << "Thread tests passed!" << std::endl;
@@ -196,9 +212,9 @@ void test_stress_thread_pool() {
     auto start = std::chrono::high_resolution_clock::now();
 
     for (int i = 0; i < numTasks; ++i) {
-        pool.execute([&completed]() {
+        assert(pool.execute([&completed]() {
             ++completed;
-        });
+        }));
     }
 
     pool.wait_all();

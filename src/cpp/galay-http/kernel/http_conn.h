@@ -141,6 +141,9 @@ public:
      */
     SocketType& get_socket() { return m_socket; }
 
+    uint64_t connection_id() const noexcept { return m_connection_id; }
+    void set_connection_id(uint64_t id) noexcept { m_connection_id = id; }
+
     // 允许HttpServerImpl访问私有成员
     template<typename S>
     friend class HttpServerImpl;
@@ -172,6 +175,7 @@ private:
     SocketType m_socket;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
     HttpWriterSetting m_default_writer_setting;
+    uint64_t m_connection_id = 0;
 };
 
 // 类型别名 - HTTP (AsyncTcpSocket)

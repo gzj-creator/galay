@@ -30,6 +30,24 @@ void test_consistent_hash() {
     hash.remove_node("node1");
     assert(hash.node_count() == 2);
 
+    // Re-add existing node with updated weight must cleanly replace old vnodes
+    hash.add_node({"node2", "192.168.1.22:8080", 3});
+    assert(hash.node_count() == 2);
+    assert(hash.virtual_node_count() == 500); // 300 + 200
+
+    // Collision-safe remove_node & distinct-node get_healthy_node
+    ConsistentHash colliding_hash(3, [](const std::string&) -> uint32_t { return 42U; });
+    colliding_hash.add_node({"n1", "127.0.0.1:1", 1});
+    colliding_hash.add_node({"n2", "127.0.0.1:2", 1});
+    assert(colliding_hash.virtual_node_count() == 6);
+    colliding_hash.mark_unhealthy("n1");
+    // Even though all 3 vnodes of n1 precede n2 at hash 42, maxRetries=2 counts distinct physical nodes!
+    auto healthy = colliding_hash.get_healthy_node("k", 2);
+    assert(healthy.has_value() && healthy->id == "n2");
+    colliding_hash.remove_node("n1");
+    assert(colliding_hash.virtual_node_count() == 3);
+    assert(colliding_hash.get_node("k").value().id == "n2");
+
     std::cout << "ConsistentHash tests passed!" << std::endl;
 }
 
@@ -58,8 +76,13 @@ void test_load_balancer() {
 
     // Weighted Round Robin
     std::vector<uint32_t> weights = {3, 2, 1};
-    WeightRoundRobinLoadBalancer<std::string> wrr_balancer(nodes, weights);
+    auto wrr_res = WeightRoundRobinLoadBalancer<std::string>::create(nodes, weights);
+    assert(wrr_res.has_value());
+    auto wrr_balancer = std::move(*wrr_res);
     assert(wrr_balancer.size() == 3);
+    assert(!WeightRoundRobinLoadBalancer<std::string>::create(nodes, {1, 2}).has_value());
+    auto zero_wrr = WeightRoundRobinLoadBalancer<std::string>::create(nodes, {0, 0, 0});
+    assert(zero_wrr.has_value() && !zero_wrr->select().has_value());
 
     // Test weighted selection (should prefer higher weight nodes)
     std::map<std::string, int> counts;
@@ -84,8 +107,11 @@ void test_load_balancer() {
     assert(random_balancer.size() == 4);
 
     // Weighted Random Load Balancer
-    WeightedRandomLoadBalancer<std::string> weighted_random_balancer(nodes, weights);
+    auto wrand_res = WeightedRandomLoadBalancer<std::string>::create(nodes, weights);
+    assert(wrand_res.has_value());
+    auto weighted_random_balancer = std::move(*wrand_res);
     assert(weighted_random_balancer.size() == 3);
+    assert(!WeightedRandomLoadBalancer<std::string>::create(nodes, {1}).has_value());
 
     // Test weighted random selection
     counts.clear();

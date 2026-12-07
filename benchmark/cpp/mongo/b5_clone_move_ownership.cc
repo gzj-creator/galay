@@ -77,9 +77,20 @@ uint64_t checksum_value(const galay::mongo::MongoValue& value)
         return mix_checksum(checksum, static_cast<uint64_t>(value.to_double() * 1000.0));
     case MongoValueType::String:
     case MongoValueType::ObjectId:
+    case MongoValueType::JavaScript:
         return mix_checksum(checksum, value.to_string().size());
     case MongoValueType::Binary:
         return mix_checksum(checksum, value.to_binary().size());
+    case MongoValueType::Decimal128:
+        return mix_checksum(checksum, value.to_decimal128().bytes.size());
+    case MongoValueType::Regex:
+        return mix_checksum(
+            checksum,
+            value.to_regex().pattern.size() + value.to_regex().options.size());
+    case MongoValueType::MinKey:
+    case MongoValueType::MaxKey:
+    case MongoValueType::Undefined:
+        return checksum;
     case MongoValueType::Document:
         return mix_checksum(checksum, checksum_document(value.to_document()));
     case MongoValueType::Array:

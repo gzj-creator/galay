@@ -1,276 +1,346 @@
 /**
  * @file redis_value.h
- * @brief Redis 值类型封装
+ * @brief Redis 值类型与零拷贝视图封装
  * @author galay-redis
  * @version 1.0.0
- *
- * @details 定义 RedisValue 和 RedisAsyncValue 类，对 RESP 协议回复进行高级封装，
- *          支持 RESP2 和 RESP3 的所有数据类型，并提供类型判断和值转换方法。
  */
 
 #ifndef GALAY_REDIS_VALUE_H
 #define GALAY_REDIS_VALUE_H
 
 #include "../protoc/redis_protocol.h"
-#include <string>
-#include <vector>
+
+#include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <map>
 #include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace galay::redis
 {
+    class RedisValue;
+    class RedisArrayView;
+
+    /**
+     * @brief 轻量级零拷贝只读 Redis 值视图（8 字节指针包装，零深拷贝、零堆分配）
+     */
+    class RedisValueView
+    {
+    public:
+        constexpr RedisValueView() noexcept = default;
+        constexpr explicit RedisValueView(const protocol::RedisReply* reply) noexcept
+            : m_reply(reply)
+        {
+        }
+
+        [[nodiscard]] bool is_null() const noexcept { return !m_reply || m_reply->is_null(); }
+        [[nodiscard]] bool is_status() const noexcept { return m_reply && m_reply->is_simple_string(); }
+        [[nodiscard]] std::string to_status() const { return m_reply ? m_reply->as_string() : std::string{}; }
+        [[nodiscard]] std::string_view to_status_view() const noexcept
+        {
+            return (m_reply && m_reply->is_simple_string()) ? m_reply->as_string_view() : std::string_view{};
+        }
+
+        [[nodiscard]] bool is_error() const noexcept { return m_reply && m_reply->is_error(); }
+        [[nodiscard]] std::string to_error() const { return m_reply ? m_reply->as_string() : std::string{}; }
+        [[nodiscard]] std::string_view to_error_view() const noexcept
+        {
+            return (m_reply && m_reply->is_error()) ? m_reply->as_string_view() : std::string_view{};
+        }
+
+        [[nodiscard]] bool is_integer() const noexcept { return m_reply && m_reply->is_integer(); }
+        [[nodiscard]] int64_t to_integer() const noexcept { return m_reply ? m_reply->as_integer() : 0; }
+
+        [[nodiscard]] bool is_string() const noexcept { return m_reply && m_reply->is_bulk_string(); }
+        [[nodiscard]] std::string to_string() const { return m_reply ? m_reply->as_string() : std::string{}; }
+        [[nodiscard]] std::string_view to_string_view() const noexcept
+        {
+            return m_reply ? m_reply->as_string_view() : std::string_view{};
+        }
+
+        [[nodiscard]] bool is_array() const noexcept { return m_reply && m_reply->is_array(); }
+        [[nodiscard]] RedisArrayView to_array() const noexcept;
+
+        [[nodiscard]] bool is_double() const noexcept { return m_reply && m_reply->is_double(); }
+        [[nodiscard]] double to_double() const noexcept { return m_reply ? m_reply->as_double() : 0.0; }
+
+        [[nodiscard]] bool is_bool() const noexcept { return m_reply && m_reply->is_boolean(); }
+        [[nodiscard]] bool to_bool() const noexcept { return m_reply ? m_reply->as_boolean() : false; }
+
+        [[nodiscard]] bool is_map() const noexcept { return m_reply && m_reply->is_map(); }
+        [[nodiscard]] std::map<std::string, RedisValue> to_map() const;
+
+        [[nodiscard]] bool is_set() const noexcept { return m_reply && m_reply->is_set(); }
+        [[nodiscard]] std::vector<RedisValue> to_set() const;
+
+        [[nodiscard]] bool is_attr() const noexcept { return m_reply && m_reply->is_attribute(); }
+        [[nodiscard]] bool is_push() const noexcept { return m_reply && m_reply->is_push(); }
+        [[nodiscard]] std::vector<RedisValue> to_push() const;
+
+        [[nodiscard]] bool is_big_number() const noexcept { return m_reply && m_reply->is_big_number(); }
+        [[nodiscard]] std::string to_big_number() const
+        {
+            return is_big_number() ? m_reply->as_string() : std::string{};
+        }
+
+        [[nodiscard]] bool is_verb() const noexcept { return m_reply && m_reply->is_verbatim_string(); }
+        [[nodiscard]] std::string to_verb() const
+        {
+            return is_verb() ? m_reply->as_string() : std::string{};
+        }
+        [[nodiscard]] std::string_view verb_format() const noexcept
+        {
+            return m_reply ? m_reply->verbatim_format() : std::string_view{};
+        }
+        [[nodiscard]] std::string_view verb_payload() const noexcept
+        {
+            return m_reply ? m_reply->verbatim_payload() : std::string_view{};
+        }
+
+        [[nodiscard]] const protocol::RedisReply& get_reply() const noexcept;
+        [[nodiscard]] RedisValue clone() const;
+        operator RedisValue() const;
+
+    private:
+        const protocol::RedisReply* m_reply = nullptr;
+    };
+
+    /**
+     * @brief 轻量级零拷贝数组视图（支持随机访问、range-for 及按需显式/隐式转换到 std::vector<RedisValue>）
+     */
+    class RedisArrayView
+    {
+    public:
+        class Iterator
+        {
+        public:
+            using iterator_category = std::random_access_iterator_tag;
+            using value_type = RedisValueView;
+            using difference_type = std::ptrdiff_t;
+            using pointer = void;
+            using reference = RedisValueView;
+
+            constexpr Iterator() noexcept = default;
+            constexpr explicit Iterator(const protocol::RedisReply* ptr) noexcept : m_ptr(ptr) {}
+
+            constexpr RedisValueView operator*() const noexcept { return RedisValueView(m_ptr); }
+            constexpr RedisValueView operator[](difference_type n) const noexcept
+            {
+                return RedisValueView(m_ptr + n);
+            }
+
+            constexpr Iterator& operator++() noexcept
+            {
+                ++m_ptr;
+                return *this;
+            }
+            constexpr Iterator operator++(int) noexcept
+            {
+                Iterator tmp = *this;
+                ++m_ptr;
+                return tmp;
+            }
+            constexpr Iterator& operator--() noexcept
+            {
+                --m_ptr;
+                return *this;
+            }
+            constexpr Iterator operator--(int) noexcept
+            {
+                Iterator tmp = *this;
+                --m_ptr;
+                return tmp;
+            }
+            constexpr Iterator& operator+=(difference_type n) noexcept
+            {
+                m_ptr += n;
+                return *this;
+            }
+            constexpr Iterator& operator-=(difference_type n) noexcept
+            {
+                m_ptr -= n;
+                return *this;
+            }
+            friend constexpr Iterator operator+(Iterator it, difference_type n) noexcept
+            {
+                return Iterator(it.m_ptr + n);
+            }
+            friend constexpr Iterator operator+(difference_type n, Iterator it) noexcept
+            {
+                return Iterator(it.m_ptr + n);
+            }
+            friend constexpr Iterator operator-(Iterator it, difference_type n) noexcept
+            {
+                return Iterator(it.m_ptr - n);
+            }
+            friend constexpr difference_type operator-(Iterator lhs, Iterator rhs) noexcept
+            {
+                return lhs.m_ptr - rhs.m_ptr;
+            }
+            friend constexpr bool operator==(Iterator lhs, Iterator rhs) noexcept = default;
+            friend constexpr auto operator<=>(Iterator lhs, Iterator rhs) noexcept = default;
+
+        private:
+            const protocol::RedisReply* m_ptr = nullptr;
+        };
+
+        using value_type = RedisValueView;
+        using size_type = size_t;
+        using const_iterator = Iterator;
+        using iterator = Iterator;
+
+        constexpr RedisArrayView() noexcept = default;
+        constexpr RedisArrayView(const protocol::RedisReply* data, size_t size) noexcept
+            : m_span(data, size)
+        {
+        }
+        explicit RedisArrayView(std::span<const protocol::RedisReply> span) noexcept
+            : m_span(span)
+        {
+        }
+
+        [[nodiscard]] constexpr size_t size() const noexcept { return m_span.size(); }
+        [[nodiscard]] constexpr bool empty() const noexcept { return m_span.empty(); }
+        [[nodiscard]] constexpr Iterator begin() const noexcept { return Iterator(m_span.data()); }
+        [[nodiscard]] constexpr Iterator end() const noexcept
+        {
+            return Iterator(m_span.data() + m_span.size());
+        }
+        [[nodiscard]] constexpr RedisValueView operator[](size_t index) const noexcept
+        {
+            return RedisValueView(&m_span[index]);
+        }
+        [[nodiscard]] constexpr RedisValueView front() const noexcept
+        {
+            return RedisValueView(&m_span.front());
+        }
+        [[nodiscard]] constexpr RedisValueView back() const noexcept
+        {
+            return RedisValueView(&m_span.back());
+        }
+        [[nodiscard]] constexpr std::span<const protocol::RedisReply> replies() const noexcept
+        {
+            return m_span;
+        }
+
+        [[nodiscard]] std::vector<RedisValue> to_vector() const;
+        operator std::vector<RedisValue>() const { return to_vector(); }
+
+    private:
+        std::span<const protocol::RedisReply> m_span{};
+    };
+
     /**
      * @brief Redis 值类，基于 protocol::RedisReply 实现
-     * @details 封装 RESP 协议回复，提供 RESP2/RESP3 类型判断和值转换接口。
-     *          数组和 Map 转换结果会被缓存以避免重复转换。
-     * @note 禁止拷贝，仅支持移动语义
+     * @note 禁止拷贝，仅支持移动语义；左值 to_array() 返回零拷贝 RedisArrayView，右值移动提取
      */
     class RedisValue
     {
     public:
-        RedisValue();                               ///< 默认构造
-        /**
-         * @brief 从 RedisReply 构造
-         * @param reply 响应对象
-         */
+        RedisValue();
         explicit RedisValue(protocol::RedisReply reply);
-        /**
-         * @brief 移动构造
-         * @param other 源对象
-         */
         RedisValue(RedisValue&& other) noexcept;
-        /**
-         * @brief 移动赋值
-         * @param other 源对象
-         * @return 当前对象引用
-         */
         RedisValue& operator=(RedisValue&& other) noexcept;
-        RedisValue(const RedisValue&) = delete;      ///< 禁止拷贝
-        /**
-         * @brief 禁止拷贝赋值
-         * @return 该操作已禁用，不可调用
-         */
+        RedisValue(const RedisValue&) = delete;
         RedisValue& operator=(const RedisValue&) = delete;
 
-        /**
-         * @brief 显式克隆 RedisValue
-         * @return 独立复制后的 RedisValue，转换缓存会按需重建
-         */
         [[nodiscard]] RedisValue clone() const;
-
-        /**
-         * @brief 从错误消息创建 RedisValue
-         * @param error_msg 错误消息
-         * @return 包含错误信息的 RedisValue
-         */
         static RedisValue from_error(const std::string& error_msg);
 
-        // RESP2 类型判断和转换
-        /**
-         * @brief 判断是否为 Null
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_null() const;
-        /**
-         * @brief 判断是否为状态回复
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_status() const;
-        /**
-         * @brief 转换为状态字符串
-         * @return 处理后的 std::string 结果
-         */
         std::string to_status() const &;
         std::string to_status() &&;
-        /**
-         * @brief 判断是否为错误回复
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
+        [[nodiscard]] std::string_view to_status_view() const noexcept
+        {
+            return m_reply.is_simple_string() ? m_reply.as_string_view() : std::string_view{};
+        }
+
         bool is_error() const;
-        /**
-         * @brief 转换为错误字符串
-         * @return 处理后的 std::string 结果
-         */
         std::string to_error() const &;
         std::string to_error() &&;
-        /**
-         * @brief 判断是否为整数
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
+        [[nodiscard]] std::string_view to_error_view() const noexcept
+        {
+            return m_reply.is_error() ? m_reply.as_string_view() : std::string_view{};
+        }
+
         bool is_integer() const;
-        /**
-         * @brief 转换为整数
-         * @return int64_t 操作结果
-         */
         int64_t to_integer() const;
-        /**
-         * @brief 判断是否为字符串
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
+
         bool is_string() const;
-        /**
-         * @brief 转换为字符串
-         * @return 处理后的 std::string 结果
-         */
         std::string to_string() const &;
         std::string to_string() &&;
-        /**
-         * @brief 判断是否为数组
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
+        [[nodiscard]] std::string_view to_string_view() const noexcept
+        {
+            return m_reply.as_string_view();
+        }
+
         bool is_array() const;
 
         /**
-         * @brief 转换为数组
-         * @return RedisValue 数组
+         * @brief 左值零拷贝获取数组视图（0 堆分配、0 深拷贝；需要独立容器时可赋给 std::vector<RedisValue>）
          */
-        std::vector<RedisValue> to_array() const &;
+        RedisArrayView to_array() const & noexcept;
+        /**
+         * @brief 右值移动提取数组元素（避免深拷贝）
+         */
         std::vector<RedisValue> to_array() &&;
 
-        // RESP3 类型判断和转换
-        /**
-         * @brief 判断是否为双精度浮点数（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_double() const;
-        /**
-         * @brief 转换为双精度浮点数
-         * @return double 操作结果
-         */
         double to_double() const;
-        /**
-         * @brief 判断是否为布尔值（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_bool() const;
-        /**
-         * @brief 转换为布尔值
-         * @return 当前响应转换后的布尔值
-         */
         bool to_bool() const;
-        /**
-         * @brief 判断是否为映射（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
-        bool is_map() const;
 
-        /**
-         * @brief 转换为映射
-         * @return 字符串到 RedisValue 的映射
-         * @note 返回的 map 生命周期需小于等于 RedisValue 的生命周期
-         */
+        bool is_map() const;
         std::map<std::string, RedisValue> to_map() const &;
         std::map<std::string, RedisValue> to_map() &&;
 
-        /**
-         * @brief 判断是否为集合（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_set() const;
-
-        /**
-         * @brief 转换为集合
-         * @return RedisValue 数组（集合元素）
-         */
         std::vector<RedisValue> to_set() const &;
         std::vector<RedisValue> to_set() &&;
 
-        /**
-         * @brief 判断是否为属性（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_attr() const;
-        /**
-         * @brief 判断是否为推送（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_push() const;
-
-        /**
-         * @brief 转换为推送数组
-         * @return RedisValue 数组（推送消息）
-         */
         std::vector<RedisValue> to_push() const &;
         std::vector<RedisValue> to_push() &&;
 
-        /**
-         * @brief 判断是否为大数字（RESP3）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_big_number() const;
-        /**
-         * @brief 转换为大数字字符串
-         * @return 处理后的 std::string 结果
-         */
         std::string to_big_number() const;
 
-        /**
-         * @brief 判断是否为原义字符串（RESP3，不转义）
-         * @return 满足所检查条件时返回 true，否则返回 false
-         */
         bool is_verb() const;
-        /**
-         * @brief 转换为原义字符串
-         * @return 处理后的 std::string 结果
-         */
         std::string to_verb() const;
+        [[nodiscard]] std::string_view verb_format() const noexcept { return m_reply.verbatim_format(); }
+        [[nodiscard]] std::string_view verb_payload() const noexcept { return m_reply.verbatim_payload(); }
 
-        /**
-         * @brief 获取底层 RedisReply（const）
-         * @return 底层 RedisReply 的 const 引用
-         */
         const protocol::RedisReply& get_reply() const { return m_reply; }
-
-        /**
-         * @brief 获取底层 RedisReply
-         * @return 底层 RedisReply 的引用
-         */
         protocol::RedisReply& get_reply() { return m_reply; }
 
         ~RedisValue() = default;
 
     protected:
-        protocol::RedisReply m_reply; ///< 底层协议回复对象
+        protocol::RedisReply m_reply;
     };
 
     /**
      * @brief 异步 Redis 值类
-     * @details 继承自 RedisValue，专用于异步场景的值类型，
-     *          提供与 RedisValue 相同的接口但语义上区分同步和异步使用场景
      */
-    class RedisAsyncValue: public RedisValue
+    class RedisAsyncValue : public RedisValue
     {
     public:
-        RedisAsyncValue();                               ///< 默认构造
-        /**
-         * @brief 从 RedisReply 构造
-         * @param reply 响应对象
-         */
+        RedisAsyncValue();
         explicit RedisAsyncValue(protocol::RedisReply reply);
-        /**
-         * @brief 移动构造
-         * @param other 源对象
-         */
         RedisAsyncValue(RedisAsyncValue&& other) noexcept;
-        /**
-         * @brief 移动赋值
-         * @param other 源对象
-         * @return 当前对象引用
-         */
         RedisAsyncValue& operator=(RedisAsyncValue&& other) noexcept;
-        RedisAsyncValue(const RedisAsyncValue&) = delete;      ///< 禁止拷贝
-        /**
-         * @brief 禁止拷贝赋值
-         * @return 该操作已禁用，不可调用
-         */
+        RedisAsyncValue(const RedisAsyncValue&) = delete;
         RedisAsyncValue& operator=(const RedisAsyncValue&) = delete;
-        /**
-         * @brief 显式克隆异步值
-         * @return 当前对象的独立副本
-         */
         [[nodiscard]] RedisAsyncValue clone() const;
         ~RedisAsyncValue() = default;
     };
-}
 
-#endif
+} // namespace galay::redis
+
+#endif // GALAY_REDIS_VALUE_H

@@ -91,6 +91,21 @@ public:
     MongoResult command(const std::string& database, const MongoDocument& command);
 
     /**
+     * @brief 发送带 moreToCome 标志的单向 OP_MSG 命令（无服务端响应）
+     * @param database 目标数据库
+     * @param command  命令文档
+     * @return 成功返回 void，失败返回 MongoError
+     */
+    MongoVoidResult send_more_to_come(const std::string& database, const MongoDocument& command);
+
+    /**
+     * @brief 读取服务端流式后续响应（用于处理前序响应带 moreToCome 的场景）
+     * @param check_ok 是否检查响应的 ok 字段
+     * @return 响应文档或 MongoError
+     */
+    MongoResult recv_reply(bool check_ok = true);
+
+    /**
      * @brief 发送 ping 命令检测连接是否存活
      * @param database 目标数据库，默认 "admin"
      * @return 响应文档或 MongoError
@@ -261,8 +276,9 @@ private:
 private:
     protocol::Connection m_connection;              ///< 底层同步 TCP 连接
     MongoConfig m_config;                           ///< 连接配置
-    std::string m_encoded_request_buffer;           ///< 编码请求用的临时缓冲区
+    std::string m_send_buffer;                      ///< 编码请求用的可复用发送缓冲区
     int32_t m_next_request_id = 1;                  ///< 下一个可分配的请求 ID
+    int32_t m_last_server_request_id = 0;           ///< 最近收到的服务端消息 requestId
 };
 
 } // namespace galay::mongo

@@ -24,10 +24,14 @@ int main() {
     assert(slice_view.c_str() == backing.data());
     assert(backing == "hello_world");
 
-    // 3. 拥有所有权的 Bytes 调用 c_str() 仍保证以 '\0' 结尾
-    Bytes owned("hello", 5);
+    // 3. 拥有所有权的 Bytes 调用 c_str() 仍保证以 '\0' 结尾，且 const 调用无写入竞争
+    auto owned_res = Bytes::create("hello", 5);
+    assert(owned_res.has_value());
+    const Bytes owned = std::move(*owned_res);
     assert(std::strcmp(owned.c_str(), "hello") == 0);
-    Bytes empty_cap(16);
+    auto empty_cap_res = Bytes::with_capacity(16);
+    assert(empty_cap_res.has_value());
+    const Bytes empty_cap = std::move(*empty_cap_res);
     assert(empty_cap.c_str()[0] == '\0');
 
     // 4. ByteQueueView 在流式小块消费 + 追加时原地复用缓冲，不产生无界扩容

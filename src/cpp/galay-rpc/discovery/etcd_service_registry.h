@@ -5,7 +5,8 @@
  * @version 1.0.0
  *
  * @details 默认提供无外部依赖的fake contract；当构建同时启用 galay-etcd 时，
- *          EtcdServiceRegistry 使用真实 etcd KV 作为服务注册中心。
+ *          EtcdServiceRegistry 使用真实 etcd KV 作为服务注册中心，支持持久连接复用、
+ *          Lease 自动续期、跨进程后台 Watch 同步与非阻塞协程服务发现。
  */
 
 #ifndef GALAY_RPC_ETCD_SERVICE_REGISTRY_H
@@ -13,20 +14,27 @@
 
 #include "../kernel/rpc_endpoint_cache.h"
 #include "../protoc/rpc_error.h"
+#include "../../galay-kernel/core/runtime.h"
 
 #ifdef GALAY_RPC_HAS_ETCD
 #include "../../galay-etcd/sync/etcd_client.h"
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <chrono>
 #include <cctype>
+#include <condition_variable>
 #include <expected>
 #include <functional>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -45,6 +53,8 @@ struct RpcEtcdRegistryConfig {
      */
     std::string key_template = "{prefix}/{service}/{instance}";
     std::chrono::milliseconds request_timeout{3000};  ///< etcd 单次请求超时
+    int64_t lease_ttl_seconds = 15;  ///< 注册 endpoint 绑定的租约秒数（<=0 表示不绑定租约）
+    std::chrono::milliseconds watch_poll_interval{500};  ///< 后台跨进程 watch 同步间隔
 };
 
 class FakeEtcdServiceRegistry {
@@ -59,17 +69,19 @@ public:
         auto it = std::find_if(endpoints.begin(), endpoints.end(), [&](const RpcEndpointInfo& item) {
             return item.instance_id == endpoint.instance_id;
         });
-        if (it == endpoints.end()) {
+        const bool is_new = (it == endpoints.end());
+        if (is_new) {
             endpoints.push_back(endpoint);
         } else {
             *it = endpoint;
         }
-        notify(endpoint.service, RpcEndpointEvent::update(endpoint));
+        notify(endpoint.service,
+               is_new ? RpcEndpointEvent::add(endpoint) : RpcEndpointEvent::update(endpoint));
         return {};
     }
 
     std::expected<void, RpcError> deregister_endpoint(const std::string& service,
-                                                     const std::string& instance_id) {
+                                                      const std::string& instance_id) {
         auto& endpoints = m_services[service];
         std::erase_if(endpoints, [&](const RpcEndpointInfo& item) {
             return item.instance_id == instance_id;
@@ -84,6 +96,11 @@ public:
             return std::vector<RpcEndpointInfo>{};
         }
         return it->second;
+    }
+
+    galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> discover_async(
+        std::string service) const {
+        co_return discover(service);
     }
 
     /// @note cache 必须活到 registry 停止通知；注册、通知和缓存读取在同一 owner 执行。
@@ -131,29 +148,43 @@ public:
     {
     }
 
+    ~EtcdServiceRegistry() {
+        stop_background_worker();
+#ifdef GALAY_RPC_HAS_ETCD
+        std::lock_guard<std::mutex> lock(m_etcd_mutex);
+        if (m_client != nullptr && m_client->connected()) {
+            if (m_lease_id > 0) {
+                // 析构阶段尽最大努力吊销租约，避免僵尸实例残留到 TTL 过期。
+                [[maybe_unused]] auto revoked = m_client->revoke_lease(m_lease_id);
+                m_lease_id = 0;
+            }
+            // 析构阶段关闭持久连接，忽略对端已关闭的返回状态。
+            [[maybe_unused]] auto closed = m_client->close();
+        }
+        m_client.reset();
+#endif
+    }
+
+    EtcdServiceRegistry(const EtcdServiceRegistry&) = delete;
+    EtcdServiceRegistry& operator=(const EtcdServiceRegistry&) = delete;
+    EtcdServiceRegistry(EtcdServiceRegistry&&) = delete;
+    EtcdServiceRegistry& operator=(EtcdServiceRegistry&&) = delete;
+
     std::expected<void, RpcError> integration_available() const {
         if (m_config.endpoint.empty()) {
             return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
                                             "GALAY_ETCD_ENDPOINT is empty"));
         }
 #ifdef GALAY_RPC_HAS_ETCD
-        auto client = make_client();
-        auto connected = client.connect();
-        if (!connected.has_value()) {
-            return std::unexpected(from_etcd_error("etcd connect", connected.error()));
-        }
-        if (!connected.value()) {
-            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
-                                            "etcd connect returned false"));
-        }
-        return {};
+        std::lock_guard<std::mutex> lock(m_etcd_mutex);
+        return ensure_connected_locked();
 #else
         return std::unexpected(no_etcd_support());
 #endif
     }
 
     /**
-     * @brief 注册或更新一个 endpoint 到 etcd。
+     * @brief 注册或更新一个 endpoint 到 etcd（自动复用持久连接并绑定续期租约）。
      * @param endpoint 服务端点
      * @return 成功或 etcd/RPC 参数错误。
      */
@@ -167,16 +198,28 @@ public:
             return std::unexpected(key.error());
         }
 #ifdef GALAY_RPC_HAS_ETCD
-        auto client = make_client();
-        auto connected = client.connect();
-        if (!connected.has_value()) {
-            return std::unexpected(from_etcd_error("etcd connect", connected.error()));
+        const std::string encoded = encode_endpoint(endpoint);
+        bool is_new = true;
+        {
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+            if (m_config.endpoint.empty()) {
+                return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                                "GALAY_ETCD_ENDPOINT is empty"));
+            }
+            auto put_res = put_with_lease_locked(*key, encoded);
+            if (!put_res.has_value()) {
+                return std::unexpected(put_res.error());
+            }
+            auto existing = m_registered_endpoints.find(*key);
+            is_new = (existing == m_registered_endpoints.end());
+            m_registered_endpoints[*key] = RegisteredEndpoint{*key, encoded, endpoint};
+            record_local_watch_upsert_locked(endpoint, encoded);
+            if (m_config.lease_ttl_seconds > 0) {
+                ensure_background_worker_locked();
+            }
         }
-        auto stored = client.put(*key, encode_endpoint(endpoint));
-        if (!stored.has_value()) {
-            return std::unexpected(from_etcd_error("etcd put", stored.error()));
-        }
-        notify(endpoint.service, RpcEndpointEvent::update(endpoint));
+        notify(endpoint.service,
+               is_new ? RpcEndpointEvent::add(endpoint) : RpcEndpointEvent::update(endpoint));
         return {};
 #else
         return std::unexpected(no_etcd_support());
@@ -190,20 +233,22 @@ public:
      * @return 删除请求成功或 etcd/RPC 参数错误；不存在的 key 视为成功。
      */
     std::expected<void, RpcError> deregister_endpoint(const std::string& service,
-                                                     const std::string& instance_id) {
+                                                      const std::string& instance_id) {
         auto key = key_for(service, instance_id);
         if (!key.has_value()) {
             return std::unexpected(key.error());
         }
 #ifdef GALAY_RPC_HAS_ETCD
-        auto client = make_client();
-        auto connected = client.connect();
-        if (!connected.has_value()) {
-            return std::unexpected(from_etcd_error("etcd connect", connected.error()));
-        }
-        auto deleted = client.del(*key);
-        if (!deleted.has_value()) {
-            return std::unexpected(from_etcd_error("etcd delete", deleted.error()));
+        {
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+            auto deleted = execute_with_reconnect_locked(
+                "etcd delete",
+                [&](galay::etcd::EtcdClient& client) { return client.del(*key); });
+            if (!deleted.has_value()) {
+                return std::unexpected(deleted.error());
+            }
+            m_registered_endpoints.erase(*key);
+            record_local_watch_remove_locked(service, instance_id);
         }
         notify(service, RpcEndpointEvent::remove(service, instance_id));
         return {};
@@ -213,7 +258,7 @@ public:
     }
 
     /**
-     * @brief 按服务名前缀查询 etcd endpoint。
+     * @brief 按服务名前缀查询 etcd endpoint（复用持久连接）。
      * @param service 服务名称
      * @return 可解析的 endpoint 列表。单个脏值会被跳过，避免影响同服务健康实例。
      */
@@ -223,42 +268,73 @@ public:
             return std::unexpected(prefix.error());
         }
 #ifdef GALAY_RPC_HAS_ETCD
-        auto client = make_client();
-        auto connected = client.connect();
-        if (!connected.has_value()) {
-            return std::unexpected(from_etcd_error("etcd connect", connected.error()));
-        }
-        auto values = client.get(*prefix, true);
-        if (!values.has_value()) {
-            return std::unexpected(from_etcd_error("etcd get", values.error()));
-        }
-        std::vector<RpcEndpointInfo> endpoints;
-        for (const auto& item : *values) {
-            auto parsed = decode_endpoint(item.value);
-            if (!parsed.has_value() || parsed->service != service) {
-                continue;
-            }
-            endpoints.push_back(std::move(*parsed));
-        }
-        return endpoints;
+        std::lock_guard<std::mutex> lock(m_etcd_mutex);
+        return discover_prefix_locked(service, *prefix);
 #else
         return std::unexpected(no_etcd_support());
 #endif
     }
 
     /**
-     * @brief 注册本进程内的 endpoint 变更回调。
+     * @brief 非阻塞协程服务发现（通过 Runtime blocking 线程池执行，绝不阻塞 IOScheduler）。
+     */
+    galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> discover_async(
+        std::string service) const {
+        if (auto handle = galay::kernel::RuntimeHandle::try_current();
+            handle.has_value() && handle->is_valid()) {
+            auto spawned = handle->spawn_blocking([this, svc = std::move(service)]() {
+                return this->discover(svc);
+            });
+            if (!spawned.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError,
+                             std::string(spawned.error().message())));
+            }
+            auto joined = co_await std::move(*spawned);
+            if (!joined.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError,
+                             std::string(joined.error().message())));
+            }
+            co_return std::move(*joined);
+        }
+        co_return discover(service);
+    }
+
+    /**
+     * @brief 注册 endpoint 变更回调，并在启用 etcd 时启动后台跨进程增量同步。
      * @param service 服务名称
-     * @param cache 缓存对象
+     * @param cache 缓存对象（必须活到 registry 析构停止通知）
      * @param callback 回调函数
      * @return 成功时返回空值，失败时返回 RpcError 错误
-     * @note 当前不启动跨进程 etcd watch 流；register/deregister 会通知本对象回调。
-     *       cache 必须活到 registry 停止通知，所有访问在同一 owner 上串行执行。
      */
     std::expected<void, RpcError> watch(const std::string& service,
                                         RpcEndpointCache& cache,
                                         std::function<void()> callback = {}) {
-        m_watchers[service].push_back(Watcher{&cache, std::move(callback)});
+        auto prefix = service_prefix(service);
+        if (!prefix.has_value()) {
+            return std::unexpected(prefix.error());
+        }
+
+        std::vector<RpcEndpointEvent> initial_events;
+#ifdef GALAY_RPC_HAS_ETCD
+        if (!m_config.endpoint.empty()) {
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+            auto initial = sync_watched_service_locked(service, *prefix, true);
+            if (initial.has_value()) {
+                initial_events = std::move(*initial);
+            }
+            m_watched_prefixes[service] = *prefix;
+            ensure_background_worker_locked();
+        }
+#endif
+        {
+            std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+            for (const auto& event : initial_events) {
+                cache.apply(event);
+            }
+            m_watchers[service].push_back(Watcher{&cache, std::move(callback)});
+        }
         return {};
     }
 
@@ -267,6 +343,19 @@ private:
         RpcEndpointCache* cache = nullptr;
         std::function<void()> callback;
     };
+
+#ifdef GALAY_RPC_HAS_ETCD
+    struct RegisteredEndpoint {
+        std::string key;
+        std::string encoded;
+        RpcEndpointInfo endpoint;
+    };
+
+    struct WatchedEntry {
+        std::string encoded;
+        RpcEndpointInfo endpoint;
+    };
+#endif
 
     static std::expected<void, RpcError> validate_endpoint(const RpcEndpointInfo& endpoint) {
         if (endpoint.host.empty() || endpoint.port == 0 || endpoint.service.empty() ||
@@ -500,7 +589,7 @@ private:
     }
 
     std::expected<std::string, RpcError> key_for(const std::string& service,
-                                                const std::string& instance_id) const {
+                                                 const std::string& instance_id) const {
         auto valid = validate_key_template(m_config.key_template);
         if (!valid.has_value()) {
             return std::unexpected(valid.error());
@@ -525,19 +614,312 @@ private:
     }
 
 #ifdef GALAY_RPC_HAS_ETCD
-    galay::etcd::EtcdClient make_client() const {
+    galay::etcd::EtcdConfig make_etcd_config() const {
         galay::etcd::EtcdConfig config;
         config.endpoint = m_config.endpoint;
         config.api_prefix = m_config.api_prefix;
         config.request_timeout = m_config.request_timeout;
-        return galay::etcd::EtcdClientBuilder().config(std::move(config)).build();
+        return config;
     }
 
     static RpcError from_etcd_error(const char* operation, const galay::etcd::EtcdError& error) {
         return RpcError(RpcErrorCode::kUnavailable,
                         std::string(operation) + " failed: " + error.message());
     }
+
+    void reset_client_locked() const {
+        if (m_client != nullptr) {
+            // 重建连接前尝试关闭旧 socket，忽略底层断连错误。
+            [[maybe_unused]] auto closed = m_client->close();
+            m_client.reset();
+        }
+    }
+
+    std::expected<void, RpcError> ensure_connected_locked() const {
+        if (m_config.endpoint.empty()) {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                            "GALAY_ETCD_ENDPOINT is empty"));
+        }
+        if (m_client != nullptr && m_client->connected()) {
+            return {};
+        }
+        m_client = std::make_unique<galay::etcd::EtcdClient>(make_etcd_config());
+        auto connected = m_client->connect();
+        if (!connected.has_value()) {
+            m_client.reset();
+            return std::unexpected(from_etcd_error("etcd connect", connected.error()));
+        }
+        if (!connected.value()) {
+            m_client.reset();
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                            "etcd connect returned false"));
+        }
+        return {};
+    }
+
+    template <typename Fn>
+    auto execute_with_reconnect_locked(const char* op_name, Fn&& fn) const
+        -> std::expected<typename std::invoke_result_t<Fn&, galay::etcd::EtcdClient&>::value_type, RpcError> {
+        const bool had_warm_client = (m_client != nullptr && m_client->connected());
+        auto connected = ensure_connected_locked();
+        if (!connected.has_value()) {
+            return std::unexpected(connected.error());
+        }
+        auto first = fn(*m_client);
+        if (first.has_value()) {
+            return std::move(*first);
+        }
+        if (!had_warm_client) {
+            return std::unexpected(from_etcd_error(op_name, first.error()));
+        }
+        reset_client_locked();
+        auto reconnected = ensure_connected_locked();
+        if (!reconnected.has_value()) {
+            return std::unexpected(reconnected.error());
+        }
+        auto retried = fn(*m_client);
+        if (!retried.has_value()) {
+            return std::unexpected(from_etcd_error(op_name, retried.error()));
+        }
+        return std::move(*retried);
+    }
+
+    std::expected<int64_t, RpcError> ensure_lease_locked() {
+        if (m_lease_id > 0) {
+            return m_lease_id;
+        }
+        const int64_t ttl = std::max<int64_t>(1, m_config.lease_ttl_seconds);
+        auto granted = execute_with_reconnect_locked(
+            "etcd grant_lease",
+            [ttl](galay::etcd::EtcdClient& client) { return client.grant_lease(ttl); });
+        if (!granted.has_value()) {
+            return std::unexpected(granted.error());
+        }
+        if (*granted <= 0) {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                            "etcd grant_lease returned non-positive lease id"));
+        }
+        m_lease_id = *granted;
+        return m_lease_id;
+    }
+
+    std::expected<void, RpcError> put_with_lease_locked(const std::string& key,
+                                                        const std::string& encoded) {
+        if (m_config.lease_ttl_seconds <= 0) {
+            auto stored = execute_with_reconnect_locked(
+                "etcd put",
+                [&](galay::etcd::EtcdClient& client) { return client.put(key, encoded); });
+            if (!stored.has_value()) {
+                return std::unexpected(stored.error());
+            }
+            return {};
+        }
+
+        auto lease_id = ensure_lease_locked();
+        if (!lease_id.has_value()) {
+            return std::unexpected(lease_id.error());
+        }
+        auto stored = execute_with_reconnect_locked(
+            "etcd put",
+            [&](galay::etcd::EtcdClient& client) { return client.put(key, encoded, *lease_id); });
+        if (stored.has_value()) {
+            return {};
+        }
+
+        // 租约可能已过期：重新申请租约并重试一次写入。
+        m_lease_id = 0;
+        lease_id = ensure_lease_locked();
+        if (!lease_id.has_value()) {
+            return std::unexpected(lease_id.error());
+        }
+        stored = execute_with_reconnect_locked(
+            "etcd put",
+            [&](galay::etcd::EtcdClient& client) { return client.put(key, encoded, *lease_id); });
+        if (!stored.has_value()) {
+            return std::unexpected(stored.error());
+        }
+        return {};
+    }
+
+    std::expected<std::vector<RpcEndpointInfo>, RpcError> discover_prefix_locked(
+        const std::string& service,
+        const std::string& prefix) const {
+        auto values = execute_with_reconnect_locked(
+            "etcd get",
+            [&](galay::etcd::EtcdClient& client) { return client.get(prefix, true); });
+        if (!values.has_value()) {
+            return std::unexpected(values.error());
+        }
+        std::vector<RpcEndpointInfo> endpoints;
+        endpoints.reserve(values->size());
+        for (const auto& item : *values) {
+            auto parsed = decode_endpoint(item.value);
+            if (!parsed.has_value() || parsed->service != service) {
+                continue;
+            }
+            endpoints.push_back(std::move(*parsed));
+        }
+        return endpoints;
+    }
+
+    void record_local_watch_upsert_locked(const RpcEndpointInfo& endpoint,
+                                          const std::string& encoded) {
+        auto svc_it = m_watched_snapshots.find(endpoint.service);
+        if (svc_it == m_watched_snapshots.end()) {
+            return;
+        }
+        svc_it->second[endpoint.instance_id] = WatchedEntry{encoded, endpoint};
+    }
+
+    void record_local_watch_remove_locked(const std::string& service,
+                                          const std::string& instance_id) {
+        auto svc_it = m_watched_snapshots.find(service);
+        if (svc_it == m_watched_snapshots.end()) {
+            return;
+        }
+        svc_it->second.erase(instance_id);
+    }
+
+    std::expected<std::vector<RpcEndpointEvent>, RpcError> sync_watched_service_locked(
+        const std::string& service,
+        const std::string& prefix,
+        bool is_initial) {
+        auto values = execute_with_reconnect_locked(
+            "etcd watch get",
+            [&](galay::etcd::EtcdClient& client) { return client.get(prefix, true); });
+        if (!values.has_value()) {
+            return std::unexpected(values.error());
+        }
+
+        auto& prev_map = m_watched_snapshots[service];
+        std::unordered_map<std::string, WatchedEntry> next_map;
+        next_map.reserve(values->size());
+        std::vector<RpcEndpointEvent> events;
+
+        for (const auto& item : *values) {
+            auto parsed = decode_endpoint(item.value);
+            if (!parsed.has_value() || parsed->service != service) {
+                continue;
+            }
+            const std::string instance_id = parsed->instance_id;
+            auto prev_it = prev_map.find(instance_id);
+            if (prev_it == prev_map.end()) {
+                events.push_back(RpcEndpointEvent::add(*parsed));
+            } else if (prev_it->second.encoded != item.value) {
+                events.push_back(RpcEndpointEvent::update(*parsed));
+            }
+            next_map.emplace(instance_id, WatchedEntry{item.value, std::move(*parsed)});
+        }
+
+        if (!is_initial) {
+            for (const auto& [instance_id, prev_entry] : prev_map) {
+                (void)prev_entry; // 仅需比对实例键是否已被移除。
+                if (next_map.find(instance_id) == next_map.end()) {
+                    events.push_back(RpcEndpointEvent::remove(service, instance_id));
+                }
+            }
+        }
+
+        prev_map = std::move(next_map);
+        return events;
+    }
+
+    void ensure_background_worker_locked() {
+        if (m_bg_running) {
+            m_bg_cv.notify_all();
+            return;
+        }
+        m_stopping = false;
+        m_bg_running = true;
+        m_bg_thread = std::thread([this]() { background_worker_loop(); });
+    }
+
+    void background_worker_loop() {
+        const auto keepalive_interval = std::chrono::milliseconds(
+            std::max<int64_t>(250, (std::max<int64_t>(1, m_config.lease_ttl_seconds) * 1000) / 3));
+        const auto watch_interval = std::max(std::chrono::milliseconds(50),
+                                             m_config.watch_poll_interval);
+        auto next_keepalive = std::chrono::steady_clock::now() + keepalive_interval;
+        auto next_watch = std::chrono::steady_clock::now() + watch_interval;
+
+        while (true) {
+            std::vector<std::pair<std::string, RpcEndpointEvent>> pending_events;
+            {
+                std::unique_lock<std::mutex> lock(m_etcd_mutex);
+                const auto wake_at = std::min(next_keepalive, next_watch);
+                m_bg_cv.wait_until(lock, wake_at, [this]() { return m_stopping; });
+                if (m_stopping) {
+                    break;
+                }
+
+                const auto now = std::chrono::steady_clock::now();
+                if (m_config.lease_ttl_seconds > 0 && now >= next_keepalive) {
+                    next_keepalive = now + keepalive_interval;
+                    if (!m_registered_endpoints.empty()) {
+                        bool need_reput = (m_lease_id <= 0);
+                        if (!need_reput) {
+                            auto kept = execute_with_reconnect_locked(
+                                "etcd keep_alive_once",
+                                [lease = m_lease_id](galay::etcd::EtcdClient& client) {
+                                    return client.keep_alive_once(lease);
+                                });
+                            if (!kept.has_value() || *kept <= 0) {
+                                need_reput = true;
+                                m_lease_id = 0;
+                            }
+                        }
+                        if (need_reput) {
+                            auto new_lease = ensure_lease_locked();
+                            if (new_lease.has_value()) {
+                                for (const auto& [key, entry] : m_registered_endpoints) {
+                                    // 后台自愈重写已注册实例；若单次失败等待下一轮重试。
+                                    [[maybe_unused]] auto reput = execute_with_reconnect_locked(
+                                        "etcd reput",
+                                        [&](galay::etcd::EtcdClient& client) {
+                                            return client.put(key, entry.encoded, *new_lease);
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (now >= next_watch) {
+                    next_watch = now + watch_interval;
+                    for (const auto& [service, prefix] : m_watched_prefixes) {
+                        auto synced = sync_watched_service_locked(service, prefix, false);
+                        if (!synced.has_value()) {
+                            continue;
+                        }
+                        for (auto& ev : *synced) {
+                            pending_events.emplace_back(service, std::move(ev));
+                        }
+                    }
+                }
+            }
+
+            for (const auto& [service, ev] : pending_events) {
+                notify(service, ev);
+            }
+        }
+    }
 #endif
+
+    void stop_background_worker() {
+#ifdef GALAY_RPC_HAS_ETCD
+        std::thread worker;
+        {
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+            m_stopping = true;
+            m_bg_running = false;
+            worker = std::move(m_bg_thread);
+        }
+        m_bg_cv.notify_all();
+        if (worker.joinable()) {
+            worker.join();
+        }
+#endif
+    }
 
     static RpcError no_etcd_support() {
         return RpcError(RpcErrorCode::kUnavailable,
@@ -545,22 +927,181 @@ private:
     }
 
     void notify(const std::string& service, const RpcEndpointEvent& event) {
-        auto it = m_watchers.find(service);
-        if (it == m_watchers.end()) {
-            return;
+        std::vector<std::function<void()>> callbacks;
+        {
+            std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+            auto it = m_watchers.find(service);
+            if (it == m_watchers.end()) {
+                return;
+            }
+            callbacks.reserve(it->second.size());
+            for (auto& watcher : it->second) {
+                if (watcher.cache != nullptr) {
+                    watcher.cache->apply(event);
+                }
+                if (watcher.callback) {
+                    callbacks.push_back(watcher.callback);
+                }
+            }
         }
-        for (auto& watcher : it->second) {
-            if (watcher.cache != nullptr) {
-                watcher.cache->apply(event);
-            }
-            if (watcher.callback) {
-                watcher.callback();
-            }
+        for (auto& cb : callbacks) {
+            cb();
         }
     }
 
     RpcEtcdRegistryConfig m_config;
+    mutable std::mutex m_watcher_mutex;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
+#ifdef GALAY_RPC_HAS_ETCD
+    mutable std::mutex m_etcd_mutex;
+    mutable std::condition_variable m_bg_cv;
+    mutable std::unique_ptr<galay::etcd::EtcdClient> m_client;
+    std::unordered_map<std::string, RegisteredEndpoint> m_registered_endpoints;
+    std::unordered_map<std::string, std::string> m_watched_prefixes;
+    std::unordered_map<std::string, std::unordered_map<std::string, WatchedEntry>> m_watched_snapshots;
+    std::thread m_bg_thread;
+    int64_t m_lease_id = 0;
+    bool m_bg_running = false;
+    bool m_stopping = false;
+#endif
+};
+
+/**
+ * @brief 适配 RpcManagedClientImpl 的非阻塞 etcd 服务发现器
+ *
+ * @details 首次查询在协程路径通过 blocking 线程池拉取并注册后台 watch，后续热路径直接读取内存快照。
+ */
+template <typename Registry = EtcdServiceRegistry>
+class RpcRegistryDiscovery {
+public:
+    explicit RpcRegistryDiscovery(Registry& registry)
+        : m_registry(&registry)
+    {
+    }
+
+    std::expected<std::vector<RpcEndpointInfo>, RpcError> resolve_infos(const std::string& service) {
+        {
+            SpinGuard lock(m_cache_lock);
+            if (m_watched.find(service) != m_watched.end()) {
+                auto selectable = m_cache.selectable(service);
+                if (!selectable.empty()) {
+                    return selectable;
+                }
+            }
+        }
+        auto discovered = m_registry->discover(service);
+        if (!discovered.has_value()) {
+            return std::unexpected(discovered.error());
+        }
+        install_watch_and_seed(service, *discovered);
+        std::vector<RpcEndpointInfo> selectable;
+        for (const auto& item : *discovered) {
+            if (item.selectable()) {
+                selectable.push_back(item);
+            }
+        }
+        if (selectable.empty()) {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                            "RPC service has no selectable endpoints"));
+        }
+        return selectable;
+    }
+
+    galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> resolve_infos_async(
+        std::string service) {
+        {
+            SpinGuard lock(m_cache_lock);
+            if (m_watched.find(service) != m_watched.end()) {
+                auto selectable = m_cache.selectable(service);
+                if (!selectable.empty()) {
+                    co_return selectable;
+                }
+            }
+        }
+        auto discovered = co_await m_registry->discover_async(service);
+        if (!discovered.has_value()) {
+            co_return std::unexpected(discovered.error());
+        }
+        install_watch_and_seed(service, *discovered);
+        std::vector<RpcEndpointInfo> selectable;
+        for (const auto& item : *discovered) {
+            if (item.selectable()) {
+                selectable.push_back(item);
+            }
+        }
+        if (selectable.empty()) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                               "RPC service has no selectable endpoints"));
+        }
+        co_return selectable;
+    }
+
+private:
+    static void spin_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+
+    struct SpinGuard {
+        std::atomic_flag& flag;
+        explicit SpinGuard(std::atomic_flag& f) noexcept : flag(f) {
+            while (flag.test_and_set(std::memory_order_acquire)) {
+                spin_pause();
+            }
+        }
+        ~SpinGuard() { flag.clear(std::memory_order_release); }
+        SpinGuard(const SpinGuard&) = delete;
+        SpinGuard& operator=(const SpinGuard&) = delete;
+    };
+
+    void install_watch_and_seed(const std::string& service,
+                                const std::vector<RpcEndpointInfo>& endpoints) {
+        bool need_watch = false;
+        {
+            SpinGuard lock(m_cache_lock);
+            for (const auto& ep : endpoints) {
+                m_cache.apply(RpcEndpointEvent::update(ep));
+            }
+            if (m_watched.find(service) == m_watched.end()) {
+                m_watched.emplace(service, true);
+                need_watch = true;
+            }
+        }
+        if (need_watch) {
+            // Watch 回调仅同步内部暂存缓存，随后在自旋锁下拷贝快照至读取侧缓存。
+            [[maybe_unused]] auto watched = m_registry->watch(
+                service,
+                m_watch_sink,
+                [this, service]() {
+                    auto latest = m_watch_sink.snapshot(service);
+                    SpinGuard lock(m_cache_lock);
+                    auto prev = m_cache.snapshot(service);
+                    for (const auto& old_ep : prev) {
+                        const bool still_present = std::any_of(
+                            latest.begin(),
+                            latest.end(),
+                            [&](const RpcEndpointInfo& cur) {
+                                return cur.instance_id == old_ep.instance_id;
+                            });
+                        if (!still_present) {
+                            m_cache.apply(RpcEndpointEvent::remove(service, old_ep.instance_id));
+                        }
+                    }
+                    for (const auto& ep : latest) {
+                        m_cache.apply(RpcEndpointEvent::update(ep));
+                    }
+                });
+        }
+    }
+
+    Registry* m_registry = nullptr;
+    mutable std::atomic_flag m_cache_lock = ATOMIC_FLAG_INIT;
+    RpcEndpointCache m_cache;
+    RpcEndpointCache m_watch_sink;
+    std::unordered_map<std::string, bool> m_watched;
 };
 
 } // namespace galay::rpc

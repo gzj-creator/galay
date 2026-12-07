@@ -25,7 +25,6 @@
 #include <expected>
 #include <new>
 #include <utility>
-#include <vector>
 
 namespace galay::kernel
 {
@@ -38,65 +37,64 @@ namespace detail
 
 struct alignas(16) AsyncMutexWaitNode
 {
+    static constexpr uint8_t kQueued = 0;
+    static constexpr uint8_t kGranted = 1;
+    static constexpr uint8_t kAborted = 2;
+
     AsyncMutexWaitNode* stack_next = nullptr;
     AsyncMutexWaitNode* fifo_next = nullptr;
     DeferredWaker local_waker{};
     TimeoutTimer::ptr timeout_timer{};
     std::atomic<uint32_t> refs{0};
-    bool pooled = false;
+    std::atomic<uint8_t> state{kQueued};
+    bool has_timeout = false;
 
-    void reset_inline(Waker&& waker) noexcept
+    void reset(Waker&& waker, TimeoutTimer::ptr timer) noexcept
     {
         stack_next = nullptr;
         fifo_next = nullptr;
+        has_timeout = static_cast<bool>(timer);
         local_waker.~DeferredWaker();
-        new (&local_waker) DeferredWaker(std::move(waker));
-        timeout_timer.reset();
-        refs.store(0, std::memory_order_relaxed);
-        pooled = false;
-    }
-
-    void reset_timed(TimeoutTimer::ptr timer) noexcept
-    {
-        stack_next = nullptr;
-        fifo_next = nullptr;
-        local_waker.~DeferredWaker();
-        new (&local_waker) DeferredWaker{};
-        timeout_timer = std::move(timer);
+        if (has_timeout) {
+            new (&local_waker) DeferredWaker{};
+            timeout_timer = std::move(timer);
+        } else {
+            new (&local_waker) DeferredWaker(std::move(waker));
+            timeout_timer.reset();
+        }
         refs.store(2, std::memory_order_relaxed);  // 1 awaitable + 1 mutex queue
-        pooled = true;
+        state.store(kQueued, std::memory_order_relaxed);
     }
 };
 
-class AsyncMutexTimedNodePool
+inline thread_local bool t_mutex_node_pool_destroyed = false;
+
+class AsyncMutexNodePool
 {
 public:
     static constexpr size_t kMaxCached = 512;
 
-    AsyncMutexTimedNodePool()
-    {
-        m_free.reserve(kMaxCached);
-    }
+    AsyncMutexNodePool() noexcept = default;
 
-    ~AsyncMutexTimedNodePool()
+    ~AsyncMutexNodePool()
     {
         m_alive = false;
-        for (auto* node : m_free) {
-            delete node;
+        t_mutex_node_pool_destroyed = true;
+        while (m_count > 0) {
+            delete m_free[--m_count];
         }
     }
 
-    AsyncMutexWaitNode* acquire(TimeoutTimer::ptr timer)
+    AsyncMutexWaitNode* acquire(Waker&& waker, TimeoutTimer::ptr timer) noexcept
     {
         AsyncMutexWaitNode* node = nullptr;
-        if (!m_free.empty()) {
-            node = m_free.back();
-            m_free.pop_back();
+        if (m_alive && m_count > 0) {
+            node = m_free[--m_count];
         } else {
             node = new (std::nothrow) AsyncMutexWaitNode{};
         }
         if (node != nullptr) {
-            node->reset_timed(std::move(timer));
+            node->reset(std::move(waker), std::move(timer));
         }
         return node;
     }
@@ -108,31 +106,62 @@ public:
         }
         node->timeout_timer.reset();
         node->local_waker.clear_waker();
-        if (m_alive && m_free.size() < kMaxCached && m_free.size() < m_free.capacity()) {
-            m_free.push_back(node);
+        node->stack_next = nullptr;
+        node->fifo_next = nullptr;
+        node->has_timeout = false;
+        if (m_alive && m_count < kMaxCached) {
+            m_free[m_count++] = node;
         } else {
             delete node;
         }
     }
 
 private:
-    std::vector<AsyncMutexWaitNode*> m_free;
+    AsyncMutexWaitNode* m_free[kMaxCached]{};
+    size_t m_count = 0;
     bool m_alive = true;
 };
 
-inline AsyncMutexTimedNodePool& async_mutex_node_pool() noexcept
+inline AsyncMutexNodePool& async_mutex_node_pool() noexcept
 {
-    thread_local AsyncMutexTimedNodePool pool;
+    thread_local AsyncMutexNodePool pool;
     return pool;
+}
+
+inline AsyncMutexWaitNode* acquire_mutex_wait_node(Waker&& waker,
+                                                   TimeoutTimer::ptr timer) noexcept
+{
+    if (t_mutex_node_pool_destroyed) {
+        auto* node = new (std::nothrow) AsyncMutexWaitNode{};
+        if (node != nullptr) {
+            node->reset(std::move(waker), std::move(timer));
+        }
+        return node;
+    }
+    return async_mutex_node_pool().acquire(std::move(waker), std::move(timer));
+}
+
+inline void recycle_mutex_wait_node(AsyncMutexWaitNode* node) noexcept
+{
+    if (node == nullptr) {
+        return;
+    }
+    if (t_mutex_node_pool_destroyed) {
+        node->timeout_timer.reset();
+        node->local_waker.clear_waker();
+        delete node;
+        return;
+    }
+    async_mutex_node_pool().release(node);
 }
 
 inline void release_mutex_wait_node_ref(AsyncMutexWaitNode* node) noexcept
 {
-    if (node == nullptr || !node->pooled) {
+    if (node == nullptr) {
         return;
     }
     if (node->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        async_mutex_node_pool().release(node);
+        recycle_mutex_wait_node(node);
     }
 }
 
@@ -157,24 +186,28 @@ public:
         , m_result(std::move(other.m_result))
         , m_timeout_timer(std::move(other.m_timeout_timer))
         , m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_fast_acquired(std::exchange(other.m_fast_acquired, false))
+        , m_resumed(std::exchange(other.m_resumed, false))
     {
     }
 
     AsyncMutexAwaitable& operator=(AsyncMutexAwaitable&& other) noexcept
     {
         if (this != &other) {
-            release_owned_node();
+            cancel_or_cleanup();
             m_mutex = std::exchange(other.m_mutex, nullptr);
             m_result = std::move(other.m_result);
             m_timeout_timer = std::move(other.m_timeout_timer);
             m_waiter = std::exchange(other.m_waiter, nullptr);
+            m_fast_acquired = std::exchange(other.m_fast_acquired, false);
+            m_resumed = std::exchange(other.m_resumed, false);
         }
         return *this;
     }
 
     ~AsyncMutexAwaitable()
     {
-        release_owned_node();
+        cancel_or_cleanup();
     }
 
     bool await_ready() noexcept;
@@ -184,11 +217,15 @@ public:
 
     std::expected<void, IOError> await_resume() noexcept
     {
-        if (m_waiter != nullptr && !m_waiter->pooled) {
-            m_waiter->local_waker.clear_waker();
-            m_waiter = nullptr;
-        } else {
-            release_owned_node();
+        m_resumed = true;
+        m_fast_acquired = false;
+        if (m_waiter != nullptr) {
+            auto* node = std::exchange(m_waiter, nullptr);
+            if (node->state.load(std::memory_order_acquire) ==
+                detail::AsyncMutexWaitNode::kGranted) {
+                m_result = {};
+            }
+            detail::release_mutex_wait_node_ref(node);
         }
         return m_result;
     }
@@ -196,7 +233,17 @@ public:
     void mark_timeout() noexcept
     {
         m_result = std::unexpected(IOError(kTimeout, 0));
-        release_owned_node();
+        if (m_waiter != nullptr) {
+            uint8_t expected = detail::AsyncMutexWaitNode::kQueued;
+            if (m_waiter->state.compare_exchange_strong(
+                    expected,
+                    detail::AsyncMutexWaitNode::kAborted,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                m_waiter->local_waker.clear_waker();
+                detail::release_mutex_wait_node_ref(std::exchange(m_waiter, nullptr));
+            }
+        }
     }
 
     void bind_timeout_timer(const TimeoutTimer::ptr& timer) noexcept
@@ -207,32 +254,57 @@ public:
 private:
     friend struct WithTimeout<AsyncMutexAwaitable>;
 
-    void release_owned_node() noexcept
-    {
-        if (m_waiter != nullptr) {
-            auto* node = std::exchange(m_waiter, nullptr);
-            if (node->pooled) {
-                detail::release_mutex_wait_node_ref(node);
-            } else {
-                node->local_waker.clear_waker();
-            }
-        }
-    }
+    void cancel_or_cleanup() noexcept;
 
     AsyncMutex* m_mutex = nullptr;
     std::expected<void, IOError> m_result{};
     TimeoutTimer::ptr m_timeout_timer{};
     detail::AsyncMutexWaitNode* m_waiter = nullptr;
-    detail::AsyncMutexWaitNode m_inline_node{};
+    bool m_fast_acquired = false;
+    bool m_resumed = false;
 };
 
 /**
- * @brief 零分配侵入式 FIFO 异步互斥锁
+ * @brief 池化引用计数侵入式 FIFO 异步互斥锁
  */
 class AsyncMutex
 {
 public:
     explicit AsyncMutex(size_t /*initial_capacity*/ = 32) noexcept {}
+
+    ~AsyncMutex()
+    {
+        detail::AsyncMutexWaitNode* fifo = std::exchange(m_fifo_head, nullptr);
+        const uintptr_t raw = m_state.exchange(kUnlocked, std::memory_order_acq_rel);
+
+        while (fifo != nullptr) {
+            auto* node = fifo;
+            fifo = node->fifo_next;
+            node->fifo_next = nullptr;
+            node->state.store(detail::AsyncMutexWaitNode::kAborted, std::memory_order_release);
+            if (node->timeout_timer != nullptr) {
+                node->timeout_timer->clear_waker();
+                node->timeout_timer.reset();
+            }
+            node->local_waker.clear_waker();
+            detail::release_mutex_wait_node_ref(node);
+        }
+        if (raw != kUnlocked && raw != kLockedNoWaiters) {
+            auto* cursor = reinterpret_cast<detail::AsyncMutexWaitNode*>(raw);
+            while (cursor != nullptr) {
+                auto* next = cursor->stack_next;
+                cursor->stack_next = nullptr;
+                cursor->state.store(detail::AsyncMutexWaitNode::kAborted, std::memory_order_release);
+                if (cursor->timeout_timer != nullptr) {
+                    cursor->timeout_timer->clear_waker();
+                    cursor->timeout_timer.reset();
+                }
+                cursor->local_waker.clear_waker();
+                detail::release_mutex_wait_node_ref(cursor);
+                cursor = next;
+            }
+        }
+    }
 
     AsyncMutex(const AsyncMutex&) = delete;
     AsyncMutex& operator=(const AsyncMutex&) = delete;
@@ -294,12 +366,10 @@ public:
         return m_state.load(std::memory_order_acquire) != kUnlocked;
     }
 
-private:
-    friend class AsyncMutexAwaitable;
-
-    static constexpr uintptr_t kUnlocked = 0;
-    static constexpr uintptr_t kLockedNoWaiters = 1;
-
+    /**
+     * @brief 非阻塞尝试立即获取互斥锁，不创建等待者
+     * @return 成功获取返回 true，锁已被占用返回 false
+     */
     bool try_lock() noexcept
     {
         uintptr_t expected = kUnlocked;
@@ -309,11 +379,27 @@ private:
                                                std::memory_order_relaxed);
     }
 
+private:
+    friend class AsyncMutexAwaitable;
+
+    static constexpr uintptr_t kUnlocked = 0;
+    static constexpr uintptr_t kLockedNoWaiters = 1;
+
     static bool transfer_lock_to_waiter(detail::AsyncMutexWaitNode* node) noexcept
     {
-        if (!node->pooled) {
-            // 非超时内联节点：锁所有权直接移交给该等待协程；request_wake 是最后一次触碰帧内存。
-            (void)node->local_waker.request_wake();
+        if (!node->has_timeout) {
+            uint8_t expected = detail::AsyncMutexWaitNode::kQueued;
+            if (!node->state.compare_exchange_strong(
+                    expected,
+                    detail::AsyncMutexWaitNode::kGranted,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                detail::release_mutex_wait_node_ref(node);
+                return false;
+            }
+            Waker waker = node->local_waker.take_wake();
+            detail::release_mutex_wait_node_ref(node);
+            waker.wake_up();
             return true;
         }
 
@@ -324,9 +410,18 @@ private:
                 detail::release_mutex_wait_node_ref(node);
                 return false;
             }
-            auto& gate = timer->completion_waker();
-            (void)gate.request_wake();
+            uint8_t expected = detail::AsyncMutexWaitNode::kQueued;
+            if (!node->state.compare_exchange_strong(
+                    expected,
+                    detail::AsyncMutexWaitNode::kGranted,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                detail::release_mutex_wait_node_ref(node);
+                return false;
+            }
+            Waker waker = timer->completion_waker().take_wake();
             detail::release_mutex_wait_node_ref(node);
+            waker.wake_up();
             return true;
         }
 
@@ -338,9 +433,35 @@ private:
     detail::AsyncMutexWaitNode* m_fifo_head = nullptr;
 };
 
+inline void AsyncMutexAwaitable::cancel_or_cleanup() noexcept
+{
+    if (m_waiter != nullptr) {
+        auto* node = std::exchange(m_waiter, nullptr);
+        uint8_t expected = detail::AsyncMutexWaitNode::kQueued;
+        if (node->state.compare_exchange_strong(
+                expected,
+                detail::AsyncMutexWaitNode::kAborted,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            node->local_waker.clear_waker();
+        } else if (!m_resumed &&
+                   expected == detail::AsyncMutexWaitNode::kGranted &&
+                   m_mutex != nullptr) {
+            m_mutex->unlock();
+        }
+        detail::release_mutex_wait_node_ref(node);
+        return;
+    }
+    if (!m_resumed && m_fast_acquired && m_mutex != nullptr) {
+        m_fast_acquired = false;
+        m_mutex->unlock();
+    }
+}
+
 inline bool AsyncMutexAwaitable::await_ready() noexcept
 {
     if (m_mutex != nullptr && m_mutex->try_lock()) {
+        m_fast_acquired = true;
         m_result = {};
         return true;
     }
@@ -357,15 +478,10 @@ inline bool AsyncMutexAwaitable::await_suspend(std::coroutine_handle<Promise> ha
     }
 
     const bool has_timeout = static_cast<bool>(m_timeout_timer);
-    if (has_timeout) {
-        m_waiter = detail::async_mutex_node_pool().acquire(std::move(m_timeout_timer));
-        if (m_waiter == nullptr) {
-            m_result = std::unexpected(IOError(kOutOfMemory, 0));
-            return false;
-        }
-    } else {
-        m_inline_node.reset_inline(Waker(handle));
-        m_waiter = &m_inline_node;
+    m_waiter = detail::acquire_mutex_wait_node(Waker(handle), std::move(m_timeout_timer));
+    if (m_waiter == nullptr) {
+        m_result = std::unexpected(IOError(kOutOfMemory, 0));
+        return false;
     }
 
     auto waiter = m_waiter;
@@ -376,14 +492,9 @@ inline bool AsyncMutexAwaitable::await_suspend(std::coroutine_handle<Promise> ha
                                                      AsyncMutex::kLockedNoWaiters,
                                                      std::memory_order_acquire,
                                                      std::memory_order_acquire)) {
-                if (has_timeout) {
-                    // 同步抢锁成功：回收队列侧与本地侧的池节点引用。
-                    detail::release_mutex_wait_node_ref(waiter);
-                    release_owned_node();
-                } else {
-                    waiter->local_waker.clear_waker();
-                    m_waiter = nullptr;
-                }
+                m_waiter = nullptr;
+                detail::recycle_mutex_wait_node(waiter);
+                m_fast_acquired = true;
                 m_result = {};
                 return false;
             }

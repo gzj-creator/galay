@@ -43,16 +43,21 @@ if(GALAY_ENABLE_CPP23_MODULES)
         message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON requires a C++ module-capable generator for galay-kernel; skipping kernel module file set")
     elseif(CMAKE_CXX_COMPILER_ID STREQUAL "AppleClang")
         message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON is not enabled for AppleClang in this project; skipping kernel module file set")
-    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 16)
-        message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON requires Clang >= 16 for galay-kernel; skipping kernel module file set")
-    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 14)
-        message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON requires GCC >= 14 for galay-kernel; skipping kernel module file set")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "Clang" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 17)
+        message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON requires Clang >= 17 for galay-kernel; skipping kernel module file set")
+    elseif(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_CXX_COMPILER_VERSION VERSION_LESS 15)
+        message(WARNING "GALAY_ENABLE_CPP23_MODULES=ON requires GCC >= 15 for galay-kernel; skipping kernel module file set")
     else()
         set(GALAY_KERNEL_CPP23_MODULES_EFFECTIVE ON)
     endif()
 endif()
 
 if(GALAY_KERNEL_CPP23_MODULES_EFFECTIVE)
+    if(MSVC)
+        target_compile_options(galay-kernel PUBLIC /std:c++23)
+    else()
+        target_compile_options(galay-kernel PUBLIC -std=c++23)
+    endif()
     file(GLOB GALAY_KERNEL_MODULE_SOURCES CONFIGURE_DEPENDS
         "${CMAKE_CURRENT_SOURCE_DIR}/module/galay_kernel.cppm"
     )
@@ -71,6 +76,11 @@ if(GALAY_KERNEL_CPP23_MODULES_EFFECTIVE)
         set_target_properties(galay-kernel-cpp23-modules PROPERTIES
             POSITION_INDEPENDENT_CODE ${GALAY_BUILD_SHARED_LIBS}
         )
+        if(MSVC)
+            target_compile_options(galay-kernel-cpp23-modules PUBLIC /std:c++23)
+        else()
+            target_compile_options(galay-kernel-cpp23-modules PUBLIC -std=c++23)
+        endif()
         target_compile_features(galay-kernel-cpp23-modules PUBLIC cxx_std_23)
         target_include_directories(galay-kernel-cpp23-modules
             PUBLIC

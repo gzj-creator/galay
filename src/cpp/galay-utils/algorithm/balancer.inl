@@ -6,6 +6,20 @@
 namespace galay::utils
 {
 
+namespace detail {
+
+inline std::mt19937_64& thread_local_balancer_rng()
+{
+    thread_local std::mt19937_64 rng([] {
+        std::random_device rd;
+        std::seed_seq seq{rd(), rd(), rd(), rd()};
+        return std::mt19937_64(seq);
+    }());
+    return rng;
+}
+
+} // namespace detail
+
 template<typename Type>
 inline RoundRobinLoadBalancer<Type>::RoundRobinLoadBalancer(RoundRobinLoadBalancer&& other) noexcept
     : m_nodes(std::move(other.m_nodes))
@@ -36,14 +50,15 @@ inline RoundRobinLoadBalancer<Type> RoundRobinLoadBalancer<Type>::clone() const
 template<typename Type>
 inline std::optional<Type> RoundRobinLoadBalancer<Type>::select()
 {
-    if (m_nodes.empty())
+    if (m_nodes.empty()) {
         return std::nullopt;
+    }
     const uint32_t idx = m_index.fetch_add(1, std::memory_order_relaxed);
     return m_nodes[idx % m_nodes.size()];
 }
 
 template<typename Type>
-inline size_t RoundRobinLoadBalancer<Type>::size() const
+inline size_t RoundRobinLoadBalancer<Type>::size() const noexcept
 {
     return m_nodes.size();
 }
@@ -55,45 +70,55 @@ inline void RoundRobinLoadBalancer<Type>::append(Type node)
 }
 
 template<typename Type>
-inline WeightRoundRobinLoadBalancer<Type>::WeightRoundRobinLoadBalancer(const std::vector<Type>& nodes, const std::vector<uint32_t>& weights)
+inline std::expected<WeightRoundRobinLoadBalancer<Type>, LoadBalancerError>
+WeightRoundRobinLoadBalancer<Type>::create(const std::vector<Type>& nodes,
+                                           const std::vector<uint32_t>& weights)
 {
     if (nodes.size() != weights.size()) {
-        throw std::invalid_argument("nodes and weights size mismatch");
+        return std::unexpected(LoadBalancerError::kSizeMismatch);
     }
-    m_nodes.reserve(nodes.size());
-    for(size_t i = 0; i < nodes.size(); ++i) {
-        m_nodes.emplace_back(nodes[i], weights[i]);
+    WeightRoundRobinLoadBalancer balancer;
+    balancer.m_nodes.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        balancer.m_nodes.emplace_back(nodes[i], weights[i]);
+        balancer.m_total_weight += static_cast<int64_t>(weights[i]);
     }
-    m_current_index = 0;
+    return balancer;
 }
 
 template<typename Type>
-inline WeightRoundRobinLoadBalancer<Type>::WeightRoundRobinLoadBalancer(std::vector<Type>&& nodes, const std::vector<uint32_t>& weights)
+inline std::expected<WeightRoundRobinLoadBalancer<Type>, LoadBalancerError>
+WeightRoundRobinLoadBalancer<Type>::create(std::vector<Type>&& nodes,
+                                           const std::vector<uint32_t>& weights)
 {
     if (nodes.size() != weights.size()) {
-        throw std::invalid_argument("nodes and weights size mismatch");
+        return std::unexpected(LoadBalancerError::kSizeMismatch);
     }
-    m_nodes.reserve(nodes.size());
-    for(size_t i = 0; i < nodes.size(); ++i) {
-        m_nodes.emplace_back(std::move(nodes[i]), weights[i]);
+    WeightRoundRobinLoadBalancer balancer;
+    balancer.m_nodes.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        balancer.m_nodes.emplace_back(std::move(nodes[i]), weights[i]);
+        balancer.m_total_weight += static_cast<int64_t>(weights[i]);
     }
-    m_current_index = 0;
+    return balancer;
 }
 
 template<typename Type>
 inline std::optional<Type> WeightRoundRobinLoadBalancer<Type>::select()
 {
-    if(m_nodes.empty()) {
+    if (m_nodes.empty() || m_total_weight <= 0) {
         return std::nullopt;
     }
 
-    // 找到当前权重最大的节点
     Node* selected = nullptr;
-    int32_t max_weight = std::numeric_limits<int32_t>::min();
+    int64_t max_weight = std::numeric_limits<int64_t>::min();
 
     for (auto& node : m_nodes) {
+        if (node.fixed_weight <= 0) {
+            continue;
+        }
         node.current_weight += node.fixed_weight;
-        if (node.current_weight > max_weight) {
+        if (selected == nullptr || node.current_weight > max_weight) {
             max_weight = node.current_weight;
             selected = &node;
         }
@@ -103,18 +128,12 @@ inline std::optional<Type> WeightRoundRobinLoadBalancer<Type>::select()
         return std::nullopt;
     }
 
-    // 减少选中节点的权重 - 减去所有节点的固定权重总和
-    int32_t total_weight = 0;
-    for (const auto& node : m_nodes) {
-        total_weight += node.fixed_weight;
-    }
-    selected->current_weight -= total_weight;
-
+    selected->current_weight -= m_total_weight;
     return selected->node;
 }
 
 template<typename Type>
-inline size_t WeightRoundRobinLoadBalancer<Type>::size() const
+inline size_t WeightRoundRobinLoadBalancer<Type>::size() const noexcept
 {
     return m_nodes.size();
 }
@@ -123,38 +142,33 @@ template<typename Type>
 inline void WeightRoundRobinLoadBalancer<Type>::append(Type node, uint32_t weight)
 {
     m_nodes.emplace_back(std::move(node), weight);
+    m_total_weight += static_cast<int64_t>(weight);
 }
 
 template<typename Type>
 inline RandomLoadBalancer<Type>::RandomLoadBalancer(const std::vector<Type>& nodes)
-    : m_rng()
-    , m_nodes(nodes)
+    : m_nodes(nodes)
 {
-    std::random_device rd;
-    m_rng.seed(rd());
 }
 
 template<typename Type>
 inline RandomLoadBalancer<Type>::RandomLoadBalancer(std::vector<Type>&& nodes)
-    : m_rng()
-    , m_nodes(std::move(nodes))
+    : m_nodes(std::move(nodes))
 {
-    std::random_device rd;
-    m_rng.seed(rd());
 }
 
 template<typename Type>
-inline std::optional<Type> RandomLoadBalancer<Type>::select()
+inline std::optional<Type> RandomLoadBalancer<Type>::select() const
 {
     if (m_nodes.empty()) {
         return std::nullopt;
     }
     std::uniform_int_distribution<size_t> dist(0, m_nodes.size() - 1);
-    return m_nodes[dist(m_rng)];
+    return m_nodes[dist(detail::thread_local_balancer_rng())];
 }
 
 template<typename Type>
-inline size_t RandomLoadBalancer<Type>::size() const
+inline size_t RandomLoadBalancer<Type>::size() const noexcept
 {
     return m_nodes.size();
 }
@@ -166,59 +180,62 @@ inline void RandomLoadBalancer<Type>::append(Type node)
 }
 
 template<typename Type>
-inline WeightedRandomLoadBalancer<Type>::WeightedRandomLoadBalancer(const std::vector<Type>& nodes, const std::vector<uint32_t>& weights)
+inline std::expected<WeightedRandomLoadBalancer<Type>, LoadBalancerError>
+WeightedRandomLoadBalancer<Type>::create(const std::vector<Type>& nodes,
+                                         const std::vector<uint32_t>& weights)
 {
     if (nodes.size() != weights.size()) {
-        throw std::invalid_argument("nodes and weights size mismatch");
+        return std::unexpected(LoadBalancerError::kSizeMismatch);
     }
-    m_nodes.reserve(nodes.size());
-    std::random_device rd;
-    m_rng.seed(rd());
-
-    for(size_t i = 0; i < nodes.size(); ++i) {
-        m_nodes.emplace_back(Node{nodes[i], weights[i]});
-        m_total_weight += weights[i];
+    WeightedRandomLoadBalancer balancer;
+    balancer.m_nodes.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        balancer.m_nodes.emplace_back(Node{nodes[i], weights[i]});
+        balancer.m_total_weight += static_cast<uint64_t>(weights[i]);
     }
+    return balancer;
 }
 
 template<typename Type>
-inline WeightedRandomLoadBalancer<Type>::WeightedRandomLoadBalancer(std::vector<Type>&& nodes, const std::vector<uint32_t>& weights)
+inline std::expected<WeightedRandomLoadBalancer<Type>, LoadBalancerError>
+WeightedRandomLoadBalancer<Type>::create(std::vector<Type>&& nodes,
+                                         const std::vector<uint32_t>& weights)
 {
     if (nodes.size() != weights.size()) {
-        throw std::invalid_argument("nodes and weights size mismatch");
+        return std::unexpected(LoadBalancerError::kSizeMismatch);
     }
-    m_nodes.reserve(nodes.size());
-    std::random_device rd;
-    m_rng.seed(rd());
-
-    for(size_t i = 0; i < nodes.size(); ++i) {
-        m_nodes.emplace_back(Node{std::move(nodes[i]), weights[i]});
-        m_total_weight += weights[i];
+    WeightedRandomLoadBalancer balancer;
+    balancer.m_nodes.reserve(nodes.size());
+    for (size_t i = 0; i < nodes.size(); ++i) {
+        balancer.m_nodes.emplace_back(Node{std::move(nodes[i]), weights[i]});
+        balancer.m_total_weight += static_cast<uint64_t>(weights[i]);
     }
+    return balancer;
 }
 
 template<typename Type>
-inline std::optional<Type> WeightedRandomLoadBalancer<Type>::select()
+inline std::optional<Type> WeightedRandomLoadBalancer<Type>::select() const
 {
     if (m_nodes.empty() || m_total_weight == 0) {
         return std::nullopt;
     }
 
-    uint32_t random_weight = std::uniform_int_distribution<uint32_t>(0, m_total_weight - 1)(m_rng);
-    uint32_t current_weight = 0;
+    const uint64_t random_weight =
+        std::uniform_int_distribution<uint64_t>(0, m_total_weight - 1)(detail::thread_local_balancer_rng());
+    uint64_t current_weight = 0;
 
-    for(const auto& node : m_nodes) {
-        current_weight += node.weight;
-        if(random_weight < current_weight) {
+    for (const auto& node : m_nodes) {
+        current_weight += static_cast<uint64_t>(node.weight);
+        if (random_weight < current_weight) {
             return node.node;
         }
     }
 
-    return std::nullopt; // 理论上不会到达这里
+    return std::nullopt;
 }
 
 template<typename Type>
-inline size_t WeightedRandomLoadBalancer<Type>::size() const
+inline size_t WeightedRandomLoadBalancer<Type>::size() const noexcept
 {
     return m_nodes.size();
 }
@@ -227,7 +244,7 @@ template<typename Type>
 inline void WeightedRandomLoadBalancer<Type>::append(Type node, uint32_t weight)
 {
     m_nodes.emplace_back(Node{std::move(node), weight});
-    m_total_weight += weight;
+    m_total_weight += static_cast<uint64_t>(weight);
 }
 
 } // namespace galay::utils

@@ -86,9 +86,27 @@ int main()
     }
 
     auto response = parse_json_rpc_response(R"({"jsonrpc":"2.0","id":7,"result":{"ok":true}})");
-    if (!require(response.has_value() && response->response.id == 7 && response->response.hasResult &&
-                     !response->response.hasError,
+    if (!require(response.has_value() &&
+                     response->response.id == galay::mcp::RequestId{int64_t{7}} &&
+                     response->response.hasResult &&
+                     !response->response.hasError &&
+                     !response->response.hasNullId,
                  "valid result response was rejected")) {
+        return 1;
+    }
+
+    auto null_id_error = parse_json_rpc_response(
+        R"({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}})");
+    if (!require(null_id_error.has_value() &&
+                     null_id_error->response.hasError &&
+                     null_id_error->response.hasNullId &&
+                     !null_id_error->response.id.has_value(),
+                 "valid error response with null id was rejected")) {
+        return 1;
+    }
+
+    if (!require(rejects_response(R"({"jsonrpc":"2.0","id":null,"result":{"ok":true}})"),
+                 "result response with null id was accepted")) {
         return 1;
     }
 

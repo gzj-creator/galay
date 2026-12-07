@@ -181,6 +181,29 @@ namespace galay::http {
         HttpErrorCode add_header_pair(std::string_view key, std::string_view value);
 
         /**
+         * @brief 按报文头规则合并头部字段（同名非 Set-Cookie 头以 ", " 或 "; " 折叠）
+         * @param key 头部键名
+         * @param value 头部值
+         * @return 成功返回 kNoError
+         */
+        HttpErrorCode merge_wire_header_pair(std::string_view key, std::string_view value);
+
+        /**
+         * @brief 设置单例头部字段（若已存在同名字段则覆盖，而非按逗号折叠）
+         * @param key 头部键名
+         * @param value 头部值
+         * @return 成功返回 kNoError
+         */
+        HttpErrorCode set_header_pair(std::string_view key, std::string_view value);
+
+        /**
+         * @brief 获取指定键名的全部值视图（用于 Set-Cookie 等多值头）
+         * @param key 头部键名
+         * @return 匹配到的全部值视图
+         */
+        std::vector<std::string_view> get_values(std::string_view key) const;
+
+        /**
          * @brief 添加已规范化的头部字段（fast-path 专用）
          * @param key 已规范化的键名（调用方保证）
          * @param value 头部值
@@ -335,6 +358,10 @@ namespace galay::http {
         // Shared target decoding for parsed HTTP/1 and structured HTTP/2 requests.
         HttpErrorCode set_request_target(std::string_view target);
 
+        const std::string& raw_target() const noexcept { return m_rawTarget; }
+        void set_raw_target(std::string target) { m_rawTarget = std::move(target); }
+        bool has_host_header() const noexcept { return m_hasHost; }
+
         /**
          * @brief 获取头部键值对的可变引用
          * @return HeaderPair 引用
@@ -476,6 +503,7 @@ namespace galay::http {
         bool from_hex_to_i(const std::string_view &s, size_t i, size_t cnt, int &val);
     private:
         std::string m_uri;                                    ///< 请求 URI
+        std::string m_rawTarget;                              ///< 原始已校验请求目标（供反向代理无损转发）
         QueryParams m_argList;                                ///< URI 查询参数（零红黑树分配）
         HeaderPair m_headerPairs;                             ///< 头部键值对
         std::string m_parseMethodStr;                         ///< 解析中的方法字符串
@@ -495,6 +523,7 @@ namespace galay::http {
         CommonHeaderIndex m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon; ///< 当前解析的常见头部索引
         bool m_uriDecodeError = false;                        ///< URI 百分号解码是否失败
         bool m_hasContentLength = false;                      ///< 是否已经见过 Content-Length
+        bool m_hasHost = false;                               ///< 是否已经见过 Host 头
     };
 
     class HttpResponse;
@@ -613,6 +642,8 @@ namespace galay::http {
          */
         void reset();
         bool has_duplicate_content_length() const noexcept { return m_duplicateContentLength; }
+        void set_force_close(bool force_close) noexcept { m_forceClose = force_close; }
+        bool is_force_close() const noexcept { return m_forceClose; }
 
     private:
         HttpResponseHeader(const HttpResponseHeader&) = delete;
@@ -642,6 +673,7 @@ namespace galay::http {
         CommonHeaderIndex m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon; ///< 当前解析的常见头部索引
         bool m_hasContentLength = false;                      ///< 是否已出现 Content-Length 头
         bool m_duplicateContentLength = false;                ///< 是否出现重复 Content-Length 头
+        bool m_forceClose = false;                            ///< close-delimited 等必须关闭连接的响应
     };
 
 }

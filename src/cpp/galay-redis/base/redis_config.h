@@ -32,6 +32,8 @@ namespace galay::redis
         int32_t db_index = 0;
         int version = 2;
         uint32_t connect_timeout_ms = 5000;
+        uint32_t send_timeout_ms = 0;
+        uint32_t recv_timeout_ms = 0;
         bool tcp_no_delay = true;
 
         // Reserved for a future sync transport path. Current protocol::Connection

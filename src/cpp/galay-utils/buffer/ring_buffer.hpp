@@ -178,7 +178,9 @@ inline void unmap_noexcept(void* address, size_t length) noexcept {
         const int fd = ::shm_open(name, O_RDWR | O_CREAT | O_EXCL, S_IRUSR | S_IWUSR);
         if (fd >= 0) {
 #ifdef FD_CLOEXEC
-            (void)::fcntl(fd, F_SETFD, FD_CLOEXEC);
+            if (::fcntl(fd, F_SETFD, FD_CLOEXEC) != 0) {
+                // Best-effort FD_CLOEXEC on anonymous POSIX shared memory fd closed immediately after mmap.
+            }
 #endif
             const int unlink_result = ::shm_unlink(name);
             if (unlink_result != 0) {
@@ -376,7 +378,10 @@ public:
             return;
         }
         const size_t actual = std::min(length, writable());
-        m_writeIndex = (m_writeIndex + actual) % capacity();
+        m_writeIndex += actual;
+        if (m_writeIndex >= capacity()) {
+            m_writeIndex -= capacity();
+        }
         m_size += actual;
     }
 
@@ -390,7 +395,10 @@ public:
             return;
         }
         const size_t actual = std::min(length, readable());
-        m_readIndex = (m_readIndex + actual) % capacity();
+        m_readIndex += actual;
+        if (m_readIndex >= capacity()) {
+            m_readIndex -= capacity();
+        }
         m_size -= actual;
         if (m_size == 0) {
             m_readIndex = 0;
@@ -838,13 +846,7 @@ public:
      * @note 复制不保留内部读写索引形状，只保证后续 try_read_batch() 的字节序列一致。
      */
     [[nodiscard]] RingBuffer clone() const {
-        RingBuffer copy = [&]() {
-            if constexpr (Capacity == std::dynamic_extent) {
-                return RingBuffer(capacity());
-            } else {
-                return RingBuffer();
-            }
-        }();
+        RingBuffer copy(make_impl(capacity()));
         std::array<std::span<const std::byte>, 2> spans{};
         const size_t span_count = read_spans(spans);
         for (size_t index = 0; index < span_count; ++index) {
@@ -1087,8 +1089,5 @@ RingBuffer() -> RingBuffer<>;
 RingBuffer(size_t) -> RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
 
 } // namespace galay::utils
-
-#undef GALAY_UTILS_RING_BUFFER_HAS_IOVEC
-#undef GALAY_UTILS_RING_BUFFER_HAS_MMAP
 
 #endif // GALAY_UTILS_CACHE_RING_BUFFER_HPP

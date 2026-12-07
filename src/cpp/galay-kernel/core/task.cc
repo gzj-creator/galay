@@ -15,6 +15,7 @@
 #include "task.h"
 #include "scheduler.hpp"
 #include "scheduler_dispatch.hpp"
+#include "../concurrency/detail/asymmetric_memory_barrier.h"
 
 #include <bit>
 #include <limits>
@@ -67,6 +68,9 @@ inline void ensure_task_state_free_list_cleanup() noexcept
     (void)g_taskStateFreeListCleanup;
 }
 
+static_assert(sizeof(TaskState) <= 128,
+              "TaskState must fit within a single 128B cache-line budget");
+
 constexpr std::size_t kFrameSizeClasses[] = {
     // 小 Task frame 使用独立桶，避免不超过 64 字节的帧占用 128 字节存储。
     64,
@@ -78,6 +82,19 @@ constexpr std::size_t kFrameSizeClasses[] = {
 };
 constexpr std::size_t kFrameSizeClassCount =
     sizeof(kFrameSizeClasses) / sizeof(kFrameSizeClasses[0]);
+
+constexpr std::size_t kFusedFrameSizeClasses[] = {
+    64,
+    128,
+    256,
+    512,
+    1024,
+    2048,
+    4096,
+};
+constexpr std::size_t kFusedFrameSizeClassCount =
+    sizeof(kFusedFrameSizeClasses) / sizeof(kFusedFrameSizeClasses[0]);
+
 // 限制每个线程保留的 frame 缓存，避免突发清理后形成数 MiB 的常驻 RSS 底线。
 constexpr std::size_t kFrameFreeListLimit = 256;
 constexpr std::size_t kFrameDefaultAlignment = alignof(std::max_align_t);
@@ -90,17 +107,20 @@ struct FrameFreeNode
 struct alignas(std::max_align_t) FrameAllocationHeader
 {
     void* base = nullptr;
+    TaskState* state_slot = nullptr;
     std::uint32_t magic = 0;
     std::uint16_t bucket = static_cast<std::uint16_t>(kFrameSizeClassCount);
     std::uint8_t alignment_shift = 0;
-    std::uint8_t reserved = 0;
+    std::atomic<std::uint8_t> slab_refs{1};
 };
 
 static_assert(sizeof(FrameAllocationHeader) == alignof(std::max_align_t) ||
               sizeof(FrameAllocationHeader) % alignof(std::max_align_t) == 0);
 constexpr std::uint32_t kFrameAllocationMagic = 0x4746524dU;
+constexpr std::uint32_t kFusedFrameAllocationMagic = 0x47465344U;
 
 FrameAllocationHeader* frame_allocation_header(void* ptr) noexcept;
+FrameAllocationHeader* fused_frame_allocation_header(void* ptr) noexcept;
 
 inline std::size_t header_alignment_bytes(const FrameAllocationHeader* header) noexcept
 {
@@ -121,6 +141,10 @@ struct FrameFreeList
             if (auto* header = frame_allocation_header(node); header != nullptr) {
                 ::operator delete(header->base,
                                   std::align_val_t(header_alignment_bytes(header)));
+            } else if (auto* fused_header = fused_frame_allocation_header(node);
+                       fused_header != nullptr) {
+                ::operator delete(fused_header->base,
+                                  std::align_val_t(header_alignment_bytes(fused_header)));
             } else {
                 ::operator delete(node);
             }
@@ -130,13 +154,77 @@ struct FrameFreeList
 };
 
 thread_local FrameFreeList g_frameFreeListBuckets[kFrameSizeClassCount];
+thread_local FrameFreeList g_fusedFrameFreeListBuckets[kFusedFrameSizeClassCount];
+thread_local bool g_frameFreeListsDestroyed = false;
+
+struct PendingFusedFrames
+{
+    static constexpr std::size_t kCap = 16;
+    void push(void* ptr) noexcept
+    {
+        if (ptr == nullptr) {
+            return;
+        }
+        if (fast_slot == nullptr) {
+            fast_slot = ptr;
+            return;
+        }
+        if (count < kCap) {
+            slots[count++] = ptr;
+            return;
+        }
+        for (std::size_t i = 1; i < kCap; ++i) {
+            slots[i - 1] = slots[i];
+        }
+        slots[kCap - 1] = ptr;
+    }
+
+    bool claim(void* ptr) noexcept
+    {
+        if (ptr == nullptr) {
+            return false;
+        }
+        if (fast_slot == ptr) {
+            fast_slot = nullptr;
+            return true;
+        }
+        if (count == 0) {
+            return false;
+        }
+        for (std::size_t i = count; i > 0; --i) {
+            if (slots[i - 1] == ptr) {
+                for (std::size_t j = i - 1; j + 1 < count; ++j) {
+                    slots[j] = slots[j + 1];
+                }
+                slots[--count] = nullptr;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    bool empty() const noexcept
+    {
+        return fast_slot == nullptr && count == 0;
+    }
+
+    void* fast_slot = nullptr;
+    void* slots[kCap]{};
+    std::size_t count = 0;
+};
+
+thread_local PendingFusedFrames g_pendingFusedFrames;
 
 /** @brief 单独注册 TLS 清理，使热路径访问 frame 桶时无需经过非平凡析构对象的包装。 */
 struct FrameFreeListCleanup
 {
     ~FrameFreeListCleanup() noexcept
     {
+        g_frameFreeListsDestroyed = true;
         for (auto& bucket : g_frameFreeListBuckets) {
+            bucket.clear();
+        }
+        for (auto& bucket : g_fusedFrameFreeListBuckets) {
             bucket.clear();
         }
     }
@@ -165,6 +253,19 @@ std::size_t frame_size_class_index(std::size_t size) noexcept
         }
     }
     return kFrameSizeClassCount;
+}
+
+std::size_t fused_frame_size_class_index(std::size_t size) noexcept
+{
+    if (size <= kFusedFrameSizeClasses[0]) {
+        return 0;
+    }
+    for (std::size_t index = 1; index < kFusedFrameSizeClassCount; ++index) {
+        if (size <= kFusedFrameSizeClasses[index]) {
+            return index;
+        }
+    }
+    return kFusedFrameSizeClassCount;
 }
 
 std::align_val_t frame_global_alignment(std::size_t alignment) noexcept
@@ -198,23 +299,16 @@ void* allocate_frame_storage_block(std::size_t size,
         alignment = std::bit_ceil(alignment);
     }
 
-    // C++20 协程在配置 get_return_object_on_allocation_failure() 时不会向
-    // promise_type::operator new 传递 std::align_val_t（GCC Bug 101118 / CWG 2556），
-    // 因此底层协程帧物理存储至少按缓存行边界（64B）对齐，确保内嵌缓存行对齐成员不触发未对齐访问。
     const std::size_t physical_alignment =
-        std::max<std::size_t>(alignment, ::galay::utils::kCacheLineSize);
-
-    // 在进入 sanitizer/libc 分配入口前拦截不可能的请求；部分分配器会在
-    // nothrow 返回 nullptr 前直接诊断 SIZE_MAX 请求。
-    const auto extra = physical_alignment > kFrameDefaultAlignment
-        ? physical_alignment - 1
-        : 0;
-    if (extra > max - sizeof(FrameAllocationHeader) ||
-        size > max - sizeof(FrameAllocationHeader) - extra) {
+        std::max<std::size_t>(alignment, kFrameDefaultAlignment);
+    const std::size_t prefix = align_address(sizeof(FrameAllocationHeader), physical_alignment);
+    if (size > max - prefix) {
         return nullptr;
     }
 
-    const auto total = size + sizeof(FrameAllocationHeader) + extra;
+    // ::operator new(total, globalAlignment, std::nothrow) 已保证 base 满足 physical_alignment，
+    // 因而 aligned == base + prefix，无需额外追加 (physical_alignment - 1) 尾部填充。
+    const auto total = prefix + size;
     const auto globalAlignment = frame_global_alignment(physical_alignment);
     auto* base = ::operator new(total,
                                 globalAlignment,
@@ -229,11 +323,71 @@ void* allocate_frame_storage_block(std::size_t size,
     auto* header = reinterpret_cast<FrameAllocationHeader*>(
         aligned - sizeof(FrameAllocationHeader));
     header->base = base;
+    header->state_slot = nullptr;
     header->magic = kFrameAllocationMagic;
     header->bucket = static_cast<std::uint16_t>(bucket);
     header->alignment_shift = static_cast<std::uint8_t>(
         std::countr_zero(static_cast<std::size_t>(globalAlignment)));
-    header->reserved = 0;
+    header->slab_refs.store(1, std::memory_order_relaxed);
+    return reinterpret_cast<void*>(aligned);
+}
+
+void* allocate_fused_frame_storage_block(std::size_t frame_capacity,
+                                         std::size_t alignment,
+                                         std::size_t bucket) noexcept
+{
+    if (alignment == 0) {
+        alignment = kFrameDefaultAlignment;
+    }
+
+    const auto max = std::numeric_limits<std::size_t>::max();
+    if (!std::has_single_bit(alignment)) {
+        if (alignment > (max >> 1)) {
+            return nullptr;
+        }
+        alignment = std::bit_ceil(alignment);
+    }
+
+    // C++20 协程在配置 get_return_object_on_allocation_failure() 时不会向
+    // promise_type::operator new 传递 std::align_val_t（GCC Bug 101118 / CWG 2556），
+    // 因此融合块按缓存行边界对齐，同时把 TaskState 紧凑拼在同一分配块尾部，实现单次分配。
+    const std::size_t physical_alignment =
+        std::max<std::size_t>(alignment, ::galay::utils::kCacheLineSize);
+    const std::size_t prefix = align_address(sizeof(FrameAllocationHeader), physical_alignment);
+    if (frame_capacity > max - prefix) {
+        return nullptr;
+    }
+    const std::size_t state_offset =
+        align_address(prefix + frame_capacity, alignof(TaskState));
+    if (state_offset < prefix + frame_capacity ||
+        sizeof(TaskState) > max - state_offset) {
+        return nullptr;
+    }
+
+    const std::size_t total = state_offset + sizeof(TaskState);
+    const auto globalAlignment = frame_global_alignment(physical_alignment);
+    auto* base = ::operator new(total,
+                                globalAlignment,
+                                std::nothrow);
+    if (base == nullptr) {
+        return nullptr;
+    }
+
+    const auto base_addr = reinterpret_cast<std::uintptr_t>(base);
+    const auto aligned = align_address(
+        base_addr + sizeof(FrameAllocationHeader), physical_alignment);
+    const auto state_addr = align_address(
+        aligned + frame_capacity, alignof(TaskState));
+
+    auto* header = reinterpret_cast<FrameAllocationHeader*>(
+        aligned - sizeof(FrameAllocationHeader));
+    header->base = base;
+    header->state_slot = reinterpret_cast<TaskState*>(state_addr);
+    header->magic = kFusedFrameAllocationMagic;
+    header->bucket = static_cast<std::uint16_t>(bucket);
+    header->alignment_shift = static_cast<std::uint8_t>(
+        std::countr_zero(static_cast<std::size_t>(globalAlignment)));
+    header->slab_refs.store(1, std::memory_order_relaxed);
     return reinterpret_cast<void*>(aligned);
 }
 
@@ -248,6 +402,17 @@ FrameAllocationHeader* frame_allocation_header(void* ptr) noexcept
     return header->magic == kFrameAllocationMagic ? header : nullptr;
 }
 
+FrameAllocationHeader* fused_frame_allocation_header(void* ptr) noexcept
+{
+    if (ptr == nullptr) {
+        return nullptr;
+    }
+
+    auto* header = reinterpret_cast<FrameAllocationHeader*>(
+        static_cast<std::byte*>(ptr) - sizeof(FrameAllocationHeader));
+    return header->magic == kFusedFrameAllocationMagic ? header : nullptr;
+}
+
 void release_frame_raw(void* ptr, std::size_t alignment) noexcept
 {
     if (ptr == nullptr) {
@@ -258,11 +423,41 @@ void release_frame_raw(void* ptr, std::size_t alignment) noexcept
         ::operator delete(header->base, std::align_val_t(header_alignment_bytes(header)));
         return;
     }
+    if (auto* fused = fused_frame_allocation_header(ptr); fused != nullptr) {
+        ::operator delete(fused->base, std::align_val_t(header_alignment_bytes(fused)));
+        return;
+    }
     if (alignment == 0 || alignment <= kFrameDefaultAlignment) {
         ::operator delete(ptr);
         return;
     }
     ::operator delete(ptr, frame_global_alignment(alignment));
+}
+
+void recycle_fused_slab(void* ptr,
+                        FrameAllocationHeader* header,
+                        std::size_t alignment) noexcept
+{
+    if (header == nullptr ||
+        header->bucket >= kFusedFrameSizeClassCount ||
+        alignment > kFrameDefaultAlignment ||
+        !g_frameRecyclerEnabled ||
+        g_frameFreeListsDestroyed) {
+        release_frame_raw(ptr, alignment);
+        return;
+    }
+
+    ensure_frame_free_list_cleanup();
+    auto& bucket = g_fusedFrameFreeListBuckets[header->bucket];
+    if (bucket.count >= kFrameFreeListLimit) {
+        release_frame_raw(ptr, alignment);
+        return;
+    }
+
+    auto* node = static_cast<FrameFreeNode*>(ptr);
+    node->next = bucket.head;
+    bucket.head = node;
+    ++bucket.count;
 }
 
 void destroy_task_frame_for_state_teardown(TaskState* state) noexcept
@@ -363,7 +558,9 @@ void release_frame_storage(void* ptr,
     auto* header = frame_allocation_header(ptr);
     if (header == nullptr ||
         header->bucket >= kFrameSizeClassCount ||
-        alignment > kFrameDefaultAlignment || !g_frameRecyclerEnabled) {
+        alignment > kFrameDefaultAlignment ||
+        !g_frameRecyclerEnabled ||
+        g_frameFreeListsDestroyed) {
         release_frame_raw(ptr, alignment);
         return;
     }
@@ -379,6 +576,118 @@ void release_frame_storage(void* ptr,
     node->next = bucket.head;
     bucket.head = node;
     ++bucket.count;
+}
+
+void* allocate_task_frame_storage(std::size_t size, std::size_t alignment) noexcept
+{
+    if (alignment == 0) {
+        alignment = kFrameDefaultAlignment;
+    }
+    if (g_failFrameAllocationForTesting) {
+        return nullptr;
+    }
+    void* ptr = nullptr;
+    if (g_frameRecyclerEnabled &&
+        !g_frameFreeListsDestroyed &&
+        alignment <= kFrameDefaultAlignment) {
+        const auto index = fused_frame_size_class_index(size);
+        if (index < kFusedFrameSizeClassCount) {
+            ensure_frame_free_list_cleanup();
+            auto& bucket = g_fusedFrameFreeListBuckets[index];
+            if (bucket.head != nullptr) {
+                auto* node = bucket.head;
+                bucket.head = node->next;
+                --bucket.count;
+                ptr = node;
+                if (auto* header = fused_frame_allocation_header(ptr); header != nullptr) {
+                    header->slab_refs.store(1, std::memory_order_relaxed);
+                }
+            } else {
+                ptr = allocate_fused_frame_storage_block(
+                    kFusedFrameSizeClasses[index], alignment, index);
+            }
+            if (ptr != nullptr) {
+                g_pendingFusedFrames.push(ptr);
+            }
+            return ptr;
+        }
+    }
+
+    ptr = allocate_fused_frame_storage_block(
+        size, alignment, kFusedFrameSizeClassCount);
+    if (ptr != nullptr) {
+        g_pendingFusedFrames.push(ptr);
+    }
+    return ptr;
+}
+
+void release_task_frame_storage(void* ptr,
+                                [[maybe_unused]] std::size_t size,
+                                std::size_t alignment) noexcept
+{
+    if (ptr == nullptr) {
+        return;
+    }
+    if (alignment == 0) {
+        alignment = kFrameDefaultAlignment;
+    }
+    // 若未经过 get_return_object()（如直接 operator delete 或状态分配失败），顺手清理待认领槽位。
+    if (!g_pendingFusedFrames.empty()) [[unlikely]] {
+        [[maybe_unused]] const bool claimed_unconstructed = g_pendingFusedFrames.claim(ptr);
+    }
+
+    auto* header = fused_frame_allocation_header(ptr);
+    if (header == nullptr) {
+        release_frame_storage(ptr, size, alignment);
+        return;
+    }
+
+    if (header->slab_refs.load(std::memory_order_acquire) == 1 ||
+        header->slab_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        recycle_fused_slab(ptr, header, alignment);
+    }
+}
+
+TaskState* allocate_task_state_for_frame(void* frame_ptr,
+                                         std::coroutine_handle<> handle) noexcept
+{
+    if (g_failTaskStateAllocationForTesting) {
+        return nullptr;
+    }
+    if (frame_ptr != nullptr && g_pendingFusedFrames.claim(frame_ptr)) {
+        if (auto* header = fused_frame_allocation_header(frame_ptr);
+            header != nullptr && header->state_slot != nullptr) {
+            // 此时 Task 尚未构造完成并对外可见，单线程写 2 免去一次原子 RMW 指令开销。
+            header->slab_refs.store(2, std::memory_order_relaxed);
+            return std::construct_at(header->state_slot, handle, frame_ptr);
+        }
+    }
+    return new (std::nothrow) TaskState(handle, nullptr);
+}
+
+void destroy_and_release_task_state(TaskState* state) noexcept
+{
+    if (state == nullptr) {
+        return;
+    }
+    void* const fused_frame = state->m_fused_frame;
+    if (fused_frame == nullptr) {
+        delete state;
+        return;
+    }
+    std::destroy_at(state);
+    auto* header = fused_frame_allocation_header(fused_frame);
+    if (header == nullptr) {
+        return;
+    }
+    if (header->slab_refs.load(std::memory_order_acquire) == 1 ||
+        header->slab_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        const std::size_t recycle_align =
+            header->bucket < kFusedFrameSizeClassCount
+                ? kFrameDefaultAlignment
+                : header_alignment_bytes(header);
+        recycle_fused_slab(fused_frame, header, recycle_align);
+    }
 }
 
 std::size_t frame_free_list_size_for_testing(std::size_t size,
@@ -406,6 +715,16 @@ void set_frame_allocation_failure_for_testing(bool enabled) noexcept
 void set_task_state_allocation_failure_for_testing(bool enabled) noexcept
 {
     g_failTaskStateAllocationForTesting = enabled;
+}
+
+bool channel_asymmetric_barrier_supported() noexcept
+{
+    return asymmetric_memory_barrier_support().has_value();
+}
+
+bool channel_asymmetric_heavy_barrier() noexcept
+{
+    return asymmetric_heavy_barrier().has_value();
 }
 
 } // namespace detail
@@ -648,11 +967,16 @@ void schedule_continuation_queued(TaskRef& continuation) noexcept
     }
 }
 
+struct PublishedContinuation {
+    TaskRef next;
+    bool allow_symmetric = false;
+};
+
 // 发布 kDone 并取走 continuation。
 // JoinHandleAwaiter 只能从 kPending 抢占到 kAttachingAwaiter；因此 kPending 时必须用 CAS 抢占终态，
 // 否则“读到 kPending → 取空 m_next → exchange(kDone)”之间晚到的 awaiter 会挂接 continuation 后永久挂起。
-// kWaiting / kAwaiterAttached 状态不会再被其他线程改写，可安全地先摘取 m_next 再发布 kDone。
-TaskRef publish_done_and_take_next(TaskState* state) noexcept
+// kWaiting / kAwaiterAttached 状态不会再被其他线程改写，可安全地先摘取 m_next 与 m_symmetric_continuation 再发布 kDone。
+PublishedContinuation publish_done_and_take_next(TaskState* state) noexcept
 {
     auto status = state->m_completion_status.load(std::memory_order_acquire);
     for (;;) {
@@ -667,18 +991,20 @@ TaskRef publish_done_and_take_next(TaskState* state) noexcept
                                                              TaskCompletionStatus::kDone,
                                                              std::memory_order_acq_rel,
                                                              std::memory_order_acquire)) {
-            // 抢到终态后不会再有 awaiter 写 m_next；此处只可能是 owner 先前挂接的 continuation。
-            return std::move(state->m_next);
+            // 抢到终态后不会再有 awaiter 写 m_next / m_symmetric_continuation；此处只可能是 owner 先前挂接的状态。
+            const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
+            return {std::move(state->m_next), allow_symmetric};
         }
     }
 
+    const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
     TaskRef next = std::move(state->m_next);
     if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
                                             std::memory_order_acq_rel) ==
         TaskCompletionStatus::kWaiting) {
         state->m_completion_status.notify_all();
     }
-    return next;
+    return {std::move(next), allow_symmetric};
 }
 
 } // namespace
@@ -690,9 +1016,9 @@ void complete_task_state(TaskState* state) noexcept
     }
 
     state->set_caller_result_slot(nullptr);
-    state->m_symmetric_continuation = false;
     auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
-    TaskRef next = publish_done_and_take_next(state);
+    auto [next, unused_allow_symmetric] = publish_done_and_take_next(state);
+    (void)unused_allow_symmetric;
 
     if (waiter != nullptr && waiter->on_complete != nullptr) {
         const auto resumed = waiter->on_complete(waiter);
@@ -714,9 +1040,7 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
     // 在发布 kDone 前摘出 owner 侧 continuation 状态，避免并发 waiter 醒来后访问已完成的 TaskState。
     state->set_caller_result_slot(nullptr);
     auto* waiter = std::exchange(state->m_completion_waiter, nullptr);
-    const bool allow_symmetric = state->m_symmetric_continuation;
-    state->m_symmetric_continuation = false;
-    TaskRef next = publish_done_and_take_next(state);
+    auto [next, allow_symmetric] = publish_done_and_take_next(state);
 
     if (waiter != nullptr && waiter->on_complete != nullptr) {
         return waiter->on_complete(waiter);

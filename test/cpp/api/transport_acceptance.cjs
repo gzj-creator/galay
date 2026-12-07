@@ -196,15 +196,23 @@ async function test_requests(client, document, assets, output, mode) {
   const borrowed = await client.request('POST', '/borrowed/8', valid_body);
   assert.equal(borrowed.status, 200);
   assert.equal(JSON.parse(borrowed.bytes), valid_body, 'borrowed context survives suspension and response serialization');
-  for (const [method, target, status] of [['GET', '/no-content', 204], ['POST', '/reset-content', 205],
-    ['HEAD', '/head/7', 200], ['HEAD', '/head/7?verbose=1', 400]]) {
+  for (const [method, target, status] of [['GET', '/no-content', 204], ['POST', '/reset-content', 205]]) {
     const response = await client.request(method, target);
     assert.equal(response.status, status);
     assert.equal(response.bytes.length, 0);
     assert(!response.headers['content-type'], 'empty response does not advertise JSON');
     if (status === 204) assert(!response.headers['content-length'], '204 forbids Content-Length');
-    const operation_id = status === 204 ? 'noContent' : status === 205 ? 'resetContent' : 'headValue';
+    const operation_id = status === 204 ? 'noContent' : 'resetContent';
     observations.push({ transport: client.protocol, operationId: operation_id, status, response: null, bytes: 0,
+      request: { method, target, body: '', contentType: '' } });
+  }
+  for (const [method, target, status] of [['HEAD', '/head/7', 200], ['HEAD', '/head/7?verbose=1', 400]]) {
+    const response = await client.request(method, target);
+    assert.equal(response.status, status);
+    assert.equal(response.bytes.length, 0);
+    assert.match(response.headers['content-type'], /^application\/json/);
+    assert(Number(response.headers['content-length']) > 0, 'HEAD preserves exact Content-Length');
+    observations.push({ transport: client.protocol, operationId: 'headValue', status, response: null, bytes: 0,
       request: { method, target, body: '', contentType: '' } });
   }
   assert.equal((await client.request('GET', '/missing')).status, 404);

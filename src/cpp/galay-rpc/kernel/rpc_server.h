@@ -34,8 +34,10 @@
 #include "rpc_interceptor.h"
 #include "../utils/runtime_compat.h"
 #include "../../galay-kernel/core/runtime.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/async/async_waiter.h"
+#include <sys/socket.h>
 #include <array>
 #include <cstdint>
 #include <expected>
@@ -245,8 +247,22 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        auto resolved_host = galay::kernel::resolve_host_sync(
+            m_config.host, m_config.port, IPType::AUTO);
+        if (!resolved_host.has_value()) {
+            RpcError error = RpcError::from(resolved_host.error(), RpcErrorCode::kInvalidRequest);
+            RPC_LOG_ERROR("[server] [resolve] [fail]",
+                          "host={} port={} error={}",
+                          m_config.host,
+                          m_config.port,
+                          error.message());
+            m_runtime.stop();
+            return std::unexpected(std::move(error));
+        }
+        const IPType bind_ip_type = resolved_host->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+
         auto create_listener = [&](bool reuse_port) -> std::expected<AsyncTcpSocket, RpcError> {
-            auto listener_result = AsyncTcpSocket::create(IPType::IPV4);
+            auto listener_result = AsyncTcpSocket::create(bind_ip_type);
             if (!listener_result.has_value()) {
                 return std::unexpected(RpcError::from(listener_result.error()));
             }
@@ -267,8 +283,7 @@ public:
                 return std::unexpected(RpcError::from(non_block_result.error()));
             }
 
-            Host host(IPType::IPV4, m_config.host, m_config.port);
-            auto bind_result = sock.bind(host);
+            auto bind_result = sock.bind(*resolved_host);
             if (!bind_result.has_value()) {
                 return std::unexpected(RpcError::from(bind_result.error()));
             }
@@ -308,21 +323,13 @@ public:
                     auto* scheduler = m_runtime.get_io_scheduler(i);
                     m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
                     if (scheduler == nullptr ||
-                        !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler))) {
-                        m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
+                        !schedule_task(scheduler, accept_loop(std::move(listeners[i]), scheduler, true))) {
+                        release_active_task();
                         RpcError error(RpcErrorCode::kInternalError,
                                        "Failed to schedule accept loop");
                         RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
-                        {
-                            FdSpinGuard lock(m_fd_lock);
-                            m_running.store(false, std::memory_order_release);
-                            shutdown_tracked_fds_locked();
-                        }
-                        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-                        while (m_active_tasks.load(std::memory_order_acquire) > 0 &&
-                               std::chrono::steady_clock::now() < deadline) {
-                            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                        }
+                        request_stop();
+                        drain_active_tasks();
                         m_runtime.stop();
                         return std::unexpected(std::move(error));
                     }
@@ -355,16 +362,12 @@ public:
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
         if (scheduler == nullptr ||
-            !schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr))) {
-            m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
+            !schedule_task(scheduler, accept_loop(std::move(*listener_result), nullptr, true))) {
+            release_active_task();
             RpcError error(RpcErrorCode::kInternalError,
                            "Failed to schedule accept loop");
             RPC_LOG_ERROR("[server] [schedule] [fail]", "accept-loop");
-            {
-                FdSpinGuard lock(m_fd_lock);
-                m_running.store(false, std::memory_order_release);
-                shutdown_tracked_fds_locked();
-            }
+            request_stop();
             m_runtime.stop();
             return std::unexpected(std::move(error));
         }
@@ -372,10 +375,10 @@ public:
     }
 
     /**
-     * @brief 停止服务器
-     * @return 无返回值
+     * @brief 请求非阻塞停止服务器（可在 m_runtime 内部协程安全调用）
+     * @return 本次调用是否首次从运行态切换到停止态
      */
-    void stop() {
+    bool request_stop() noexcept {
         bool should_stop = false;
         {
             FdSpinGuard lock(m_fd_lock);
@@ -385,12 +388,28 @@ public:
             }
         }
         if (should_stop) {
-            RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
-            while (m_active_tasks.load(std::memory_order_acquire) > 0 &&
-                   std::chrono::steady_clock::now() < deadline) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            m_active_tasks.notify_all();
+        }
+        return should_stop;
+    }
+
+    /**
+     * @brief 停止服务器
+     * @return 无返回值
+     */
+    void stop() {
+        const bool should_stop = request_stop();
+        if (is_on_server_runtime_thread()) {
+            if (should_stop) {
+                RPC_LOG_INFO("[server] [stop-inline]", "port={}", m_config.port);
             }
+            return;
+        }
+        if (should_stop) {
+            RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
+        }
+        if (!m_running.load(std::memory_order_acquire)) {
+            drain_active_tasks();
             m_runtime.stop();
         }
     }
@@ -740,11 +759,61 @@ private:
      */
     struct ActiveTaskGuard {
         std::atomic<size_t>& counter;
-        ~ActiveTaskGuard() { counter.fetch_sub(1, std::memory_order_acq_rel); }
+        ActiveTaskGuard(std::atomic<size_t>& c, bool pre_counted) noexcept
+            : counter(c)
+        {
+            if (!pre_counted) {
+                counter.fetch_add(1, std::memory_order_acq_rel);
+            }
+        }
+        ~ActiveTaskGuard() {
+            if (counter.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                counter.notify_all();
+            }
+        }
     };
 
-    Task<void> accept_loop(AsyncTcpSocket listener, Scheduler* pinned_scheduler) {
-        ActiveTaskGuard task_guard{m_active_tasks};
+    bool is_on_server_runtime_thread() noexcept {
+        if (galay::kernel::detail::current_runtime() == &m_runtime) {
+            return true;
+        }
+        auto* cur = galay::kernel::detail::current_scheduler();
+        if (cur == nullptr) {
+            return false;
+        }
+        const size_t io_count = m_runtime.get_io_scheduler_count();
+        for (size_t i = 0; i < io_count; ++i) {
+            if (m_runtime.get_io_scheduler(i) == cur) {
+                return true;
+            }
+        }
+        const size_t parallel_count = m_runtime.get_parallel_scheduler_count();
+        for (size_t i = 0; i < parallel_count; ++i) {
+            if (m_runtime.get_parallel_scheduler(i) == cur) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release_active_task() noexcept {
+        if (m_active_tasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_active_tasks.notify_all();
+        }
+    }
+
+    void drain_active_tasks() noexcept {
+        size_t active = m_active_tasks.load(std::memory_order_acquire);
+        while (active > 0) {
+            m_active_tasks.wait(active, std::memory_order_acquire);
+            active = m_active_tasks.load(std::memory_order_acquire);
+        }
+    }
+
+    Task<void> accept_loop(AsyncTcpSocket listener,
+                           Scheduler* pinned_scheduler,
+                           bool pre_counted = false) {
+        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
         while (m_running.load(std::memory_order_acquire)) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
@@ -774,8 +843,8 @@ private:
                 : m_runtime.get_next_io_scheduler();
             m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
             if (scheduler == nullptr ||
-                !schedule_task(scheduler, handle_connection(accept_result.value(), scheduler))) {
-                m_active_tasks.fetch_sub(1, std::memory_order_acq_rel);
+                !schedule_task(scheduler, handle_connection(accept_result.value(), scheduler, true))) {
+                release_active_task();
                 record_last_error(RpcErrorCode::kInternalError);
                 RPC_LOG_ERROR("[server] [schedule] [fail]", "connection-handler");
                 GHandle accepted = accept_result.value();
@@ -806,6 +875,7 @@ private:
         std::vector<char> body_storage;
         RpcRequest request;
         RpcResponse response;
+        std::optional<RpcContext> ctx;
     };
 
     struct ConnPipelineState {
@@ -841,6 +911,51 @@ private:
 
     void abort_connection_socket(ConnPipelineState& state) noexcept {
         shutdown_raw_fd(state.conn->socket().handle().fd);
+    }
+
+    bool try_flush_write_buf_inline(ConnPipelineState& state) noexcept {
+        if (state.write_in_progress || state.conn_failed || state.write_buf.empty()) {
+            return state.write_buf.empty();
+        }
+        const int fd = state.conn->socket().handle().fd;
+        if (fd < 0) {
+            return false;
+        }
+        size_t sent = 0;
+        const size_t total = state.write_buf.size();
+        while (sent < total) {
+            const ssize_t n = ::send(
+                fd,
+                state.write_buf.data() + sent,
+                total - sent,
+                MSG_DONTWAIT | MSG_NOSIGNAL);
+            if (n > 0) {
+                sent += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                if (sent > 0) {
+                    state.write_buf.erase(
+                        state.write_buf.begin(),
+                        state.write_buf.begin() + static_cast<std::ptrdiff_t>(sent));
+                }
+                return false;
+            }
+            const int send_errno = n == 0 ? 0 : errno;
+            const RpcError send_err = RpcError::from(
+                IOError(kSendFailed, static_cast<uint32_t>(send_errno)),
+                RpcErrorCode::kInternalError);
+            record_last_error(send_err);
+            state.write_buf.clear();
+            state.conn_failed = true;
+            abort_connection_socket(state);
+            return true;
+        }
+        state.write_buf.clear();
+        return true;
     }
 
     Task<void> flush_pipeline_writes(ConnPipelineState* state) {
@@ -891,13 +1006,15 @@ private:
         co_return;
     }
 
-    Task<void> execute_inflight_request(ConnPipelineState* state,
-                                        std::unique_ptr<InFlightSlot> slot,
-                                        RpcMethodHandler* handler) {
-        if (handler != nullptr) {
-            RpcContext ctx(slot->request, slot->response);
-            co_await (*handler)(ctx);
+    Task<void> complete_inflight_request(ConnPipelineState* state,
+                                         std::unique_ptr<InFlightSlot> slot,
+                                         JoinHandle<void> handle) {
+        auto join_res = co_await std::move(handle);
+        if (!join_res.has_value()) {
+            record_last_error(RpcError(RpcErrorCode::kInternalError, join_res.error().message()));
+            slot->response.error_code(RpcErrorCode::kInternalError);
         }
+        slot->ctx.reset();
 
         if (!state->conn_failed) {
             auto appended = slot->response.append_serialized(state->write_buf);
@@ -935,9 +1052,11 @@ private:
             !state->write_in_progress &&
             !state->write_buf.empty() &&
             state->scheduler != nullptr) {
-            if (!schedule_task_immediately(state->scheduler, flush_pipeline_writes(state))) {
-                state->conn_failed = true;
-                abort_connection_socket(*state);
+            if (!try_flush_write_buf_inline(*state) && !state->conn_failed) {
+                if (!schedule_task_immediately(state->scheduler, flush_pipeline_writes(state))) {
+                    state->conn_failed = true;
+                    abort_connection_socket(*state);
+                }
             }
         }
         co_return;
@@ -949,8 +1068,10 @@ private:
      * @param scheduler 连接所属 IO 调度器
      * @return 执行该操作的协程任务，完成后无结果值
      */
-    Task<void> handle_connection(GHandle handle, Scheduler* scheduler = nullptr) {
-        ActiveTaskGuard task_guard{m_active_tasks};
+    Task<void> handle_connection(GHandle handle,
+                                 Scheduler* scheduler = nullptr,
+                                 bool pre_counted = false) {
+        ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
         if (scheduler == nullptr) {
             scheduler = galay::kernel::detail::current_scheduler();
         }
@@ -1182,6 +1303,11 @@ private:
                 }
                 if (!intercept_result.has_value()) {
                     slot->response.error_code(intercept_result.error().code());
+                    if (!intercept_result.error().message().empty()) {
+                        slot->response.payload(
+                            intercept_result.error().message().data(),
+                            intercept_result.error().message().size());
+                    }
                 } else {
                     const uint64_t route_hash = build_route_hash(slot->request.service_name(),
                                                                  slot->request.method_name(),
@@ -1221,21 +1347,54 @@ private:
                         break;
                     }
                 } else {
-                    ++state.in_flight;
-                    if (!schedule_task_immediately(
-                            scheduler, execute_inflight_request(&state, std::move(slot), handler))) {
-                        --state.in_flight;
+                    slot->ctx.emplace(slot->request, slot->response);
+                    Task<void> handler_task = (*handler)(*slot->ctx);
+                    TaskRef raw_ref = galay::kernel::detail::TaskAccess::detach_task(std::move(handler_task));
+                    JoinHandle<void> handle(raw_ref);
+                    if (scheduler == nullptr || !scheduler->schedule_immediately(std::move(raw_ref))) {
+                        slot->ctx.reset();
+                        state.recycle_slot(std::move(slot));
                         record_last_error(
                             RpcError(RpcErrorCode::kInternalError, "Failed to dispatch RPC handler"));
                         state.conn_failed = true;
                         break;
                     }
+                    if (handle.done()) {
+                        // 同步完成的 handler：零附加协程分配，原地序列化响应。
+                        auto join_res = handle.join();
+                        if (!join_res.has_value()) {
+                            record_last_error(
+                                RpcError(RpcErrorCode::kInternalError, join_res.error().message()));
+                            slot->response.error_code(RpcErrorCode::kInternalError);
+                        }
+                        slot->ctx.reset();
+                        auto appended = slot->response.append_serialized(state.write_buf);
+                        state.recycle_slot(std::move(slot));
+                        if (!appended.has_value()) {
+                            record_last_error(appended.error());
+                            state.conn_failed = true;
+                            break;
+                        }
+                    } else {
+                        ++state.in_flight;
+                        if (!schedule_task_immediately(
+                                scheduler,
+                                complete_inflight_request(&state, std::move(slot), std::move(handle)))) {
+                            --state.in_flight;
+                            record_last_error(
+                                RpcError(RpcErrorCode::kInternalError, "Failed to dispatch RPC handler"));
+                            state.conn_failed = true;
+                            break;
+                        }
+                    }
                 }
 
                 if (state.write_buf.size() >= kWriteFlushThreshold && !state.write_in_progress) {
-                    state.reading_batch = false;
-                    co_await flush_pipeline_writes(&state);
-                    state.reading_batch = true;
+                    if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
+                        state.reading_batch = false;
+                        co_await flush_pipeline_writes(&state);
+                        state.reading_batch = true;
+                    }
                     if (state.conn_failed) {
                         break;
                     }
@@ -1244,7 +1403,9 @@ private:
             state.reading_batch = false;
 
             if (!state.write_buf.empty() && !state.write_in_progress && !state.conn_failed) {
-                co_await flush_pipeline_writes(&state);
+                if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
+                    co_await flush_pipeline_writes(&state);
+                }
             }
             if (switch_to_stream || state.conn_failed || !m_running.load(std::memory_order_acquire)) {
                 break;
@@ -1362,7 +1523,6 @@ private:
     }
 
     RpcServerConfig m_config;          ///< 服务器配置
-    Runtime m_runtime;                 ///< 运行时
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
     std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;  ///< 活跃套接字fd表无锁自旋保护
     std::vector<int> m_listener_fds;   ///< 监听套接字fd列表，用于stop()主动唤醒accept
@@ -1370,6 +1530,7 @@ private:
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最后一次错误码（跨调度器无锁原子快照）
     std::atomic<bool> m_running{false}; ///< 运行标志
     std::atomic<size_t> m_active_tasks{0}; ///< 活跃服务端协程数
+    Runtime m_runtime;                 ///< 运行时（最后声明，确保先销毁所有挂起协程再销毁成员）
 };
 
 inline RpcServer RpcServerBuilder::build() const { return RpcServer(m_config); }

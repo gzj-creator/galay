@@ -15,15 +15,19 @@
 #ifndef GALAY_MONGO_ASYNC_CLIENT_H
 #define GALAY_MONGO_ASYNC_CLIENT_H
 
+#include "../../galay-kernel/async/async_mutex.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/async/async_waiter.h"
 #include "../../galay-kernel/common/error.h"
 #include "../../galay-kernel/common/host.hpp"
 #include "../../galay-kernel/core/io_scheduler.hpp"
 #include "../../galay-kernel/core/task.h"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
+#include <coroutine>
 #include <expected>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <string>
@@ -47,6 +51,163 @@ using galay::kernel::Task;
 
 class AsyncMongoClient;
 struct AsyncMongoClientInternals;
+
+namespace detail
+{
+
+struct MongoOffSchedulerCloseState
+{
+    galay::kernel::AsyncWaiter<std::expected<void, IOError>> waiter;
+};
+
+void retire_mongo_socket_safely(IOScheduler* scheduler, AsyncTcpSocket&& socket) noexcept;
+
+bool schedule_mongo_socket_close_with_waiter(
+    IOScheduler* scheduler,
+    AsyncTcpSocket&& socket,
+    std::shared_ptr<MongoOffSchedulerCloseState>& out_state) noexcept;
+
+} // namespace detail
+
+/**
+ * @brief 调度器安全的异步关闭可等待对象
+ * @details 当调用线程并非 m_scheduler 所属线程时，自动将底层 socket 关闭与控制器销毁投递回 m_scheduler。
+ */
+class MongoCloseAwaitable
+{
+public:
+    MongoCloseAwaitable(IOScheduler* scheduler, AsyncTcpSocket&& socket) noexcept
+        : m_scheduler(scheduler)
+        , m_socket(std::move(socket))
+    {
+    }
+
+    MongoCloseAwaitable(const MongoCloseAwaitable&) = delete;
+    MongoCloseAwaitable& operator=(const MongoCloseAwaitable&) = delete;
+
+    MongoCloseAwaitable(MongoCloseAwaitable&& other) noexcept
+        : m_scheduler(std::exchange(other.m_scheduler, nullptr))
+        , m_socket(std::move(other.m_socket))
+        , m_local_close(std::move(other.m_local_close))
+        , m_off_scheduler_state(std::move(other.m_off_scheduler_state))
+        , m_waiter_awaitable(std::move(other.m_waiter_awaitable))
+        , m_result(std::move(other.m_result))
+        , m_initiated(std::exchange(other.m_initiated, true))
+        , m_used_waiter(std::exchange(other.m_used_waiter, false))
+    {
+    }
+
+    MongoCloseAwaitable& operator=(MongoCloseAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            if (!m_initiated) {
+                detail::retire_mongo_socket_safely(m_scheduler, std::move(m_socket));
+            }
+            m_scheduler = std::exchange(other.m_scheduler, nullptr);
+            m_socket = std::move(other.m_socket);
+            m_local_close = std::move(other.m_local_close);
+            m_off_scheduler_state = std::move(other.m_off_scheduler_state);
+            m_waiter_awaitable = std::move(other.m_waiter_awaitable);
+            m_result = std::move(other.m_result);
+            m_initiated = std::exchange(other.m_initiated, true);
+            m_used_waiter = std::exchange(other.m_used_waiter, false);
+        }
+        return *this;
+    }
+
+    ~MongoCloseAwaitable() noexcept
+    {
+        if (!m_initiated) {
+            detail::retire_mongo_socket_safely(m_scheduler, std::move(m_socket));
+        }
+    }
+
+    bool await_ready() noexcept
+    {
+        if (m_socket.get_controller() == nullptr || m_socket.handle() == GHandle::invalid()) {
+            m_initiated = true;
+            m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
+            return true;
+        }
+        return false;
+    }
+
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
+    {
+        m_initiated = true;
+        galay::kernel::Scheduler* belong = handle.promise().task_ref_view().belong_scheduler();
+        const bool on_target_io_scheduler =
+            (m_scheduler != nullptr &&
+             belong == m_scheduler &&
+             galay::kernel::detail::current_scheduler() == m_scheduler) ||
+            (m_scheduler == nullptr &&
+             belong != nullptr &&
+             belong->type() == galay::kernel::kIOScheduler &&
+             galay::kernel::detail::current_scheduler() == belong);
+
+        if (on_target_io_scheduler) {
+            m_local_close.emplace(m_socket.close());
+            if (!m_local_close->await_suspend(handle)) {
+                m_result = m_local_close->await_resume();
+                m_local_close.reset();
+                return false;
+            }
+            return true;
+        }
+
+        if (m_scheduler != nullptr) {
+            if (detail::schedule_mongo_socket_close_with_waiter(
+                    m_scheduler, std::move(m_socket), m_off_scheduler_state)) {
+                m_used_waiter = true;
+                m_waiter_awaitable.emplace(m_off_scheduler_state->waiter.wait());
+                if (m_waiter_awaitable->await_ready()) {
+                    return false;
+                }
+                return m_waiter_awaitable->await_suspend(handle);
+            }
+            // m_scheduler 已停止且无运行中的事件循环线程，安全完成本地兜底关闭。
+            m_result = {};
+            return false;
+        }
+
+        m_local_close.emplace(m_socket.close());
+        if (!m_local_close->await_suspend(handle)) {
+            m_result = m_local_close->await_resume();
+            m_local_close.reset();
+            return false;
+        }
+        return true;
+    }
+
+    std::expected<void, IOError> await_resume() noexcept
+    {
+        if (m_used_waiter && m_waiter_awaitable.has_value()) {
+            auto waited = m_waiter_awaitable->await_resume();
+            m_waiter_awaitable.reset();
+            if (!waited.has_value()) {
+                return std::unexpected(waited.error());
+            }
+            return std::move(*waited);
+        }
+        if (m_local_close.has_value()) {
+            auto res = m_local_close->await_resume();
+            m_local_close.reset();
+            return res;
+        }
+        return std::move(m_result);
+    }
+
+private:
+    IOScheduler* m_scheduler = nullptr;
+    AsyncTcpSocket m_socket;
+    std::optional<galay::kernel::CloseAwaitable> m_local_close;
+    std::shared_ptr<detail::MongoOffSchedulerCloseState> m_off_scheduler_state;
+    std::optional<galay::kernel::AsyncWaiterAwaitable<std::expected<void, IOError>>> m_waiter_awaitable;
+    std::expected<void, IOError> m_result{};
+    bool m_initiated = false;
+    bool m_used_waiter = false;
+};
 
 /**
  * @brief 异步 MongoDB 客户端的建造者
@@ -189,6 +350,7 @@ private:
 
 using MongoConnectAwaitable = Task<std::expected<bool, MongoError>>;                                    ///< 连接操作的协程返回类型
 using MongoCommandAwaitable = Task<std::expected<MongoReply, MongoError>>;                              ///< 单命令操作的协程返回类型
+using MongoVoidCommandAwaitable = Task<std::expected<void, MongoError>>;                                ///< 无返回值命令操作的协程返回类型
 using MongoPipelineAwaitable = Task<std::expected<std::vector<MongoPipelineResponse>, MongoError>>;    ///< pipeline 批量命令的协程返回类型
 
 /**
@@ -244,7 +406,7 @@ public:
      */
     AsyncMongoClient& operator=(const AsyncMongoClient&) = delete;
 
-    ~AsyncMongoClient() = default;                                   ///< 析构函数
+    ~AsyncMongoClient() noexcept;                                    ///< 析构函数（跨线程安全投递关闭）
 
     /**
      * @brief 使用完整配置连接到 MongoDB（含认证）
@@ -271,6 +433,21 @@ public:
      * @return 响应文档或错误
      */
     MongoCommandAwaitable command(std::string database, MongoDocument command);
+
+    /**
+     * @brief 发送带 moreToCome 标志的单向异步命令（无服务端响应）
+     * @param database 目标数据库
+     * @param command 命令文档
+     * @return 成功返回 void，失败返回 MongoError
+     */
+    MongoVoidCommandAwaitable send_more_to_come(std::string database, MongoDocument command);
+
+    /**
+     * @brief 读取服务端流式后续响应（用于处理前序响应带 moreToCome 的场景）
+     * @param check_ok 是否校验响应 ok 字段
+     * @return 响应文档或错误
+     */
+    MongoCommandAwaitable recv_reply(bool check_ok = true);
 
     /**
      * @brief 发送 ping 命令检测连接是否存活
@@ -415,16 +592,37 @@ public:
                                     std::span<const MongoDocument> commands);
 
     /**
-     * @brief 异步关闭连接
+     * @brief 异步关闭连接（若当前不在 m_scheduler 上，自动投递到 m_scheduler 关闭）
      * @return 关闭操作的 awaitable 对象
      */
-    auto close()
+    MongoCloseAwaitable close() noexcept
     {
         m_is_closed = true;
+        m_socket_used = true;
+        m_last_server_request_id = 0;
         m_ring_buffer.clear();
         m_decode_scratch.clear();
-        return m_socket.close();
+        return MongoCloseAwaitable(m_scheduler, std::move(m_socket));
     }
+
+    /**
+     * @brief 非协程上下文安全退役底层连接（自动投递回 m_scheduler）
+     */
+    void close_detached() noexcept
+    {
+        m_is_closed = true;
+        m_socket_used = true;
+        m_last_server_request_id = 0;
+        m_ring_buffer.clear();
+        m_decode_scratch.clear();
+        detail::retire_mongo_socket_safely(m_scheduler, std::move(m_socket));
+    }
+
+    /**
+     * @brief 获取绑定的 IO 调度器指针
+     * @return IOScheduler* 指针
+     */
+    [[nodiscard]] IOScheduler* scheduler() const noexcept { return m_scheduler; }
 
     /**
      * @brief 判断连接是否已关闭
@@ -463,6 +661,8 @@ private:
      */
     int32_t reserve_request_id_block(size_t count);
 
+    IOScheduler* m_scheduler = nullptr;                              ///< 绑定的 I/O 调度器
+    std::shared_ptr<galay::kernel::AsyncMutex> m_op_mutex;           ///< 保护并发命令/pipeline 的异步互斥锁
     AsyncMongoConfig m_config = AsyncMongoConfig::no_timeout();       ///< 异步客户端配置
     AsyncTcpSocket m_socket;                                              ///< 底层 TCP socket
     galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;                        ///< 接收环形缓冲区
@@ -471,6 +671,7 @@ private:
     std::string m_ping_encoded_template;                             ///< 预编码的 ping 命令模板
     size_t m_pipeline_reserve_per_command = 96;                      ///< pipeline 每条命令预留编码字节数
     int32_t m_next_request_id = 1;                                   ///< 下一个可分配的请求 ID
+    int32_t m_last_server_request_id = 0;                            ///< 最近收到的服务端消息 requestId
     galay::kernel::IPType m_socket_ip_type = galay::kernel::IPType::IPV4; ///< 当前 socket 地址族
     bool m_socket_used = false;                                      ///< 当前 socket 是否已使用过
     bool m_is_closed = true;                                         ///< 连接是否已关闭

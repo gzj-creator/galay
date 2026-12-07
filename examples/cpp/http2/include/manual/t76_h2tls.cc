@@ -30,15 +30,20 @@ int main() {
     Http2ConnImpl<MockSslSocket> conn(MockSslSocket{});
     Http2StreamManagerImpl<MockSslSocket> manager(conn);
 
-    const auto hot_wait = manager.ssl_io_owner_poll_interval(true);
-    const auto idle_wait = manager.ssl_io_owner_poll_interval(false);
-
-    if (!(hot_wait < idle_wait)) {
-        std::cerr << "[T76] hot wait poll interval should be shorter than idle poll interval\n";
+    auto wake_timer = galay::kernel::TimeoutTimer::create(std::chrono::hours(24));
+    manager.m_ssl_wake_gate->arm(wake_timer);
+    if (wake_timer->timeouted()) {
+        std::cerr << "[T76] armed wake timer must not fire before enqueue\n";
         return 1;
     }
 
-    std::cout << "T76-H2TlsActivePollInterval PASS\n";
+    manager.m_ssl_wake_gate->trigger();
+    if (!wake_timer->timeouted()) {
+        std::cerr << "[T76] event-driven SslLoopWakeGate must trigger immediately without polling\n";
+        return 1;
+    }
+
+    std::cout << "T76-H2TlsEventDrivenWake PASS\n";
     return 0;
 #endif
 }

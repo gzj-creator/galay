@@ -158,7 +158,8 @@ inline bool detail::VectorIOContext<Event>::handle_complete(GHandle handle) {
 }
 
 inline bool ConnectIOContext::handle_complete(GHandle handle) {
-    return detail::store_handle_complete_result(io::handle_connect(handle, m_host), m_result);
+    return detail::store_handle_complete_result(
+        io::handle_connect(handle, m_host, m_connect_initiated), m_result);
 }
 
 inline bool RecvFromIOContext::handle_complete(GHandle handle) {

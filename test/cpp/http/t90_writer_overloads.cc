@@ -54,14 +54,31 @@ int main()
     request.set_body_str(std::string(kRequestBody));
 
     (void) writer.send_request(std::move(request));
-    const iovec* request_iovecs = writer.get_iovecs_data();
-    if (writer.get_iovecs_count() != 2 || request_iovecs == nullptr ||
+    const iovec* coalesced_iovecs = writer.get_iovecs_data();
+    if (writer.get_iovecs_count() != 1 || coalesced_iovecs == nullptr ||
+        coalesced_iovecs[0].iov_len < kRequestBody.size() ||
+        std::string_view(static_cast<const char*>(coalesced_iovecs[0].iov_base) +
+                             (coalesced_iovecs[0].iov_len - kRequestBody.size()),
+                         kRequestBody.size()) != kRequestBody) {
+        std::cerr << "[T90] small rvalue request should coalesce into 1 iovec by default\n";
+        return 1;
+    }
+    writer.update_remaining_writev(writer.get_remaining_bytes());
+
+    HttpWriterSetting uncoalesced_setting;
+    uncoalesced_setting.set_writev_coalesce_threshold(0);
+    TcpHttpWriter writev_writer(uncoalesced_setting, socket);
+    HttpRequest uncoalesced_request;
+    uncoalesced_request.set_body_str(std::string(kRequestBody));
+    (void) writev_writer.send_request(std::move(uncoalesced_request));
+    const iovec* request_iovecs = writev_writer.get_iovecs_data();
+    if (writev_writer.get_iovecs_count() != 2 || request_iovecs == nullptr ||
         std::string_view(static_cast<const char*>(request_iovecs[1].iov_base),
                          request_iovecs[1].iov_len) != kRequestBody) {
         std::cerr << "[T90] rvalue request body was not transferred to writer storage\n";
         return 1;
     }
-    writer.update_remaining_writev(writer.get_remaining_bytes());
+    writev_writer.update_remaining_writev(writev_writer.get_remaining_bytes());
 
     HttpResponseHeader response_header;
     const std::string expected_response_header = response_header.to_string();

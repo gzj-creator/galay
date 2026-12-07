@@ -15,9 +15,13 @@ add_library(galay-dpdk
 add_library(galay::dpdk ALIAS galay-dpdk)
 target_compile_features(galay-dpdk PUBLIC cxx_std_23)
 target_compile_options(galay-dpdk PRIVATE -Wall -Wextra)
-target_link_libraries(galay-dpdk PUBLIC
+set(_galay_dpdk_links
     galay::utils galay::net galay::tcp galay::udp galay::arp PkgConfig::GALAY_LIBDPDK
 )
+if(TARGET galay-kernel)
+    list(APPEND _galay_dpdk_links galay::kernel)
+endif()
+target_link_libraries(galay-dpdk PUBLIC ${_galay_dpdk_links})
 target_include_directories(galay-dpdk PUBLIC
     $<BUILD_INTERFACE:${CMAKE_BINARY_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
@@ -26,7 +30,7 @@ set_target_properties(galay-dpdk PROPERTIES EXPORT_NAME dpdk)
 
 galay_configure_cpp23_module(galay-dpdk GALAY_DPDK_CPP23_MODULES_EFFECTIVE
     FILES ${CMAKE_CURRENT_SOURCE_DIR}/module/galay_dpdk.cppm
-    LINK_LIBRARIES galay::utils galay::net galay::tcp galay::udp galay::arp PkgConfig::GALAY_LIBDPDK
+    LINK_LIBRARIES ${_galay_dpdk_links}
 )
 set(GALAY_DPDK_CPP23_MODULES_EFFECTIVE "${GALAY_DPDK_CPP23_MODULES_EFFECTIVE}" PARENT_SCOPE)
 

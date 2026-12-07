@@ -80,7 +80,9 @@ namespace galay::http
     std::string HttpRequest::to_string()
     {
         if(!m_header.is_chunked()) {
-            m_header.header_pairs().add_header_pair_if_not_exist("Content-Length", std::to_string(m_body.size()));
+            const HttpErrorCode cl_err =
+                m_header.header_pairs().add_header_pair_if_not_exist("Content-Length", std::to_string(m_body.size()));
+            (void)cl_err; // kHeaderPairExist is expected when caller already set Content-Length
         }
 
         std::string header_str = m_header.to_string();
@@ -123,6 +125,11 @@ namespace galay::http
             header_bytes = header_consumed;
             newly_consumed = header_consumed;
             m_headerParsed = true;
+            if (m_header.version() == HttpVersion::HttpVersion_1_1 &&
+                !m_header.has_host_header() &&
+                detail::get_header_value_ptr_loose(m_header.header_pairs(), "host") == nullptr) {
+                return {kBadRequest, -1};
+            }
             const auto* transfer_encoding =
                 detail::get_header_value_ptr_loose(m_header.header_pairs(), "transfer-encoding");
             const auto* content_length =
@@ -190,7 +197,11 @@ namespace galay::http
 
             if (chunk_result.value().first) {
                 detail::remove_header_pair_loose(m_header.header_pairs(), "transfer-encoding");
-                m_header.header_pairs().add_header_pair("content-length", std::to_string(m_body.size()));
+                const HttpErrorCode cl_err =
+                    m_header.header_pairs().set_header_pair("content-length", std::to_string(m_body.size()));
+                if (cl_err != kNoError) {
+                    return {cl_err, -1};
+                }
                 m_contentLength = m_body.size();
                 m_bodyParsed = m_contentLength;
             }
@@ -270,6 +281,7 @@ namespace galay::http
         m_header.version() = view.version();
         const std::string_view path = view.path();
         m_header.uri().assign(path.data(), path.size());
+        m_header.set_raw_target(std::string(view.raw_target()));
         if (!view.raw_query().empty()) {
             for (const auto& [k, v] : view.query()) {
                 (void)m_header.args().emplace(k, v);
@@ -282,17 +294,7 @@ namespace galay::http
             if (view.is_chunked() && fast_detail::equals_lower_literal(k, "transfer-encoding")) {
                 continue;
             }
-            if (const auto* existing = pairs.get_value_ptr(k); existing != nullptr &&
-                fast_detail::match_common_header_icase(k) == CommonHeaderIndex::NotCommon) {
-                std::string merged;
-                merged.reserve(existing->size() + 2 + v.size());
-                merged.append(*existing);
-                merged.append(", ", 2);
-                merged.append(v.data(), v.size());
-                (void)pairs.add_header_pair(k, merged);
-            } else {
-                (void)pairs.add_header_pair(k, v);
-            }
+            (void)pairs.merge_wire_header_pair(k, v); // merge_wire_header_pair always returns kNoError
         }
         const std::string_view body_sv = view.body();
         if (!body_sv.empty()) {
@@ -302,7 +304,7 @@ namespace galay::http
             char len_buf[32];
             const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), m_body.size());
             if (ec == std::errc{}) {
-                (void)pairs.add_header_pair("content-length",
+                (void)pairs.set_header_pair("content-length",
                                             std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
             }
         }

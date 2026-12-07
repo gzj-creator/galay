@@ -1,6 +1,5 @@
 #include "stdio_server.h"
 
-#include <limits>
 #include <string>
 
 namespace galay::mcp::v2 {
@@ -33,21 +32,74 @@ std::expected<json::Json, McpError> request_arguments(const json::Json& object)
     return std::move(value->arguments);
 }
 
-std::string complete_result_from_fields(std::string_view fields) {
-    auto value = json::merge_objects(fields, {{"resultType", {"\"complete\""}}});
-    if (!value) return {};
+std::expected<std::string, McpError> complete_result_from_fields(std::string_view fields) {
+    auto value = json::merge_objects(fields, {{"resultType", json::RawValue{"\"complete\""}}});
+    if (!value) return std::unexpected(McpError::internal_error(value.error()));
     return std::move(*value);
+}
+
+std::string infallible_stdio_error_envelope(const std::optional<RequestId>& id)
+{
+    if (id.has_value()) {
+        if (const auto* num = std::get_if<std::int64_t>(&*id)) {
+            return "{\"jsonrpc\":\"2.0\",\"id\":" + std::to_string(*num) +
+                   ",\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}";
+        }
+        if (const auto* str = std::get_if<std::string>(&*id)) {
+            auto serialized_id = json::serialize(*str);
+            if (serialized_id) {
+                return "{\"jsonrpc\":\"2.0\",\"id\":" + *serialized_id +
+                       ",\"error\":{\"code\":-32603,\"message\":\"Internal error\"}}";
+            }
+        }
+    }
+    return R"({"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}})";
 }
 
 } // namespace
 
-McpStdioServer::McpStdioServer() = default;
+McpStdioServer::McpStdioServer()
+{
+    rebuild_cached_payloads();
+}
+
 McpStdioServer::~McpStdioServer() { stop(); }
+
+void McpStdioServer::rebuild_cached_payloads()
+{
+    DiscoverResult discover{};
+    discover.serverInfo = Implementation{.name = m_serverName, .version = m_serverVersion};
+    discover.capabilities.tools = !m_tools.empty();
+    discover.capabilities.resources = !m_resources.empty();
+    discover.capabilities.prompts = !m_prompts.empty();
+    m_cachedDiscoverJson = discover.encode();
+
+    auto build_list_cache = [](std::string_view field_name,
+                               const auto& entries) -> std::expected<std::string, McpError> {
+        ListResult list{};
+        list.field = std::string(field_name);
+        list.items.reserve(entries.size());
+        list.ttlMs = 0;
+        list.cacheScope = CacheScope::Private;
+        for (const auto& [unused, entry] : entries) {
+            if (!entry.encoded_json) {
+                return std::unexpected(entry.encoded_json.error());
+            }
+            list.items.push_back(*entry.encoded_json);
+        }
+        return list.encode();
+    };
+
+    m_cachedToolsListJson = build_list_cache("tools", m_tools);
+    m_cachedResourcesListJson = build_list_cache("resources", m_resources);
+    m_cachedPromptsListJson = build_list_cache("prompts", m_prompts);
+}
 
 void McpStdioServer::set_server_info(std::string name, std::string version)
 {
     m_serverName = std::move(name);
     m_serverVersion = std::move(version);
+    rebuild_cached_payloads();
 }
 
 void McpStdioServer::set_production_policy(McpProductionPolicy policy)
@@ -66,12 +118,16 @@ void McpStdioServer::add_tool(std::string name,
                              std::string inputSchema,
                              ToolHandler handler)
 {
-    ToolEntry entry;
-    entry.tool.name = std::move(name);
-    entry.tool.description = std::move(description);
-    entry.tool.inputSchema = std::move(inputSchema);
-    entry.handler = std::move(handler);
-    m_tools.insert_or_assign(entry.tool.name, std::move(entry));
+    Tool tool_def{};
+    tool_def.name = std::move(name);
+    tool_def.description = std::move(description);
+    tool_def.inputSchema = std::move(inputSchema);
+    auto encoded = tool_def.encode();
+    std::string key = tool_def.name;
+    m_tools.insert_or_assign(
+        std::move(key),
+        ToolEntry{std::move(tool_def), std::move(encoded), std::move(handler)});
+    rebuild_cached_payloads();
 }
 
 void McpStdioServer::add_resource(std::string uri,
@@ -80,13 +136,17 @@ void McpStdioServer::add_resource(std::string uri,
                                  std::string mimeType,
                                  ResourceReader reader)
 {
-    ResourceEntry entry;
-    entry.resource.uri = std::move(uri);
-    entry.resource.name = std::move(name);
-    entry.resource.description = std::move(description);
-    entry.resource.mimeType = std::move(mimeType);
-    entry.reader = std::move(reader);
-    m_resources.insert_or_assign(entry.resource.uri, std::move(entry));
+    Resource res_def{};
+    res_def.uri = std::move(uri);
+    res_def.name = std::move(name);
+    res_def.description = std::move(description);
+    res_def.mimeType = std::move(mimeType);
+    auto encoded = res_def.encode();
+    std::string key = res_def.uri;
+    m_resources.insert_or_assign(
+        std::move(key),
+        ResourceEntry{std::move(res_def), std::move(encoded), std::move(reader)});
+    rebuild_cached_payloads();
 }
 
 void McpStdioServer::add_prompt(std::string name,
@@ -94,12 +154,16 @@ void McpStdioServer::add_prompt(std::string name,
                                std::vector<PromptArgument> arguments,
                                PromptGetter getter)
 {
-    PromptEntry entry;
-    entry.prompt.name = std::move(name);
-    entry.prompt.description = std::move(description);
-    entry.prompt.arguments = std::move(arguments);
-    entry.getter = std::move(getter);
-    m_prompts.insert_or_assign(entry.prompt.name, std::move(entry));
+    Prompt prompt_def{};
+    prompt_def.name = std::move(name);
+    prompt_def.description = std::move(description);
+    prompt_def.arguments = std::move(arguments);
+    auto encoded = prompt_def.encode();
+    std::string key = prompt_def.name;
+    m_prompts.insert_or_assign(
+        std::move(key),
+        PromptEntry{std::move(prompt_def), std::move(encoded), std::move(getter)});
+    rebuild_cached_payloads();
 }
 
 std::expected<std::string, McpError> McpStdioServer::read_message()
@@ -107,17 +171,7 @@ std::expected<std::string, McpError> McpStdioServer::read_message()
     if (m_input == nullptr) {
         return std::unexpected(McpError::invalid_params("stdio input stream is null"));
     }
-    std::string line;
-    if (!std::getline(*m_input, line)) {
-        if (m_input->eof()) {
-            return std::unexpected(McpError::connection_closed("stdio input reached EOF"));
-        }
-        return std::unexpected(McpError::read_error("failed to read stdio message"));
-    }
-    if (line.size() > m_policy.transport.max_stdio_line_bytes) {
-        return std::unexpected(McpError::payload_too_large("stdio message exceeds configured limit"));
-    }
-    return line;
+    return read_bounded_stdio_line(*m_input, m_policy.transport.max_stdio_line_bytes);
 }
 
 std::expected<void, McpError> McpStdioServer::write_message(std::string_view message)
@@ -135,18 +189,21 @@ std::expected<void, McpError> McpStdioServer::write_message(std::string_view mes
     return {};
 }
 
-std::string McpStdioServer::make_list(std::string_view field,
-                                    const std::vector<std::string>& items) const
+std::string McpStdioServer::result_or_error(
+    const RequestId& id,
+    const std::expected<std::string, McpError>& payload) const
 {
-    ListResult result;
-    result.field = std::string(field);
-    result.items = items;
-    result.ttlMs = 0;
-    result.cacheScope = CacheScope::Private;
-    return result.encode();
+    if (!payload) {
+        return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", payload.error().details());
+    }
+    auto encoded = make_result_response(id, *payload);
+    if (!encoded) {
+        return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", encoded.error().details());
+    }
+    return std::move(*encoded);
 }
 
-std::string McpStdioServer::normalize_prompt_result(std::string_view resultJson) const
+std::expected<std::string, McpError> McpStdioServer::normalize_prompt_result(std::string_view resultJson) const
 {
     auto parsed = parse_result(resultJson);
     if (parsed) {
@@ -155,7 +212,7 @@ std::string McpStdioServer::normalize_prompt_result(std::string_view resultJson)
     return complete_result_from_fields(resultJson);
 }
 
-std::string McpStdioServer::error(const RequestId& id,
+std::string McpStdioServer::error(const std::optional<RequestId>& id,
                                  const McpError& errorValue) const
 {
     return error(id,
@@ -166,20 +223,28 @@ std::string McpStdioServer::error(const RequestId& id,
                      : std::optional<std::string_view>(errorValue.details()));
 }
 
-std::string McpStdioServer::error(const RequestId& id,
+std::string McpStdioServer::error(const std::optional<RequestId>& id,
                                  int code,
                                  std::string_view message,
                                  std::optional<std::string_view> data) const
 {
-    return make_error_response(id, code, message, data);
+    auto encoded = make_error_response(id, code, message, data);
+    if (!encoded) {
+        return infallible_stdio_error_envelope(id);
+    }
+    return std::move(*encoded);
 }
 
 std::string McpStdioServer::dispatch(const ParsedRequest& request)
 {
     const RequestId& id = request.request.id;
     if (request.request.meta.protocolVersion != MCP_VERSION) {
-        return make_unsupported_protocol_version_response(
+        auto unsupported = make_unsupported_protocol_version_response(
             id, request.request.meta.protocolVersion, {MCP_VERSION});
+        if (!unsupported) {
+            return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error");
+        }
+        return std::move(*unsupported);
     }
 
     auto object = params_object(request.request.params);
@@ -189,49 +254,33 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
     const json::Json params = object.value();
 
     if (request.request.method == Methods::SERVER_DISCOVER) {
-        DiscoverResult result;
-        result.serverInfo = Implementation{.name = m_serverName, .version = m_serverVersion};
-        result.capabilities.tools = !m_tools.empty();
-        result.capabilities.resources = !m_resources.empty();
-        result.capabilities.prompts = !m_prompts.empty();
-        return make_result_response(id, result.encode());
+        return result_or_error(id, m_cachedDiscoverJson);
     }
 
-    if (request.request.method == Methods::TOOLS_LIST ||
-        request.request.method == Methods::RESOURCES_LIST ||
-        request.request.method == Methods::PROMPTS_LIST) {
-        std::vector<std::string> items;
-        std::string field;
-        if (request.request.method == Methods::TOOLS_LIST) {
-            field = "tools";
-            items.reserve(m_tools.size());
-            for (const auto& [unused, entry] : m_tools) { items.push_back(entry.tool.encode()); }
-        } else if (request.request.method == Methods::RESOURCES_LIST) {
-            field = "resources";
-            items.reserve(m_resources.size());
-            for (const auto& [unused, entry] : m_resources) { items.push_back(entry.resource.encode()); }
-        } else {
-            field = "prompts";
-            items.reserve(m_prompts.size());
-            for (const auto& [unused, entry] : m_prompts) { items.push_back(entry.prompt.encode()); }
-        }
-        return make_result_response(id, make_list(field, items));
+    if (request.request.method == Methods::TOOLS_LIST) {
+        return result_or_error(id, m_cachedToolsListJson);
+    }
+    if (request.request.method == Methods::RESOURCES_LIST) {
+        return result_or_error(id, m_cachedResourcesListJson);
+    }
+    if (request.request.method == Methods::PROMPTS_LIST) {
+        return result_or_error(id, m_cachedPromptsListJson);
     }
 
     if (request.request.method == Methods::TOOLS_CALL) {
         auto name = required_string(params, "name");
         if (!name) { return error(id, name.error()); }
-        json::Json arguments;
         auto argumentsResult = request_arguments(params);
         if (!argumentsResult) { return error(id, argumentsResult.error()); }
-        arguments = argumentsResult.value();
         const auto it = m_tools.find(name.value());
         if (it == m_tools.end()) {
             return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
         }
-        auto value = it->second.handler(arguments);
+        auto value = it->second.handler(*argumentsResult);
         if (!value) { return error(id, value.error()); }
-        return make_result_response(id, ToolCallResult::text(value.value()).encode());
+        auto call_result = ToolCallResult::text(std::move(*value));
+        if (!call_result) { return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", call_result.error().details()); }
+        return result_or_error(id, call_result->encode());
     }
 
     if (request.request.method == Methods::RESOURCES_READ) {
@@ -243,29 +292,25 @@ std::string McpStdioServer::dispatch(const ParsedRequest& request)
         }
         auto value = it->second.reader(uri.value());
         if (!value) { return error(id, value.error()); }
-        return make_result_response(
-            id, ReadResourceResult::text(uri.value(), value.value(), it->second.resource.mimeType).encode());
+        auto read_result = ReadResourceResult::text(uri.value(), std::move(*value), it->second.resource.mimeType);
+        if (!read_result) { return error(id, ErrorCodes::INTERNAL_ERROR, "Internal error", read_result.error().details()); }
+        return result_or_error(id, read_result->encode());
     }
 
     if (request.request.method == Methods::PROMPTS_GET) {
         auto name = required_string(params, "name");
         if (!name) { return error(id, name.error()); }
-        json::Json arguments;
         auto argumentsResult = request_arguments(params);
         if (!argumentsResult) { return error(id, argumentsResult.error()); }
-        arguments = argumentsResult.value();
         const auto it = m_prompts.find(name.value());
         if (it == m_prompts.end()) {
             return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", name.value());
         }
-        auto value = it->second.getter(name.value(), arguments);
+        auto value = it->second.getter(name.value(), *argumentsResult);
         if (!value) { return error(id, value.error()); }
-        return make_result_response(id, normalize_prompt_result(value.value()));
+        return result_or_error(id, normalize_prompt_result(*value));
     }
 
-    if (request.request.method == Methods::SUBSCRIPTIONS_LISTEN) {
-        return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", request.request.method);
-    }
     return error(id, ErrorCodes::METHOD_NOT_FOUND, "Method not found", request.request.method);
 }
 
@@ -275,25 +320,44 @@ void McpStdioServer::run()
     while (m_running) {
         auto message = read_message();
         if (!message) {
-            if (message.error().code() == McpErrorCode::kConnectionClosed) { break; }
-            (void)write_message(make_error_response(std::nullopt,
-                                                 message.error().to_json_rpc_error_code(),
-                                                 message.error().message()));
+            const auto code = message.error().code();
+            if (code == McpErrorCode::kConnectionClosed ||
+                code == McpErrorCode::kReadError ||
+                code == McpErrorCode::kInvalidParams ||
+                m_input == nullptr ||
+                m_input->bad()) {
+                break;
+            }
+            const auto err_wire = error(std::nullopt, message.error());
+            if (!write_message(err_wire)) {
+                break;
+            }
+            if (m_input->eof() || !*m_input) {
+                break;
+            }
             continue;
         }
-        // v2 cancellation is a stdio-only notification and has no response.
-        auto notification = json::deserialize<EnvelopeFields>(message.value());
-        if (notification && notification->method == Methods::CANCELLED && !notification->id) continue;
-        auto request = parse_request(message.value());
-        if (!request) {
-            (void)write_message(make_error_response(std::nullopt,
-                                                 request.error().to_json_rpc_error_code(),
-                                                 request.error().message(),
-                                                 request.error().details()));
+        auto inbound = parse_inbound_message(message.value());
+        if (!inbound) {
+            const auto err_wire = error(inbound.error().id, inbound.error().error);
+            if (!write_message(err_wire)) {
+                break;
+            }
             continue;
         }
-        auto response = dispatch(request.value());
-        (void)write_message(response);
+        if (inbound->kind == InboundKind::Notification) {
+            continue;
+        }
+        auto response = dispatch(inbound->request);
+        if (response.size() > m_policy.transport.max_response_bytes) {
+            response = error(
+                inbound->request.request.id,
+                ErrorCodes::INVALID_REQUEST,
+                "Payload too large");
+        }
+        if (!write_message(response)) {
+            break;
+        }
     }
     m_running = false;
 }

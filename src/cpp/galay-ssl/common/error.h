@@ -64,11 +64,7 @@ public:
      * @param ssl_error OpenSSL 错误码（可选）
      */
     explicit SslError(SslErrorCode code, unsigned long ssl_error = 0)
-        : m_ssl_error(ssl_error), m_code(code) {
-        if (ssl_error == 0) {
-            m_ssl_error = ERR_peek_last_error();
-        }
-    }
+        : m_ssl_error(ssl_error), m_code(code) {}
 
     /**
      * @brief 从当前 OpenSSL 错误队列创建错误对象
@@ -76,7 +72,9 @@ public:
      * @return SslError 对象
      */
     static SslError from_open_ssl(SslErrorCode code) {
-        return SslError(code, ERR_get_error());
+        const unsigned long err = ERR_get_error();
+        ERR_clear_error();
+        return SslError(code, err);
     }
 
     /**

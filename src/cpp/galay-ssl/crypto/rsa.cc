@@ -13,6 +13,7 @@ namespace {
 std::string get_open_ssl_error()
 {
     const unsigned long error = ERR_get_error();
+    ERR_clear_error();
     if (error == 0) {
         return "unknown OpenSSL error";
     }
@@ -30,6 +31,7 @@ std::expected<std::string, std::string> rsa_oaep_encrypt_with_pem_public_key_and
         return std::unexpected("empty RSA public key");
     }
 
+    ERR_clear_error();
     BIO* bio = BIO_new_mem_buf(pem_public_key.data(), static_cast<int>(pem_public_key.size()));
     if (!bio) {
         return std::unexpected("BIO_new_mem_buf failed: " + get_open_ssl_error());

@@ -19,6 +19,7 @@ inline constexpr uint32_t kSslRequestCode = 80877103;
 inline constexpr size_t kMessageHeaderSize = 5;
 inline constexpr size_t kLengthFieldSize = 4;
 inline constexpr size_t kMaxStartupPacketLength = 10000;
+inline constexpr size_t kDefaultMaxPacketSize = 64ULL * 1024ULL * 1024ULL;
 
 inline constexpr char kMsgPassword = 'p';
 inline constexpr char kMsgQuery = 'Q';
@@ -40,6 +41,7 @@ inline constexpr char kMsgCommandComplete = 'C';
 inline constexpr char kMsgEmptyQueryResponse = 'I';
 inline constexpr char kMsgErrorResponse = 'E';
 inline constexpr char kMsgNoticeResponse = 'N';
+inline constexpr char kMsgNotificationResponse = 'A';
 inline constexpr char kMsgParseComplete = '1';
 inline constexpr char kMsgBindComplete = '2';
 inline constexpr char kMsgParameterDescription = 't';
@@ -144,6 +146,13 @@ struct BackendKeyDataInfo
 {
     uint32_t process_id = 0;
     uint32_t secret_key = 0;
+};
+
+struct NotificationResponseInfo
+{
+    uint32_t process_id = 0;
+    std::string channel;
+    std::string payload;
 };
 
 } // namespace galay::postgres::protocol

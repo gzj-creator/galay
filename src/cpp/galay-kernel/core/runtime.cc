@@ -41,14 +41,37 @@ Runtime::~Runtime()
 
 std::expected<void, RuntimeError> Runtime::start()
 {
-    bool expected = false;
-    if (!m_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        return {};
+    const auto self_tid = std::this_thread::get_id();
+    for (;;) {
+        LifecycleState state = m_lifecycle_state.load(std::memory_order_acquire);
+        if (state == LifecycleState::kRunning) {
+            return {};
+        }
+        if (state == LifecycleState::kStarting || state == LifecycleState::kStopping) {
+            if (m_transition_thread.load(std::memory_order_acquire) == self_tid) {
+                return {};
+            }
+            std::this_thread::yield();
+            continue;
+        }
+        if (m_lifecycle_state.compare_exchange_weak(
+                state,
+                LifecycleState::kStarting,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            m_transition_thread.store(self_tid, std::memory_order_release);
+            break;
+        }
     }
 
+    auto fail_start = [this](RuntimeError err) -> std::expected<void, RuntimeError> {
+        m_transition_thread.store(std::thread::id{}, std::memory_order_release);
+        m_lifecycle_state.store(LifecycleState::kStopped, std::memory_order_release);
+        return std::unexpected(err);
+    };
+
     if (m_config.io_timer_tick_ns == 0) {
-        m_running.store(false, std::memory_order_release);
-        return std::unexpected(RuntimeError(RuntimeErrorCode::kInvalidConfig));
+        return fail_start(RuntimeError(RuntimeErrorCode::kInvalidConfig));
     }
 
     if (m_io_schedulers.empty() && m_parallel_schedulers.empty()) {
@@ -60,35 +83,32 @@ std::expected<void, RuntimeError> Runtime::start()
     auto timer_started =
         TimerScheduler::get_instance()->start(m_config.timer_scheduler, scheduler_cpus);
     if (!timer_started) {
-        m_running.store(false, std::memory_order_release);
-        return std::unexpected(
+        return fail_start(
             RuntimeError(RuntimeErrorCode::kTimerSchedulerStartFailed, timer_started.error()));
     }
     m_timer_scheduler_acquired = true;
     for (auto& scheduler : m_io_schedulers) {
         auto started = scheduler->start();
         if (!started.has_value()) {
-            stop();
-            return std::unexpected(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+            stop_started_components();
+            return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
         }
     }
     for (auto& scheduler : m_parallel_schedulers) {
         auto started = scheduler->start();
         if (!started.has_value()) {
-            stop();
-            return std::unexpected(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+            stop_started_components();
+            return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
         }
     }
+
+    m_transition_thread.store(std::thread::id{}, std::memory_order_release);
+    m_lifecycle_state.store(LifecycleState::kRunning, std::memory_order_release);
     return {};
 }
 
-void Runtime::stop()
+void Runtime::stop_started_components() noexcept
 {
-    bool expected = true;
-    if (!m_running.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
-        return;
-    }
-
     // 在 scheduler 仍存活时排空阻塞任务，避免停机期间丢失完成唤醒。
     m_blockingExecutor.stop();
 
@@ -102,6 +122,36 @@ void Runtime::stop()
         m_timer_scheduler_acquired = false;
         TimerScheduler::get_instance()->stop();
     }
+}
+
+void Runtime::stop()
+{
+    const auto self_tid = std::this_thread::get_id();
+    for (;;) {
+        LifecycleState state = m_lifecycle_state.load(std::memory_order_acquire);
+        if (state == LifecycleState::kStopped) {
+            return;
+        }
+        if (state == LifecycleState::kStarting || state == LifecycleState::kStopping) {
+            if (m_transition_thread.load(std::memory_order_acquire) == self_tid) {
+                return;
+            }
+            std::this_thread::yield();
+            continue;
+        }
+        if (m_lifecycle_state.compare_exchange_weak(
+                state,
+                LifecycleState::kStopping,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            m_transition_thread.store(self_tid, std::memory_order_release);
+            break;
+        }
+    }
+
+    stop_started_components();
+    m_transition_thread.store(std::thread::id{}, std::memory_order_release);
+    m_lifecycle_state.store(LifecycleState::kStopped, std::memory_order_release);
 }
 
 std::vector<unsigned> Runtime::scheduler_affinity_cpus() const

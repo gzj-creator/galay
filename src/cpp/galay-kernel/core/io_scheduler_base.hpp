@@ -351,10 +351,11 @@ private:
 
     void drain_owner_work_after_stop(Derived& backend)
     {
-        // Accept 的最小停机闭环；其他 operation 的统一 drain 属于后续阶段。
-        // 仍在 owner 上，local resume admission 可完成已接纳的等待者。
-        // io_uring 的 flush_backend 为空实现；epoll/kqueue 在此落地停机注册变化。
+        // 先排空时间轮以断开内联/共享定时器的 Waker 自引用环，再唤醒所有挂起的
+        // accept 与非 accept IO awaitable（注入 kClosed），防止停机时残留协程泄漏或死锁。
+        m_timer_manager.clear();
         m_reactor.stop_accepts();
+        m_reactor.stop_non_accepts();
         while (m_core.has_pending_work()) {
             const auto ran = m_core.run_ready_pass(
                 [this](TaskRef& task) { this->resume(task); },
@@ -362,6 +363,7 @@ private:
             if (ran == 0) { break; }
             backend.flush_backend();
         }
+        m_timer_manager.clear();
     }
 
     void event_loop()
@@ -371,7 +373,7 @@ private:
             m_running, m_core, m_timer_manager, m_wake_coordinator,
             static_cast<size_t>(m_batch_size),
             [this](TaskRef& task) { this->resume(task); },
-            [&backend]() { backend.poll_backend(); },
+            [&backend](bool non_blocking) { backend.poll_backend(non_blocking); },
             [&backend]() { backend.flush_backend(); });
         drain_owner_work_after_stop(backend);
     }

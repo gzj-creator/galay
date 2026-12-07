@@ -573,34 +573,35 @@ bool check_mpmc_unbounded_queued_value_precedes_new_send()
     return remaining.has_value() && *remaining == 2 && channel.empty();
 }
 
-bool check_intrusive_wait_queue_and_inline_waiter()
+bool check_intrusive_wait_queue_and_pooled_waiter()
 {
     static_assert(sizeof(galay::mpmc::BoundedChannelWaiterPtr<int>) == sizeof(void*));
     static_assert(sizeof(galay::mpmc::UnboundedChannelWaiterPtr<int>) == sizeof(void*));
     static_assert(sizeof(galay::mpsc::bounded_detail::ChannelWaiterPtr<int>) == sizeof(void*));
 
     galay::kernel::detail::ChannelWaitQueue<int> queue;
-    galay::kernel::detail::InlineChannelWaiterStorage<int> inlineStorage;
-    auto inlineWaiter = inlineStorage.emplace(galay::kernel::Waker());
-    if (!inlineWaiter || !inlineWaiter->ownedByAwaitable ||
-        inlineWaiter->refs.load(std::memory_order_acquire) != 1) {
+    auto pooledWaiter = galay::kernel::detail::IntrusiveChannelWaiterPtr<int>::make_pooled(
+        galay::kernel::Waker());
+    if (!pooledWaiter || !pooledWaiter->pooled ||
+        pooledWaiter->refs.load(std::memory_order_acquire) != 1) {
         return false;
     }
-    inlineWaiter->value.emplace(101);
+    const auto* firstPooledAddr = pooledWaiter.get();
+    pooledWaiter->value.emplace(101);
 
     auto heapWaiter = galay::kernel::detail::IntrusiveChannelWaiterPtr<int>::make_heap(
         galay::kernel::Waker());
-    if (!heapWaiter || heapWaiter->ownedByAwaitable) {
+    if (!heapWaiter || heapWaiter->pooled) {
         return false;
     }
     heapWaiter->value.emplace(202);
 
-    // 验证单元素哨兵重插入 + 多元素 FIFO + 重入队复用全部零分配生效。
-    if (!queue.enqueue(inlineWaiter)) {
+    // 验证单元素哨兵重插入 + 多元素 FIFO + 对象池原地回收复用。
+    if (!queue.enqueue(pooledWaiter)) {
         return false;
     }
     galay::kernel::detail::IntrusiveChannelWaiterPtr<int> popped;
-    if (!queue.try_dequeue(popped) || popped.get() != inlineWaiter.get() ||
+    if (!queue.try_dequeue(popped) || popped.get() != pooledWaiter.get() ||
         !popped->value.has_value() || *popped->value != 101) {
         return false;
     }
@@ -608,10 +609,10 @@ bool check_intrusive_wait_queue_and_inline_waiter()
     if (queue.try_dequeue(popped)) {
         return false;
     }
-    if (!queue.enqueue(inlineWaiter) || !queue.enqueue(heapWaiter)) {
+    if (!queue.enqueue(pooledWaiter) || !queue.enqueue(heapWaiter)) {
         return false;
     }
-    if (!queue.try_dequeue(popped) || popped.get() != inlineWaiter.get()) {
+    if (!queue.try_dequeue(popped) || popped.get() != pooledWaiter.get()) {
         return false;
     }
     popped.reset();
@@ -620,9 +621,14 @@ bool check_intrusive_wait_queue_and_inline_waiter()
         return false;
     }
     popped.reset();
-    inlineStorage.wait_until_only_owner_ref();
-    return !queue.try_dequeue(popped) &&
-        inlineWaiter->refs.load(std::memory_order_acquire) == 1;
+    if (queue.try_dequeue(popped) ||
+        pooledWaiter->refs.load(std::memory_order_acquire) != 1) {
+        return false;
+    }
+    pooledWaiter.reset();
+    auto reusedWaiter = galay::kernel::detail::IntrusiveChannelWaiterPtr<int>::make_pooled(
+        galay::kernel::Waker());
+    return reusedWaiter && reusedWaiter.get() == firstPooledAddr;
 }
 
 } // namespace
@@ -650,7 +656,7 @@ int main()
         check_mpmc_unbounded_async_concurrency() &&
         check_mpmc_unbounded_waiter_handshake() &&
         check_mpmc_unbounded_queued_value_precedes_new_send() &&
-        check_intrusive_wait_queue_and_inline_waiter();
+        check_intrusive_wait_queue_and_pooled_waiter();
 
     if (!ok) {
         std::cerr << "channel namespace classification test failed\n";

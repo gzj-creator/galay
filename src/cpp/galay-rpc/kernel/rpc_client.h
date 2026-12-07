@@ -47,6 +47,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -202,8 +203,8 @@ public:
      * @param payload_len 数据长度
      * @return RPC调用等待体（支持超时）
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method,
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method,
                                           const char* payload,
                                           size_t payload_len) {
         return call_with_mode(service, method, RpcCallMode::UNARY, true, payload, payload_len);
@@ -211,95 +212,56 @@ public:
 
     /**
      * @brief 按调用模式发送RPC帧（为流式RPC预留）
-     *
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param mode 操作模式
-     * @param end_of_stream 是否结束当前流
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
-     * @note 当前仍走一次请求对应一次响应链路；后续流式模式会复用该元信息扩展多帧流程。
      */
-    RpcCallAwaitableImpl<SocketType> call_with_mode(const std::string& service,
-                                                  const std::string& method,
-                                                  RpcCallMode mode,
-                                                  bool end_of_stream,
-                                                  const char* payload,
-                                                  size_t payload_len) {
-        return call_with_mode_owned(std::string(service),
-                                 std::string(method),
-                                 mode,
-                                 end_of_stream,
-                                 copy_payload(payload, payload_len),
-                                 RpcCallOptions{});
+    RpcCallAwaitableImpl<SocketType> call_with_mode(std::string_view service,
+                                                    std::string_view method,
+                                                    RpcCallMode mode,
+                                                    bool end_of_stream,
+                                                    const char* payload,
+                                                    size_t payload_len) {
+        return dispatch_view_or_reconnect(
+            service, method, mode, end_of_stream, payload, payload_len, RpcCallOptions{});
     }
 
     /**
      * @brief 按调用模式发送RPC帧并应用调用选项
-     * @param options deadline、取消和metadata等调用级选项
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param mode 操作模式
-     * @param end_of_stream 是否结束当前流
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call_with_mode(const std::string& service,
-                                                  const std::string& method,
-                                                  RpcCallMode mode,
-                                                  bool end_of_stream,
-                                                  const char* payload,
-                                                  size_t payload_len,
-                                                  const RpcCallOptions& options) {
-        return call_with_mode_owned(std::string(service),
-                                 std::string(method),
-                                 mode,
-                                 end_of_stream,
-                                 copy_payload(payload, payload_len),
-                                 options);
+    RpcCallAwaitableImpl<SocketType> call_with_mode(std::string_view service,
+                                                    std::string_view method,
+                                                    RpcCallMode mode,
+                                                    bool end_of_stream,
+                                                    const char* payload,
+                                                    size_t payload_len,
+                                                    const RpcCallOptions& options) {
+        return dispatch_view_or_reconnect(
+            service, method, mode, end_of_stream, payload, payload_len, options);
     }
 
     /**
-     * @brief 调用远程方法（字符串payload）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
+     * @brief 调用远程方法（字符串视图payload，零临时std::string分配）
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method,
-                                          const std::string& payload) {
-        return call(service, method, payload.data(), payload.size());
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method,
+                                          std::string_view payload) {
+        return call_with_mode(service, method, RpcCallMode::UNARY, true, payload.data(), payload.size());
     }
 
     /**
-     * @brief 调用远程方法（字符串payload，带调用选项）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @param options 操作选项
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
+     * @brief 调用远程方法（字符串视图payload，带调用选项）
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method,
-                                          const std::string& payload,
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method,
+                                          std::string_view payload,
                                           const RpcCallOptions& options) {
-        return call_with_mode(service, method, RpcCallMode::UNARY, true, payload.data(), payload.size(), options);
+        return call_with_mode(
+            service, method, RpcCallMode::UNARY, true, payload.data(), payload.size(), options);
     }
 
     /**
      * @brief 调用远程方法（buffer payload，带调用选项）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @param options 操作选项
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method,
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method,
                                           const char* payload,
                                           size_t payload_len,
                                           const RpcCallOptions& options) {
@@ -308,74 +270,50 @@ public:
 
     /**
      * @brief 调用远程方法（无payload）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method) {
-        return call(service, method, nullptr, 0);
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method) {
+        return call_with_mode(service, method, RpcCallMode::UNARY, true, nullptr, 0);
     }
 
     /**
      * @brief 调用远程方法（无payload，带调用选项）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param options 操作选项
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call(const std::string& service,
-                                          const std::string& method,
+    RpcCallAwaitableImpl<SocketType> call(std::string_view service,
+                                          std::string_view method,
                                           const RpcCallOptions& options) {
         return call_with_mode(service, method, RpcCallMode::UNARY, true, nullptr, 0, options);
     }
 
     /**
      * @brief 客户端流帧发送（N frame -> 1 response）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @param end_of_stream 是否结束当前流
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call_client_stream_frame(const std::string& service,
-                                                           const std::string& method,
-                                                           const char* payload,
-                                                           size_t payload_len,
-                                                           bool end_of_stream) {
+    RpcCallAwaitableImpl<SocketType> call_client_stream_frame(std::string_view service,
+                                                              std::string_view method,
+                                                              const char* payload,
+                                                              size_t payload_len,
+                                                              bool end_of_stream) {
         return call_with_mode(service, method, RpcCallMode::CLIENT_STREAMING, end_of_stream, payload, payload_len);
     }
 
     /**
      * @brief 服务端流请求（1 request -> N response frame）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call_server_stream_request(const std::string& service,
-                                                             const std::string& method,
-                                                             const char* payload,
-                                                             size_t payload_len) {
+    RpcCallAwaitableImpl<SocketType> call_server_stream_request(std::string_view service,
+                                                                std::string_view method,
+                                                                const char* payload,
+                                                                size_t payload_len) {
         return call_with_mode(service, method, RpcCallMode::SERVER_STREAMING, true, payload, payload_len);
     }
 
     /**
      * @brief 双向流帧发送（N frame <-> N frame）
-     * @param service 服务名称
-     * @param method 方法名称
-     * @param payload 消息负载
-     * @param payload_len 消息负载字节数
-     * @param end_of_stream 是否结束当前流
-     * @return RpcCallAwaitableImpl<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
-    RpcCallAwaitableImpl<SocketType> call_bidi_stream_frame(const std::string& service,
-                                                         const std::string& method,
-                                                         const char* payload,
-                                                         size_t payload_len,
-                                                         bool end_of_stream) {
+    RpcCallAwaitableImpl<SocketType> call_bidi_stream_frame(std::string_view service,
+                                                            std::string_view method,
+                                                            const char* payload,
+                                                            size_t payload_len,
+                                                            bool end_of_stream) {
         return call_with_mode(service, method, RpcCallMode::BIDI_STREAMING, end_of_stream, payload, payload_len);
     }
 
@@ -398,7 +336,7 @@ public:
      * @brief 发送一次HEARTBEAT并等待pong
      * @return 协程任务，完成后返回 RpcHeartbeatResult 结果
      */
-    Task<RpcHeartbeatResult> send_heartbeat() {
+    Task<RpcHeartbeatResult> send_heartbeat(const RpcCallOptions& options = {}) {
         if (m_stream_created.load(std::memory_order_acquire)) {
             co_return RpcHeartbeatResult(std::unexpected(RpcError(
                 RpcErrorCode::kInvalidRequest,
@@ -409,7 +347,7 @@ public:
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kConnectionClosed, "RPC channel is not connected")));
         }
-        auto hb_res = co_await channel->send_heartbeat();
+        auto hb_res = co_await channel->send_heartbeat(options);
         if (!hb_res.has_value()) {
             co_return RpcHeartbeatResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, "Failed to schedule RPC heartbeat")));
@@ -459,7 +397,13 @@ public:
                 "Cannot create stream on RpcClient after unary channel loops have started"));
         }
         m_stream_created.store(true, std::memory_order_release);
-        return RpcStreamImpl<SocketType, Strategy>(channel->socket(), channel->ring_buffer(), stream_id, service, method);
+        return RpcStreamImpl<SocketType, Strategy>(
+            channel->socket(),
+            channel->ring_buffer(),
+            stream_id,
+            service,
+            method,
+            channel);
     }
 
     /**
@@ -581,6 +525,41 @@ private:
             return {};
         }
         return std::vector<char>(payload, payload + payload_len);
+    }
+
+    static Task<RpcCallResult> make_client_error_call(RpcError err) {
+        co_return RpcCallResult(std::unexpected(std::move(err)));
+    }
+
+    RpcCallAwaitableImpl<SocketType> dispatch_view_or_reconnect(
+        std::string_view service,
+        std::string_view method,
+        RpcCallMode mode,
+        bool end_of_stream,
+        const char* payload,
+        size_t payload_len,
+        const RpcCallOptions& options) {
+        if (m_stream_created.load(std::memory_order_acquire)) {
+            return make_client_error_call(RpcError(
+                RpcErrorCode::kInvalidRequest,
+                "Cannot perform unary RPC call on RpcClient after stream creation"));
+        }
+        if (m_reconnect_policy.max_attempts <= 1 && m_connected.load(std::memory_order_acquire)) {
+            auto channel = load_channel();
+            if (channel && !channel->is_closed()) {
+                // 单连接稳态快速路径：直接返回 channel 协程并附带所有权守卫，省去外层包装协程与二次拷贝。
+                auto* raw_channel = channel.get();
+                return raw_channel->call_with_mode_view(
+                    service, method, mode, end_of_stream, payload, payload_len, options, std::move(channel));
+            }
+        }
+        return call_with_mode_owned(
+            std::string(service),
+            std::string(method),
+            mode,
+            end_of_stream,
+            copy_payload(payload, payload_len),
+            options);
     }
 
     RpcCallAwaitableImpl<SocketType> call_with_mode_owned(std::string service,

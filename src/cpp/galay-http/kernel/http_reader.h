@@ -421,10 +421,12 @@ struct HttpResponseReadState {
      */
     HttpResponseReadState(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                           const HttpReaderSetting& setting,
-                          HttpResponse& response)
+                          HttpResponse& response,
+                          HttpMethod request_method = HttpMethod::GET)
         : m_ring_buffer(&ring_buffer)
         , m_setting(&setting)
-        , m_response(&response) {}
+        , m_response(&response)
+        , m_request_method(request_method) {}
 
     /**
      * @brief 从 RingBuffer 中尝试解析 HTTP 响应
@@ -442,12 +444,13 @@ struct HttpResponseReadState {
             }
 
             auto [error_code, consumed] =
-                m_response->from_io_vec(m_parse_iovecs, m_setting->get_max_body_size());
+                m_response->from_io_vec(m_parse_iovecs, m_setting->get_max_body_size(), m_request_method);
             if (consumed > 0) {
                 m_ring_buffer->consume(static_cast<size_t>(consumed));
             }
 
-            if (check_body_limit_exceeded(m_response->header(), m_response->body_str())) {
+            if (!m_response->is_body_suppressed() &&
+                check_body_limit_exceeded(m_response->header(), m_response->body_str())) {
                 return true;
             }
 
@@ -580,6 +583,10 @@ struct HttpResponseReadState {
      * @return 无返回值
      */
     void set_ssl_recv_error(const galay::ssl::SslError& error) {
+        if (error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
+            on_peer_closed();
+            return;
+        }
         m_http_error = HttpError(error);
     }
 #endif
@@ -588,7 +595,18 @@ struct HttpResponseReadState {
      * @brief 对端关闭连接
      * @return 无返回值
      */
-    void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
+    void on_peer_closed() {
+        if (m_ring_buffer->readable() > 0) {
+            if (parse_from_ring_buffer()) {
+                return;
+            }
+        }
+        if (!m_http_error.has_value() && m_response->is_close_delimited()) {
+            m_response->complete_on_eof();
+            return;
+        }
+        m_http_error = HttpError(kConnectionClose);
+    }
 
     /**
      * @brief 处理接收到的字节数
@@ -621,6 +639,7 @@ struct HttpResponseReadState {
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;                        ///< 环形缓冲区指针
     const HttpReaderSetting* m_setting;                 ///< 读取器配置指针
     HttpResponse* m_response;                           ///< HTTP 响应对象指针
+    HttpMethod m_request_method = HttpMethod::GET;      ///< 关联请求方法（用于 HEAD 抑制正文）
     size_t m_total_received = 0;                        ///< 已接收总字节数
     std::vector<iovec> m_parse_iovecs;                  ///< 解析用 iovec 缓冲
     BorrowedIovecs<2> m_write_iovecs;                   ///< 接收窗口 iovec
@@ -1053,10 +1072,12 @@ public:
      * @return 可 co_await 的异步操作；co_await 结果为
      *         std::expected<bool, HttpError>，成功值为 true，失败时 error() 为 HttpError
      */
-    ReadOperation<detail::HttpResponseReadState> get_response(HttpResponse& response) {
+    ReadOperation<detail::HttpResponseReadState> get_response(
+        HttpResponse& response,
+        HttpMethod request_method = HttpMethod::GET) {
         return ReadOperation<detail::HttpResponseReadState>(
             *this,
-            detail::HttpResponseReadState(*m_ring_buffer, m_setting, response));
+            detail::HttpResponseReadState(*m_ring_buffer, m_setting, response, request_method));
     }
 
     /**

@@ -85,9 +85,9 @@ int main()
 
     measure("bytes owned c_str", iterations, [](std::size_t i) {
         const char raw[] = {'a', 'b', 'c'};
-        galay::utils::Bytes bytes(raw, sizeof(raw));
-        const char* text = bytes.c_str();
-        return static_cast<std::size_t>(text[3] == '\0') + (i & 1U);
+        auto bytes_res = galay::utils::Bytes::create(raw, sizeof(raw));
+        const char* text = bytes_res ? bytes_res->c_str() : nullptr;
+        return static_cast<std::size_t>(text != nullptr && text[3] == '\0') + (i & 1U);
     });
 
     return static_cast<int>(g_sink == static_cast<std::size_t>(-1));

@@ -166,6 +166,8 @@ struct EtcdWatchEvent
 struct EtcdWatchResponse
 {
     std::vector<EtcdWatchEvent> events;     ///< 事件列表
+    std::string cancel_reason;              ///< 取消或流式错误原因
+    std::optional<EtcdError> error = std::nullopt; ///< 流式错误详情（如中段 error envelope）
     int64_t watch_id = 0;                   ///< Watch ID
     int64_t header_revision = 0;            ///< 响应头携带的集群修订版本号
     int64_t compact_revision = 0;           ///< 压缩修订版本号
@@ -202,6 +204,30 @@ struct EtcdClientStats
     uint64_t watch_compactions = 0;          ///< watch compaction 次数
     uint64_t lease_keepalive_successes = 0;  ///< lease keepalive 成功次数
     uint64_t lease_keepalive_failures = 0;   ///< lease keepalive 失败次数
+};
+
+/**
+ * @brief etcd 端点健康状态
+ */
+enum class EtcdEndpointHealthState
+{
+    Unknown,   ///< 尚未有请求结果
+    Healthy,   ///< 最近一次请求成功
+    Unhealthy, ///< 最近一次网络级失败，当前被抑制
+};
+
+/**
+ * @brief 单个 etcd 端点的健康快照
+ */
+struct EtcdEndpointHealthSnapshot
+{
+    std::string endpoint;                                                ///< 端点地址
+    std::optional<EtcdError> last_error = std::nullopt;                  ///< 最近一次错误
+    std::optional<std::chrono::system_clock::time_point> last_failure_time = std::nullopt; ///< 最近失败时间
+    std::optional<std::chrono::system_clock::time_point> last_success_time = std::nullopt; ///< 最近成功时间
+    std::optional<std::chrono::system_clock::time_point> last_probe_time = std::nullopt; ///< 最近主动探测时间
+    size_t consecutive_failures = 0;                                     ///< 连续失败次数
+    EtcdEndpointHealthState state = EtcdEndpointHealthState::Unknown;    ///< 当前健康状态
 };
 
 using EtcdVoidResult = std::expected<void, EtcdError>;                              ///< 无返回值操作结果

@@ -1,5 +1,6 @@
 #include "mongo_client.h"
 
+#include "../protoc/scram_sha256.h"
 #include "../../galay-utils/crypto/hmac.hpp"
 #include "../../galay-utils/crypto/pbkdf2.hpp"
 #include "../../galay-utils/crypto/salt.hpp"
@@ -8,7 +9,6 @@
 #include <algorithm>
 #include <charconv>
 #include <chrono>
-#include <exception>
 #include <limits>
 #include <optional>
 #include <thread>
@@ -69,21 +69,47 @@ struct MongoServerCandidate
 
 std::optional<MongoEndpoint> parse_advertised_endpoint(const std::string& text)
 {
-    const size_t colon = text.rfind(':');
-    if (colon == std::string::npos || colon == 0 || colon + 1 >= text.size()) {
+    if (text.empty()) {
         return std::nullopt;
     }
 
+    std::string host;
+    const char* port_begin = nullptr;
+    const char* port_end = text.data() + text.size();
+
+    if (text.front() == '[') {
+        const size_t close_bracket = text.find(']');
+        if (close_bracket == std::string::npos ||
+            close_bracket <= 1 ||
+            close_bracket + 2 >= text.size() ||
+            text[close_bracket + 1] != ':') {
+            return std::nullopt;
+        }
+        host = text.substr(1, close_bracket - 1);
+        if (host.find('[') != std::string::npos || host.find(']') != std::string::npos) {
+            return std::nullopt;
+        }
+        port_begin = text.data() + close_bracket + 2;
+    } else {
+        const size_t colon = text.rfind(':');
+        if (colon == std::string::npos ||
+            colon == 0 ||
+            colon + 1 >= text.size() ||
+            text.find(':') != colon) {
+            return std::nullopt;
+        }
+        host = text.substr(0, colon);
+        port_begin = text.data() + colon + 1;
+    }
+
     uint32_t port = 0;
-    const char* begin = text.data() + colon + 1;
-    const char* end = text.data() + text.size();
-    const auto parsed = std::from_chars(begin, end, port);
-    if (parsed.ec != std::errc{} || parsed.ptr != end || port == 0 || port > 65535) {
+    const auto parsed = std::from_chars(port_begin, port_end, port);
+    if (parsed.ec != std::errc{} || parsed.ptr != port_end || port == 0 || port > 65535) {
         return std::nullopt;
     }
 
     MongoEndpoint endpoint;
-    endpoint.host = text.substr(0, colon);
+    endpoint.host = std::move(host);
     endpoint.port = static_cast<uint16_t>(port);
     return endpoint;
 }
@@ -199,9 +225,12 @@ MongoClient::~MongoClient()
 MongoClient::MongoClient(MongoClient&& other) noexcept
     : m_connection(std::move(other.m_connection))
     , m_config(std::move(other.m_config))
+    , m_send_buffer(std::move(other.m_send_buffer))
     , m_next_request_id(other.m_next_request_id)
+    , m_last_server_request_id(other.m_last_server_request_id)
 {
     other.m_next_request_id = 1;
+    other.m_last_server_request_id = 0;
 }
 
 MongoClient& MongoClient::operator=(MongoClient&& other) noexcept
@@ -210,8 +239,11 @@ MongoClient& MongoClient::operator=(MongoClient&& other) noexcept
         close();
         m_connection = std::move(other.m_connection);
         m_config = std::move(other.m_config);
+        m_send_buffer = std::move(other.m_send_buffer);
         m_next_request_id = other.m_next_request_id;
+        m_last_server_request_id = other.m_last_server_request_id;
         other.m_next_request_id = 1;
+        other.m_last_server_request_id = 0;
     }
     return *this;
 }
@@ -385,6 +417,72 @@ MongoResult MongoClient::command(const std::string& database, const MongoDocumen
     return run_command_request(database, command, true);
 }
 
+MongoVoidResult MongoClient::send_more_to_come(const std::string& database,
+                                               const MongoDocument& command)
+{
+    if (!m_connection.is_connected()) {
+        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
+    }
+    if (database.empty() && !command.has("$db")) {
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                          "database name must not be empty"));
+    }
+
+    if (m_next_request_id <= 0) {
+        m_next_request_id = 1;
+    }
+    const int32_t request_id = m_next_request_id;
+    if (m_next_request_id == std::numeric_limits<int32_t>::max()) {
+        m_next_request_id = 1;
+    } else {
+        ++m_next_request_id;
+    }
+
+    m_send_buffer.clear();
+    auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
+        m_send_buffer,
+        request_id,
+        command,
+        database,
+        protocol::kOpMsgFlagMoreToCome);
+    if (!encoded) {
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
+    }
+
+    return m_connection.send(m_send_buffer);
+}
+
+MongoResult MongoClient::recv_reply(bool check_ok)
+{
+    if (!m_connection.is_connected()) {
+        return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
+    }
+
+    auto message = m_connection.recv_message();
+    if (!message) {
+        return std::unexpected(message.error());
+    }
+
+    if (m_last_server_request_id > 0 &&
+        message->header.response_to != 0 &&
+        message->header.response_to != m_last_server_request_id) {
+        return std::unexpected(MongoError(MongoErrorType::kProtocol,
+                                          "Unexpected continuation responseTo: " +
+                                              std::to_string(message->header.response_to)));
+    }
+    m_last_server_request_id = message->header.request_id;
+
+    MongoReply reply(std::move(message->body), message->flags);
+    if (check_ok && !reply.ok()) {
+        return std::unexpected(MongoError(MongoErrorType::kServer,
+                                          reply.error_code(),
+                                          reply.error_message().empty()
+                                              ? "Mongo command failed"
+                                              : reply.error_message()));
+    }
+    return std::move(reply);
+}
+
 MongoResult MongoClient::ping(const std::string& database)
 {
     MongoDocument command;
@@ -463,6 +561,7 @@ MongoResult MongoClient::delete_one(const std::string& database,
 
 void MongoClient::close()
 {
+    m_last_server_request_id = 0;
     m_connection.disconnect();
 }
 
@@ -473,10 +572,9 @@ MongoResult MongoClient::run_command_request(const std::string& database,
     if (!m_connection.is_connected()) {
         return std::unexpected(MongoError(MongoErrorType::kConnectionClosed, "Not connected"));
     }
-
-    MongoDocument request = command.clone();
-    if (!request.has("$db")) {
-        request.append("$db", database);
+    if (database.empty() && !command.has("$db")) {
+        return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
+                                          "database name must not be empty"));
     }
 
     if (m_next_request_id <= 0) {
@@ -488,13 +586,18 @@ MongoResult MongoClient::run_command_request(const std::string& database,
     } else {
         ++m_next_request_id;
     }
-    m_encoded_request_buffer.clear();
-    auto encoded = protocol::MongoProtocol::append_op_msg(m_encoded_request_buffer, request_id, request);
+
+    m_send_buffer.clear();
+    auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
+        m_send_buffer,
+        request_id,
+        command,
+        database);
     if (!encoded) {
         return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
     }
 
-    auto sent = m_connection.send(m_encoded_request_buffer);
+    auto sent = m_connection.send(m_send_buffer);
     if (!sent) {
         return std::unexpected(sent.error());
     }
@@ -510,8 +613,9 @@ MongoResult MongoClient::run_command_request(const std::string& database,
                                           std::to_string(message->header.response_to) +
                                           ", expected " + std::to_string(request_id)));
     }
+    m_last_server_request_id = message->header.request_id;
 
-    MongoReply reply(std::move(message->body));
+    MongoReply reply(std::move(message->body), message->flags);
     if (check_ok && !reply.ok()) {
         return std::unexpected(MongoError(MongoErrorType::kServer,
                                           reply.error_code(),
@@ -597,19 +701,16 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
     }
 
     const std::string& server_nonce = nonce_it->second;
-    if (server_nonce.rfind(client_nonce, 0) != 0) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "SCRAM server nonce does not include client nonce"));
+    auto nonce_valid = detail::validate_scram_server_nonce(client_nonce, server_nonce);
+    if (!nonce_valid) {
+        return std::unexpected(nonce_valid.error());
     }
 
-    int iterations = 0;
-    const auto parse_iter_result = std::from_chars(iter_it->second.data(),
-                                                   iter_it->second.data() + iter_it->second.size(),
-                                                   iterations);
-    if (parse_iter_result.ec != std::errc{} || iterations <= 0) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "Invalid SCRAM iteration count"));
+    auto iterations_or_err = detail::parse_and_validate_scram_iterations(iter_it->second);
+    if (!iterations_or_err) {
+        return std::unexpected(iterations_or_err.error());
     }
+    const int32_t iterations = *iterations_or_err;
 
     auto salt_or_err = base64_decode(salt_it->second);
     if (!salt_or_err) {
@@ -622,45 +723,27 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
                                      server_first_message + "," +
                                      client_final_without_proof;
 
-    auto salted_password = pbkdf2_hmac_sha256(config.password, salt_or_err.value(), iterations);
-    if (!salted_password) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "PBKDF2 failed: " + salted_password.error().message()));
+    auto derived_keys = detail::derive_or_lookup_mongo_scram_keys_sync(
+        config.password, salt_or_err.value(), iterations);
+    if (!derived_keys) {
+        return std::unexpected(derived_keys.error());
     }
 
-    auto client_key = hmac_sha256(salted_password.value(), "Client Key");
-    if (!client_key) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "HMAC(client key) failed: " + client_key.error().message()));
-    }
-
-    auto stored_key = sha256(client_key.value());
-    if (!stored_key) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "SHA256(stored key) failed: " + stored_key.error().message()));
-    }
-
-    auto client_signature = hmac_sha256(stored_key.value(), auth_message);
+    auto client_signature = hmac_sha256(derived_keys->stored_key, auth_message);
     if (!client_signature) {
         return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(client signature) failed: " +
                                           client_signature.error().message()));
     }
 
-    auto server_key = hmac_sha256(salted_password.value(), "Server Key");
-    if (!server_key) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth,
-                                          "HMAC(server key) failed: " + server_key.error().message()));
-    }
-
-    auto server_signature = hmac_sha256(server_key.value(), auth_message);
+    auto server_signature = hmac_sha256(derived_keys->server_key, auth_message);
     if (!server_signature) {
         return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "HMAC(server signature) failed: " +
                                           server_signature.error().message()));
     }
 
-    const auto client_proof = xor_bytes(client_key.value(), client_signature.value());
+    const auto client_proof = xor_bytes(derived_keys->client_key, client_signature.value());
     const auto expected_server_signature = base64_encode(server_signature.value());
 
     const std::string client_final_message =
@@ -702,7 +785,7 @@ MongoVoidResult MongoClient::authenticate_scram_sha256(const MongoConfig& config
                                           "SCRAM server-final-message missing verifier"));
     }
 
-    if (verifier_it->second != expected_server_signature) {
+    if (!detail::constant_time_equals(verifier_it->second, expected_server_signature)) {
         return std::unexpected(MongoError(MongoErrorType::kAuth,
                                           "SCRAM server signature mismatch"));
     }
@@ -797,8 +880,10 @@ MongoClient::pbkdf2_hmac_sha256(const std::string& password,
                                const std::vector<uint8_t>& salt,
                                int iterations)
 {
-    if (iterations <= 0) {
-        return std::unexpected(MongoError(MongoErrorType::kAuth, "PKCS5_PBKDF2_HMAC failed"));
+    if (iterations < detail::kScramMinIterations || iterations > detail::kScramMaxIterations) {
+        return std::unexpected(MongoError(
+            MongoErrorType::kAuth,
+            "SCRAM iteration count out of allowed bounds [4096, 100000]"));
     }
     return galay::utils::PBKDF2::hmac_sha256(password, salt, static_cast<uint32_t>(iterations), 32);
 }

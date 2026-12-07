@@ -62,7 +62,7 @@ foreach(required_source_path
         "src/cpp/galay-http/common/macro.hpp"
         "src/cpp/galay-http/client/http_client.h"
         "src/cpp/galay-ws/common/macro.hpp"
-        "src/cpp/galay-mcp/v1/server/stdio_server.h")
+        "src/cpp/galay-mcp/v2/server/stdio_server.h")
     if(NOT EXISTS "${GALAY_SOURCE_DIR}/${required_source_path}")
         message(FATAL_ERROR "Missing renamed source path: ${required_source_path}")
     endif()
@@ -94,7 +94,8 @@ foreach(forbidden_source_path
         "src/cpp/galay-utils/crypto/murmur_hash3.hpp"
         "src/cpp/galay-utils/algorithm/huffman.hpp"
         "src/galay-http"
-        "src/galay-mcp")
+        "src/galay-mcp"
+        "src/cpp/galay-mcp/v1")
     if(EXISTS "${GALAY_SOURCE_DIR}/${forbidden_source_path}")
         message(FATAL_ERROR "Unexpected old source path: ${forbidden_source_path}")
     endif()
@@ -229,7 +230,7 @@ foreach(required_module_header
         "include/galay/cpp/galay-mysql/sync/mysql_client.h"
         "include/galay/cpp/galay-mongo/sync/mongo_client.h"
         "include/galay/cpp/galay-etcd/sync/etcd_client.h"
-        "include/galay/cpp/galay-mcp/v1/server/stdio_server.h"
+        "include/galay/cpp/galay-mcp/v2/server/stdio_server.h"
         "include/galay/cpp/galay-tracing/kernel/span.h")
     if(NOT EXISTS "${prefix_dir}/${required_module_header}")
         message(FATAL_ERROR "Missing installed module header: ${required_module_header}")
@@ -259,7 +260,8 @@ foreach(forbidden_header
         "include/galay/cpp/galay-utils/crypto/murmur_hash3.hpp"
         "include/galay/cpp/galay-utils/algorithm/huffman.hpp"
         "include/http/client/http_client.h"
-        "include/mcp/server/stdio_server.h")
+        "include/mcp/server/stdio_server.h"
+        "include/galay/cpp/galay-mcp/v1")
     if(EXISTS "${prefix_dir}/${forbidden_header}")
         message(FATAL_ERROR "Unexpected installed header: ${forbidden_header}")
     endif()
@@ -321,6 +323,7 @@ if(galay_cache_content MATCHES "GALAY_INSTALL_CPP23_MODULE_INTERFACES:BOOL=ON")
         "GALAY_BUILD_KERNEL:galay-kernel/module/galay_kernel.cppm"
         "GALAY_BUILD_SSL:galay-ssl/module/galay_ssl.cppm"
         "GALAY_BUILD_HTTP:galay-http/module/galay_http.cppm"
+        "GALAY_BUILD_DOC:galay-doc/module/galay_doc.cppm"
         "GALAY_BUILD_WS:galay-ws/module/galay_websocket.cppm"
         "GALAY_BUILD_HTTP2:galay-http2/module/galay_http2.cppm"
         "GALAY_BUILD_REDIS:galay-redis/module/galay_redis.cppm"

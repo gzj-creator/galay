@@ -10,9 +10,16 @@ namespace galay::tcp {
 using detail::kNoDeadline;
 
 void TcpStack::refresh_timer(Control& connection) {
-    m_timers.schedule(connection.timer, std::min({connection.rto_at, connection.pto_at, connection.ack_at,
-                                                  connection.keepalive_at, connection.persist_at,
-                                                  connection.close_at}));
+    const uint64_t deadline = std::min({connection.rto_at, connection.pto_at, connection.ack_at,
+                                        connection.keepalive_at, connection.persist_at,
+                                        connection.close_at});
+    const uint64_t current = connection.timer.deadline;
+    constexpr uint64_t kCoalesceSlackMs = 4;
+    if (current != kNoDeadline && deadline != kNoDeadline &&
+        current <= deadline && deadline - current <= kCoalesceSlackMs) {
+        return;
+    }
+    m_timers.schedule(connection.timer, deadline);
 }
 
 void TcpStack::handle_timeout(Control& connection) {
@@ -50,6 +57,11 @@ void TcpStack::handle_timeout(Control& connection) {
     }
 
     if (connection.persist_at <= m_now) {
+        if (connection.persist_probes >= m_config.retransmission_limit) {
+            remove(connection, TcpErrorCode::kTimedOut);
+            return;
+        }
+        ++connection.persist_probes;
         connection.pending_persist_probe = true;
         enqueue_tx_ready(connection);
         connection.persist = std::min(kMaxRto, connection.persist * 2u);
@@ -63,8 +75,9 @@ void TcpStack::handle_timeout(Control& connection) {
         if (!connection.flight.empty() || !connection.pending.empty()) {
             connection.keepalive_at = m_now + m_config.keepalive_idle_ms;
         } else if (connection.keepalive_probes >= m_config.keepalive_probes) {
-            m_stateless_tx.emplace_back(build_segment(connection, connection.send_next, {.rst = true, .ack = true}, {}));
-            m_stateless_tx.back().connection = {};
+            auto rst = build_segment(connection, connection.send_next, {.rst = true, .ack = true}, {});
+            rst.connection = {};
+            m_stateless_tx.emplace_back(std::move(rst));
             remove(connection, TcpErrorCode::kTimedOut);
             return;
         } else {

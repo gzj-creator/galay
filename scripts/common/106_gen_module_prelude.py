@@ -64,6 +64,35 @@ ANNOTATIONS: dict[str, str] = {
     "<liburing.h>":
         "liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 "
         "vendored concurrentqueue 的同名类成员冲突。",
+    "<serde/json/json.hpp>":
+        "simdjson 的 ondemand/builder 子头包含 static constexpr 与匿名命名空间 "
+        "TU-local 实体（与 serde/src/json/json.cppm 一致，模块接口单元仅保留 DOM）。",
+}
+
+PRE_INCLUDE_SETUP: dict[str, tuple[str, ...]] = {
+    "<serde/json/json.hpp>": (
+        "#ifndef SERDE_JSON_PRELUDE_MODE",
+        "#define SERDE_JSON_PRELUDE_MODE 1",
+        "#endif",
+        "#ifndef SIMDJSON_BUILDER_H",
+        "#define SIMDJSON_BUILDER_H",
+        "#endif",
+        "#ifndef SIMDJSON_ONDEMAND_H",
+        "#define SIMDJSON_ONDEMAND_H",
+        "#endif",
+        "#ifndef SIMDJSON_CONVERT_H",
+        "#define SIMDJSON_CONVERT_H",
+        "#endif",
+        "#ifndef SIMDJSON_CONVERT_INL_H",
+        "#define SIMDJSON_CONVERT_INL_H",
+        "#endif",
+        "#ifndef SIMDJSON_GENERIC_COMPILE_TIME_JSON_H",
+        "#define SIMDJSON_GENERIC_COMPILE_TIME_JSON_H",
+        "#endif",
+        "#ifndef SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H",
+        "#define SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H",
+        "#endif",
+    ),
 }
 
 # Some platform headers expose short, generic macros that are not part of their
@@ -206,10 +235,23 @@ class Module:
 
 
 def render(module: Module) -> str:
-    lines = [HEADER_COMMENT, "#pragma once", ""]
+    lines = [
+        HEADER_COMMENT,
+        "#pragma once",
+        "",
+        "// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified",
+        "// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.",
+        "#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)",
+        "#undef _FORTIFY_SOURCE",
+        "#define _FORTIFY_SOURCE 0",
+        "#endif",
+        "",
+    ]
     for spelling in sorted(module.external):
         if spelling in ANNOTATIONS:
             lines.append(f"// {ANNOTATIONS[spelling]}")
+        for setup in PRE_INCLUDE_SETUP.get(spelling, ()):
+            lines.append(setup)
         if module.name == "galay-redis" and spelling in REDIS_SSL_HEADERS:
             condition = f"defined(GALAY_SSL_FEATURE_ENABLED) && __has_include({spelling})"
         else:

@@ -23,12 +23,42 @@ namespace galay::websocket
 {
 
 /**
+ * @brief 增量式 UTF-8 有限状态机校验器（支持跨分片 / 跨 iovec 立即失败检测）
+ */
+struct WsUtf8Validator
+{
+    static constexpr uint32_t kAccept = 0;
+    static constexpr uint32_t kReject = 12;
+
+    uint32_t state = kAccept;
+
+    void reset() noexcept { state = kAccept; }
+    bool accepted() const noexcept { return state == kAccept; }
+    bool rejected() const noexcept { return state == kReject; }
+
+    bool feed(const char* data, size_t len) noexcept;
+    bool feed_masked(const char* data,
+                     size_t len,
+                     const uint8_t masking_key[4],
+                     size_t mask_offset = 0) noexcept;
+};
+
+/**
  * @brief WebSocket 帧解析器
  * @details 提供WebSocket帧的解析和编码功能
  */
 class WsFrameParser
 {
 public:
+    /**
+     * @brief 仅解析并校验 WebSocket 帧头部（用于超大帧流式分块读取）
+     */
+    static std::expected<void, WsError>
+    parse_header_from_io_vec(const struct iovec* iovecs,
+                             size_t iovec_count,
+                             WsFrameHeader& header,
+                             size_t& header_bytes,
+                             bool is_server = true);
     /**
      * @brief 从iovec解析WebSocket帧
      * @param iovecs 输入的iovec数组

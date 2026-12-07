@@ -232,6 +232,7 @@ bool test_security_and_chunked_and_populate()
     tight_limits.max_body_size = 4;
     const std::string_view big_body =
         "POST / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
         "Content-Length: 5\r\n"
         "\r\n12345";
     auto [err4, c4] = parse_http1_request_fast(
@@ -243,6 +244,7 @@ bool test_security_and_chunked_and_populate()
     // 5. Partial request returns kIncomplete with header_done == true
     const std::string_view partial_body =
         "POST / HTTP/1.1\r\n"
+        "Host: localhost\r\n"
         "Content-Length: 10\r\n"
         "\r\n1234";
     auto [err5, c5] = parse_http1_request_fast(
@@ -742,10 +744,36 @@ bool test_response_fast_parser()
 
 void* operator new(std::size_t size) { return tracked_alloc(size); }
 void* operator new[](std::size_t size) { return tracked_alloc(size); }
+void* operator new(std::size_t size, const std::nothrow_t&) noexcept { return tracked_alloc(size); }
+void* operator new[](std::size_t size, const std::nothrow_t&) noexcept { return tracked_alloc(size); }
+void* operator new(std::size_t size, std::align_val_t alignment)
+{
+    if (g_count_allocations) {
+        ++g_allocations;
+    }
+    const std::size_t align_val = static_cast<std::size_t>(alignment);
+    const std::size_t effective_align = align_val < sizeof(void*) ? sizeof(void*) : align_val;
+    const std::size_t rounded = ((size == 0 ? 1 : size) + effective_align - 1) & ~(effective_align - 1);
+    if (void* ptr = std::aligned_alloc(effective_align, rounded)) {
+        return ptr;
+    }
+    std::abort();
+}
+void* operator new[](std::size_t size, std::align_val_t alignment) { return ::operator new(size, alignment); }
+void* operator new(std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return ::operator new(size, alignment); }
+void* operator new[](std::size_t size, std::align_val_t alignment, const std::nothrow_t&) noexcept { return ::operator new(size, alignment); }
 void operator delete(void* ptr) noexcept { std::free(ptr); }
 void operator delete(void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
 void operator delete[](void* ptr) noexcept { std::free(ptr); }
 void operator delete[](void* ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, const std::nothrow_t&) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::size_t, std::align_val_t) noexcept { std::free(ptr); }
+void operator delete[](void* ptr, std::align_val_t, const std::nothrow_t&) noexcept { std::free(ptr); }
 
 int main()
 {

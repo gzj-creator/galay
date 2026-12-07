@@ -7,11 +7,25 @@
 
 #include "error.h"
 #include <cstdint>
-#include <sstream>
 #include <cstring>
+#include <iterator>
+#include <sstream>
 
 namespace galay::kernel
 {
+namespace
+{
+const char* select_strerror_text(char* gnu_msg, const char* fallback_buf) noexcept
+{
+    return gnu_msg != nullptr ? gnu_msg : fallback_buf;
+}
+
+const char* select_strerror_text(int xsi_rc, const char* buf) noexcept
+{
+    return xsi_rc == 0 ? buf : "unknown system error";
+}
+} // namespace
+
 /**
  * @brief 按 IOErrorCode 索引的人类可读描述
  */
@@ -75,12 +89,29 @@ uint64_t IOError::code() const
  */
 std::string IOError::message() const
 {
-    uint32_t io_error_code = m_code & 0xffffffff;
-    uint32_t system_code = m_code >> 32;
+    const uint32_t io_error_code = static_cast<uint32_t>(m_code & 0xffffffffU);
+    const uint32_t system_code = static_cast<uint32_t>(m_code >> 32);
+    const char* io_desc = io_error_code < std::size(error_string)
+        ? error_string[io_error_code]
+        : "Unknown I/O error";
+
     std::stringstream str;
-    str << error_string[io_error_code];
-    if(system_code != 0) {
-        str << " (sys: " << strerror(system_code) << ")";
+    str << io_desc;
+    if (system_code != 0) {
+#if defined(_WIN32)
+        char sys_buf[128]{};
+        if (::strerror_s(sys_buf, sizeof(sys_buf), static_cast<int>(system_code)) == 0) {
+            str << " (sys: " << sys_buf << ")";
+        } else {
+            str << " (sys: " << system_code << ")";
+        }
+#else
+        char sys_buf[128]{};
+        const char* sys_text = select_strerror_text(
+            ::strerror_r(static_cast<int>(system_code), sys_buf, sizeof(sys_buf)),
+            sys_buf);
+        str << " (sys: " << sys_text << ")";
+#endif
     } else {
         str << " (sys: no error)";
     }

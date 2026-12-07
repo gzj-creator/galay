@@ -176,20 +176,16 @@ TaskState* swap_current_task_state(TaskState* state) noexcept;
  *       使用匹配的全局对齐分配。
  */
 void* allocate_frame_storage(std::size_t size, std::size_t alignment) noexcept;
-/**
- * @brief 释放由 allocate_frame_storage 返回的 frame 存储。
- * @param ptr 待释放地址；允许为 nullptr，非空值必须来自
- *        allocate_frame_storage() 且尚未释放
- * @param size 编译器提供的 frame 大小；0 表示 unsized delete。该值不参与
- *       recycler 桶选择，实际分配来源由 frame 的 provenance header 决定。
- * @param alignment 与分配路径匹配的对齐
- * @pre `ptr` 非空时必须仍指向 allocate_frame_storage() 返回的原始地址；任意
- *      外部指针都不满足该 helper 的释放契约。
- * @return 无返回值
- */
 void release_frame_storage(void* ptr,
                          std::size_t size,
                          std::size_t alignment) noexcept;
+void* allocate_task_frame_storage(std::size_t size, std::size_t alignment) noexcept;
+void release_task_frame_storage(void* ptr,
+                                std::size_t size,
+                                std::size_t alignment) noexcept;
+TaskState* allocate_task_state_for_frame(void* frame_ptr,
+                                         std::coroutine_handle<> handle) noexcept;
+void destroy_and_release_task_state(TaskState* state) noexcept;
 /**
  * @brief 设置当前线程的 frame recycler 开关。
  * @param enabled true 使用 TLS recycler；false 直接走匹配的全局分配
@@ -412,6 +408,9 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     explicit TaskState(std::coroutine_handle<Promise> handle) noexcept
         : m_handle(handle) {}
 
+    explicit TaskState(std::coroutine_handle<> handle, void* fused_frame) noexcept
+        : m_handle(handle), m_fused_frame(fused_frame) {}
+
     ~TaskState();
 
     static void* operator new(std::size_t size);
@@ -528,6 +527,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     TaskRef m_next;  ///< 当前 `co_await` 后要恢复的父任务
     detail::TaskCompletionWaiter* m_completion_waiter = nullptr;  ///< 结构化并发（when_all/when_any）完成等待器
     detail::CoroutineContextBase* m_context = nullptr;  ///< 协程局部上下文（如 TraceContext），写时复制共享
+    void* m_fused_frame = nullptr;  ///< 若内嵌于融合协程帧块中，记录所属协程帧地址
 };
 
 // Keep ownership transfers visible to CRTP callers so moved-from cleanup and
@@ -626,7 +626,7 @@ inline void TaskRef::release() noexcept
     // release 之前的写入，独占销毁无需再执行一次原子读改写。
     if (state->m_refs.load(std::memory_order_acquire) == 1 ||
         state->m_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-        delete state;
+        detail::destroy_and_release_task_state(state);
     }
 }
 

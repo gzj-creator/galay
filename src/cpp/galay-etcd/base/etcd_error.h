@@ -38,6 +38,8 @@ enum class EtcdErrorType
     kInternal,           ///< 内部错误
 };
 
+using EtcdErrorCode = EtcdErrorType; ///< 错误码枚举别名
+
 /**
  * @brief etcd 错误类
  * @details 封装错误类型和附加错误消息，用于 std::expected 的错误通道

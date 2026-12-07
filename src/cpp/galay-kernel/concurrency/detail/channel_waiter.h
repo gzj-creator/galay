@@ -1,17 +1,17 @@
 /**
  * @file channel_waiter.h
- * @brief MPSC/MPMC 异步通道共享的零分配侵入式等待节点与 Vyukov 等待队列
+ * @brief MPSC/MPMC 异步通道共享的池化侵入式等待节点、重入队缓冲与 Vyukov 等待队列
  * @author galay-kernel
- * @version 2.0.0
+ * @version 2.1.0
  *
  * @details 统一 `mpsc::BoundedChannel`、`mpmc::BoundedChannel` 与 `mpmc::UnboundedChannel`
  *          的等待体和等待队列实现：
- *          - 常规无超时等待路径将 `IntrusiveChannelWaiter<T>` 内联于协程帧 awaitable 内，
- *            配合侵入式 Vyukov MPSC `ChannelWaitQueue` 实现挂起与唤醒全程 0 堆分配；
- *          - 带 `.timeout(...)` 路径使用 8 字节侵入式引用计数堆节点（免 `std::shared_ptr`
- *            控制块开销），保证超时立即销毁协程帧时队列中残留节点无悬垂；
+ *          - 使用线程本地对象池复用的 8 字节侵入式引用计数 `IntrusiveChannelWaiter<T>`，
+ *            稳态热路径 0 堆分配，且协程帧提前销毁时无需自旋等待队列排空；
+ *          - `ChannelRequeueList<T>` 在挂起/就绪协程帧于 `await_resume()` 前被提前销毁时，
+ *            无损归还已认领而未消费的消息，保证通道绝不因取消或提前销毁丢消息；
  *          - `issue_deferred_wakes` 通过 `DeferredWaker::take_wake()` 先将 `Waker` 拷至栈上
- *            并释放节点引用后再调用 `wake_up()`，彻底消除内联恢复时的回收自旋死锁。
+ *            并释放节点引用后再调用 `wake_up()`。
  */
 
 #ifndef GALAY_KERNEL_CONCURRENCY_DETAIL_CHANNEL_WAITER_H
@@ -40,8 +40,89 @@ struct ChannelWaiterNodeBase
     std::atomic<ChannelWaiterNodeBase*> queueNext{nullptr};
 };
 
+[[nodiscard]] bool channel_asymmetric_barrier_supported() noexcept;
+[[nodiscard]] bool channel_asymmetric_heavy_barrier() noexcept;
+
+inline void channel_asymmetric_light_barrier() noexcept
+{
+#if defined(__linux__) && (defined(__GNUC__) || defined(__clang__))
+    __asm__ __volatile__("" ::: "memory");
+#else
+    std::atomic_signal_fence(std::memory_order_seq_cst);
+#endif
+}
+
 template <typename T>
 struct IntrusiveChannelWaiter;
+
+template <typename T>
+class ChannelWaiterPool
+{
+public:
+    static constexpr size_t kMaxCached = 256;
+
+    struct ThreadCache
+    {
+        void* slots[kMaxCached]{};
+        size_t count = 0;
+        bool destroyed = false;
+
+        ~ThreadCache() noexcept
+        {
+            destroyed = true;
+            for (size_t i = 0; i < count; ++i) {
+                free_raw(slots[i]);
+                slots[i] = nullptr;
+            }
+            count = 0;
+        }
+    };
+
+    [[nodiscard]] static void* allocate_raw() noexcept
+    {
+        auto& cache = thread_cache();
+        if (!cache.destroyed && cache.count > 0) [[likely]] {
+            return cache.slots[--cache.count];
+        }
+        if constexpr (alignof(IntrusiveChannelWaiter<T>) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            return ::operator new(sizeof(IntrusiveChannelWaiter<T>),
+                                  std::align_val_t(alignof(IntrusiveChannelWaiter<T>)),
+                                  std::nothrow);
+        } else {
+            return ::operator new(sizeof(IntrusiveChannelWaiter<T>), std::nothrow);
+        }
+    }
+
+    static void free_raw(void* raw) noexcept
+    {
+        if (raw == nullptr) {
+            return;
+        }
+        if constexpr (alignof(IntrusiveChannelWaiter<T>) > __STDCPP_DEFAULT_NEW_ALIGNMENT__) {
+            ::operator delete(raw, std::align_val_t(alignof(IntrusiveChannelWaiter<T>)));
+        } else {
+            ::operator delete(raw);
+        }
+    }
+
+    static void recycle(IntrusiveChannelWaiter<T>* node) noexcept
+    {
+        std::destroy_at(node);
+        auto& cache = thread_cache();
+        if (!cache.destroyed && cache.count < kMaxCached) [[likely]] {
+            cache.slots[cache.count++] = static_cast<void*>(node);
+            return;
+        }
+        free_raw(static_cast<void*>(node));
+    }
+
+private:
+    static ThreadCache& thread_cache() noexcept
+    {
+        static thread_local ThreadCache cache;
+        return cache;
+    }
+};
 
 /**
  * @brief 8 字节侵入式通道等待节点智能指针
@@ -112,6 +193,22 @@ public:
         return adopt(ptr);
     }
 
+    [[nodiscard]] static IntrusiveChannelWaiterPtr make_pooled(
+        Waker waiter_waker,
+        TimeoutTimer::ptr timeout_timer = {}) noexcept
+    {
+        void* raw = ChannelWaiterPool<T>::allocate_raw();
+        if (raw == nullptr) {
+            return {};
+        }
+        auto* node = std::construct_at(
+            static_cast<element_type*>(raw),
+            std::move(waiter_waker),
+            std::move(timeout_timer),
+            true);
+        return adopt(node);
+    }
+
     [[nodiscard]] static IntrusiveChannelWaiterPtr make_heap(
         Waker waiter_waker,
         TimeoutTimer::ptr timeout_timer = {}) noexcept
@@ -171,18 +268,18 @@ struct IntrusiveChannelWaiter : ChannelWaiterNodeBase
     std::atomic<ChannelWaiterState> state{ChannelWaiterState::kWaiting};
     std::atomic<bool> queued{false};
     std::atomic<uint32_t> refs{1};
-    bool ownedByAwaitable{false};
+    bool pooled{false};
     bool deferredTimeoutWake{false};
 
     explicit IntrusiveChannelWaiter(Waker waiter_waker,
                                     TimeoutTimer::ptr timeout_timer = {},
-                                    bool owned_by_awaitable = false) noexcept
+                                    bool from_pool = false) noexcept
         : localWaker(timeout_timer ? Waker() : std::move(waiter_waker))
         , timeoutTimer(std::move(timeout_timer))
         , completionWaker(timeoutTimer != nullptr
               ? &timeoutTimer->completion_waker()
               : &localWaker)
-        , ownedByAwaitable(owned_by_awaitable)
+        , pooled(from_pool)
     {
     }
 
@@ -193,76 +290,132 @@ struct IntrusiveChannelWaiter : ChannelWaiterNodeBase
 
     void release_ref() noexcept
     {
-        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1 && !ownedByAwaitable) {
-            delete this;
+        if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            if (pooled) {
+                ChannelWaiterPool<T>::recycle(this);
+            } else {
+                delete this;
+            }
         }
     }
 };
 
 /**
- * @brief 内联于协程帧 awaitable 的零分配等待体存储槽
- * @note 必须声明在对应 `IntrusiveChannelWaiterPtr<T> m_waiter` 之前，
- *       确保析构时先由 `m_waiter` 释放本地引用，再由本槽等待外部引用归零后原地析构。
+ * @brief 接收协程帧提前销毁时归还未消费消息的冷路径缓冲队列
+ * @details 正常路径 `m_count == 0` 仅一次无竞争 `relaxed load`，零堆分配、零 RMW。
  */
 template <typename T>
-class InlineChannelWaiterStorage
+class ChannelRequeueList
 {
 public:
-    InlineChannelWaiterStorage() noexcept = default;
-    InlineChannelWaiterStorage(const InlineChannelWaiterStorage&) = delete;
-    InlineChannelWaiterStorage& operator=(const InlineChannelWaiterStorage&) = delete;
+    ChannelRequeueList() noexcept = default;
+    ChannelRequeueList(const ChannelRequeueList&) = delete;
+    ChannelRequeueList& operator=(const ChannelRequeueList&) = delete;
+    ChannelRequeueList(ChannelRequeueList&&) = delete;
+    ChannelRequeueList& operator=(ChannelRequeueList&&) = delete;
 
-    // 仅允许在 await_suspend() 之前（m_constructed == false）移动 awaitable。
-    InlineChannelWaiterStorage(InlineChannelWaiterStorage&&) noexcept {}
-    InlineChannelWaiterStorage& operator=(InlineChannelWaiterStorage&&) noexcept
+    ~ChannelRequeueList() noexcept
     {
-        return *this;
-    }
-
-    ~InlineChannelWaiterStorage() noexcept
-    {
-        destroy_when_unreferenced();
-    }
-
-    [[nodiscard]] IntrusiveChannelWaiterPtr<T> emplace(Waker waker) noexcept
-    {
-        destroy_when_unreferenced();
-        auto* ptr = std::construct_at(
-            reinterpret_cast<IntrusiveChannelWaiter<T>*>(m_storage),
-            std::move(waker),
-            TimeoutTimer::ptr{},
-            true);
-        m_constructed = true;
-        return IntrusiveChannelWaiterPtr<T>::adopt(ptr);
-    }
-
-    void wait_until_only_owner_ref() noexcept
-    {
-        if (!m_constructed) {
-            return;
+        Node* in = m_inStack.exchange(nullptr, std::memory_order_relaxed);
+        while (in != nullptr) {
+            Node* next = in->next;
+            delete in;
+            in = next;
         }
-        auto* ptr = std::launder(reinterpret_cast<IntrusiveChannelWaiter<T>*>(m_storage));
-        while (ptr->refs.load(std::memory_order_acquire) > 1) {
-            channel_cpu_pause();
+        Node* out = m_outHead;
+        m_outHead = nullptr;
+        while (out != nullptr) {
+            Node* next = out->next;
+            delete out;
+            out = next;
         }
+    }
+
+    bool push(T&& item) noexcept
+    {
+        auto* node = new (std::nothrow) Node(std::move(item));
+        if (node == nullptr) {
+            return false;
+        }
+        Node* head = m_inStack.load(std::memory_order_relaxed);
+        do {
+            node->next = head;
+        } while (!m_inStack.compare_exchange_weak(
+            head, node, std::memory_order_release, std::memory_order_relaxed));
+        m_count.fetch_add(1, std::memory_order_release);
+        return true;
+    }
+
+    template <typename Consume>
+    bool try_pop_to(Consume&& consume) noexcept
+    {
+        if (m_count.load(std::memory_order_relaxed) == 0) [[likely]] {
+            return false;
+        }
+        return try_pop_slow(std::forward<Consume>(consume));
+    }
+
+    bool try_pop(T& out) noexcept
+    {
+        return try_pop_to([&out](T&& item) noexcept {
+            out = std::move(item);
+        });
+    }
+
+    [[nodiscard]] bool empty() const noexcept
+    {
+        return m_count.load(std::memory_order_acquire) == 0;
+    }
+
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return m_count.load(std::memory_order_relaxed);
     }
 
 private:
-    void destroy_when_unreferenced() noexcept
+    struct Node
     {
-        if (!m_constructed) {
-            return;
+        Node* next = nullptr;
+        T value;
+
+        explicit Node(T&& item) noexcept
+            : value(std::move(item))
+        {
         }
-        auto* ptr = std::launder(reinterpret_cast<IntrusiveChannelWaiter<T>*>(m_storage));
-        while (ptr->refs.load(std::memory_order_acquire) != 0) {
+    };
+
+    template <typename Consume>
+    bool try_pop_slow(Consume&& consume) noexcept
+    {
+        while (m_popLock.test_and_set(std::memory_order_acquire)) {
             channel_cpu_pause();
         }
-        std::destroy_at(ptr);
-        m_constructed = false;
+        if (m_outHead == nullptr) {
+            Node* in = m_inStack.exchange(nullptr, std::memory_order_acq_rel);
+            while (in != nullptr) {
+                Node* next = in->next;
+                in->next = m_outHead;
+                m_outHead = in;
+                in = next;
+            }
+        }
+        Node* node = m_outHead;
+        if (node == nullptr) {
+            m_popLock.clear(std::memory_order_release);
+            return false;
+        }
+        m_outHead = node->next;
+        m_count.fetch_sub(1, std::memory_order_release);
+        m_popLock.clear(std::memory_order_release);
+        consume(std::move(node->value));
+        delete node;
+        return true;
     }
 
-    alignas(IntrusiveChannelWaiter<T>) std::byte m_storage[sizeof(IntrusiveChannelWaiter<T>)];
-    bool m_constructed = false;
+    std::atomic<size_t> m_count{0};
+    std::atomic<Node*> m_inStack{nullptr};
+    std::atomic_flag m_popLock = ATOMIC_FLAG_INIT;
+    Node* m_outHead = nullptr;
 };
 
 /**
@@ -333,6 +486,14 @@ public:
     {
         WaiterPtr ignored;
         while (try_dequeue(ignored)) {
+            ChannelWaiterState expected = ChannelWaiterState::kWaiting;
+            (void)ignored->state.compare_exchange_strong(
+                expected,
+                ChannelWaiterState::kCancelled,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire);
+            ignored->completionWaker->clear_waker();
+            ignored.reset();
         }
     }
 

@@ -1,5 +1,3 @@
-import galay.utils;
-
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -12,6 +10,8 @@ import galay.utils;
 #include <thread>
 #include <type_traits>
 #include <utility>
+
+import galay.utils;
 
 int main() {
     using namespace galay::utils;
@@ -74,8 +74,9 @@ int main() {
     queue.append("ab", 2);
     assert(queue.view(0, 2) == "ab");
 
-    Bytes bytes("mod", 3);
-    assert(bytes.to_string_view() == "mod");
+    auto bytes_res = Bytes::create("mod", 3);
+    assert(bytes_res.has_value());
+    assert(bytes_res->to_string_view() == "mod");
 
     RingBuffer ring(4);
     assert(ring.try_write_batch("xy", 2) == 2);
@@ -106,7 +107,9 @@ int main() {
     hash.add_node(NodeConfig{"node-a", "127.0.0.1:1", 1});
     assert(hash.node_count() == 1);
 
-    BloomFilter<std::string> bloom(256);
+    auto bloom_res = BloomFilter<std::string>::create(256);
+    assert(bloom_res.has_value());
+    auto& bloom = *bloom_res;
     assert(!bloom.possibly_contains("abc"));
     bloom.add("abc");
     assert(bloom.possibly_contains("abc"));
@@ -120,7 +123,7 @@ int main() {
     assert(mvcc.get_current_value() != nullptr);
 
     HuffmanTable<char> huffman;
-    huffman.add_code('a', 0, 1);
+    assert(huffman.add_code('a', 0, 1).has_value());
     assert(huffman.has_symbol('a'));
 
     App cliApp("smoke");

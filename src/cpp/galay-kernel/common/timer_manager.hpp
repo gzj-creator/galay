@@ -66,7 +66,7 @@ namespace galay::kernel
          * @param tickDuration 每 tick 的纳秒数；决定定时器精度与 tick() 推进开销
          */
         explicit TimingWheelTimerManager(uint64_t tickDuration = 1000000ULL)
-            : m_tickDuration(tickDuration)
+            : m_tickDuration(tickDuration > 0 ? tickDuration : 1ULL)
             , m_size(0)
             , m_owner_tag(detail::current_thread_timer_tag())
             , m_startTime(std::chrono::steady_clock::now())
@@ -110,6 +110,18 @@ namespace galay::kernel
             rebind_all_nodes();
         }
 
+        void begin_ready_pass() noexcept
+        {
+            m_ready_pass_active = true;
+            m_now_ns = 0;
+        }
+
+        void end_ready_pass() noexcept
+        {
+            m_ready_pass_active = false;
+            m_now_ns = 0;
+        }
+
         /**
          * @brief 清空时间轮并释放所有持有的定时器引用
          * @return 无返回值
@@ -145,20 +157,9 @@ namespace galay::kernel
                 return false;
             }
 
-            // 单次时钟采样同时用于懒计算过期时间和计算目标槽位。
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t nowNs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now.time_since_epoch()).count());
+            // 单次时钟采样同时用于懒计算过期时间和计算目标槽位；ready pass 内对常规超时复用 m_now_ns。
+            const uint64_t nowNs = sample_now_ns_for_push(timer->get_delay());
             const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
-
-            // 空闲时间轮重新以当前时刻作为基准，避免首个新定时器被历史 tick 立即冲刷。
-            // tick() 推进期间（到期回调里重新提交）不能重置：外层循环仍按旧纪元的
-            // targetTick 推进，重置后会把新定时器立即扫出。
-            if (m_size == 0 && !m_advancing) {
-                m_startTime = now;
-                m_core.reset(0);
-            }
 
             // 计算剩余时间（纳秒）
             if (expireTimeNs <= nowNs) {
@@ -184,16 +185,8 @@ namespace galay::kernel
                 return false;
             }
 
-            const auto now = std::chrono::steady_clock::now();
-            const uint64_t nowNs = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::nanoseconds>(
-                    now.time_since_epoch()).count());
+            const uint64_t nowNs = sample_now_ns_for_push(timer->get_delay());
             const uint64_t expireTimeNs = timer->get_expire_time(nowNs);
-
-            if (m_size == 0 && !m_advancing) {
-                m_startTime = now;
-                m_core.reset(0);
-            }
 
             if (expireTimeNs <= nowNs) {
                 timer->handle_timeout();
@@ -405,10 +398,37 @@ namespace galay::kernel
             m_core.reset(0);
         }
 
+        uint64_t sample_now_ns_for_push(uint64_t delay_ns) noexcept
+        {
+            const bool can_reuse_cached =
+                m_ready_pass_active &&
+                m_now_ns != 0 &&
+                !(m_size == 0 && !m_advancing) &&
+                delay_ns >= 2'000'000ULL &&
+                delay_ns >= m_tickDuration * 2ULL;
+            if (can_reuse_cached) {
+                return m_now_ns;
+            }
+            const auto now = std::chrono::steady_clock::now();
+            const uint64_t now_ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    now.time_since_epoch()).count());
+            if (m_size == 0 && !m_advancing) {
+                m_startTime = now;
+                m_core.reset(0);
+            }
+            if (m_ready_pass_active) {
+                m_now_ns = now_ns;
+            }
+            return now_ns;
+        }
+
         detail::TimerWheelCore m_core;                         ///< 分层时间轮引擎
         uint64_t m_tickDuration;                               ///< 每 tick 的纳秒数
         size_t m_size;                                         ///< 活跃定时器总数
+        uint64_t m_now_ns = 0;                                 ///< 当前 ready pass 缓存的纳秒时钟采样
         bool m_advancing = false;                              ///< tick() 正在推进游标
+        bool m_ready_pass_active = false;                      ///< 当前是否处于调度器 ready pass 内
         uint64_t m_owner_tag;                                  ///< owner 线程唯一标签
         std::chrono::steady_clock::time_point m_startTime;     ///< 时间轮纪元时间点
     };

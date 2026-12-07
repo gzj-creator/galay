@@ -235,28 +235,11 @@ void report_startup_error(const char* operation, std::uint64_t error_code) noexc
               << " code_hex=0x" << std::hex << error_code << std::dec << '\n';
 }
 
-// Preserve partial frames across receive timeouts and keep one request in flight.
-Task<std::expected<std::size_t, IOError>> read_exact(
-    AsyncTcpSocket& socket, char* buffer, std::size_t length)
+// Preserve partial frames across receive timeouts and keep one request in flight
+// without allocating a child Task per read.
+auto read_exact(AsyncTcpSocket& socket, char* buffer, std::size_t length)
 {
-    std::size_t offset = 0;
-    while (offset < length) {
-        auto result = co_await socket.recv(buffer + offset, length - offset)
-            .timeout(kRecvTimeout);
-        if (!result) {
-            if (IOError::contains(result.error().code(), kTimeout) &&
-                g_phase.load(std::memory_order_acquire) != Phase::stopped) {
-                g_recv_timeouts.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            co_return std::unexpected(result.error());
-        }
-        if (*result == 0) {
-            co_return std::unexpected(IOError(kClosed, 0));
-        }
-        offset += *result;
-    }
-    co_return offset;
+    return socket.read_exact(buffer, length).timeout(kRecvTimeout);
 }
 
 auto write_all(AsyncTcpSocket& socket, const char* buffer, std::size_t length)
@@ -273,14 +256,12 @@ Task<void> tcp_server_connection(AsyncTcpSocket client, std::size_t connection_i
     }
 
     std::array<char, kPayloadBytes> buffer{};
+    std::size_t read_offset = 0;
     while (g_phase.load(std::memory_order_acquire) != Phase::stopped) {
-        auto read_task = co_await read_exact(client, buffer.data(), buffer.size());
-        if (!read_task) {
-            add_counter(g_runtime_errors);
-            break;
-        }
-        auto& read_result = *read_task;
+        auto read_op = read_exact(client, buffer.data() + read_offset, buffer.size() - read_offset);
+        auto read_result = co_await read_op;
         if (!read_result) {
+            read_offset += read_op.m_inner.machine().offset;
             if (IOError::contains(read_result.error().code(), kTimeout)) {
                 g_recv_timeouts.fetch_add(1, std::memory_order_relaxed);
                 continue;
@@ -288,6 +269,7 @@ Task<void> tcp_server_connection(AsyncTcpSocket client, std::size_t connection_i
             record_error(read_result.error().code());
             break;
         }
+        read_offset = 0;
         const bool measured_frame = buffer[0] == kMeasuredMarker;
         if (measured_frame) {
             add_counter(g_server_received);
@@ -471,18 +453,26 @@ Task<void> tcp_benchmark_client(int client_id)
             add_counter(g_client_bytes_sent, payload.size());
         }
 
-        auto receive_task = co_await read_exact(client, response.data(), response.size());
-        if (!receive_task) {
-            add_counter(g_runtime_errors);
-            break;
-        }
-        auto& receive_result = *receive_task;
-        if (!receive_result) {
-            if (IOError::contains(receive_result.error().code(), kTimeout)) {
-                g_recv_timeouts.fetch_add(1, std::memory_order_relaxed);
-                continue;
+        std::size_t receive_offset = 0;
+        bool receive_ok = true;
+        while (receive_offset < response.size()) {
+            auto receive_op = read_exact(
+                client, response.data() + receive_offset, response.size() - receive_offset);
+            auto receive_result = co_await receive_op;
+            if (!receive_result) {
+                receive_offset += receive_op.m_inner.machine().offset;
+                if (IOError::contains(receive_result.error().code(), kTimeout) &&
+                    g_phase.load(std::memory_order_acquire) != Phase::stopped) {
+                    g_recv_timeouts.fetch_add(1, std::memory_order_relaxed);
+                    continue;
+                }
+                record_error(receive_result.error().code());
+                receive_ok = false;
+                break;
             }
-            record_error(receive_result.error().code());
+            receive_offset = response.size();
+        }
+        if (!receive_ok) {
             break;
         }
         if (response != payload) {

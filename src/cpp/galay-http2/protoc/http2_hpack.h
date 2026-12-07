@@ -217,6 +217,7 @@ public:
         HpackEncoder copy;
         copy.m_dynamic_table = m_dynamic_table.clone();
         copy.m_pending_table_size = m_pending_table_size;
+        copy.m_min_pending_table_size = m_min_pending_table_size;
         copy.m_use_huffman = m_use_huffman;
         copy.m_table_size_update_pending = m_table_size_update_pending;
         return copy;
@@ -246,6 +247,7 @@ private:
 
     HpackDynamicTable m_dynamic_table;
     size_t m_pending_table_size = 0;
+    size_t m_min_pending_table_size = SIZE_MAX;
     bool m_use_huffman = true;  // 是否对缩短字节数的字面字符串启用 Huffman 编码
     bool m_table_size_update_pending = false;
 };
@@ -295,6 +297,9 @@ public:
     // 设置头部列表最大大小（RFC 7541 字段大小累计）
     void set_max_header_list_size(size_t size);
     size_t max_header_list_size() const { return m_max_header_list_size; }
+    bool last_decode_exceeded_header_list_size() const noexcept {
+        return m_last_header_list_size_exceeded;
+    }
 
     // 获取动态表
     HpackDynamicTable& dynamic_table() { return m_dynamic_table; }
@@ -307,6 +312,7 @@ public:
         HpackDecoder copy(m_max_table_size);
         copy.m_dynamic_table = m_dynamic_table.clone();
         copy.m_max_header_list_size = m_max_header_list_size;
+        copy.m_last_header_list_size_exceeded = m_last_header_list_size_exceeded;
         return copy;
     }
 
@@ -332,6 +338,7 @@ private:
     HpackDynamicTable m_dynamic_table;
     size_t m_max_table_size;
     size_t m_max_header_list_size = static_cast<size_t>(-1);
+    bool m_last_header_list_size_exceeded = false;
 };
 
 /**

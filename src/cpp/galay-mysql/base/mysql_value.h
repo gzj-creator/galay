@@ -11,15 +11,99 @@
 #ifndef GALAY_MYSQL_VALUE_H
 #define GALAY_MYSQL_VALUE_H
 
-#include <string>
-#include <vector>
-#include <optional>
+#include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace galay::mysql
 {
+
+class MysqlResultSet;
+
+namespace detail
+{
+
+struct MysqlArenaCell
+{
+    uint32_t block_idx = 0;
+    uint32_t offset = 0;
+    uint32_t length = 0;
+    bool is_null = true;
+};
+
+struct MysqlResultArena
+{
+    std::vector<std::string> blocks;
+    std::vector<MysqlArenaCell> cells;
+    size_t next_block_capacity = 4096;
+
+    void reserve_cells(size_t total_cells)
+    {
+        if (cells.capacity() < total_cells) {
+            cells.reserve(total_cells);
+        }
+    }
+
+    void append_null()
+    {
+        cells.push_back(MysqlArenaCell{0, 0, 0, true});
+    }
+
+    void append_bytes(const char* data, size_t len)
+    {
+        if (len == 0) {
+            cells.push_back(MysqlArenaCell{0, 0, 0, false});
+            return;
+        }
+        if (blocks.empty() || blocks.back().size() + len > blocks.back().capacity()) {
+            const size_t cap = len > next_block_capacity ? len : next_block_capacity;
+            std::string block;
+            block.reserve(cap);
+            blocks.push_back(std::move(block));
+            if (next_block_capacity < (1ULL << 20)) {
+                next_block_capacity <<= 1;
+            }
+        }
+        std::string& cur = blocks.back();
+        const uint32_t block_idx = static_cast<uint32_t>(blocks.size() - 1);
+        const uint32_t offset = static_cast<uint32_t>(cur.size());
+        cur.append(data, len);
+        cells.push_back(MysqlArenaCell{block_idx, offset, static_cast<uint32_t>(len), false});
+    }
+
+    [[nodiscard]] std::string_view cell_view(const MysqlArenaCell& cell) const noexcept
+    {
+        if (cell.is_null || cell.length == 0) {
+            return {};
+        }
+        const std::string& blk = blocks[cell.block_idx];
+        return std::string_view(blk.data() + cell.offset, cell.length);
+    }
+
+    [[nodiscard]] std::unique_ptr<MysqlResultArena> clone() const
+    {
+        auto copy = std::make_unique<MysqlResultArena>();
+        copy->blocks.reserve(blocks.size());
+        for (const auto& blk : blocks) {
+            std::string dup;
+            dup.reserve(blk.size());
+            dup.assign(blk.data(), blk.size());
+            copy->blocks.push_back(std::move(dup));
+        }
+        copy->cells = cells;
+        copy->next_block_capacity = next_block_capacity;
+        return copy;
+    }
+};
+
+} // namespace detail
 
 /**
  * @brief MySQL字段类型枚举
@@ -106,133 +190,43 @@ public:
      */
     [[nodiscard]] MysqlField clone() const;
 
-    /**
-     * @brief 获取列名
-     * @return const std::string& 引用
-     */
     const std::string& name() const { return m_name; }
-    /**
-     * @brief 获取字段类型
-     * @return 当前对象的类型、状态或错误码
-     */
     MysqlFieldType type() const { return m_type; }
-    /**
-     * @brief 获取字段标志
-     * @return uint16_t 操作结果
-     */
     uint16_t flags() const { return m_flags; }
-    /**
-     * @brief 获取列长度
-     * @return 对应的大小或数量
-     */
     uint32_t column_length() const { return m_column_length; }
-    /**
-     * @brief 获取小数位数
-     * @return uint8_t 操作结果
-     */
     uint8_t decimals() const { return m_decimals; }
 
-    /**
-     * @brief 设置目录名
-     * @param catalog 目录名称
-     * @return 无返回值
-     */
     void set_catalog(std::string catalog) { m_catalog = std::move(catalog); }
-    /**
-     * @brief 设置数据库名
-     * @param schema 数据库 schema 名称
-     * @return 无返回值
-     */
     void set_schema(std::string schema) { m_schema = std::move(schema); }
-    /**
-     * @brief 设置表名
-     * @param table 表名称
-     * @return 无返回值
-     */
     void set_table(std::string table) { m_table = std::move(table); }
-    /**
-     * @brief 设置原始表名
-     * @param org_table 原始表名称
-     * @return 无返回值
-     */
     void set_org_table(std::string org_table) { m_org_table = std::move(org_table); }
-    /**
-     * @brief 设置原始列名
-     * @param org_name 原始字段名称
-     * @return 无返回值
-     */
     void set_org_name(std::string org_name) { m_org_name = std::move(org_name); }
-    /**
-     * @brief 设置字符集
-     * @param cs 字符集编号
-     * @return 无返回值
-     */
     void set_character_set(uint16_t cs) { m_character_set = cs; }
 
-    /**
-     * @brief 获取目录名
-     * @return const std::string& 引用
-     */
     const std::string& catalog() const { return m_catalog; }
-    /**
-     * @brief 获取数据库名
-     * @return const std::string& 引用
-     */
     const std::string& schema() const { return m_schema; }
-    /**
-     * @brief 获取表名
-     * @return const std::string& 引用
-     */
     const std::string& table() const { return m_table; }
-    /**
-     * @brief 获取原始表名
-     * @return const std::string& 引用
-     */
     const std::string& org_table() const { return m_org_table; }
-    /**
-     * @brief 获取原始列名
-     * @return const std::string& 引用
-     */
     const std::string& org_name() const { return m_org_name; }
-    /**
-     * @brief 获取字符集
-     * @return uint16_t 操作结果
-     */
     uint16_t character_set() const { return m_character_set; }
 
-    /**
-     * @brief 是否不允许NULL
-     * @return 满足所检查条件时返回 true，否则返回 false
-     */
     bool is_not_null() const { return m_flags & NOT_NULL_FLAG; }
-    /**
-     * @brief 是否为主键
-     * @return 满足所检查条件时返回 true，否则返回 false
-     */
     bool is_primary_key() const { return m_flags & PRI_KEY_FLAG; }
-    /**
-     * @brief 是否自增
-     * @return 满足所检查条件时返回 true，否则返回 false
-     */
     bool is_auto_increment() const { return m_flags & AUTO_INCREMENT_FLAG; }
-    /**
-     * @brief 是否无符号
-     * @return 满足所检查条件时返回 true，否则返回 false
-     */
     bool is_unsigned() const { return m_flags & UNSIGNED_FLAG; }
 
 private:
-    std::string m_catalog;                          ///< 目录名
-    std::string m_schema;                           ///< 数据库名
-    std::string m_table;                            ///< 表名
-    std::string m_org_table;                        ///< 原始表名
-    std::string m_name;                             ///< 列名
-    std::string m_org_name;                         ///< 原始列名
-    uint32_t m_column_length = 0;                   ///< 列长度
-    uint16_t m_character_set = 0;                   ///< 字符集编码
-    uint16_t m_flags = 0;                           ///< 字段标志位
-    MysqlFieldType m_type = MysqlFieldType::NULL_TYPE; ///< 字段类型
-    uint8_t m_decimals = 0;                         ///< 小数位数
+    std::string m_catalog;                              ///< 目录名
+    std::string m_schema;                               ///< 数据库名
+    std::string m_table;                                ///< 表名
+    std::string m_org_table;                            ///< 原始表名
+    std::string m_name;                                 ///< 列名
+    std::string m_org_name;                             ///< 原始列名
+    uint32_t m_column_length = 0;                       ///< 列长度
+    uint16_t m_character_set = 0;                       ///< 字符集编码
+    uint16_t m_flags = 0;                               ///< 字段标志位
+    MysqlFieldType m_type = MysqlFieldType::NULL_TYPE;  ///< 字段类型
+    uint8_t m_decimals = 0;                             ///< 小数位数
 
     MysqlField(const MysqlField&) = delete;
     MysqlField& operator=(const MysqlField&) = delete;
@@ -240,15 +234,15 @@ private:
 
 /**
  * @brief 单行数据
- * @details 表示MySQL结果集中的一行，每列值以optional<string>形式存储，
- *          nullopt表示该列为NULL。
+ * @details 表示MySQL结果集中的一行。支持紧凑连续内存池(MysqlResultArena)后端存储，
+ *          按需延迟物化 optional<string> 数组以消除逐单元格小内存分配。
  */
 class MysqlRow
 {
 public:
     MysqlRow() = default;
-    MysqlRow(MysqlRow&&) noexcept = default;
-    MysqlRow& operator=(MysqlRow&&) noexcept = default;
+    MysqlRow(MysqlRow&& other) noexcept;
+    MysqlRow& operator=(MysqlRow&& other) noexcept;
 
     /**
      * @brief 构造指定列值的行
@@ -266,12 +260,16 @@ public:
      * @brief 获取列数
      * @return 对应的大小或数量
      */
-    size_t size() const { return m_values.size(); }
+    size_t size() const noexcept
+    {
+        return m_arena != nullptr ? static_cast<size_t>(m_col_count) : m_values.size();
+    }
+
     /**
      * @brief 判断是否为空行
      * @return 为空时返回 true，否则返回 false
      */
-    bool empty() const { return m_values.empty(); }
+    bool empty() const noexcept { return size() == 0; }
 
     /**
      * @brief 通过索引访问列值
@@ -292,7 +290,14 @@ public:
      * @param index 列索引
      * @return 为NULL时返回true
      */
-    bool is_null(size_t index) const;
+    bool is_null(size_t index) const noexcept;
+
+    /**
+     * @brief 零拷贝读取指定列的字符串视图
+     * @param index 列索引
+     * @return 非NULL时返回列内容视图，越界或NULL返回 nullopt
+     */
+    std::optional<std::string_view> get_string_view(size_t index) const noexcept;
 
     /**
      * @brief 获取指定列的字符串值
@@ -308,7 +313,7 @@ public:
      * @param default_val 列为NULL或转换失败时的默认值
      * @return 整数值
      */
-    int64_t get_int64(size_t index, int64_t default_val = 0) const;
+    int64_t get_int64(size_t index, int64_t default_val = 0) const noexcept;
 
     /**
      * @brief 获取指定列的无符号64位整数值
@@ -316,7 +321,7 @@ public:
      * @param default_val 列为NULL或转换失败时的默认值
      * @return 整数值
      */
-    uint64_t get_uint64(size_t index, uint64_t default_val = 0) const;
+    uint64_t get_uint64(size_t index, uint64_t default_val = 0) const noexcept;
 
     /**
      * @brief 获取指定列的双精度浮点值
@@ -324,16 +329,39 @@ public:
      * @param default_val 列为NULL或转换失败时的默认值
      * @return 浮点值
      */
-    double get_double(size_t index, double default_val = 0.0) const;
+    double get_double(size_t index, double default_val = 0.0) const noexcept;
 
     /**
      * @brief 获取所有列值的引用
      * @return 列值数组的常量引用
      */
-    const std::vector<std::optional<std::string>>& values() const { return m_values; }
+    const std::vector<std::optional<std::string>>& values() const;
 
 private:
-    std::vector<std::optional<std::string>> m_values; ///< 列值数组
+    friend class MysqlResultSet;
+
+    MysqlRow(const detail::MysqlResultArena* arena,
+             uint32_t cell_offset,
+             uint32_t col_count) noexcept
+        : m_arena(arena)
+        , m_cell_offset(cell_offset)
+        , m_col_count(col_count)
+        , m_values_materialized(false)
+    {
+    }
+
+    void rebind_arena(const detail::MysqlResultArena* arena) noexcept
+    {
+        m_arena = arena;
+    }
+
+    void ensure_materialized() const;
+
+    const detail::MysqlResultArena* m_arena = nullptr;
+    uint32_t m_cell_offset = 0;
+    uint32_t m_col_count = 0;
+    mutable bool m_values_materialized = true;
+    mutable std::vector<std::optional<std::string>> m_values; ///< 列值数组（按需物化或独立持有）
 
     MysqlRow(const MysqlRow&) = delete;
     MysqlRow& operator=(const MysqlRow&) = delete;
@@ -357,165 +385,51 @@ public:
      */
     [[nodiscard]] MysqlResultSet clone() const;
 
-    /**
-     * @brief 添加列定义
-     * @param field 列定义
-     * @return 无返回值
-     */
     void add_field(MysqlField field);
-
-    /**
-     * @brief 预分配列定义空间
-     * @param n 预分配数量
-     * @return 无返回值
-     */
     void reserve_fields(size_t n) { m_fields.reserve(n); }
-
-    /**
-     * @brief 获取列数
-     * @return 列数量
-     */
     size_t field_count() const { return m_fields.size(); }
-
-    /**
-     * @brief 获取指定索引的列定义（调用方需保证 index < field_count()）
-     * @param index 列索引
-     * @return 列定义引用
-     */
     const MysqlField& field(size_t index) const noexcept;
-
-    /**
-     * @brief 带边界检查获取指定索引的列定义（无异常）
-     * @param index 列索引
-     * @return 索引有效时返回列定义指针，越界返回 nullptr
-     */
     const MysqlField* try_field(size_t index) const noexcept;
-
-    /**
-     * @brief 获取所有列定义
-     * @return 列定义数组的常量引用
-     */
     const std::vector<MysqlField>& fields() const { return m_fields; }
 
-    /**
-     * @brief 添加行数据
-     * @param row 行数据
-     * @return 无返回值
-     */
     void add_row(MysqlRow row);
-
-    /**
-     * @brief 预分配行数据空间
-     * @param n 预分配数量
-     * @return 无返回值
-     */
-    void reserve_rows(size_t n) { m_rows.reserve(n); }
-
-    /**
-     * @brief 获取行数
-     * @return 行数量
-     */
+    void add_arena_row(std::span<const std::optional<std::string_view>> cells);
+    void reserve_rows(size_t n);
     size_t row_count() const { return m_rows.size(); }
-
-    /**
-     * @brief 获取指定索引的行数据（调用方需保证 index < row_count()）
-     * @param index 行索引
-     * @return 行数据引用
-     */
     const MysqlRow& row(size_t index) const noexcept;
-
-    /**
-     * @brief 带边界检查获取指定索引的行数据（无异常）
-     * @param index 行索引
-     * @return 索引有效时返回行数据指针，越界返回 nullptr
-     */
     const MysqlRow* try_row(size_t index) const noexcept;
-
-    /**
-     * @brief 获取所有行数据
-     * @return 行数据数组的常量引用
-     */
     const std::vector<MysqlRow>& rows() const { return m_rows; }
 
-    /**
-     * @brief 按列名查找列索引
-     * @param name 列名
-     * @return 列索引，未找到返回-1
-     */
-    int find_field(const std::string& name) const;
+    int find_field(std::string_view name) const noexcept;
 
-    // OK包信息
-    /**
-     * @brief 设置影响行数
-     * @param n 数量
-     * @return 无返回值
-     */
     void set_affected_rows(uint64_t n) { m_affected_rows = n; }
-    /**
-     * @brief 设置最后插入ID
-     * @param id 标识符
-     * @return 无返回值
-     */
     void set_last_insert_id(uint64_t id) { m_last_insert_id = id; }
-    /**
-     * @brief 设置警告数
-     * @param w 等待节点
-     * @return 无返回值
-     */
     void set_warnings(uint16_t w) { m_warnings = w; }
-    /**
-     * @brief 设置状态标志
-     * @param f 响应处理回调
-     * @return 无返回值
-     */
     void set_status_flags(uint16_t f) { m_status_flags = f; }
-    /**
-     * @brief 设置附加信息
-     * @param info 信息对象
-     * @return 无返回值
-     */
     void set_info(std::string info) { m_info = std::move(info); }
 
-    /**
-     * @brief 获取影响行数
-     * @return uint64_t 操作结果
-     */
     uint64_t affected_rows() const { return m_affected_rows; }
-    /**
-     * @brief 获取最后插入ID
-     * @return uint64_t 操作结果
-     */
     uint64_t last_insert_id() const { return m_last_insert_id; }
-    /**
-     * @brief 获取警告数
-     * @return uint16_t 操作结果
-     */
     uint16_t warnings() const { return m_warnings; }
-    /**
-     * @brief 获取状态标志
-     * @return uint16_t 操作结果
-     */
     uint16_t status_flags() const { return m_status_flags; }
-    /**
-     * @brief 获取附加信息
-     * @return const std::string& 引用
-     */
     const std::string& info() const { return m_info; }
 
-    /**
-     * @brief 判断是否包含结果集（有列定义）
-     * @return 有列定义时返回true，仅OK包时返回false
-     */
     bool has_result_set() const { return !m_fields.empty(); }
 
+    /** @brief 获取或延迟创建底层连续单元格内存池（内部解析器快速路径使用）。 */
+    detail::MysqlResultArena& ensure_arena();
+    /** @brief 提交由 ensure_arena() 写入的一行单元格。 */
+    void commit_arena_row(uint32_t cell_offset, uint32_t col_count);
+
 private:
-    std::vector<MysqlField> m_fields;      ///< 列定义数组
-    std::vector<MysqlRow> m_rows;          ///< 行数据数组
-    std::string m_info;                    ///< 附加信息
-    uint64_t m_affected_rows = 0;          ///< 影响行数
-    uint64_t m_last_insert_id = 0;         ///< 最后插入ID
-    uint16_t m_warnings = 0;               ///< 警告数
-    uint16_t m_status_flags = 0;           ///< 状态标志
+    std::unique_ptr<detail::MysqlResultArena> m_arena; ///< 连续单元格字符串存储池
+    std::vector<MysqlField> m_fields;                  ///< 列定义数组
+    std::vector<MysqlRow> m_rows;                      ///< 行数据数组
+    std::string m_info;                                ///< 附加信息
+    uint64_t m_affected_rows = 0;                      ///< 影响行数
+    uint64_t m_last_insert_id = 0;                     ///< 最后插入ID
+    uint16_t m_warnings = 0;                           ///< 警告数
+    uint16_t m_status_flags = 0;                       ///< 状态标志
 
     MysqlResultSet(const MysqlResultSet&) = delete;
     MysqlResultSet& operator=(const MysqlResultSet&) = delete;

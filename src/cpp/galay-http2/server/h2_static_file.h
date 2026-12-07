@@ -15,6 +15,7 @@
 #include <deque>
 #include <filesystem>
 #include <functional>
+#include <list>
 #include <memory>
 #include <optional>
 #include <string>
@@ -169,8 +170,76 @@ public:
         std::time_t last_modified = 0;
         long mtime_nsec = 0;
         mutable std::atomic<int64_t> validated_at_ns{0};
+        mutable std::atomic<bool> invalidated{false};
         bool body_cached = false;
         bool body_cacheable = false;
+    };
+
+    template <typename Value>
+    class BoundedLruMap {
+    public:
+        struct StrViewHash {
+            using is_transparent = void;
+            size_t operator()(std::string_view sv) const noexcept {
+                return std::hash<std::string_view>{}(sv);
+            }
+        };
+
+        using ListType = std::list<std::pair<std::string, Value>>;
+        using Iterator = typename ListType::iterator;
+
+        Value* find(std::string_view key) noexcept {
+            auto it = m_index.find(key);
+            if (it == m_index.end()) {
+                return nullptr;
+            }
+            m_order.splice(m_order.end(), m_order, it->second);
+            return &it->second->second;
+        }
+
+        void put(std::string_view key, Value value, size_t max_entries) {
+            if (max_entries == 0) {
+                return;
+            }
+            if (auto it = m_index.find(key); it != m_index.end()) {
+                it->second->second = std::move(value);
+                m_order.splice(m_order.end(), m_order, it->second);
+                return;
+            }
+            while (m_index.size() >= max_entries && !m_order.empty()) {
+                m_index.erase(std::string_view(m_order.front().first));
+                m_order.pop_front();
+            }
+            m_order.emplace_back(std::string(key), std::move(value));
+            auto node_it = std::prev(m_order.end());
+            m_index.emplace(std::string_view(node_it->first), node_it);
+        }
+
+        void erase(std::string_view key) noexcept {
+            auto it = m_index.find(key);
+            if (it == m_index.end()) {
+                return;
+            }
+            auto list_it = it->second;
+            m_index.erase(it);
+            m_order.erase(list_it);
+        }
+
+        template <typename Pred>
+        void erase_if(Pred&& pred) {
+            for (auto it = m_order.begin(); it != m_order.end();) {
+                if (pred(it->first, it->second)) {
+                    m_index.erase(std::string_view(it->first));
+                    it = m_order.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+    private:
+        ListType m_order;
+        std::unordered_map<std::string_view, Iterator, StrViewHash, std::equal_to<>> m_index;
     };
 
 private:
@@ -213,12 +282,9 @@ private:
     };
 
     struct SharedStore {
-        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> request_path_cache;
-        std::deque<std::string> request_path_order;
-        std::unordered_map<std::string, std::shared_ptr<const Entry>, TransparentStringHash, std::equal_to<>> entries;
-        std::deque<std::string> entry_order;
-        std::unordered_map<std::string, int64_t, TransparentStringHash, std::equal_to<>> negative_paths;
-        std::deque<std::string> negative_order;
+        BoundedLruMap<std::shared_ptr<const Entry>> request_path_cache;
+        BoundedLruMap<std::shared_ptr<const Entry>> entries;
+        BoundedLruMap<int64_t> negative_paths;
     };
 
     // 返回当前请求命中的共享缓存项指针（热路径仅命中线程本地 L1 索引，无锁且不复制 body）。

@@ -189,9 +189,15 @@ void test_lru_cache() {
         using Cache = LruCache<int, std::string>;
 
         std::vector<Cache::EvictReason> reasons;
-        Cache cache(1, std::nullopt, [&](const int&, const std::string&, Cache::EvictReason reason) {
+        Cache* cache_ptr = nullptr;
+        Cache cache(1, std::nullopt, [&](const int& evicted_key, const std::string&, Cache::EvictReason reason) {
+            if (cache_ptr != nullptr) {
+                assert(!cache_ptr->contains(evicted_key));
+                assert(cache_ptr->size() == 1);
+            }
             reasons.push_back(reason);
         });
+        cache_ptr = &cache;
 
         cache.put(1, "one");
         cache.put(2, "two");
@@ -322,12 +328,14 @@ void test_lru_cache() {
         cache.put(1, "one");
         cache.put(2, "two");
 
-        assert(constCache.get(1) != nullptr && *constCache.get(1) == "one");
+        assert(constCache.contains(1));
+        assert(constCache.peek(1) != nullptr && *constCache.peek(1) == "one");
+        assert(constCache.size() == 2);
         cache.put(3, "three");
 
-        assert(cache.get(2) == nullptr);
-        assert(cache.get(1) != nullptr);
-        assert(cache.get(3) != nullptr);
+        assert(!constCache.contains(1));
+        assert(constCache.peek(2) != nullptr && *constCache.peek(2) == "two");
+        assert(constCache.peek(3) != nullptr && *constCache.peek(3) == "three");
     }
 
     {

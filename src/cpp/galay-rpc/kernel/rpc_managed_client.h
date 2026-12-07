@@ -117,26 +117,64 @@ public:
      * @return endpoint快照或发现错误
      */
     std::expected<RpcEndpointList, RpcError> refresh(const std::string& service) {
-        auto endpoints = m_discovery->resolve(service);
-        if (!endpoints.has_value()) {
-            return std::unexpected(endpoints.error());
-        }
-        for (const auto& endpoint : endpoints.value()) {
-            auto ensure_result = m_pool.ensure_endpoint(endpoint);
-            if (!ensure_result.has_value()) {
-                return std::unexpected(ensure_result.error());
+        if constexpr (requires(Discovery& d, const std::string& s) { d.resolve(s); }) {
+            auto endpoints = m_discovery->resolve(service);
+            if (!endpoints.has_value()) {
+                return std::unexpected(endpoints.error());
             }
+            return apply_refreshed_endpoints(service, std::move(endpoints.value()));
+        } else if constexpr (requires(Discovery& d, const std::string& s) { d.resolve_infos(s); }) {
+            auto infos = m_discovery->resolve_infos(service);
+            if (!infos.has_value()) {
+                return std::unexpected(infos.error());
+            }
+            return apply_refreshed_endpoints(service, infos_to_endpoint_list(*infos));
+        } else {
+            auto infos = m_discovery->discover(service);
+            if (!infos.has_value()) {
+                return std::unexpected(infos.error());
+            }
+            return apply_refreshed_endpoints(service, infos_to_endpoint_list(*infos));
         }
+    }
 
-        StateSpinGuard lock(m_state_lock);
-        if (m_closed) {
-            return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
-                                            "RPC connection pool is shut down"));
+    /**
+     * @brief 异步刷新并缓存服务发现快照（协程路径优先使用，避免阻塞 IOScheduler）
+     */
+    Task<std::expected<RpcEndpointList, RpcError>> refresh_async(std::string service) {
+        if constexpr (requires(Discovery& d, std::string s) { d.resolve_async(std::move(s)); }) {
+            auto async_res = co_await m_discovery->resolve_async(service);
+            if (!async_res.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, async_res.error().message()));
+            }
+            if (!async_res->has_value()) {
+                co_return std::unexpected(async_res->error());
+            }
+            co_return apply_refreshed_endpoints(service, std::move(async_res->value()));
+        } else if constexpr (requires(Discovery& d, std::string s) { d.resolve_infos_async(std::move(s)); }) {
+            auto async_res = co_await m_discovery->resolve_infos_async(service);
+            if (!async_res.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, async_res.error().message()));
+            }
+            if (!async_res->has_value()) {
+                co_return std::unexpected(async_res->error());
+            }
+            co_return apply_refreshed_endpoints(service, infos_to_endpoint_list(async_res->value()));
+        } else if constexpr (requires(Discovery& d, std::string s) { d.discover_async(std::move(s)); }) {
+            auto async_res = co_await m_discovery->discover_async(service);
+            if (!async_res.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, async_res.error().message()));
+            }
+            if (!async_res->has_value()) {
+                co_return std::unexpected(async_res->error());
+            }
+            co_return apply_refreshed_endpoints(service, infos_to_endpoint_list(async_res->value()));
+        } else {
+            co_return refresh(service);
         }
-        auto& snapshot = m_services[service];
-        snapshot.endpoints = std::move(endpoints.value());
-        snapshot.next_index = 0;
-        return snapshot.endpoints;
     }
 
     /**
@@ -189,7 +227,8 @@ public:
         const auto cooldown = m_config.unavailable_cooldown.count() > 0
             ? m_config.unavailable_cooldown
             : std::chrono::milliseconds(1000);
-        const auto until = std::chrono::steady_clock::now() + cooldown;
+        const auto until = detail::saturating_add_time_point(
+            std::chrono::steady_clock::now(), cooldown);
         StateSpinGuard lock(m_state_lock);
         m_unavailable_endpoints[endpoint.key()] = until;
     }
@@ -453,6 +492,18 @@ private:
         co_return std::move(result);
     }
 
+    template <typename InfoRange>
+    static RpcEndpointList infos_to_endpoint_list(const InfoRange& infos) {
+        RpcEndpointList out;
+        out.reserve(infos.size());
+        for (const auto& info : infos) {
+            if (info.selectable()) {
+                out.push_back(RpcEndpoint{info.host, info.port});
+            }
+        }
+        return out;
+    }
+
     static bool is_endpoint_failure(const RpcError& error) {
         return error.code() == RpcErrorCode::kConnectionClosed ||
                error.code() == RpcErrorCode::kUnavailable ||
@@ -468,26 +519,34 @@ private:
                                                std::string method,
                                                std::vector<char> payload,
                                                RpcCallOptions options) {
-        auto count_result = ensure_endpoint_count(service);
-        if (!count_result.has_value()) {
-            co_return RpcManagedCallResult(std::unexpected(count_result.error()));
+        auto count_task = co_await ensure_endpoint_count_async(service);
+        if (!count_task.has_value()) {
+            co_return RpcManagedCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, count_task.error().message())));
         }
-        const size_t attempts = std::max<size_t>(1, count_result.value());
+        if (!count_task->has_value()) {
+            co_return RpcManagedCallResult(std::unexpected(count_task->error()));
+        }
+        const size_t attempts = std::max<size_t>(1, count_task->value());
         RpcError last_error(RpcErrorCode::kUnavailable, "RPC service has no allowed endpoints");
 
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            auto selected = select_endpoint(service);
-            if (!selected.has_value()) {
-                co_return RpcManagedCallResult(std::unexpected(selected.error()));
+            auto selected_task = co_await select_endpoint_async(service);
+            if (!selected_task.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, selected_task.error().message())));
+            }
+            if (!selected_task->has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(selected_task->error()));
             }
 
             auto endpoint_task_result = (attempt + 1 == attempts)
-                ? co_await call_endpoint_owned(*selected,
+                ? co_await call_endpoint_owned(**selected_task,
                                                std::move(service),
                                                std::move(method),
                                                std::move(payload),
                                                std::move(options))
-                : co_await call_endpoint_owned(*selected, service, method, payload, options);
+                : co_await call_endpoint_owned(**selected_task, service, method, payload, options);
             if (!endpoint_task_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
@@ -506,21 +565,29 @@ private:
                                          const std::string& method,
                                          const std::vector<char>& payload,
                                          const RpcCallOptions& options) {
-        auto count_result = ensure_endpoint_count(service);
-        if (!count_result.has_value()) {
-            co_return RpcManagedCallResult(std::unexpected(count_result.error()));
+        auto count_task = co_await ensure_endpoint_count_async(service);
+        if (!count_task.has_value()) {
+            co_return RpcManagedCallResult(std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, count_task.error().message())));
         }
-        const size_t attempts = std::max<size_t>(1, count_result.value());
+        if (!count_task->has_value()) {
+            co_return RpcManagedCallResult(std::unexpected(count_task->error()));
+        }
+        const size_t attempts = std::max<size_t>(1, count_task->value());
         RpcError last_error(RpcErrorCode::kUnavailable, "RPC service has no allowed endpoints");
 
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
-            auto selected = select_endpoint(service);
-            if (!selected.has_value()) {
-                co_return RpcManagedCallResult(std::unexpected(selected.error()));
+            auto selected_task = co_await select_endpoint_async(service);
+            if (!selected_task.has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, selected_task.error().message())));
+            }
+            if (!selected_task->has_value()) {
+                co_return RpcManagedCallResult(std::unexpected(selected_task->error()));
             }
 
             auto endpoint_task_result =
-                co_await call_endpoint_owned(*selected, service, method, payload, options);
+                co_await call_endpoint_owned(**selected_task, service, method, payload, options);
             if (!endpoint_task_result.has_value()) {
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, endpoint_task_result.error().message())));
@@ -906,6 +973,87 @@ private:
                 }
             }
         }
+    }
+
+    std::expected<RpcEndpointList, RpcError>
+    apply_refreshed_endpoints(const std::string& service, RpcEndpointList resolved) {
+        for (const auto& endpoint : resolved) {
+            auto ensure_result = m_pool.ensure_endpoint(endpoint);
+            if (!ensure_result.has_value()) {
+                return std::unexpected(ensure_result.error());
+            }
+        }
+
+        StateSpinGuard lock(m_state_lock);
+        if (m_closed) {
+            return std::unexpected(RpcError(RpcErrorCode::kConnectionClosed,
+                                            "RPC connection pool is shut down"));
+        }
+        auto& snapshot = m_services[service];
+        snapshot.endpoints = std::move(resolved);
+        snapshot.next_index = 0;
+        return snapshot.endpoints;
+    }
+
+    std::optional<RpcEndpoint> select_cached_endpoint_locked(ServiceSnapshot& snapshot) {
+        const auto now = std::chrono::steady_clock::now();
+        if (auto ep = try_select_allowed_locked(snapshot, now); ep.has_value()) {
+            return *ep;
+        }
+        for (const auto& endpoint : snapshot.endpoints) {
+            m_unavailable_endpoints.erase(endpoint.key());
+        }
+        return try_select_allowed_locked(snapshot, now);
+    }
+
+    Task<std::expected<RpcEndpoint, RpcError>> select_endpoint_async(const std::string& service) {
+        {
+            StateSpinGuard lock(m_state_lock);
+            auto it = m_services.find(service);
+            if (it != m_services.end() && !it->second.endpoints.empty()) {
+                if (auto ep = select_cached_endpoint_locked(it->second); ep.has_value()) {
+                    co_return *ep;
+                }
+            }
+        }
+        auto refreshed = co_await refresh_async(service);
+        if (!refreshed.has_value()) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, refreshed.error().message()));
+        }
+        if (!refreshed->has_value()) {
+            co_return std::unexpected(refreshed->error());
+        }
+        StateSpinGuard lock(m_state_lock);
+        auto it = m_services.find(service);
+        if (it == m_services.end() || it->second.endpoints.empty()) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                               "RPC service has no endpoints"));
+        }
+        if (auto ep = select_cached_endpoint_locked(it->second); ep.has_value()) {
+            co_return *ep;
+        }
+        co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                           "RPC service has no allowed endpoints"));
+    }
+
+    Task<std::expected<size_t, RpcError>> ensure_endpoint_count_async(const std::string& service) {
+        {
+            StateSpinGuard lock(m_state_lock);
+            auto it = m_services.find(service);
+            if (it != m_services.end() && !it->second.endpoints.empty()) {
+                co_return it->second.endpoints.size();
+            }
+        }
+        auto refreshed = co_await refresh_async(service);
+        if (!refreshed.has_value()) {
+            co_return std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, refreshed.error().message()));
+        }
+        if (!refreshed->has_value()) {
+            co_return std::unexpected(refreshed->error());
+        }
+        co_return refreshed->value().size();
     }
 
     std::expected<size_t, RpcError> ensure_endpoint_count(const std::string& service) {

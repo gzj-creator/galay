@@ -1,20 +1,37 @@
 #include "connection.h"
-#include <sys/socket.h>
+#include "../../galay-kernel/async/async_dns.h"
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <arpa/inet.h>
-#include <unistd.h>
-#include <fcntl.h>
 #include <poll.h>
-#include <netdb.h>
-#include <cstring>
-#include <cerrno>
+#include <sys/socket.h>
+#include <sys/time.h>
+#include <unistd.h>
 #include <utility>
 
 namespace galay::redis::protocol
 {
+    namespace
+    {
+        bool apply_socket_timeout_opt(int fd, int optname, uint32_t timeout_ms) noexcept
+        {
+            struct timeval tv{};
+            tv.tv_sec = static_cast<time_t>(timeout_ms / 1000U);
+            tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000U) * 1000U);
+            return ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) == 0;
+        }
+    } // namespace
+
     Connection::Connection()
-        : m_socket_fd(-1)
+        : m_recv_offset(0)
+        , m_recv_size(0)
+        , m_socket_fd(-1)
         , m_connected(false)
     {
         m_recv_buffer.resize(BUFFER_SIZE);
@@ -22,6 +39,8 @@ namespace galay::redis::protocol
 
     Connection::Connection(Connection&& other) noexcept
         : m_recv_buffer(std::move(other.m_recv_buffer))
+        , m_recv_offset(std::exchange(other.m_recv_offset, 0))
+        , m_recv_size(std::exchange(other.m_recv_size, 0))
         , m_socket_fd(std::exchange(other.m_socket_fd, -1))
         , m_connected(std::exchange(other.m_connected, false))
         , m_parser(std::move(other.m_parser))
@@ -33,6 +52,8 @@ namespace galay::redis::protocol
         if (this != &other) {
             disconnect();
             m_recv_buffer = std::move(other.m_recv_buffer);
+            m_recv_offset = std::exchange(other.m_recv_offset, 0);
+            m_recv_size = std::exchange(other.m_recv_size, 0);
             m_socket_fd = std::exchange(other.m_socket_fd, -1);
             m_connected = std::exchange(other.m_connected, false);
             m_parser = std::move(other.m_parser);
@@ -50,136 +71,229 @@ namespace galay::redis::protocol
                                                         uint32_t timeout_ms,
                                                         bool tcp_no_delay)
     {
-        // 创建socket
-        m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-        if (m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Failed to create socket: " + std::string(strerror(errno))));
+        // Close any previously open socket and clear residual parser/buffer state before reconnecting.
+        disconnect();
+        if (m_recv_buffer.size() < BUFFER_SIZE) {
+            m_recv_buffer.resize(BUFFER_SIZE);
         }
 
-        // 设置为非阻塞模式以支持连接超时
-        int flags = fcntl(m_socket_fd, F_GETFL, 0);
-        if (flags == -1 || fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
-            ::close(m_socket_fd);
-            m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Failed to set non-blocking mode"));
+        if (host.empty()) {
+            return std::unexpected(RedisError(RedisErrorType::kHostInvalid, "Host cannot be empty"));
         }
+        if (port <= 0 || port > 65535) {
+            return std::unexpected(RedisError(RedisErrorType::kPortInvalid, "Port out of range"));
+        }
+
+        auto resolved = galay::kernel::resolve_host_sync(
+            host,
+            static_cast<uint16_t>(port),
+            galay::kernel::IPType::AUTO);
+        if (!resolved || !resolved->valid()) {
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to resolve hostname: " + host));
+        }
+
+        m_socket_fd = ::socket(resolved->sock_addr()->sa_family, SOCK_STREAM, 0);
+        if (m_socket_fd < 0) {
+            const int saved_errno = errno;
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to create socket: " + std::string(std::strerror(saved_errno))));
+        }
+
+        const int flags = ::fcntl(m_socket_fd, F_GETFL, 0);
+        if (flags == -1 || ::fcntl(m_socket_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+            const int saved_errno = errno;
+            disconnect();
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to set non-blocking mode: " + std::string(std::strerror(saved_errno))));
+        }
+
         if (tcp_no_delay) {
             int opt = 1;
             if (::setsockopt(m_socket_fd, IPPROTO_TCP, TCP_NODELAY, &opt, sizeof(opt)) != 0) {
-                ::close(m_socket_fd);
-                m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
-                    "Failed to set TCP_NODELAY: " + std::string(strerror(errno))));
+                const int saved_errno = errno;
+                disconnect();
+                return std::unexpected(RedisError(
+                    RedisErrorType::kConnection,
+                    "Failed to set TCP_NODELAY: " + std::string(std::strerror(saved_errno))));
             }
         }
 
-        // 解析主机地址
-        struct sockaddr_in server_addr;
-        std::memset(&server_addr, 0, sizeof(server_addr));
-        server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(port);
-
-        // 尝试将host作为IP地址解析
-        if (inet_pton(AF_INET, host.c_str(), &server_addr.sin_addr) != 1) {
-            // DNS解析
-            struct addrinfo hints, *result = nullptr;
-            std::memset(&hints, 0, sizeof(hints));
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-
-            if (getaddrinfo(host.c_str(), nullptr, &hints, &result) != 0) {
-                ::close(m_socket_fd);
-                m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
-                    "Failed to resolve hostname: " + host));
+        const auto& target_host = std::as_const(*resolved);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        const int connect_result = ::connect(m_socket_fd, target_host.sock_addr(), target_host.addr_len());
+        if (connect_result < 0) {
+            if (errno != EINPROGRESS) {
+                const int saved_errno = errno;
+                disconnect();
+                return std::unexpected(RedisError(
+                    RedisErrorType::kConnection,
+                    "Connection failed: " + std::string(std::strerror(saved_errno))));
             }
 
-            if (result && result->ai_family == AF_INET) {
-                server_addr.sin_addr = ((struct sockaddr_in*)result->ai_addr)->sin_addr;
+            while (true) {
+                int wait_ms = 0;
+                if (timeout_ms > 0) {
+                    const auto now = std::chrono::steady_clock::now();
+                    if (now >= deadline) {
+                        disconnect();
+                        return std::unexpected(RedisError(
+                            RedisErrorType::kTimeout,
+                            "Connection timeout"));
+                    }
+                    const auto remaining_ms =
+                        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                    wait_ms = remaining_ms > 0
+                        ? static_cast<int>(std::min<int64_t>(remaining_ms, INT_MAX))
+                        : 1;
+                }
+
+                struct pollfd pfd{};
+                pfd.fd = m_socket_fd;
+                pfd.events = POLLOUT;
+
+                const int poll_result = ::poll(&pfd, 1, wait_ms);
+                if (poll_result < 0) {
+                    if (errno == EINTR) {
+                        continue;
+                    }
+                    const int saved_errno = errno;
+                    disconnect();
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kConnection,
+                        "Poll failed: " + std::string(std::strerror(saved_errno))));
+                }
+                if (poll_result == 0) {
+                    disconnect();
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kTimeout,
+                        "Connection timeout"));
+                }
+
+                int sock_error = 0;
+                socklen_t len = sizeof(sock_error);
+                if (::getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &sock_error, &len) < 0) {
+                    const int saved_errno = errno;
+                    disconnect();
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kConnection,
+                        "getsockopt(SO_ERROR) failed: " + std::string(std::strerror(saved_errno))));
+                }
+                if (sock_error != 0) {
+                    disconnect();
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kConnection,
+                        "Connection failed: " + std::string(std::strerror(sock_error))));
+                }
+                break;
             }
-            freeaddrinfo(result);
         }
 
-        // 尝试连接
-        int connect_result = ::connect(m_socket_fd, (struct sockaddr*)&server_addr, sizeof(server_addr));
-
-        if (connect_result < 0 && errno != EINPROGRESS) {
-            ::close(m_socket_fd);
-            m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Connection failed: " + std::string(strerror(errno))));
+        if (::fcntl(m_socket_fd, F_SETFL, flags) == -1) {
+            const int saved_errno = errno;
+            disconnect();
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to restore blocking mode: " + std::string(std::strerror(saved_errno))));
         }
 
-        if (errno == EINPROGRESS) {
-            // 等待连接完成（带超时）
-            struct pollfd pfd;
-            pfd.fd = m_socket_fd;
-            pfd.events = POLLOUT;
-
-            int poll_result = poll(&pfd, 1, timeout_ms);
-            if (poll_result < 0) {
-                ::close(m_socket_fd);
-                m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
-                    "Poll failed: " + std::string(strerror(errno))));
-            } else if (poll_result == 0) {
-                ::close(m_socket_fd);
-                m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
-                    "Connection timeout"));
-            }
-
-            // 检查连接是否成功
-            int error = 0;
-            socklen_t len = sizeof(error);
-            if (getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &error, &len) < 0 || error != 0) {
-                ::close(m_socket_fd);
-                m_socket_fd = -1;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
-                    "Connection failed: " + std::string(strerror(error))));
+        if (timeout_ms > 0) {
+            if (!apply_socket_timeout_opt(m_socket_fd, SO_RCVTIMEO, timeout_ms) ||
+                !apply_socket_timeout_opt(m_socket_fd, SO_SNDTIMEO, timeout_ms)) {
+                const int saved_errno = errno;
+                disconnect();
+                return std::unexpected(RedisError(
+                    RedisErrorType::kConnection,
+                    "Failed to configure socket I/O timeouts: " + std::string(std::strerror(saved_errno))));
             }
         }
 
-        // 恢复阻塞模式
-        if (fcntl(m_socket_fd, F_SETFL, flags) == -1) {
-            ::close(m_socket_fd);
-            m_socket_fd = -1;
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Failed to restore blocking mode"));
+#ifdef SO_NOSIGPIPE
+        {
+            int no_sigpipe = 1;
+            // Best-effort SIGPIPE suppression on BSD/macOS sockets.
+            (void)::setsockopt(m_socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe));
         }
+#endif
 
         m_connected = true;
         return {};
     }
 
-    void Connection::disconnect()
+    std::expected<void, RedisError> Connection::set_io_timeouts(uint32_t send_timeout_ms,
+                                                                uint32_t recv_timeout_ms)
+    {
+        if (!m_connected || m_socket_fd < 0) {
+            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
+        }
+        if (send_timeout_ms > 0 && !apply_socket_timeout_opt(m_socket_fd, SO_SNDTIMEO, send_timeout_ms)) {
+            const int saved_errno = errno;
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to set SO_SNDTIMEO: " + std::string(std::strerror(saved_errno))));
+        }
+        if (recv_timeout_ms > 0 && !apply_socket_timeout_opt(m_socket_fd, SO_RCVTIMEO, recv_timeout_ms)) {
+            const int saved_errno = errno;
+            return std::unexpected(RedisError(
+                RedisErrorType::kConnection,
+                "Failed to set SO_RCVTIMEO: " + std::string(std::strerror(saved_errno))));
+        }
+        return {};
+    }
+
+    void Connection::disconnect() noexcept
     {
         if (m_socket_fd >= 0) {
-            ::close(m_socket_fd);
+            // Best-effort socket close during teardown/reconnect.
+            (void)::close(m_socket_fd);
             m_socket_fd = -1;
         }
         m_connected = false;
+        m_recv_offset = 0;
+        m_recv_size = 0;
+        m_parser.reset();
     }
 
-    std::expected<void, RedisError> Connection::send(const std::string& data)
+    std::expected<void, RedisError> Connection::send(std::string_view data)
     {
         if (!m_connected || m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Not connected"));
+            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
         }
 
+#ifdef MSG_NOSIGNAL
+        constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+        constexpr int kSendFlags = 0;
+#endif
+
         size_t total_sent = 0;
-        while (total_sent < data.length()) {
-            ssize_t sent = ::send(m_socket_fd, data.data() + total_sent, data.length() - total_sent, 0);
+        while (total_sent < data.size()) {
+            const ssize_t sent = ::send(
+                m_socket_fd,
+                data.data() + total_sent,
+                data.size() - total_sent,
+                kSendFlags);
             if (sent < 0) {
-                if (errno == EINTR) continue;
-                m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::kSend,
-                    "Send failed: " + std::string(strerror(errno))));
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int saved_errno = errno;
+                disconnect();
+                if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+                    return std::unexpected(RedisError(RedisErrorType::kTimeout, "Send timeout"));
+                }
+                return std::unexpected(RedisError(
+                    RedisErrorType::kSend,
+                    "Send failed: " + std::string(std::strerror(saved_errno))));
             }
-            total_sent += sent;
+            if (sent == 0) {
+                disconnect();
+                return std::unexpected(RedisError(RedisErrorType::kSend, "Send returned 0"));
+            }
+            total_sent += static_cast<size_t>(sent);
         }
 
         return {};
@@ -188,45 +302,61 @@ namespace galay::redis::protocol
     std::expected<RedisReply, RedisError> Connection::receive_reply()
     {
         if (!m_connected || m_socket_fd < 0) {
-            return std::unexpected(RedisError(RedisErrorType::kConnection,
-                "Not connected"));
+            return std::unexpected(RedisError(RedisErrorType::kConnection, "Not connected"));
+        }
+        if (m_recv_buffer.empty()) {
+            m_recv_buffer.resize(BUFFER_SIZE);
         }
 
-        std::vector<char> buffer;
-        buffer.reserve(BUFFER_SIZE);
-
         while (true) {
-            // 尝试解析已接收的数据
-            if (!buffer.empty()) {
-                auto parse_result = m_parser.parse(buffer.data(), buffer.size());
-                if (parse_result) {
-                    return std::move(parse_result->second);
-                } else if (parse_result.error() != ParseError::kIncomplete) {
-                    return std::unexpected(RedisError(RedisErrorType::kParse,
+            if (m_recv_offset < m_recv_size) {
+                RedisReply reply;
+                const auto parse_result = m_parser.parse_incremental(
+                    m_recv_buffer.data() + m_recv_offset,
+                    m_recv_size - m_recv_offset,
+                    &reply);
+                if (parse_result.state == IncrementalParseState::kComplete) {
+                    m_recv_offset += parse_result.consumed;
+                    if (m_recv_offset >= m_recv_size) {
+                        m_recv_offset = 0;
+                        m_recv_size = 0;
+                    }
+                    return reply;
+                }
+                if (parse_result.state != IncrementalParseState::kIncomplete) {
+                    disconnect();
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kParse,
                         "Failed to parse response"));
                 }
+                // parse_incremental consumed the entire slice into m_parser state.
+                m_recv_offset = 0;
+                m_recv_size = 0;
             }
 
-            // 接收更多数据
-            ssize_t received = ::recv(m_socket_fd, m_recv_buffer.data(), m_recv_buffer.size(), 0);
+            const ssize_t received = ::recv(m_socket_fd, m_recv_buffer.data(), m_recv_buffer.size(), 0);
             if (received < 0) {
-                if (errno == EINTR) continue;
-                m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::kRecv,
-                    "Receive failed: " + std::string(strerror(errno))));
-            } else if (received == 0) {
-                m_connected = false;
-                return std::unexpected(RedisError(RedisErrorType::kConnection,
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int saved_errno = errno;
+                disconnect();
+                if (saved_errno == EAGAIN || saved_errno == EWOULDBLOCK) {
+                    return std::unexpected(RedisError(RedisErrorType::kTimeout, "Receive timeout"));
+                }
+                return std::unexpected(RedisError(
+                    RedisErrorType::kRecv,
+                    "Receive failed: " + std::string(std::strerror(saved_errno))));
+            }
+            if (received == 0) {
+                disconnect();
+                return std::unexpected(RedisError(
+                    RedisErrorType::kConnection,
                     "Connection closed by peer"));
             }
 
-            buffer.insert(buffer.end(), m_recv_buffer.begin(), m_recv_buffer.begin() + received);
-
-            // 防止缓冲区无限增长
-            if (buffer.size() > 1024 * 1024) {  // 1MB限制
-                return std::unexpected(RedisError(RedisErrorType::kBufferOverflow,
-                    "Response too large"));
-            }
+            m_recv_offset = 0;
+            m_recv_size = static_cast<size_t>(received);
         }
     }
 

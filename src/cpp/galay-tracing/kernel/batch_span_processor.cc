@@ -16,8 +16,10 @@
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <semaphore>
 #include <thread>
 #include <utility>
@@ -39,6 +41,20 @@ struct SpanQueueTraits : moodycamel::ConcurrentQueueDefaultTraits {
         config.flush_interval = std::chrono::milliseconds(1);
     }
     return config;
+}
+
+[[nodiscard]] std::chrono::steady_clock::time_point saturating_deadline(
+    std::chrono::milliseconds timeout) noexcept {
+    using Clock = std::chrono::steady_clock;
+    const auto now = Clock::now();
+    if (timeout <= std::chrono::milliseconds::zero()) {
+        return now;
+    }
+    const auto max_delta = Clock::time_point::max() - now;
+    if (timeout >= std::chrono::duration_cast<std::chrono::milliseconds>(max_delta)) {
+        return Clock::time_point::max();
+    }
+    return now + timeout;
 }
 
 } // namespace
@@ -118,7 +134,7 @@ struct BatchSpanProcessor::WorkerControl {
     struct FlushRequest {
         explicit FlushRequest(std::chrono::milliseconds timeout)
             : timeout(timeout),
-              deadline(std::chrono::steady_clock::now() + timeout) {
+              deadline(saturating_deadline(timeout)) {
         }
 
         std::chrono::milliseconds timeout;
@@ -132,6 +148,8 @@ struct BatchSpanProcessor::WorkerControl {
         Clock::time_point::max().time_since_epoch().count()};
     std::counting_semaphore<> signal{0};
     moodycamel::ConcurrentQueue<std::shared_ptr<FlushRequest>> flushRequests;
+    std::mutex stoppedMutex;
+    std::condition_variable stoppedCv;
     std::atomic<bool> shutdownRequested{false};
     std::atomic<bool> workerStopped{false};
     std::atomic<bool> joinClaimed{false};
@@ -159,9 +177,11 @@ struct BatchSpanProcessor::WorkerControl {
         signal.release();
     }
 
-    template <class Rep, class Period>
-    [[nodiscard]] bool wait_for(const std::chrono::duration<Rep, Period>& timeout) {
-        const bool acquired = signal.try_acquire_for(timeout);
+    [[nodiscard]] bool wait_for(std::chrono::milliseconds timeout) {
+        const auto deadline = saturating_deadline(timeout);
+        const bool acquired = deadline == Clock::time_point::max()
+            ? (signal.acquire(), true)
+            : signal.try_acquire_until(deadline);
         if (acquired) {
             signalPending.store(false, std::memory_order_release);
         }
@@ -187,6 +207,10 @@ BatchSpanProcessor::~BatchSpanProcessor() noexcept {
     }
     if (m_worker.joinable()) {
         m_worker.join();
+    }
+    if (m_exporter && !m_control->exporterShutdown.exchange(true, std::memory_order_acq_rel)) {
+        // Destructor is noexcept; still guarantee exporter resources are shut down once worker has joined.
+        (void)m_exporter->shutdown(std::chrono::milliseconds(500));
     }
 }
 
@@ -254,7 +278,9 @@ bool BatchSpanProcessor::force_flush(std::chrono::milliseconds timeout) {
         m_control->force_notify();
     }
     m_control->force_notify();
-    const bool completed = request->done.try_acquire_until(request->deadline);
+    const bool completed = request->deadline == WorkerControl::Clock::time_point::max()
+        ? (request->done.acquire(), true)
+        : request->done.try_acquire_until(request->deadline);
     const bool ok = completed && request->ok.load(std::memory_order_acquire);
     if (!ok) {
         TRACING_LOG_WARN("[batch_processor]", "forceFlush finished with failure timeout_ms={}", timeout.count());
@@ -263,16 +289,24 @@ bool BatchSpanProcessor::force_flush(std::chrono::milliseconds timeout) {
 }
 
 bool BatchSpanProcessor::shutdown(std::chrono::milliseconds timeout) {
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto deadline = saturating_deadline(timeout);
     m_control->set_shutdown_deadline(deadline);
     m_control->shutdownRequested.store(true, std::memory_order_release);
     m_control->force_notify();
 
     bool ok = true;
 
-    while (!m_control->workerStopped.load(std::memory_order_acquire) &&
-           std::chrono::steady_clock::now() <= deadline) {
-        std::this_thread::yield();
+    if (!m_control->workerStopped.load(std::memory_order_acquire)) {
+        std::unique_lock lock(m_control->stoppedMutex);
+        if (deadline == WorkerControl::Clock::time_point::max()) {
+            m_control->stoppedCv.wait(lock, [this] {
+                return m_control->workerStopped.load(std::memory_order_acquire);
+            });
+        } else {
+            (void)m_control->stoppedCv.wait_until(lock, deadline, [this] {
+                return m_control->workerStopped.load(std::memory_order_acquire);
+            });
+        }
     }
 
     const bool workerStopped = m_control->workerStopped.load(std::memory_order_acquire);
@@ -287,9 +321,11 @@ bool BatchSpanProcessor::shutdown(std::chrono::milliseconds timeout) {
 
     if (workerStopped && m_exporter && !m_control->exporterShutdown.exchange(true, std::memory_order_acq_rel)) {
         const auto now = std::chrono::steady_clock::now();
-        const auto remaining = now >= deadline
-            ? std::chrono::milliseconds::zero()
-            : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
+        const auto remaining = deadline == WorkerControl::Clock::time_point::max()
+            ? std::chrono::milliseconds::max()
+            : (now >= deadline
+                   ? std::chrono::milliseconds::zero()
+                   : std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now));
         ok = m_exporter->shutdown(remaining) && ok;
     }
 
@@ -308,7 +344,13 @@ std::size_t BatchSpanProcessor::dropped_span_count() const noexcept {
 void BatchSpanProcessor::worker_loop() {
     std::vector<Span> batch(m_config.max_batch_size);
 
-    auto drain_ready_batches = [this, &batch](bool drainPartial) {
+    auto clear_batch_slots = [&batch](std::size_t count) noexcept {
+        for (std::size_t i = 0; i < count; ++i) {
+            batch[i] = Span{};
+        }
+    };
+
+    auto drain_ready_batches = [this, &batch, &clear_batch_slots](bool drainPartial) {
         bool ok = true;
         while (!m_control->shutdownRequested.load(std::memory_order_acquire) &&
                (m_queue->queued_count() >= m_config.max_batch_size ||
@@ -318,11 +360,15 @@ void BatchSpanProcessor::worker_loop() {
                 break;
             }
             ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
+            clear_batch_slots(count);
         }
         return ok;
     };
 
     auto remaining_timeout = [](std::chrono::steady_clock::time_point deadline) {
+        if (deadline == WorkerControl::Clock::time_point::max()) {
+            return std::chrono::milliseconds::max();
+        }
         const auto now = std::chrono::steady_clock::now();
         if (now >= deadline) {
             return std::chrono::milliseconds::zero();
@@ -330,7 +376,7 @@ void BatchSpanProcessor::worker_loop() {
         return std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now);
     };
 
-    auto drain_until_idle = [this, &batch](std::chrono::steady_clock::time_point deadline) {
+    auto drain_until_idle = [this, &batch, &clear_batch_slots](std::chrono::steady_clock::time_point deadline) {
         bool ok = true;
         while (std::chrono::steady_clock::now() <= deadline) {
             bool exportedAny = false;
@@ -341,6 +387,7 @@ void BatchSpanProcessor::worker_loop() {
                 }
                 exportedAny = true;
                 ok = export_batch(std::span<const Span>(batch.data(), count)) && ok;
+                clear_batch_slots(count);
             }
             if (m_queue->empty()) {
                 break;
@@ -408,7 +455,11 @@ void BatchSpanProcessor::worker_loop() {
         }
     }
 
-    m_control->workerStopped.store(true, std::memory_order_release);
+    {
+        std::lock_guard lock(m_control->stoppedMutex);
+        m_control->workerStopped.store(true, std::memory_order_release);
+    }
+    m_control->stoppedCv.notify_all();
 }
 
 std::size_t BatchSpanProcessor::drain_queue(std::vector<Span>& batch, std::size_t maxCount) {

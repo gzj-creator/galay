@@ -12,6 +12,13 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
 #if __has_include("../../galay-http/builder/http_builder.h")
 #include "../../galay-http/builder/http_builder.h"
 #endif
@@ -129,8 +136,8 @@
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
 #endif
-#if __has_include("../../galay-kernel/async/async_mutex.h")
-#include "../../galay-kernel/async/async_mutex.h"
+#if __has_include("../../galay-kernel/async/async_dns.h")
+#include "../../galay-kernel/async/async_dns.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
@@ -439,6 +446,9 @@
 #if __has_include(<istream>)
 #include <istream>
 #endif
+#if __has_include(<iterator>)
+#include <iterator>
+#endif
 // <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
 #if __has_include(<libaio.h>)
 #include <libaio.h>
@@ -455,6 +465,9 @@
 #endif
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>
+#endif
+#if __has_include(<list>)
+#include <list>
 #endif
 #if __has_include(<locale>)
 #include <locale>
@@ -497,6 +510,28 @@
 #endif
 #if __has_include(<semaphore>)
 #include <semaphore>
+#endif
+// simdjson 的 ondemand/builder 子头包含 static constexpr 与匿名命名空间 TU-local 实体（与 serde/src/json/json.cppm 一致，模块接口单元仅保留 DOM）。
+#ifndef SERDE_JSON_PRELUDE_MODE
+#define SERDE_JSON_PRELUDE_MODE 1
+#endif
+#ifndef SIMDJSON_BUILDER_H
+#define SIMDJSON_BUILDER_H
+#endif
+#ifndef SIMDJSON_ONDEMAND_H
+#define SIMDJSON_ONDEMAND_H
+#endif
+#ifndef SIMDJSON_CONVERT_H
+#define SIMDJSON_CONVERT_H
+#endif
+#ifndef SIMDJSON_CONVERT_INL_H
+#define SIMDJSON_CONVERT_INL_H
+#endif
+#ifndef SIMDJSON_GENERIC_COMPILE_TIME_JSON_H
+#define SIMDJSON_GENERIC_COMPILE_TIME_JSON_H
+#endif
+#ifndef SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H
+#define SIMDJSON_GENERIC_COMPILE_TIME_JSON_INL_H
 #endif
 #if __has_include(<serde/json/json.hpp>)
 #include <serde/json/json.hpp>

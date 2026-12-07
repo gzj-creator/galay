@@ -7,6 +7,7 @@
 #define GALAY_MCP_V2_HTTP_SERVER_H
 
 #include "../common/protocol.h"
+#include "../common/http_headers.h"
 #include "../../common/http_server_support.h"
 #include "../../../galay-http/server/http_router.h"
 #include "../../../galay-kernel/concurrency/mpmc/bounded_channel.h"
@@ -18,6 +19,7 @@
 #include <map>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace galay::mcp::v2 {
 
@@ -59,9 +61,18 @@ private:
     friend struct McpHttpServerTestAccess;
     static constexpr std::size_t kAdmissionClosed = std::size_t{1} << (sizeof(std::size_t) * 8 - 1);
 
+    enum class AcquireStatus : unsigned char {
+        kAcquired,
+        kClosed,
+        kLimitExceeded,
+    };
+
     class Operation {
     public:
         static Operation acquire(std::atomic<std::size_t>& count) noexcept;
+        static Operation acquire_bounded(std::atomic<std::size_t>& count,
+                                         std::size_t max_active,
+                                         AcquireStatus& status) noexcept;
         Operation(Operation&& other) noexcept : m_count(std::exchange(other.m_count, nullptr)) {}
         ~Operation();
         explicit operator bool() const noexcept { return m_count != nullptr; }
@@ -72,9 +83,22 @@ private:
         std::atomic<std::size_t>* m_count;
     };
 
-    struct ToolEntry { Tool tool; ToolHandler handler; };
-    struct ResourceEntry { Resource resource; ResourceReader reader; };
-    struct PromptEntry { Prompt prompt; PromptGetter getter; };
+    struct ToolEntry {
+        Tool tool;
+        std::expected<std::string, McpError> encoded_json;
+        std::expected<std::vector<HeaderAnnotation>, McpError> header_annotations;
+        ToolHandler handler;
+    };
+    struct ResourceEntry {
+        Resource resource;
+        std::expected<std::string, McpError> encoded_json;
+        ResourceReader reader;
+    };
+    struct PromptEntry {
+        Prompt prompt;
+        std::expected<std::string, McpError> encoded_json;
+        PromptGetter getter;
+    };
     struct HttpResult { int status = 200; std::string body; };
     enum class LifecycleState : unsigned char {
         kStopped,
@@ -96,6 +120,8 @@ private:
         RequestId id;
         SubscriptionFilter filter;
         std::unique_ptr<Subscription> next;
+        std::atomic<int> socket_fd{-1};
+        std::atomic<bool> overflowed{false};
         std::atomic<bool> finished{false};
     };
 
@@ -112,6 +138,7 @@ private:
         Command& operator=(const Command&) = delete;
     };
 
+    void rebuild_cached_payloads();
     galay::kernel::Task<void> process(http::HttpConn& conn, http::HttpRequest& request);
     galay::kernel::Task<void> listen(http::HttpConn& conn,
                                      const ParsedRequest& request,
@@ -122,6 +149,8 @@ private:
                                             bool close_after_send = false,
                                             const detail::HttpConnectionLease* lease = nullptr);
     galay::kernel::Task<HttpResult> dispatch(const ParsedRequest& request);
+    HttpResult result_or_error(const RequestId& id,
+                               const std::expected<std::string, McpError>& payload) const;
     HttpResult error(const std::optional<RequestId>& id, int code, std::string_view message,
                      std::optional<std::string_view> data = std::nullopt,
                      int status = 400) const;
@@ -139,6 +168,7 @@ private:
     void publish(CommandKind notification, const std::string& uri);
     void reap_subscriptions();
     void close_subscriptions();
+    void shutdown_subscription_sockets() noexcept;
 
     mpsc::UnboundedChannel<Command> m_commands;
     mpsc::UnboundedChannel<std::unique_ptr<Subscription>> m_registrations;
@@ -149,6 +179,10 @@ private:
     std::map<std::string, PromptEntry> m_prompts;
     std::string m_serverName{"galay-mcp-v2-http"};
     std::string m_serverVersion{"2.0.0"};
+    std::expected<std::string, McpError> m_cachedDiscoverJson;
+    std::expected<std::string, McpError> m_cachedToolsListJson;
+    std::expected<std::string, McpError> m_cachedResourcesListJson;
+    std::expected<std::string, McpError> m_cachedPromptsListJson;
     std::unique_ptr<Subscription> m_subscriptions;
     std::optional<Command> m_pendingNotification;
     std::atomic<std::size_t> m_admission{kAdmissionClosed};

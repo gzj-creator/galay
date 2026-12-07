@@ -1,0 +1,1044 @@
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
+#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <galay/cpp/galay-redis/async/client.h>
+#include <galay/cpp/galay-redis/async/conn_pool.h>
+#include <galay/cpp/galay-redis/async/topology_client.h>
+#include <galay/cpp/galay-redis/base/redis_error.h>
+#include <galay/cpp/galay-redis/base/redis_url.h>
+#include <galay/cpp/galay-redis/base/redis_value.h>
+#include <galay/cpp/galay-redis/protoc/builder.h>
+#include <galay/cpp/galay-redis/protoc/redis_protocol.h>
+#include <galay/cpp/galay-redis/sync/redis_session.h>
+#include <galay/cpp/galay-utils/buffer/ring_buffer.hpp>
+
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <utility>
+#include <vector>
+
+using namespace std::chrono_literals;
+
+namespace
+{
+    static_assert(galay::redis::RedisExchangeOperation::kSupportsPostSuspendTimeoutBind,
+                  "RedisExchangeOperation must support zero-alloc InlineIoTimeoutTimer");
+    static_assert(galay::redis::PoolAcquireAwaitable::kSupportsPostSuspendTimeoutBind,
+                  "PoolAcquireAwaitable must support zero-alloc InlineIoTimeoutTimer");
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    static_assert(galay::redis::detail::RedissExchangeOperation::kSupportsPostSuspendTimeoutBind,
+                  "RedissExchangeOperation must support zero-alloc InlineIoTimeoutTimer");
+    static_assert(galay::redis::RedissPoolAcquireAwaitable::kSupportsPostSuspendTimeoutBind,
+                  "RedissPoolAcquireAwaitable must support zero-alloc InlineIoTimeoutTimer");
+#endif
+
+    std::pair<int, uint16_t> create_loopback_listener()
+    {
+        const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) {
+            return {-1, 0};
+        }
+        int opt = 1;
+        (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+            ::listen(fd, 32) != 0) {
+            ::close(fd);
+            return {-1, 0};
+        }
+
+        socklen_t len = sizeof(addr);
+        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+            ::close(fd);
+            return {-1, 0};
+        }
+        return {fd, ntohs(addr.sin_port)};
+    }
+
+    int accept_with_timeout(int listen_fd, int timeout_ms = 3000)
+    {
+        pollfd pfd{};
+        pfd.fd = listen_fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, timeout_ms) <= 0) {
+            return -1;
+        }
+        return ::accept(listen_fd, nullptr, nullptr);
+    }
+
+    bool send_all(int fd, std::string_view data)
+    {
+        size_t offset = 0;
+        while (offset < data.size()) {
+            const ssize_t n = ::send(fd, data.data() + offset, data.size() - offset, MSG_NOSIGNAL);
+            if (n <= 0) {
+                return false;
+            }
+            offset += static_cast<size_t>(n);
+        }
+        return true;
+    }
+
+    std::string recv_some(int fd, int timeout_ms = 2000)
+    {
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        if (::poll(&pfd, 1, timeout_ms) <= 0) {
+            return {};
+        }
+        char buf[4096];
+        const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            return {};
+        }
+        return std::string(buf, static_cast<size_t>(n));
+    }
+
+    bool feed_ring_buffer_incremental(std::string_view wire,
+                                      size_t chunk_step,
+                                      galay::redis::protocol::RedisReply* out_reply)
+    {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(65536);
+        galay::redis::protocol::RespParser parser;
+
+        size_t offset = 0;
+        while (offset < wire.size()) {
+            const size_t writable = rb.writable();
+            if (writable == 0) {
+                return false;
+            }
+            const size_t to_write = std::min({chunk_step, writable, wire.size() - offset});
+            if (rb.try_write_batch(wire.substr(offset, to_write)) != to_write) {
+                return false;
+            }
+            offset += to_write;
+
+            struct iovec rvecs[2];
+            const size_t count = rb.get_read_iovecs(rvecs, 2);
+            if (count == 0) {
+                return false;
+            }
+            for (size_t idx = 0; idx < count; ++idx) {
+                auto res = parser.parse_incremental(
+                    static_cast<const char*>(rvecs[idx].iov_base), rvecs[idx].iov_len, out_reply);
+                if (res.consumed > 0) {
+                    rb.consume(res.consumed);
+                }
+                if (res.state == galay::redis::protocol::IncrementalParseState::kError) {
+                    return false;
+                }
+                if (res.state == galay::redis::protocol::IncrementalParseState::kComplete) {
+                    return offset == wire.size() && rb.readable() == 0 && !parser.has_pending_state();
+                }
+            }
+        }
+        return false;
+    }
+
+    // 1. Stateful incremental RespParser, >64 KiB payloads over 64 KiB RingBuffer,
+    //    RESP3 streamed frames ($?, *?, %?, ~?), VerbatimString, and std::from_chars doubles.
+    bool test_incremental_resp_and_resp3_streaming()
+    {
+        // A) 256 KiB BulkString streamed through a 64 KiB RingBuffer in prime-sized chunks
+        std::string large_payload(262144, '\0');
+        for (size_t i = 0; i < large_payload.size(); ++i) {
+            large_payload[i] = static_cast<char>('a' + (i % 26));
+        }
+        const std::string large_wire =
+            "$" + std::to_string(large_payload.size()) + "\r\n" + large_payload + "\r\n";
+
+        for (const size_t step : {size_t(7), size_t(4093), size_t(32768)}) {
+            galay::redis::protocol::RedisReply reply;
+            if (!feed_ring_buffer_incremental(large_wire, step, &reply) ||
+                !reply.is_bulk_string() ||
+                reply.as_string_view() != large_payload) {
+                std::cerr << "[FAIL] incremental 256 KiB bulk string failed for step=" << step << "\n";
+                return false;
+            }
+        }
+
+        // B) RESP3 streamed bulk string ($? ... ;0\r\n) split 1 byte at a time
+        {
+            const std::string_view streamed_bulk =
+                "$?\r\n;5\r\nhello\r\n;6\r\n world\r\n;1\r\n!\r\n;0\r\n";
+            galay::redis::protocol::RedisReply reply;
+            if (!feed_ring_buffer_incremental(streamed_bulk, 1, &reply) ||
+                !reply.is_bulk_string() ||
+                reply.as_string_view() != "hello world!") {
+                std::cerr << "[FAIL] RESP3 streamed bulk string ($?) failed\n";
+                return false;
+            }
+        }
+
+        // C) RESP3 streamed array (*?), map (%?), and set (~?) terminated by .\r\n
+        {
+            const std::string_view streamed_agg =
+                "*?\r\n"
+                "+alpha\r\n"
+                "$?\r\n;3\r\nfoo\r\n;3\r\nbar\r\n;0\r\n"
+                "%?\r\n+k1\r\n:42\r\n+k2\r\n#t\r\n.\r\n"
+                "~?\r\n:7\r\n:8\r\n.\r\n"
+                ".\r\n";
+            galay::redis::protocol::RedisReply reply;
+            if (!feed_ring_buffer_incremental(streamed_agg, 3, &reply) || !reply.is_array()) {
+                std::cerr << "[FAIL] RESP3 streamed aggregates (*?/%?/~?) failed\n";
+                return false;
+            }
+            galay::redis::RedisValue root(std::move(reply));
+            const auto arr = root.to_array(); // Zero-copy RedisArrayView
+            if (arr.size() != 4 ||
+                arr[0].to_status_view() != "alpha" ||
+                arr[1].to_string_view() != "foobar" ||
+                !arr[2].is_map() ||
+                !arr[3].is_set()) {
+                std::cerr << "[FAIL] RESP3 streamed aggregate contents mismatch\n";
+                return false;
+            }
+            const auto map_val = arr[2].to_map();
+            const auto set_val = arr[3].to_set();
+            if (map_val.size() != 2 || map_val.at("k1").to_integer() != 42 ||
+                !map_val.at("k2").to_bool() || set_val.size() != 2 ||
+                set_val[0].to_integer() != 7 || set_val[1].to_integer() != 8) {
+                std::cerr << "[FAIL] RESP3 streamed map/set contents mismatch\n";
+                return false;
+            }
+        }
+
+        // D) VerbatimString (=) 4-byte format prefix validation & extraction
+        {
+            galay::redis::protocol::RedisReply txt_reply;
+            if (!feed_ring_buffer_incremental("=15\r\ntxt:Some string\r\n", 2, &txt_reply) ||
+                !txt_reply.is_verbatim_string()) {
+                std::cerr << "[FAIL] VerbatimString txt: parse failed\n";
+                return false;
+            }
+            galay::redis::RedisValue verb_val(std::move(txt_reply));
+            if (!verb_val.is_verb() ||
+                verb_val.verb_format() != "txt" ||
+                verb_val.verb_payload() != "Some string" ||
+                verb_val.to_verb() != "txt:Some string") {
+                std::cerr << "[FAIL] VerbatimString format/payload accessor mismatch\n";
+                return false;
+            }
+
+            galay::redis::protocol::RedisReply bad_verb;
+            if (feed_ring_buffer_incremental("=3\r\ntxt\r\n", 16, &bad_verb) ||
+                feed_ring_buffer_incremental("=6\r\ntxtabc\r\n", 16, &bad_verb)) {
+                std::cerr << "[FAIL] malformed VerbatimString without fmt: prefix must fail\n";
+                return false;
+            }
+        }
+
+        // E) Locale-independent std::from_chars double parsing (inf, -inf, nan, subnormal underflow)
+        {
+            galay::redis::protocol::RedisReply r_inf;
+            galay::redis::protocol::RedisReply r_ninf;
+            galay::redis::protocol::RedisReply r_nan;
+            galay::redis::protocol::RedisReply r_subnormal;
+            galay::redis::protocol::RedisReply r_overflow;
+            if (!feed_ring_buffer_incremental(",inf\r\n", 2, &r_inf) || !std::isinf(r_inf.as_double()) || r_inf.as_double() < 0 ||
+                !feed_ring_buffer_incremental(",-inf\r\n", 2, &r_ninf) || !std::isinf(r_ninf.as_double()) || r_ninf.as_double() > 0 ||
+                !feed_ring_buffer_incremental(",nan\r\n", 2, &r_nan) || !std::isnan(r_nan.as_double()) ||
+                !feed_ring_buffer_incremental(",1e-400\r\n", 3, &r_subnormal) || r_subnormal.as_double() != 0.0 ||
+                feed_ring_buffer_incremental(",1e400\r\n", 8, &r_overflow)) {
+                std::cerr << "[FAIL] RESP3 double boundary parsing failed\n";
+                return false;
+            }
+        }
+
+        // F) Direct builder encoding into m_encoded
+        {
+            galay::redis::RedisCommandBuilder builder;
+            auto cmd = builder.setex("cache:1", int64_t{9876543210LL}, "val");
+            if (cmd.encoded != "*4\r\n$5\r\nSETEX\r\n$7\r\ncache:1\r\n$10\r\n9876543210\r\n$3\r\nval\r\n") {
+                std::cerr << "[FAIL] RedisCommandBuilder direct int64 encoding mismatch\n";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    // 2. Deterministic zero-regex URL parser (IPv6 + version separation + kUrlInvalid)
+    bool test_url_parser_and_ipv6_resp_version()
+    {
+        struct InvalidUrlCase
+        {
+            std::string_view url;
+            galay::redis::RedisErrorType expected_error;
+        };
+        for (const auto& tc : {
+                 InvalidUrlCase{"", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"http://127.0.0.1:6379", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"redis://", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"redis://[::1:6379", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"redis://127.0.0.1:0", galay::redis::RedisErrorType::kPortInvalid},
+                 InvalidUrlCase{"redis://127.0.0.1:70000", galay::redis::RedisErrorType::kPortInvalid},
+                 InvalidUrlCase{"redis://127.0.0.1:abc", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"redis://127.0.0.1/not_a_db", galay::redis::RedisErrorType::kUrlInvalid},
+                 InvalidUrlCase{"redis://127.0.0.1/?version=5", galay::redis::RedisErrorType::kVersionInvalid},
+             }) {
+            auto res = galay::redis::detail::parse_redis_url(tc.url);
+            if (res.has_value() || res.error().type() != tc.expected_error) {
+                std::cerr << "[FAIL] unexpected URL parse result for: " << tc.url << "\n";
+                return false;
+            }
+        }
+
+        auto v6_resp3 = galay::redis::detail::parse_redis_url(
+            "redis://alice:s%3Acret@[::1]:6385/4?version=3&client_name=svc");
+        if (!v6_resp3.has_value() ||
+            v6_resp3->scheme != "redis" ||
+            v6_resp3->ip_type != galay::kernel::IPType::IPV6 ||
+            v6_resp3->host != "::1" ||
+            v6_resp3->port != 6385 ||
+            v6_resp3->username != "alice" ||
+            v6_resp3->password != "s:cret" ||
+            v6_resp3->db_index != 4 ||
+            !v6_resp3->has_version ||
+            v6_resp3->version != 3 ||
+            v6_resp3->client_name != "svc") {
+            std::cerr << "[FAIL] IPv6 + RESP3 URL parse mismatch\n";
+            return false;
+        }
+
+        auto v6_default = galay::redis::detail::parse_redis_url("rediss://[::1]/2");
+        if (!v6_default.has_value() ||
+            v6_default->scheme != "rediss" ||
+            v6_default->ip_type != galay::kernel::IPType::IPV6 ||
+            v6_default->port != 6380 ||
+            v6_default->db_index != 2 ||
+            v6_default->has_version ||
+            v6_default->version != 2) {
+            std::cerr << "[FAIL] IPv6 default version must stay 2 (not overwritten by IPV6 enum)\n";
+            return false;
+        }
+
+        return true;
+    }
+
+    // 3. Sync Connection & RedisSession: persistent unread TCP bytes across receive_reply(),
+    //    HELLO 3 without password, localhost DNS, and disconnect on AUTH/SELECT failure.
+    bool test_sync_session_buffering_hello3_and_auth_cleanup()
+    {
+        auto [listen_fd, port] = create_loopback_listener();
+        if (listen_fd < 0) {
+            return false;
+        }
+
+        std::atomic<bool> server_ok{true};
+        std::string hello3_wire;
+
+        std::thread server_thread([&]() {
+            // Conn 1: RESP3 HELLO 3 with empty password + 2 pipelined replies sent in ONE send()
+            {
+                const int c = accept_with_timeout(listen_fd);
+                if (c < 0) {
+                    server_ok = false;
+                    return;
+                }
+                hello3_wire = recv_some(c);
+                if (!send_all(c, "%1\r\n$5\r\nproto\r\n:3\r\n")) {
+                    server_ok = false;
+                }
+                if (recv_some(c).empty() || !send_all(c, "+PONG\r\n$9\r\nframe-two\r\n")) {
+                    server_ok = false;
+                }
+                ::close(c);
+            }
+
+            // Conn 2: AUTH failure must disconnect client fd
+            {
+                const int c = accept_with_timeout(listen_fd);
+                if (c < 0) {
+                    server_ok = false;
+                    return;
+                }
+                if (recv_some(c).empty() || !send_all(c, "-WRONGPASS bad secret\r\n")) {
+                    server_ok = false;
+                }
+                ::close(c);
+            }
+
+            // Conn 3: SELECT failure must disconnect client fd
+            {
+                const int c = accept_with_timeout(listen_fd);
+                if (c < 0) {
+                    server_ok = false;
+                    return;
+                }
+                if (recv_some(c).empty() || !send_all(c, "-ERR invalid DB index\r\n")) {
+                    server_ok = false;
+                }
+                ::close(c);
+            }
+        });
+
+        bool ok = true;
+        {
+            galay::redis::RedisSessionConfig cfg;
+            cfg.version = 3;
+            cfg.connect_timeout_ms = 2000;
+            cfg.send_timeout_ms = 2000;
+            cfg.recv_timeout_ms = 2000;
+            galay::redis::RedisSession session(cfg);
+
+            auto c1 = session.connect("localhost", port, "", "", 0, 3);
+            if (!c1.has_value()) {
+                std::cerr << "[FAIL] sync session HELLO 3 connect failed: " << c1.error().message() << "\n";
+                ok = false;
+            } else {
+                galay::redis::RedisCommandBuilder pipe_builder;
+                pipe_builder.append("PING").append("GET", std::array<std::string_view, 1>{"k"});
+                auto p_res = session.pipeline(pipe_builder.encoded(), pipe_builder.size());
+                if (!p_res.has_value() || p_res->size() != 2 ||
+                    (*p_res)[0].to_status() != "PONG" ||
+                    (*p_res)[1].to_string() != "frame-two") {
+                    std::cerr << "[FAIL] sync session lost buffered second frame in single TCP packet\n";
+                    ok = false;
+                }
+            }
+
+            // Reconnect on same session with wrong password -> must fail AND close fd
+            auto c2 = session.connect("127.0.0.1", port, "", "badpw", 0, 2);
+            if (c2.has_value() ||
+                c2.error().type() != galay::redis::RedisErrorType::kAuth ||
+                session.is_connected()) {
+                std::cerr << "[FAIL] sync session left fd open after AUTH failure\n";
+                ok = false;
+            }
+
+            // Connect with failing SELECT -> must fail AND close fd
+            auto c3 = session.connect("127.0.0.1", port, "", "", 99, 2);
+            if (c3.has_value() || session.is_connected()) {
+                std::cerr << "[FAIL] sync session left fd open after SELECT failure\n";
+                ok = false;
+            }
+        }
+
+        server_thread.join();
+        ::close(listen_fd);
+
+        if (!ok || !server_ok ||
+            hello3_wire.find("HELLO\r\n$1\r\n3\r\n") == std::string::npos ||
+            hello3_wire.find("AUTH") != std::string::npos) {
+            std::cerr << "[FAIL] sync HELLO 3 empty-password wire mismatch\n";
+            return false;
+        }
+        return true;
+    }
+
+    // 4. Async >64 KiB reply, 0-arg UNSUBSCRIBE/PUNSUBSCRIBE tracking, and ConnectionPool
+    //    (Owner-Scheduler LIFO, version=3, dirty PubSub eviction, waiter wakeup on slot destroy).
+    bool test_async_large_reply_pubsub_and_pool()
+    {
+        auto [client_listen_fd, client_port] = create_loopback_listener();
+        auto [pool_listen_fd, pool_port] = create_loopback_listener();
+        if (client_listen_fd < 0 || pool_listen_fd < 0) {
+            if (client_listen_fd >= 0) ::close(client_listen_fd);
+            if (pool_listen_fd >= 0) ::close(pool_listen_fd);
+            return false;
+        }
+
+        std::string expected_big(180000, 'Z');
+        for (size_t i = 0; i < expected_big.size(); i += 17) {
+            expected_big[i] = static_cast<char>('0' + (i % 10));
+        }
+
+        std::atomic<bool> server_ok{true};
+        std::atomic<int> pool_accept_count{0};
+        std::atomic<int> pool_hello3_count{0};
+
+        std::thread client_server([&]() {
+            const int c = accept_with_timeout(client_listen_fd);
+            if (c < 0) {
+                server_ok = false;
+                return;
+            }
+            // 1) GET big -> 180 KiB bulk string sent in chunks
+            if (recv_some(c).empty()) {
+                server_ok = false;
+                ::close(c);
+                return;
+            }
+            const std::string header = "$" + std::to_string(expected_big.size()) + "\r\n";
+            if (!send_all(c, header) ||
+                !send_all(c, std::string_view(expected_big).substr(0, 70000)) ||
+                !send_all(c, std::string_view(expected_big).substr(70000)) ||
+                !send_all(c, "\r\n")) {
+                server_ok = false;
+                ::close(c);
+                return;
+            }
+
+            // 2) SUBSCRIBE ch1 ch2 -> 2 frames
+            if (recv_some(c).empty() ||
+                !send_all(c,
+                          "*3\r\n$9\r\nsubscribe\r\n$3\r\nch1\r\n:1\r\n"
+                          "*3\r\n$9\r\nsubscribe\r\n$3\r\nch2\r\n:2\r\n")) {
+                server_ok = false;
+                ::close(c);
+                return;
+            }
+
+            // 3) 0-arg UNSUBSCRIBE while subscribed to 2 channels -> 2 frames!
+            if (recv_some(c).empty() ||
+                !send_all(c,
+                          "*3\r\n$11\r\nunsubscribe\r\n$3\r\nch1\r\n:1\r\n"
+                          "*3\r\n$11\r\nunsubscribe\r\n$3\r\nch2\r\n:0\r\n")) {
+                server_ok = false;
+                ::close(c);
+                return;
+            }
+
+            // 4) 0-arg UNSUBSCRIBE while subscribed to 0 channels -> 1 frame!
+            if (recv_some(c).empty() ||
+                !send_all(c, "*3\r\n$11\r\nunsubscribe\r\n$-1\r\n:0\r\n")) {
+                server_ok = false;
+                ::close(c);
+                return;
+            }
+
+            ::close(c);
+        });
+
+        std::thread pool_server([&]() {
+            // Serve 2 sequential connections for max_connections=1 pool:
+            // Conn 1: HELLO 3 -> PING (fast path) -> SUBSCRIBE dirty -> evicted on release!
+            // Conn 2: woken waiter creates replacement connection -> HELLO 3 -> PING!
+            for (int idx = 0; idx < 2; ++idx) {
+                const int c = accept_with_timeout(pool_listen_fd);
+                if (c < 0) {
+                    server_ok = false;
+                    return;
+                }
+                ++pool_accept_count;
+                const std::string hello = recv_some(c);
+                if (hello.find("HELLO\r\n$1\r\n3\r\n") != std::string::npos) {
+                    ++pool_hello3_count;
+                }
+                if (!send_all(c, "%1\r\n$5\r\nproto\r\n:3\r\n")) {
+                    server_ok = false;
+                    ::close(c);
+                    return;
+                }
+
+                while (true) {
+                    const std::string req = recv_some(c, 1500);
+                    if (req.empty()) {
+                        break;
+                    }
+                    if (req.find("SUBSCRIBE") != std::string::npos) {
+                        (void)send_all(c, ">3\r\n$9\r\nsubscribe\r\n$4\r\ndirt\r\n:1\r\n");
+                    } else {
+                        (void)send_all(c, "+PONG\r\n");
+                    }
+                }
+                ::close(c);
+            }
+        });
+
+        galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(1)
+            .build();
+        if (!runtime.start()) {
+            ::close(client_listen_fd);
+            ::close(pool_listen_fd);
+            client_server.join();
+            pool_server.join();
+            return false;
+        }
+
+        auto* scheduler = runtime.get_io_scheduler(0);
+        auto task_fn = [&]() -> galay::kernel::Task<bool> {
+            galay::redis::RedisCommandBuilder builder;
+
+            // Part A: Async 180 KiB bulk string & 0-arg UNSUBSCRIBE tracking
+            {
+                auto client = galay::redis::RedisClientBuilder()
+                    .scheduler(scheduler)
+                    .buffer_size(65536)
+                    .send_timeout(1500ms)
+                    .recv_timeout(1500ms)
+                    .build();
+
+                auto conn = co_await client.connect("localhost", client_port).timeout(1500ms);
+                if (!conn) {
+                    co_return false;
+                }
+
+                auto big_res = co_await client.command(builder.get("big")).timeout(2000ms);
+                if (!big_res || !big_res->has_value() || big_res->value().size() != 1 ||
+                    big_res->value()[0].to_string_view() != expected_big) {
+                    co_return false;
+                }
+
+                auto sub_res = co_await client.command(
+                    builder.subscribe(std::vector<std::string>{"ch1", "ch2"})).timeout(1500ms);
+                if (!sub_res || !sub_res->has_value() || sub_res->value().size() != 2 ||
+                    !client.is_subscribed() || client.subscribed_channel_count() != 2 ||
+                    !client.is_dirty()) {
+                    co_return false;
+                }
+
+                auto unsub_all = co_await client.command(builder.unsubscribe()).timeout(1500ms);
+                if (!unsub_all || !unsub_all->has_value() || unsub_all->value().size() != 2 ||
+                    client.is_subscribed() || client.subscribed_channel_count() != 0) {
+                    co_return false;
+                }
+
+                auto unsub_zero = co_await client.command(builder.unsubscribe()).timeout(1500ms);
+                if (!unsub_zero || !unsub_zero->has_value() || unsub_zero->value().size() != 1) {
+                    co_return false;
+                }
+
+                (void)co_await client.close();
+            }
+
+            // Part B: Pool version=3, Owner-Scheduler LIFO reuse, dirty eviction + waiter wakeup
+            {
+                auto pool_cfg = galay::redis::ConnectionPoolConfig::create("localhost", pool_port, 1, 1);
+                pool_cfg.initial_connections = 1;
+                pool_cfg.version = 3;
+                pool_cfg.connect_timeout = 1500ms;
+                pool_cfg.acquire_timeout = 2000ms;
+
+                galay::redis::RedisConnectionPool pool(scheduler, pool_cfg);
+                auto init_res = co_await pool.initialize().timeout(1500ms);
+                if (!init_res) {
+                    co_return false;
+                }
+
+                auto acq1 = co_await pool.acquire().timeout(1500ms);
+                if (!acq1) {
+                    co_return false;
+                }
+                auto* first_client_ptr = acq1.value()->get();
+                auto p1 = co_await first_client_ptr->command(builder.ping()).timeout(1500ms);
+                if (!p1 || !p1->has_value() || p1->value()[0].to_status() != "PONG") {
+                    co_return false;
+                }
+                pool.release(std::move(acq1.value()));
+
+                // Owner-Scheduler LIFO must hand back the exact same live client without reconnecting!
+                auto acq2 = co_await pool.acquire().timeout(1500ms);
+                if (!acq2 || acq2.value()->get() != first_client_ptr || pool_accept_count.load() != 1) {
+                    co_return false;
+                }
+
+                // Spawn a waiter while max_connections=1 is saturated
+                std::atomic<bool> waiter_done{false};
+                std::atomic<bool> waiter_ok{false};
+                auto waiter_task = [&]() -> galay::kernel::Task<void> {
+                    auto waited = co_await pool.acquire().timeout(2000ms);
+                    if (waited && waited.value() && waited.value()->get() != nullptr) {
+                        galay::redis::RedisCommandBuilder wb;
+                        auto wp = co_await waited.value()->get()->command(wb.ping()).timeout(1500ms);
+                        if (wp && wp->has_value() && wp->value()[0].to_status() == "PONG") {
+                            waiter_ok.store(true, std::memory_order_release);
+                        }
+                        pool.release(std::move(waited.value()));
+                    }
+                    waiter_done.store(true, std::memory_order_release);
+                };
+                galay::kernel::schedule_task(scheduler, waiter_task());
+                co_await galay::kernel::sleep(15ms);
+
+                // Taint acq2 with SUBSCRIBE, then release -> pool must evict dirty slot AND wake waiter!
+                auto sub_dirty = co_await acq2.value()->get()->command(builder.subscribe("dirt")).timeout(1500ms);
+                if (!sub_dirty || !acq2.value()->get()->is_dirty()) {
+                    co_return false;
+                }
+                pool.release(std::move(acq2.value()));
+
+                for (int i = 0; i < 100 && !waiter_done.load(std::memory_order_acquire); ++i) {
+                    co_await galay::kernel::sleep(10ms);
+                }
+                pool.shutdown();
+                if (!waiter_done.load(std::memory_order_acquire) || !waiter_ok.load(std::memory_order_acquire)) {
+                    co_return false;
+                }
+            }
+
+            co_return true;
+        };
+
+        auto join = runtime.spawn_io(task_fn());
+        bool ok = false;
+        if (join) {
+            auto joined = join->join();
+            ok = joined.has_value() && *joined;
+        }
+        runtime.stop();
+        client_server.join();
+        pool_server.join();
+        ::close(client_listen_fd);
+        ::close(pool_listen_fd);
+
+        if (!ok || !server_ok || pool_accept_count.load() != 2 || pool_hello3_count.load() != 2) {
+            std::cerr << "[FAIL] async large reply / pubsub / pool regression failed (accepts="
+                      << pool_accept_count.load() << " hello3=" << pool_hello3_count.load() << ")\n";
+            return false;
+        }
+        return true;
+    }
+
+    // 5. Topology: concurrent AsyncMutex socket serialization, dynamic node UAF immunity,
+    //    Singleflight refresh_slots, replica READONLY + master fallback, and max_attempts.
+    bool test_topology_concurrency_singleflight_and_readonly()
+    {
+        auto [master_fd, master_port] = create_loopback_listener();
+        auto [replica_fd, replica_port] = create_loopback_listener();
+        auto [loop_fd, loop_port] = create_loopback_listener();
+        if (master_fd < 0 || replica_fd < 0 || loop_fd < 0) {
+            if (master_fd >= 0) ::close(master_fd);
+            if (replica_fd >= 0) ::close(replica_fd);
+            if (loop_fd >= 0) ::close(loop_fd);
+            return false;
+        }
+
+        // Closed port for dead replica fallback test
+        uint16_t dead_replica_port = 0;
+        {
+            auto [dead_fd, dp] = create_loopback_listener();
+            dead_replica_port = dp;
+            if (dead_fd >= 0) ::close(dead_fd);
+        }
+
+        std::atomic<bool> stop_servers{false};
+        std::atomic<int> slots_query_count{0};
+        std::atomic<int> replica_readonly_count{0};
+        std::atomic<int> replica_get_count{0};
+        std::atomic<int> master_get_count{0};
+        std::atomic<int> loop_set_count{0};
+        std::atomic<bool> close_replica_after_two_gets{false};
+
+        std::thread master_thread([&]() {
+            std::vector<int> clients;
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                std::vector<pollfd> pfds;
+                pfds.reserve(1 + clients.size());
+                pfds.push_back(pollfd{master_fd, POLLIN, 0});
+                for (int cfd : clients) {
+                    pfds.push_back(pollfd{cfd, POLLIN, 0});
+                }
+                if (::poll(pfds.data(), pfds.size(), 50) <= 0) {
+                    continue;
+                }
+                if ((pfds[0].revents & POLLIN) != 0) {
+                    const int accepted = ::accept(master_fd, nullptr, nullptr);
+                    if (accepted >= 0) {
+                        clients.push_back(accepted);
+                    }
+                }
+                for (size_t idx = 0; idx < clients.size();) {
+                    const int c = clients[idx];
+                    if (idx + 1 >= pfds.size() || (pfds[idx + 1].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                        ++idx;
+                        continue;
+                    }
+                    char buf[4096];
+                    const ssize_t n = ::recv(c, buf, sizeof(buf), 0);
+                    if (n <= 0) {
+                        ::close(c);
+                        clients.erase(clients.begin() + static_cast<std::ptrdiff_t>(idx));
+                        continue;
+                    }
+                    const std::string_view req(buf, static_cast<size_t>(n));
+                    if (req.find("SLOTS") != std::string_view::npos) {
+                        ++slots_query_count;
+                        std::this_thread::sleep_for(25ms);
+                        const std::string mp = std::to_string(master_port);
+                        const std::string dp = std::to_string(dead_replica_port);
+                        const std::string rp = std::to_string(replica_port);
+                        const std::string slots_resp =
+                            "*1\r\n*5\r\n:0\r\n:16383\r\n"
+                            "*2\r\n$9\r\n127.0.0.1\r\n$" + std::to_string(mp.size()) + "\r\n" + mp + "\r\n"
+                            "*2\r\n$9\r\n127.0.0.1\r\n$" + std::to_string(dp.size()) + "\r\n" + dp + "\r\n"
+                            "*2\r\n$9\r\n127.0.0.1\r\n$" + std::to_string(rp.size()) + "\r\n" + rp + "\r\n";
+                        (void)send_all(c, slots_resp);
+                    } else if (req.find("SET") != std::string_view::npos) {
+                        (void)send_all(c, "+OK\r\n");
+                    } else if (req.find("GET") != std::string_view::npos) {
+                        ++master_get_count;
+                        (void)send_all(c, "$11\r\nfrom-master\r\n");
+                    } else {
+                        (void)send_all(c, "+PONG\r\n");
+                    }
+                    ++idx;
+                }
+            }
+            for (int cfd : clients) {
+                ::close(cfd);
+            }
+        });
+
+        std::thread replica_thread([&]() {
+            const int c = accept_with_timeout(replica_fd);
+            if (c < 0) {
+                return;
+            }
+            bool ro_mode = false;
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 100);
+                if (req.empty()) {
+                    continue;
+                }
+                // Handle sequential commands even if READONLY and GET arrive close together
+                size_t pos = 0;
+                while (pos < req.size()) {
+                    if (req.compare(pos, 18, "*1\r\n$8\r\nREADONLY\r\n") == 0) {
+                        ro_mode = true;
+                        ++replica_readonly_count;
+                        (void)send_all(c, "+OK\r\n");
+                        pos += 18;
+                        continue;
+                    }
+                    if (!ro_mode) {
+                        const std::string moved =
+                            "-MOVED 12182 127.0.0.1:" + std::to_string(master_port) + "\r\n";
+                        (void)send_all(c, moved);
+                    } else {
+                        const int gets = ++replica_get_count;
+                        (void)send_all(c, "$12\r\nfrom-replica\r\n");
+                        if (close_replica_after_two_gets.load(std::memory_order_acquire) && gets >= 2) {
+                            ::close(c);
+                            if (replica_fd >= 0) {
+                                ::close(replica_fd);
+                                replica_fd = -1;
+                            }
+                            return;
+                        }
+                    }
+                    break;
+                }
+            }
+            ::close(c);
+        });
+
+        std::thread loop_thread([&]() {
+            const int c = accept_with_timeout(loop_fd, 2000);
+            if (c < 0) {
+                return;
+            }
+            while (!stop_servers.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 100);
+                if (req.empty()) {
+                    continue;
+                }
+                if (req.find("SET") != std::string::npos) {
+                    ++loop_set_count;
+                }
+                const std::string moved =
+                    "-MOVED 12182 127.0.0.1:" + std::to_string(loop_port) + "\r\n";
+                (void)send_all(c, moved);
+            }
+            ::close(c);
+        });
+
+        galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!runtime.start()) {
+            stop_servers.store(true, std::memory_order_release);
+            ::close(master_fd);
+            ::close(replica_fd);
+            ::close(loop_fd);
+            master_thread.join();
+            replica_thread.join();
+            loop_thread.join();
+            return false;
+        }
+
+        auto* scheduler = runtime.get_io_scheduler(0);
+        auto topo_fn = [&]() -> galay::kernel::Task<bool> {
+            auto cluster = galay::redis::RedisClusterClientBuilder()
+                .scheduler(scheduler)
+                .refresh_config({60000ms})
+                .retry_config({2})
+                .read_policy(galay::redis::RedisReadPolicy::PreferReplica)
+                .build();
+
+            galay::redis::RedisClusterNodeAddress seed;
+            seed.host = "localhost";
+            seed.port = master_port;
+            seed.slot_start = 0;
+            seed.slot_end = 16383;
+            if (auto c = co_await cluster.add_node(seed).timeout(1500ms); !c) {
+                co_return false;
+            }
+
+            // A) Singleflight: 6 concurrent refresh_slots() calls must coalesce into 1 server query!
+            std::atomic<int> refresh_done{0};
+            std::atomic<int> refresh_ok{0};
+            for (int i = 0; i < 6; ++i) {
+                galay::kernel::schedule_task(
+                    scheduler,
+                    [](galay::redis::RedisClusterClient* cli,
+                       std::atomic<int>* ok_cnt,
+                       std::atomic<int>* done_cnt) -> galay::kernel::Task<void> {
+                        auto r = co_await cli->refresh_slots();
+                        if (r && r->has_value()) {
+                            ok_cnt->fetch_add(1, std::memory_order_relaxed);
+                        }
+                        done_cnt->fetch_add(1, std::memory_order_release);
+                    }(&cluster, &refresh_ok, &refresh_done));
+            }
+            while (refresh_done.load(std::memory_order_acquire) < 6) {
+                co_await galay::kernel::sleep(5ms);
+            }
+            if (refresh_ok.load() != 6 || slots_query_count.load() != 1) {
+                std::cerr << "[FAIL] singleflight expected 1 query for 6 concurrent callers, got "
+                          << slots_query_count.load() << "\n";
+                co_return false;
+            }
+
+            // Sequential call after completion MUST perform a fresh query (#2)
+            auto seq_rf = co_await cluster.refresh_slots();
+            if (!seq_rf || !seq_rf->has_value() || slots_query_count.load() != 2) {
+                co_return false;
+            }
+
+            // B) Replica READONLY + dead replica 1 skipped -> live replica 2 serves GET!
+            close_replica_after_two_gets.store(true, std::memory_order_release);
+            auto rget1 = co_await cluster.execute("GET", {"foo"}, "foo", true);
+            auto rget2 = co_await cluster.execute("GET", {"foo"}, "foo", true);
+            if (!rget1 || !rget1->has_value() || rget1->value()[0].to_string() != "from-replica" ||
+                !rget2 || !rget2->has_value() || rget2->value()[0].to_string() != "from-replica" ||
+                replica_readonly_count.load() != 1 || replica_get_count.load() != 2) {
+                std::cerr << "[FAIL] cluster replica READONLY routing mismatch (ro="
+                          << replica_readonly_count.load() << " rgets=" << replica_get_count.load() << ")\n";
+                co_return false;
+            }
+
+            // Replica closed after 2nd GET -> PreferReplica must fall back to Master seamlessly!
+            co_await galay::kernel::sleep(10ms);
+            auto mget_fallback = co_await cluster.execute("GET", {"foo"}, "foo", true);
+            if (!mget_fallback || !mget_fallback->has_value() ||
+                mget_fallback->value()[0].to_string() != "from-master" ||
+                master_get_count.load() != 1) {
+                std::cerr << "[FAIL] cluster replica -> master fallback failed\n";
+                co_return false;
+            }
+
+            // C) Concurrent writes on same master socket must serialize via AsyncMutex without frame corruption
+            std::atomic<int> conc_done{0};
+            std::atomic<int> conc_ok{0};
+            for (int i = 0; i < 8; ++i) {
+                auto writer = [&, i]() -> galay::kernel::Task<void> {
+                    auto w = co_await cluster.execute("SET", {"k" + std::to_string(i), "v"}, "k0", true);
+                    if (w && w->has_value() && w->value()[0].to_status() == "OK") {
+                        conc_ok.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    conc_done.fetch_add(1, std::memory_order_release);
+                };
+                galay::kernel::schedule_task(scheduler, writer());
+            }
+            while (conc_done.load(std::memory_order_acquire) < 8) {
+                co_await galay::kernel::sleep(5ms);
+            }
+            if (conc_ok.load() != 8) {
+                std::cerr << "[FAIL] concurrent cluster writes failed (" << conc_ok.load() << "/8)\n";
+                co_return false;
+            }
+
+            // D) m_retry_config.max_attempts (=2) honored instead of hardcoded 5
+            auto loop_cluster = galay::redis::RedisClusterClientBuilder()
+                .scheduler(scheduler)
+                .retry_config({2})
+                .build();
+            galay::redis::RedisClusterNodeAddress loop_seed;
+            loop_seed.host = "127.0.0.1";
+            loop_seed.port = loop_port;
+            loop_seed.slot_start = 0;
+            loop_seed.slot_end = 16383;
+            if (auto lc = co_await loop_cluster.add_node(loop_seed).timeout(1500ms); !lc) {
+                co_return false;
+            }
+            auto loop_res = co_await loop_cluster.execute("SET", {"foo", "bar"}, "foo", false);
+            auto loop_retry_res = co_await loop_cluster.execute("SET", {"foo", "bar"}, "foo", true);
+            if (!loop_res.has_value() || loop_res->has_value() ||
+                !loop_retry_res.has_value() || loop_retry_res->has_value() ||
+                loop_set_count.load() != 3) {
+                std::cerr << "[FAIL] expected 1 + 2 = 3 SET attempts, got " << loop_set_count.load() << "\n";
+                co_return false;
+            }
+
+            for (size_t i = 0; i < cluster.node_count(); ++i) {
+                if (auto n = cluster.node(i); n.has_value()) {
+                    (void)co_await n->get().close();
+                }
+            }
+            for (size_t i = 0; i < loop_cluster.node_count(); ++i) {
+                if (auto n = loop_cluster.node(i); n.has_value()) {
+                    (void)co_await n->get().close();
+                }
+            }
+            co_return true;
+        };
+
+        auto join = runtime.spawn_io(topo_fn());
+        bool ok = false;
+        if (join) {
+            auto joined = join->join();
+            ok = joined.has_value() && *joined;
+        }
+
+        stop_servers.store(true, std::memory_order_release);
+        runtime.stop();
+        master_thread.join();
+        replica_thread.join();
+        loop_thread.join();
+        if (master_fd >= 0) ::close(master_fd);
+        if (replica_fd >= 0) ::close(replica_fd);
+        if (loop_fd >= 0) ::close(loop_fd);
+
+        if (!ok) {
+            return false;
+        }
+        return true;
+    }
+} // namespace
+
+int main()
+{
+    if (!test_incremental_resp_and_resp3_streaming()) {
+        return 1;
+    }
+    if (!test_url_parser_and_ipv6_resp_version()) {
+        return 1;
+    }
+    if (!test_sync_session_buffering_hello3_and_auth_cleanup()) {
+        return 1;
+    }
+    if (!test_async_large_reply_pubsub_and_pool()) {
+        return 1;
+    }
+    if (!test_topology_concurrency_singleflight_and_readonly()) {
+        return 1;
+    }
+
+    std::cout << "t29_bugfix_regressions PASS\n";
+    return 0;
+}

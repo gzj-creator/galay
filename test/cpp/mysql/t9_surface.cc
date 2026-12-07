@@ -99,9 +99,11 @@ static_assert(requires(VectorMysqlClient& client, MysqlConfig config) {
 
 int main()
 {
-    const std::string oversized_sql(protocol::MYSQL_MAX_PACKET_SIZE, 'x');
+    constexpr size_t kLimit = 4096;
+    const std::string oversized_sql(kLimit, 'x');
 
     MysqlClient sync_client;
+    sync_client.set_max_packet_size(kLimit);
     auto sync_result = sync_client.query(oversized_sql);
     require(!sync_result.has_value(), "oversized sync query should fail before network IO");
     require(sync_result.error().type() == MysqlErrorType::kInvalidParam,
@@ -112,7 +114,7 @@ int main()
     require(sync_pipeline.error().type() == MysqlErrorType::kInvalidParam,
             "oversized sync pipeline should return invalid param");
 
-    DefaultMysqlClient async_client(nullptr);
+    DefaultMysqlClient async_client(nullptr, AsyncMysqlConfig{.max_packet_size = kLimit});
     auto async_query = async_client.query(oversized_sql);
     require(async_query.is_invalid(), "oversized async query awaitable should be invalid");
     auto async_pipeline = async_client.pipeline(oversized_pipeline);

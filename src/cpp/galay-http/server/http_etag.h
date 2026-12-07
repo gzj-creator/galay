@@ -13,9 +13,12 @@
 #define GALAY_HTTP_ETAG_H
 
 #include <string>
+#include <string_view>
+#include <cstring>
 #include <ctime>
 #include <time.h>
 #include <cstdint>
+#include <optional>
 #include <vector>
 #include <sstream>
 #include <iomanip>
@@ -139,7 +142,9 @@ public:
      */
     static bool match(const std::string& etag1, const std::string& etag2)
     {
-        return normalize_etag_value(etag1) == normalize_etag_value(etag2);
+        const auto n1 = normalize_etag_value(etag1);
+        const auto n2 = normalize_etag_value(etag2);
+        return n1.has_value() && n2.has_value() && *n1 == *n2;
     }
 
     /**
@@ -152,7 +157,9 @@ public:
         if (t1.empty() || t2.empty() || is_weak_etag(t1) || is_weak_etag(t2)) {
             return false;
         }
-        return normalize_etag_value(t1) == normalize_etag_value(t2);
+        const auto n1 = normalize_etag_value(t1);
+        const auto n2 = normalize_etag_value(t2);
+        return n1.has_value() && n2.has_value() && *n1 == *n2;
     }
 
     /**
@@ -259,32 +266,71 @@ public:
      */
     static std::string format_http_date(std::time_t last_modified)
     {
+        if (last_modified < 0) {
+            return {};
+        }
         thread_local std::time_t cached_time = static_cast<std::time_t>(-1);
-        thread_local std::string cached_date;
-        if (last_modified >= 0 && last_modified == cached_time && !cached_date.empty()) {
-            return cached_date;
-        }
-        char buffer[128];
-        std::tm tm_buf{};
-#ifdef _WIN32
-        if (gmtime_s(&tm_buf, &last_modified) != 0) {
-            return {};
-        }
-#else
-        if (gmtime_r(&last_modified, &tm_buf) == nullptr) {
-            return {};
-        }
-#endif
-        const size_t n = strftime(buffer, sizeof(buffer), "%a, %d %b %Y %H:%M:%S GMT", &tm_buf);
-        if (n == 0) {
-            return {};
-        }
-        if (last_modified >= 0) {
+        thread_local char cached_buf[29]{};
+        if (last_modified != cached_time) {
+            static constexpr const char kWeekdays[7][4] = {
+                "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+            static constexpr const char kMonths[12][4] = {
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+            int64_t sec = static_cast<int64_t>(last_modified);
+            int64_t days = sec / 86400;
+            int64_t rem = sec % 86400;
+            if (rem < 0) {
+                rem += 86400;
+                --days;
+            }
+            int64_t wday = (days + 4) % 7;
+            if (wday < 0) {
+                wday += 7;
+            }
+            const int64_t z = days + 719468;
+            const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+            const unsigned doe = static_cast<unsigned>(z - era * 146097);
+            const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+            const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+            const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+            const unsigned mp = (5 * doy + 2) / 153;
+            const unsigned day = doy - (153 * mp + 2) / 5 + 1;
+            const unsigned month = mp < 10 ? mp + 3 : mp - 9;
+            int64_t year = y + (month <= 2 ? 1 : 0);
+            if (year < 0 || year > 9999) {
+                return {};
+            }
+            const unsigned hour = static_cast<unsigned>(rem / 3600);
+            rem %= 3600;
+            const unsigned minute = static_cast<unsigned>(rem / 60);
+            const unsigned second = static_cast<unsigned>(rem % 60);
+
+            std::memcpy(cached_buf, kWeekdays[wday], 3);
+            cached_buf[3] = ',';
+            cached_buf[4] = ' ';
+            cached_buf[5] = static_cast<char>('0' + (day / 10));
+            cached_buf[6] = static_cast<char>('0' + (day % 10));
+            cached_buf[7] = ' ';
+            std::memcpy(cached_buf + 8, kMonths[month - 1], 3);
+            cached_buf[11] = ' ';
+            cached_buf[12] = static_cast<char>('0' + ((year / 1000) % 10));
+            cached_buf[13] = static_cast<char>('0' + ((year / 100) % 10));
+            cached_buf[14] = static_cast<char>('0' + ((year / 10) % 10));
+            cached_buf[15] = static_cast<char>('0' + (year % 10));
+            cached_buf[16] = ' ';
+            cached_buf[17] = static_cast<char>('0' + (hour / 10));
+            cached_buf[18] = static_cast<char>('0' + (hour % 10));
+            cached_buf[19] = ':';
+            cached_buf[20] = static_cast<char>('0' + (minute / 10));
+            cached_buf[21] = static_cast<char>('0' + (minute % 10));
+            cached_buf[22] = ':';
+            cached_buf[23] = static_cast<char>('0' + (second / 10));
+            cached_buf[24] = static_cast<char>('0' + (second % 10));
+            std::memcpy(cached_buf + 25, " GMT", 4);
             cached_time = last_modified;
-            cached_date.assign(buffer, n);
-            return cached_date;
         }
-        return std::string(buffer, n);
+        return std::string(cached_buf, sizeof(cached_buf));
     }
 
 private:
@@ -333,7 +379,7 @@ private:
 
     static bool is_weak_etag(std::string_view etag) noexcept
     {
-        return etag.size() >= 2 && (etag[0] == 'W' || etag[0] == 'w') && etag[1] == '/';
+        return etag.size() >= 2 && etag[0] == 'W' && etag[1] == '/';
     }
 
     static bool match_etag_header(const std::string& etag,
@@ -353,7 +399,10 @@ private:
         if (strong_only && (trimmed_etag.empty() || is_weak_etag(trimmed_etag))) {
             return false;
         }
-        const std::string normalized = normalize_etag_value(trimmed_etag);
+        const auto normalized = normalize_etag_value(trimmed_etag);
+        if (!normalized.has_value()) {
+            return false;
+        }
 
         // 逗号分隔逐项扫描，跳过引号内部逗号，保留每个候选 token 的 W/ 前缀以区分强弱比较。
         size_t start = 0;
@@ -374,7 +423,8 @@ private:
                     return true;
                 }
                 if (!strong_only || !is_weak_etag(token)) {
-                    if (normalize_etag_value(token) == normalized) {
+                    const auto candidate = normalize_etag_value(token);
+                    if (candidate.has_value() && *candidate == *normalized) {
                         return true;
                     }
                 }
@@ -398,17 +448,21 @@ private:
         return s.substr(start, end - start + 1);
     }
 
-    static std::string normalize_etag_value(std::string etag)
+    static std::optional<std::string> normalize_etag_value(std::string etag)
     {
         etag = trim(std::move(etag));
         if (etag.rfind("W/", 0) == 0) {
             etag = etag.substr(2);
         }
-        etag = trim(std::move(etag));
-        if (etag.size() >= 2 && etag.front() == '"' && etag.back() == '"') {
-            etag = etag.substr(1, etag.size() - 2);
+        // RFC 9110 §8.8.3: entity-tag = [ weak ] opaque-tag, opaque-tag = DQUOTE *etagc DQUOTE (no space after W/)
+        if (etag.size() < 2 || etag.front() != '"' || etag.back() != '"') {
+            return std::nullopt;
         }
-        return etag;
+        std::string inner = etag.substr(1, etag.size() - 2);
+        if (inner.find('"') != std::string::npos) {
+            return std::nullopt;
+        }
+        return inner;
     }
 
     /**

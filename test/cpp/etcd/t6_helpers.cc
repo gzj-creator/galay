@@ -161,12 +161,14 @@ int main()
         return fail("parseLeaseGrantResponseId mismatch");
     }
 
-    auto keepalive_id = parse_lease_keep_alive_response_id("{\"ID\":\"321\"}", 321);
+    auto keepalive_id = parse_lease_keep_alive_response_id(
+        "{\"result\":{\"ID\":\"321\",\"TTL\":\"15\"}}", 321);
     if (!keepalive_id.has_value() || keepalive_id.value() != 321) {
         return fail("parseLeaseKeepAliveResponseId mismatch");
     }
 
-    auto keepalive_mismatch = parse_lease_keep_alive_response_id("{\"ID\":\"322\"}", 321);
+    auto keepalive_mismatch = parse_lease_keep_alive_response_id(
+        "{\"result\":{\"ID\":\"322\",\"TTL\":\"15\"}}", 321);
     if (keepalive_mismatch.has_value()) {
         return fail("parseLeaseKeepAliveResponseId should fail on id mismatch");
     }

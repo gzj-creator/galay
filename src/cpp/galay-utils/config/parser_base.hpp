@@ -11,10 +11,12 @@
 #ifndef GALAY_UTILS_PARSER_BASE_HPP
 #define GALAY_UTILS_PARSER_BASE_HPP
 
+#include <cctype>
 #include <fstream>
 #include <optional>
 #include <sstream>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace galay::utils {
@@ -79,12 +81,37 @@ public:
             return defaultValue;
         }
 
-        std::istringstream input(*value);
-        T result;
-        if (input >> result) {
-            return result;
+        using Raw = std::remove_cv_t<T>;
+        if constexpr (std::is_same_v<Raw, std::string>) {
+            return *value;
+        } else if constexpr (std::is_same_v<Raw, bool>) {
+            std::string normalized;
+            normalized.reserve(value->size());
+            for (unsigned char ch : *value) {
+                if (!std::isspace(ch)) {
+                    normalized.push_back(static_cast<char>(std::tolower(ch)));
+                }
+            }
+            if (normalized == "true" || normalized == "1" ||
+                normalized == "yes" || normalized == "on") {
+                return true;
+            }
+            if (normalized == "false" || normalized == "0" ||
+                normalized == "no" || normalized == "off") {
+                return false;
+            }
+            return defaultValue;
+        } else {
+            std::istringstream input(*value);
+            T result{};
+            if (input >> result) {
+                input >> std::ws;
+                if (input.eof()) {
+                    return result;
+                }
+            }
+            return defaultValue;
         }
-        return defaultValue;
     }
 
     /**

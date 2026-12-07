@@ -11,12 +11,40 @@
 
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <span>
 #include <utility>
 #include <rte_mbuf.h>
 
 namespace galay::dpdk {
+
+namespace detail {
+
+inline void cpu_pause() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
+uint64_t read_tsc_fallback() noexcept;
+
+inline uint64_t read_tsc() noexcept {
+#if defined(__x86_64__) || defined(__i386__)
+    return __builtin_ia32_rdtsc();
+#else
+    return read_tsc_fallback();
+#endif
+}
+
+void free_mbuf(rte_mbuf* raw) noexcept;
+int chain_mbuf(rte_mbuf* head, rte_mbuf* tail) noexcept;
+void retain_mbuf(rte_mbuf* raw) noexcept;
+
+} // namespace detail
 
 /// @brief PMD 提供的 RX 校验结果；kUnverified 不代表校验通过。
 enum class ChecksumStatus : uint8_t { kUnverified, kGood, kBad };
@@ -37,7 +65,7 @@ public:
     Mbuf& operator=(Mbuf&& other) noexcept {
         if (this != &other) {
             if (m_raw) {
-                rte_pktmbuf_free(m_raw);
+                detail::free_mbuf(m_raw);
             }
             m_raw = other.release();
             m_queue = other.m_queue;
@@ -48,14 +76,14 @@ public:
     /// @brief 归还仍由本对象持有的引用。
     ~Mbuf() {
         if (m_raw) {
-            rte_pktmbuf_free(m_raw);
+            detail::free_mbuf(m_raw);
         }
     }
 
     /// @brief 检查句柄是否持有报文。
     explicit operator bool() const noexcept { return m_raw != nullptr; }
     /// @brief 仅在持有单分段报文时返回 true。
-    bool is_contiguous() const noexcept { return m_raw != nullptr && rte_pktmbuf_is_contiguous(m_raw) != 0; }
+    bool is_contiguous() const noexcept { return m_raw != nullptr && m_raw->nb_segs == 1; }
     /// @brief 返回整条链的数据总字节数（pkt_len）；空句柄返回 0。
     size_t packet_length() const noexcept { return m_raw ? static_cast<size_t>(m_raw->pkt_len) : 0; }
     /// @brief 返回链中分段数（nb_segs）；空句柄返回 0。
@@ -89,29 +117,37 @@ public:
 
     /// @brief 将 length 个头部预留字节纳入数据区；成功返回新增区域，空间不足返回 kMbufBounds。
     std::expected<std::span<std::byte>, DpdkError> prepend_span(size_t length) noexcept {
-        if (!m_raw || length > m_raw->data_off) {
+        if (!m_raw || length > std::numeric_limits<uint16_t>::max() || length > m_raw->data_off ||
+            std::numeric_limits<uint32_t>::max() - m_raw->pkt_len < length) {
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
         }
-        auto* bytes = rte_pktmbuf_prepend(m_raw, static_cast<uint16_t>(length));
-        if (!bytes) {
-            return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
-        }
-        return std::span{reinterpret_cast<std::byte*>(bytes), length};
+        const auto n = static_cast<uint16_t>(length);
+        m_raw->data_off = static_cast<uint16_t>(m_raw->data_off - n);
+        m_raw->data_len = static_cast<uint16_t>(m_raw->data_len + n);
+        m_raw->pkt_len += n;
+        return std::span{rte_pktmbuf_mtod(m_raw, std::byte*), length};
     }
 
     /// @brief 从首段数据起点移除 length 字节；空句柄或越界返回 kMbufBounds。
     std::expected<void, DpdkError> adjust_head(size_t length) noexcept {
-        if (!m_raw || length > m_raw->data_len || !rte_pktmbuf_adj(m_raw, static_cast<uint16_t>(length))) {
+        if (!m_raw || length > std::numeric_limits<uint16_t>::max() || length > m_raw->data_len) {
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
         }
+        const auto n = static_cast<uint16_t>(length);
+        m_raw->data_off = static_cast<uint16_t>(m_raw->data_off + n);
+        m_raw->data_len = static_cast<uint16_t>(m_raw->data_len - n);
+        m_raw->pkt_len -= n;
         return {};
     }
 
     /// @brief 从连续报文尾部移除 length 字节；非连续或越界返回 kMbufBounds。
     std::expected<void, DpdkError> trim(size_t length) noexcept {
-        if (!is_contiguous() || length > m_raw->data_len || rte_pktmbuf_trim(m_raw, static_cast<uint16_t>(length)) != 0) {
+        if (!is_contiguous() || length > std::numeric_limits<uint16_t>::max() || length > m_raw->data_len) {
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EINVAL});
         }
+        const auto n = static_cast<uint16_t>(length);
+        m_raw->data_len = static_cast<uint16_t>(m_raw->data_len - n);
+        m_raw->pkt_len -= n;
         return {};
     }
 
@@ -120,7 +156,7 @@ public:
         if (!m_raw || !tail.m_raw) {
             return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
         }
-        if (rte_pktmbuf_chain(m_raw, tail.m_raw) != 0) {
+        if (detail::chain_mbuf(m_raw, tail.m_raw) != 0) {
             return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
         }
         static_cast<void>(tail.release());
@@ -132,8 +168,7 @@ public:
         if (!m_raw) {
             return {};
         }
-        // rte_pktmbuf_refcnt_update 已自动遍历整条多段链，禁止外层再按 seg->next 循环。
-        rte_pktmbuf_refcnt_update(m_raw, 1);
+        detail::retain_mbuf(m_raw);
         return Mbuf{m_raw, m_queue};
     }
 

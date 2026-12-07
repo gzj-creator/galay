@@ -246,11 +246,25 @@ struct HttpSessionState {
     }
 
     void set_ssl_recv_error(const galay::ssl::SslError& error) {
+        if (error.code() == galay::ssl::SslErrorCode::kPeerClosed) {
+            on_peer_closed();
+            return;
+        }
         m_error = HttpError(error);
     }
 #endif
 
     void on_peer_closed() {
+        if (m_session->get_ring_buffer().readable() > 0) {
+            if (parse_from_ring_buffer()) {
+                return;
+            }
+        }
+        if (!m_error.has_value() && m_response.is_close_delimited()) {
+            m_response.complete_on_eof();
+            m_response_value = std::optional<HttpResponse>(std::move(m_response));
+            return;
+        }
         m_error = HttpError(kConnectionClose);
     }
 
@@ -510,13 +524,18 @@ public:
     HttpSessionImpl(SocketType& socket,
                     size_t ring_buffer_size = 8192,
                     const HttpReaderSetting& reader_setting = HttpReaderSetting(),
-                    const HttpWriterSetting& writer_setting = HttpWriterSetting())
+                    const HttpWriterSetting& writer_setting = HttpWriterSetting(),
+                    std::string default_host = {})
         : m_socket(socket)
         , m_ring_buffer(ring_buffer_size)
         , m_reader_setting(reader_setting)
         , m_writer_setting(writer_setting)
         , m_reader(m_ring_buffer, m_reader_setting, socket)
-        , m_writer(m_writer_setting, socket) {}
+        , m_writer(m_writer_setting, socket)
+        , m_default_host(std::move(default_host)) {}
+
+    void set_default_host(std::string host) { m_default_host = std::move(host); }
+    const std::string& default_host() const noexcept { return m_default_host; }
 
     /**
      * @brief 获取读取器引用
@@ -677,7 +696,13 @@ public:
      * @return 写入 awaitable
      */
     auto send_request(HttpRequest& request) {
+        m_last_request_method = request.header().method();
         return m_writer.send_request(request);
+    }
+
+    auto send_request(HttpRequest&& request) {
+        m_last_request_method = request.header().method();
+        return m_writer.send_request(std::move(request));
     }
 
     /**
@@ -689,16 +714,20 @@ public:
      * @note 调用方必须自行保证报文格式合法，尤其是 Content-Length、Connection 与请求行
      */
     auto send_serialized_request(std::string request) {
+        const std::string_view req_line(request);
+        m_last_request_method = string_to_http_method(req_line.substr(0, req_line.find(' ')));
         return detail::build_session_operation(*this, std::move(request));
     }
 
     /**
      * @brief 异步接收 HTTP 响应
      * @param response 待填充的响应对象
+     * @param request_method 可选显式关联请求方法；省略时自动使用本会话最近发送的请求方法
      * @return 读取 awaitable
      */
-    auto get_response(HttpResponse& response) {
-        return m_reader.get_response(response);
+    auto get_response(HttpResponse& response,
+                      std::optional<HttpMethod> request_method = std::nullopt) {
+        return m_reader.get_response(response, request_method.value_or(m_last_request_method));
     }
 
     /**
@@ -745,20 +774,34 @@ private:
                        std::string body,
                        const std::string& content_type,
                        const std::map<std::string, std::string>& headers) {
+        m_last_request_method = method;
         HttpRequest request;
         HttpRequestHeader header;
+        header.header_pairs() = HeaderPair(HeaderPair::Mode::ClientSide);
 
         header.method() = method;
         header.uri() = uri;
         header.version() = HttpVersion::HttpVersion_1_1;
 
         if (!body.empty() && !content_type.empty()) {
-            header.header_pairs().add_header_pair("Content-Type", content_type);
-            header.header_pairs().add_header_pair("Content-Length", std::to_string(body.size()));
+            const HttpErrorCode ct_err =
+                header.header_pairs().set_header_pair("Content-Type", content_type);
+            (void)ct_err;
+            const HttpErrorCode cl_err =
+                header.header_pairs().set_header_pair("Content-Length", std::to_string(body.size()));
+            (void)cl_err;
         }
 
         for (const auto& [key, value] : headers) {
-            header.header_pairs().add_header_pair(key, value);
+            const HttpErrorCode hdr_err = header.header_pairs().add_header_pair(key, value);
+            (void)hdr_err;
+        }
+
+        if (!header.header_pairs().has_key("Host")) {
+            const std::string_view host_val =
+                m_default_host.empty() ? std::string_view("localhost") : std::string_view(m_default_host);
+            const HttpErrorCode host_err = header.header_pairs().set_header_pair("Host", host_val);
+            (void)host_err;
         }
 
         request.set_header(std::move(header));
@@ -775,6 +818,8 @@ private:
     HttpWriterSetting m_writer_setting;                      ///< 写入器配置
     HttpReaderImpl<SocketType> m_reader;                     ///< 读取器
     HttpWriterImpl<SocketType> m_writer;                     ///< 写入器
+    std::string m_default_host;                              ///< 默认 Host 头值
+    HttpMethod m_last_request_method = HttpMethod::GET;      ///< 最近发送的请求方法
 };
 
 using HttpSession = HttpSessionImpl<AsyncTcpSocket>; ///< HTTP 明文会话类型别名

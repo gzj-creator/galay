@@ -2,10 +2,11 @@
  * @file mvcc.hpp
  * @brief 多版本并发控制（MVCC）实现
  * @author galay-utils
- * @version 1.0.0
+ * @version 2.0.0
  *
  * @details 提供基于版本号的多版本并发控制机制，支持快照读、事务、
- *          CAS 操作和垃圾回收。使用读写锁保证线程安全。
+ *          CAS 操作和垃圾回收。读路径返回 `std::shared_ptr<const T>`，
+ *          保证并发 GC/删除下绝不产生悬垂指针。
  */
 
 #ifndef GALAY_UTILS_MVCC_HPP
@@ -13,11 +14,12 @@
 
 #include "../common/defn.hpp"
 #include <atomic>
-#include <shared_mutex>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
-#include <functional>
+#include <shared_mutex>
+#include <utility>
 #include <vector>
 
 namespace galay::utils {
@@ -31,24 +33,26 @@ using Version = uint64_t;
  */
 template<typename T>
 struct VersionedValue {
-    Version version; ///< 版本号
-    std::unique_ptr<T> value; ///< 值指针
-    bool deleted; ///< 是否已删除
+    Version version;                    ///< 版本号
+    std::shared_ptr<const T> value;     ///< 不可变共享值快照
+    bool deleted;                       ///< 是否已删除
+
+    VersionedValue(Version v, std::shared_ptr<const T> val, bool del = false)
+        : version(v), value(std::move(val)), deleted(del) {}
 
     VersionedValue(Version v, std::unique_ptr<T> val, bool del = false)
-        : version(v), value(std::move(val)), deleted(del) {}
+        : version(v), value(std::shared_ptr<const T>(std::move(val))), deleted(del) {}
 
     VersionedValue(VersionedValue&&) noexcept = default;
     VersionedValue& operator=(VersionedValue&&) noexcept = default;
 
 private:
     VersionedValue(const VersionedValue&) = delete;
-    VersionedValue& operator=(const VersionedValue&) = delete;
+    VersionedValue& operator=(VersionedValue&) = delete;
 };
 
 /**
  * @brief 多版本并发控制容器
- * @details 维护值的多个版本，支持快照读、事务写入和 CAS 操作。
  * @tparam T 值类型
  */
 template<typename T>
@@ -60,11 +64,9 @@ public:
     Mvcc& operator=(Mvcc&&) = delete;
 
     /**
-     * @brief 获取指定版本号的值
-     * @param version 目标版本号
-     * @return 值指针，版本不存在或已删除时返回 nullptr
+     * @brief 获取指定版本号的值快照（并发 GC 安全）
      */
-    const T* get_value(Version version) const {
+    [[nodiscard]] std::shared_ptr<const T> get_value(Version version) const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
 
         auto it = m_versions.upper_bound(version);
@@ -77,23 +79,29 @@ public:
             return nullptr;
         }
 
-        return it->second->value.get();
+        return it->second->value;
     }
 
     /**
-     * @brief 获取当前最新版本的值
-     * @return 值指针，无值时返回 nullptr
+     * @brief 获取当前最新版本的值快照（并发 GC 安全）
      */
-    const T* get_current_value() const {
-        return get_value(m_currentVersion.load());
+    [[nodiscard]] std::shared_ptr<const T> get_current_value() const {
+        std::shared_lock<std::shared_mutex> lock(m_mutex);
+        if (m_versions.empty()) {
+            return nullptr;
+        }
+        const auto it = m_versions.rbegin();
+        if (it->second->deleted) {
+            return nullptr;
+        }
+        return it->second->value;
     }
 
     /**
-     * @brief 获取指定版本的值和实际版本号
-     * @param version 目标版本号
-     * @return 值指针和实际版本号的键值对
+     * @brief 获取指定版本的值快照和实际版本号
      */
-    std::pair<const T*, Version> get_value_with_version(Version version) const {
+    [[nodiscard]] std::pair<std::shared_ptr<const T>, Version>
+    get_value_with_version(Version version) const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
 
         auto it = m_versions.upper_bound(version);
@@ -106,37 +114,38 @@ public:
             return {nullptr, it->first};
         }
 
-        return {it->second->value.get(), it->first};
+        return {it->second->value, it->first};
     }
 
     /**
-     * @brief 存入新值（移动语义）
-     * @param value 新值（unique_ptr）
-     * @return 新版本号
+     * @brief 存入新值（shared_ptr）
      */
-    Version put_value(std::unique_ptr<T> value) {
+    Version put_value(std::shared_ptr<const T> value) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
 
-        Version newVersion = ++m_currentVersion;
-        m_versions[newVersion] = std::make_unique<VersionedValue<T>>(
-            newVersion, std::move(value), false);
+        const Version new_version = m_currentVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
+        m_versions[new_version] = std::make_unique<VersionedValue<T>>(
+            new_version, std::move(value), false);
 
-        return newVersion;
+        return new_version;
+    }
+
+    /**
+     * @brief 存入新值（unique_ptr 转移所有权）
+     */
+    Version put_value(std::unique_ptr<T> value) {
+        return put_value(std::shared_ptr<const T>(std::move(value)));
     }
 
     /**
      * @brief 存入新值（拷贝语义）
-     * @param value 新值
-     * @return 新版本号
      */
     Version put_value(const T& value) {
-        return put_value(std::make_unique<T>(value));
+        return put_value(std::make_shared<const T>(value));
     }
 
     /**
      * @brief 基于当前值更新
-     * @param update_fn 更新函数，接收当前值指针，返回新值
-     * @return 新版本号
      */
     Version update_value(std::function<std::unique_ptr<T>(const T*)> update_fn) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
@@ -149,38 +158,33 @@ public:
             }
         }
 
-        auto newValue = update_fn(current);
-        Version newVersion = ++m_currentVersion;
-        m_versions[newVersion] = std::make_unique<VersionedValue<T>>(
-            newVersion, std::move(newValue), false);
+        auto new_value = update_fn(current);
+        const Version new_version = m_currentVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
+        m_versions[new_version] = std::make_unique<VersionedValue<T>>(
+            new_version, std::move(new_value), false);
 
-        return newVersion;
+        return new_version;
     }
 
     /**
      * @brief 比较并交换（CAS）
-     * @param expectedVersion 期望的当前版本号
-     * @param newValue 新值
-     * @return 成功返回新版本号，失败返回 0
      */
     Version compare_and_swap(Version expectedVersion, std::unique_ptr<T> newValue) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
 
-        if (m_currentVersion.load() != expectedVersion) {
+        if (m_currentVersion.load(std::memory_order_acquire) != expectedVersion) {
             return 0;
         }
 
-        Version newVersion = ++m_currentVersion;
-        m_versions[newVersion] = std::make_unique<VersionedValue<T>>(
-            newVersion, std::move(newValue), false);
+        const Version new_version = m_currentVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
+        m_versions[new_version] = std::make_unique<VersionedValue<T>>(
+            new_version, std::move(newValue), false);
 
-        return newVersion;
+        return new_version;
     }
 
     /**
      * @brief 移除指定版本的值
-     * @param version 目标版本号
-     * @return 成功返回 true
      */
     bool remove_value(Version version) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
@@ -196,50 +200,31 @@ public:
 
     /**
      * @brief 标记当前值为已删除
-     * @return 新版本号
      */
     Version delete_value() {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
 
-        Version newVersion = ++m_currentVersion;
-        m_versions[newVersion] = std::make_unique<VersionedValue<T>>(
-            newVersion, nullptr, true);
+        const Version new_version = m_currentVersion.fetch_add(1, std::memory_order_acq_rel) + 1;
+        m_versions[new_version] = std::make_unique<VersionedValue<T>>(
+            new_version, std::shared_ptr<const T>{}, true);
 
-        return newVersion;
+        return new_version;
     }
 
-    /**
-     * @brief 检查版本号是否有效
-     * @param version 目标版本号
-     * @return 存在返回 true
-     */
     bool is_valid(Version version) const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
         return m_versions.find(version) != m_versions.end();
     }
 
-    /**
-     * @brief 获取当前版本号
-     * @return 当前版本号
-     */
-    Version current_version() const {
-        return m_currentVersion.load();
+    Version current_version() const noexcept {
+        return m_currentVersion.load(std::memory_order_acquire);
     }
 
-    /**
-     * @brief 获取版本总数
-     * @return 版本数量
-     */
     size_t version_count() const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
         return m_versions.size();
     }
 
-    /**
-     * @brief 垃圾回收，保留最近 N 个版本
-     * @param keepVersions 保留的版本数量
-     * @return 无返回值
-     */
     void gc(size_t keepVersions) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
 
@@ -248,11 +233,6 @@ public:
         }
     }
 
-    /**
-     * @brief 垃圾回收，删除早于指定版本的所有版本
-     * @param olderThan 版本号阈值
-     * @return 无返回值
-     */
     void gc_older_than(Version olderThan) {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
 
@@ -262,10 +242,6 @@ public:
         }
     }
 
-    /**
-     * @brief 获取所有版本号列表
-     * @return 版本号向量
-     */
     std::vector<Version> get_all_versions() const {
         std::shared_lock<std::shared_mutex> lock(m_mutex);
 
@@ -280,7 +256,7 @@ public:
     void clear() {
         std::unique_lock<std::shared_mutex> lock(m_mutex);
         m_versions.clear();
-        m_currentVersion = 0;
+        m_currentVersion.store(0, std::memory_order_release);
     }
 
 private:
@@ -294,30 +270,15 @@ private:
 
 /**
  * @brief 快照类
- * @details 绑定到特定版本号的只读快照，用于一致性读取。
  */
 class Snapshot {
 public:
-    /**
-     * @brief 构造快照
-     * @param version 快照版本号
-     */
     explicit Snapshot(Version version) : m_version(version) {}
 
-    /**
-     * @brief 获取快照版本号
-     * @return 版本号
-     */
-    Version version() const { return m_version; }
+    Version version() const noexcept { return m_version; }
 
-    /**
-     * @brief 通过快照读取 MVCC 容器中的值
-     * @tparam T 值类型
-     * @param mvcc MVCC 容器引用
-     * @return 值指针
-     */
     template<typename T>
-    const T* read(const Mvcc<T>& mvcc) const {
+    [[nodiscard]] std::shared_ptr<const T> read(const Mvcc<T>& mvcc) const {
         return mvcc.get_value(m_version);
     }
 
@@ -327,16 +288,11 @@ private:
 
 /**
  * @brief 事务类
- * @details 封装 MVCC 事务操作，包括读取、写入和提交。
  * @tparam T 值类型
  */
 template<typename T>
 class Transaction {
 public:
-    /**
-     * @brief 构造事务
-     * @param mvcc MVCC 容器引用
-     */
     explicit Transaction(Mvcc<T>& mvcc)
         : m_mvcc(mvcc)
         , m_startVersion(mvcc.current_version())
@@ -345,42 +301,25 @@ public:
     Transaction(Transaction&&) = delete;
     Transaction& operator=(Transaction&&) = delete;
 
-    /**
-     * @brief 读取事务开始时的值
-     * @return 值指针
-     */
-    const T* read() const {
+    [[nodiscard]] std::shared_ptr<const T> read() const {
         return m_mvcc.get_value(m_startVersion);
     }
 
-    /**
-     * @brief 写入待提交的值
-     * @param value 新值
-     * @return 无返回值
-     */
     void write(std::unique_ptr<T> value) {
         m_pendingValue = std::move(value);
     }
 
-    /**
-     * @brief 提交事务（使用 CAS 保证原子性）
-     * @return 成功返回 true
-     */
     bool commit() {
         if (m_committed || !m_pendingValue) {
             return false;
         }
 
-        Version newVersion = m_mvcc.compare_and_swap(m_startVersion, std::move(m_pendingValue));
-        m_committed = (newVersion != 0);
+        const Version new_version = m_mvcc.compare_and_swap(m_startVersion, std::move(m_pendingValue));
+        m_committed = (new_version != 0);
         return m_committed;
     }
 
-    /**
-     * @brief 检查事务是否已提交
-     * @return 已提交返回 true
-     */
-    bool is_committed() const { return m_committed; }
+    bool is_committed() const noexcept { return m_committed; }
 
 private:
     Transaction(const Transaction&) = delete;

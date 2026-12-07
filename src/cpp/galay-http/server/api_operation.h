@@ -41,10 +41,10 @@ struct Operation {
     std::vector<ErrorResponse> errors; ///< 已声明的业务错误响应。
 };
 
-/** @brief 一个 path/query 参数及其对应 DTO 字段和 Schema。 */
+/** @brief 一个请求参数（path/query/header/cookie）及其对应 DTO 字段和 Schema。 */
 struct Parameter {
     ParameterSource source = ParameterSource::query; ///< 参数来源。
-    std::string name; ///< 请求路径或 query 中的参数名。
+    std::string name; ///< 请求中的参数名。
     std::string field_name; ///< DTO 中对应的成员字段名。
     std::string description; ///< 参数说明。
     bool required = true; ///< 参数是否必须提供。
@@ -56,7 +56,7 @@ struct EndpointSpec {
     http::HttpMethod method = http::HttpMethod::GET; ///< HTTP 方法。
     std::string path; ///< 路由模板，如 `/users/:user_id`。
     Operation operation; ///< operationId、摘要和响应说明。
-    std::vector<Parameter> parameters; ///< path/query 参数。
+    std::vector<Parameter> parameters; ///< path/query/header/cookie 参数。
     std::optional<Schema> request_body; ///< JSON 请求体 Schema；无请求体时为空。
     bool body_required = false; ///< 请求体是否必填。
     std::optional<Schema> response_body; ///< JSON 响应体 Schema；无响应体时为空。

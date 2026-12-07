@@ -98,7 +98,8 @@ bool pending_registration_move_can_be_cancelled() {
     if (remove_result != 0 || flush_result != 0) {
         std::cerr << "[T168] failed to cancel moved pending registration\n";
         passed = false;
-    } else if (moved->m_registered_events != 0 ||
+    } else if ((moved->m_registered_events & ~EPOLLET) != moved->m_persistent_events ||
+               moved->m_awaitable[IOController::READ] != nullptr ||
                moved->m_registration_owner_slot != owner_slot || *owner_slot != stable_controller) {
         std::cerr << "[T168] pending registration survived owner transfer and remove\n";
         passed = false;

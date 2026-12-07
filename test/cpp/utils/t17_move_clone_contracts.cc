@@ -16,6 +16,11 @@ concept HasAnyClone = requires(const T& value) {
     value.clone();
 };
 
+template<typename T, typename E>
+concept HasExpectedClone = requires(const T& value) {
+    { value.clone() } -> std::same_as<std::expected<T, E>>;
+};
+
 template<typename T>
 void assert_move_only_value_clone_contract() {
     static_assert(!std::is_copy_constructible_v<T>);
@@ -39,7 +44,11 @@ void assert_static_contracts() {
     assert_move_only_value_clone_contract<BloomFilter<std::string>>();
     assert_move_only_value_clone_contract<HuffmanTable<char>>();
     assert_move_only_value_clone_contract<TrieTree>();
-    assert_move_only_value_clone_contract<Bytes>();
+    static_assert(!std::is_copy_constructible_v<Bytes>);
+    static_assert(!std::is_copy_assignable_v<Bytes>);
+    static_assert(std::is_nothrow_move_constructible_v<Bytes>);
+    static_assert(std::is_nothrow_move_assignable_v<Bytes>);
+    static_assert(HasExpectedClone<Bytes, BytesError>);
     assert_move_only_value_clone_contract<RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent>>();
     assert_move_only_value_clone_contract<RingBuffer<galay::utils::RingBufferBackendStrategy::Mmap, std::dynamic_extent>>();
 
@@ -98,7 +107,9 @@ void test_byte_queue_view_clone_and_move() {
 }
 
 void test_bloom_filter_clone_is_independent() {
-    auto filter = BloomFilter<std::string>::from_expected_items(64, 0.01);
+    auto filter_res = BloomFilter<std::string>::from_expected_items(64, 0.01);
+    assert(filter_res.has_value());
+    auto filter = std::move(*filter_res);
     filter.add("alpha");
     filter.add("beta");
 
@@ -113,15 +124,16 @@ void test_bloom_filter_clone_is_independent() {
 
 void test_huffman_table_clone_is_independent() {
     HuffmanTable<char> table;
-    table.add_code('a', 0b0, 1);
-    table.add_code('b', 0b10, 2);
+    assert(table.add_code('a', 0b0, 1).has_value());
+    assert(table.add_code('b', 0b10, 2).has_value());
 
     auto copy = table.clone();
     table.clear();
 
     assert(copy.size() == 2);
     assert(copy.has_symbol('a'));
-    assert(copy.get_symbol(0b10, 2) == 'b');
+    auto sym = copy.get_symbol(0b10, 2);
+    assert(sym.has_value() && *sym == 'b');
 }
 
 void test_config_parser_clone_is_independent() {
@@ -155,7 +167,9 @@ void test_load_balancer_clone_is_independent() {
     assert(nextFromCopy.has_value());
     assert(*nextFromCopy == "b");
 
-    WeightRoundRobinLoadBalancer<std::string> weighted({"a", "b"}, {1, 3});
+    auto weighted_res = WeightRoundRobinLoadBalancer<std::string>::create({"a", "b"}, {1, 3});
+    assert(weighted_res.has_value());
+    auto weighted = std::move(*weighted_res);
     auto weightedCopy = weighted.clone();
     weighted.append("c", 5);
     assert(weighted.size() == 3);
@@ -167,7 +181,9 @@ void test_load_balancer_clone_is_independent() {
     assert(random.size() == 3);
     assert(randomCopy.size() == 2);
 
-    WeightedRandomLoadBalancer<std::string> weightedRandom({"a", "b"}, {1, 3});
+    auto wrand_res = WeightedRandomLoadBalancer<std::string>::create({"a", "b"}, {1, 3});
+    assert(wrand_res.has_value());
+    auto weightedRandom = std::move(*wrand_res);
     auto weightedRandomCopy = weightedRandom.clone();
     weightedRandom.append("c", 5);
     assert(weightedRandom.size() == 3);
@@ -186,7 +202,9 @@ void test_trie_bytes_and_ring_buffer_clone() {
 
     std::string source = "view";
     Bytes view = Bytes::from_string(source);
-    Bytes bytesCopy = view.clone();
+    auto bytesCopyRes = view.clone();
+    assert(bytesCopyRes.has_value());
+    Bytes bytesCopy = std::move(*bytesCopyRes);
     source[0] = 'V';
     assert(view.to_string_view() == "View");
     assert(bytesCopy.to_string_view() == "view");

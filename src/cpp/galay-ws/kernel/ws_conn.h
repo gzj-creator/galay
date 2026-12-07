@@ -63,6 +63,21 @@ struct WsEchoDirectSendState {
     size_t sent_bytes = 0;
     IoVecCursor cursor;
 
+    WsEchoDirectSendState() noexcept = default;
+    WsEchoDirectSendState(const WsEchoDirectSendState&) = delete;
+    WsEchoDirectSendState& operator=(const WsEchoDirectSendState&) = delete;
+
+    WsEchoDirectSendState(WsEchoDirectSendState&& other) noexcept {
+        move_from(std::move(other));
+    }
+
+    WsEchoDirectSendState& operator=(WsEchoDirectSendState&& other) noexcept {
+        if (this != &other) {
+            move_from(std::move(other));
+        }
+        return *this;
+    }
+
     bool use_contiguous() const noexcept { return data != nullptr && total_bytes > 0; }
     bool use_cursor() const noexcept { return !cursor.empty(); }
     bool active() const noexcept { return use_contiguous() || use_cursor(); }
@@ -74,6 +89,17 @@ struct WsEchoDirectSendState {
         total_bytes = 0;
         sent_bytes = 0;
         cursor.clear();
+    }
+
+private:
+    void move_from(WsEchoDirectSendState&& other) noexcept {
+        std::memcpy(header, other.header, sizeof(header));
+        header_size = std::exchange(other.header_size, 0);
+        consume_bytes = std::exchange(other.consume_bytes, 0);
+        data = std::exchange(other.data, nullptr);
+        total_bytes = std::exchange(other.total_bytes, 0);
+        sent_bytes = std::exchange(other.sent_bytes, 0);
+        cursor = std::move(other.cursor);
     }
 };
 
@@ -192,8 +218,30 @@ private:
     WsEchoMachine(const WsEchoMachine&) = delete;
     WsEchoMachine& operator=(const WsEchoMachine&) = delete;
 public:
-    WsEchoMachine(WsEchoMachine&&) noexcept = default;
-    WsEchoMachine& operator=(WsEchoMachine&&) noexcept = default;
+    WsEchoMachine(WsEchoMachine&& other) noexcept = default;
+    WsEchoMachine& operator=(WsEchoMachine&& other) noexcept {
+        if (this != &other) {
+            abort_direct_send();
+            m_conn = std::exchange(other.m_conn, nullptr);
+            m_reader_setting = std::move(other.m_reader_setting);
+            m_read_state = std::move(other.m_read_state);
+            m_writer = std::move(other.m_writer);
+            m_message = other.m_message;
+            m_opcode = other.m_opcode;
+            m_preserve_message = other.m_preserve_message;
+            m_loop_until_close = other.m_loop_until_close;
+            m_close_after_send = other.m_close_after_send;
+            m_direct_send = std::move(other.m_direct_send);
+            m_direct_iovec = other.m_direct_iovec;
+            m_stage = other.m_stage;
+            m_result = std::move(other.m_result);
+        }
+        return *this;
+    }
+
+    ~WsEchoMachine() noexcept {
+        abort_direct_send();
+    }
 
     MachineAction<result_type> advance() {
         ++m_conn->m_echo_counters.composite_advance_calls;
@@ -226,7 +274,13 @@ public:
     void on_write(std::expected<size_t, IOError> result) {
         if (m_direct_send.active()) {
             if (!result) {
+                abort_direct_send();
                 m_result = std::unexpected(WsError(result.error()));
+                return;
+            }
+            if (result.value() == 0) {
+                abort_direct_send();
+                m_result = std::unexpected(WsError(kWsSendError, "TCP writev returned zero bytes"));
                 return;
             }
 
@@ -250,7 +304,8 @@ public:
         }
 
         if (!result) {
-            m_result = std::unexpected(WsError(kWsSendError, result.error().message()));
+            m_writer.reset_pending_state();
+            m_result = std::unexpected(WsError(result.error()));
             return;
         }
 
@@ -409,6 +464,13 @@ private:
             *m_opcode);
     }
 
+    void abort_direct_send() noexcept {
+        if (m_direct_send.consume_bytes > 0 && m_conn != nullptr) {
+            m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
+        }
+        m_direct_send.reset();
+    }
+
     void finish_loop_message() {
         m_close_after_send = false;
         m_writer.reset_pending_state();
@@ -472,7 +534,28 @@ struct WsSslEchoMachine {
     WsSslEchoMachine(const WsSslEchoMachine&) = delete;
     WsSslEchoMachine& operator=(const WsSslEchoMachine&) = delete;
     WsSslEchoMachine(WsSslEchoMachine&&) noexcept = default;
-    WsSslEchoMachine& operator=(WsSslEchoMachine&&) noexcept = default;
+    WsSslEchoMachine& operator=(WsSslEchoMachine&& other) noexcept {
+        if (this != &other) {
+            abort_direct_send();
+            m_conn = std::exchange(other.m_conn, nullptr);
+            m_reader_setting = std::move(other.m_reader_setting);
+            m_read_state = std::move(other.m_read_state);
+            m_writer = std::move(other.m_writer);
+            m_message_ptr = other.m_message_ptr;
+            m_opcode_ptr = other.m_opcode_ptr;
+            m_preserve_message = other.m_preserve_message;
+            m_loop_until_close = other.m_loop_until_close;
+            m_close_after_send = other.m_close_after_send;
+            m_direct_send = std::move(other.m_direct_send);
+            m_stage = other.m_stage;
+            m_result = std::move(other.m_result);
+        }
+        return *this;
+    }
+
+    ~WsSslEchoMachine() noexcept {
+        abort_direct_send();
+    }
 
     galay::ssl::SslMachineAction<result_type> advance() {
         if (!m_loop_until_close) {
@@ -506,12 +589,14 @@ struct WsSslEchoMachine {
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (m_direct_send.active()) {
             if (!result) {
+                abort_direct_send();
                 m_result = std::unexpected(
                     m_loop_until_close ? WsError(result.error())
                                        : WsError(kWsSendError, result.error().message()));
                 return;
             }
             if (result.value() == 0) {
+                abort_direct_send();
                 m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
                 return;
             }
@@ -694,6 +779,13 @@ private:
             *m_opcode_ptr);
     }
 
+    void abort_direct_send() noexcept {
+        if (m_direct_send.consume_bytes > 0 && m_conn != nullptr) {
+            m_conn->m_ring_buffer.consume(m_direct_send.consume_bytes);
+        }
+        m_direct_send.reset();
+    }
+
     void finish_loop_message() {
         m_close_after_send = false;
         m_writer.reset_pending_state();
@@ -796,7 +888,7 @@ public:
         : m_socket(std::move(socket))
         , m_ring_buffer(std::move(ring_buffer))
         , m_is_server(is_server)
-        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_write_mutex(std::make_unique<galay::kernel::AsyncMutex>())
         , m_fragment_progress(std::make_shared<detail::WsFragmentProgress>())
     {
     }
@@ -810,7 +902,7 @@ public:
         : m_socket(std::move(socket))
         , m_ring_buffer(8192)  // 默认8KB buffer
         , m_is_server(is_server)
-        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_write_mutex(std::make_unique<galay::kernel::AsyncMutex>())
         , m_fragment_progress(std::make_shared<detail::WsFragmentProgress>())
     {
     }
@@ -978,6 +1070,10 @@ public:
         const auto pong_timeout = config.pong_timeout > std::chrono::milliseconds::zero()
             ? config.pong_timeout
             : config.ping_interval;
+        constexpr auto kDefaultControlWriteTimeout = std::chrono::milliseconds(5000);
+        const auto control_write_timeout = pong_timeout > std::chrono::milliseconds::zero()
+            ? pong_timeout
+            : kDefaultControlWriteTimeout;
 
         bool awaiting_pong = false;
         std::string control_payload;
@@ -1004,8 +1100,9 @@ public:
                     if (awaiting_pong) {
                         reader.reset_fragment_progress();
                         if (config.close_on_timeout) {
-                            auto close_res = co_await writer.send_close(
-                                WsCloseCode::GoingAway, "heartbeat timeout");
+                            auto close_res = co_await writer
+                                .send_close(WsCloseCode::GoingAway, "heartbeat timeout")
+                                .timeout(control_write_timeout);
                             if (!close_res) {
                                 co_return std::unexpected(WsError(
                                     kWsTimeout,
@@ -1016,7 +1113,9 @@ public:
                         co_return std::unexpected(
                             WsError(kWsTimeout, "WebSocket heartbeat pong timeout"));
                     }
-                    auto ping_res = co_await writer.send_ping(config.ping_payload);
+                    auto ping_res = co_await writer
+                        .send_ping(config.ping_payload)
+                        .timeout(control_write_timeout);
                     if (!ping_res) {
                         reader.reset_fragment_progress();
                         co_return std::unexpected(std::move(ping_res.error()));
@@ -1035,7 +1134,9 @@ public:
                 if (control_opcode == WsOpcode::Ping) {
                     awaiting_pong = false;
                     if (config.auto_reply_pong) {
-                        auto pong_res = co_await writer.send_pong(control_payload);
+                        auto pong_res = co_await writer
+                            .send_pong(control_payload)
+                            .timeout(control_write_timeout);
                         if (!pong_res) {
                             reader.reset_fragment_progress();
                             co_return std::unexpected(std::move(pong_res.error()));
@@ -1100,11 +1201,11 @@ private:
         }
     }
 
-    const std::shared_ptr<galay::kernel::AsyncMutex>& ensure_write_mutex() {
+    galay::kernel::AsyncMutex* ensure_write_mutex() {
         if (!m_write_mutex) {
-            m_write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+            m_write_mutex = std::make_unique<galay::kernel::AsyncMutex>();
         }
-        return m_write_mutex;
+        return m_write_mutex.get();
     }
 
     const std::shared_ptr<detail::WsFragmentProgress>& ensure_fragment_progress() {
@@ -1125,7 +1226,7 @@ private:
     SocketType m_socket;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
     bool m_is_server;
-    std::shared_ptr<galay::kernel::AsyncMutex> m_write_mutex;
+    std::unique_ptr<galay::kernel::AsyncMutex> m_write_mutex;
     std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;
     EchoCounters m_echo_counters;
     std::string m_loop_message_scratch;

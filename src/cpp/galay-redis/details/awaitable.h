@@ -17,6 +17,60 @@
             std::expected<std::optional<std::vector<RedisValue>>, RedisError>;
 
         /**
+         * @brief 连接级协议与订阅/事务脏状态追踪器
+         */
+        struct RedisConnectionStateTracker
+        {
+            std::unordered_set<std::string> subscribed_channels;
+            std::unordered_set<std::string> subscribed_patterns;
+            std::unordered_set<std::string> subscribed_shard_channels;
+            bool in_transaction = false;
+            bool watched = false;
+
+            void reset() noexcept
+            {
+                subscribed_channels.clear();
+                subscribed_patterns.clear();
+                subscribed_shard_channels.clear();
+                in_transaction = false;
+                watched = false;
+            }
+
+            [[nodiscard]] size_t subscription_count() const noexcept
+            {
+                return subscribed_channels.size() +
+                       subscribed_patterns.size() +
+                       subscribed_shard_channels.size();
+            }
+
+            [[nodiscard]] bool is_subscribed() const noexcept
+            {
+                return subscription_count() > 0;
+            }
+
+            [[nodiscard]] bool is_dirty() const noexcept
+            {
+                return is_subscribed() || in_transaction || watched;
+            }
+        };
+
+        /**
+         * @brief 配置级分阶段超时控制器回调接口（仅在 owner IOScheduler 线程串行调用）
+         */
+        struct ExchangePhaseTimerHook
+        {
+            void (*on_enter_recv_fn)(void* ctx) noexcept = nullptr;
+            void* ctx = nullptr;
+
+            void notify_enter_recv() const noexcept
+            {
+                if (on_enter_recv_fn != nullptr) {
+                    on_enter_recv_fn(ctx);
+                }
+            }
+        };
+
+        /**
          * @brief Redis 命令交换共享状态
          * @details 保存单次命令发送/接收过程中所有中间状态和缓冲区
          */
@@ -34,33 +88,16 @@
                 Done     ///< 完成
             };
 
-            /**
-             * @brief 从已编码字符串构造（移动语义）
-             * @param client 客户端对象
-             * @param encoded_command 已编码命令
-             * @param expected_replies 预期响应数量
-             * @param recv_only 是否只接收响应
-             */
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::string encoded_command,
                                      size_t expected_replies,
                                      bool recv_only);
-            /**
-             * @brief 从字符串视图构造（零拷贝）
-             * @param client 客户端对象
-             * @param encoded_command 已编码命令
-             * @param expected_replies 预期响应数量
-             * @param recv_only 是否只接收响应
-             */
+
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::string_view encoded_command,
                                      size_t expected_replies,
                                      bool recv_only);
-            /**
-             * @brief 从批量命令视图构造
-             * @param client 客户端对象
-             * @param commands 批量命令
-             */
+
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::span<const RedisCommandView> commands);
 
@@ -75,11 +112,17 @@
             std::optional<RedisExchangeResult> result;  ///< 交换结果
             std::string_view encoded_view;              ///< 借用模式下的已编码命令视图
             RedisClient<Strategy>* client = nullptr;    ///< 关联的客户端
+            ExchangePhaseTimerHook phase_timer_hook{};  ///< 配置超时阶段切换钩子
             size_t expected_replies = 0;                ///< 期望的回复数量
             size_t sent = 0;                            ///< 已发送字节数
             size_t read_iov_count = 0;                  ///< 读取 iovec 数量
             Phase phase = Phase::Start;                 ///< 当前阶段
             bool recv_only = false;                     ///< 是否仅接收模式
+            bool expect_pubsub_reply = false;           ///< 是否正在等待订阅/退订确认帧
+            bool sets_transaction = false;              ///< 是否包含 MULTI
+            bool clears_transaction = false;            ///< 是否包含 EXEC/DISCARD
+            bool sets_watch = false;                    ///< 是否包含 WATCH
+            bool clears_watch = false;                  ///< 是否包含 UNWATCH/EXEC/DISCARD
         };
 
         /**
@@ -93,60 +136,34 @@
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            /**
-             * @brief 构造交换状态机
-             * @param state 内联状态对象
-             */
             explicit RedisExchangeMachine(RedisExchangeSharedState<Strategy> state);
 
-            /**
-             * @brief 推进状态机
-             * @return 状态机动作
-             */
             galay::kernel::MachineAction<result_type> advance();
-
-            /**
-             * @brief 读取完成回调
-             * @param result 读取结果
-             * @return 无返回值
-             */
             void on_read(std::expected<size_t, IOError> result);
-
-            /**
-             * @brief 写入完成回调
-             * @param result 写入结果
-             * @return 无返回值
-             */
             void on_write(std::expected<size_t, IOError> result);
 
+            [[nodiscard]] bool is_send_phase() const noexcept
+            {
+                return m_state.phase == RedisExchangeSharedState<Strategy>::Phase::Send;
+            }
+
+            [[nodiscard]] bool is_parse_phase() const noexcept
+            {
+                return m_state.phase == RedisExchangeSharedState<Strategy>::Phase::Parse;
+            }
+
+            void set_phase_timer_hook(ExchangePhaseTimerHook hook) noexcept
+            {
+                m_state.phase_timer_hook = hook;
+            }
+
         private:
-            /**
-             * @brief 准备读取窗口
-             * @return 操作成功时返回 true，否则返回 false
-             */
             bool prepare_read_window();
-            /**
-             * @brief 尝试解析回复
-             * @return 成功时返回 bool，失败时返回 RedisError 错误
-             */
             std::expected<bool, RedisError> try_parse_replies();
-            /**
-             * @brief 设置 Redis 错误
-             * @param error 错误信息
-             * @return 无返回值
-             */
+            void apply_command_state_on_send() noexcept;
+            void apply_command_state_on_complete() noexcept;
             void set_error(RedisError error) noexcept;
-            /**
-             * @brief 设置发送错误
-             * @param io_error 底层 IO 错误
-             * @return 无返回值
-             */
             void set_send_error(const IOError& io_error) noexcept;
-            /**
-             * @brief 设置接收错误
-             * @param io_error 底层 IO 错误
-             * @return 无返回值
-             */
             void set_recv_error(const IOError& io_error) noexcept;
 
             RedisExchangeSharedState<Strategy> m_state; ///< 内联状态
@@ -159,9 +176,6 @@
         template<galay::utils::RingBufferBackendStrategy Strategy>
         struct RedisConnectSharedState
         {
-            /**
-             * @brief 连接阶段枚举
-             */
             enum class Phase : uint8_t {
                 Invalid, ///< 无效状态
                 Connect, ///< 连接中
@@ -170,9 +184,6 @@
                 Done     ///< 完成
             };
 
-            /**
-             * @brief 待处理命令类型
-             */
             enum class PendingCommand : uint8_t {
                 None,   ///< 无
                 Hello,  ///< HELLO 命令（RESP3 协商）
@@ -180,17 +191,8 @@
                 Select  ///< SELECT 命令
             };
 
-            /**
-             * @brief 构造连接共享状态
-             * @param client 客户端对象
-             * @param ip IP 地址
-             * @param port 端口号
-             * @param username 用户名
-             * @param password 密码
-             * @param db_index 数据库索引
-             * @param version 版本
-             */
             RedisConnectSharedState(RedisClient<Strategy>& client,
+                                    galay::kernel::Host resolved_host,
                                     std::string ip,
                                     int32_t port,
                                     std::string username,
@@ -199,7 +201,7 @@
                                     int version);
 
             galay::kernel::Host host;                   ///< 主机地址
-            std::string ip;                             ///< 服务器 IP
+            std::string ip;                             ///< 服务器主机/IP
             std::string username;                       ///< 用户名
             std::string password;                       ///< 密码
             std::string encoded_cmd;                    ///< 已编码命令
@@ -221,7 +223,7 @@
 
         /**
          * @brief Redis 连接建立状态机
-         * @details 驱动 TCP 连接、TLS 握手、认证和数据库选择的异步状态机
+         * @details 驱动 TCP 连接、认证和数据库选择的异步状态机
          */
         template<galay::utils::RingBufferBackendStrategy Strategy>
         struct RedisConnectMachine
@@ -230,89 +232,216 @@
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            /**
-             * @brief 构造连接状态机
-             * @param state 内联状态对象
-             */
             explicit RedisConnectMachine(RedisConnectSharedState<Strategy> state);
 
-            /**
-             * @brief 推进状态机
-             * @return 状态机动作
-             */
             galay::kernel::MachineAction<result_type> advance();
-
-            /**
-             * @brief 连接完成回调
-             * @param result 连接结果
-             * @return 无返回值
-             */
             void on_connect(std::expected<void, IOError> result);
-
-            /**
-             * @brief 读取完成回调
-             * @param result 读取结果
-             * @return 无返回值
-             */
             void on_read(std::expected<size_t, IOError> result);
-
-            /**
-             * @brief 写入完成回调
-             * @param result 写入结果
-             * @return 无返回值
-             */
             void on_write(std::expected<size_t, IOError> result);
 
         private:
-            /**
-             * @brief 准备读取窗口
-             * @return 操作成功时返回 true，否则返回 false
-             */
             bool prepare_read_window();
-            /**
-             * @brief 准备下一条命令
-             * @return 下一条 AUTH 或 SELECT 初始化命令已准备好时返回 true；无剩余初始化命令时返回 false
-             */
             bool prepare_next_command();
-            /**
-             * @brief 尝试解析回复
-             * @return 成功时返回 bool，失败时返回 RedisError 错误
-             */
             std::expected<bool, RedisError> try_parse_reply();
-            /**
-             * @brief 设置 Redis 错误
-             * @param error 错误信息
-             * @return 无返回值
-             */
             void set_error(RedisError error) noexcept;
-            /**
-             * @brief 设置连接错误
-             * @param io_error 底层 IO 错误
-             * @return 无返回值
-             */
             void set_connect_error(const IOError& io_error) noexcept;
-            /**
-             * @brief 设置发送错误
-             * @param io_error 底层 IO 错误
-             * @return 无返回值
-             */
             void set_send_error(const IOError& io_error) noexcept;
-            /**
-             * @brief 设置接收错误
-             * @param io_error 底层 IO 错误
-             * @return 无返回值
-             */
             void set_recv_error(const IOError& io_error) noexcept;
 
             RedisConnectSharedState<Strategy> m_state; ///< 内联状态
         };
 
+        /**
+         * @brief 支持 AsyncRedisConfig 分阶段 send/recv 超时与零分配 InlineIoTimeoutTimer 的交换等待体
+         */
         template<galay::utils::RingBufferBackendStrategy Strategy>
-        using RedisExchangeOperation =
-            galay::kernel::StateMachineAwaitable<RedisExchangeMachine<Strategy>>;
+        class RedisExchangeOperation
+        {
+        public:
+            using StateMachineOp =
+                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<Strategy>>;
+            using result_type = RedisExchangeResult;
+            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+            RedisExchangeOperation(StateMachineOp op,
+                                   std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
+                                   std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1)) noexcept;
+
+            RedisExchangeOperation(const RedisExchangeOperation&) = delete;
+            RedisExchangeOperation& operator=(const RedisExchangeOperation&) = delete;
+            RedisExchangeOperation(RedisExchangeOperation&& other) noexcept = default;
+            RedisExchangeOperation& operator=(RedisExchangeOperation&& other) noexcept = default;
+            ~RedisExchangeOperation() = default;
+
+            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
+            auto timeout(std::chrono::milliseconds t) &&
+            {
+                m_use_config_timeout = false;
+                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy>>{
+                    std::move(*this), t};
+            }
+
+            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
+            auto timeout(std::chrono::milliseconds t) &
+            {
+                m_use_config_timeout = false;
+                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy>>{
+                    *this, t};
+            }
+
+            bool await_ready() { return m_op.await_ready(); }
+
+            template<typename Promise>
+            bool await_suspend(std::coroutine_handle<Promise> handle)
+            {
+                const bool suspended = m_op.await_suspend(handle);
+                if (!suspended) {
+                    return false;
+                }
+                if (m_use_config_timeout) {
+                    auto* waiter_state = handle.promise().task_ref_view().state();
+                    galay::kernel::Scheduler* scheduler =
+                        waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
+                    return arm_initial_config_timeout(
+                        scheduler,
+                        waiter_state,
+                        galay::kernel::Waker(handle));
+                }
+                return true;
+            }
+
+            result_type await_resume();
+
+            void mark_timeout() { m_op.mark_timeout(); }
+
+            bool owns_io_registration() noexcept
+            {
+                return galay::kernel::detail::awaitable_still_owns_io_registration(m_op);
+            }
+
+            galay::kernel::IOController* io_registration_controller() noexcept
+            {
+                return m_op.io_registration_controller();
+            }
+
+            uint8_t owned_io_slot_mask() noexcept
+            {
+                return m_op.owned_io_slot_mask();
+            }
+
+            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
+            {
+                m_op.bind_timeout_timer(timer);
+            }
+
+            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept
+            {
+                m_op.bind_inline_timeout_timer(timer);
+            }
+
+            void cancel_bound_timeout_timer() noexcept
+            {
+                m_op.cancel_bound_timeout_timer();
+            }
+
+        private:
+            static void on_enter_recv_trampoline(void* ctx) noexcept;
+            void on_enter_recv_phase() noexcept;
+            bool arm_initial_config_timeout(galay::kernel::Scheduler* scheduler,
+                                            galay::kernel::TaskState* waiter_state,
+                                            galay::kernel::Waker fallback_waker);
+            bool arm_phase_timeout_on_owner(std::chrono::milliseconds duration);
+            void cancel_config_timer() noexcept;
+
+            StateMachineOp m_op;
+            galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
+            galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
+            galay::kernel::Scheduler* m_config_scheduler = nullptr;
+            galay::kernel::TaskState* m_config_waiter_state = nullptr;
+            std::chrono::milliseconds m_send_timeout{-1};
+            std::chrono::milliseconds m_recv_timeout{-1};
+            bool m_use_config_timeout = false;
+            bool m_using_config_inline_timer = false;
+        };
+
+        /**
+         * @brief 支持零分配快路径与非阻塞异步 DNS 回退的连接建立等待体
+         */
         template<galay::utils::RingBufferBackendStrategy Strategy>
-        using RedisConnectOperation =
-            galay::kernel::StateMachineAwaitable<RedisConnectMachine<Strategy>>;
+        class RedisConnectOperation : public galay::kernel::TimeoutTimerBinding,
+                                      public galay::kernel::TimeoutMethods<RedisConnectOperation<Strategy>>
+        {
+        public:
+            using StateMachineOp =
+                galay::kernel::StateMachineAwaitable<RedisConnectMachine<Strategy>>;
+            using result_type = RedisVoidResult;
+            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+            struct ColdDnsParams
+            {
+                RedisClient<Strategy>* client = nullptr;
+                std::string host;
+                int32_t port = 0;
+                RedisConnectOptions options;
+            };
+
+            explicit RedisConnectOperation(StateMachineOp op) noexcept;
+            explicit RedisConnectOperation(RedisVoidResult ready_result) noexcept;
+            explicit RedisConnectOperation(std::unique_ptr<ColdDnsParams> cold_params) noexcept;
+
+            RedisConnectOperation(const RedisConnectOperation&) = delete;
+            RedisConnectOperation& operator=(const RedisConnectOperation&) = delete;
+            RedisConnectOperation(RedisConnectOperation&& other) noexcept;
+            RedisConnectOperation& operator=(RedisConnectOperation&& other) noexcept;
+            ~RedisConnectOperation();
+
+            bool await_ready();
+
+            template<typename Promise>
+            bool await_suspend(std::coroutine_handle<Promise> handle)
+            {
+                if (m_op.has_value()) {
+                    return m_op->await_suspend(handle);
+                }
+                if (m_ready_result.has_value()) {
+                    return false;
+                }
+                auto suspend_fn = +[](StateMachineOp& op, void* raw_addr) -> bool {
+                    return op.await_suspend(std::coroutine_handle<Promise>::from_address(raw_addr));
+                };
+                return start_cold_dns(galay::kernel::Waker(handle), handle.address(), suspend_fn);
+            }
+
+            result_type await_resume();
+
+            void mark_timeout();
+            bool owns_io_registration() noexcept;
+            galay::kernel::IOController* io_registration_controller() noexcept;
+            uint8_t owned_io_slot_mask() noexcept;
+            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept;
+            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
+            void cancel_bound_timeout_timer() noexcept;
+
+            void on_cold_dns_resolved(std::expected<galay::kernel::Host, IOError> resolved) noexcept;
+
+        private:
+            using SuspendOpFn = bool (*)(StateMachineOp&, void*);
+
+            bool start_cold_dns(galay::kernel::Waker waker,
+                                void* handle_addr,
+                                SuspendOpFn suspend_fn);
+            void cancel_cold_dns_token() noexcept;
+
+            std::optional<StateMachineOp> m_op;
+            std::optional<RedisVoidResult> m_ready_result;
+            std::unique_ptr<ColdDnsParams> m_cold_params;
+            std::shared_ptr<std::atomic<bool>> m_cold_live_token;
+            galay::kernel::Waker m_cold_waker;
+            void* m_caller_handle_addr = nullptr;
+            SuspendOpFn m_suspend_op_fn = nullptr;
+            galay::kernel::InlineIoTimeoutTimer* m_observed_inline_timer = nullptr;
+            galay::kernel::TimeoutTimer* m_observed_raw_timer = nullptr;
+        };
     } // namespace detail
 
     template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
@@ -343,7 +472,18 @@
                                       size_t expected_replies,
                                       bool recv_only);
 
+            RedissExchangeSharedState(RedissClientImpl* impl,
+                                      std::string_view encoded_command,
+                                      size_t expected_replies,
+                                      bool recv_only);
+
+            [[nodiscard]] std::string_view active_encoded_view() const noexcept
+            {
+                return encoded_cmd.empty() ? encoded_view : std::string_view(encoded_cmd);
+            }
+
             std::string encoded_cmd;
+            std::string_view encoded_view;
             std::vector<RedisValue> values;
             std::array<struct iovec, 2> read_iovecs{};
             std::optional<RedissCommandResult> result;
@@ -355,6 +495,11 @@
             size_t read_length = 0;
             Phase phase = Phase::Start;
             bool recv_only = false;
+            bool expect_pubsub_reply = false;
+            bool sets_transaction = false;
+            bool clears_transaction = false;
+            bool sets_watch = false;
+            bool clears_watch = false;
         };
 
         struct RedissExchangeMachine
@@ -372,6 +517,8 @@
         private:
             bool prepare_read_window();
             std::expected<bool, RedisError> try_parse_replies();
+            void apply_command_state_on_send() noexcept;
+            void apply_command_state_on_complete() noexcept;
             void set_error(RedisError error) noexcept;
             void set_send_error(const galay::ssl::SslError& ssl_error) noexcept;
             void set_recv_error(const galay::ssl::SslError& ssl_error) noexcept;
@@ -398,6 +545,7 @@
             };
 
             RedissConnectSharedState(RedissClientImpl* impl,
+                                     galay::kernel::Host resolved_host,
                                      std::string ip,
                                      int32_t port,
                                      RedisConnectOptions options);
@@ -452,10 +600,188 @@
             galay::ssl::SslOperationDriver m_driver;
             bool m_ssl_active = false;
         };
-        using RedissExchangeOperation =
-            galay::ssl::SslStateMachineAwaitable<RedissExchangeMachine>;
-        using RedissConnectOperation =
-            galay::kernel::StateMachineAwaitable<RedissConnectMachine>;
+
+        class RedissExchangeOperation
+        {
+        public:
+            using StateMachineOp =
+                galay::ssl::SslStateMachineAwaitable<RedissExchangeMachine>;
+            using result_type = RedissCommandResult;
+            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+            RedissExchangeOperation(StateMachineOp op,
+                                    RedissClientImpl* impl = nullptr,
+                                    std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
+                                    std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
+                                    bool has_send_payload = false) noexcept;
+
+            RedissExchangeOperation(const RedissExchangeOperation&) = delete;
+            RedissExchangeOperation& operator=(const RedissExchangeOperation&) = delete;
+            RedissExchangeOperation(RedissExchangeOperation&& other) noexcept = default;
+            RedissExchangeOperation& operator=(RedissExchangeOperation&& other) noexcept = default;
+            ~RedissExchangeOperation();
+
+            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
+            auto timeout(std::chrono::milliseconds t) &&
+            {
+                m_use_config_timeout = false;
+                return galay::kernel::WithTimeout<RedissExchangeOperation>{std::move(*this), t};
+            }
+
+            [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
+            auto timeout(std::chrono::milliseconds t) &
+            {
+                m_use_config_timeout = false;
+                return galay::kernel::WithTimeout<RedissExchangeOperation>{*this, t};
+            }
+
+            bool await_ready() { return m_op.await_ready(); }
+
+            template<typename Promise>
+            bool await_suspend(std::coroutine_handle<Promise> handle)
+            {
+                const bool suspended = m_op.await_suspend(handle);
+                if (!suspended) {
+                    return false;
+                }
+                if (m_use_config_timeout) {
+                    auto* waiter_state = handle.promise().task_ref_view().state();
+                    galay::kernel::Scheduler* scheduler =
+                        waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
+                    return arm_initial_config_timeout(
+                        scheduler,
+                        waiter_state,
+                        galay::kernel::Waker(handle));
+                }
+                return true;
+            }
+
+            result_type await_resume();
+
+            void mark_timeout() { m_op.mark_timeout(); }
+            bool owns_io_registration() noexcept
+            {
+                return galay::kernel::detail::awaitable_still_owns_io_registration(m_op);
+            }
+            galay::kernel::IOController* io_registration_controller() noexcept
+            {
+                return m_op.io_registration_controller();
+            }
+            uint8_t owned_io_slot_mask() noexcept
+            {
+                return m_op.owned_io_slot_mask();
+            }
+            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
+            {
+                m_op.bind_timeout_timer(timer);
+            }
+            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept
+            {
+                m_op.bind_inline_timeout_timer(timer);
+            }
+            void cancel_bound_timeout_timer() noexcept
+            {
+                m_op.cancel_bound_timeout_timer();
+            }
+
+        private:
+            static void on_enter_recv_trampoline(void* ctx) noexcept;
+            void on_enter_recv_phase() noexcept;
+            bool arm_initial_config_timeout(galay::kernel::Scheduler* scheduler,
+                                            galay::kernel::TaskState* waiter_state,
+                                            galay::kernel::Waker fallback_waker);
+            bool arm_phase_timeout_on_owner(std::chrono::milliseconds duration);
+            void cancel_config_timer() noexcept;
+            void detach_impl_hook() noexcept;
+
+            StateMachineOp m_op;
+            RedissClientImpl* m_impl = nullptr;
+            galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
+            galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
+            galay::kernel::Scheduler* m_config_scheduler = nullptr;
+            galay::kernel::TaskState* m_config_waiter_state = nullptr;
+            std::chrono::milliseconds m_send_timeout{-1};
+            std::chrono::milliseconds m_recv_timeout{-1};
+            bool m_has_send_payload = false;
+            bool m_use_config_timeout = false;
+            bool m_using_config_inline_timer = false;
+        };
+
+        class RedissConnectOperation : public galay::kernel::TimeoutTimerBinding,
+                                       public galay::kernel::TimeoutMethods<RedissConnectOperation>
+        {
+        public:
+            using StateMachineOp =
+                galay::kernel::StateMachineAwaitable<RedissConnectMachine>;
+            using result_type = RedisVoidResult;
+            static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+            struct ColdDnsParams
+            {
+                RedissClientImpl* impl = nullptr;
+                std::string host;
+                std::string server_name;
+                int32_t port = 0;
+                RedisConnectOptions options;
+            };
+
+            explicit RedissConnectOperation(StateMachineOp op) noexcept;
+            explicit RedissConnectOperation(RedisVoidResult ready_result) noexcept;
+            explicit RedissConnectOperation(std::unique_ptr<ColdDnsParams> cold_params) noexcept;
+
+            RedissConnectOperation(const RedissConnectOperation&) = delete;
+            RedissConnectOperation& operator=(const RedissConnectOperation&) = delete;
+            RedissConnectOperation(RedissConnectOperation&& other) noexcept;
+            RedissConnectOperation& operator=(RedissConnectOperation&& other) noexcept;
+            ~RedissConnectOperation();
+
+            bool await_ready();
+
+            template<typename Promise>
+            bool await_suspend(std::coroutine_handle<Promise> handle)
+            {
+                if (m_op.has_value()) {
+                    return m_op->await_suspend(handle);
+                }
+                if (m_ready_result.has_value()) {
+                    return false;
+                }
+                auto suspend_fn = +[](StateMachineOp& op, void* raw_addr) -> bool {
+                    return op.await_suspend(std::coroutine_handle<Promise>::from_address(raw_addr));
+                };
+                return start_cold_dns(galay::kernel::Waker(handle), handle.address(), suspend_fn);
+            }
+
+            result_type await_resume();
+
+            void mark_timeout();
+            bool owns_io_registration() noexcept;
+            galay::kernel::IOController* io_registration_controller() noexcept;
+            uint8_t owned_io_slot_mask() noexcept;
+            void bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept;
+            void bind_inline_timeout_timer(galay::kernel::InlineIoTimeoutTimer* timer) noexcept;
+            void cancel_bound_timeout_timer() noexcept;
+
+            void on_cold_dns_resolved(std::expected<galay::kernel::Host, IOError> resolved) noexcept;
+
+        private:
+            using SuspendOpFn = bool (*)(StateMachineOp&, void*);
+
+            bool start_cold_dns(galay::kernel::Waker waker,
+                                void* handle_addr,
+                                SuspendOpFn suspend_fn);
+            void cancel_cold_dns_token() noexcept;
+
+            std::optional<StateMachineOp> m_op;
+            std::optional<RedisVoidResult> m_ready_result;
+            std::unique_ptr<ColdDnsParams> m_cold_params;
+            std::shared_ptr<std::atomic<bool>> m_cold_live_token;
+            galay::kernel::Waker m_cold_waker;
+            void* m_caller_handle_addr = nullptr;
+            SuspendOpFn m_suspend_op_fn = nullptr;
+            galay::kernel::InlineIoTimeoutTimer* m_observed_inline_timer = nullptr;
+            galay::kernel::TimeoutTimer* m_observed_raw_timer = nullptr;
+        };
     } // namespace detail
 #endif
 

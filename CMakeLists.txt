@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(galay VERSION 9.0.0 LANGUAGES CXX)
+project(galay VERSION 10.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -108,7 +108,7 @@ foreach(_galay_target IN ITEMS
 endforeach()
 
 set(_galay_cpp23_module_targets
-    utils kernel ssl http ws http2 redis etcd mysql postgres mongo rpc mcp tracing net tcp udp arp
+    utils kernel ssl http doc ws http2 redis etcd mysql postgres mongo rpc mcp tracing net tcp udp arp
 )
 foreach(_galay_mod IN LISTS _galay_cpp23_module_targets)
     string(TOUPPER "${_galay_mod}" _galay_mod_upper)
@@ -173,7 +173,8 @@ function(galay_install_native_cpp23_module_target target module_dir)
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
             FILE_SET CXX_MODULES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/${module_dir}/module
-            CXX_MODULES_BMI DESTINATION ${CMAKE_INSTALL_LIBDIR}/galay/cpp/modules
+            # Installed consumers rebuild BMIs with their own compiler and flags.
+            CXX_MODULES_BMI DESTINATION ""
         )
         install(FILES ${PROJECT_SOURCE_DIR}/src/cpp/${module_dir}/module/module_prelude.hpp
             DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/galay/cpp/${module_dir}/module
@@ -249,6 +250,8 @@ if(GALAY_INSTALL_CPP23_MODULE_INTERFACES)
         GALAY_BUILD_SSL galay-ssl galay_ssl.cppm "${GALAY_SSL_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
         GALAY_BUILD_HTTP galay-http galay_http.cppm "${GALAY_HTTP_CPP23_MODULES_EFFECTIVE}")
+    galay_install_cpp23_module_interface(
+        GALAY_BUILD_DOC galay-doc galay_doc.cppm "${GALAY_DOC_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(
         GALAY_BUILD_WS galay-ws galay_websocket.cppm "${GALAY_WS_CPP23_MODULES_EFFECTIVE}")
     galay_install_cpp23_module_interface(

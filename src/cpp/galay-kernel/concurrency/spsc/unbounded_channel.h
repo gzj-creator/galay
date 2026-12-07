@@ -539,6 +539,49 @@ public:
     explicit UnboundedRecvAwaitable(UnboundedChannel<T>* channel) noexcept
         : m_channel(channel) {}
 
+    UnboundedRecvAwaitable(const UnboundedRecvAwaitable&) = delete;
+    UnboundedRecvAwaitable& operator=(const UnboundedRecvAwaitable&) = delete;
+
+    UnboundedRecvAwaitable(UnboundedRecvAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_waiterState(std::exchange(other.m_waiterState, nullptr))
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+        if (other.m_readyValue.has_value()) {
+            [[maybe_unused]] T& readyValue =
+                m_readyValue.emplace(std::move(*other.m_readyValue));
+            other.m_readyValue.reset();
+        }
+    }
+
+    UnboundedRecvAwaitable& operator=(UnboundedRecvAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_readyValue.reset();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            if (other.m_readyValue.has_value()) {
+                [[maybe_unused]] T& readyValue =
+                    m_readyValue.emplace(std::move(*other.m_readyValue));
+                other.m_readyValue.reset();
+            }
+            m_waiterState = std::exchange(other.m_waiterState, nullptr);
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
+
     /**
      * @brief 尝试在不挂起协程的情况下接收一条消息。
      *
@@ -578,12 +621,15 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     UnboundedChannel<T>* m_channel;
     TimeoutTimer::ptr m_timeoutTimer;
     std::optional<T> m_readyValue;
     TaskState* m_waiterState = nullptr;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -604,6 +650,42 @@ public:
      */
     UnboundedRecvBatchAwaitable(UnboundedChannel<T>* channel, size_t maxCount) noexcept
         : m_channel(channel), m_maxCount(maxCount) {}
+
+    UnboundedRecvBatchAwaitable(const UnboundedRecvBatchAwaitable&) = delete;
+    UnboundedRecvBatchAwaitable& operator=(const UnboundedRecvBatchAwaitable&) = delete;
+
+    UnboundedRecvBatchAwaitable(UnboundedRecvBatchAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_maxCount(other.m_maxCount)
+        , m_readyValues(std::move(other.m_readyValues))
+        , m_waiterState(std::exchange(other.m_waiterState, nullptr))
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    UnboundedRecvBatchAwaitable& operator=(UnboundedRecvBatchAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_maxCount = other.m_maxCount;
+            m_readyValues = std::move(other.m_readyValues);
+            m_waiterState = std::exchange(other.m_waiterState, nullptr);
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvBatchAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 尝试在不挂起协程的情况下接收一批消息。
@@ -644,6 +726,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     UnboundedChannel<T>* m_channel;
     TimeoutTimer::ptr m_timeoutTimer;
     size_t m_maxCount;
@@ -651,6 +735,7 @@ private:
     TaskState* m_waiterState = nullptr;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -668,9 +753,41 @@ public:
     UnboundedRecvBatchToAwaitable(const UnboundedRecvBatchToAwaitable&) = delete;
     UnboundedRecvBatchToAwaitable& operator=(
         const UnboundedRecvBatchToAwaitable&) = delete;
-    UnboundedRecvBatchToAwaitable(UnboundedRecvBatchToAwaitable&&) noexcept = default;
+    UnboundedRecvBatchToAwaitable(UnboundedRecvBatchToAwaitable&& other) noexcept
+        : m_output(other.m_output)
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_channel(std::exchange(other.m_channel, nullptr))
+        , m_waiterState(std::exchange(other.m_waiterState, nullptr))
+        , m_readyCount(other.m_readyCount)
+        , m_ready(other.m_ready)
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
     UnboundedRecvBatchToAwaitable& operator=(
-        UnboundedRecvBatchToAwaitable&&) noexcept = default;
+        UnboundedRecvBatchToAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_output = other.m_output;
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_waiterState = std::exchange(other.m_waiterState, nullptr);
+            m_readyCount = other.m_readyCount;
+            m_ready = other.m_ready;
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvBatchToAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 尝试立即填充 output。
@@ -718,6 +835,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     std::span<T> m_output;
     TimeoutTimer::ptr m_timeoutTimer;
     UnboundedChannel<T>* m_channel;
@@ -726,6 +845,7 @@ private:
     bool m_ready = false;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -745,6 +865,42 @@ public:
      */
     UnboundedRecvBatchedAwaitable(UnboundedChannel<T>* channel, size_t limit) noexcept
         : m_channel(channel), m_limit(limit) {}
+
+    UnboundedRecvBatchedAwaitable(const UnboundedRecvBatchedAwaitable&) = delete;
+    UnboundedRecvBatchedAwaitable& operator=(const UnboundedRecvBatchedAwaitable&) = delete;
+
+    UnboundedRecvBatchedAwaitable(UnboundedRecvBatchedAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_limit(other.m_limit)
+        , m_readyValues(std::move(other.m_readyValues))
+        , m_waiterState(std::exchange(other.m_waiterState, nullptr))
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    UnboundedRecvBatchedAwaitable& operator=(UnboundedRecvBatchedAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_limit = other.m_limit;
+            m_readyValues = std::move(other.m_readyValues);
+            m_waiterState = std::exchange(other.m_waiterState, nullptr);
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvBatchedAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 检查当前消息数是否已经达到唤醒阈值。
@@ -785,6 +941,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     UnboundedChannel<T>* m_channel;
     TimeoutTimer::ptr m_timeoutTimer;
     size_t m_limit;
@@ -792,6 +950,7 @@ private:
     TaskState* m_waiterState = nullptr;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -1796,8 +1955,21 @@ inline void UnboundedRecvAwaitable<T>::mark_timeout() noexcept
 }
 
 template <UnboundedValue T>
+inline void UnboundedRecvAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiterState != nullptr) {
+        [[maybe_unused]] const bool cleared = m_channel->clear_waiter(m_waiterState);
+        m_waiterState = nullptr;
+    }
+}
+
+template <UnboundedValue T>
 inline std::expected<T, IOError> UnboundedRecvAwaitable<T>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_registrationFailed) {
         return std::unexpected(IOError(kNotReady, 0));
     }
@@ -1873,9 +2045,22 @@ inline bool UnboundedRecvBatchToAwaitable<T>::await_suspend(
 }
 
 template <UnboundedValue T>
+inline void UnboundedRecvBatchToAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiterState != nullptr) {
+        [[maybe_unused]] const bool cleared = m_channel->clear_waiter(m_waiterState);
+        m_waiterState = nullptr;
+    }
+}
+
+template <UnboundedValue T>
 inline std::expected<size_t, IOError>
 UnboundedRecvBatchToAwaitable<T>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_registrationFailed) {
         return std::unexpected(IOError(kNotReady, 0));
     }
@@ -1952,9 +2137,22 @@ inline void UnboundedRecvBatchAwaitable<T>::mark_timeout() noexcept
 }
 
 template <UnboundedValue T>
+inline void UnboundedRecvBatchAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiterState != nullptr) {
+        [[maybe_unused]] const bool cleared = m_channel->clear_waiter(m_waiterState);
+        m_waiterState = nullptr;
+    }
+}
+
+template <UnboundedValue T>
 inline std::expected<std::vector<T>, IOError>
 UnboundedRecvBatchAwaitable<T>::await_resume()
 {
+    m_resumed = true;
     if (m_registrationFailed) {
         return std::unexpected(IOError(kNotReady, 0));
     }
@@ -2044,9 +2242,22 @@ inline void UnboundedRecvBatchedAwaitable<T>::mark_timeout() noexcept
 }
 
 template <UnboundedValue T>
+inline void UnboundedRecvBatchedAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiterState != nullptr) {
+        [[maybe_unused]] const bool cleared = m_channel->clear_waiter(m_waiterState);
+        m_waiterState = nullptr;
+    }
+}
+
+template <UnboundedValue T>
 inline std::expected<std::vector<T>, IOError>
 UnboundedRecvBatchedAwaitable<T>::await_resume()
 {
+    m_resumed = true;
     if (m_registrationFailed) {
         return std::unexpected(IOError(kNotReady, 0));
     }

@@ -16,6 +16,7 @@
 #include "ssl_context.h"
 #include <expected>
 #include <string>
+#include <string_view>
 
 namespace galay::ssl
 {
@@ -108,6 +109,41 @@ public:
      * @return 待发送的密文字节数
      */
     size_t pending_encrypted_output() const;
+
+    /**
+     * @brief 零拷贝查看 wbio 中待发送的连续密文片段
+     * @return 待发送密文的只读视图（无待发送数据时为空）
+     */
+    std::string_view peek_encrypted_output() const noexcept;
+
+    /**
+     * @brief 消费 wbio 中已成功写出的密文字节（完全排空时自动 BIO_reset）
+     * @param bytes 已写出的密文字节数
+     */
+    void consume_encrypted_output(size_t bytes) noexcept;
+
+    /**
+     * @brief 检查 rbio 中尚未被 OpenSSL 消费的密文字节数
+     * @return 待解密的密文字节数
+     */
+    size_t pending_encrypted_input() const noexcept;
+
+    /**
+     * @brief 标记底层传输读方向已到达 EOF（令未收到 close_notify 的截断流触发 SSL 错误）
+     */
+    void mark_input_eof() noexcept;
+
+    /**
+     * @brief 查询底层传输读方向是否已标记 EOF
+     * @return 已标记 EOF 返回 true
+     */
+    bool is_input_eof() const noexcept { return m_input_eof; }
+
+    /**
+     * @brief 查询是否已收到对端发送的 TLS close_notify 告警
+     * @return 已收到 close_notify 返回 true
+     */
+    bool has_received_close_notify() const noexcept;
 
     /**
      * @brief 设置 SNI 与对端主机名/IP 证书校验目标
@@ -259,6 +295,7 @@ private:
     BIO* m_rbio = nullptr;             ///< read BIO（网络密文 → SSL）
     BIO* m_wbio = nullptr;             ///< write BIO（SSL → 网络密文）
     SslHandshakeState m_handshakeState; ///< 握手状态
+    bool m_input_eof = false;           ///< 底层网络是否已到达读方向 EOF
 };
 
 } // namespace galay::ssl

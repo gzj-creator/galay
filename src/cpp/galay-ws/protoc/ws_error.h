@@ -133,22 +133,21 @@ public:
         switch (m_code) {
             case kWsInvalidFrame:
             case kWsInvalidOpcode:
+            case kWsInvalidPayloadLength:
+            case kWsInvalidCloseCode:
             case kWsControlFrameTooLarge:
             case kWsControlFrameFragmented:
             case kWsReservedBitsSet:
             case kWsMaskRequired:
             case kWsMaskNotAllowed:
+            case kWsProtocolError:
                 return WsCloseCode::ProtocolError;
 
             case kWsInvalidUtf8:
-            case kWsInvalidPayloadLength:
                 return WsCloseCode::InvalidPayload;
 
             case kWsMessageTooLarge:
                 return WsCloseCode::MessageTooBig;
-
-            case kWsProtocolError:
-                return WsCloseCode::ProtocolError;
 
             default:
                 return WsCloseCode::InternalError;

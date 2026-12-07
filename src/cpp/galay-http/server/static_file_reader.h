@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <ctime>
 #include <expected>
+#include <memory>
 #include <string>
 
 namespace galay::http
@@ -90,7 +91,7 @@ private:
 #if defined(USE_IOURING)
     galay::async::AsyncFile m_file;
 #else
-    galay::kernel::FileDescriptor m_file;
+    std::shared_ptr<galay::kernel::FileDescriptor> m_file;
 #endif
 };
 

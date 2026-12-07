@@ -8,6 +8,7 @@ import galay.utils;
 import galay.kernel;
 import galay.ssl;
 import galay.http;
+import galay.doc;
 import galay.websocket;
 import galay.http2;
 import galay.redis;
@@ -48,6 +49,7 @@ int main()
     static_assert(sizeof(galay::mongo::MongoConfig) > 0);
     static_assert(sizeof(galay::mongo::protocol::MongoCommandBuilder) > 0);
     static_assert(sizeof(galay::tracing::TraceId) > 0);
+    static_assert(sizeof(galay::api::ApiConfig) > 0);
 
     static_assert(!HasDocument<galay::http::HttpServerBuilder<>>);
     static_assert(HasDocument<galay::http::HttpServerBuilder<true>>);

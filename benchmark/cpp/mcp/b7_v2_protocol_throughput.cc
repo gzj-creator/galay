@@ -30,21 +30,26 @@ int main(int argc, char** argv)
 
     galay::mcp::v2::RequestMeta meta;
     meta.clientInfo = galay::mcp::v2::Implementation{.name = "benchmark", .version = "1"};
+    auto params = galay::mcp::v2::make_request_params(meta);
+    if (!params) return 1;
     galay::mcp::v2::JsonRpcRequest request;
     request.id = int64_t{7};
     request.method = galay::mcp::v2::Methods::TOOLS_LIST;
-    request.params = galay::mcp::v2::make_request_params(meta);
+    request.params = std::move(*params);
 
     std::uint64_t checksum = 0;
     for (std::size_t i = 0; i < 1'000; ++i) {
-        auto parsed = galay::mcp::v2::parse_request(request.encode());
+        const auto wire = request.encode();
+        if (!wire) return 1;
+        auto parsed = galay::mcp::v2::parse_request(*wire);
         if (!parsed) return 1;
         checksum += parsed->request.method.size();
     }
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < iterations; ++i) {
         const auto wire = request.encode();
-        auto parsed = galay::mcp::v2::parse_request(wire);
+        if (!wire) return 1;
+        auto parsed = galay::mcp::v2::parse_request(*wire);
         if (!parsed) return 1;
         checksum += parsed->request.method.size();
     }

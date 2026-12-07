@@ -13,6 +13,7 @@
 #define GALAY_HTTP_RANGE_H
 
 #include <algorithm>
+#include <atomic>
 #include <charconv>
 #include <string>
 #include <string_view>
@@ -140,8 +141,9 @@ struct RangeParseResult
      */
     static std::string generate_boundary()
     {
-        static uint64_t counter = 0;
-        return "multipart_boundary_" + std::to_string(counter++) + "_" +
+        static std::atomic<uint64_t> counter{0};
+        return "multipart_boundary_" +
+               std::to_string(counter.fetch_add(1, std::memory_order_relaxed)) + "_" +
                std::to_string(std::time(nullptr));
     }
 };
@@ -418,7 +420,10 @@ private:
                 return HttpRange();
             }
 
-            if (suffix == 0 || suffix > fileSize) {
+            if (suffix == 0) {
+                return HttpRange();
+            }
+            if (suffix > fileSize) {
                 suffix = fileSize;
             }
 

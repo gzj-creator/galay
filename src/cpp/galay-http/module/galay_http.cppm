@@ -21,6 +21,7 @@ export extern "C++" {
 #include "../client/http_client.h"
 #include "../kernel/http_conn.h"
 #include "../kernel/http_reader.h"
+#include "../server/static_file_reader.h"
 #include "../server/http_router.h"
 #include "../plugin/common/defn.h"
 #include "../plugin/common/conn_info_storage.hpp"

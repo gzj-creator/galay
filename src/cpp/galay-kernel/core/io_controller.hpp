@@ -321,6 +321,8 @@ struct SqeRequestHandle {
     std::shared_ptr<SqeHandleArena> arena;  ///< 持有句柄池生命周期，保证晚到 CQE 仍可安全回收
     SqeState* state = nullptr;  ///< 借用的 SQE 状态；真实生命周期由 handle arena 保活
     SqeRequestHandle* next_free = nullptr;  ///< 空闲链表指针
+    struct io_uring_sqe* sqe_ptr = nullptr;  ///< 当前提交周期尚未入核的 SQE 槽位（仅提交前有效）
+    uint64_t submit_epoch = 0;  ///< 挂载 SQE 时的 reactor 提交纪元
     uint64_t generation = 0;  ///< 本次提交时观测到的 generation
     IOEventType multishot_type = IOEventType::INVALID;  ///< 持久请求的结果类型；owner 失效后仍可识别 accepted fd。
     bool persistent = false;  ///< 是否绑定到会产生多次 CQE 的持久请求
@@ -411,6 +413,8 @@ struct SqeHandleArena {
         }
         handle->state = nullptr;
         handle->arena.reset();
+        handle->sqe_ptr = nullptr;
+        handle->submit_epoch = 0;
         handle->generation = 0;
         handle->multishot_type = IOEventType::INVALID;
         handle->persistent = false;
@@ -425,6 +429,25 @@ struct SqeHandleArena {
 
     SqeState* state() noexcept { return &m_state; }
     const SqeState* state() const noexcept { return &m_state; }
+
+    bool reactor_tracked() const noexcept { return m_reactor_tracked; }
+    void mark_reactor_tracked(bool tracked = true) noexcept { m_reactor_tracked = tracked; }
+
+    void recycle_all_handles_on_teardown() noexcept {
+        m_reactor_tracked = false;
+        for (auto& handle : m_inline_handles) {
+            if (handle.arena) {
+                recycle(&handle);
+            }
+        }
+        for (Block* block = m_blocks.get(); block != nullptr; block = block->next.get()) {
+            for (auto& handle : block->handles) {
+                if (handle.arena) {
+                    recycle(&handle);
+                }
+            }
+        }
+    }
 
     /**
      * @brief 返回持久 UDP recvmsg 使用的稳定 msghdr
@@ -459,6 +482,7 @@ private:
     SqeRequestHandle m_inline_handles[kInlineHandleCount]{};  ///< 内联稳定地址句柄块（零堆分配）
     std::unique_ptr<Block> m_blocks;  ///< 溢出已分配 handle 块
     SqeRequestHandle* m_free = nullptr;  ///< 空闲 handle 单链表头
+    bool m_reactor_tracked = false;  ///< 是否已登记到所属 reactor 的连接级追踪表
 };
 
 inline void SqeRequestHandle::recycle() noexcept {
@@ -649,19 +673,7 @@ struct IOController {
      */
     IOController(GHandle handle)
         : m_handle(handle)
-#ifdef USE_IOURING
-        , m_sqe_handle_pool{
-            SqeHandleArena::create(this, READ),
-            SqeHandleArena::create(this, WRITE)}
-        , m_sqe_state{
-            nullptr,
-            nullptr}
-#endif
     {
-#ifdef USE_IOURING
-        m_sqe_state[READ] = m_sqe_handle_pool[READ]->state();
-        m_sqe_state[WRITE] = m_sqe_handle_pool[WRITE]->state();
-#endif
     }
 
     /**
@@ -752,10 +764,10 @@ struct IOController {
 #endif
 #ifdef USE_IOURING
         clear_sqe_state();
-        m_sqe_handle_pool[READ] = SqeHandleArena::create(this, READ);
-        m_sqe_handle_pool[WRITE] = SqeHandleArena::create(this, WRITE);
-        m_sqe_state[READ] = m_sqe_handle_pool[READ]->state();
-        m_sqe_state[WRITE] = m_sqe_handle_pool[WRITE]->state();
+        m_sqe_handle_pool[READ].reset();
+        m_sqe_handle_pool[WRITE].reset();
+        m_sqe_state[READ] = nullptr;
+        m_sqe_state[WRITE] = nullptr;
         m_ready_accepts.clear();
         m_ready_recvs.clear();
         m_ready_recvfrom.clear();
@@ -767,17 +779,32 @@ struct IOController {
         m_recvfrom_multishot_armed = false;
         m_recv_result_assigned = false;
         m_recvfrom_result_assigned = false;
+        m_recv_buffer_exhausted = false;
 #endif
     }
 
 #ifdef USE_IOURING
     /**
-     * @brief 为指定槽位生成 io_uring 提交句柄
+     * @brief 在所属 IO 调度线程上惰性初始化指定槽位的 SQE 句柄池与状态
+     * @param slot READ 或 WRITE 槽位
+     * @return SqeState* 指针；分配失败时返回 nullptr
+     */
+    SqeState* ensure_sqe_state(Index slot) {
+        if (m_sqe_state[slot] != nullptr && m_sqe_handle_pool[slot]) {
+            return m_sqe_state[slot];
+        }
+        m_sqe_handle_pool[slot] = SqeHandleArena::create(this, slot);
+        m_sqe_state[slot] = m_sqe_handle_pool[slot] ? m_sqe_handle_pool[slot]->state() : nullptr;
+        return m_sqe_state[slot];
+    }
+
+    /**
+     * @brief 为指定槽位生成 io_uring 提交句柄（owner 线程惰性分配池）
      * @param slot READ 或 WRITE 槽位
      * @return 成功时返回池内稳定地址请求句柄；池缺失、状态缺失或扩容失败时返回 nullptr
      */
-    SqeRequestHandle* make_sqe_request(Index slot) const {
-        auto* state = m_sqe_state[slot];
+    SqeRequestHandle* make_sqe_request(Index slot) {
+        auto* state = ensure_sqe_state(slot);
         const auto& arena = m_sqe_handle_pool[slot];
         if (state == nullptr || !arena) {
             return nullptr;
@@ -1099,6 +1126,7 @@ struct IOController {
     bool m_recvfrom_multishot_armed = false;  ///< UDP socket 当前是否已挂上 multishot recvmsg SQE
     bool m_recv_result_assigned = false;  ///< 当前 suspended recv awaitable 是否已写入一个结果
     bool m_recvfrom_result_assigned = false;  ///< 当前 suspended recvfrom awaitable 是否已写入一个结果
+    bool m_recv_buffer_exhausted = false;  ///< 最近一次 multishot recv 因 -ENOBUFS 终止时置位，回退到单次读
 #endif
 
     /**
@@ -1124,6 +1152,7 @@ private:
         m_recvfrom_multishot_armed = false;
         m_recv_result_assigned = false;
         m_recvfrom_result_assigned = false;
+        m_recv_buffer_exhausted = false;
         for (auto* state : m_sqe_state) {
             if (state == nullptr) {
                 continue;
@@ -1233,7 +1262,8 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
         static_cast<uint32_t>(IOEventType::READV) |
         static_cast<uint32_t>(IOEventType::FILEREAD) |
         static_cast<uint32_t>(IOEventType::FILEWATCH) |
-        static_cast<uint32_t>(IOEventType::RECVFROM);
+        static_cast<uint32_t>(IOEventType::RECVFROM) |
+        static_cast<uint32_t>(IOEventType::AIO);
     constexpr uint32_t kWriteSlotMask =
         static_cast<uint32_t>(IOEventType::CONNECT) |
         static_cast<uint32_t>(IOEventType::SEND) |
@@ -1266,6 +1296,7 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
         break;
     case IOEventType::FILEREAD:
     case IOEventType::FILEWATCH:
+    case IOEventType::AIO:
         m_type = static_cast<IOEventType>(
             (static_cast<uint32_t>(m_type) & ~kReadSlotMask) |
             static_cast<uint32_t>(type));
@@ -1341,6 +1372,7 @@ inline void IOController::remove_awaitable(IOEventType type) {
         break;
     case IOEventType::FILEREAD:
     case IOEventType::FILEWATCH:
+    case IOEventType::AIO:
         m_awaitable[READ] = nullptr;
 #ifdef USE_IOURING
         advance_sqe_generation(READ);

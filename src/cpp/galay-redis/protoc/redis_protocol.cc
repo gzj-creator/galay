@@ -1,9 +1,9 @@
 #include "redis_protocol.h"
+
 #include <algorithm>
-#include <cstring>
 #include <charconv>
-#include <cerrno>
-#include <cstdlib>
+#include <cmath>
+#include <cstring>
 #include <limits>
 
 #if defined(__SSE2__)
@@ -21,6 +21,9 @@ namespace galay::redis::protocol
         constexpr int64_t kMaxRespAggregateLength = 512LL * 1024LL * 1024LL;
         constexpr int64_t kMaxRespMapPairs = kMaxRespAggregateLength / 2;
         constexpr size_t kMaxConsecutiveRespAttributes = 16;
+        constexpr size_t kMaxIncrementalLineBytes = 1024U * 1024U;
+        constexpr size_t kMaxEagerBulkReserve = 64U * 1024U;
+        constexpr size_t kMaxEagerAggregateReserve = 4096U;
 
         const char* find_crlf_simd(const char* begin, const char* end)
         {
@@ -67,13 +70,134 @@ namespace galay::redis::protocol
 #endif
         }
 
-        bool add_would_overflow(size_t lhs, size_t rhs)
+        constexpr bool add_would_overflow(size_t lhs, size_t rhs) noexcept
         {
             return lhs > std::numeric_limits<size_t>::max() - rhs;
         }
-    }
 
-    // RedisReply实现
+        constexpr char ascii_tolower(char ch) noexcept
+        {
+            return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
+        }
+
+        bool iequals_ascii(std::string_view lhs, std::string_view rhs) noexcept
+        {
+            if (lhs.size() != rhs.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < lhs.size(); ++i) {
+                if (ascii_tolower(lhs[i]) != rhs[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        constexpr bool is_valid_verbatim_prefix(const char* payload, size_t len) noexcept
+        {
+            if (len < 4 || payload[3] != ':') {
+                return false;
+            }
+            for (size_t i = 0; i < 3; ++i) {
+                const unsigned char ch = static_cast<unsigned char>(payload[i]);
+                if (ch <= 0x20U || ch >= 0x7FU || ch == ':') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        bool validate_big_number_payload(const char* payload, size_t len) noexcept
+        {
+            if (len == 0) {
+                return false;
+            }
+            size_t idx = (payload[0] == '+' || payload[0] == '-') ? 1U : 0U;
+            if (idx >= len) {
+                return false;
+            }
+            for (; idx < len; ++idx) {
+                if (payload[idx] < '0' || payload[idx] > '9') {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        /**
+         * @brief 当 std::from_chars 返回 result_out_of_range 时，精确区分下溢到 0 与上溢
+         */
+        bool is_decimal_float_underflow(std::string_view num) noexcept
+        {
+            if (!num.empty() && (num.front() == '-' || num.front() == '+')) {
+                num.remove_prefix(1);
+            }
+            const size_t exp_pos = num.find_first_of("eE");
+            const std::string_view mantissa =
+                (exp_pos == std::string_view::npos) ? num : num.substr(0, exp_pos);
+            const std::string_view exp_part =
+                (exp_pos == std::string_view::npos) ? std::string_view{} : num.substr(exp_pos + 1);
+
+            const size_t dot_pos = mantissa.find('.');
+            const std::string_view int_part =
+                (dot_pos == std::string_view::npos) ? mantissa : mantissa.substr(0, dot_pos);
+            const std::string_view frac_part =
+                (dot_pos == std::string_view::npos) ? std::string_view{} : mantissa.substr(dot_pos + 1);
+
+            int64_t first_sig_power = 0;
+            bool found_nonzero = false;
+            size_t sig_int_start = 0;
+            while (sig_int_start < int_part.size() && int_part[sig_int_start] == '0') {
+                ++sig_int_start;
+            }
+            if (sig_int_start < int_part.size()) {
+                found_nonzero = true;
+                first_sig_power = static_cast<int64_t>(int_part.size() - sig_int_start - 1);
+            } else {
+                for (size_t i = 0; i < frac_part.size(); ++i) {
+                    if (frac_part[i] != '0') {
+                        found_nonzero = true;
+                        first_sig_power = -static_cast<int64_t>(i + 1);
+                        break;
+                    }
+                }
+            }
+            if (!found_nonzero) {
+                return true;
+            }
+
+            int64_t exp_val = 0;
+            if (!exp_part.empty()) {
+                bool neg_exp = false;
+                std::string_view digits = exp_part;
+                if (digits.front() == '-' || digits.front() == '+') {
+                    neg_exp = (digits.front() == '-');
+                    digits.remove_prefix(1);
+                }
+                int64_t parsed_exp = 0;
+                const auto [ptr, ec] =
+                    std::from_chars(digits.data(), digits.data() + digits.size(), parsed_exp);
+                if (ec == std::errc::result_out_of_range) {
+                    return neg_exp;
+                }
+                if (ec != std::errc{} || ptr != digits.data() + digits.size()) {
+                    return false;
+                }
+                exp_val = neg_exp ? -parsed_exp : parsed_exp;
+            }
+
+            if (exp_val < -1000000LL) {
+                return first_sig_power < 1000000LL;
+            }
+            if (exp_val > 1000000LL) {
+                return false;
+            }
+            return (first_sig_power + exp_val) < 0;
+        }
+    } // namespace
+
+    // ======================== RedisReply ========================
+
     RedisReply::RedisReply()
         : m_data(std::monostate{})
         , m_type(RespType::Null)
@@ -142,49 +266,75 @@ namespace galay::redis::protocol
 
     std::string RedisReply::as_string() const
     {
-        if (auto* str = std::get_if<std::string>(&m_data)) {
+        if (const auto* str = std::get_if<std::string>(&m_data)) {
             return *str;
         }
-        return "";
+        return {};
     }
 
-    int64_t RedisReply::as_integer() const
+    std::string_view RedisReply::as_string_view() const noexcept
     {
-        if (auto* val = std::get_if<int64_t>(&m_data)) {
+        if (const auto* str = std::get_if<std::string>(&m_data)) {
+            return *str;
+        }
+        return {};
+    }
+
+    std::string_view RedisReply::verbatim_format() const noexcept
+    {
+        if (m_type != RespType::VerbatimString) {
+            return {};
+        }
+        const auto sv = as_string_view();
+        return (sv.size() >= 4 && sv[3] == ':') ? sv.substr(0, 3) : std::string_view{};
+    }
+
+    std::string_view RedisReply::verbatim_payload() const noexcept
+    {
+        if (m_type != RespType::VerbatimString) {
+            return {};
+        }
+        const auto sv = as_string_view();
+        return (sv.size() >= 4 && sv[3] == ':') ? sv.substr(4) : sv;
+    }
+
+    int64_t RedisReply::as_integer() const noexcept
+    {
+        if (const auto* val = std::get_if<int64_t>(&m_data)) {
             return *val;
         }
         return 0;
     }
 
-    double RedisReply::as_double() const
+    double RedisReply::as_double() const noexcept
     {
-        if (auto* val = std::get_if<double>(&m_data)) {
+        if (const auto* val = std::get_if<double>(&m_data)) {
             return *val;
         }
         return 0.0;
     }
 
-    bool RedisReply::as_boolean() const
+    bool RedisReply::as_boolean() const noexcept
     {
-        if (auto* val = std::get_if<bool>(&m_data)) {
+        if (const auto* val = std::get_if<bool>(&m_data)) {
             return *val;
         }
         return false;
     }
 
-    const std::vector<RedisReply>& RedisReply::as_array() const
+    const std::vector<RedisReply>& RedisReply::as_array() const noexcept
     {
-        static std::vector<RedisReply> empty;
-        if (auto* arr = std::get_if<std::vector<RedisReply>>(&m_data)) {
+        static const std::vector<RedisReply> empty;
+        if (const auto* arr = std::get_if<std::vector<RedisReply>>(&m_data)) {
             return *arr;
         }
         return empty;
     }
 
-    const std::vector<std::pair<RedisReply, RedisReply>>& RedisReply::as_map() const
+    const std::vector<std::pair<RedisReply, RedisReply>>& RedisReply::as_map() const noexcept
     {
-        static std::vector<std::pair<RedisReply, RedisReply>> empty;
-        if (auto* map = std::get_if<std::vector<std::pair<RedisReply, RedisReply>>>(&m_data)) {
+        static const std::vector<std::pair<RedisReply, RedisReply>> empty;
+        if (const auto* map = std::get_if<std::vector<std::pair<RedisReply, RedisReply>>>(&m_data)) {
             return *map;
         }
         return empty;
@@ -214,17 +364,90 @@ namespace galay::redis::protocol
         return {};
     }
 
-    // RespParser实现
-    RespParser::RespParser()
+    // ======================== RespParser ========================
+
+    RespParser::AggregateFrame RespParser::AggregateFrame::clone() const
     {
+        AggregateFrame copy;
+        copy.kind = kind;
+        copy.type = type;
+        copy.remaining = remaining;
+        copy.saved_attr_count = saved_attr_count;
+        copy.awaiting_map_value = awaiting_map_value;
+        copy.is_attribute = is_attribute;
+        copy.pending_key = pending_key.clone();
+        copy.elements.reserve(elements.size());
+        for (const auto& elem : elements) {
+            copy.elements.push_back(elem.clone());
+        }
+        copy.map_entries.reserve(map_entries.size());
+        for (const auto& [k, v] : map_entries) {
+            copy.map_entries.emplace_back(k.clone(), v.clone());
+        }
+        return copy;
     }
 
-    RespParser::~RespParser()
+    RespParser::RespParser() = default;
+
+    RespParser::RespParser(const RespParser& other)
+        : m_stream_state(other.m_stream_state)
+        , m_pending_bulk_type(other.m_pending_bulk_type)
+        , m_in_streamed_bulk(other.m_in_streamed_bulk)
+        , m_bulk_remaining(other.m_bulk_remaining)
+        , m_consecutive_attrs(other.m_consecutive_attrs)
+        , m_line_buf(other.m_line_buf)
+        , m_bulk_buf(other.m_bulk_buf)
     {
+        if (!other.m_frames.empty()) {
+            m_frames.reserve(other.m_frames.size());
+            for (const auto& frame : other.m_frames) {
+                m_frames.push_back(frame.clone());
+            }
+        }
     }
 
-    void RespParser::reset()
+    RespParser& RespParser::operator=(const RespParser& other)
     {
+        if (this != &other) {
+            m_stream_state = other.m_stream_state;
+            m_pending_bulk_type = other.m_pending_bulk_type;
+            m_in_streamed_bulk = other.m_in_streamed_bulk;
+            m_bulk_remaining = other.m_bulk_remaining;
+            m_consecutive_attrs = other.m_consecutive_attrs;
+            m_line_buf = other.m_line_buf;
+            m_bulk_buf = other.m_bulk_buf;
+            m_frames.clear();
+            if (!other.m_frames.empty()) {
+                m_frames.reserve(other.m_frames.size());
+                for (const auto& frame : other.m_frames) {
+                    m_frames.push_back(frame.clone());
+                }
+            }
+        }
+        return *this;
+    }
+
+    RespParser::~RespParser() = default;
+
+    bool RespParser::has_pending_state() const noexcept
+    {
+        return m_stream_state != StreamState::kReadLine ||
+               !m_line_buf.empty() ||
+               !m_frames.empty() ||
+               m_consecutive_attrs != 0 ||
+               m_in_streamed_bulk;
+    }
+
+    void RespParser::reset() noexcept
+    {
+        m_stream_state = StreamState::kReadLine;
+        m_pending_bulk_type = RespType::BulkString;
+        m_in_streamed_bulk = false;
+        m_bulk_remaining = 0;
+        m_consecutive_attrs = 0;
+        m_line_buf.clear();
+        m_bulk_buf.clear();
+        m_frames.clear();
     }
 
     std::optional<size_t> RespParser::find_crlf(const char* data, size_t length, size_t offset)
@@ -235,7 +458,6 @@ namespace galay::redis::protocol
         const char* begin = data + offset;
         const char* end = data + length;
 
-        // For short messages, scalar scan is cheaper than SIMD setup.
         if (static_cast<size_t>(end - begin) < 64U) {
             for (const char* p = begin; p + 1 < end; ++p) {
                 if (p[0] == '\r' && p[1] == '\n') {
@@ -247,8 +469,10 @@ namespace galay::redis::protocol
 
         const char* p = find_crlf_simd(begin, end);
         while (p + 1 < end) {
-            const void* found = memchr(p, '\r', static_cast<size_t>(end - p - 1));
-            if (!found) return std::nullopt;
+            const void* found = std::memchr(p, '\r', static_cast<size_t>(end - p - 1));
+            if (!found) {
+                return std::nullopt;
+            }
             const char* candidate = static_cast<const char*>(found);
             if (candidate[1] == '\n') {
                 return static_cast<size_t>(candidate - data);
@@ -271,6 +495,548 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kInvalidFormat);
         }
         return result;
+    }
+
+    std::expected<double, ParseError> RespParser::parse_double_value(const char* data, size_t length)
+    {
+        constexpr size_t kMaxRespDoubleTextLength = 255;
+        if (length == 0 || length > kMaxRespDoubleTextLength) {
+            return std::unexpected(ParseError::kInvalidFormat);
+        }
+
+        const std::string_view raw(data, length);
+        if (iequals_ascii(raw, "inf") || iequals_ascii(raw, "+inf")) {
+            return std::numeric_limits<double>::infinity();
+        }
+        if (iequals_ascii(raw, "-inf")) {
+            return -std::numeric_limits<double>::infinity();
+        }
+        if (iequals_ascii(raw, "nan") || iequals_ascii(raw, "+nan") || iequals_ascii(raw, "-nan")) {
+            return std::numeric_limits<double>::quiet_NaN();
+        }
+
+        const bool has_leading_minus = (raw.front() == '-');
+        std::string_view num_view = raw;
+        if (num_view.front() == '+') {
+            num_view.remove_prefix(1);
+            if (num_view.empty() || num_view.front() == '-' || num_view.front() == '+') {
+                return std::unexpected(ParseError::kInvalidFormat);
+            }
+        }
+        // Reject non-RESP3 words such as "infinity" or "nan(123)" accepted by general from_chars.
+        const char lead = (num_view.front() == '-') ? (num_view.size() > 1 ? num_view[1] : '\0') : num_view.front();
+        if (!((lead >= '0' && lead <= '9') || lead == '.')) {
+            return std::unexpected(ParseError::kInvalidFormat);
+        }
+
+        double value = 0.0;
+        const char* begin = num_view.data();
+        const char* end = num_view.data() + num_view.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, value, std::chars_format::general);
+        if (ptr != end) {
+            return std::unexpected(ParseError::kInvalidFormat);
+        }
+        if (ec == std::errc{}) {
+            if (!std::isfinite(value)) {
+                return std::unexpected(ParseError::kInvalidFormat);
+            }
+            return value;
+        }
+        if (ec == std::errc::result_out_of_range && is_decimal_float_underflow(raw)) {
+            return has_leading_minus ? -0.0 : 0.0;
+        }
+        return std::unexpected(ParseError::kInvalidFormat);
+    }
+
+    bool RespParser::emit_incremental_reply(RedisReply&& reply, RedisReply* out)
+    {
+        while (!m_frames.empty()) {
+            auto& top = m_frames.back();
+            if (top.kind == AggregateKind::kArray || top.kind == AggregateKind::kStreamedArray) {
+                top.elements.push_back(std::move(reply));
+                if (top.kind == AggregateKind::kStreamedArray) {
+                    return false;
+                }
+                --top.remaining;
+                if (top.remaining > 0) {
+                    return false;
+                }
+                reply = RedisReply(top.type, std::move(top.elements));
+                m_frames.pop_back();
+                continue;
+            }
+
+            if (!top.awaiting_map_value) {
+                top.pending_key = std::move(reply);
+                top.awaiting_map_value = true;
+                return false;
+            }
+
+            top.map_entries.emplace_back(std::move(top.pending_key), std::move(reply));
+            top.awaiting_map_value = false;
+            if (top.kind == AggregateKind::kStreamedMap) {
+                return false;
+            }
+            --top.remaining;
+            if (top.remaining > 0) {
+                return false;
+            }
+            if (top.is_attribute) {
+                m_consecutive_attrs = top.saved_attr_count + 1;
+                m_frames.pop_back();
+                return false;
+            }
+            reply = RedisReply(top.type, std::move(top.map_entries));
+            m_frames.pop_back();
+        }
+
+        *out = std::move(reply);
+        return true;
+    }
+
+    ParseError RespParser::consume_streamed_bulk_header_line(
+        const char* line_data,
+        size_t line_len,
+        RedisReply* out,
+        bool& completed)
+    {
+        if (line_len < 2 || line_data[0] != ';') {
+            return ParseError::kInvalidFormat;
+        }
+        auto len_res = parse_integer_value(line_data + 1, line_len - 1);
+        if (!len_res) {
+            return len_res.error();
+        }
+        const int64_t chunk_len = *len_res;
+        if (chunk_len < 0 || chunk_len > kMaxRespBulkLength) {
+            return ParseError::kInvalidLength;
+        }
+        const size_t chunk_size = static_cast<size_t>(chunk_len);
+        if (add_would_overflow(m_bulk_buf.size(), chunk_size) ||
+            m_bulk_buf.size() + chunk_size > static_cast<size_t>(kMaxRespBulkLength)) {
+            return ParseError::kInvalidLength;
+        }
+        if (chunk_size == 0) {
+            m_in_streamed_bulk = false;
+            m_stream_state = StreamState::kReadLine;
+            RedisReply reply(RespType::BulkString, std::move(m_bulk_buf));
+            m_bulk_buf.clear();
+            completed = emit_incremental_reply(std::move(reply), out);
+            return ParseError::kSuccess;
+        }
+        m_bulk_remaining = chunk_size;
+        m_stream_state = StreamState::kBulkPayload;
+        return ParseError::kSuccess;
+    }
+
+    ParseError RespParser::consume_header_line(
+        const char* line_data,
+        size_t line_len,
+        const char* chunk_data,
+        size_t chunk_len,
+        size_t& chunk_pos,
+        RedisReply* out,
+        bool& completed)
+    {
+        if (line_len == 0) {
+            return ParseError::kInvalidType;
+        }
+
+        const char prefix = line_data[0];
+        if (prefix == '.') {
+            if (m_frames.empty()) {
+                return ParseError::kInvalidType;
+            }
+            if (line_len != 1 || m_consecutive_attrs != 0) {
+                return ParseError::kInvalidFormat;
+            }
+            auto& top = m_frames.back();
+            if (top.kind == AggregateKind::kStreamedArray) {
+                RedisReply reply(top.type, std::move(top.elements));
+                m_frames.pop_back();
+                completed = emit_incremental_reply(std::move(reply), out);
+                return ParseError::kSuccess;
+            }
+            if (top.kind == AggregateKind::kStreamedMap && !top.awaiting_map_value) {
+                RedisReply reply(top.type, std::move(top.map_entries));
+                m_frames.pop_back();
+                completed = emit_incremental_reply(std::move(reply), out);
+                return ParseError::kSuccess;
+            }
+            return ParseError::kInvalidFormat;
+        }
+
+        if (prefix == '|') {
+            if (m_frames.size() >= kMaxRespDepth || m_consecutive_attrs >= kMaxConsecutiveRespAttributes) {
+                return ParseError::kInvalidFormat;
+            }
+            auto len_res = parse_integer_value(line_data + 1, line_len - 1);
+            if (!len_res) {
+                return len_res.error();
+            }
+            const int64_t attr_pairs = *len_res;
+            if (attr_pairs < 0 || attr_pairs > kMaxRespMapPairs) {
+                return ParseError::kInvalidLength;
+            }
+            if (attr_pairs == 0) {
+                ++m_consecutive_attrs;
+                return ParseError::kSuccess;
+            }
+            AggregateFrame frame;
+            frame.kind = AggregateKind::kMap;
+            frame.type = RespType::Attribute;
+            frame.remaining = static_cast<size_t>(attr_pairs);
+            frame.saved_attr_count = m_consecutive_attrs;
+            frame.is_attribute = true;
+            frame.map_entries.reserve(std::min<size_t>(frame.remaining, kMaxEagerAggregateReserve));
+            m_consecutive_attrs = 0;
+            m_frames.push_back(std::move(frame));
+            return ParseError::kSuccess;
+        }
+
+        m_consecutive_attrs = 0;
+        const char* payload = line_data + 1;
+        const size_t payload_len = line_len - 1;
+
+        switch (prefix) {
+        case '+': {
+            if (std::memchr(payload, '\r', payload_len) != nullptr ||
+                std::memchr(payload, '\n', payload_len) != nullptr) {
+                return ParseError::kInvalidFormat;
+            }
+            RedisReply reply;
+            reply.assign_string(RespType::SimpleString, payload, payload_len);
+            completed = emit_incremental_reply(std::move(reply), out);
+            return ParseError::kSuccess;
+        }
+        case '-': {
+            if (std::memchr(payload, '\r', payload_len) != nullptr ||
+                std::memchr(payload, '\n', payload_len) != nullptr) {
+                return ParseError::kInvalidFormat;
+            }
+            RedisReply reply;
+            reply.assign_string(RespType::Error, payload, payload_len);
+            completed = emit_incremental_reply(std::move(reply), out);
+            return ParseError::kSuccess;
+        }
+        case '(': {
+            if (!validate_big_number_payload(payload, payload_len)) {
+                return ParseError::kInvalidFormat;
+            }
+            RedisReply reply;
+            reply.assign_string(RespType::BigNumber, payload, payload_len);
+            completed = emit_incremental_reply(std::move(reply), out);
+            return ParseError::kSuccess;
+        }
+        case ':': {
+            auto int_res = parse_integer_value(payload, payload_len);
+            if (!int_res) {
+                return int_res.error();
+            }
+            completed = emit_incremental_reply(RedisReply(RespType::Integer, *int_res), out);
+            return ParseError::kSuccess;
+        }
+        case '_': {
+            if (payload_len != 0) {
+                return ParseError::kInvalidFormat;
+            }
+            completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
+            return ParseError::kSuccess;
+        }
+        case '#': {
+            if (payload_len != 1 || (payload[0] != 't' && payload[0] != 'f')) {
+                return ParseError::kInvalidFormat;
+            }
+            completed = emit_incremental_reply(RedisReply(RespType::Boolean, payload[0] == 't'), out);
+            return ParseError::kSuccess;
+        }
+        case ',': {
+            auto dbl_res = parse_double_value(payload, payload_len);
+            if (!dbl_res) {
+                return dbl_res.error();
+            }
+            completed = emit_incremental_reply(RedisReply(RespType::Double, *dbl_res), out);
+            return ParseError::kSuccess;
+        }
+        case '$':
+        case '!':
+        case '=': {
+            const RespType target_type = (prefix == '$')
+                ? RespType::BulkString
+                : (prefix == '!' ? RespType::BlobError : RespType::VerbatimString);
+            if (prefix == '$' && payload_len == 1 && payload[0] == '?') {
+                m_pending_bulk_type = RespType::BulkString;
+                m_in_streamed_bulk = true;
+                m_bulk_buf.clear();
+                m_stream_state = StreamState::kStreamedBulkHeader;
+                return ParseError::kSuccess;
+            }
+            auto len_res = parse_integer_value(payload, payload_len);
+            if (!len_res) {
+                return len_res.error();
+            }
+            const int64_t str_len = *len_res;
+            if (str_len == -1 && target_type == RespType::BulkString) {
+                completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
+                return ParseError::kSuccess;
+            }
+            if (str_len < 0 || str_len > kMaxRespBulkLength) {
+                return ParseError::kInvalidLength;
+            }
+            const size_t str_size = static_cast<size_t>(str_len);
+            if (target_type == RespType::VerbatimString && str_size < 4) {
+                return ParseError::kInvalidFormat;
+            }
+            const size_t avail = chunk_len - chunk_pos;
+            if (!add_would_overflow(str_size, 2) && avail >= str_size + 2) {
+                const char* body = chunk_data + chunk_pos;
+                if (body[str_size] != '\r' || body[str_size + 1] != '\n') {
+                    return ParseError::kInvalidFormat;
+                }
+                if (target_type == RespType::VerbatimString && !is_valid_verbatim_prefix(body, str_size)) {
+                    return ParseError::kInvalidFormat;
+                }
+                RedisReply reply;
+                reply.assign_string(target_type, body, str_size);
+                chunk_pos += str_size + 2;
+                completed = emit_incremental_reply(std::move(reply), out);
+                return ParseError::kSuccess;
+            }
+            m_pending_bulk_type = target_type;
+            m_in_streamed_bulk = false;
+            m_bulk_buf.clear();
+            m_bulk_buf.reserve(std::min<size_t>(str_size, kMaxEagerBulkReserve));
+            m_bulk_remaining = str_size;
+            m_stream_state = (str_size > 0) ? StreamState::kBulkPayload : StreamState::kBulkCr;
+            return ParseError::kSuccess;
+        }
+        case '*':
+        case '>':
+        case '~': {
+            if (m_frames.size() >= kMaxRespDepth) {
+                return ParseError::kInvalidFormat;
+            }
+            const RespType target_type = (prefix == '*')
+                ? RespType::Array
+                : (prefix == '>' ? RespType::Push : RespType::Set);
+            if ((prefix == '*' || prefix == '~') && payload_len == 1 && payload[0] == '?') {
+                AggregateFrame frame;
+                frame.kind = AggregateKind::kStreamedArray;
+                frame.type = target_type;
+                m_frames.push_back(std::move(frame));
+                return ParseError::kSuccess;
+            }
+            auto len_res = parse_integer_value(payload, payload_len);
+            if (!len_res) {
+                return len_res.error();
+            }
+            const int64_t arr_len = *len_res;
+            if (arr_len == -1 && target_type == RespType::Array) {
+                completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
+                return ParseError::kSuccess;
+            }
+            if (arr_len < 0 || arr_len > kMaxRespAggregateLength) {
+                return ParseError::kInvalidLength;
+            }
+            if (arr_len == 0) {
+                completed = emit_incremental_reply(
+                    RedisReply(target_type, std::vector<RedisReply>{}), out);
+                return ParseError::kSuccess;
+            }
+            AggregateFrame frame;
+            frame.kind = AggregateKind::kArray;
+            frame.type = target_type;
+            frame.remaining = static_cast<size_t>(arr_len);
+            const size_t avail_hint = (chunk_len - chunk_pos) / 3;
+            frame.elements.reserve(
+                std::min<size_t>(frame.remaining, std::min<size_t>(avail_hint, kMaxEagerAggregateReserve)));
+            m_frames.push_back(std::move(frame));
+            return ParseError::kSuccess;
+        }
+        case '%': {
+            if (m_frames.size() >= kMaxRespDepth) {
+                return ParseError::kInvalidFormat;
+            }
+            if (payload_len == 1 && payload[0] == '?') {
+                AggregateFrame frame;
+                frame.kind = AggregateKind::kStreamedMap;
+                frame.type = RespType::Map;
+                m_frames.push_back(std::move(frame));
+                return ParseError::kSuccess;
+            }
+            auto len_res = parse_integer_value(payload, payload_len);
+            if (!len_res) {
+                return len_res.error();
+            }
+            const int64_t map_len = *len_res;
+            if (map_len < 0 || map_len > kMaxRespMapPairs) {
+                return ParseError::kInvalidLength;
+            }
+            if (map_len == 0) {
+                completed = emit_incremental_reply(
+                    RedisReply(RespType::Map, std::vector<std::pair<RedisReply, RedisReply>>{}), out);
+                return ParseError::kSuccess;
+            }
+            AggregateFrame frame;
+            frame.kind = AggregateKind::kMap;
+            frame.type = RespType::Map;
+            frame.remaining = static_cast<size_t>(map_len);
+            const size_t avail_hint = (chunk_len - chunk_pos) / 6;
+            frame.map_entries.reserve(
+                std::min<size_t>(frame.remaining, std::min<size_t>(avail_hint, kMaxEagerAggregateReserve)));
+            m_frames.push_back(std::move(frame));
+            return ParseError::kSuccess;
+        }
+        default:
+            return ParseError::kInvalidType;
+        }
+    }
+
+    IncrementalParseResult RespParser::parse_incremental(
+        const char* data,
+        size_t length,
+        RedisReply* out)
+    {
+        if (out == nullptr) {
+            reset();
+            return IncrementalParseResult{0, IncrementalParseState::kError, ParseError::kInvalidFormat};
+        }
+        if (data == nullptr || length == 0) {
+            return IncrementalParseResult{0, IncrementalParseState::kIncomplete, ParseError::kIncomplete};
+        }
+
+        size_t pos = 0;
+        while (pos < length) {
+            switch (m_stream_state) {
+            case StreamState::kReadLine:
+            case StreamState::kStreamedBulkHeader: {
+                const char* line_ptr = nullptr;
+                size_t line_len = 0;
+                bool used_line_buf = false;
+
+                if (m_line_buf.empty()) {
+                    const auto crlf = find_crlf(data, length, pos);
+                    if (!crlf.has_value()) {
+                        const size_t rem = length - pos;
+                        if (rem > kMaxIncrementalLineBytes) {
+                            reset();
+                            return IncrementalParseResult{
+                                pos, IncrementalParseState::kError, ParseError::kBufferOverflow};
+                        }
+                        m_line_buf.append(data + pos, rem);
+                        pos = length;
+                        return IncrementalParseResult{
+                            pos, IncrementalParseState::kIncomplete, ParseError::kIncomplete};
+                    }
+                    line_ptr = data + pos;
+                    line_len = *crlf - pos;
+                    if (line_len > kMaxIncrementalLineBytes) {
+                        reset();
+                        return IncrementalParseResult{
+                            pos, IncrementalParseState::kError, ParseError::kBufferOverflow};
+                    }
+                    pos = *crlf + 2;
+                } else {
+                    if (m_line_buf.back() == '\r' && data[pos] == '\n') {
+                        ++pos;
+                        m_line_buf.pop_back();
+                        line_ptr = m_line_buf.data();
+                        line_len = m_line_buf.size();
+                        used_line_buf = true;
+                    } else {
+                        const auto crlf = find_crlf(data, length, pos);
+                        if (!crlf.has_value()) {
+                            const size_t rem = length - pos;
+                            if (m_line_buf.size() + rem > kMaxIncrementalLineBytes) {
+                                reset();
+                                return IncrementalParseResult{
+                                    pos, IncrementalParseState::kError, ParseError::kBufferOverflow};
+                            }
+                            m_line_buf.append(data + pos, rem);
+                            pos = length;
+                            return IncrementalParseResult{
+                                pos, IncrementalParseState::kIncomplete, ParseError::kIncomplete};
+                        }
+                        const size_t seg_len = *crlf - pos;
+                        if (m_line_buf.size() + seg_len > kMaxIncrementalLineBytes) {
+                            reset();
+                            return IncrementalParseResult{
+                                pos, IncrementalParseState::kError, ParseError::kBufferOverflow};
+                        }
+                        m_line_buf.append(data + pos, seg_len);
+                        pos = *crlf + 2;
+                        line_ptr = m_line_buf.data();
+                        line_len = m_line_buf.size();
+                        used_line_buf = true;
+                    }
+                }
+
+                bool completed = false;
+                const ParseError err = (m_stream_state == StreamState::kStreamedBulkHeader)
+                    ? consume_streamed_bulk_header_line(line_ptr, line_len, out, completed)
+                    : consume_header_line(line_ptr, line_len, data, length, pos, out, completed);
+                if (used_line_buf) {
+                    m_line_buf.clear();
+                }
+                if (err != ParseError::kSuccess) {
+                    reset();
+                    return IncrementalParseResult{pos, IncrementalParseState::kError, err};
+                }
+                if (completed) {
+                    return IncrementalParseResult{pos, IncrementalParseState::kComplete, ParseError::kSuccess};
+                }
+                break;
+            }
+            case StreamState::kBulkPayload: {
+                const size_t avail = length - pos;
+                const size_t to_copy = std::min(avail, m_bulk_remaining);
+                m_bulk_buf.append(data + pos, to_copy);
+                pos += to_copy;
+                m_bulk_remaining -= to_copy;
+                if (m_bulk_remaining == 0) {
+                    m_stream_state = StreamState::kBulkCr;
+                }
+                break;
+            }
+            case StreamState::kBulkCr: {
+                if (data[pos] != '\r') {
+                    reset();
+                    return IncrementalParseResult{
+                        pos, IncrementalParseState::kError, ParseError::kInvalidFormat};
+                }
+                ++pos;
+                m_stream_state = StreamState::kBulkLf;
+                break;
+            }
+            case StreamState::kBulkLf: {
+                if (data[pos] != '\n') {
+                    reset();
+                    return IncrementalParseResult{
+                        pos, IncrementalParseState::kError, ParseError::kInvalidFormat};
+                }
+                ++pos;
+                if (m_in_streamed_bulk) {
+                    m_stream_state = StreamState::kStreamedBulkHeader;
+                    break;
+                }
+                if (m_pending_bulk_type == RespType::VerbatimString &&
+                    !is_valid_verbatim_prefix(m_bulk_buf.data(), m_bulk_buf.size())) {
+                    reset();
+                    return IncrementalParseResult{
+                        pos, IncrementalParseState::kError, ParseError::kInvalidFormat};
+                }
+                m_stream_state = StreamState::kReadLine;
+                RedisReply reply(m_pending_bulk_type, std::move(m_bulk_buf));
+                m_bulk_buf.clear();
+                if (emit_incremental_reply(std::move(reply), out)) {
+                    return IncrementalParseResult{pos, IncrementalParseState::kComplete, ParseError::kSuccess};
+                }
+                break;
+            }
+            }
+        }
+
+        return IncrementalParseResult{pos, IncrementalParseState::kIncomplete, ParseError::kIncomplete};
     }
 
     std::expected<std::pair<size_t, RedisReply>, ParseError>
@@ -324,46 +1090,46 @@ namespace galay::redis::protocol
         const size_t value_length = length - offset;
         std::expected<size_t, ParseError> value_consumed = std::unexpected(ParseError::kInvalidType);
         switch (value_data[0]) {
-            case '+':  // Simple String
+            case '+':
                 value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::SimpleString);
                 break;
-            case '-':  // Error
+            case '-':
                 value_consumed = parse_error_fast(value_data, value_length, out);
                 break;
-            case ':':  // Integer
+            case ':':
                 value_consumed = parse_integer_fast(value_data, value_length, out);
                 break;
-            case '$':  // Bulk String
+            case '$':
                 value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::BulkString);
                 break;
-            case '*':  // Array
+            case '*':
                 value_consumed = parse_array_fast(value_data, value_length, out, RespType::Array, depth);
                 break;
-            case '_':  // Null (RESP3)
+            case '_':
                 value_consumed = parse_null_fast(value_data, value_length, out);
                 break;
-            case ',':  // Double (RESP3)
+            case ',':
                 value_consumed = parse_double_fast(value_data, value_length, out);
                 break;
-            case '#':  // Boolean (RESP3)
+            case '#':
                 value_consumed = parse_boolean_fast(value_data, value_length, out);
                 break;
-            case '%':  // Map (RESP3)
+            case '%':
                 value_consumed = parse_map_fast(value_data, value_length, out, RespType::Map, depth);
                 break;
-            case '~':  // Set (RESP3)
+            case '~':
                 value_consumed = parse_set_fast(value_data, value_length, out, depth);
                 break;
-            case '>':  // Push (RESP3)
+            case '>':
                 value_consumed = parse_array_fast(value_data, value_length, out, RespType::Push, depth);
                 break;
-            case '=':  // VerbatimString (RESP3)
+            case '=':
                 value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::VerbatimString);
                 break;
-            case '(':  // BigNumber (RESP3)
+            case '(':
                 value_consumed = parse_simple_string_fast(value_data, value_length, out, RespType::BigNumber);
                 break;
-            case '!':  // BlobError (RESP3)
+            case '!':
                 value_consumed = parse_bulk_string_fast(value_data, value_length, out, RespType::BlobError);
                 break;
             default:
@@ -379,7 +1145,6 @@ namespace galay::redis::protocol
     std::expected<size_t, ParseError>
     RespParser::parse_simple_string_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
-        // Hot path for short status replies such as "+OK\r\n".
         if (type == RespType::SimpleString && length >= 5 &&
             data[1] != '\r' && data[1] != '\n' &&
             data[2] != '\r' && data[2] != '\n' &&
@@ -399,20 +1164,8 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kInvalidFormat);
         }
 
-        if (type == RespType::BigNumber) {
-            if (payload_len == 0) {
-                return std::unexpected(ParseError::kInvalidFormat);
-            }
-            size_t idx = (data[1] == '+' || data[1] == '-') ? 1U : 0U;
-            if (idx >= payload_len) {
-                return std::unexpected(ParseError::kInvalidFormat);
-            }
-            for (; idx < payload_len; ++idx) {
-                const char ch = data[1 + idx];
-                if (ch < '0' || ch > '9') {
-                    return std::unexpected(ParseError::kInvalidFormat);
-                }
-            }
+        if (type == RespType::BigNumber && !validate_big_number_payload(data + 1, payload_len)) {
+            return std::unexpected(ParseError::kInvalidFormat);
         }
 
         out->assign_string(type, data + 1, payload_len);
@@ -455,6 +1208,52 @@ namespace galay::redis::protocol
     }
 
     std::expected<size_t, ParseError>
+    RespParser::parse_streamed_bulk_fast(const char* data, size_t length, size_t offset, RedisReply* out)
+    {
+        std::string result;
+        while (true) {
+            if (offset >= length) {
+                return std::unexpected(ParseError::kIncomplete);
+            }
+            if (data[offset] != ';') {
+                return std::unexpected(ParseError::kInvalidFormat);
+            }
+            auto crlf_pos = find_crlf(data, length, offset + 1);
+            if (!crlf_pos) {
+                return std::unexpected(ParseError::kIncomplete);
+            }
+            auto len_res = parse_integer_value(data + offset + 1, *crlf_pos - (offset + 1));
+            if (!len_res) {
+                return std::unexpected(len_res.error());
+            }
+            const int64_t chunk_len = *len_res;
+            if (chunk_len < 0 || chunk_len > kMaxRespBulkLength) {
+                return std::unexpected(ParseError::kInvalidLength);
+            }
+            offset = *crlf_pos + 2;
+            if (chunk_len == 0) {
+                *out = RedisReply(RespType::BulkString, std::move(result));
+                return offset;
+            }
+            const size_t chunk_size = static_cast<size_t>(chunk_len);
+            if (add_would_overflow(result.size(), chunk_size) ||
+                result.size() + chunk_size > static_cast<size_t>(kMaxRespBulkLength) ||
+                add_would_overflow(offset, chunk_size) ||
+                add_would_overflow(offset + chunk_size, 2)) {
+                return std::unexpected(ParseError::kBufferOverflow);
+            }
+            if (offset + chunk_size + 2 > length) {
+                return std::unexpected(ParseError::kIncomplete);
+            }
+            if (data[offset + chunk_size] != '\r' || data[offset + chunk_size + 1] != '\n') {
+                return std::unexpected(ParseError::kInvalidFormat);
+            }
+            result.append(data + offset, chunk_size);
+            offset += chunk_size + 2;
+        }
+    }
+
+    std::expected<size_t, ParseError>
     RespParser::parse_bulk_string_fast(const char* data, size_t length, RedisReply* out, RespType type)
     {
         auto crlf_pos = find_crlf(data, length, 1);
@@ -462,29 +1261,30 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
+        if (type == RespType::BulkString && *crlf_pos == 2 && data[1] == '?') {
+            return parse_streamed_bulk_fast(data, length, *crlf_pos + 2, out);
+        }
+
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
         if (!len_result) {
             return std::unexpected(len_result.error());
         }
 
-        int64_t str_len = *len_result;
+        const int64_t str_len = *len_result;
         if (str_len == -1 && type == RespType::BulkString) {
             *out = RedisReply(RespType::Null, std::monostate{});
             return *crlf_pos + 2;
         }
-        if (str_len < 0) {
-            return std::unexpected(ParseError::kInvalidLength);
-        }
-        if (str_len > kMaxRespBulkLength) {
+        if (str_len < 0 || str_len > kMaxRespBulkLength) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
-        size_t content_start = *crlf_pos + 2;
+        const size_t content_start = *crlf_pos + 2;
         const size_t str_size = static_cast<size_t>(str_len);
         if (add_would_overflow(content_start, str_size)) {
             return std::unexpected(ParseError::kBufferOverflow);
         }
-        size_t content_end = content_start + str_size;
+        const size_t content_end = content_start + str_size;
         if (add_would_overflow(content_end, 2)) {
             return std::unexpected(ParseError::kBufferOverflow);
         }
@@ -494,8 +1294,7 @@ namespace galay::redis::protocol
         if (data[content_end] != '\r' || data[content_end + 1] != '\n') {
             return std::unexpected(ParseError::kInvalidFormat);
         }
-        if (type == RespType::VerbatimString &&
-            (str_size < 4 || data[content_start + 3] != ':')) {
+        if (type == RespType::VerbatimString && !is_valid_verbatim_prefix(data + content_start, str_size)) {
             return std::unexpected(ParseError::kInvalidFormat);
         }
 
@@ -518,20 +1317,47 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
+        if (type == RespType::Array && *crlf_pos == 2 && data[1] == '?') {
+            size_t offset = *crlf_pos + 2;
+            std::vector<RedisReply> elements;
+            while (true) {
+                if (offset >= length) {
+                    return std::unexpected(ParseError::kIncomplete);
+                }
+                if (data[offset] == '.') {
+                    if (offset + 3 > length) {
+                        return std::unexpected(ParseError::kIncomplete);
+                    }
+                    if (data[offset + 1] != '\r' || data[offset + 2] != '\n') {
+                        return std::unexpected(ParseError::kInvalidFormat);
+                    }
+                    *out = RedisReply(type, std::move(elements));
+                    return offset + 3;
+                }
+                if (elements.size() >= static_cast<size_t>(kMaxRespAggregateLength)) {
+                    return std::unexpected(ParseError::kInvalidLength);
+                }
+                RedisReply element;
+                auto elem_consumed = parse_fast_impl(data + offset, length - offset, &element, depth + 1);
+                if (!elem_consumed) {
+                    return std::unexpected(elem_consumed.error());
+                }
+                offset += elem_consumed.value();
+                elements.push_back(std::move(element));
+            }
+        }
+
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
         if (!len_result) {
             return std::unexpected(len_result.error());
         }
 
-        int64_t array_len = *len_result;
+        const int64_t array_len = *len_result;
         if (array_len == -1 && type == RespType::Array) {
             *out = RedisReply(RespType::Null, std::monostate{});
             return *crlf_pos + 2;
         }
-        if (array_len < 0) {
-            return std::unexpected(ParseError::kInvalidLength);
-        }
-        if (array_len > kMaxRespAggregateLength) {
+        if (array_len < 0 || array_len > kMaxRespAggregateLength) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
@@ -577,37 +1403,24 @@ namespace galay::redis::protocol
         if (!crlf_pos) {
             return std::unexpected(ParseError::kIncomplete);
         }
-        // 当前 libc++ 未提供 std::from_chars(double)（重载被删除），故用 strtod 解析；
-        // strtod 需要 NUL 结尾缓冲区，这里限制文本长度并拷贝到栈缓冲。
-        constexpr size_t kMaxRespDoubleTextLength = 127;
-        const size_t double_text_length = *crlf_pos - 1;
-        if (double_text_length == 0 || double_text_length > kMaxRespDoubleTextLength) {
-            return std::unexpected(ParseError::kInvalidFormat);
-        }
-        std::array<char, kMaxRespDoubleTextLength + 1> number_text{};
-        std::memcpy(number_text.data(), data + 1, double_text_length);
-        number_text[double_text_length] = '\0';
 
-        errno = 0;
-        char* parsed_end = nullptr;
-        const double value = std::strtod(number_text.data(), &parsed_end);
-        if (errno == ERANGE ||
-            parsed_end != number_text.data() + double_text_length) {
-            return std::unexpected(ParseError::kInvalidFormat);
+        auto parsed = parse_double_value(data + 1, *crlf_pos - 1);
+        if (!parsed) {
+            return std::unexpected(parsed.error());
         }
 
-        *out = RedisReply(RespType::Double, value);
+        *out = RedisReply(RespType::Double, *parsed);
         return *crlf_pos + 2;
     }
 
     std::expected<size_t, ParseError>
     RespParser::parse_boolean_fast(const char* data, size_t length, RedisReply* out)
     {
-        if (length < 4) {  // #t\r\n or #f\r\n
+        if (length < 4) {
             return std::unexpected(ParseError::kIncomplete);
         }
 
-        bool value;
+        bool value = false;
         if (data[1] == 't') {
             value = true;
         } else if (data[1] == 'f') {
@@ -638,16 +1451,55 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
+        if (type == RespType::Map && *crlf_pos == 2 && data[1] == '?') {
+            size_t offset = *crlf_pos + 2;
+            std::vector<std::pair<RedisReply, RedisReply>> map_data;
+            while (true) {
+                if (offset >= length) {
+                    return std::unexpected(ParseError::kIncomplete);
+                }
+                if (data[offset] == '.') {
+                    if (offset + 3 > length) {
+                        return std::unexpected(ParseError::kIncomplete);
+                    }
+                    if (data[offset + 1] != '\r' || data[offset + 2] != '\n') {
+                        return std::unexpected(ParseError::kInvalidFormat);
+                    }
+                    *out = RedisReply(type, std::move(map_data));
+                    return offset + 3;
+                }
+                if (map_data.size() >= static_cast<size_t>(kMaxRespMapPairs)) {
+                    return std::unexpected(ParseError::kInvalidLength);
+                }
+                RedisReply key_reply;
+                auto key_consumed = parse_fast_impl(data + offset, length - offset, &key_reply, depth + 1);
+                if (!key_consumed) {
+                    return std::unexpected(key_consumed.error());
+                }
+                offset += key_consumed.value();
+                if (offset >= length) {
+                    return std::unexpected(ParseError::kIncomplete);
+                }
+                if (data[offset] == '.') {
+                    return std::unexpected(ParseError::kInvalidFormat);
+                }
+                RedisReply value_reply;
+                auto value_consumed = parse_fast_impl(data + offset, length - offset, &value_reply, depth + 1);
+                if (!value_consumed) {
+                    return std::unexpected(value_consumed.error());
+                }
+                offset += value_consumed.value();
+                map_data.emplace_back(std::move(key_reply), std::move(value_reply));
+            }
+        }
+
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
         if (!len_result) {
             return std::unexpected(len_result.error());
         }
 
-        int64_t map_size = *len_result;
-        if (map_size < 0) {
-            return std::unexpected(ParseError::kInvalidLength);
-        }
-        if (map_size > kMaxRespMapPairs) {
+        const int64_t map_size = *len_result;
+        if (map_size < 0 || map_size > kMaxRespMapPairs) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
@@ -694,16 +1546,43 @@ namespace galay::redis::protocol
             return std::unexpected(ParseError::kIncomplete);
         }
 
+        if (*crlf_pos == 2 && data[1] == '?') {
+            size_t offset = *crlf_pos + 2;
+            std::vector<RedisReply> set_data;
+            while (true) {
+                if (offset >= length) {
+                    return std::unexpected(ParseError::kIncomplete);
+                }
+                if (data[offset] == '.') {
+                    if (offset + 3 > length) {
+                        return std::unexpected(ParseError::kIncomplete);
+                    }
+                    if (data[offset + 1] != '\r' || data[offset + 2] != '\n') {
+                        return std::unexpected(ParseError::kInvalidFormat);
+                    }
+                    *out = RedisReply(RespType::Set, std::move(set_data));
+                    return offset + 3;
+                }
+                if (set_data.size() >= static_cast<size_t>(kMaxRespAggregateLength)) {
+                    return std::unexpected(ParseError::kInvalidLength);
+                }
+                RedisReply element;
+                auto elem_consumed = parse_fast_impl(data + offset, length - offset, &element, depth + 1);
+                if (!elem_consumed) {
+                    return std::unexpected(elem_consumed.error());
+                }
+                offset += elem_consumed.value();
+                set_data.push_back(std::move(element));
+            }
+        }
+
         auto len_result = parse_integer_value(data + 1, *crlf_pos - 1);
         if (!len_result) {
             return std::unexpected(len_result.error());
         }
 
-        int64_t set_size = *len_result;
-        if (set_size < 0) {
-            return std::unexpected(ParseError::kInvalidLength);
-        }
-        if (set_size > kMaxRespAggregateLength) {
+        const int64_t set_size = *len_result;
+        if (set_size < 0 || set_size > kMaxRespAggregateLength) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
@@ -729,28 +1608,39 @@ namespace galay::redis::protocol
         return offset;
     }
 
-    // RespEncoder实现
-    RespEncoder::RespEncoder()
-    {
-    }
+    // ======================== RespEncoder ========================
 
-    RespEncoder::~RespEncoder()
-    {
-    }
+    RespEncoder::RespEncoder() = default;
+    RespEncoder::~RespEncoder() = default;
 
     std::string RespEncoder::encode_simple_string(const std::string& str)
     {
-        return "+" + str + "\r\n";
+        std::string result;
+        result.reserve(1 + str.size() + 2);
+        result.push_back('+');
+        result.append(str);
+        result.append("\r\n", 2);
+        return result;
     }
 
     std::string RespEncoder::encode_error(const std::string& error)
     {
-        return "-" + error + "\r\n";
+        std::string result;
+        result.reserve(1 + error.size() + 2);
+        result.push_back('-');
+        result.append(error);
+        result.append("\r\n", 2);
+        return result;
     }
 
     std::string RespEncoder::encode_integer(int64_t value)
     {
-        return ":" + std::to_string(value) + "\r\n";
+        std::string result;
+        result.reserve(24);
+        result.push_back(':');
+        append_signed_decimal(result, value);
+        result.append("\r\n", 2);
+        return result;
     }
 
     std::string RespEncoder::encode_bulk_string(const std::string& str)
@@ -777,7 +1667,7 @@ namespace galay::redis::protocol
         result.reserve(estimated);
         result.push_back('*');
         append_unsigned_decimal(result, elements.size());
-        result += "\r\n";
+        result.append("\r\n", 2);
         for (const auto& elem : elements) {
             append_bulk_string(result, elem);
         }
@@ -799,7 +1689,7 @@ namespace galay::redis::protocol
         result.reserve(estimated);
         result.push_back('*');
         append_unsigned_decimal(result, cmd_parts.size());
-        result += "\r\n";
+        result.append("\r\n", 2);
         for (const auto& part : cmd_parts) {
             append_bulk_string(result, part);
         }
@@ -821,15 +1711,15 @@ namespace galay::redis::protocol
 
         out.push_back('*');
         append_unsigned_decimal(out, cmd_parts.size());
-        out += "\r\n";
+        out.append("\r\n", 2);
         for (const auto& part : cmd_parts) {
             append_bulk_string(out, part);
         }
     }
 
     void RespEncoder::append(std::string& out,
-                                    std::string_view cmd,
-                                    const std::vector<std::string>& args) const
+                             std::string_view cmd,
+                             const std::vector<std::string>& args) const
     {
         const size_t arg_count = 1 + args.size();
         size_t estimated = out.size() + 1 + decimal_digits(arg_count) + 2 + estimate_bulk_string_bytes(cmd.size());
@@ -840,7 +1730,7 @@ namespace galay::redis::protocol
 
         out.push_back('*');
         append_unsigned_decimal(out, arg_count);
-        out += "\r\n";
+        out.append("\r\n", 2);
         append_bulk_string(out, cmd);
         for (const auto& arg : args) {
             append_bulk_string(out, arg);
@@ -848,8 +1738,8 @@ namespace galay::redis::protocol
     }
 
     void RespEncoder::append(std::string& out,
-                                    std::string_view cmd,
-                                    std::span<const std::string_view> args) const
+                             std::string_view cmd,
+                             std::span<const std::string_view> args) const
     {
         const size_t arg_count = 1 + args.size();
         size_t estimated = out.size() + 1 + decimal_digits(arg_count) + 2 + estimate_bulk_string_bytes(cmd.size());
@@ -860,7 +1750,7 @@ namespace galay::redis::protocol
 
         out.push_back('*');
         append_unsigned_decimal(out, arg_count);
-        out += "\r\n";
+        out.append("\r\n", 2);
         append_bulk_string(out, cmd);
         for (const auto& arg : args) {
             append_bulk_string(out, arg);
@@ -868,23 +1758,10 @@ namespace galay::redis::protocol
     }
 
     void RespEncoder::append(std::string& out,
-                                    std::string_view cmd,
-                                    std::initializer_list<std::string_view> args) const
+                             std::string_view cmd,
+                             std::initializer_list<std::string_view> args) const
     {
-        const size_t arg_count = 1 + args.size();
-        size_t estimated = out.size() + 1 + decimal_digits(arg_count) + 2 + estimate_bulk_string_bytes(cmd.size());
-        for (const auto& arg : args) {
-            estimated += estimate_bulk_string_bytes(arg.size());
-        }
-        out.reserve(estimated);
-
-        out.push_back('*');
-        append_unsigned_decimal(out, arg_count);
-        out += "\r\n";
-        append_bulk_string(out, cmd);
-        for (const auto& arg : args) {
-            append_bulk_string(out, arg);
-        }
+        append(out, cmd, std::span<const std::string_view>(args.begin(), args.size()));
     }
 
     std::string RespEncoder::encode_command(const std::string& cmd, std::initializer_list<std::string> args)
@@ -899,7 +1776,7 @@ namespace galay::redis::protocol
         result.reserve(estimated);
         result.push_back('*');
         append_unsigned_decimal(result, arg_count);
-        result += "\r\n";
+        result.append("\r\n", 2);
         append_bulk_string(result, cmd);
         for (const auto& arg : args) {
             append_bulk_string(result, arg);
@@ -909,7 +1786,17 @@ namespace galay::redis::protocol
 
     std::string RespEncoder::encode_double(double value)
     {
-        return "," + std::to_string(value) + "\r\n";
+        char buf[64];
+        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general);
+        std::string result;
+        if (ec == std::errc()) {
+            const size_t len = static_cast<size_t>(ptr - buf);
+            result.reserve(1 + len + 2);
+            result.push_back(',');
+            result.append(buf, len);
+            result.append("\r\n", 2);
+        }
+        return result;
     }
 
     std::string RespEncoder::encode_boolean(bool value)

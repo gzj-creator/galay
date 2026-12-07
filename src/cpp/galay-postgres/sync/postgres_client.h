@@ -77,6 +77,14 @@ public:
     PostgresVoidResult rollback();
     PostgresVoidResult ping();
 
+    void set_max_packet_size(size_t max_packet_size) noexcept
+    {
+        m_max_packet_size = max_packet_size > 0
+            ? max_packet_size
+            : protocol::kDefaultMaxPacketSize;
+    }
+    [[nodiscard]] size_t max_packet_size() const noexcept { return m_max_packet_size; }
+
     void close() noexcept;
     [[nodiscard]] bool is_connected() const noexcept { return m_connected; }
     [[nodiscard]] char transaction_status() const noexcept { return m_transaction_status; }
@@ -98,16 +106,14 @@ private:
 
     static constexpr size_t kRecvBufferCapacity = 256 * 1024;
 
-    PostgresVoidResult connect_socket(const std::string& host,
-                                     uint16_t port,
-                                     uint32_t timeout_ms,
-                                     bool tcp_no_delay);
+    PostgresVoidResult connect_socket(const PostgresConfig& config);
     void close_socket() noexcept;
     PostgresVoidResult send_all(std::string_view data);
     PostgresVoidResult send_allv(std::span<const struct iovec> iovecs);
     PostgresVoidResult recv_into_ring_buffer();
     std::expected<std::optional<Message>, PostgresError> try_extract_message();
     std::expected<Message, PostgresError> recv_message();
+    PostgresVoidResult consume_async_message(const Message& message);
     PostgresResult receive_result_until_ready();
     PostgresVoidResult run_simple_statement(std::string_view sql);
 
@@ -115,6 +121,9 @@ private:
                              std::dynamic_extent> m_recv_ring_buffer;
     std::unordered_map<std::string, std::string> m_server_parameters;
     std::string m_parse_scratch;
+    std::string m_large_frame_buf;
+    size_t m_large_frame_expected = 0;
+    size_t m_max_packet_size = protocol::kDefaultMaxPacketSize;
     std::optional<protocol::BackendKeyDataInfo> m_backend_key_data;
     protocol::PostgresParser m_parser;
     protocol::PostgresEncoder m_encoder;

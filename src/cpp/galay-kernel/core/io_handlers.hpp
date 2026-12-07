@@ -151,24 +151,48 @@ inline std::expected<size_t, IOError> handle_writev(GHandle handle, struct iovec
     }
 }
 
-inline std::expected<void, IOError> handle_connect(GHandle handle, const Host& host)
+inline std::expected<void, IOError> query_connect_so_error(GHandle handle)
 {
-    int result = ::connect(handle.fd, host.sock_addr(), host.addr_len());
-    if (result == 0) {
-        return {};
-    } else if (errno == EINPROGRESS || errno == EALREADY) {
-        return std::unexpected(IOError(kNotReady, 0));
-    } else if (errno == EISCONN) {
-        int so_error = 0;
-        socklen_t so_len = sizeof(so_error);
-        if (::getsockopt(handle.fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) == 0 &&
-            so_error != 0) {
-            return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(so_error)));
-        }
-        return {};
-    } else {
+    int so_error = 0;
+    socklen_t so_len = sizeof(so_error);
+    if (::getsockopt(handle.fd, SOL_SOCKET, SO_ERROR, &so_error, &so_len) != 0) {
         return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(errno)));
     }
+    if (so_error == 0) {
+        return {};
+    }
+    if (so_error == EINPROGRESS || so_error == EALREADY) {
+        return std::unexpected(IOError(kNotReady, 0));
+    }
+    return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(so_error)));
+}
+
+inline std::expected<void, IOError> handle_connect(GHandle handle, const Host& host, bool& initiated)
+{
+    if (initiated) {
+        return query_connect_so_error(handle);
+    }
+
+    const int result = ::connect(handle.fd, host.sock_addr(), host.addr_len());
+    if (result == 0) {
+        initiated = true;
+        return {};
+    }
+    if (errno == EINPROGRESS || errno == EALREADY || errno == EINTR) {
+        initiated = true;
+        return std::unexpected(IOError(kNotReady, 0));
+    }
+    if (errno == EISCONN) {
+        initiated = true;
+        return query_connect_so_error(handle);
+    }
+    return std::unexpected(IOError(kConnectFailed, static_cast<uint32_t>(errno)));
+}
+
+inline std::expected<void, IOError> handle_connect(GHandle handle, const Host& host)
+{
+    bool initiated = false;
+    return handle_connect(handle, host, initiated);
 }
 
 inline std::pair<std::expected<size_t, IOError>, Host> handle_recv_from(GHandle handle, char* buffer, size_t length)

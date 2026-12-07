@@ -1,4 +1,5 @@
 #include <galay/cpp/galay-http/server/api_contract.h>
+#include <galay/cpp/galay-http/server/http_etag.h>
 #include "ui_assets.h"
 #include <galay/cpp/galay-http/protoc/http_response.h>
 #include <serde/json/json.hpp>
@@ -303,7 +304,8 @@ ApiResult<void> install_resources(PreparedRoutes& api, const DocsConfig& config,
                       .header("Cache-Control", "no-cache")
                       .header("ETag", resource->etag);
                 const std::string_view inm = req.header("If-None-Match");
-                if (!inm.empty() && (inm == "*" || inm.find(resource->etag) != std::string_view::npos)) {
+                if (!inm.empty() &&
+                    http::ETagGenerator::match_if_none_match(resource->etag, std::string(inm))) {
                     writer.status(http::HttpStatusCode::NotModified_304).body({});
                     return;
                 }

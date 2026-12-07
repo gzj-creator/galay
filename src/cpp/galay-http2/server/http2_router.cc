@@ -72,15 +72,26 @@ kernel::Task<void> send_h2_parts(http2::Http2Stream::ptr stream,
                                  int status,
                                  std::vector<http2::Http2HeaderField> headers,
                                  std::string body,
-                                 bool head)
+                                 bool head,
+                                 std::optional<std::size_t> explicit_content_length = std::nullopt)
 {
     if (stream->is_frame_queue_closed()) co_return;
-    const bool empty = head || status == 204 || status == 205 || status == 304 || body.empty();
-    if (!head && status != 204 && status != 304) {
-        headers.push_back({"content-length", std::to_string(empty ? 0 : body.size())});
+    const bool bodyless_status =
+        (status >= 100 && status < 200) || status == 204 || status == 205 || status == 304;
+    const bool suppress_body = head || bodyless_status || body.empty();
+    if (status == 205) {
+        headers.push_back({"content-length", "0"});
+    } else if (status == 304) {
+        if (explicit_content_length.has_value()) {
+            headers.push_back({"content-length", std::to_string(*explicit_content_length)});
+        }
+    } else if (!(status >= 100 && status < 200) && status != 204) {
+        const std::size_t cl = explicit_content_length.value_or(body.size());
+        headers.push_back({"content-length", std::to_string(cl)});
     }
-    const auto sent = empty ? co_await stream->reply_header(headers, true)
-                            : co_await stream->reply_headers_and_data(headers, std::move(body));
+    const auto sent = suppress_body
+        ? co_await stream->reply_header(headers, true)
+        : co_await stream->reply_headers_and_data(headers, std::move(body));
     if (!sent && !stream->is_frame_queue_closed()) {
         HTTP_LOG_ERROR("[api-h2] [send-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
         const auto reset = co_await stream->reply_rst(http2::Http2ErrorCode::kInternalError);
@@ -93,10 +104,19 @@ kernel::Task<void> send_response(http2::Http2Stream::ptr stream, http::HttpRespo
     if (stream->is_frame_queue_closed()) co_return;
     const int status = static_cast<int>(response.header().code());
     std::vector<http2::Http2HeaderField> headers{{":status", std::to_string(status)}};
+    std::optional<std::size_t> explicit_cl;
+    const std::string cl_str = response.header().header_pairs().get_value("Content-Length");
+    if (!cl_str.empty()) {
+        std::size_t parsed_cl = 0;
+        const auto [ptr, ec] = std::from_chars(cl_str.data(), cl_str.data() + cl_str.size(), parsed_cl);
+        if (ec == std::errc{} && ptr == cl_str.data() + cl_str.size()) {
+            explicit_cl = parsed_cl;
+        }
+    }
     response.header().header_pairs().for_each_header([&](std::string_view name, std::string_view value) {
         push_normalized_h2_header(headers, name, value);
     });
-    co_await send_h2_parts(stream, status, std::move(headers), response.get_body_str(), head);
+    co_await send_h2_parts(stream, status, std::move(headers), response.get_body_str(), head, explicit_cl);
 }
 
 } // namespace
@@ -123,7 +143,7 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
         const auto added = invalid.header().header_pairs().add_header_pair("Content-Type", "text/plain");
         if (added != http::kNoError) response = std::unexpected(http::HttpError{added});
         else {
-            if (!head) invalid.set_body_str(request.error().message());
+            invalid.set_body_str(request.error().message());
             response = std::move(invalid);
         }
     } else {
@@ -177,10 +197,36 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
             if (!resp_writer.content_type_view().empty() && status != 204 && status != 304) {
                 headers.push_back({"content-type", std::string(resp_writer.content_type_view())});
             }
+            std::optional<std::size_t> explicit_cl;
             resp_writer.for_each_header([&](std::string_view name, std::string_view value) {
+                if (name.size() == 14) {
+                    bool is_cl = true;
+                    constexpr std::string_view kCl = "content-length";
+                    for (std::size_t i = 0; i < 14; ++i) {
+                        const char c = (name[i] >= 'A' && name[i] <= 'Z')
+                            ? static_cast<char>(name[i] + ('a' - 'A'))
+                            : name[i];
+                        if (c != kCl[i]) {
+                            is_cl = false;
+                            break;
+                        }
+                    }
+                    if (is_cl) {
+                        std::size_t parsed = 0;
+                        const auto [ptr, ec] =
+                            std::from_chars(value.data(), value.data() + value.size(), parsed);
+                        if (ec == std::errc{} && ptr == value.data() + value.size()) {
+                            explicit_cl = parsed;
+                        }
+                    }
+                }
                 push_normalized_h2_header(headers, name, value);
             });
-            const auto sent = co_await send_h2_parts(stream, status, std::move(headers), std::move(fast_body), head);
+            if (!explicit_cl.has_value() && head) {
+                explicit_cl = resp_writer.captured_body_length();
+            }
+            const auto sent = co_await send_h2_parts(
+                stream, status, std::move(headers), std::move(fast_body), head, explicit_cl);
             if (!sent) HTTP_LOG_ERROR("[api-h2] [send-task-fail]", "stream={} error={}", stream->stream_id(), sent.error().message());
             co_return;
         }
@@ -190,7 +236,7 @@ kernel::Task<void> execute_http2_route(std::shared_ptr<http::HttpRouter> router,
             const auto added = missing.header().header_pairs().add_header_pair("Content-Type", "text/plain");
             if (added != http::kNoError) response = std::unexpected(http::HttpError{added});
             else {
-                if (!head) missing.set_body_str("404 Not Found");
+                missing.set_body_str("404 Not Found");
                 response = std::move(missing);
             }
         } else {

@@ -80,7 +80,7 @@ namespace galay::utils
         struct Context
         {
             uint32_t state[4];      // ABCD
-            uint32_t count[2];      // Number of bits, modulo 2^64 (lsb first)
+            uint64_t bit_count;     // Number of bits, modulo 2^64
             uint8_t buffer[64];     // Input buffer
         };
 
@@ -156,8 +156,7 @@ namespace galay::utils
 
     inline void MD5Util::init(Context& ctx)
     {
-        ctx.count[0] = 0;
-        ctx.count[1] = 0;
+        ctx.bit_count = 0;
 
         // Load magic initialization constants
         ctx.state[0] = 0x67452301;
@@ -168,31 +167,35 @@ namespace galay::utils
 
     inline void MD5Util::update(Context& ctx, const uint8_t* input, size_t length)
     {
-        // Compute number of bytes mod 64
-        uint32_t index = (ctx.count[0] >> 3) & 0x3F;
+        if (length == 0 || input == nullptr) {
+            return;
+        }
 
-        // Update number of bits
-        if ((ctx.count[0] += (length << 3)) < (length << 3))
-            ctx.count[1]++;
-        ctx.count[1] += (length >> 29);
+        // Compute number of bytes mod 64 before updating bit count
+        size_t index = static_cast<size_t>((ctx.bit_count >> 3) & 0x3FULL);
+        ctx.bit_count += static_cast<uint64_t>(length) * 8ULL;
 
-        uint32_t partLen = 64 - index;
+        const size_t part_len = 64 - index;
 
         // Transform as many times as possible
-        uint32_t i = 0;
-        if (length >= partLen)
+        size_t i = 0;
+        if (length >= part_len)
         {
-            std::memcpy(&ctx.buffer[index], input, partLen);
+            std::memcpy(&ctx.buffer[index], input, part_len);
             transform(ctx.state, ctx.buffer);
 
-            for (i = partLen; i + 63 < length; i += 64)
+            for (i = part_len; length - i >= 64; i += 64) {
                 transform(ctx.state, &input[i]);
+            }
 
             index = 0;
         }
 
         // Buffer remaining input
-        std::memcpy(&ctx.buffer[index], &input[i], length - i);
+        const size_t remaining = length - i;
+        if (remaining > 0) {
+            std::memcpy(&ctx.buffer[index], &input[i], remaining);
+        }
     }
 
     inline void MD5Util::finalize(Context& ctx, uint8_t digest[16])
@@ -204,14 +207,18 @@ namespace galay::utils
             0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
         };
 
-        // Save number of bits
+        // Save number of bits (little-endian 64-bit)
+        const uint32_t count_words[2] = {
+            static_cast<uint32_t>(ctx.bit_count & 0xFFFFFFFFULL),
+            static_cast<uint32_t>((ctx.bit_count >> 32) & 0xFFFFFFFFULL)
+        };
         uint8_t bits[8];
-        encode(bits, ctx.count, 8);
+        encode(bits, count_words, 8);
 
         // Pad out to 56 mod 64
-        uint32_t index = (ctx.count[0] >> 3) & 0x3f;
-        uint32_t padLen = (index < 56) ? (56 - index) : (120 - index);
-        update(ctx, padding, padLen);
+        const size_t index = static_cast<size_t>((ctx.bit_count >> 3) & 0x3FULL);
+        const size_t pad_len = (index < 56) ? (56 - index) : (120 - index);
+        update(ctx, padding, pad_len);
 
         // Append length (before padding)
         update(ctx, bits, 8);

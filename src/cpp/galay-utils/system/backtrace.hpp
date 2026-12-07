@@ -21,8 +21,11 @@
 #include <csignal>
 
 #if defined(__APPLE__) || defined(__linux__)
-#include <execinfo.h>
+#include <array>
+#include <cstring>
 #include <dlfcn.h>
+#include <execinfo.h>
+#include <unistd.h>
 #endif
 
 namespace galay::utils {
@@ -41,9 +44,15 @@ public:
      */
     static std::vector<std::string> get_stack_trace(int maxFrames = 64, int skipFrames = 1) {
         std::vector<std::string> result;
+        if (maxFrames <= 0) {
+            return result;
+        }
+        if (skipFrames < 0) {
+            skipFrames = 0;
+        }
 
 #if defined(__APPLE__) || defined(__linux__)
-        std::vector<void*> buffer(maxFrames);
+        std::vector<void*> buffer(static_cast<size_t>(maxFrames));
         int numFrames = backtrace(buffer.data(), maxFrames);
 
         if (numFrames <= skipFrames) {
@@ -138,25 +147,43 @@ public:
 
 private:
     static void crash_signal_handler(int signal) {
-        const char* signalName = "Unknown";
+        const char* signalName = "Unknown\n";
         switch (signal) {
-            case SIGSEGV: signalName = "SIGSEGV (Segmentation fault)"; break;
-            case SIGABRT: signalName = "SIGABRT (Abort)"; break;
-            case SIGFPE:  signalName = "SIGFPE (Floating point exception)"; break;
-            case SIGILL:  signalName = "SIGILL (Illegal instruction)"; break;
+            case SIGSEGV: signalName = "\n=== CRASH DETECTED: SIGSEGV ===\n"; break;
+            case SIGABRT: signalName = "\n=== CRASH DETECTED: SIGABRT ===\n"; break;
+            case SIGFPE:  signalName = "\n=== CRASH DETECTED: SIGFPE ===\n"; break;
+            case SIGILL:  signalName = "\n=== CRASH DETECTED: SIGILL ===\n"; break;
 #if defined(SIGBUS)
-            case SIGBUS:  signalName = "SIGBUS (Bus error)"; break;
+            case SIGBUS:  signalName = "\n=== CRASH DETECTED: SIGBUS ===\n"; break;
 #endif
-            default: break;
+            default:      signalName = "\n=== CRASH DETECTED ===\n"; break;
         }
 
-        std::cerr << "\n=== CRASH DETECTED ===" << std::endl;
-        std::cerr << "Signal: " << signalName << " (" << signal << ")" << std::endl;
-        print_stack_trace(64, 2);
-        std::cerr << "======================" << std::endl;
+#if defined(__APPLE__) || defined(__linux__)
+        const ssize_t hdr_written = ::write(STDERR_FILENO, signalName, std::strlen(signalName));
+        if (hdr_written < 0) {
+            // Async-signal-safe crash handler cannot recover from stderr write failure.
+        }
+        std::array<void*, 64> frames{};
+        const int n = ::backtrace(frames.data(), static_cast<int>(frames.size()));
+        if (n > 1) {
+            ::backtrace_symbols_fd(frames.data() + 1, n - 1, STDERR_FILENO);
+        }
+        static constexpr char kFooter[] = "======================\n";
+        const ssize_t ftr_written = ::write(STDERR_FILENO, kFooter, sizeof(kFooter) - 1);
+        if (ftr_written < 0) {
+            // Async-signal-safe crash handler cannot recover from stderr write failure.
+        }
+#else
+        std::cerr << signalName;
+#endif
 
-        std::signal(signal, SIG_DFL);
-        std::raise(signal);
+        if (std::signal(signal, SIG_DFL) == SIG_ERR) {
+            std::_Exit(128 + signal);
+        }
+        if (std::raise(signal) != 0) {
+            std::_Exit(128 + signal);
+        }
     }
 };
 

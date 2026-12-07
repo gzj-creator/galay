@@ -461,7 +461,8 @@ galay::kernel::Task<StaticFileSessionResult> StaticFileReader::open(
 #if defined(USE_IOURING)
     session.m_file.adopt(descriptor_result.value().release());
 #else
-    session.m_file = std::move(descriptor_result.value());
+    session.m_file = std::make_shared<galay::kernel::FileDescriptor>(
+        std::move(descriptor_result.value()));
 #endif
     co_return std::move(session);
 }
@@ -603,9 +604,15 @@ galay::kernel::Task<StaticFileReadResult> StaticFileSession::read_at(size_t offs
 
     co_return content;
 #else
-    const int fd = m_file.get();
-    auto result = co_await run_blocking_operation([fd, offset, length]() {
-        return read_descriptor_blocking(fd, offset, length);
+    auto file = m_file;
+    if (!file || !file->valid()) {
+        co_return std::unexpected(make_error(StaticFileReadErrorCode::kOpenFailed,
+                                            length,
+                                            0,
+                                            EBADF));
+    }
+    auto result = co_await run_blocking_operation([file = std::move(file), offset, length]() {
+        return read_descriptor_blocking(file->get(), offset, length);
     });
     if (!result.has_value()) {
         co_return std::unexpected(make_error(StaticFileReadErrorCode::kTaskFailed,

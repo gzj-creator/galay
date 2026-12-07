@@ -17,6 +17,11 @@ namespace galay::dpdk {
 /// @brief 软件收发批次允许的最大报文数。
 inline constexpr uint16_t kMaxBurst = 256;
 
+namespace detail {
+class MbufReturnRing;
+bool return_mbuf_async(rte_mbuf* raw, uint16_t port_id, uint16_t queue_id) noexcept;
+} // namespace detail
+
 /// @brief 由一个工作线程独占的 RX/TX 队列上下文，底层报文池须比本上下文活得更久。
 class QueueContext {
 public:
@@ -61,6 +66,8 @@ public:
     TxBurst flush() noexcept;
     /// @brief 尝试清理硬件 TX 完成环中已发完但尚未回收的描述符（不支持的 PMD 返回 0）。
     uint32_t reclaim_tx_done(uint32_t max_count = 64) noexcept;
+    /// @brief 在所属轮询线程批量回收非 EAL 工作线程通过无锁 MPSC 环归还的 mbuf（直入 L1 mempool cache）。
+    uint32_t drain_returned_mbufs() noexcept;
     /** @brief 批量接收并执行双级预取（mbuf 描述符 + 报文头数据缓存行）。
      *  @param out 输出槽位；单次最多从 PMD 取 min(out.size(), kMaxBurst) 个报文。
      *  @param prefetch 报文头预取距离，0 禁用预取。
@@ -103,6 +110,7 @@ private:
 
     rte_mempool* m_rx_pool = nullptr;
     rte_mempool* m_tx_pool = nullptr;
+    detail::MbufReturnRing* m_return_ring = nullptr;
     uint16_t m_port_id = 0;
     uint16_t m_queue_id = 0;
     uint16_t m_mtu = 1500;

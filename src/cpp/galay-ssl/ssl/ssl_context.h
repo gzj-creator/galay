@@ -250,6 +250,13 @@ public:
     void disable_session_cache();
 
     /**
+     * @brief 清理过期的服务端 SSL 会话缓存条目
+     * @param tm 过期比较时间戳（秒）；为 0 时使用当前系统时间
+     * @return 无返回值
+     */
+    void flush_sessions(long tm = 0);
+
+    /**
      * @brief 关闭 TLS session ticket
      * @return 无返回值
      */

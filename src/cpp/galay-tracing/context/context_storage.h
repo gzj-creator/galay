@@ -15,6 +15,10 @@
 #include <optional>
 #include <string>
 
+namespace galay::kernel {
+struct TaskState;
+} // namespace galay::kernel
+
 namespace galay::tracing {
 
 namespace detail {
@@ -32,11 +36,12 @@ struct CurrentContextState {
  * @brief 零拷贝上下文保存令牌（供 SpanGuard 压栈/弹栈使用）
  */
 struct SavedContextToken {
-    void* saved_node{nullptr};                  ///< 协程上下文节点引用（from_coroutine 为 true 时有效）
-    std::string previous_tracestate;            ///< 普通线程模式保存的 tracestate
-    std::optional<SpanContext> previous_context;///< 普通线程模式保存的 SpanContext
-    bool from_coroutine{false};                 ///< 是否来自协程上下文槽
-    bool engaged{false};                        ///< 令牌是否有效
+    void* saved_node{nullptr};                           ///< 协程上下文节点引用（from_coroutine 为 true 时有效）
+    galay::kernel::TaskState* owner_task{nullptr};       ///< 压栈时绑定的宿主协程 TaskState（避免跨协程析构误写）
+    std::string previous_tracestate;                     ///< 普通线程模式保存的 tracestate
+    std::optional<SpanContext> previous_context;         ///< 普通线程模式保存的 SpanContext
+    bool from_coroutine{false};                          ///< 是否来自协程上下文槽
+    bool engaged{false};                                 ///< 令牌是否有效
 };
 
 /**

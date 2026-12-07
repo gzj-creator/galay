@@ -6,7 +6,10 @@
 #include <galay/cpp/galay-net/common/checksum.h>
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
+#include <new>
 #include <vector>
 
 namespace galay::tcp {
@@ -14,19 +17,186 @@ namespace {
 
 struct OwnedBytes {
     std::vector<std::byte> bytes;
-    size_t refs = 1;
+    std::atomic<size_t> refs{1};
 };
 
 TcpPayload adopt_owned_bytes(OwnedBytes* owned) noexcept {
     const auto size = static_cast<uint32_t>(owned->bytes.size());
     return TcpPayload::adopt(owned->bytes, owned, [](void* owner) noexcept {
-        ++static_cast<OwnedBytes*>(owner)->refs;
+        static_cast<OwnedBytes*>(owner)->refs.fetch_add(1, std::memory_order_relaxed);
     }, [](void* owner) noexcept {
         auto* buffer = static_cast<OwnedBytes*>(owner);
-        if (--buffer->refs == 0) {
+        if (buffer->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             delete buffer;
         }
     }, size);
+}
+
+constexpr size_t kSmallPayloadCapacity = 256;
+constexpr uint32_t kEmptySmallIndex = 0xffffffffU;
+constexpr uint32_t kBlocksPerSlab = 64;
+constexpr uint32_t kMaxSmallSlabs = 1024;
+constexpr size_t kTlsCacheCapacity = 64;
+constexpr size_t kBatchTransferCount = 32;
+
+struct alignas(64) SmallBytesBlock {
+    std::atomic<size_t> refs{1};
+    std::atomic<uint32_t> next_leader{kEmptySmallIndex};
+    uint32_t pool_index = kEmptySmallIndex;
+    uint32_t next_in_batch = kEmptySmallIndex;
+    std::array<std::byte, kSmallPayloadCapacity> data{};
+};
+
+class SmallPayloadPool {
+public:
+    static SmallPayloadPool& instance() noexcept {
+        static auto* pool = new SmallPayloadPool();
+        return *pool;
+    }
+
+    SmallBytesBlock* block_at(uint32_t idx) const noexcept {
+        const uint32_t slab_idx = idx / kBlocksPerSlab;
+        const uint32_t offset = idx % kBlocksPerSlab;
+        SmallBytesBlock* slab = m_slabs[slab_idx].load(std::memory_order_acquire);
+        return slab + offset;
+    }
+
+    void push_batch(std::span<const uint32_t> indices) noexcept {
+        if (indices.empty()) {
+            return;
+        }
+        const uint32_t leader_idx = indices[0];
+        SmallBytesBlock* prev = block_at(leader_idx);
+        for (size_t i = 1; i < indices.size(); ++i) {
+            prev->next_in_batch = indices[i];
+            prev = block_at(indices[i]);
+        }
+        prev->next_in_batch = kEmptySmallIndex;
+
+        SmallBytesBlock* leader = block_at(leader_idx);
+        uint64_t cur = m_free_head.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint32_t cur_idx = static_cast<uint32_t>(cur & 0xffffffffULL);
+            const uint32_t next_tag = static_cast<uint32_t>(cur >> 32) + 1u;
+            leader->next_leader.store(cur_idx, std::memory_order_relaxed);
+            const uint64_t desired = (static_cast<uint64_t>(next_tag) << 32) | leader_idx;
+            if (m_free_head.compare_exchange_weak(
+                    cur, desired, std::memory_order_release, std::memory_order_relaxed)) {
+                return;
+            }
+        }
+    }
+
+    uint32_t pop_batch_leader() noexcept {
+        uint64_t cur = m_free_head.load(std::memory_order_acquire);
+        for (;;) {
+            const uint32_t cur_idx = static_cast<uint32_t>(cur & 0xffffffffULL);
+            if (cur_idx == kEmptySmallIndex) {
+                return kEmptySmallIndex;
+            }
+            const uint32_t next_idx = block_at(cur_idx)->next_leader.load(std::memory_order_relaxed);
+            const uint32_t next_tag = static_cast<uint32_t>(cur >> 32) + 1u;
+            const uint64_t desired = (static_cast<uint64_t>(next_tag) << 32) | next_idx;
+            if (m_free_head.compare_exchange_weak(
+                    cur, desired, std::memory_order_acquire, std::memory_order_acquire)) {
+                return cur_idx;
+            }
+        }
+    }
+
+    SmallBytesBlock* allocate_slab_and_fill(std::span<uint32_t, kTlsCacheCapacity> cache_slots,
+                                            size_t& cache_count) noexcept {
+        const uint32_t slab_idx = m_slab_count.fetch_add(1, std::memory_order_relaxed);
+        if (slab_idx >= kMaxSmallSlabs) {
+            return nullptr;
+        }
+        auto* slab = new (std::nothrow) SmallBytesBlock[kBlocksPerSlab];
+        if (!slab) {
+            return nullptr;
+        }
+        const uint32_t base = slab_idx * kBlocksPerSlab;
+        for (uint32_t i = 0; i < kBlocksPerSlab; ++i) {
+            slab[i].pool_index = base + i;
+        }
+        m_slabs[slab_idx].store(slab, std::memory_order_release);
+
+        std::array<uint32_t, kBatchTransferCount> global_batch{};
+        for (uint32_t i = 0; i < kBatchTransferCount; ++i) {
+            global_batch[i] = base + kBatchTransferCount + i;
+        }
+        push_batch(global_batch);
+
+        for (uint32_t i = 1; i < kBatchTransferCount; ++i) {
+            cache_slots[cache_count++] = base + i;
+        }
+        slab[0].refs.store(1, std::memory_order_relaxed);
+        slab[0].next_in_batch = kEmptySmallIndex;
+        return &slab[0];
+    }
+
+private:
+    std::array<std::atomic<SmallBytesBlock*>, kMaxSmallSlabs> m_slabs{};
+    std::atomic<uint32_t> m_slab_count{0};
+    std::atomic<uint64_t> m_free_head{static_cast<uint64_t>(kEmptySmallIndex)};
+};
+
+struct TlsSmallCache {
+    std::array<uint32_t, kTlsCacheCapacity> slots{};
+    size_t count = 0;
+
+    ~TlsSmallCache() {
+        if (count > 0) {
+            SmallPayloadPool::instance().push_batch(std::span{slots}.first(count));
+            count = 0;
+        }
+    }
+};
+
+thread_local TlsSmallCache g_tls_small_cache{};
+
+void retain_small_block(void* owner) noexcept {
+    static_cast<SmallBytesBlock*>(owner)->refs.fetch_add(1, std::memory_order_relaxed);
+}
+
+void release_small_block(void* owner) noexcept {
+    auto* block = static_cast<SmallBytesBlock*>(owner);
+    if (block->refs.fetch_sub(1, std::memory_order_acq_rel) != 1) {
+        return;
+    }
+    auto& cache = g_tls_small_cache;
+    if (cache.count == kTlsCacheCapacity) {
+        SmallPayloadPool::instance().push_batch(
+            std::span{cache.slots}.subspan(kTlsCacheCapacity - kBatchTransferCount, kBatchTransferCount));
+        cache.count -= kBatchTransferCount;
+    }
+    cache.slots[cache.count++] = block->pool_index;
+}
+
+SmallBytesBlock* acquire_small_block() noexcept {
+    auto& cache = g_tls_small_cache;
+    auto& pool = SmallPayloadPool::instance();
+    if (cache.count == 0) {
+        const uint32_t leader_idx = pool.pop_batch_leader();
+        if (leader_idx == kEmptySmallIndex) {
+            return pool.allocate_slab_and_fill(cache.slots, cache.count);
+        }
+        uint32_t cur = pool.block_at(leader_idx)->next_in_batch;
+        pool.block_at(leader_idx)->next_in_batch = kEmptySmallIndex;
+        while (cur != kEmptySmallIndex && cache.count < kTlsCacheCapacity) {
+            SmallBytesBlock* member = pool.block_at(cur);
+            const uint32_t next = member->next_in_batch;
+            member->next_in_batch = kEmptySmallIndex;
+            cache.slots[cache.count++] = cur;
+            cur = next;
+        }
+        SmallBytesBlock* leader = pool.block_at(leader_idx);
+        leader->refs.store(1, std::memory_order_relaxed);
+        return leader;
+    }
+    const uint32_t idx = cache.slots[--cache.count];
+    SmallBytesBlock* block = pool.block_at(idx);
+    block->refs.store(1, std::memory_order_relaxed);
+    return block;
 }
 
 size_t encode_options(const TcpSegment& segment, std::span<std::byte, 40> out) noexcept {
@@ -133,6 +303,14 @@ TcpPayload TcpPayload::copy(std::span<const std::byte> bytes) {
     if (bytes.empty()) {
         return {};
     }
+    if (bytes.size() <= kSmallPayloadCapacity) {
+        if (SmallBytesBlock* block = acquire_small_block()) {
+            std::memcpy(block->data.data(), bytes.data(), bytes.size());
+            return TcpPayload::adopt(std::span<const std::byte>{block->data.data(), bytes.size()},
+                                     block, &retain_small_block, &release_small_block,
+                                     static_cast<uint32_t>(bytes.size()));
+        }
+    }
     return adopt_owned_bytes(new OwnedBytes{{bytes.begin(), bytes.end()}});
 }
 
@@ -221,7 +399,7 @@ std::expected<size_t, net::ParseError> encode_segment(std::span<std::byte> out, 
         .window = segment.window,
         .options = std::span{options}.first(option_size),
     };
-    const auto mode = (skip_checksum && segment.gso_mss > 0) ? TcpChecksumMode::kHardwareTso
+    const auto mode = (skip_checksum && segment.gso_mss >= 536) ? TcpChecksumMode::kHardwareTso
                     : (skip_checksum ? TcpChecksumMode::kHardwareChecksum : TcpChecksumMode::kSoftware);
     const uint32_t payload_sum = mode == TcpChecksumMode::kSoftware ? net::internet_checksum_sum(bytes) : 0;
     const auto written = write_tcp_header(out.first(prefix), spec, bytes.size(), payload_sum,

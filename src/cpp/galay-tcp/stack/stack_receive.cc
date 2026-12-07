@@ -23,8 +23,10 @@ void TcpStack::negotiate(Control& connection, const TcpSegment& segment) {
     connection.sack = m_config.sack && segment.sack_permitted;
     connection.window_scaling = m_config.window_scale && segment.window_scale.has_value();
     connection.send_scale = connection.window_scaling ? std::min<uint8_t>(*segment.window_scale, 14) : 0;
-    const auto mss = segment.maximum_segment_size.value_or(536);
-    connection.send_mss = std::min<uint16_t>(static_cast<uint16_t>(m_config.mtu - 40), std::max<uint16_t>(mss, 1));
+    constexpr uint16_t kMinMss = 536;
+    const auto mss = segment.maximum_segment_size.value_or(kMinMss);
+    connection.send_mss =
+        std::min<uint16_t>(static_cast<uint16_t>(m_config.mtu - 40), std::max<uint16_t>(mss, kMinMss));
     connection.congestion.reset(connection.send_mss, m_config.congestion);
     connection.send_window = segment.window;
     connection.window_sequence = segment.sequence;
@@ -267,12 +269,13 @@ void TcpStack::input(TcpSegment segment) {
         established(connection);
     }
     const auto id = connection.id;
-    if (!acknowledge(connection, segment)) {
+    if (!acknowledge(connection, segment, simultaneous_open)) {
         if (auto* remaining = find(id)) {
             refresh_timer(*remaining);
         }
         return;
     }
+    connection.persist_probes = 0;
     if (m_in_rx_burst && connection.ack_progressed_in_burst) {
         mark_rx_dirty(connection);
     }
@@ -366,9 +369,8 @@ void TcpStack::receive_data(Control& connection, TcpSegment& segment) {
         }
         const auto next = index < queued.size() ? std::min<int64_t>(limit, queued[index].sequence - base) : limit;
         auto payload = slice(position, next);
-        // 乱序小包（或非自有借用包）一律紧凑拷贝，防止攻击者用小乱序段耗尽网卡 Mempool。
-        if (!payload.owns_bytes() ||
-            (payload.truesize() > payload.size() && payload.size() <= kSmallPacketCopyThreshold)) {
+        // 乱序段一律紧凑拷贝脱离外部零拷贝 mbuf（或借用缓冲），防止丢包/乱序耗尽网卡 RX Mempool 造成死锁。
+        if (!payload.owns_bytes() || payload.truesize() > payload.size()) {
             payload = TcpPayload::copy(payload.bytes());
         }
         connection.ooo_bytes += static_cast<uint32_t>(payload.size());

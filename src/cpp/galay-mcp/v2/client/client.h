@@ -7,16 +7,20 @@
 #define GALAY_MCP_V2_CLIENT_H
 
 #include "../common/protocol.h"
+#include "../common/http_headers.h"
 #include "../../common/mcp_error.h"
 #include "../../../galay-http/client/http_client.h"
 
 #include <atomic>
+#include <cstddef>
 #include <expected>
+#include <functional>
 #include <istream>
 #include <memory>
 #include <ostream>
+#include <string>
 #include <unordered_map>
-#include <functional>
+#include <vector>
 
 namespace galay::mcp::v2 {
 
@@ -24,13 +28,17 @@ struct ClientConfig {
     std::string clientName{"galay-mcp-v2-client"};
     std::string clientVersion{"2.0.0"};
     std::string clientCapabilities{"{}"};
+    std::string authorization;
+    std::string bearerToken;
+    std::string caPath;
+    std::size_t maxStdioLineBytes = 8U * 1024U * 1024U;
+    std::size_t maxSseEventBytes = 8U * 1024U * 1024U;
+    bool verifyPeer = true;
+    bool tcpNoDelay = true;
 };
 
 /**
  * @brief Synchronous, ordered MCP stdio client.
- * @details The input/output streams form one request/response wire. Calls
- *          from different threads are not queued or serialized by blocking;
- *          a concurrent call returns `McpErrorCode::kOverload` immediately.
  */
 class McpStdioClient {
 public:
@@ -60,13 +68,7 @@ private:
 };
 
 /**
- * @brief HTTP client owned by runtime.get_io_scheduler(0).
- * @details Start runtime before construction and keep it alive through all calls.
- *          Submit calls to owner(); foreign schedulers return InvalidParams.
- *          Overlapping requests return Overload. Lifecycle tasks must be created
- *          and awaited on owner(), to completion before any other operation.
- *          listen() owns a separate connection but runs on the same owner.
- *          Destroy only after all calls finish. Tool definitions are owned values.
+ * @brief HTTP/HTTPS client owned by a single IO scheduler.
  */
 class McpHttpClient {
 public:
@@ -76,20 +78,14 @@ public:
     using CloseAwaitable = decltype(std::declval<http::HttpClient&>().close());
 
     McpHttpClient(kernel::Runtime& runtime, std::string url, ClientConfig config = {});
+    McpHttpClient(kernel::Scheduler* owner, std::string url, ClientConfig config = {});
     McpHttpClient(const McpHttpClient&) = delete;
     McpHttpClient& operator=(const McpHttpClient&) = delete;
     McpHttpClient(McpHttpClient&&) = delete;
     McpHttpClient& operator=(McpHttpClient&&) = delete;
     kernel::Scheduler* owner() const noexcept { return m_owner; }
-    /**
-     * @brief Check owner and return the existing transport task without wrapping it.
-     * @return std::expected<ConnectAwaitable, McpError> 等待体，通过 co_await 执行并取得操作结果
-     */
+
     std::expected<ConnectAwaitable, McpError> connect();
-    /**
-     * @brief Check owner and return the existing transport task without wrapping it.
-     * @return std::expected<CloseAwaitable, McpError> 等待体，通过 co_await 执行并取得操作结果
-     */
     std::expected<CloseAwaitable, McpError> close();
 
     kernel::Task<void> discover(std::expected<DiscoverResult, McpError>& result);
@@ -102,32 +98,39 @@ public:
     kernel::Task<void> list_prompts(std::expected<std::vector<Prompt>, McpError>& result);
     kernel::Task<void> get_prompt(std::string name, std::string arguments,
                                  std::expected<std::string, McpError>& result);
-    /**
-     * @brief 打开独立的长生命 SSE 订阅流。
-     * @param filter 客户端显式 opt-in 的通知过滤器。
-     * @param callback 收到每条 JSON 通知时调用，返回 false 表示立即取消。
-     * @param result 成功返回服务器确认后接受的过滤器；服务器主动 complete 或连接取消后任务结束。
-     * @return 执行该操作的协程任务，完成后无结果值
-     */
     kernel::Task<void> listen(SubscriptionFilter filter,
                                SubscriptionCallback callback,
                                std::expected<SubscriptionFilter, McpError>& result);
 
 private:
+    struct CachedToolDefinition {
+        Tool tool;
+        std::vector<HeaderAnnotation> annotations;
+    };
+
     kernel::Task<void> request(std::string method, std::string fields,
                                std::expected<std::string, McpError>& result);
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    ConnectAwaitable connect_https();
+#endif
+    std::string effective_authorization() const;
     RequestMeta meta() const;
     std::int64_t next_id() noexcept;
     bool on_owner() const noexcept;
 
     http::HttpClient m_client;
     std::unique_ptr<http::HttpSession> m_session;
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    std::unique_ptr<http::HttpsClient> m_httpsClient;
+    std::unique_ptr<http::HttpsSession> m_httpsSession;
+#endif
     ClientConfig m_config;
-    using ToolDefinitions = std::unordered_map<std::string, Tool>;
+    using ToolDefinitions = std::unordered_map<std::string, CachedToolDefinition>;
     ToolDefinitions m_toolDefinitions;
     std::string m_url;
     kernel::Scheduler* const m_owner;
     std::int64_t m_nextId{0};
+    bool m_isSecure{false};
     bool m_requestActive{false};
 };
 

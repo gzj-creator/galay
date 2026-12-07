@@ -8,7 +8,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -16,6 +18,86 @@
 
 namespace galay::postgres
 {
+
+class PostgresResultSet;
+
+namespace detail
+{
+
+struct PostgresArenaCell
+{
+    uint32_t block_idx = 0;
+    uint32_t offset = 0;
+    uint32_t length = 0;
+    bool is_null = true;
+};
+
+struct PostgresResultArena
+{
+    std::vector<std::string> blocks;
+    std::vector<PostgresArenaCell> cells;
+    size_t next_block_capacity = 4096;
+
+    void reserve_cells(size_t total_cells)
+    {
+        if (cells.capacity() < total_cells) {
+            cells.reserve(total_cells);
+        }
+    }
+
+    void append_null()
+    {
+        cells.push_back(PostgresArenaCell{0, 0, 0, true});
+    }
+
+    void append_bytes(const char* data, size_t len)
+    {
+        if (len == 0) {
+            cells.push_back(PostgresArenaCell{0, 0, 0, false});
+            return;
+        }
+        if (blocks.empty() || blocks.back().size() + len > blocks.back().capacity()) {
+            const size_t cap = len > next_block_capacity ? len : next_block_capacity;
+            std::string block;
+            block.reserve(cap);
+            blocks.push_back(std::move(block));
+            if (next_block_capacity < (1ULL << 20)) {
+                next_block_capacity <<= 1;
+            }
+        }
+        std::string& cur = blocks.back();
+        const uint32_t block_idx = static_cast<uint32_t>(blocks.size() - 1);
+        const uint32_t offset = static_cast<uint32_t>(cur.size());
+        cur.append(data, len);
+        cells.push_back(PostgresArenaCell{block_idx, offset, static_cast<uint32_t>(len), false});
+    }
+
+    [[nodiscard]] std::string_view cell_view(const PostgresArenaCell& cell) const noexcept
+    {
+        if (cell.is_null || cell.length == 0) {
+            return {};
+        }
+        const std::string& blk = blocks[cell.block_idx];
+        return std::string_view(blk.data() + cell.offset, cell.length);
+    }
+
+    [[nodiscard]] std::unique_ptr<PostgresResultArena> clone() const
+    {
+        auto copy = std::make_unique<PostgresResultArena>();
+        copy->blocks.reserve(blocks.size());
+        for (const auto& blk : blocks) {
+            std::string dup;
+            dup.reserve(blk.size());
+            dup.assign(blk.data(), blk.size());
+            copy->blocks.push_back(std::move(dup));
+        }
+        copy->cells = cells;
+        copy->next_block_capacity = next_block_capacity;
+        return copy;
+    }
+};
+
+} // namespace detail
 
 enum class PostgresOid : uint32_t
 {
@@ -81,26 +163,45 @@ class PostgresRow
 public:
     PostgresRow() = default;
     explicit PostgresRow(std::vector<std::optional<std::string>> values);
-    PostgresRow(PostgresRow&&) noexcept = default;
-    PostgresRow& operator=(PostgresRow&&) noexcept = default;
+    PostgresRow(PostgresRow&& other) noexcept;
+    PostgresRow& operator=(PostgresRow&& other) noexcept;
 
     [[nodiscard]] PostgresRow clone() const;
-    [[nodiscard]] size_t size() const noexcept { return m_values.size(); }
-    [[nodiscard]] bool empty() const noexcept { return m_values.empty(); }
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return m_arena != nullptr ? static_cast<size_t>(m_col_count) : m_values.size();
+    }
+    [[nodiscard]] bool empty() const noexcept { return size() == 0; }
     [[nodiscard]] const std::optional<std::string>& operator[](size_t index) const noexcept;
     [[nodiscard]] bool is_null(size_t index) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> get_string_view(size_t index) const noexcept;
     [[nodiscard]] std::string get_string(size_t index,
-                                        const std::string& default_value = "") const;
+                                         const std::string& default_value = "") const;
     [[nodiscard]] int64_t get_int64(size_t index, int64_t default_value = 0) const noexcept;
     [[nodiscard]] uint64_t get_uint64(size_t index, uint64_t default_value = 0) const noexcept;
     [[nodiscard]] double get_double(size_t index, double default_value = 0.0) const noexcept;
-    [[nodiscard]] const std::vector<std::optional<std::string>>& values() const noexcept
-    {
-        return m_values;
-    }
+    [[nodiscard]] const std::vector<std::optional<std::string>>& values() const noexcept;
 
 private:
-    std::vector<std::optional<std::string>> m_values;
+    friend class PostgresResultSet;
+
+    PostgresRow(const detail::PostgresResultArena* arena,
+                uint32_t cell_offset,
+                uint32_t col_count) noexcept
+        : m_arena(arena)
+        , m_cell_offset(cell_offset)
+        , m_col_count(col_count)
+        , m_values_materialized(false)
+    {
+    }
+
+    void ensure_materialized() const noexcept;
+
+    const detail::PostgresResultArena* m_arena = nullptr;
+    uint32_t m_cell_offset = 0;
+    uint32_t m_col_count = 0;
+    mutable bool m_values_materialized = true;
+    mutable std::vector<std::optional<std::string>> m_values;
 
     PostgresRow(const PostgresRow&) = delete;
     PostgresRow& operator=(const PostgresRow&) = delete;
@@ -115,12 +216,18 @@ public:
 
     [[nodiscard]] PostgresResultSet clone() const;
     void add_field(PostgresField field);
-    void reserve_fields(size_t count) { m_fields.reserve(count); }
-    [[nodiscard]] size_t field_count() const noexcept { return m_fields.size(); }
+    void set_shared_fields(std::shared_ptr<const std::vector<PostgresField>> shared_fields) noexcept;
+    void clear_for_next_result() noexcept;
+    void reserve_fields(size_t count);
+    [[nodiscard]] size_t field_count() const noexcept { return fields().size(); }
     [[nodiscard]] const PostgresField& field(size_t index) const noexcept;
-    [[nodiscard]] const std::vector<PostgresField>& fields() const noexcept { return m_fields; }
+    [[nodiscard]] const std::vector<PostgresField>& fields() const noexcept
+    {
+        return m_shared_fields != nullptr ? *m_shared_fields : m_fields;
+    }
+
     void add_row(PostgresRow row);
-    void reserve_rows(size_t count) { m_rows.reserve(count); }
+    void reserve_rows(size_t count);
     [[nodiscard]] size_t row_count() const noexcept { return m_rows.size(); }
     [[nodiscard]] const PostgresRow& row(size_t index) const noexcept;
     [[nodiscard]] const std::vector<PostgresRow>& rows() const noexcept { return m_rows; }
@@ -130,9 +237,16 @@ public:
     void set_affected_rows(uint64_t count) noexcept { m_affected_rows = count; }
     [[nodiscard]] const std::string& command_tag() const noexcept { return m_command_tag; }
     [[nodiscard]] uint64_t affected_rows() const noexcept { return m_affected_rows; }
-    [[nodiscard]] bool has_result_set() const noexcept { return !m_fields.empty(); }
+    [[nodiscard]] bool has_result_set() const noexcept { return !fields().empty(); }
+
+    detail::PostgresResultArena& ensure_arena();
+    void commit_arena_row(uint32_t cell_offset, uint32_t col_count);
 
 private:
+    void materialize_owned_fields();
+
+    std::unique_ptr<detail::PostgresResultArena> m_arena;
+    std::shared_ptr<const std::vector<PostgresField>> m_shared_fields;
     std::vector<PostgresField> m_fields;
     std::vector<PostgresRow> m_rows;
     std::string m_command_tag;

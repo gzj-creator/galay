@@ -2,100 +2,82 @@
 
 namespace galay::mcp {
 
-std::string Content::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
+namespace {
+
+template <typename T>
+std::expected<std::string, McpError> serialize_checked(const T& object)
+{
+    auto value = json::serialize(object);
+    if (!value) {
+        return std::unexpected(McpError::invalid_message(value.error()));
+    }
     return std::move(*value);
 }
 
-std::string Tool::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+} // namespace
+
+std::expected<std::string, McpError> Content::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string Resource::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> Tool::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string PromptArgument::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> Resource::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string Prompt::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> PromptArgument::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string ClientInfo::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> Prompt::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string ServerInfo::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> ClientInfo::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string ServerCapabilities::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> ServerInfo::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string InitializeParams::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> ServerCapabilities::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string InitializeResult::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> InitializeParams::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string ToolCallParams::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> InitializeResult::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string ToolCallResult::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> ToolCallParams::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string JsonRpcRequest::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> ToolCallResult::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string JsonRpcResponse::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> JsonRpcRequest::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string JsonRpcNotification::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> JsonRpcResponse::encode() const {
+    return serialize_checked(*this);
 }
 
-std::string JsonRpcError::encode() const {
-    auto value = json::serialize(*this);
-    if (!value) return {};
-    return std::move(*value);
+std::expected<std::string, McpError> JsonRpcNotification::encode() const {
+    return serialize_checked(*this);
+}
+
+std::expected<std::string, McpError> JsonRpcError::encode() const {
+    return serialize_checked(*this);
 }
 
 std::expected<Content, McpError> Content::decode(const json::Json& element) {
@@ -171,8 +153,20 @@ std::expected<ToolCallResult, McpError> ToolCallResult::decode(const json::Json&
 }
 
 std::expected<JsonRpcResponse, McpError> JsonRpcResponse::decode(const json::Json& element) {
+    if (!element.is_object() || !element.contains("id")) {
+        return std::unexpected(McpError::invalid_message("response must be an object containing id"));
+    }
     auto value = json::decode<JsonRpcResponse>(element);
     if (!value) return std::unexpected(McpError::invalid_message(value.error()));
+    if (value->jsonrpc != JSONRPC_VERSION) {
+        return std::unexpected(McpError::invalid_message("invalid jsonrpc version"));
+    }
+    if (value->result.has_value() == value->error.has_value()) {
+        return std::unexpected(McpError::invalid_message("response must contain exactly one of result or error"));
+    }
+    if (value->result.has_value() && !value->id.has_value()) {
+        return std::unexpected(McpError::invalid_message("result response must contain non-null id"));
+    }
     return std::move(*value);
 }
 

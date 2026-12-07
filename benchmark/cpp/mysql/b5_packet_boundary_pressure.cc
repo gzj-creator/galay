@@ -36,10 +36,12 @@ int main(int argc, char** argv)
     }
 
     const size_t iterations = parse_iterations(argc, argv);
+    constexpr size_t kBoundaryLimit = 65536;
     const std::string valid_sql = "SELECT 1";
-    const std::string oversized_sql(MYSQL_MAX_PACKET_SIZE, 'x');
+    const std::string oversized_sql(kBoundaryLimit, 'x');
 
     MysqlEncoder encoder;
+    encoder.set_max_packet_size(kBoundaryLimit);
     size_t valid_packets = 0;
     size_t rejected_packets = 0;
     size_t builder_invalid_slots = 0;
@@ -57,6 +59,7 @@ int main(int argc, char** argv)
         }
 
         MysqlCommandBuilder builder;
+        builder.set_max_packet_size(kBoundaryLimit);
         builder.append_query(oversized_sql);
         const auto views = builder.commands();
         if (builder.size() == 1 && builder.encoded().empty() &&

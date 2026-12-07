@@ -157,8 +157,8 @@ int main() {
         std::cerr << "[T42] legacy stream handler must be bypassed when active handler exists\n";
         return 1;
     }
-    if (g_active_deliveries.load(std::memory_order_acquire) != 1) {
-        std::cerr << "[T42] expected exactly one active stream delivery, got "
+    if (g_active_deliveries.load(std::memory_order_acquire) != 2) {
+        std::cerr << "[T42] expected 2 active stream deliveries (1 upgrade + 1 post), got "
                   << g_active_deliveries.load(std::memory_order_acquire) << "\n";
         return 1;
     }

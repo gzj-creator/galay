@@ -95,6 +95,11 @@ public:
     /// @return 读取窗口准备成功时返回 true，否则返回 false
     bool prepare_read_window()
     {
+        if (m_direct_ptr != nullptr && m_direct_remaining > 0) {
+            m_read_iovecs[0] = iovec{m_direct_ptr, m_direct_remaining};
+            m_read_iov_count = 1;
+            return true;
+        }
         if (!prepare_ring_buffer_read_window(*m_ring_buffer, m_read_iovecs, m_read_iov_count)) {
             m_error.emplace(RpcErrorCode::kInternalError, "No writable ring buffer space");
             return false;
@@ -129,6 +134,15 @@ public:
     /// @return 无返回值
     void on_bytes_received(size_t bytes_read)
     {
+        if (m_direct_ptr != nullptr && m_direct_remaining > 0) {
+            const size_t step = bytes_read < m_direct_remaining ? bytes_read : m_direct_remaining;
+            m_direct_ptr += step;
+            m_direct_remaining -= step;
+            if (m_direct_remaining == 0) {
+                m_direct_ptr = nullptr;
+            }
+            return;
+        }
         m_ring_buffer->produce(bytes_read);
     }
 
@@ -147,6 +161,16 @@ protected:
     /// @return RingBufferType& 引用
     RingBufferType& ring_buffer() { return *m_ring_buffer; }
 
+    /// @brief 设置超大帧直接读取目标缓冲区（绕过 RingBuffer 容量上限）
+    void set_direct_read_target(char* ptr, size_t len) noexcept
+    {
+        m_direct_ptr = len > 0 ? ptr : nullptr;
+        m_direct_remaining = len;
+    }
+
+    /// @brief 查询剩余待直接读取字节数
+    size_t direct_read_remaining() const noexcept { return m_direct_remaining; }
+
     /// @brief 设置读取错误
     /// @param error 错误信息
     /// @return 无返回值
@@ -159,6 +183,8 @@ private:
     RingBufferType* m_ring_buffer = nullptr;      ///< 环形缓冲区指针
     std::array<struct iovec, 2> m_read_iovecs{}; ///< 读取iovec数组
     size_t m_read_iov_count = 0;                  ///< 读取iovec数量
+    char* m_direct_ptr = nullptr;                 ///< 超大帧直接读取缓冲区指针
+    size_t m_direct_remaining = 0;                ///< 超大帧剩余待读字节数
     std::optional<RpcError> m_error;              ///< 可选的错误信息
 };
 

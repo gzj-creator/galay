@@ -2,10 +2,12 @@
  * @file lru_cache.hpp
  * @brief 通用 LRU 缓存
  * @author galay-utils
- * @version 1.0.0
+ * @version 2.0.0
  *
  * @details 提供非线程安全的泛型 LRU 缓存，支持容量惰性淘汰、TTL 惰性淘汰、
  *          自定义哈希/比较器、测试时钟和淘汰回调。
+ *          所有 const 方法均为纯只读操作（无 mutable 字段数据竞争），
+ *          Slot 缓存哈希值消除重哈希开销，且在触发淘汰回调前先完成槽位摘除与释放。
  */
 
 #ifndef GALAY_UTILS_CACHE_LRU_CACHE_HPP
@@ -29,14 +31,6 @@ namespace galay::utils {
 
 /**
  * @brief 非线程安全的泛型 LRU 缓存
- * @details
- * - 使用最近访问顺序淘汰数据，最新访问的元素位于缓存头部。
- * - 容量淘汰和时间淘汰都是惰性的，只在调用缓存 API 时执行。
- * - 不创建后台线程，不使用定时器，不在内部使用 mutex。
- *
- * @warning 本类不提供线程安全保证。多线程或跨协程并发访问同一个实例时，
- *          调用方必须在外部同步；本类不会隐藏任何可能阻塞协程的锁。
- *
  * @tparam Key 键类型
  * @tparam Value 值类型
  * @tparam Hash 键哈希函数
@@ -52,68 +46,42 @@ template<typename Key,
          bool EnableStats = false>
 class LruCache {
 public:
-    using key_type = Key; ///< 键类型
-    using mapped_type = Value; ///< 值类型
-    using size_type = std::size_t; ///< 容量和数量类型
-    using clock_type = Clock; ///< 时钟类型
-    using duration = typename Clock::duration; ///< TTL 时长类型
-    using time_point = typename Clock::time_point; ///< 过期时间点类型
+    using key_type = Key;
+    using mapped_type = Value;
+    using size_type = std::size_t;
+    using clock_type = Clock;
+    using duration = typename Clock::duration;
+    using time_point = typename Clock::time_point;
 
-    /**
-     * @brief 淘汰原因
-     */
     enum class EvictReason {
-        Capacity, ///< 因容量限制被淘汰
-        Expired, ///< 因 TTL 到期被淘汰
-        Removed, ///< 因 remove() 被移除
-        Cleared ///< 因 clear() 被清空
+        Capacity,
+        Expired,
+        Removed,
+        Cleared
     };
 
-    /**
-     * @brief TTL 过期刷新策略
-     */
     enum class ExpirationPolicy {
-        ExpireAfterWrite, ///< 写入后按固定过期时间淘汰
-        ExpireAfterAccess ///< 每次 get() 命中后刷新过期时间
+        ExpireAfterWrite,
+        ExpireAfterAccess
     };
 
-    /**
-     * @brief 缓存运行统计
-     * @details 统计项按条目事件计数；clear() 会按被清除条目数累计 clears。
-     *          只有 EnableStats=true 时才会收集；默认关闭时 stats() 始终返回零值快照。
-     */
     struct Stats {
-        std::uint64_t hits = 0; ///< 成功命中的读取次数
-        std::uint64_t misses = 0; ///< 未命中的读取次数
-        std::uint64_t inserts = 0; ///< 新插入条目次数
-        std::uint64_t updates = 0; ///< 更新已有条目次数
-        std::uint64_t capacityEvictions = 0; ///< 容量淘汰条目数
-        std::uint64_t expiredEvictions = 0; ///< TTL 过期淘汰条目数
-        std::uint64_t removes = 0; ///< remove() 移除条目数
-        std::uint64_t clears = 0; ///< clear() 清除条目数
+        std::uint64_t hits = 0;
+        std::uint64_t misses = 0;
+        std::uint64_t inserts = 0;
+        std::uint64_t updates = 0;
+        std::uint64_t capacityEvictions = 0;
+        std::uint64_t expiredEvictions = 0;
+        std::uint64_t removes = 0;
+        std::uint64_t clears = 0;
     };
 
-    /**
-     * @brief 淘汰回调类型
-     * @details 参数依次为被淘汰的 key、value 和淘汰原因。回调中不要重入操作同一个缓存实例。
-     */
     using EvictCallback = std::function<void(const Key&, const Value&, EvictReason)>;
 
-    /**
-     * @brief 判断当前缓存类型是否启用统计收集
-     * @return EnableStats 模板参数值
-     */
     static constexpr bool stats_enabled() noexcept {
         return EnableStats;
     }
 
-    /**
-     * @brief 构造 LRU 缓存
-     * @param capacity 最大容量，0 表示不保存任何元素
-     * @param defaultTtl 默认 TTL；为 std::nullopt 时元素默认不过期
-     * @param on_evict 可选淘汰回调
-     * @param expirationPolicy 过期策略
-     */
     explicit LruCache(size_type capacity = 0,
                       std::optional<duration> defaultTtl = std::nullopt,
                       EvictCallback on_evict = nullptr,
@@ -123,13 +91,6 @@ public:
         , m_on_evict(std::move(on_evict))
         , m_expirationPolicy(expirationPolicy) {}
 
-    /**
-     * @brief 构造带默认 TTL 的 LRU 缓存
-     * @param capacity 最大容量，0 表示不保存任何元素
-     * @param defaultTtl 默认 TTL，支持任意可转换到 Clock::duration 的 chrono duration
-     * @param on_evict 可选淘汰回调
-     * @param expirationPolicy 过期策略
-     */
     template<typename Rep, typename Period>
     LruCache(size_type capacity,
              std::chrono::duration<Rep, Period> defaultTtl,
@@ -145,100 +106,58 @@ public:
     LruCache(LruCache&&) = delete;
     LruCache& operator=(LruCache&&) = delete;
 
-    /**
-     * @brief 写入或更新缓存值，使用默认 TTL
-     * @param key 缓存键
-     * @param value 缓存值
-     * @return 写入后元素仍保存在缓存中返回 true，否则返回 false
-     */
     template<typename K, typename V>
     bool put(K&& key, V&& value) {
-        return put_with_expiration(std::forward<K>(key), std::forward<V>(value), expiration_from_ttl(m_defaultTtl));
+        LazyNow now_ctx;
+        const Expiration exp = expiration_from_ttl(m_defaultTtl, now_ctx);
+        return put_with_expiration(std::forward<K>(key), std::forward<V>(value), exp, now_ctx);
     }
 
-    /**
-     * @brief 写入或更新缓存值，并指定本次写入的 TTL
-     * @param key 缓存键
-     * @param value 缓存值
-     * @param ttl 本条记录的 TTL
-     * @return 写入后元素仍保存在缓存中返回 true，否则返回 false
-     */
     template<typename K, typename V>
     bool put_for(K&& key, V&& value, duration ttl) {
-        return put_with_expiration(std::forward<K>(key), std::forward<V>(value), expiration_from_ttl(ttl));
+        LazyNow now_ctx;
+        const Expiration exp = expiration_from_ttl(ttl, now_ctx);
+        return put_with_expiration(std::forward<K>(key), std::forward<V>(value), exp, now_ctx);
     }
 
-    /**
-     * @brief 写入或更新缓存值，并指定绝对过期时间
-     * @param key 缓存键
-     * @param value 缓存值
-     * @param expiresAt 过期时间点
-     * @return 写入后元素仍保存在缓存中返回 true，否则返回 false
-     */
     template<typename K, typename V>
     bool put_until(K&& key, V&& value, time_point expiresAt) {
-        return put_with_expiration(std::forward<K>(key), std::forward<V>(value), Expiration{expiresAt, std::nullopt});
+        LazyNow now_ctx;
+        return put_with_expiration(std::forward<K>(key), std::forward<V>(value),
+                                   Expiration{expiresAt, std::nullopt}, now_ctx);
     }
 
-    /**
-     * @brief 原地构造或替换缓存值，使用默认 TTL
-     * @param key 缓存键
-     * @param args 构造 Value 的参数
-     * @return 写入后元素仍保存在缓存中返回 true，否则返回 false
-     */
     template<typename K, typename... Args>
     bool emplace(K&& key, Args&&... args) {
-        return emplace_with_expiration(std::forward<K>(key), expiration_from_ttl(m_defaultTtl),
-                                     std::forward<Args>(args)...);
+        LazyNow now_ctx;
+        const Expiration exp = expiration_from_ttl(m_defaultTtl, now_ctx);
+        return emplace_with_expiration(std::forward<K>(key), exp, now_ctx,
+                                       std::forward<Args>(args)...);
     }
 
-    /**
-     * @brief 原地构造或替换缓存值，并指定本次写入的 TTL
-     * @param key 缓存键
-     * @param ttl 本条记录的 TTL
-     * @param args 构造 Value 的参数
-     * @return 写入后元素仍保存在缓存中返回 true，否则返回 false
-     */
     template<typename K, typename... Args>
     bool emplace_for(K&& key, duration ttl, Args&&... args) {
-        return emplace_with_expiration(std::forward<K>(key), expiration_from_ttl(ttl),
-                                     std::forward<Args>(args)...);
+        LazyNow now_ctx;
+        const Expiration exp = expiration_from_ttl(ttl, now_ctx);
+        return emplace_with_expiration(std::forward<K>(key), exp, now_ctx,
+                                       std::forward<Args>(args)...);
     }
 
-    /**
-     * @brief 预留内部哈希表容量
-     * @param count 预期条目数量
-     * @return 无返回值
-     * @note 只影响哈希表分配策略，不改变缓存容量上限。
-     */
     void reserve(size_type count) {
         ensure_bucket_capacity_for(count);
     }
 
-    /**
-     * @brief 设置内部哈希表最大负载因子
-     * @param factor 最大负载因子
-     * @return 无返回值
-     */
     void max_load_factor(float factor) {
         if (factor > 0.1f && factor <= 0.95f) {
             m_max_load_factor = factor;
         }
     }
 
-    /**
-     * @brief 获取内部哈希表最大负载因子
-     * @return 最大负载因子
-     */
-    float max_load_factor() const {
+    float max_load_factor() const noexcept {
         return m_max_load_factor;
     }
 
-    /**
-     * @brief 获取缓存统计快照
-     * @return 当前统计值副本；未启用统计时返回零值快照
-     */
-    Stats stats() const {
+    Stats stats() const noexcept {
         if constexpr (EnableStats) {
             return m_stats;
         } else {
@@ -246,32 +165,26 @@ public:
         }
     }
 
-    /**
-     * @brief 重置缓存统计；未启用统计时为空操作
-     * @return 无返回值
-     */
-    void reset_stats() {
+    void reset_stats() noexcept {
         if constexpr (EnableStats) {
             m_stats = Stats{};
         }
     }
 
     /**
-     * @brief 惰性清理已过期条目
-     * @return 本次实际清理的条目数
+     * @brief 惰性清理已过期条目（会修改内部状态并触发 Expired 回调）
      */
-    size_type purge_expired() const {
-        return purge_expired_impl();
+    size_type purge_expired() {
+        LazyNow now_ctx;
+        return purge_expired_impl(now_ctx);
     }
 
     /**
      * @brief 获取缓存值并刷新其 LRU 顺序
-     * @param key 缓存键
-     * @return 命中返回值指针，未命中或已过期返回 nullptr
-     * @note 返回指针在该元素被移除、被替换或缓存被清空前有效。
      */
     Value* get(const Key& key) {
-        purge_expired();
+        LazyNow now_ctx;
+        purge_expired_impl(now_ctx);
 
         const size_type bucket = find_bucket(key);
         if (bucket == kNil) {
@@ -280,95 +193,87 @@ public:
         }
 
         const size_type slot_idx = m_buckets[bucket].slot_idx;
-        record_hit();
-        touch_slot(slot_idx);
-        refresh_expiration_after_access(slot_idx);
-        return std::addressof(slot_at(slot_idx).payload->value);
-    }
-
-    /**
-     * @brief 获取缓存值并刷新其 LRU 顺序
-     * @param key 缓存键
-     * @return 命中返回只读值指针，未命中或已过期返回 nullptr
-     * @note const 版本仍会更新缓存的内部访问顺序，这是缓存的逻辑 const 行为。
-     */
-    const Value* get(const Key& key) const {
-        purge_expired();
-
-        const size_type bucket = find_bucket(key);
-        if (bucket == kNil) {
+        Slot& slot = slot_at(slot_idx);
+        if (slot.payload->expiresAt.has_value() && *slot.payload->expiresAt <= now_ctx.get()) {
+            erase_at_bucket(bucket, EvictReason::Expired);
             record_miss();
             return nullptr;
         }
 
-        const size_type slot_idx = m_buckets[bucket].slot_idx;
         record_hit();
         touch_slot(slot_idx);
-        refresh_expiration_after_access(slot_idx);
+        refresh_expiration_after_access(slot_idx, now_ctx);
         return std::addressof(slot_at(slot_idx).payload->value);
     }
 
     /**
-     * @brief 查看缓存值但不刷新 LRU 顺序
-     * @param key 缓存键
-     * @return 命中返回值指针，未命中或已过期返回 nullptr
+     * @brief 查看缓存值但不刷新 LRU 顺序（可变重载：可执行惰性清理与统计）
      */
     Value* peek(const Key& key) {
-        purge_expired();
+        LazyNow now_ctx;
+        purge_expired_impl(now_ctx);
 
         const size_type bucket = find_bucket(key);
         if (bucket == kNil) {
             record_miss();
             return nullptr;
         }
+        const size_type slot_idx = m_buckets[bucket].slot_idx;
+        Slot& slot = slot_at(slot_idx);
+        if (slot.payload->expiresAt.has_value() && *slot.payload->expiresAt <= now_ctx.get()) {
+            erase_at_bucket(bucket, EvictReason::Expired);
+            record_miss();
+            return nullptr;
+        }
         record_hit();
-        return std::addressof(slot_at(m_buckets[bucket].slot_idx).payload->value);
+        return std::addressof(slot.payload->value);
     }
 
     /**
-     * @brief 查看缓存值但不刷新 LRU 顺序
-     * @param key 缓存键
-     * @return 命中返回只读值指针，未命中或已过期返回 nullptr
+     * @brief 查看缓存值但不刷新 LRU 顺序（纯只读 const 重载，不修改任何内部状态）
      */
     const Value* peek(const Key& key) const {
-        purge_expired();
-
         const size_type bucket = find_bucket(key);
         if (bucket == kNil) {
-            record_miss();
             return nullptr;
         }
-        record_hit();
-        return std::addressof(slot_at(m_buckets[bucket].slot_idx).payload->value);
+        const Slot& slot = slot_at(m_buckets[bucket].slot_idx);
+        if (slot.payload->expiresAt.has_value() && *slot.payload->expiresAt <= Clock::now()) {
+            return nullptr;
+        }
+        return std::addressof(slot.payload->value);
     }
 
     /**
-     * @brief 判断键是否存在
-     * @param key 缓存键
-     * @return 存在且未过期返回 true，否则返回 false
-     * @note 该操作会惰性清理过期元素，但不会刷新 LRU 顺序。
+     * @brief 判断键是否存在且未过期（纯只读 const 操作，不修改任何内部状态）
      */
     bool contains(const Key& key) const {
-        purge_expired();
-        const bool found = find_bucket(key) != kNil;
-        if (found) {
-            record_hit();
-        } else {
-            record_miss();
+        const size_type bucket = find_bucket(key);
+        if (bucket == kNil) {
+            return false;
         }
-        return found;
+        const Slot& slot = slot_at(m_buckets[bucket].slot_idx);
+        if (slot.payload->expiresAt.has_value() && *slot.payload->expiresAt <= Clock::now()) {
+            return false;
+        }
+        return true;
     }
 
     /**
      * @brief 移除指定键
-     * @param key 缓存键
-     * @return 成功移除返回 true，键不存在或已过期返回 false
      */
     bool remove(const Key& key) {
-        purge_expired();
+        LazyNow now_ctx;
+        purge_expired_impl(now_ctx);
 
         const size_type bucket = find_bucket(key);
         if (bucket == kNil) {
+            return false;
+        }
+
+        const Slot& slot = slot_at(m_buckets[bucket].slot_idx);
+        if (slot.payload->expiresAt.has_value() && *slot.payload->expiresAt <= now_ctx.get()) {
+            erase_at_bucket(bucket, EvictReason::Expired);
             return false;
         }
 
@@ -377,93 +282,95 @@ public:
     }
 
     /**
-     * @brief 清空缓存
-     * @return 无返回值
-     * @details 会对当前仍存在的元素触发 Cleared 淘汰回调。
+     * @brief 清空缓存（先完整解除所有槽位与索引，再触发 Cleared 回调）
      */
     void clear() {
-        if (!m_on_evict) {
-            if constexpr (EnableStats) {
-                m_stats.clears += m_size;
-            }
-            size_type cur = m_head;
-            while (cur != kNil) {
-                Slot& slot = slot_at(cur);
-                const size_type next = slot.next;
-                slot.payload.reset();
-                slot.prev = kNil;
-                slot.next = m_free_head;
-                m_free_head = cur;
-                cur = next;
-            }
-            m_head = kNil;
-            m_tail = kNil;
-            m_size = 0;
-            std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
-            m_expirations = {};
-            return;
+        std::vector<Payload> evicted;
+        if (m_on_evict && m_size > 0) {
+            evicted.reserve(m_size);
         }
 
-        while (m_tail != kNil) {
-            erase_slot(m_tail, EvictReason::Cleared);
+        if constexpr (EnableStats) {
+            m_stats.clears += m_size;
         }
 
+        size_type cur = m_tail;
+        while (cur != kNil) {
+            Slot& slot = slot_at(cur);
+            const size_type prev = slot.prev;
+            if (m_on_evict && slot.payload.has_value()) {
+                evicted.push_back(std::move(*slot.payload));
+            }
+            slot.payload.reset();
+            slot.hash = 0;
+            slot.prev = kNil;
+            slot.next = m_free_head;
+            m_free_head = cur;
+            cur = prev;
+        }
+
+        m_head = kNil;
+        m_tail = kNil;
+        m_size = 0;
+        std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
         m_expirations = {};
+
+        if (m_on_evict) {
+            for (const auto& item : evicted) {
+                m_on_evict(item.key, item.value, EvictReason::Cleared);
+            }
+        }
     }
 
     /**
-     * @brief 获取当前缓存元素数量
-     * @return 当前未过期元素数量
-     * @note 该操作会惰性清理过期元素。
+     * @brief 获取当前缓存元素数量（可变重载：会惰性清理过期元素）
      */
-    size_type size() const {
+    size_type size() {
         purge_expired();
         return m_size;
     }
 
     /**
-     * @brief 判断缓存是否为空
-     * @return 为空返回 true
-     * @note 该操作会惰性清理过期元素。
+     * @brief 获取当前未过期元素数量（纯只读 const 重载）
      */
+    size_type size() const {
+        if (m_expirations.empty() || m_size == 0) {
+            return m_size;
+        }
+        const time_point now = Clock::now();
+        size_type alive = 0;
+        for (size_type cur = m_head; cur != kNil; cur = slot_at(cur).next) {
+            const Slot& slot = slot_at(cur);
+            if (!slot.payload->expiresAt.has_value() || *slot.payload->expiresAt > now) {
+                ++alive;
+            }
+        }
+        return alive;
+    }
+
+    bool empty() {
+        return size() == 0;
+    }
+
     bool empty() const {
         return size() == 0;
     }
 
-    /**
-     * @brief 获取最大容量
-     * @return 最大容量
-     */
-    size_type capacity() const {
+    size_type capacity() const noexcept {
         return m_capacity;
     }
 
-    /**
-     * @brief 设置最大容量
-     * @param capacity 新容量，0 表示不保存任何元素
-     * @return 无返回值
-     * @details 设置后会在本次 API 调用中惰性清理过期元素并执行容量淘汰。
-     */
     void set_capacity(size_type capacity) {
         m_capacity = capacity;
-        purge_expired();
+        LazyNow now_ctx;
+        purge_expired_impl(now_ctx);
         enforce_capacity();
     }
 
-    /**
-     * @brief 获取默认 TTL
-     * @return 默认 TTL；std::nullopt 表示默认不过期
-     */
-    std::optional<duration> default_ttl() const {
+    std::optional<duration> default_ttl() const noexcept {
         return m_defaultTtl;
     }
 
-    /**
-     * @brief 设置默认 TTL
-     * @param ttl 默认 TTL；std::nullopt 表示默认不过期
-     * @return 无返回值
-     * @note 只影响后续写入，不改变已有元素的过期时间。
-     */
     void set_default_ttl(std::optional<duration> ttl) {
         m_defaultTtl = ttl;
     }
@@ -474,6 +381,17 @@ private:
     static constexpr size_type kChunkSize = size_type{1} << kChunkShift;
     static constexpr size_type kChunkMask = kChunkSize - 1;
 
+    struct LazyNow {
+        std::optional<time_point> cached;
+
+        time_point get() {
+            if (!cached.has_value()) {
+                cached = Clock::now();
+            }
+            return *cached;
+        }
+    };
+
     struct Payload {
         Key key;
         Value value;
@@ -483,6 +401,7 @@ private:
 
     struct Slot {
         std::optional<Payload> payload;
+        size_type hash = 0;
         size_type prev = kNil;
         size_type next = kNil;
         std::uint64_t version = 0;
@@ -510,7 +429,11 @@ private:
         }
     };
 
-    Slot& slot_at(size_type idx) const noexcept {
+    Slot& slot_at(size_type idx) noexcept {
+        return m_chunks[idx >> kChunkShift][idx & kChunkMask];
+    }
+
+    const Slot& slot_at(size_type idx) const noexcept {
         return m_chunks[idx >> kChunkShift][idx & kChunkMask];
     }
 
@@ -549,22 +472,22 @@ private:
         return now + ttl;
     }
 
-    Expiration expiration_from_ttl(std::optional<duration> ttl) const {
+    static Expiration expiration_from_ttl(std::optional<duration> ttl, LazyNow& now_ctx) {
         if (!ttl.has_value()) {
             return Expiration{std::nullopt, std::nullopt};
         }
-        return Expiration{add_ttl_saturating(Clock::now(), *ttl), ttl};
+        return Expiration{add_ttl_saturating(now_ctx.get(), *ttl), ttl};
     }
 
-    Expiration expiration_from_ttl(duration ttl) const {
-        return Expiration{add_ttl_saturating(Clock::now(), ttl), ttl};
+    static Expiration expiration_from_ttl(duration ttl, LazyNow& now_ctx) {
+        return Expiration{add_ttl_saturating(now_ctx.get(), ttl), ttl};
     }
 
-    bool is_expired(const std::optional<time_point>& expiresAt) const {
-        return expiresAt.has_value() && *expiresAt <= Clock::now();
+    static bool is_expired(const std::optional<time_point>& expiresAt, LazyNow& now_ctx) {
+        return expiresAt.has_value() && *expiresAt <= now_ctx.get();
     }
 
-    size_type allocate_slot() const {
+    size_type allocate_slot() {
         if (m_free_head != kNil) {
             const size_type idx = m_free_head;
             Slot& slot = slot_at(idx);
@@ -579,15 +502,16 @@ private:
         return m_allocated_slots++;
     }
 
-    void release_slot(size_type idx) const noexcept {
+    void release_slot(size_type idx) noexcept {
         Slot& slot = slot_at(idx);
         slot.payload.reset();
+        slot.hash = 0;
         slot.prev = kNil;
         slot.next = m_free_head;
         m_free_head = idx;
     }
 
-    void link_front(size_type idx) const noexcept {
+    void link_front(size_type idx) noexcept {
         Slot& slot = slot_at(idx);
         slot.prev = kNil;
         slot.next = m_head;
@@ -599,7 +523,7 @@ private:
         m_head = idx;
     }
 
-    void unlink_slot(size_type idx) const noexcept {
+    void unlink_slot(size_type idx) noexcept {
         Slot& slot = slot_at(idx);
         if (slot.prev != kNil) {
             slot_at(slot.prev).next = slot.next;
@@ -615,7 +539,7 @@ private:
         slot.next = kNil;
     }
 
-    void touch_slot(size_type idx) const noexcept {
+    void touch_slot(size_type idx) noexcept {
         if (idx == m_head) {
             return;
         }
@@ -623,7 +547,7 @@ private:
         link_front(idx);
     }
 
-    void ensure_bucket_capacity_for(size_type desired_entries) const {
+    void ensure_bucket_capacity_for(size_type desired_entries) {
         if (desired_entries == 0) {
             return;
         }
@@ -635,7 +559,7 @@ private:
         }
     }
 
-    void maybe_rehash_before_insert() const {
+    void maybe_rehash_before_insert() {
         if (m_buckets.empty()) {
             rehash_buckets(std::bit_ceil(std::max<size_type>(16, std::min<size_type>(m_capacity, 64) * 2)));
             return;
@@ -650,7 +574,7 @@ private:
         }
     }
 
-    void rehash_buckets(size_type new_cap) const {
+    void rehash_buckets(size_type new_cap) {
         if (m_buckets.size() == new_cap) {
             std::fill(m_buckets.begin(), m_buckets.end(), IndexBucket{});
         } else {
@@ -659,7 +583,7 @@ private:
         const size_type mask = new_cap - 1;
         for (size_type cur = m_head; cur != kNil; cur = slot_at(cur).next) {
             const Slot& slot = slot_at(cur);
-            const size_type h = hash_key(slot.payload->key);
+            const size_type h = slot.hash;
             size_type b = h & mask;
             while (m_buckets[b].slot_idx != kNil) {
                 b = (b + 1) & mask;
@@ -689,7 +613,7 @@ private:
         return find_bucket_with_hash(key, hash_key(key));
     }
 
-    void insert_bucket_for_slot(size_type slot_idx, size_type h) const {
+    void insert_bucket_for_slot(size_type slot_idx, size_type h) {
         const size_type mask = m_buckets.size() - 1;
         for (size_type b = h & mask; ; b = (b + 1) & mask) {
             auto& entry = m_buckets[b];
@@ -701,11 +625,11 @@ private:
     }
 
     template<typename K, typename V>
-    bool put_with_expiration(K&& key, V&& value, Expiration expiration) {
-        purge_expired();
+    bool put_with_expiration(K&& key, V&& value, const Expiration& expiration, LazyNow& now_ctx) {
+        purge_expired_impl(now_ctx);
 
         if constexpr (std::same_as<std::remove_cvref_t<K>, Key>) {
-            if (is_expired(expiration.expiresAt)) {
+            if (is_expired(expiration.expiresAt, now_ctx)) {
                 remove_expired_key(key);
                 return false;
             }
@@ -726,6 +650,7 @@ private:
             maybe_rehash_before_insert();
             const size_type slot_idx = allocate_slot();
             Slot& slot = slot_at(slot_idx);
+            slot.hash = h;
             slot.payload.emplace(Payload{
                 Key(std::forward<K>(key)),
                 Value(std::forward<V>(value)),
@@ -741,16 +666,16 @@ private:
             return true;
         } else {
             Key normalized_key(std::forward<K>(key));
-            return put_with_expiration(std::move(normalized_key), std::forward<V>(value), expiration);
+            return put_with_expiration(std::move(normalized_key), std::forward<V>(value), expiration, now_ctx);
         }
     }
 
     template<typename K, typename... Args>
-    bool emplace_with_expiration(K&& key, Expiration expiration, Args&&... args) {
-        purge_expired();
+    bool emplace_with_expiration(K&& key, const Expiration& expiration, LazyNow& now_ctx, Args&&... args) {
+        purge_expired_impl(now_ctx);
 
         if constexpr (std::same_as<std::remove_cvref_t<K>, Key>) {
-            if (is_expired(expiration.expiresAt)) {
+            if (is_expired(expiration.expiresAt, now_ctx)) {
                 remove_expired_key(key);
                 return false;
             }
@@ -771,6 +696,7 @@ private:
             maybe_rehash_before_insert();
             const size_type slot_idx = allocate_slot();
             Slot& slot = slot_at(slot_idx);
+            slot.hash = h;
             slot.payload.emplace(Payload{
                 Key(std::forward<K>(key)),
                 Value(std::forward<Args>(args)...),
@@ -786,15 +712,16 @@ private:
             return true;
         } else {
             Key normalized_key(std::forward<K>(key));
-            return emplace_with_expiration(std::move(normalized_key), expiration, std::forward<Args>(args)...);
+            return emplace_with_expiration(std::move(normalized_key), expiration, now_ctx,
+                                           std::forward<Args>(args)...);
         }
     }
 
-    std::uint64_t next_version() const {
+    std::uint64_t next_version() noexcept {
         return ++m_nextVersion;
     }
 
-    void compact_expirations_if_needed() const {
+    void compact_expirations_if_needed() {
         const size_type threshold = std::max<size_type>(64, m_size * 4);
         if (m_expirations.size() <= threshold) {
             return;
@@ -811,7 +738,7 @@ private:
             ExpireCompare{}, std::move(active_nodes));
     }
 
-    void update_expiration(size_type slot_idx, const Expiration& expiration) const {
+    void update_expiration(size_type slot_idx, const Expiration& expiration) {
         Slot& slot = slot_at(slot_idx);
         slot.payload->expiresAt = expiration.expiresAt;
         slot.payload->ttl = expiration.ttl;
@@ -823,13 +750,13 @@ private:
         }
     }
 
-    void refresh_expiration_after_access(size_type slot_idx) const {
+    void refresh_expiration_after_access(size_type slot_idx, LazyNow& now_ctx) {
         Slot& slot = slot_at(slot_idx);
         if (m_expirationPolicy != ExpirationPolicy::ExpireAfterAccess || !slot.payload->ttl.has_value()) {
             return;
         }
 
-        const auto now = Clock::now();
+        const time_point now = now_ctx.get();
         if (slot.payload->expiresAt.has_value()) {
             if (*slot.payload->expiresAt == time_point::max()) {
                 return;
@@ -848,13 +775,13 @@ private:
         update_expiration(slot_idx, Expiration{add_ttl_saturating(now, *slot.payload->ttl), slot.payload->ttl});
     }
 
-    size_type purge_expired_impl() const {
+    size_type purge_expired_impl(LazyNow& now_ctx) {
         if (m_expirations.empty()) {
             return 0;
         }
 
         size_type removed = 0;
-        const auto now = Clock::now();
+        const time_point now = now_ctx.get();
 
         while (!m_expirations.empty()) {
             const ExpireNode top = m_expirations.top();
@@ -881,7 +808,7 @@ private:
         return removed;
     }
 
-    void enforce_capacity() const {
+    void enforce_capacity() {
         while (m_size > m_capacity && m_tail != kNil) {
             erase_slot(m_tail, EvictReason::Capacity);
         }
@@ -901,29 +828,25 @@ private:
         }
     }
 
-    void erase_slot(size_type slot_idx, EvictReason reason) const {
+    void erase_slot(size_type slot_idx, EvictReason reason) {
         const Slot& slot = slot_at(slot_idx);
-        const size_type h = hash_key(slot.payload->key);
-        const size_type mask = m_buckets.size() - 1;
-        for (size_type b = h & mask; ; b = (b + 1) & mask) {
-            if (m_buckets[b].slot_idx == slot_idx) {
-                erase_at_bucket(b, reason);
-                return;
-            }
-            if (m_buckets[b].slot_idx == kNil) {
-                break;
+        if (!m_buckets.empty()) {
+            const size_type h = slot.hash;
+            const size_type mask = m_buckets.size() - 1;
+            for (size_type b = h & mask; ; b = (b + 1) & mask) {
+                if (m_buckets[b].slot_idx == slot_idx) {
+                    erase_at_bucket(b, reason);
+                    return;
+                }
+                if (m_buckets[b].slot_idx == kNil) {
+                    break;
+                }
             }
         }
-        // Fallback safety if bucket was not present
-        notify_evict(slot_idx, reason);
-        record_eviction(reason);
-        unlink_slot(slot_idx);
-        release_slot(slot_idx);
-        --m_size;
-        compact_expirations_if_needed();
+        detach_and_notify_evict(slot_idx, reason);
     }
 
-    void erase_at_bucket(size_type bucket, EvictReason reason) const {
+    void erase_at_bucket(size_type bucket, EvictReason reason) {
         const size_type slot_idx = m_buckets[bucket].slot_idx;
         const size_type mask = m_buckets.size() - 1;
         size_type empty = bucket;
@@ -938,46 +861,50 @@ private:
         }
         m_buckets[empty] = IndexBucket{};
 
-        notify_evict(slot_idx, reason);
-        record_eviction(reason);
+        detach_and_notify_evict(slot_idx, reason);
+    }
+
+    void detach_and_notify_evict(size_type slot_idx, EvictReason reason) {
+        std::optional<Payload> evicted;
+        if (m_on_evict && slot_at(slot_idx).payload.has_value()) {
+            evicted.emplace(std::move(*slot_at(slot_idx).payload));
+        }
         unlink_slot(slot_idx);
         release_slot(slot_idx);
         --m_size;
+        record_eviction(reason);
         compact_expirations_if_needed();
-    }
 
-    void notify_evict(size_type slot_idx, EvictReason reason) const {
-        if (m_on_evict) {
-            const auto& payload = *slot_at(slot_idx).payload;
-            m_on_evict(payload.key, payload.value, reason);
+        if (evicted.has_value()) {
+            m_on_evict(evicted->key, evicted->value, reason);
         }
     }
 
-    void record_hit() const {
+    void record_hit() noexcept {
         if constexpr (EnableStats) {
             ++m_stats.hits;
         }
     }
 
-    void record_miss() const {
+    void record_miss() noexcept {
         if constexpr (EnableStats) {
             ++m_stats.misses;
         }
     }
 
-    void record_insert() const {
+    void record_insert() noexcept {
         if constexpr (EnableStats) {
             ++m_stats.inserts;
         }
     }
 
-    void record_update() const {
+    void record_update() noexcept {
         if constexpr (EnableStats) {
             ++m_stats.updates;
         }
     }
 
-    void record_eviction([[maybe_unused]] EvictReason reason) const {
+    void record_eviction([[maybe_unused]] EvictReason reason) noexcept {
         if constexpr (EnableStats) {
             switch (reason) {
             case EvictReason::Capacity:
@@ -999,18 +926,18 @@ private:
     struct DisabledStats {};
     using StatsStorage = std::conditional_t<EnableStats, Stats, DisabledStats>;
 
-    mutable std::vector<std::unique_ptr<Slot[]>> m_chunks;
-    mutable std::vector<IndexBucket> m_buckets;
-    mutable std::priority_queue<ExpireNode, std::vector<ExpireNode>, ExpireCompare> m_expirations;
-    mutable size_type m_allocated_slots = 0;
-    mutable size_type m_free_head = kNil;
-    mutable size_type m_head = kNil;
-    mutable size_type m_tail = kNil;
-    mutable size_type m_size = 0;
-    mutable std::uint64_t m_nextVersion = 0;
+    std::vector<std::unique_ptr<Slot[]>> m_chunks;
+    std::vector<IndexBucket> m_buckets;
+    std::priority_queue<ExpireNode, std::vector<ExpireNode>, ExpireCompare> m_expirations;
+    size_type m_allocated_slots = 0;
+    size_type m_free_head = kNil;
+    size_type m_head = kNil;
+    size_type m_tail = kNil;
+    size_type m_size = 0;
+    std::uint64_t m_nextVersion = 0;
     [[no_unique_address]] Hash m_hasher{};
     [[no_unique_address]] KeyEqual m_equal{};
-    [[no_unique_address]] mutable StatsStorage m_stats;
+    [[no_unique_address]] StatsStorage m_stats;
     float m_max_load_factor = 0.75f;
     size_type m_capacity;
     std::optional<duration> m_defaultTtl;

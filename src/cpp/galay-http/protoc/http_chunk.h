@@ -162,6 +162,7 @@ private:
     Phase m_phase = Phase::kSizeLine;       ///< 当前解析阶段
     bool m_pending_cr = false;              ///< 是否刚读取到 '\r'
     size_t m_last_consumed = 0;
+    size_t m_trailer_count = 0;
     bool m_last_produced_chunk = false;
 };
 

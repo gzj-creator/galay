@@ -70,6 +70,8 @@ foreach(test_source IN LISTS GALAY_MONGO_TEST_SOURCES)
             target_compile_definitions(${test_name}
                 PRIVATE GALAY_MONGO_SOURCE_DIR="${CMAKE_SOURCE_DIR}/src/cpp"
             )
+        elseif(test_name STREQUAL "t17_bugfix_regressions")
+            set_tests_properties(mongo.bugfix_regressions PROPERTIES TIMEOUT 30)
         endif()
     endif()
 endforeach()

@@ -440,8 +440,11 @@ public:
 
         return ExitStatus{static_cast<int>(exitCode), 0, false};
 #else
-        int status;
-        pid_t result = waitpid(pid, &status, options);
+        int status = 0;
+        pid_t result = 0;
+        do {
+            result = waitpid(pid, &status, options);
+        } while (result < 0 && errno == EINTR);
 
         if (result <= 0) {
             return std::nullopt;
@@ -520,7 +523,9 @@ public:
         int result = std::system(command.c_str());
 
         ExitStatus status{0, 0, false};
-        if (WIFEXITED(result)) {
+        if (result == -1) {
+            status.code = -1;
+        } else if (WIFEXITED(result)) {
             status.code = WEXITSTATUS(result);
         } else if (WIFSIGNALED(result)) {
             status.signaled = true;
@@ -561,7 +566,9 @@ public:
         status.code = result;
 #else
         int result = pclose(pipe);
-        if (WIFEXITED(result)) {
+        if (result == -1) {
+            status.code = -1;
+        } else if (WIFEXITED(result)) {
             status.code = WEXITSTATUS(result);
         } else if (WIFSIGNALED(result)) {
             status.signaled = true;
@@ -611,7 +618,10 @@ public:
 
         return result && exitCode == STILL_ACTIVE;
 #else
-        return ::kill(pid, 0) == 0;
+        if (pid <= 0) {
+            return false;
+        }
+        return ::kill(pid, 0) == 0 || errno == EPERM;
 #endif
     }
 
@@ -647,21 +657,28 @@ public:
             return false;
         }
 
-        close(STDIN_FILENO);
-        close(STDOUT_FILENO);
-        close(STDERR_FILENO);
-
-        int fd = open("/dev/null", O_RDWR);
-        if (fd >= 0) {
-            dup2(fd, STDIN_FILENO);
-            dup2(fd, STDOUT_FILENO);
-            dup2(fd, STDERR_FILENO);
-            if (fd > STDERR_FILENO) {
-                close(fd);
-            }
+        if (close(STDIN_FILENO) != 0 && errno != EBADF) {
+            return false;
+        }
+        if (close(STDOUT_FILENO) != 0 && errno != EBADF) {
+            return false;
+        }
+        if (close(STDERR_FILENO) != 0 && errno != EBADF) {
+            return false;
         }
 
-        return true;
+        int fd = open("/dev/null", O_RDWR);
+        if (fd < 0) {
+            return false;
+        }
+        const bool redirected =
+            dup2(fd, STDIN_FILENO) >= 0 &&
+            dup2(fd, STDOUT_FILENO) >= 0 &&
+            dup2(fd, STDERR_FILENO) >= 0;
+        if (fd > STDERR_FILENO && close(fd) != 0) {
+            return false;
+        }
+        return redirected;
 #endif
     }
 

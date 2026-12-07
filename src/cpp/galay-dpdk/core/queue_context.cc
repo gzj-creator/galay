@@ -4,29 +4,192 @@
 #include "queue_context.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <utility>
 #include <rte_ethdev.h>
 #include <rte_prefetch.h>
 
 namespace galay::dpdk {
 
+namespace detail {
+
+class MbufReturnRing {
+public:
+    static constexpr size_t kCapacity = 4096;
+    static constexpr size_t kMask = kCapacity - 1;
+
+    MbufReturnRing() noexcept {
+        for (size_t i = 0; i < kCapacity; ++i) {
+            m_slots[i].seq.store(i, std::memory_order_relaxed);
+        }
+    }
+
+    void acquire_owner() noexcept {
+        m_active_owners.fetch_add(1, std::memory_order_acq_rel);
+    }
+
+    void release_owner() noexcept {
+        m_active_owners.fetch_sub(1, std::memory_order_acq_rel);
+    }
+
+    bool is_active() const noexcept {
+        return m_active_owners.load(std::memory_order_acquire) > 0;
+    }
+
+    bool has_pending() const noexcept {
+        return m_enqueue_pos.load(std::memory_order_relaxed) !=
+               m_dequeue_pos_hint.load(std::memory_order_relaxed);
+    }
+
+    bool try_enqueue(rte_mbuf* mbuf) noexcept {
+        if (!is_active()) {
+            return false;
+        }
+        size_t pos = m_enqueue_pos.load(std::memory_order_relaxed);
+        for (;;) {
+            Slot& slot = m_slots[pos & kMask];
+            const size_t seq = slot.seq.load(std::memory_order_acquire);
+            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(pos);
+            if (diff == 0) {
+                if (m_enqueue_pos.compare_exchange_weak(
+                        pos, pos + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    slot.mbuf = mbuf;
+                    slot.seq.store(pos + 1, std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                return false;
+            } else {
+                pos = m_enqueue_pos.load(std::memory_order_relaxed);
+            }
+        }
+    }
+
+    size_t drain_bulk(std::span<rte_mbuf*> out) noexcept {
+        if (m_draining.test_and_set(std::memory_order_acquire)) {
+            return 0;
+        }
+        size_t count = 0;
+        while (count < out.size()) {
+            Slot& slot = m_slots[m_dequeue_pos & kMask];
+            const size_t seq = slot.seq.load(std::memory_order_acquire);
+            const intptr_t diff = static_cast<intptr_t>(seq) - static_cast<intptr_t>(m_dequeue_pos + 1);
+            if (diff < 0) {
+                break;
+            }
+            out[count++] = slot.mbuf;
+            slot.mbuf = nullptr;
+            slot.seq.store(m_dequeue_pos + kCapacity, std::memory_order_release);
+            ++m_dequeue_pos;
+        }
+        if (count > 0) {
+            m_dequeue_pos_hint.store(m_dequeue_pos, std::memory_order_relaxed);
+        }
+        m_draining.clear(std::memory_order_release);
+        return count;
+    }
+
+private:
+    struct Slot {
+        std::atomic<size_t> seq{0};
+        rte_mbuf* mbuf = nullptr;
+    };
+
+    alignas(64) std::atomic<size_t> m_enqueue_pos{0};
+    alignas(64) size_t m_dequeue_pos = 0;
+    std::atomic<size_t> m_dequeue_pos_hint{0};
+    std::atomic_flag m_draining = ATOMIC_FLAG_INIT;
+    std::atomic<uint32_t> m_active_owners{0};
+    std::array<Slot, kCapacity> m_slots{};
+};
+
+namespace {
+
+constexpr size_t kMaxReturnPorts = 64;
+constexpr size_t kMaxReturnQueues = 64;
+
+struct ReturnRingRegistry {
+    std::array<std::array<std::atomic<MbufReturnRing*>, kMaxReturnQueues>, kMaxReturnPorts> slots{};
+
+    static ReturnRingRegistry& instance() noexcept {
+        static auto* reg = new ReturnRingRegistry();
+        return *reg;
+    }
+
+    MbufReturnRing* get_or_create(uint16_t port_id, uint16_t queue_id) noexcept {
+        if (port_id >= kMaxReturnPorts || queue_id >= kMaxReturnQueues) {
+            return nullptr;
+        }
+        auto& cell = slots[port_id][queue_id];
+        MbufReturnRing* ring = cell.load(std::memory_order_acquire);
+        if (ring) {
+            return ring;
+        }
+        auto* created = new (std::nothrow) MbufReturnRing();
+        if (!created) {
+            return nullptr;
+        }
+        MbufReturnRing* expected = nullptr;
+        if (!cell.compare_exchange_strong(expected, created,
+                                          std::memory_order_release, std::memory_order_acquire)) {
+            delete created;
+            return expected;
+        }
+        return created;
+    }
+
+    MbufReturnRing* lookup(uint16_t port_id, uint16_t queue_id) const noexcept {
+        if (port_id >= kMaxReturnPorts || queue_id >= kMaxReturnQueues) {
+            return nullptr;
+        }
+        return slots[port_id][queue_id].load(std::memory_order_acquire);
+    }
+};
+
+} // namespace
+
+bool return_mbuf_async(rte_mbuf* raw, uint16_t port_id, uint16_t queue_id) noexcept {
+    if (!raw) {
+        return false;
+    }
+    MbufReturnRing* ring = ReturnRingRegistry::instance().lookup(port_id, queue_id);
+    return ring != nullptr && ring->try_enqueue(raw);
+}
+
+} // namespace detail
+
 QueueContext::QueueContext(rte_mempool* rx_pool, rte_mempool* tx_pool, uint16_t port_id, uint16_t queue_id,
                            uint16_t mtu, uint16_t tx_burst, uint64_t rx_offloads, uint64_t tx_offloads) noexcept
-    : m_rx_pool(rx_pool), m_tx_pool(tx_pool), m_port_id(port_id), m_queue_id(queue_id), m_mtu(mtu),
-      m_tx_burst(tx_burst), m_rx_offloads(rx_offloads), m_tx_offloads(tx_offloads) {}
+    : m_rx_pool(rx_pool), m_tx_pool(tx_pool),
+      m_return_ring(detail::ReturnRingRegistry::instance().get_or_create(port_id, queue_id)),
+      m_port_id(port_id), m_queue_id(queue_id), m_mtu(mtu),
+      m_tx_burst(tx_burst), m_rx_offloads(rx_offloads), m_tx_offloads(tx_offloads) {
+    if (m_return_ring) {
+        m_return_ring->acquire_owner();
+    }
+}
 
 QueueContext::QueueContext(QueueContext&& other) noexcept
-    : m_rx_pool(std::exchange(other.m_rx_pool, nullptr)), m_tx_pool(std::exchange(other.m_tx_pool, nullptr)),
+    : m_rx_pool(std::exchange(other.m_rx_pool, nullptr)),
+      m_tx_pool(std::exchange(other.m_tx_pool, nullptr)),
+      m_return_ring(std::exchange(other.m_return_ring, nullptr)),
       m_port_id(other.m_port_id), m_queue_id(other.m_queue_id), m_mtu(other.m_mtu),
       m_tx_burst(other.m_tx_burst), m_pending(std::exchange(other.m_pending, 0)),
       m_now_tsc(other.m_now_tsc), m_rx_offloads(other.m_rx_offloads), m_tx_offloads(other.m_tx_offloads),
       m_stats(other.m_stats), m_tx_ring(other.m_tx_ring) {}
 
 QueueContext::~QueueContext() {
+    if (m_return_ring) {
+        m_return_ring->release_owner();
+        // 析构时排空残留异步归还 mbuf，返回值已累计进 m_stats。
+        static_cast<void>(drain_returned_mbufs());
+        m_return_ring = nullptr;
+    }
     if (m_pending > 0) {
         Mempool::free_bulk(std::span{m_tx_ring}.first(m_pending));
         m_pending = 0;
@@ -211,6 +374,8 @@ std::expected<void, DpdkError> QueueContext::send(Mbuf&& packet) noexcept {
 }
 
 TxBurst QueueContext::flush() noexcept {
+    // 顺带批量释放跨线程归还的 mbuf，忽略本次回收计数。
+    static_cast<void>(drain_returned_mbufs());
     if (m_pending == 0) {
         return {};
     }
@@ -227,6 +392,8 @@ TxBurst QueueContext::flush() noexcept {
 }
 
 uint32_t QueueContext::reclaim_tx_done(uint32_t max_count) noexcept {
+    // 顺带批量释放跨线程归还的 mbuf，忽略本次回收计数。
+    static_cast<void>(drain_returned_mbufs());
     if (!m_rx_pool) {
         return 0;
     }
@@ -234,7 +401,27 @@ uint32_t QueueContext::reclaim_tx_done(uint32_t max_count) noexcept {
     return cleaned > 0 ? static_cast<uint32_t>(cleaned) : 0;
 }
 
+uint32_t QueueContext::drain_returned_mbufs() noexcept {
+    if (!m_return_ring || !m_return_ring->has_pending()) {
+        return 0;
+    }
+    uint32_t total = 0;
+    std::array<rte_mbuf*, kMaxBurst> batch{};
+    for (;;) {
+        const size_t n = m_return_ring->drain_bulk(batch);
+        if (n == 0) {
+            break;
+        }
+        Mempool::free_bulk(std::span{batch}.first(n));
+        total += static_cast<uint32_t>(n);
+    }
+    m_stats.async_mbuf_returns += total;
+    return total;
+}
+
 uint16_t QueueContext::receive(std::span<Mbuf> out, uint16_t prefetch, bool allow_multiseg) noexcept {
+    // 顺带批量释放跨线程归还的 mbuf，忽略本次回收计数。
+    static_cast<void>(drain_returned_mbufs());
     if (!m_rx_pool || out.empty()) {
         return 0;
     }

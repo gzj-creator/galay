@@ -42,6 +42,9 @@ struct alignas(16) AsyncSemaphoreWaitNode
 
     Waker waker{};
     AsyncSemaphoreWaitNode* next = nullptr;
+    AsyncSemaphoreWaitNode* fifo_next = nullptr;
+    AsyncSemaphoreWaitNode* fifo_head = nullptr;
+    AsyncSemaphoreWaitNode* fifo_tail = nullptr;
     AsyncSemaphoreWaitNode* wake_next = nullptr;
     std::atomic<uint32_t> refs{0};
     std::atomic<uint8_t> state{kQueued};
@@ -50,6 +53,9 @@ struct alignas(16) AsyncSemaphoreWaitNode
     {
         waker = std::move(incoming_waker);
         next = nullptr;
+        fifo_next = nullptr;
+        fifo_head = nullptr;
+        fifo_tail = nullptr;
         wake_next = nullptr;
         refs.store(2, std::memory_order_relaxed);  // 1 awaitable + 1 semaphore stack
         state.store(kQueued, std::memory_order_relaxed);
@@ -97,6 +103,9 @@ public:
         }
         node->waker = Waker{};
         node->next = nullptr;
+        node->fifo_next = nullptr;
+        node->fifo_head = nullptr;
+        node->fifo_tail = nullptr;
         node->wake_next = nullptr;
         if (m_alive && m_count < kMaxCached) {
             m_free[m_count++] = node;
@@ -406,12 +415,12 @@ public:
         if (prev == 0u || prev == kClosedState || (prev & kPermitTag) != 0u) {
             return;
         }
-        Waiter* fifo = reverse_list(reinterpret_cast<Waiter*>(prev));
+        Waiter* fifo = detach_to_fifo(reinterpret_cast<Waiter*>(prev), nullptr);
         Waiter* wake_head = nullptr;
         Waiter* wake_tail = nullptr;
         while (fifo != nullptr) {
-            Waiter* next = fifo->next;
-            fifo->next = nullptr;
+            Waiter* next = fifo->fifo_next;
+            fifo->fifo_next = nullptr;
             uint8_t expected = Waiter::kQueued;
             if (fifo->state.compare_exchange_strong(
                     expected,
@@ -485,8 +494,8 @@ public:
         for (;;) {
             while (remaining > 0 && detached != nullptr) {
                 Waiter* waiter = detached;
-                detached = waiter->next;
-                waiter->next = nullptr;
+                detached = waiter->fifo_next;
+                waiter->fifo_next = nullptr;
                 if (detached == nullptr) {
                     detached_tail = nullptr;
                 }
@@ -503,12 +512,12 @@ public:
                 }
             }
 
-            // Reclaim any leading aborted waiters even when remaining == 0.
+            // Reclaim any leading aborted waiters in O(1) per dead head.
             while (detached != nullptr &&
                    detached->state.load(std::memory_order_acquire) != Waiter::kQueued) {
                 Waiter* dead = detached;
-                detached = dead->next;
-                dead->next = nullptr;
+                detached = dead->fifo_next;
+                dead->fifo_next = nullptr;
                 if (detached == nullptr) {
                     detached_tail = nullptr;
                 }
@@ -548,8 +557,7 @@ public:
                             0u,
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
-                        detached = reverse_and_prune_aborted(
-                            reinterpret_cast<Waiter*>(state), &detached_tail);
+                        detached = detach_to_fifo(reinterpret_cast<Waiter*>(state), &detached_tail);
                         break;
                     }
                 }
@@ -559,14 +567,14 @@ public:
                 continue;
             }
 
-            // Re-link leftover live FIFO waiters strictly ahead of concurrently arrived newcomers.
+            // O(1) re-link of leftover FIFO queue [detached, detached_tail] without reversing back!
             uintptr_t state = m_state.load(std::memory_order_acquire);
             for (;;) {
                 if (state == kClosedState) {
                     while (detached != nullptr) {
                         Waiter* w = detached;
-                        detached = w->next;
-                        w->next = nullptr;
+                        detached = w->fifo_next;
+                        w->fifo_next = nullptr;
                         uint8_t expected = Waiter::kQueued;
                         if (w->state.compare_exchange_strong(
                                 expected,
@@ -604,10 +612,10 @@ public:
                             std::memory_order_acq_rel,
                             std::memory_order_acquire)) {
                         Waiter* newcomer_tail = nullptr;
-                        Waiter* newcomer_fifo = reverse_and_prune_aborted(
+                        Waiter* newcomer_fifo = detach_to_fifo(
                             reinterpret_cast<Waiter*>(state), &newcomer_tail);
                         if (newcomer_fifo != nullptr) {
-                            detached_tail->next = newcomer_fifo;
+                            detached_tail->fifo_next = newcomer_fifo;
                             detached_tail = newcomer_tail;
                         }
                         state = 0u;
@@ -616,17 +624,28 @@ public:
                     }
                 }
 
-                Waiter* lifo_tail = nullptr;
-                Waiter* relink_head = reverse_and_prune_aborted(detached, &lifo_tail);
-                if (relink_head == nullptr) {
-                    detached = nullptr;
+                while (detached != nullptr &&
+                       detached->state.load(std::memory_order_acquire) != Waiter::kQueued) {
+                    Waiter* dead = detached;
+                    detached = dead->fifo_next;
+                    dead->fifo_next = nullptr;
+                    if (detached == nullptr) {
+                        detached_tail = nullptr;
+                    }
+                    detail::release_semaphore_wait_node_ref(dead);
+                }
+                if (detached == nullptr) {
                     detached_tail = nullptr;
                     break;
                 }
+
+                detached->next = nullptr;
+                detached->fifo_head = detached;
+                detached->fifo_tail = detached_tail;
                 uintptr_t expected_empty = 0u;
                 if (m_state.compare_exchange_strong(
                         expected_empty,
-                        reinterpret_cast<uintptr_t>(relink_head),
+                        reinterpret_cast<uintptr_t>(detached),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
                     detached = nullptr;
@@ -634,11 +653,8 @@ public:
                     break;
                 }
 
-                detached = reverse_and_prune_aborted(relink_head, &detached_tail);
-                if (detached == nullptr) {
-                    detached_tail = nullptr;
-                    break;
-                }
+                detached->fifo_head = nullptr;
+                detached->fifo_tail = nullptr;
                 state = expected_empty;
             }
             if (remaining == 0 && detached == nullptr) {
@@ -684,46 +700,53 @@ private:
         }
     }
 
-    static Waiter* reverse_list(Waiter* head, Waiter** out_tail = nullptr) noexcept
+    static Waiter* detach_to_fifo(Waiter* raw_top, Waiter** out_tail) noexcept
     {
-        if (out_tail != nullptr) {
-            *out_tail = head;
-        }
-        Waiter* prev = nullptr;
-        Waiter* cur = head;
-        while (cur != nullptr) {
-            Waiter* next = cur->next;
-            cur->next = prev;
-            prev = cur;
-            cur = next;
-        }
-        return prev;
-    }
+        Waiter* lifo_reversed_head = nullptr;
+        Waiter* lifo_reversed_tail = nullptr;
+        Waiter* existing_fifo_head = nullptr;
+        Waiter* existing_fifo_tail = nullptr;
 
-    static Waiter* reverse_and_prune_aborted(Waiter* head, Waiter** out_tail = nullptr) noexcept
-    {
-        Waiter* prev = nullptr;
-        Waiter* tail = nullptr;
-        Waiter* cur = head;
+        Waiter* cur = raw_top;
         while (cur != nullptr) {
+            if (cur->fifo_head != nullptr) {
+                existing_fifo_head = cur;
+                existing_fifo_tail = cur->fifo_tail;
+                cur->fifo_head = nullptr;
+                cur->fifo_tail = nullptr;
+                break;
+            }
             Waiter* next = cur->next;
             cur->next = nullptr;
+            cur->fifo_next = nullptr;
             if (cur->state.load(std::memory_order_acquire) != Waiter::kQueued) {
                 detail::release_semaphore_wait_node_ref(cur);
                 cur = next;
                 continue;
             }
-            if (tail == nullptr) {
-                tail = cur;
+            if (lifo_reversed_tail == nullptr) {
+                lifo_reversed_tail = cur;
             }
-            cur->next = prev;
-            prev = cur;
+            cur->fifo_next = lifo_reversed_head;
+            lifo_reversed_head = cur;
             cur = next;
         }
-        if (out_tail != nullptr) {
-            *out_tail = tail;
+
+        if (existing_fifo_head != nullptr) {
+            if (lifo_reversed_head != nullptr) {
+                existing_fifo_tail->fifo_next = lifo_reversed_head;
+                existing_fifo_tail = lifo_reversed_tail;
+            }
+            if (out_tail != nullptr) {
+                *out_tail = existing_fifo_tail;
+            }
+            return existing_fifo_head;
         }
-        return prev;
+
+        if (out_tail != nullptr) {
+            *out_tail = lifo_reversed_tail;
+        }
+        return lifo_reversed_head;
     }
 
     static constexpr uintptr_t encode_permits(size_t permits) noexcept

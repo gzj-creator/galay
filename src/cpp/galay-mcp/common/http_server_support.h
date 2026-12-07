@@ -1,6 +1,6 @@
 /**
  * @file http_server_support.h
- * @brief Shared internal HTTP transport utilities for MCP v1/v2 servers.
+ * @brief Shared internal HTTP transport utilities for MCP servers.
  */
 
 #ifndef GALAY_MCP_COMMON_HTTP_SERVER_SUPPORT_H
@@ -10,16 +10,19 @@
 #include "mcp_log.h"
 #include "mcp_policy.h"
 #include "../../galay-http/server/http_server.h"
-#include "../../galay-kernel/async/async_mutex.h"
 
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <expected>
 #include <fcntl.h>
+#include <functional>
+#include <iterator>
+#include <list>
 #include <netinet/in.h>
 #include <optional>
 #include <string>
@@ -33,6 +36,59 @@
 #include <utility>
 
 namespace galay::mcp::detail {
+
+class AtomicSpinLock {
+public:
+    void lock() noexcept
+    {
+        std::size_t spins = 0;
+        while (m_flag.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            asm volatile("yield" ::: "memory");
+#endif
+            if (++spins > 64) {
+                m_flag.wait(true, std::memory_order_relaxed);
+                spins = 0;
+            }
+        }
+    }
+
+    void unlock() noexcept
+    {
+        m_flag.clear(std::memory_order_release);
+        m_flag.notify_one();
+    }
+
+private:
+    std::atomic_flag m_flag = ATOMIC_FLAG_INIT;
+};
+
+class SpinLockGuard {
+public:
+    explicit SpinLockGuard(AtomicSpinLock& lock) noexcept : m_lock(&lock) { m_lock->lock(); }
+    ~SpinLockGuard()
+    {
+        if (m_lock != nullptr) {
+            m_lock->unlock();
+        }
+    }
+    SpinLockGuard(const SpinLockGuard&) = delete;
+    SpinLockGuard& operator=(const SpinLockGuard&) = delete;
+
+private:
+    AtomicSpinLock* m_lock;
+};
+
+struct TransparentStringHash {
+    using is_transparent = void;
+
+    std::size_t operator()(std::string_view value) const noexcept
+    {
+        return std::hash<std::string_view>{}(value);
+    }
+};
 
 struct PeerEndpoint {
     uint16_t family = 0;
@@ -120,22 +176,6 @@ inline std::string generate_session_id()
     return out;
 }
 
-class AsyncMutexGuard {
-public:
-    explicit AsyncMutexGuard(galay::kernel::AsyncMutex* mutex) noexcept : m_mutex(mutex) {}
-    ~AsyncMutexGuard()
-    {
-        if (m_mutex != nullptr) {
-            m_mutex->unlock();
-        }
-    }
-    AsyncMutexGuard(const AsyncMutexGuard&) = delete;
-    AsyncMutexGuard& operator=(const AsyncMutexGuard&) = delete;
-
-private:
-    galay::kernel::AsyncMutex* m_mutex;
-};
-
 class InFlightLease {
 public:
     static InFlightLease try_acquire(std::atomic<std::size_t>& active,
@@ -186,6 +226,7 @@ private:
 };
 
 struct HttpConnectionRecord {
+    uint64_t connection_id = 0;
     PeerEndpoint peer{};
     std::size_t keep_alive_requests = 0;
     std::chrono::steady_clock::time_point last_active_at{};
@@ -194,6 +235,7 @@ struct HttpConnectionRecord {
 
 struct HttpConnectionLease {
     int fd = -1;
+    uint64_t connection_id = 0;
     PeerEndpoint peer{};
     std::size_t keep_alive_requests = 1;
     bool initialized = false;
@@ -201,109 +243,167 @@ struct HttpConnectionLease {
 
 class HttpConnectionTracker {
 public:
-    galay::kernel::Task<std::optional<HttpConnectionLease>> begin_request(http::HttpConn& conn)
+    static constexpr std::size_t kShardCount = 16;
+
+    HttpConnectionLease begin_request(http::HttpConn& conn)
     {
         const int fd = conn.get_socket().handle().fd;
-        const PeerEndpoint peer = read_peer_endpoint(fd);
+        const uint64_t conn_id = conn.connection_id();
         if (fd < 0) {
-            co_return HttpConnectionLease{fd, peer, 1, false};
+            return HttpConnectionLease{fd, conn_id, PeerEndpoint{}, 1, false};
         }
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return std::nullopt;
+
+        Shard& shard = shard_for(fd);
+        if (conn_id != 0) {
+            SpinLockGuard guard{shard.lock};
+            auto it = shard.index.find(fd);
+            if (it != shard.index.end() && it->second->second.connection_id == conn_id) {
+                const auto now = std::chrono::steady_clock::now();
+                auto& rec = it->second->second;
+                rec.last_active_at = now;
+                shard.lru.splice(shard.lru.end(), shard.lru, it->second);
+                return HttpConnectionLease{
+                    fd, conn_id, rec.peer, rec.keep_alive_requests + 1, rec.initialized};
+            }
         }
-        AsyncMutexGuard guard(&m_mutex);
+
+        const PeerEndpoint peer = read_peer_endpoint(fd);
+        SpinLockGuard guard{shard.lock};
         if (!peer.is_valid()) {
-            m_connections.erase(fd);
-            co_return HttpConnectionLease{fd, peer, 1, false};
+            erase_locked(shard, fd);
+            return HttpConnectionLease{fd, conn_id, peer, 1, false};
         }
         const auto now = std::chrono::steady_clock::now();
-        if (m_connections.size() >= 256) {
-            for (auto it = m_connections.begin(); it != m_connections.end();) {
-                if ((now - it->second.last_active_at) > std::chrono::seconds(120)) {
-                    it = m_connections.erase(it);
-                } else {
-                    ++it;
-                }
-            }
+        evict_expired_locked(shard, now);
+
+        auto it = shard.index.find(fd);
+        if (it == shard.index.end()) {
+            shard.lru.emplace_back(fd, HttpConnectionRecord{conn_id, peer, 0, now, false});
+            auto list_it = std::prev(shard.lru.end());
+            shard.index.emplace(fd, list_it);
+            return HttpConnectionLease{fd, conn_id, peer, 1, false};
         }
-        auto [it, inserted] = m_connections.try_emplace(
-            fd, HttpConnectionRecord{peer, 0, now, false});
-        if (!inserted && it->second.peer != peer) {
-            it->second = HttpConnectionRecord{peer, 0, now, false};
+
+        auto& rec = it->second->second;
+        if ((conn_id != 0 && rec.connection_id != conn_id) || rec.peer != peer) {
+            rec = HttpConnectionRecord{conn_id, peer, 0, now, false};
+        } else {
+            rec.last_active_at = now;
         }
-        co_return HttpConnectionLease{
-            fd, peer, it->second.keep_alive_requests + 1, it->second.initialized};
+        shard.lru.splice(shard.lru.end(), shard.lru, it->second);
+        return HttpConnectionLease{
+            fd, conn_id, rec.peer, rec.keep_alive_requests + 1, rec.initialized};
     }
 
-    galay::kernel::Task<void> finish_request(const HttpConnectionLease& lease,
-                                             bool keep_alive,
-                                             std::optional<bool> initialized = std::nullopt)
+    void finish_request(const HttpConnectionLease& lease,
+                        bool keep_alive,
+                        std::optional<bool> initialized = std::nullopt) noexcept
     {
         if (lease.fd < 0) {
-            co_return;
+            return;
         }
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return;
-        }
-        AsyncMutexGuard guard(&m_mutex);
+        Shard& shard = shard_for(lease.fd);
+        SpinLockGuard guard{shard.lock};
         if (!lease.peer.is_valid()) {
-            m_connections.erase(lease.fd);
-            co_return;
+            erase_locked(shard, lease.fd);
+            return;
         }
-        auto it = m_connections.find(lease.fd);
-        if (it == m_connections.end() || it->second.peer != lease.peer) {
-            co_return;
+        auto it = shard.index.find(lease.fd);
+        if (it == shard.index.end()) {
+            return;
+        }
+        auto& rec = it->second->second;
+        if ((lease.connection_id != 0 && rec.connection_id != lease.connection_id) ||
+            rec.peer != lease.peer) {
+            return;
         }
         if (!keep_alive) {
-            m_connections.erase(it);
+            shard.lru.erase(it->second);
+            shard.index.erase(it);
         } else {
             if (initialized.has_value()) {
-                it->second.initialized = *initialized;
+                rec.initialized = *initialized;
             }
-            it->second.keep_alive_requests = lease.keep_alive_requests;
-            it->second.last_active_at = std::chrono::steady_clock::now();
+            rec.keep_alive_requests = lease.keep_alive_requests;
+            rec.last_active_at = std::chrono::steady_clock::now();
+            shard.lru.splice(shard.lru.end(), shard.lru, it->second);
         }
     }
 
-    galay::kernel::Task<void> erase(const HttpConnectionLease& lease)
+    void erase(const HttpConnectionLease& lease) noexcept
     {
         if (lease.fd < 0) {
-            co_return;
+            return;
         }
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return;
+        Shard& shard = shard_for(lease.fd);
+        SpinLockGuard guard{shard.lock};
+        auto it = shard.index.find(lease.fd);
+        if (it == shard.index.end()) {
+            return;
         }
-        AsyncMutexGuard guard(&m_mutex);
-        auto it = m_connections.find(lease.fd);
-        if (it == m_connections.end()) {
-            co_return;
-        }
-        if (!lease.peer.is_valid() || it->second.peer == lease.peer) {
-            m_connections.erase(it);
+        const auto& rec = it->second->second;
+        if (!lease.peer.is_valid() ||
+            ((lease.connection_id == 0 || rec.connection_id == lease.connection_id) &&
+             rec.peer == lease.peer)) {
+            shard.lru.erase(it->second);
+            shard.index.erase(it);
         }
     }
 
-    galay::kernel::Task<void> erase_fd(int fd)
+    void erase_fd(int fd) noexcept
     {
         if (fd < 0) {
-            co_return;
+            return;
         }
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return;
-        }
-        AsyncMutexGuard guard(&m_mutex);
-        m_connections.erase(fd);
+        Shard& shard = shard_for(fd);
+        SpinLockGuard guard{shard.lock};
+        erase_locked(shard, fd);
     }
 
-    void clear() { m_connections.clear(); }
+    void clear() noexcept
+    {
+        for (auto& shard : m_shards) {
+            SpinLockGuard guard{shard.lock};
+            shard.index.clear();
+            shard.lru.clear();
+        }
+    }
 
 private:
-    galay::kernel::AsyncMutex m_mutex;
-    std::unordered_map<int, HttpConnectionRecord> m_connections;
+    using EntryList = std::list<std::pair<int, HttpConnectionRecord>>;
+
+    struct alignas(64) Shard {
+        AtomicSpinLock lock;
+        EntryList lru;
+        std::unordered_map<int, EntryList::iterator> index;
+    };
+
+    Shard& shard_for(int fd) noexcept
+    {
+        const auto h = static_cast<std::size_t>(static_cast<unsigned int>(fd)) * 0x9E3779B97F4A7C15ULL;
+        return m_shards[(h >> 4U) & (kShardCount - 1)];
+    }
+
+    static void erase_locked(Shard& shard, int fd) noexcept
+    {
+        auto it = shard.index.find(fd);
+        if (it != shard.index.end()) {
+            shard.lru.erase(it->second);
+            shard.index.erase(it);
+        }
+    }
+
+    static void evict_expired_locked(Shard& shard,
+                                     std::chrono::steady_clock::time_point now) noexcept
+    {
+        while (!shard.lru.empty() &&
+               (now - shard.lru.front().second.last_active_at) > std::chrono::seconds(120)) {
+            shard.index.erase(shard.lru.front().first);
+            shard.lru.pop_front();
+        }
+    }
+
+    std::array<Shard, kShardCount> m_shards;
 };
 
 struct HttpSessionRecord {
@@ -313,6 +413,8 @@ struct HttpSessionRecord {
 
 class HttpSessionStore {
 public:
+    static constexpr std::size_t kShardCount = 16;
+
     static bool is_expired(const HttpSessionRecord& record,
                            const McpSessionPolicy& policy,
                            std::chrono::steady_clock::time_point now) noexcept
@@ -328,76 +430,153 @@ public:
         return false;
     }
 
-    galay::kernel::Task<std::expected<std::string, McpError>> create(const McpSessionPolicy& policy)
+    std::expected<std::string, McpError> create(const McpSessionPolicy& policy)
     {
         std::string session_id = generate_session_id();
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return std::unexpected(McpError{McpErrorCode::kInternalError, "Session lock failed"});
-        }
-        AsyncMutexGuard guard(&m_mutex);
         const auto now = std::chrono::steady_clock::now();
-        if (m_sessions.size() >= 64 ||
-            (policy.max_sessions > 0 && m_sessions.size() >= policy.max_sessions)) {
-            for (auto it = m_sessions.begin(); it != m_sessions.end();) {
-                if (is_expired(it->second, policy, now)) {
-                    it = m_sessions.erase(it);
-                } else {
-                    ++it;
-                }
+
+        Shard& target_shard = shard_for(session_id);
+        {
+            SpinLockGuard guard{target_shard.lock};
+            evict_expired_locked(target_shard, policy, now);
+        }
+
+        if (policy.max_sessions > 0 &&
+            m_total_sessions.load(std::memory_order_acquire) >= policy.max_sessions) {
+            for (auto& shard : m_shards) {
+                SpinLockGuard guard{shard.lock};
+                evict_expired_locked(shard, policy, now);
             }
         }
-        if (policy.max_sessions > 0 && m_sessions.size() >= policy.max_sessions) {
-            co_return std::unexpected(McpError::overload("Too many active sessions"));
+
+        if (policy.max_sessions > 0) {
+            std::size_t current = m_total_sessions.load(std::memory_order_acquire);
+            while (true) {
+                if (current >= policy.max_sessions) {
+                    return std::unexpected(McpError::overload("Too many active sessions"));
+                }
+                if (m_total_sessions.compare_exchange_weak(current, current + 1,
+                                                           std::memory_order_acq_rel,
+                                                           std::memory_order_acquire)) {
+                    break;
+                }
+            }
+        } else {
+            m_total_sessions.fetch_add(1, std::memory_order_relaxed);
         }
-        m_sessions.emplace(session_id, HttpSessionRecord{now, now});
-        co_return session_id;
+
+        SpinLockGuard guard{target_shard.lock};
+        if (target_shard.index.find(session_id) != target_shard.index.end()) {
+            m_total_sessions.fetch_sub(1, std::memory_order_release);
+            return std::unexpected(McpError::internal_error("Duplicate session id"));
+        }
+        target_shard.idle_lru.push_back(SessionNode{session_id, HttpSessionRecord{now, now}, {}});
+        auto idle_it = std::prev(target_shard.idle_lru.end());
+        target_shard.created_fifo.push_back(idle_it);
+        idle_it->created_it = std::prev(target_shard.created_fifo.end());
+        target_shard.index.emplace(idle_it->id, idle_it);
+        return session_id;
     }
 
-    galay::kernel::Task<std::optional<bool>> touch(std::string_view session_id,
-                                                   const McpSessionPolicy& policy)
+    bool touch(std::string_view session_id, const McpSessionPolicy& policy) noexcept
     {
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return std::nullopt;
-        }
-        AsyncMutexGuard guard(&m_mutex);
+        Shard& shard = shard_for(session_id);
+        SpinLockGuard guard{shard.lock};
         const auto now = std::chrono::steady_clock::now();
-        auto it = m_sessions.find(std::string(session_id));
-        if (it == m_sessions.end()) {
-            co_return false;
+        evict_expired_locked(shard, policy, now);
+        auto it = shard.index.find(session_id);
+        if (it == shard.index.end()) {
+            return false;
         }
-        if (is_expired(it->second, policy, now)) {
-            m_sessions.erase(it);
-            co_return false;
+        if (is_expired(it->second->record, policy, now)) {
+            erase_node_locked(shard, it->second);
+            return false;
         }
-        it->second.last_active_at = now;
-        co_return true;
+        it->second->record.last_active_at = now;
+        shard.idle_lru.splice(shard.idle_lru.end(), shard.idle_lru, it->second);
+        return true;
     }
 
-    galay::kernel::Task<std::optional<bool>> remove(const std::string& session_id,
-                                                    const McpSessionPolicy& policy)
+    bool remove(std::string_view session_id, const McpSessionPolicy& policy) noexcept
     {
-        auto locked = co_await m_mutex.lock();
-        if (!locked) {
-            co_return std::nullopt;
-        }
-        AsyncMutexGuard guard(&m_mutex);
+        Shard& shard = shard_for(session_id);
+        SpinLockGuard guard{shard.lock};
         const auto now = std::chrono::steady_clock::now();
-        auto it = m_sessions.find(session_id);
-        if (it == m_sessions.end()) {
-            co_return false;
+        auto it = shard.index.find(session_id);
+        if (it == shard.index.end()) {
+            return false;
         }
-        const bool active = !is_expired(it->second, policy, now);
-        m_sessions.erase(it);
-        co_return active;
+        const bool active = !is_expired(it->second->record, policy, now);
+        erase_node_locked(shard, it->second);
+        return active;
     }
 
-    void clear() { m_sessions.clear(); }
+    void clear() noexcept
+    {
+        for (auto& shard : m_shards) {
+            SpinLockGuard guard{shard.lock};
+            shard.index.clear();
+            shard.created_fifo.clear();
+            shard.idle_lru.clear();
+        }
+        m_total_sessions.store(0, std::memory_order_release);
+    }
 
 private:
-    galay::kernel::AsyncMutex m_mutex;
-    std::unordered_map<std::string, HttpSessionRecord> m_sessions;
+    struct SessionNode;
+    using IdleList = std::list<SessionNode>;
+    using CreatedList = std::list<typename IdleList::iterator>;
+
+    struct SessionNode {
+        std::string id;
+        HttpSessionRecord record;
+        typename CreatedList::iterator created_it{};
+    };
+
+    struct alignas(64) Shard {
+        AtomicSpinLock lock;
+        IdleList idle_lru;
+        CreatedList created_fifo;
+        std::unordered_map<std::string,
+                           typename IdleList::iterator,
+                           TransparentStringHash,
+                           std::equal_to<>> index;
+    };
+
+    Shard& shard_for(std::string_view session_id) noexcept
+    {
+        const std::size_t h = TransparentStringHash{}(session_id);
+        return m_shards[h & (kShardCount - 1)];
+    }
+
+    void erase_node_locked(Shard& shard, typename IdleList::iterator idle_it) noexcept
+    {
+        shard.index.erase(idle_it->id);
+        shard.created_fifo.erase(idle_it->created_it);
+        shard.idle_lru.erase(idle_it);
+        m_total_sessions.fetch_sub(1, std::memory_order_release);
+    }
+
+    void evict_expired_locked(Shard& shard,
+                              const McpSessionPolicy& policy,
+                              std::chrono::steady_clock::time_point now) noexcept
+    {
+        if (policy.idle_timeout > std::chrono::milliseconds::zero()) {
+            while (!shard.idle_lru.empty() &&
+                   (now - shard.idle_lru.front().record.last_active_at) > policy.idle_timeout) {
+                erase_node_locked(shard, shard.idle_lru.begin());
+            }
+        }
+        if (policy.max_age > std::chrono::milliseconds::zero()) {
+            while (!shard.created_fifo.empty() &&
+                   (now - shard.created_fifo.front()->record.created_at) > policy.max_age) {
+                erase_node_locked(shard, shard.created_fifo.front());
+            }
+        }
+    }
+
+    std::array<Shard, kShardCount> m_shards;
+    std::atomic<std::size_t> m_total_sessions{0};
 };
 
 inline std::expected<void, McpError> validate_http_auth(const McpHttpAuthPolicy& auth_policy,
@@ -446,32 +625,53 @@ inline void apply_http_server_policy(http::HttpServerPolicy& dst,
     }
 }
 
+inline bool ascii_iequals(std::string_view a, std::string_view b) noexcept
+{
+    if (a.size() != b.size()) {
+        return false;
+    }
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        unsigned char ca = static_cast<unsigned char>(a[i]);
+        unsigned char cb = static_cast<unsigned char>(b[i]);
+        if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
 inline bool is_valid_local_origin(http::HttpRequest& req)
 {
     const std::string origin = req.header().header_pairs().get_value("Origin");
     if (origin.empty()) {
         return true;
     }
-    auto matches_prefix = [](std::string_view value, std::string_view prefix) {
-        if (value == prefix) {
+    auto matches_prefix = [](std::string_view value, std::string_view prefix) noexcept {
+        if (value.size() < prefix.size() || !ascii_iequals(value.substr(0, prefix.size()), prefix)) {
+            return false;
+        }
+        if (value.size() == prefix.size()) {
             return true;
         }
-        if (value.size() > prefix.size() + 1 &&
-            value.substr(0, prefix.size()) == prefix &&
-            value[prefix.size()] == ':') {
-            for (char c : value.substr(prefix.size() + 1)) {
-                if (c < '0' || c > '9') {
-                    return false;
-                }
-            }
-            return true;
+        if (value[prefix.size()] != ':') {
+            return false;
         }
-        return false;
+        const std::string_view port_str = value.substr(prefix.size() + 1);
+        if (port_str.empty() || port_str.size() > 5) {
+            return false;
+        }
+        uint32_t port = 0;
+        const auto [ptr, ec] = std::from_chars(
+            port_str.data(), port_str.data() + port_str.size(), port);
+        return ec == std::errc{} && ptr == port_str.data() + port_str.size() &&
+               port >= 1 && port <= 65535;
     };
     return matches_prefix(origin, "http://localhost") ||
-           matches_prefix(origin, "http://127.0.0.1") ||
            matches_prefix(origin, "https://localhost") ||
-           matches_prefix(origin, "https://127.0.0.1");
+           matches_prefix(origin, "http://127.0.0.1") ||
+           matches_prefix(origin, "https://127.0.0.1") ||
+           matches_prefix(origin, "http://[::1]") ||
+           matches_prefix(origin, "https://[::1]");
 }
 
 template <typename Expected>
@@ -498,6 +698,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
     const std::string_view reason = http::http_status_code_to_string_view(
         static_cast<http::HttpStatusCode>(status_code));
     const std::string_view reason_text = reason.empty() ? std::string_view("Error") : reason;
+    const bool omit_content_type = (status_code == 202 || status_code == 204) && response_json.empty();
 
     std::string wire;
     wire.reserve(server_name.size() + server_version.size() + content_length.size() +
@@ -514,23 +715,26 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
         wire += "\r\nMcp-Session-Id: ";
         wire.append(session_id.data(), session_id.size());
     }
-    wire += "\r\nContent-Type: application/json\r\nConnection: ";
+    if (!omit_content_type) {
+        wire += "\r\nContent-Type: application/json";
+    }
+    wire += "\r\nConnection: ";
     wire += keep_alive ? "keep-alive" : "close";
     wire += "\r\nContent-Length: ";
     wire += content_length;
     wire += "\r\n\r\n";
-    wire.append(response_json.data(), response_json.size());
+    if (!response_json.empty()) {
+        wire.append(response_json.data(), response_json.size());
+    }
 
-    auto erase_tracked_connection = [&]() -> galay::kernel::Task<void> {
+    auto erase_tracked_connection = [&]() noexcept {
         if (tracker == nullptr) {
-            co_return;
+            return;
         }
         if (lease != nullptr) {
-            log_task_status(co_await tracker->erase(*lease), "erase_connection");
+            tracker->erase(*lease);
         } else {
-            log_task_status(
-                co_await tracker->erase_fd(conn.get_socket().handle().fd),
-                "erase_connection");
+            tracker->erase_fd(conn.get_socket().handle().fd);
         }
     };
 
@@ -540,7 +744,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
         if (!sent) {
             MCP_LOG_DEBUG("[http_server]", "response send failed error={}",
                           sent.error().message());
-            log_task_status(co_await erase_tracked_connection(), "erase_tracked_connection");
+            erase_tracked_connection();
             auto close_res = co_await conn.close();
             if (!close_res) {
                 MCP_LOG_DEBUG("[http_server]", "connection close after send failure failed error={}",
@@ -553,7 +757,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
         }
     }
     if (close_after_send) {
-        log_task_status(co_await erase_tracked_connection(), "erase_tracked_connection");
+        erase_tracked_connection();
         auto close_res = co_await conn.close();
         if (!close_res) {
             MCP_LOG_DEBUG("[http_server]", "connection close failed error={}",

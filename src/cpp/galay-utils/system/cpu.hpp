@@ -68,12 +68,13 @@ struct CpuMask {
 cpus_from_mask(const CpuMask& mask)
 {
     std::vector<unsigned> cpus;
-    for (unsigned cpu = 0; cpu < mask.size * 8; ++cpu) {
+    const std::size_t bit_count = mask.size * 8;
+    for (std::size_t cpu = 0; cpu < bit_count; ++cpu) {
         if (CPU_ISSET_S(cpu, mask.size, mask.data.get())) {
-            if (cpu >= kMaxCpuIdBound) {
+            if (cpu >= static_cast<std::size_t>(kMaxCpuIdBound)) {
                 return std::unexpected(std::make_error_code(std::errc::value_too_large));
             }
-            cpus.push_back(cpu);
+            cpus.push_back(static_cast<unsigned>(cpu));
         }
     }
     return cpus;
@@ -474,8 +475,10 @@ public:
         auto actual = cpu_affinity();
         if (!actual) {
             // 回读失败时尽力回滚原掩码，保留引发失败的回读错误码。
-            const auto rollback = detail::apply_cpu_mask(0, *previous);
-            return std::unexpected(actual ? rollback.error() : actual.error());
+            if (const auto rollback = detail::apply_cpu_mask(0, *previous); !rollback) {
+                // Keep primary readback error when best-effort rollback also fails.
+            }
+            return std::unexpected(actual.error());
         }
         return actual;
 #else
@@ -503,8 +506,10 @@ public:
         }
         auto actual = cpu_affinity();
         if (!actual) {
-            const auto rollback = detail::apply_cpu_mask(0, *previous);
-            return std::unexpected(actual ? rollback.error() : actual.error());
+            if (const auto rollback = detail::apply_cpu_mask(0, *previous); !rollback) {
+                // Keep primary readback error when best-effort rollback also fails.
+            }
+            return std::unexpected(actual.error());
         }
         return CpuAffinityGuard{std::this_thread::get_id(), std::move(*previous),
                                 std::move(*actual), std::nullopt};

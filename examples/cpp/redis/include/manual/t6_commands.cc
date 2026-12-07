@@ -267,7 +267,7 @@ Task<void> test_all_redis_commands(IOScheduler* scheduler)
         if (!values.empty() && values[0].is_array()) {
             auto arr = values[0].to_array();
             std::cout << "   [PASSED] LRANGE returned " << arr.size() << " items: ";
-            for (auto& item : arr) {
+            for (const auto& item : arr) {
                 std::cout << item.to_string() << " ";
             }
             std::cout << std::endl;
@@ -339,7 +339,7 @@ Task<void> test_all_redis_commands(IOScheduler* scheduler)
         if (!values.empty() && values[0].is_array()) {
             auto arr = values[0].to_array();
             std::cout << "   [PASSED] SMEMBERS returned " << arr.size() << " members: ";
-            for (auto& member : arr) {
+            for (const auto& member : arr) {
                 std::cout << member.to_string() << " ";
             }
             std::cout << std::endl;
@@ -400,7 +400,7 @@ Task<void> test_all_redis_commands(IOScheduler* scheduler)
         if (!values.empty() && values[0].is_array()) {
             auto arr = values[0].to_array();
             std::cout << "   [PASSED] ZRANGE returned " << arr.size() << " members: ";
-            for (auto& member : arr) {
+            for (const auto& member : arr) {
                 std::cout << member.to_string() << " ";
             }
             std::cout << std::endl;
@@ -508,7 +508,7 @@ Task<void> test_execute_command(IOScheduler* scheduler)
         if (!values.empty() && values[0].is_array()) {
             auto arr = values[0].to_array();
             std::cout << "   [PASSED] EXECUTE MGET returned: ";
-            for (auto& val : arr) {
+            for (const auto& val : arr) {
                 std::cout << val.to_string() << " ";
             }
             std::cout << std::endl;

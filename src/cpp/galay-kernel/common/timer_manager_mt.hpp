@@ -68,7 +68,7 @@ public:
     explicit ThreadSafeTimerManager(uint64_t tickDuration = 1000000ULL)
         : m_wheelSize(0)
         , m_pendingSize(0)
-        , m_tickDuration(tickDuration)
+        , m_tickDuration(tickDuration > 0 ? tickDuration : 1ULL)
         , m_startTime(std::chrono::steady_clock::now())
     {
     }
@@ -91,11 +91,12 @@ public:
         // 触发过期时间计算（延迟计算）
         timer->get_expire_time();
 
-        // 无锁入队
+        // 先递增计数再入队，避免消费者先出队 fetch_sub 造成无符号下溢；失败时回滚
+        m_pendingSize.fetch_add(1, std::memory_order_acq_rel);
         if (m_pendingQueue.enqueue(std::move(timer))) {
-            m_pendingSize.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
+        m_pendingSize.fetch_sub(1, std::memory_order_acq_rel);
         return false;
     }
 
@@ -110,12 +111,14 @@ public:
         for (const auto& timer : timers) {
             if (timer) {
                 timer->get_expire_time();
+                m_pendingSize.fetch_add(1, std::memory_order_acq_rel);
                 if (m_pendingQueue.enqueue(timer)) {
                     ++count;
+                } else {
+                    m_pendingSize.fetch_sub(1, std::memory_order_acq_rel);
                 }
             }
         }
-        m_pendingSize.fetch_add(count, std::memory_order_relaxed);
         return count;
     }
 
@@ -175,7 +178,7 @@ public:
      */
     void set_tick_duration(uint64_t tickDuration) noexcept
     {
-        m_tickDuration = tickDuration;
+        m_tickDuration = tickDuration > 0 ? tickDuration : 1ULL;
         reset();
     }
 
@@ -188,11 +191,16 @@ public:
     {
         Timer::ptr timer;
         while (m_pendingQueue.try_dequeue(timer)) {
+            if (timer) {
+                timer->on_wheel_clear();
+                timer.reset();
+            }
         }
 
         m_core.drain([](Timer* node) {
             Timer::ptr self = std::move(node->m_wheel_self);
-            (void)self;
+            node->on_wheel_clear();
+            self.reset();
         });
 
         m_pendingSize.store(0, std::memory_order_relaxed);

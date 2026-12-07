@@ -53,7 +53,7 @@ public:
         m_free_head = entry.next_free;
         entry.next_free = kInvalidSlot;
         entry.active = true;
-        entry.value = T{};
+        reset_value(entry.value);
         ++m_size;
         return Allocated{slot, entry.generation, &entry.value};
     }
@@ -64,7 +64,7 @@ public:
             return;
         }
         auto& entry = m_entries[slot];
-        entry.value = T{};
+        reset_value(entry.value);
         entry.active = false;
         ++entry.generation;
         if (entry.generation == 0) {
@@ -105,6 +105,14 @@ public:
     uint32_t capacity() const noexcept { return m_capacity; }
 
 private:
+    static void reset_value(T& value) noexcept {
+        if constexpr (requires { value.reset(); }) {
+            value.reset();
+        } else {
+            value = T{};
+        }
+    }
+
     struct Entry {
         uint32_t generation = 1;
         uint32_t next_free = kInvalidSlot;

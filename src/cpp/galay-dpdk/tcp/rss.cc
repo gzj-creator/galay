@@ -51,22 +51,33 @@ select_source_port(const galay::tcp::TcpStack& stack, const Port& port, uint16_t
     const auto count = static_cast<uint32_t>(range.last) - range.first + 1;
     const auto start = entropy % count;
     const auto mode = port.rss_mode();
+    std::optional<uint16_t> reusable_tw;
     for (uint32_t offset = 0; offset < count; ++offset) {
         const auto candidate = static_cast<uint16_t>(range.first + (start + offset) % count);
-        if (!stack.port_available(remote, remote_port, candidate)) {
+        const bool free_now = stack.port_available(remote, remote_port, candidate);
+        const bool tw_reusable = !free_now && !reusable_tw.has_value() &&
+                                 stack.port_reusable_time_wait(remote, remote_port, candidate);
+        if (!free_now && !tw_reusable) {
             continue;
         }
-        if (port.queue_count() == 1) {
+        if (port.queue_count() > 1) {
+            const auto target = rss_queue(
+                galay::tcp::TcpFlow{stack.config().address, remote, candidate, remote_port},
+                port.rss_key(), port.rss_reta(), mode);
+            if (!target) {
+                return std::unexpected(target.error());
+            }
+            if (*target != queue) {
+                continue;
+            }
+        }
+        if (free_now) {
             return candidate;
         }
-        const auto target = rss_queue(galay::tcp::TcpFlow{stack.config().address, remote, candidate, remote_port},
-                                      port.rss_key(), port.rss_reta(), mode);
-        if (!target) {
-            return std::unexpected(target.error());
-        }
-        if (*target == queue) {
-            return candidate;
-        }
+        reusable_tw = candidate;
+    }
+    if (reusable_tw) {
+        return *reusable_tw;
     }
     return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
 }
@@ -104,12 +115,19 @@ SourcePortPool::create(const Port& port, uint16_t queue, net::Ipv4Address local_
 
 std::expected<uint16_t, DpdkError> SourcePortPool::acquire(const galay::tcp::TcpStack& stack) noexcept {
     const size_t n = m_ports.size();
+    std::optional<uint16_t> reusable_tw;
     for (size_t probed = 0; probed < n; ++probed) {
         const uint16_t candidate = m_ports[m_cursor];
         m_cursor = (m_cursor + 1 == n) ? 0 : m_cursor + 1;
         if (stack.port_available(m_remote_ip, m_remote_port, candidate)) {
             return candidate;
         }
+        if (!reusable_tw && stack.port_reusable_time_wait(m_remote_ip, m_remote_port, candidate)) {
+            reusable_tw = candidate;
+        }
+    }
+    if (reusable_tw) {
+        return *reusable_tw;
     }
     return std::unexpected(DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL});
 }

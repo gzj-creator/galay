@@ -5291,7 +5291,12 @@ void HpackEncoder::encode_literal(size_t name_index,
 void HpackEncoder::set_max_table_size(size_t size)
 {
     m_dynamic_table.set_max_size(size);
-    m_table_size_update_pending = true;
+    if (!m_table_size_update_pending) {
+        m_min_pending_table_size = size;
+        m_table_size_update_pending = true;
+    } else if (size < m_min_pending_table_size) {
+        m_min_pending_table_size = size;
+    }
     m_pending_table_size = size;
 }
 
@@ -5343,11 +5348,14 @@ std::string HpackEncoder::encode(const std::vector<Http2HeaderField>& headers)
     std::string output;
     output.reserve(headers.size() * 32);  // 粗略估算每个头部字段 ~32 字节
     
-    // 如果有待处理的表大小更新
+    // 如果有待处理的表大小更新（RFC 7541 §4.1：若期间出现更小中间值，需先编码最小水线再编码终值）
     if (m_table_size_update_pending) {
-        // 动态表大小更新: 001xxxxx
-        encode_integer(m_pending_table_size, 5, 0x20, output);
+        if (m_min_pending_table_size < m_pending_table_size) {
+            encode_integer(static_cast<uint32_t>(m_min_pending_table_size), 5, 0x20, output);
+        }
+        encode_integer(static_cast<uint32_t>(m_pending_table_size), 5, 0x20, output);
         m_table_size_update_pending = false;
+        m_min_pending_table_size = SIZE_MAX;
     }
     
     for (const auto& field : headers) {
@@ -5477,6 +5485,7 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
     size_t length,
     FieldConsumer&& on_field)
 {
+    m_last_header_list_size_exceeded = false;
     if (data == nullptr && length != 0) {
         return std::unexpected(Http2ErrorCode::kCompressionError);
     }
@@ -5488,9 +5497,14 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
     const uint8_t* end = data + length;
     size_t header_list_size = 0;
     bool seen_header_field = false;
+    bool list_size_exceeded = false;
     auto check_and_account_size = [&](size_t field_size) noexcept {
+        if (list_size_exceeded) {
+            return false;
+        }
         if (field_size > m_max_header_list_size ||
             header_list_size > m_max_header_list_size - field_size) {
+            list_size_exceeded = true;
             return false;
         }
         header_list_size += field_size;
@@ -5508,11 +5522,13 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
             }
 
             const Http2HeaderField* field = get_field(*index_result);
-            if (!field || !check_and_account_size(field->size())) {
+            if (!field) {
                 return std::unexpected(Http2ErrorCode::kCompressionError);
             }
             seen_header_field = true;
-            on_field(*field);
+            if (check_and_account_size(field->size())) {
+                on_field(*field);
+            }
         } else if ((byte & 0xE0) == 0x20) {
             // 动态表大小更新: 001xxxxx（RFC 7541 §4.2: 必须位于头部块开头）
             if (seen_header_field) {
@@ -5555,15 +5571,20 @@ std::expected<void, Http2ErrorCode> HpackDecoder::decode_fields_impl(
             }
 
             Http2HeaderField field{std::move(name), std::move(*value_result)};
-            if (!check_and_account_size(field.size())) {
-                return std::unexpected(Http2ErrorCode::kCompressionError);
-            }
+            const bool within_limit = check_and_account_size(field.size());
             if (add_to_table) {
                 m_dynamic_table.add(field);
             }
             seen_header_field = true;
-            on_field(std::move(field));
+            if (within_limit) {
+                on_field(std::move(field));
+            }
         }
+    }
+
+    if (list_size_exceeded) {
+        m_last_header_list_size_exceeded = true;
+        return std::unexpected(Http2ErrorCode::kCompressionError);
     }
 
     return {};
@@ -5589,21 +5610,74 @@ std::expected<HpackDecoder::RequestTarget, Http2ErrorCode>
 HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
 {
     RequestTarget target;
+    bool seen_regular = false;
+    bool seen_method = false;
+    bool seen_scheme = false;
+    bool seen_authority = false;
+    bool seen_path = false;
+    bool header_invalid = false;
+
     auto status = decode_fields_impl(data, length, [&](auto&& field) {
-        if (field.name == ":method") {
-            target.method = std::forward<decltype(field)>(field).value;
-        } else if (field.name == ":path") {
-            target.path = std::forward<decltype(field)>(field).value;
-        } else if (field.name == "if-none-match") {
+        if (header_invalid) {
+            return;
+        }
+        const std::string_view name = field.name;
+        const std::string_view value = field.value;
+        if (!name.empty() && name.front() == ':') {
+            if (seen_regular || !is_valid_http2_header_value(value)) {
+                header_invalid = true;
+                return;
+            }
+            if (name == ":method") {
+                if (seen_method || value.empty()) {
+                    header_invalid = true;
+                    return;
+                }
+                seen_method = true;
+                target.method = std::forward<decltype(field)>(field).value;
+            } else if (name == ":path") {
+                if (seen_path || value.empty()) {
+                    header_invalid = true;
+                    return;
+                }
+                seen_path = true;
+                target.path = std::forward<decltype(field)>(field).value;
+            } else if (name == ":scheme") {
+                if (seen_scheme || value.empty()) {
+                    header_invalid = true;
+                    return;
+                }
+                seen_scheme = true;
+            } else if (name == ":authority") {
+                if (seen_authority) {
+                    header_invalid = true;
+                    return;
+                }
+                seen_authority = true;
+            } else {
+                header_invalid = true;
+            }
+            return;
+        }
+
+        seen_regular = true;
+        if (!is_valid_http2_regular_request_header(name, value)) {
+            header_invalid = true;
+            return;
+        }
+        if (name == "if-none-match") {
             target.if_none_match = std::forward<decltype(field)>(field).value;
-        } else if (field.name == "range") {
+        } else if (name == "range") {
             target.range = std::forward<decltype(field)>(field).value;
-        } else if (field.name == "if-range") {
+        } else if (name == "if-range") {
             target.if_range = std::forward<decltype(field)>(field).value;
         }
     });
     if (!status) {
         return std::unexpected(status.error());
+    }
+    if (header_invalid) {
+        return std::unexpected(Http2ErrorCode::kProtocolError);
     }
     return target;
 }

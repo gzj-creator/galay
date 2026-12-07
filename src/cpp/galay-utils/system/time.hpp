@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
+#include <limits>
 #include <string>
 
 namespace galay::utils {
@@ -202,7 +203,22 @@ public:
      */
     template<typename Duration>
     static Deadline from_now(Duration timeout) {
-        return Deadline(Clock::now() + std::chrono::duration_cast<duration>(timeout));
+        const auto now = Clock::now();
+        const auto delta = std::chrono::duration_cast<duration>(timeout);
+        if (delta <= duration::zero()) {
+            const duration now_rep = now.time_since_epoch();
+            const duration min_rep = time_point::min().time_since_epoch();
+            if (now_rep < duration::zero() && delta < min_rep - now_rep) {
+                return Deadline(time_point::min());
+            }
+            return Deadline(now + delta);
+        }
+        const duration now_rep = now.time_since_epoch();
+        const duration max_rep = time_point::max().time_since_epoch();
+        if (now_rep >= duration::zero() && delta > max_rep - now_rep) {
+            return Deadline(time_point::max());
+        }
+        return Deadline(now + delta);
     }
 
     /**
@@ -303,14 +319,16 @@ public:
             value = m_initial;
             break;
         case Strategy::Linear:
-            value = m_initial + m_step * m_attempts;
+            value = linear_value();
             break;
         case Strategy::Exponential:
             value = exponential_value();
             break;
         }
 
-        ++m_attempts;
+        if (m_attempts < std::numeric_limits<std::size_t>::max()) {
+            ++m_attempts;
+        }
         return std::min(value, m_max);
     }
 
@@ -350,6 +368,22 @@ private:
     static duration clamp_duration(Duration value) {
         const auto converted = std::chrono::duration_cast<duration>(value);
         return converted < duration::zero() ? duration::zero() : converted;
+    }
+
+    duration linear_value() const noexcept {
+        if (m_initial >= m_max) {
+            return m_max;
+        }
+        if (m_step <= duration::zero() || m_attempts == 0) {
+            return m_initial;
+        }
+        const auto remaining = m_max.count() - m_initial.count();
+        const auto step_ns = m_step.count();
+        if (static_cast<unsigned __int128>(step_ns) * static_cast<unsigned __int128>(m_attempts) >=
+            static_cast<unsigned __int128>(remaining)) {
+            return m_max;
+        }
+        return duration(m_initial.count() + static_cast<duration::rep>(step_ns * m_attempts));
     }
 
     duration exponential_value() const {

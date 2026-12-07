@@ -5,8 +5,8 @@
 
 #include "../common/benchmark_environment.h"
 
-#include <galay/cpp/galay-mcp/v1/server/http_server.h>
-#include <galay/cpp/galay-mcp/v1/server/stdio_server.h>
+#include <galay/cpp/galay-mcp/v2/server/http_server.h>
+#include <galay/cpp/galay-mcp/v2/server/stdio_server.h>
 
 #include <atomic>
 #include <charconv>
@@ -71,14 +71,14 @@ std::string make_large_schema()
     return schema;
 }
 
-std::vector<galay::mcp::PromptArgument> make_large_arguments()
+std::vector<galay::mcp::v2::PromptArgument> make_large_arguments()
 {
     constexpr std::size_t argumentCount = 64;
     constexpr std::size_t descriptionBytes = 128;
-    std::vector<galay::mcp::PromptArgument> arguments;
+    std::vector<galay::mcp::v2::PromptArgument> arguments;
     arguments.reserve(argumentCount);
     for (std::size_t i = 0; i < argumentCount; ++i) {
-        galay::mcp::PromptArgument argument;
+        galay::mcp::v2::PromptArgument argument;
         argument.name = "argument" + std::to_string(i);
         argument.description = std::string(descriptionBytes, 'a');
         argument.required = (i % 3) == 0;
@@ -196,23 +196,23 @@ Function make_counting_function(const std::shared_ptr<CopyStats>& stats)
 
 BenchmarkResult run_stdio_registration(std::size_t registrations,
                                       const std::string& schemaTemplate,
-                                      const std::vector<galay::mcp::PromptArgument>& argumentsTemplate)
+                                      const std::vector<galay::mcp::v2::PromptArgument>& argumentsTemplate)
 {
     auto stats = std::make_shared<CopyStats>();
-    galay::mcp::McpStdioServer server;
+    galay::mcp::v2::McpStdioServer server;
 
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < registrations; ++i) {
         const std::string suffix = std::to_string(i);
         auto tool =
-            make_counting_function<galay::mcp::McpStdioServer::ToolHandler, StdioToolHandler>(stats);
+            make_counting_function<galay::mcp::v2::McpStdioServer::ToolHandler, StdioToolHandler>(stats);
         auto resource =
-            make_counting_function<galay::mcp::McpStdioServer::ResourceReader, StdioResourceReader>(stats);
+            make_counting_function<galay::mcp::v2::McpStdioServer::ResourceReader, StdioResourceReader>(stats);
         auto prompt =
-            make_counting_function<galay::mcp::McpStdioServer::PromptGetter, StdioPromptGetter>(stats);
+            make_counting_function<galay::mcp::v2::McpStdioServer::PromptGetter, StdioPromptGetter>(stats);
 
         std::string schema = schemaTemplate;
-        std::vector<galay::mcp::PromptArgument> arguments = argumentsTemplate;
+        std::vector<galay::mcp::v2::PromptArgument> arguments = argumentsTemplate;
 
         server.add_tool("stdio-tool-" + suffix,
                        "Stdio tool " + suffix,
@@ -238,23 +238,23 @@ BenchmarkResult run_stdio_registration(std::size_t registrations,
 
 BenchmarkResult run_http_registration(std::size_t registrations,
                                      const std::string& schemaTemplate,
-                                     const std::vector<galay::mcp::PromptArgument>& argumentsTemplate)
+                                     const std::vector<galay::mcp::v2::PromptArgument>& argumentsTemplate)
 {
     auto stats = std::make_shared<CopyStats>();
-    galay::mcp::McpHttpServer server("127.0.0.1", 0, 1, 1);
+    galay::mcp::v2::McpHttpServer server("127.0.0.1", 0, 1, 1);
 
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < registrations; ++i) {
         const std::string suffix = std::to_string(i);
         auto tool =
-            make_counting_function<galay::mcp::McpHttpServer::ToolHandler, HttpToolHandler>(stats);
+            make_counting_function<galay::mcp::v2::McpHttpServer::ToolHandler, HttpToolHandler>(stats);
         auto resource =
-            make_counting_function<galay::mcp::McpHttpServer::ResourceReader, HttpResourceReader>(stats);
+            make_counting_function<galay::mcp::v2::McpHttpServer::ResourceReader, HttpResourceReader>(stats);
         auto prompt =
-            make_counting_function<galay::mcp::McpHttpServer::PromptGetter, HttpPromptGetter>(stats);
+            make_counting_function<galay::mcp::v2::McpHttpServer::PromptGetter, HttpPromptGetter>(stats);
 
         std::string schema = schemaTemplate;
-        std::vector<galay::mcp::PromptArgument> arguments = argumentsTemplate;
+        std::vector<galay::mcp::v2::PromptArgument> arguments = argumentsTemplate;
 
         server.add_tool("http-tool-" + suffix,
                        "HTTP tool " + suffix,

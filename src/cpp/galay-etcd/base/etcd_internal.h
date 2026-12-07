@@ -5,12 +5,11 @@
  * @version 1.0.0
  *
  * @details 提供 etcd 客户端内部使用的辅助函数，包括：
- *          - JSON 解析与字段提取（基于 serde 模块）
- *          - Base64 编解码
+ *          - JSON 解析与字段提取（基于 serde 模块，零热路径错误上下文构造）
+ *          - 单缓冲区直写 Base64 + JSON + HTTP POST 报文编码
  *          - 端点地址解析
- *          - etcd v3 REST API 请求体构建
- *          - etcd v3 REST API 响应体解析
- *          - Watch 事件解析
+ *          - etcd v3 REST API 请求体构建与鉴权辅助
+ *          - etcd v3 REST API 响应体解析与 Watch 事件流解析
  *          这些函数仅供内部实现使用，不对外暴露。
  */
 
@@ -25,6 +24,7 @@
 #include <serde/json/json.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <charconv>
 #include <cstddef>
@@ -41,11 +41,6 @@
 namespace galay::etcd::internal
 {
 
-/**
- * @brief 去除 ASCII 空白字符
- * @param value 输入字符串视图
- * @return 去除首尾 ASCII 空白后的视图
- */
 inline std::string_view trim_ascii(std::string_view value)
 {
     size_t begin = 0;
@@ -59,22 +54,11 @@ inline std::string_view trim_ascii(std::string_view value)
     return value.substr(begin, end - begin);
 }
 
-/**
- * @brief ASCII 字符转小写
- * @param ch 输入字符
- * @return 小写字符
- */
 inline char to_lower_ascii(char ch)
 {
     return static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
 }
 
-/**
- * @brief 忽略 ASCII 大小写比较两个字符串
- * @param lhs 左值
- * @param rhs 右值
- * @return 完全相等返回 true
- */
 inline bool equals_ascii_ignore_case(std::string_view lhs, std::string_view rhs)
 {
     if (lhs.size() != rhs.size()) {
@@ -86,6 +70,24 @@ inline bool equals_ascii_ignore_case(std::string_view lhs, std::string_view rhs)
         }
     }
     return true;
+}
+
+inline bool contains_ascii_substring_ignore_case(std::string_view haystack,
+                                                 std::string_view needle) noexcept
+{
+    if (needle.empty()) {
+        return true;
+    }
+    if (haystack.size() < needle.size()) {
+        return false;
+    }
+    const size_t limit = haystack.size() - needle.size();
+    for (size_t i = 0; i <= limit; ++i) {
+        if (equals_ascii_ignore_case(haystack.substr(i, needle.size()), needle)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 /**
@@ -110,11 +112,24 @@ inline bool contains_ascii_token_ignore_case(std::string_view value, std::string
     return false;
 }
 
-/**
- * @brief 将字符串视图解析为有符号 64 位整数
- * @param value 待解析的字符串视图
- * @return 解析成功返回整数值，失败返回 std::nullopt
- */
+inline bool has_invalid_header_chars(std::string_view value) noexcept
+{
+    for (unsigned char ch : value) {
+        if (ch == '\r' || ch == '\n' || ch == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+inline std::string_view trim_leading_slash_view(std::string_view path) noexcept
+{
+    while (!path.empty() && path.front() == '/') {
+        path.remove_prefix(1);
+    }
+    return path;
+}
+
 inline std::optional<int64_t> parse_signed_int(std::string_view value)
 {
     if (value.empty()) {
@@ -130,13 +145,6 @@ inline std::optional<int64_t> parse_signed_int(std::string_view value)
     return parsed;
 }
 
-/**
- * @brief 从 JSON 元素中提取 64 位整数
- * @details 依次尝试 int64、uint64 和字符串三种类型，
- *          若为 uint64 则检查是否在 int64 范围内。
- * @param element serde JSON 元素
- * @return 成功提取返回整数值，失败返回 std::nullopt
- */
 inline std::optional<int64_t> as_int64(const json::Json& element)
 {
     auto int64_result = element.as_int64();
@@ -159,12 +167,6 @@ inline std::optional<int64_t> as_int64(const json::Json& element)
     return std::nullopt;
 }
 
-/**
- * @brief 从 JSON 对象中查找并提取整数字段
- * @param object JSON 对象
- * @param field 字段名
- * @return 成功提取返回整数值，字段不存在或类型不匹配返回 std::nullopt
- */
 inline std::optional<int64_t> find_int_field(const json::Json& object, std::string_view field)
 {
     const json::Json field_value = object.at(field);
@@ -174,51 +176,57 @@ inline std::optional<int64_t> find_int_field(const json::Json& object, std::stri
     return as_int64(field_value);
 }
 
-/**
- * @brief 从 JSON 对象中查找并提取字符串字段
- * @param object JSON 对象
- * @param field 字段名
- * @return 成功提取返回字符串值，字段不存在或类型不匹配返回 std::nullopt
- */
-inline std::optional<std::string> find_string_field(const json::Json& object, std::string_view field)
+inline std::optional<std::string_view> find_string_view_field(const json::Json& object,
+                                                              std::string_view field)
 {
     const json::Json field_value = object.at(field);
     if (!field_value.valid()) {
         return std::nullopt;
     }
-
     auto string_result = field_value.as_string();
     if (!string_result.has_value()) {
         return std::nullopt;
     }
-    return std::string(string_result.value());
+    return string_result.value();
 }
 
-/**
- * @brief 创建 JSON 解析错误
- * @param context 错误上下文描述
- * @param message serde JSON 错误消息
- * @return 包含上下文和错误描述的 EtcdError
- */
-inline EtcdError make_json_parse_error(const std::string& context, const std::string& message)
+inline std::optional<std::string> find_string_field(const json::Json& object, std::string_view field)
 {
-    return EtcdError(EtcdErrorType::kParse, context + ": " + message);
+    auto view = find_string_view_field(object, field);
+    if (!view.has_value()) {
+        return std::nullopt;
+    }
+    return std::string(*view);
 }
 
-/**
- * @brief 将字符串解析为 JSON 对象
- * @param body JSON 字符串
- * @param parser JSON 解析器
- * @param parse_error 输出参数，解析失败时写入错误信息（可为 nullptr）
- * @param context 错误上下文描述
- * @return 成功返回 JSON 对象，失败返回 std::nullopt
- * @note 返回值及其派生子值仅在同一线程下一次 parse 之前有效。
- */
+inline EtcdError make_json_parse_error(std::string_view context, std::string_view message)
+{
+    std::string full;
+    full.reserve(context.size() + 2 + message.size());
+    full.append(context);
+    full.append(": ");
+    full.append(message);
+    return EtcdError(EtcdErrorType::kParse, std::move(full));
+}
+
+inline EtcdError make_json_parse_error(std::string_view context,
+                                       std::string_view subcontext,
+                                       std::string_view message)
+{
+    std::string full;
+    full.reserve(context.size() + subcontext.size() + 2 + message.size());
+    full.append(context);
+    full.append(subcontext);
+    full.append(": ");
+    full.append(message);
+    return EtcdError(EtcdErrorType::kParse, std::move(full));
+}
+
 inline std::optional<json::Json> parse_json_object(
-    const std::string& body,
+    std::string_view body,
     json::Parser& parser,
     EtcdError* parse_error,
-    const std::string& context)
+    std::string_view context)
 {
     auto doc_result = parser.parse(body);
     if (!doc_result.has_value()) {
@@ -239,12 +247,6 @@ inline std::optional<json::Json> parse_json_object(
     return doc;
 }
 
-/**
- * @brief 规范化 API 路径前缀
- * @details 确保前缀以 '/' 开头且不以 '/' 结尾，空字符串默认为 "/v3"。
- * @param prefix 原始前缀字符串
- * @return 规范化后的前缀字符串
- */
 inline std::string normalize_api_prefix(std::string prefix)
 {
     if (prefix.empty()) {
@@ -259,13 +261,6 @@ inline std::string normalize_api_prefix(std::string prefix)
     return prefix;
 }
 
-/**
- * @brief 计算 etcd 前缀查询的范围结束键
- * @details 根据 etcd 的范围查询语义，计算给定键之后的前缀范围结束键。
- *          从右向左找到第一个小于 0xFF 的字节并加 1，截断该字节之后的内容。
- * @param key 前缀键
- * @return 范围结束键；若所有字节均为 0xFF 则返回单个 '\0'
- */
 inline std::string make_prefix_range_end(std::string key)
 {
     for (std::ptrdiff_t i = static_cast<std::ptrdiff_t>(key.size()) - 1; i >= 0; --i) {
@@ -279,21 +274,105 @@ inline std::string make_prefix_range_end(std::string key)
     return std::string(1, '\0');
 }
 
-/**
- * @brief 将数据编码为 Base64 字符串
- * @param data 待编码的数据视图
- * @return Base64 编码后的字符串
- */
-inline std::string encode_base64(std::string_view data)
+[[nodiscard]] constexpr size_t base64_encoded_size(size_t raw_len) noexcept
 {
-    return galay::utils::Base64Util::base64_encode_view(data);
+    return ((raw_len + 2) / 3) * 4;
 }
 
-/**
- * @brief 将 Base64 字符串解码为原始数据
- * @param data Base64 编码的字符串视图
- * @return 解码成功返回解码后的字符串，解码失败返回 std::nullopt
- */
+inline void append_base64_bytes(std::string& out, const uint8_t* bytes, size_t len)
+{
+    static constexpr char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    size_t i = 0;
+    while (i + 3 <= len) {
+        const uint32_t triple =
+            (static_cast<uint32_t>(bytes[i]) << 16) |
+            (static_cast<uint32_t>(bytes[i + 1]) << 8) |
+            static_cast<uint32_t>(bytes[i + 2]);
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
+        out.push_back(kAlphabet[triple & 0x3Fu]);
+        i += 3;
+    }
+
+    const size_t rem = len - i;
+    if (rem == 1) {
+        const uint32_t triple = static_cast<uint32_t>(bytes[i]) << 16;
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back('=');
+        out.push_back('=');
+    } else if (rem == 2) {
+        const uint32_t triple =
+            (static_cast<uint32_t>(bytes[i]) << 16) |
+            (static_cast<uint32_t>(bytes[i + 1]) << 8);
+        out.push_back(kAlphabet[(triple >> 18) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 12) & 0x3Fu]);
+        out.push_back(kAlphabet[(triple >> 6) & 0x3Fu]);
+        out.push_back('=');
+    }
+}
+
+inline void append_base64_raw(std::string& out, std::string_view data)
+{
+    append_base64_bytes(out, reinterpret_cast<const uint8_t*>(data.data()), data.size());
+}
+
+[[nodiscard]] inline std::optional<size_t> find_prefix_increment_index(std::string_view key) noexcept
+{
+    for (size_t idx = key.size(); idx > 0; --idx) {
+        if (static_cast<unsigned char>(key[idx - 1]) < 0xFFu) {
+            return idx - 1;
+        }
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] inline size_t prefix_range_end_base64_size(std::string_view key) noexcept
+{
+    const auto inc_idx = find_prefix_increment_index(key);
+    if (!inc_idx.has_value()) {
+        return 4; // "\0" -> "AA=="
+    }
+    return base64_encoded_size(*inc_idx + 1);
+}
+
+inline void append_prefix_range_end_base64(std::string& out, std::string_view key)
+{
+    const auto inc_idx = find_prefix_increment_index(key);
+    if (!inc_idx.has_value()) {
+        out.append("AA==", 4);
+        return;
+    }
+
+    const size_t total_len = *inc_idx + 1;
+    const size_t full_prefix_triples = (*inc_idx / 3) * 3;
+    if (full_prefix_triples > 0) {
+        append_base64_bytes(
+            out,
+            reinterpret_cast<const uint8_t*>(key.data()),
+            full_prefix_triples);
+    }
+
+    std::array<uint8_t, 3> tail{};
+    const size_t tail_len = total_len - full_prefix_triples;
+    for (size_t i = 0; i + 1 < tail_len; ++i) {
+        tail[i] = static_cast<uint8_t>(key[full_prefix_triples + i]);
+    }
+    tail[tail_len - 1] = static_cast<uint8_t>(static_cast<unsigned char>(key[*inc_idx]) + 1u);
+    append_base64_bytes(out, tail.data(), tail_len);
+}
+
+inline std::string encode_base64(std::string_view data)
+{
+    std::string out;
+    out.reserve(base64_encoded_size(data.size()));
+    append_base64_raw(out, data);
+    return out;
+}
+
 inline std::optional<std::string> decode_base64(std::string_view data)
 {
     auto decoded = galay::utils::Base64Util::base64_decode_expected(data);
@@ -303,11 +382,28 @@ inline std::optional<std::string> decode_base64(std::string_view data)
     return std::move(*decoded);
 }
 
-/**
- * @brief 端点地址解析结果
- * @details 存储 http/https 端点地址的解析结果，
- *          包含主机名、端口、是否为安全连接以及是否为 IPv6 地址。
- */
+[[nodiscard]] inline std::string_view format_int64_stack(int64_t value,
+                                                         char (&buffer)[24]) noexcept
+{
+    auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    if (ec != std::errc{}) {
+        buffer[0] = '0';
+        return std::string_view(buffer, 1);
+    }
+    return std::string_view(buffer, static_cast<size_t>(ptr - buffer));
+}
+
+[[nodiscard]] inline std::string_view format_size_stack(size_t value,
+                                                        char (&buffer)[24]) noexcept
+{
+    auto [ptr, ec] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+    if (ec != std::errc{}) {
+        buffer[0] = '0';
+        return std::string_view(buffer, 1);
+    }
+    return std::string_view(buffer, static_cast<size_t>(ptr - buffer));
+}
+
 struct ParsedEndpoint
 {
     std::string host;      ///< 主机名或 IP 地址
@@ -316,13 +412,6 @@ struct ParsedEndpoint
     bool ipv6 = false;     ///< 是否为 IPv6 地址
 };
 
-/**
- * @brief 解析 etcd 端点地址
- * @details 支持格式：http(s)://host:port、http(s)://[ipv6]:port，
- *          未指定端口时 http 默认 80，https 默认 443。
- * @param endpoint 端点地址字符串
- * @return 解析成功返回 ParsedEndpoint，格式错误返回错误消息
- */
 inline std::expected<ParsedEndpoint, std::string> parse_endpoint(const std::string& endpoint)
 {
     constexpr std::string_view kHttpPrefix = "http://";
@@ -401,15 +490,6 @@ inline std::expected<ParsedEndpoint, std::string> parse_endpoint(const std::stri
     return parsed;
 }
 
-/**
- * @brief 构建 HTTP Host 头
- * @details 根据 IPv4/IPv6 格式化主机名和端口为 Host 头字符串，
- *          IPv6 地址会被方括号包裹。
- * @param host 主机名
- * @param port 端口号
- * @param ipv6 是否为 IPv6 地址
- * @return 格式化的 Host 头字符串
- */
 inline std::string build_host_header(const std::string& host, uint16_t port, bool ipv6)
 {
     if (ipv6) {
@@ -418,28 +498,57 @@ inline std::string build_host_header(const std::string& host, uint16_t port, boo
     return host + ":" + std::to_string(port);
 }
 
-/**
- * @brief 获取线程本地的 JSON 解析器实例
- * @details 返回 thread_local 的 serde 解析器，避免频繁创建和销毁解析器。
- * @return 线程本地的 serde 解析器引用
- */
 inline json::Parser& thread_local_json_parser()
 {
     thread_local json::Parser parser;
     return parser;
 }
 
-/**
- * @brief 解析 etcd 成功响应的 JSON 对象
- * @details 解析 JSON 响应体并检查是否包含 etcd 服务端错误（code != 0），
- *          若存在服务端错误则返回 Server 类型的 EtcdError。
- * @param body JSON 响应体字符串
- * @param context 错误上下文描述
- * @return 成功返回 JSON 对象，失败返回 EtcdError
- */
+inline std::optional<EtcdError> extract_etcd_error_envelope(const json::Json& root)
+{
+    if (const json::Json error_field = root.at("error"); error_field.valid()) {
+        if (error_field.is_object()) {
+            const auto code = find_int_field(error_field, "grpc_code")
+                .or_else([&] { return find_int_field(error_field, "code"); });
+            const std::string message =
+                find_string_field(error_field, "message")
+                    .or_else([&] { return find_string_field(error_field, "error"); })
+                    .value_or("etcd server stream error");
+            if (code.has_value()) {
+                return EtcdError(
+                    EtcdErrorType::kServer,
+                    "code=" + std::to_string(*code) + ", message=" + message);
+            }
+            return EtcdError(EtcdErrorType::kServer, message);
+        }
+        if (auto err_str = error_field.as_string(); err_str.has_value() && !err_str->empty()) {
+            const auto code = find_int_field(root, "code");
+            if (code.has_value()) {
+                return EtcdError(
+                    EtcdErrorType::kServer,
+                    "code=" + std::to_string(*code) + ", message=" + std::string(*err_str));
+            }
+            return EtcdError(EtcdErrorType::kServer, std::string(*err_str));
+        }
+    }
+
+    if (auto error_code = find_int_field(root, "code");
+        error_code.has_value() && error_code.value() != 0) {
+        const std::string message =
+            find_string_field(root, "message")
+                .or_else([&] { return find_string_field(root, "error"); })
+                .value_or("etcd server returned error");
+        return EtcdError(
+            EtcdErrorType::kServer,
+            "code=" + std::to_string(error_code.value()) + ", message=" + message);
+    }
+
+    return std::nullopt;
+}
+
 inline std::expected<json::Json, EtcdError> parse_etcd_success_object(
-    const std::string& body,
-    const std::string& context)
+    std::string_view body,
+    std::string_view context)
 {
     EtcdError parse_error(EtcdErrorType::kSuccess);
     auto root = parse_json_object(body, thread_local_json_parser(), &parse_error, context);
@@ -447,28 +556,46 @@ inline std::expected<json::Json, EtcdError> parse_etcd_success_object(
         return std::unexpected(std::move(parse_error));
     }
 
-    if (auto error_code = find_int_field(root.value(), "code");
-        error_code.has_value() && error_code.value() != 0) {
-        const std::string message =
-            find_string_field(root.value(), "message")
-                .value_or("etcd server returned error");
-        return std::unexpected(EtcdError(
-            EtcdErrorType::kServer,
-            "code=" + std::to_string(error_code.value()) + ", message=" + message));
+    if (auto server_err = extract_etcd_error_envelope(root.value()); server_err.has_value()) {
+        return std::unexpected(std::move(*server_err));
     }
 
     return root.value();
 }
 
-/**
- * @brief 从 JSON 对象中解析键值对(kvs)数组
- * @param object JSON 对象
- * @param context 错误上下文描述
- * @return 成功返回键值对列表，字段不存在返回空列表，解析失败返回 EtcdError
- */
+inline std::expected<EtcdKeyValue, EtcdError> parse_kv_object(
+    const json::Json& kv_object,
+    std::string_view context)
+{
+    const auto encoded_key = find_string_view_field(kv_object, "key");
+    if (!encoded_key.has_value()) {
+        return std::unexpected(make_json_parse_error(context, "missing key in kv item"));
+    }
+
+    const auto decoded_key = decode_base64(*encoded_key);
+    if (!decoded_key.has_value()) {
+        return std::unexpected(make_json_parse_error(context, "failed to decode base64 key"));
+    }
+
+    const auto encoded_value = find_string_view_field(kv_object, "value").value_or(std::string_view{});
+    const auto decoded_value = decode_base64(encoded_value);
+    if (!decoded_value.has_value()) {
+        return std::unexpected(make_json_parse_error(context, "failed to decode base64 value"));
+    }
+
+    EtcdKeyValue item;
+    item.key = std::move(*decoded_key);
+    item.value = std::move(*decoded_value);
+    item.create_revision = find_int_field(kv_object, "create_revision").value_or(0);
+    item.mod_revision = find_int_field(kv_object, "mod_revision").value_or(0);
+    item.version = find_int_field(kv_object, "version").value_or(0);
+    item.lease = find_int_field(kv_object, "lease").value_or(0);
+    return item;
+}
+
 inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_kvs_from_object(
     const json::Json& object,
-    const std::string& context)
+    std::string_view context)
 {
     const json::Json kvs_field = object.at("kvs");
     if (!kvs_field.valid()) {
@@ -476,44 +603,18 @@ inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_kvs_from_object
     }
 
     if (!kvs_field.is_array()) {
-        return std::unexpected(make_json_parse_error(context + ".kvs as array", "JSON value is not an array"));
+        return std::unexpected(
+            make_json_parse_error(context, ".kvs as array", "JSON value is not an array"));
     }
 
     std::vector<EtcdKeyValue> kvs;
     kvs.reserve(kvs_field.size());
 
-    auto parse_kv_object = [](const json::Json& kv_object,
-                            const std::string& kv_context) -> std::expected<EtcdKeyValue, EtcdError> {
-        const auto encoded_key = find_string_field(kv_object, "key");
-        if (!encoded_key.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": missing key in kv item"));
-        }
-
-        const auto decoded_key = decode_base64(encoded_key.value());
-        if (!decoded_key.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": failed to decode base64 key"));
-        }
-
-        const auto encoded_value = find_string_field(kv_object, "value").value_or("");
-        const auto decoded_value = decode_base64(encoded_value);
-        if (!decoded_value.has_value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::kParse, kv_context + ": failed to decode base64 value"));
-        }
-
-        EtcdKeyValue item;
-        item.key = decoded_key.value();
-        item.value = decoded_value.value();
-        item.create_revision = find_int_field(kv_object, "create_revision").value_or(0);
-        item.mod_revision = find_int_field(kv_object, "mod_revision").value_or(0);
-        item.version = find_int_field(kv_object, "version").value_or(0);
-        item.lease = find_int_field(kv_object, "lease").value_or(0);
-        return item;
-    };
-
     for (size_t index = 0; index < kvs_field.size(); ++index) {
         const json::Json kv_element = kvs_field.at(index);
         if (!kv_element.is_object()) {
-            return std::unexpected(make_json_parse_error(context + ".kv item as object", "JSON value is not an object"));
+            return std::unexpected(
+                make_json_parse_error(context, ".kv item as object", "JSON value is not an object"));
         }
 
         auto parsed_kv = parse_kv_object(kv_element, context);
@@ -526,51 +627,6 @@ inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_kvs_from_object
     return kvs;
 }
 
-/**
- * @brief 解析单个键值对 JSON 对象
- * @details 从 JSON 对象中提取 key、value（Base64 解码）以及
- *          create_revision、mod_revision、version、lease 等元数据。
- * @param kv_object 键值对 JSON 对象
- * @param context 错误上下文描述
- * @return 成功返回 EtcdKeyValue，解析失败返回 EtcdError
- */
-inline std::expected<EtcdKeyValue, EtcdError> parse_kv_object(
-    const json::Json& kv_object,
-    const std::string& context)
-{
-    const auto encoded_key = find_string_field(kv_object, "key");
-    if (!encoded_key.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": missing key in kv item"));
-    }
-
-    const auto decoded_key = decode_base64(encoded_key.value());
-    if (!decoded_key.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": failed to decode base64 key"));
-    }
-
-    const auto encoded_value = find_string_field(kv_object, "value").value_or("");
-    const auto decoded_value = decode_base64(encoded_value);
-    if (!decoded_value.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, context + ": failed to decode base64 value"));
-    }
-
-    EtcdKeyValue item;
-    item.key = decoded_key.value();
-    item.value = decoded_value.value();
-    item.create_revision = find_int_field(kv_object, "create_revision").value_or(0);
-    item.mod_revision = find_int_field(kv_object, "mod_revision").value_or(0);
-    item.version = find_int_field(kv_object, "version").value_or(0);
-    item.lease = find_int_field(kv_object, "lease").value_or(0);
-    return item;
-}
-
-/**
- * @brief 构造以字符串为输出sink的serde流式JSON写入器
- * @param out 接收JSON文本的字符串
- * @return 绑定sink的 json::stream::StreamWriter
- * @note StreamWriter失败粘滞：中间写入调用的返回值可安全丢弃，
- *       最终必须检查 finish() 的结果。
- */
 inline json::stream::StreamWriter make_json_writer(std::string& out)
 {
     return json::stream::StreamWriter{[&out](std::string_view text) -> json::result<void> {
@@ -579,19 +635,89 @@ inline json::stream::StreamWriter make_json_writer(std::string& out)
     }};
 }
 
-/**
- * @brief 构建 Put 请求的 JSON 请求体
- * @details 将键和值进行 Base64 编码，可选地附加租约 ID，
- *          生成符合 etcd v3 REST API 格式的请求体。
- * @param key 键名
- * @param value 值
- * @param lease_id 可选的租约 ID
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
-inline std::expected<std::string, EtcdError> build_put_request_body(
+// ---- Single-buffer direct JSON + Base64 + HTTP encoders (E-PERF-1) ----
+
+template <typename BodyWriterFn>
+inline void serialize_post_with_body_writer(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view api_path,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    size_t exact_body_size,
+    BodyWriterFn&& write_body)
+{
+    const std::string_view rel_path = trim_leading_slash_view(api_path);
+    const std::string_view conn_val = keepalive ? "keep-alive" : "close";
+    const bool include_auth = !auth_token.empty() && !has_invalid_header_chars(auth_token);
+
+    char len_buf[24];
+    const std::string_view len_str = format_size_stack(exact_body_size, len_buf);
+
+    // "POST " (5) + api_prefix + "/" (1) + rel_path + " HTTP/1.1\r\n" (11)
+    // + "Host: " (6) + host_header + "\r\n" (2)
+    // + "Accept: application/json\r\n" (26)
+    // + "Connection: " (12) + conn_val + "\r\n" (2)
+    // + ["Authorization: " (15) + auth_token + "\r\n" (2)]
+    // + "Content-Type: application/json\r\n" (32)
+    // + "Content-Length: " (16) + len_str + "\r\n\r\n" (4)
+    const size_t header_size =
+        5 + api_prefix.size() + 1 + rel_path.size() + 11 +
+        6 + host_header.size() + 2 +
+        26 +
+        12 + conn_val.size() + 2 +
+        (include_auth ? (15 + auth_token.size() + 2) : 0) +
+        32 +
+        16 + len_str.size() + 4;
+
+    out.clear();
+    out.reserve(header_size + exact_body_size);
+
+    out.append("POST ", 5);
+    out.append(api_prefix);
+    out.push_back('/');
+    out.append(rel_path);
+    out.append(" HTTP/1.1\r\nHost: ", 17);
+    out.append(host_header);
+    out.append("\r\nAccept: application/json\r\nConnection: ", 40);
+    out.append(conn_val);
+    if (include_auth) {
+        out.append("\r\nAuthorization: ", 17);
+        out.append(auth_token);
+    }
+    out.append("\r\nContent-Type: application/json\r\nContent-Length: ", 50);
+    out.append(len_str);
+    out.append("\r\n\r\n", 4);
+
+    write_body(out);
+}
+
+inline void serialize_post_raw_body(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view api_path,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    std::string_view body)
+{
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        api_path,
+        host_header,
+        keepalive,
+        auth_token,
+        body.size(),
+        [body](std::string& dst) { dst.append(body); });
+}
+
+inline std::expected<size_t, EtcdError> compute_put_body_size(
     std::string_view key,
     std::string_view value,
-    std::optional<int64_t> lease_id = std::nullopt)
+    std::optional<int64_t> lease_id,
+    std::string_view lease_digits)
 {
     if (key.empty()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
@@ -599,38 +725,89 @@ inline std::expected<std::string, EtcdError> build_put_request_body(
     if (lease_id.has_value() && lease_id.value() <= 0) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "lease id must be positive"));
     }
-
-    std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("key");
-    (void)writer.string(encode_base64(key));
-    (void)writer.key("value");
-    (void)writer.string(encode_base64(value));
+    // {"key":"...","value":"..."} -> 8 + k + 11 + v + 2 = 21 + k + v
+    size_t size = 21 + base64_encoded_size(key.size()) + base64_encoded_size(value.size());
     if (lease_id.has_value()) {
-        (void)writer.key("lease");
-        (void)writer.string(std::to_string(lease_id.value()));
+        // ","lease":"... -> 11 + digits
+        size += 11 + lease_digits.size();
     }
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode put request body: " + done.error()));
+    return size;
+}
+
+inline void append_put_body_unchecked(
+    std::string& out,
+    std::string_view key,
+    std::string_view value,
+    bool has_lease,
+    std::string_view lease_digits)
+{
+    out.append("{\"key\":\"", 8);
+    append_base64_raw(out, key);
+    out.append("\",\"value\":\"", 11);
+    append_base64_raw(out, value);
+    if (has_lease) {
+        out.append("\",\"lease\":\"", 11);
+        out.append(lease_digits);
     }
+    out.append("\"}", 2);
+}
+
+inline std::expected<std::string, EtcdError> build_put_request_body(
+    std::string_view key,
+    std::string_view value,
+    std::optional<int64_t> lease_id = std::nullopt)
+{
+    char lease_buf[24];
+    const std::string_view lease_digits = lease_id.has_value()
+        ? format_int64_stack(*lease_id, lease_buf)
+        : std::string_view{};
+    auto exact_size = compute_put_body_size(key, value, lease_id, lease_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    std::string body;
+    body.reserve(*exact_size);
+    append_put_body_unchecked(body, key, value, lease_id.has_value(), lease_digits);
     return body;
 }
 
-/**
- * @brief 构建 Range(Get) 请求的 JSON 请求体
- * @details 支持精确匹配和前缀查询，可选返回数量限制。
- * @param key 键名
- * @param prefix 是否为前缀查询
- * @param limit 返回数量限制
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
-inline std::expected<std::string, EtcdError> build_get_request_body(
+inline std::expected<void, EtcdError> serialize_put_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
     std::string_view key,
-    bool prefix = false,
-    std::optional<int64_t> limit = std::nullopt)
+    std::string_view value,
+    std::optional<int64_t> lease_id = std::nullopt)
+{
+    char lease_buf[24];
+    const std::string_view lease_digits = lease_id.has_value()
+        ? format_int64_stack(*lease_id, lease_buf)
+        : std::string_view{};
+    auto exact_size = compute_put_body_size(key, value, lease_id, lease_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "kv/put",
+        host_header,
+        keepalive,
+        auth_token,
+        *exact_size,
+        [key, value, has_lease = lease_id.has_value(), lease_digits](std::string& dst) {
+            append_put_body_unchecked(dst, key, value, has_lease, lease_digits);
+        });
+    return {};
+}
+
+inline std::expected<size_t, EtcdError> compute_get_body_size(
+    std::string_view key,
+    bool prefix,
+    std::optional<int64_t> limit,
+    std::string_view limit_digits)
 {
     if (key.empty()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
@@ -638,310 +815,585 @@ inline std::expected<std::string, EtcdError> build_get_request_body(
     if (limit.has_value() && limit.value() <= 0) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "limit must be positive"));
     }
-
-    std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("key");
-    (void)writer.string(encode_base64(key));
+    // {"key":"..."} -> 8 + k + 2 = 10 + k
+    size_t size = 10 + base64_encoded_size(key.size());
     if (prefix) {
-        (void)writer.key("range_end");
-        (void)writer.string(encode_base64(make_prefix_range_end(std::string(key))));
+        // ,"range_end":"..." -> 14 + r + 1 = 15 + r
+        size += 15 + prefix_range_end_base64_size(key);
     }
     if (limit.has_value()) {
-        (void)writer.key("limit");
-        (void)writer.number(limit.value());
+        // ,"limit":<digits> -> 9 + digits
+        size += 9 + limit_digits.size();
     }
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode get request body: " + done.error()));
+    return size;
+}
+
+inline void append_get_body_unchecked(
+    std::string& out,
+    std::string_view key,
+    bool prefix,
+    bool has_limit,
+    std::string_view limit_digits)
+{
+    out.append("{\"key\":\"", 8);
+    append_base64_raw(out, key);
+    out.push_back('"');
+    if (prefix) {
+        out.append(",\"range_end\":\"", 14);
+        append_prefix_range_end_base64(out, key);
+        out.push_back('"');
     }
+    if (has_limit) {
+        out.append(",\"limit\":", 9);
+        out.append(limit_digits);
+    }
+    out.push_back('}');
+}
+
+inline std::expected<std::string, EtcdError> build_get_request_body(
+    std::string_view key,
+    bool prefix = false,
+    std::optional<int64_t> limit = std::nullopt)
+{
+    char limit_buf[24];
+    const std::string_view limit_digits = limit.has_value()
+        ? format_int64_stack(*limit, limit_buf)
+        : std::string_view{};
+    auto exact_size = compute_get_body_size(key, prefix, limit, limit_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    std::string body;
+    body.reserve(*exact_size);
+    append_get_body_unchecked(body, key, prefix, limit.has_value(), limit_digits);
     return body;
 }
 
-/**
- * @brief 构建 DeleteRange 请求的 JSON 请求体
- * @details 支持精确删除和前缀删除。
- * @param key 键名
- * @param prefix 是否为前缀删除
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
-inline std::expected<std::string, EtcdError> build_delete_request_body(
+inline std::expected<void, EtcdError> serialize_get_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
     std::string_view key,
-    bool prefix = false)
+    bool prefix = false,
+    std::optional<int64_t> limit = std::nullopt)
+{
+    char limit_buf[24];
+    const std::string_view limit_digits = limit.has_value()
+        ? format_int64_stack(*limit, limit_buf)
+        : std::string_view{};
+    auto exact_size = compute_get_body_size(key, prefix, limit, limit_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "kv/range",
+        host_header,
+        keepalive,
+        auth_token,
+        *exact_size,
+        [key, prefix, has_limit = limit.has_value(), limit_digits](std::string& dst) {
+            append_get_body_unchecked(dst, key, prefix, has_limit, limit_digits);
+        });
+    return {};
+}
+
+inline std::expected<size_t, EtcdError> compute_delete_body_size(
+    std::string_view key,
+    bool prefix)
 {
     if (key.empty()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
-
-    std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("key");
-    (void)writer.string(encode_base64(key));
+    size_t size = 10 + base64_encoded_size(key.size());
     if (prefix) {
-        (void)writer.key("range_end");
-        (void)writer.string(encode_base64(make_prefix_range_end(std::string(key))));
+        size += 15 + prefix_range_end_base64_size(key);
     }
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode delete request body: " + done.error()));
+    return size;
+}
+
+inline void append_delete_body_unchecked(std::string& out, std::string_view key, bool prefix)
+{
+    out.append("{\"key\":\"", 8);
+    append_base64_raw(out, key);
+    out.push_back('"');
+    if (prefix) {
+        out.append(",\"range_end\":\"", 14);
+        append_prefix_range_end_base64(out, key);
+        out.push_back('"');
     }
+    out.push_back('}');
+}
+
+inline std::expected<std::string, EtcdError> build_delete_request_body(
+    std::string_view key,
+    bool prefix = false)
+{
+    auto exact_size = compute_delete_body_size(key, prefix);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    std::string body;
+    body.reserve(*exact_size);
+    append_delete_body_unchecked(body, key, prefix);
     return body;
 }
 
-/**
- * @brief 构建 LeaseGrant 请求的 JSON 请求体
- * @param ttl_seconds 租约的存活时间（秒）
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
+inline std::expected<void, EtcdError> serialize_delete_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    std::string_view key,
+    bool prefix = false)
+{
+    auto exact_size = compute_delete_body_size(key, prefix);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "kv/deleterange",
+        host_header,
+        keepalive,
+        auth_token,
+        *exact_size,
+        [key, prefix](std::string& dst) { append_delete_body_unchecked(dst, key, prefix); });
+    return {};
+}
+
 inline std::expected<std::string, EtcdError> build_lease_grant_request_body(int64_t ttl_seconds)
 {
     if (ttl_seconds <= 0) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "ttl must be positive"));
     }
+    char ttl_buf[24];
+    const std::string_view ttl_digits = format_int64_stack(ttl_seconds, ttl_buf);
     std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("TTL");
-    (void)writer.number(ttl_seconds);
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode lease grant request body: " + done.error()));
-    }
+    body.reserve(8 + ttl_digits.size());
+    body.append("{\"TTL\":", 7);
+    body.append(ttl_digits);
+    body.push_back('}');
     return body;
 }
 
-/**
- * @brief 构建 LeaseKeepAlive 请求的 JSON 请求体
- * @param lease_id 需要续期的租约 ID
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
+inline std::expected<void, EtcdError> serialize_lease_grant_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    int64_t ttl_seconds)
+{
+    if (ttl_seconds <= 0) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "ttl must be positive"));
+    }
+    char ttl_buf[24];
+    const std::string_view ttl_digits = format_int64_stack(ttl_seconds, ttl_buf);
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "lease/grant",
+        host_header,
+        keepalive,
+        auth_token,
+        8 + ttl_digits.size(),
+        [ttl_digits](std::string& dst) {
+            dst.append("{\"TTL\":", 7);
+            dst.append(ttl_digits);
+            dst.push_back('}');
+        });
+    return {};
+}
+
 inline std::expected<std::string, EtcdError> build_lease_keep_alive_request_body(int64_t lease_id)
 {
     if (lease_id <= 0) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "lease id must be positive"));
     }
+    char id_buf[24];
+    const std::string_view id_digits = format_int64_stack(lease_id, id_buf);
     std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("ID");
-    (void)writer.string(std::to_string(lease_id));
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode lease keepalive request body: " + done.error()));
-    }
+    body.reserve(9 + id_digits.size());
+    body.append("{\"ID\":\"", 7);
+    body.append(id_digits);
+    body.append("\"}", 2);
     return body;
 }
 
-/**
- * @brief 构建 LeaseRevoke 请求的 JSON 请求体
- * @param lease_id 需要吊销的租约 ID
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
 inline std::expected<std::string, EtcdError> build_lease_revoke_request_body(int64_t lease_id)
 {
     return build_lease_keep_alive_request_body(lease_id);
 }
 
-/**
- * @brief 构建 Watch 创建请求的 JSON 请求体
- * @details 将键进行 Base64 编码，按需写入 prefix range_end、start_revision、prev_kv 与 progress_notify。
- * @param key 需要监听的键
- * @param options Watch 选项
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
-inline std::expected<std::string, EtcdError> build_watch_request_body(
+inline std::expected<void, EtcdError> serialize_lease_id_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view api_path,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    int64_t lease_id)
+{
+    if (lease_id <= 0) {
+        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "lease id must be positive"));
+    }
+    char id_buf[24];
+    const std::string_view id_digits = format_int64_stack(lease_id, id_buf);
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        api_path,
+        host_header,
+        keepalive,
+        auth_token,
+        9 + id_digits.size(),
+        [id_digits](std::string& dst) {
+            dst.append("{\"ID\":\"", 7);
+            dst.append(id_digits);
+            dst.append("\"}", 2);
+        });
+    return {};
+}
+
+inline std::expected<size_t, EtcdError> compute_watch_body_size(
     std::string_view key,
-    const EtcdWatchOptions& options = {})
+    const EtcdWatchOptions& options,
+    std::string_view rev_digits)
 {
     if (key.empty()) {
         return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "key must not be empty"));
     }
     if (options.start_revision.has_value() && options.start_revision.value() <= 0) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "watch start_revision must be positive"));
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kInvalidParam, "watch start_revision must be positive"));
     }
-
-    std::string body;
-    auto writer = make_json_writer(body);
-    auto check_step = [](json::result<void> step) -> std::optional<EtcdError> {
-        if (!step.has_value()) {
-            return EtcdError(EtcdErrorType::kInternal, "encode watch request body: " + step.error());
-        }
-        return std::nullopt;
-    };
-    if (auto err = check_step(writer.start_object())) {
-        return std::unexpected(std::move(*err));
-    }
-    if (auto err = check_step(writer.key("create_request"))) {
-        return std::unexpected(std::move(*err));
-    }
-    if (auto err = check_step(writer.start_object())) {
-        return std::unexpected(std::move(*err));
-    }
-    if (auto err = check_step(writer.key("key"))) {
-        return std::unexpected(std::move(*err));
-    }
-    if (auto err = check_step(writer.string(encode_base64(key)))) {
-        return std::unexpected(std::move(*err));
-    }
+    // {"create_request":{"key":"..."}} -> 26 + k + 3 = 29 + k
+    size_t size = 29 + base64_encoded_size(key.size());
     if (options.prefix) {
-        if (auto err = check_step(writer.key("range_end"))) {
-            return std::unexpected(std::move(*err));
-        }
-        if (auto err = check_step(writer.string(encode_base64(make_prefix_range_end(std::string(key)))))) {
-            return std::unexpected(std::move(*err));
-        }
+        size += 15 + prefix_range_end_base64_size(key);
     }
     if (options.start_revision.has_value()) {
-        if (auto err = check_step(writer.key("start_revision"))) {
-            return std::unexpected(std::move(*err));
-        }
-        if (auto err = check_step(writer.string(std::to_string(options.start_revision.value())))) {
-            return std::unexpected(std::move(*err));
-        }
+        // ,"start_revision":"..." -> 20 + digits
+        size += 20 + rev_digits.size();
     }
     if (options.prev_kv) {
-        if (auto err = check_step(writer.key("prev_kv"))) {
-            return std::unexpected(std::move(*err));
-        }
-        if (auto err = check_step(writer.boolean(true))) {
-            return std::unexpected(std::move(*err));
-        }
+        // ,"prev_kv":true -> 15
+        size += 15;
     }
     if (options.progress_notify) {
-        if (auto err = check_step(writer.key("progress_notify"))) {
-            return std::unexpected(std::move(*err));
-        }
-        if (auto err = check_step(writer.boolean(true))) {
-            return std::unexpected(std::move(*err));
-        }
+        // ,"progress_notify":true -> 23
+        size += 23;
     }
-    if (auto err = check_step(writer.end_object())) {
-        return std::unexpected(std::move(*err));
+    return size;
+}
+
+inline void append_watch_body_unchecked(
+    std::string& out,
+    std::string_view key,
+    const EtcdWatchOptions& options,
+    std::string_view rev_digits)
+{
+    out.append("{\"create_request\":{\"key\":\"", 26);
+    append_base64_raw(out, key);
+    out.push_back('"');
+    if (options.prefix) {
+        out.append(",\"range_end\":\"", 14);
+        append_prefix_range_end_base64(out, key);
+        out.push_back('"');
     }
-    if (auto err = check_step(writer.end_object())) {
-        return std::unexpected(std::move(*err));
+    if (options.start_revision.has_value()) {
+        out.append(",\"start_revision\":\"", 19);
+        out.append(rev_digits);
+        out.push_back('"');
     }
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode watch request body: " + done.error()));
+    if (options.prev_kv) {
+        out.append(",\"prev_kv\":true", 15);
     }
+    if (options.progress_notify) {
+        out.append(",\"progress_notify\":true", 23);
+    }
+    out.append("}}", 2);
+}
+
+inline std::expected<std::string, EtcdError> build_watch_request_body(
+    std::string_view key,
+    const EtcdWatchOptions& options = {})
+{
+    char rev_buf[24];
+    const std::string_view rev_digits = options.start_revision.has_value()
+        ? format_int64_stack(*options.start_revision, rev_buf)
+        : std::string_view{};
+    auto exact_size = compute_watch_body_size(key, options, rev_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    std::string body;
+    body.reserve(*exact_size);
+    append_watch_body_unchecked(body, key, options, rev_digits);
     return body;
 }
 
-/**
- * @brief 构建 Pipeline 事务(Txn) 请求的 JSON 请求体
- * @details 将多个操作（Put/Get/Delete）编码为 etcd v3 事务格式，
- *          所有操作放入 success 分支，compare 为空（无条件执行）。
- * @param operations Pipeline 操作列表
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
-inline std::expected<std::string, EtcdError> build_txn_body(std::span<const PipelineOp> operations)
+inline std::expected<void, EtcdError> serialize_watch_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    std::string_view key,
+    const EtcdWatchOptions& options = {})
+{
+    char rev_buf[24];
+    const std::string_view rev_digits = options.start_revision.has_value()
+        ? format_int64_stack(*options.start_revision, rev_buf)
+        : std::string_view{};
+    auto exact_size = compute_watch_body_size(key, options, rev_digits);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "watch",
+        host_header,
+        keepalive,
+        auth_token,
+        *exact_size,
+        [key, &options, rev_digits](std::string& dst) {
+            append_watch_body_unchecked(dst, key, options, rev_digits);
+        });
+    return {};
+}
+
+inline std::expected<size_t, EtcdError> compute_txn_body_size(
+    std::span<const PipelineOp> operations)
 {
     if (operations.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline operations must not be empty"));
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kInvalidParam, "pipeline operations must not be empty"));
     }
 
-    std::string body;
-    auto writer = make_json_writer(body);
-    // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-    (void)writer.start_object();
-    (void)writer.key("compare");
-    (void)writer.start_array();
-    (void)writer.end_array();
-    (void)writer.key("success");
-    (void)writer.start_array();
-    for (const auto& op : operations) {
+    // {"compare":[],"success":[...],"failure":[]} -> 25 + items + 15 = 40 + items
+    size_t size = 40;
+    for (size_t idx = 0; idx < operations.size(); ++idx) {
+        const auto& op = operations[idx];
         if (op.key.empty()) {
-            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op key must not be empty"));
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInvalidParam, "pipeline op key must not be empty"));
         }
         if (op.limit.has_value() && op.limit.value() <= 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op limit must be positive"));
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInvalidParam, "pipeline op limit must be positive"));
         }
         if (op.lease_id.has_value() && op.lease_id.value() <= 0) {
-            return std::unexpected(EtcdError(EtcdErrorType::kInvalidParam, "pipeline op lease id must be positive"));
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kInvalidParam, "pipeline op lease id must be positive"));
         }
-
-        (void)writer.start_object();
+        if (idx > 0) {
+            size += 1; // comma
+        }
+        char num_buf[24];
         switch (op.type) {
         case PipelineOpType::Put: {
-            (void)writer.key("request_put");
-            (void)writer.start_object();
-            (void)writer.key("key");
-            (void)writer.string(encode_base64(op.key));
-            (void)writer.key("value");
-            (void)writer.string(encode_base64(op.value));
-            if (op.lease_id.has_value()) {
-                (void)writer.key("lease");
-                (void)writer.string(std::to_string(op.lease_id.value()));
+            const std::string_view lease_digits = op.lease_id.has_value()
+                ? format_int64_stack(*op.lease_id, num_buf)
+                : std::string_view{};
+            // {"request_put":<put>} -> 15 + put + 1 = 16 + put
+            auto inner = compute_put_body_size(op.key, op.value, op.lease_id, lease_digits);
+            if (!inner.has_value()) {
+                return std::unexpected(inner.error());
             }
-            (void)writer.end_object();
+            size += 16 + *inner;
             break;
         }
         case PipelineOpType::Get: {
-            (void)writer.key("request_range");
-            (void)writer.start_object();
-            (void)writer.key("key");
-            (void)writer.string(encode_base64(op.key));
-            if (op.prefix) {
-                (void)writer.key("range_end");
-                (void)writer.string(encode_base64(make_prefix_range_end(op.key)));
+            const std::string_view limit_digits = op.limit.has_value()
+                ? format_int64_stack(*op.limit, num_buf)
+                : std::string_view{};
+            // {"request_range":<get>} -> 17 + get + 1 = 18 + get
+            auto inner = compute_get_body_size(op.key, op.prefix, op.limit, limit_digits);
+            if (!inner.has_value()) {
+                return std::unexpected(inner.error());
             }
-            if (op.limit.has_value()) {
-                (void)writer.key("limit");
-                (void)writer.number(op.limit.value());
-            }
-            (void)writer.end_object();
+            size += 18 + *inner;
             break;
         }
         case PipelineOpType::Delete: {
-            (void)writer.key("request_delete_range");
-            (void)writer.start_object();
-            (void)writer.key("key");
-            (void)writer.string(encode_base64(op.key));
-            if (op.prefix) {
-                (void)writer.key("range_end");
-                (void)writer.string(encode_base64(make_prefix_range_end(op.key)));
+            // {"request_delete_range":<del>} -> 24 + del + 1 = 25 + del
+            auto inner = compute_delete_body_size(op.key, op.prefix);
+            if (!inner.has_value()) {
+                return std::unexpected(inner.error());
             }
-            (void)writer.end_object();
+            size += 25 + *inner;
             break;
         }
         }
-        (void)writer.end_object();
     }
-    (void)writer.end_array();
-    (void)writer.key("failure");
-    (void)writer.start_array();
-    (void)writer.end_array();
-    (void)writer.end_object();
-    if (auto done = writer.finish(); !done.has_value()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kInternal, "encode txn request body: " + done.error()));
+    return size;
+}
+
+inline void append_txn_body_unchecked(std::string& out, std::span<const PipelineOp> operations)
+{
+    out.append("{\"compare\":[],\"success\":[", 25);
+    for (size_t idx = 0; idx < operations.size(); ++idx) {
+        if (idx > 0) {
+            out.push_back(',');
+        }
+        const auto& op = operations[idx];
+        char num_buf[24];
+        switch (op.type) {
+        case PipelineOpType::Put: {
+            const std::string_view lease_digits = op.lease_id.has_value()
+                ? format_int64_stack(*op.lease_id, num_buf)
+                : std::string_view{};
+            out.append("{\"request_put\":", 15);
+            append_put_body_unchecked(out, op.key, op.value, op.lease_id.has_value(), lease_digits);
+            out.push_back('}');
+            break;
+        }
+        case PipelineOpType::Get: {
+            const std::string_view limit_digits = op.limit.has_value()
+                ? format_int64_stack(*op.limit, num_buf)
+                : std::string_view{};
+            out.append("{\"request_range\":", 17);
+            append_get_body_unchecked(out, op.key, op.prefix, op.limit.has_value(), limit_digits);
+            out.push_back('}');
+            break;
+        }
+        case PipelineOpType::Delete: {
+            out.append("{\"request_delete_range\":", 24);
+            append_delete_body_unchecked(out, op.key, op.prefix);
+            out.push_back('}');
+            break;
+        }
+        }
     }
+    out.append("],\"failure\":[]}", 15);
+}
+
+inline std::expected<std::string, EtcdError> build_txn_body(std::span<const PipelineOp> operations)
+{
+    auto exact_size = compute_txn_body_size(operations);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    std::string body;
+    body.reserve(*exact_size);
+    append_txn_body_unchecked(body, operations);
     return body;
 }
 
-/**
- * @brief 构建 Pipeline 事务(Txn) 请求的 JSON 请求体（vector 重载）
- * @param operations Pipeline 操作列表
- * @return 成功返回 JSON 请求体字符串，参数无效返回 EtcdError
- */
 inline std::expected<std::string, EtcdError> build_txn_body(const std::vector<PipelineOp>& operations)
 {
     return build_txn_body(std::span<const PipelineOp>(operations.data(), operations.size()));
 }
 
-/**
- * @brief 解析 Pipeline 事务响应
- * @details 根据 succeeded 字段判断事务是否成功，然后逐条解析
- *          responses 数组中的 Put/Get/Delete 操作结果。
- * @param root 响应 JSON 对象
- * @param operation_types 各操作对应的类型列表
- * @return 成功返回 Pipeline 结果列表，失败返回 EtcdError
- */
+inline std::expected<void, EtcdError> serialize_txn_http_request(
+    std::string& out,
+    std::string_view api_prefix,
+    std::string_view host_header,
+    bool keepalive,
+    std::string_view auth_token,
+    std::span<const PipelineOp> operations)
+{
+    auto exact_size = compute_txn_body_size(operations);
+    if (!exact_size.has_value()) {
+        return std::unexpected(exact_size.error());
+    }
+    serialize_post_with_body_writer(
+        out,
+        api_prefix,
+        "kv/txn",
+        host_header,
+        keepalive,
+        auth_token,
+        *exact_size,
+        [operations](std::string& dst) { append_txn_body_unchecked(dst, operations); });
+    return {};
+}
+
+// ---- Auth (/v3/auth/authenticate) helpers (E-BUG-3) ----
+
+inline std::expected<std::string, EtcdError> build_authenticate_request_body(
+    std::string_view username,
+    std::string_view password)
+{
+    if (username.empty()) {
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kInvalidParam, "auth username must not be empty"));
+    }
+
+    std::string body;
+    body.reserve(28 + username.size() + password.size());
+    auto writer = make_json_writer(body);
+    // StreamWriter 失败粘滞：由 finish() 统一检查。
+    (void)writer.start_object();
+    (void)writer.key("name");
+    (void)writer.string(username);
+    (void)writer.key("password");
+    (void)writer.string(password);
+    (void)writer.end_object();
+    if (auto done = writer.finish(); !done.has_value()) {
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kInternal, "encode authenticate request body: " + done.error()));
+    }
+    return body;
+}
+
+inline std::expected<std::string, EtcdError> parse_authenticate_response_token(
+    std::string_view body)
+{
+    auto root = parse_etcd_success_object(body, "parse authenticate response");
+    if (!root.has_value()) {
+        return std::unexpected(root.error());
+    }
+
+    std::optional<std::string> token = find_string_field(root.value(), "token");
+    if (!token.has_value()) {
+        const json::Json result_field = root.value().at("result");
+        if (result_field.valid() && result_field.is_object()) {
+            token = find_string_field(result_field, "token");
+        }
+    }
+    if (!token.has_value() || token->empty()) {
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kParse, "authenticate response missing token"));
+    }
+    if (has_invalid_header_chars(*token)) {
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kParse, "authenticate response token contains invalid characters"));
+    }
+    return std::move(*token);
+}
+
+[[nodiscard]] inline bool is_unauthenticated_response(int status_code,
+                                                      std::string_view body) noexcept
+{
+    if (status_code == 401) {
+        return true;
+    }
+    if (contains_ascii_substring_ignore_case(body, "invalid auth token") ||
+        contains_ascii_substring_ignore_case(body, "auth token is not provided") ||
+        contains_ascii_substring_ignore_case(body, "auth token is old") ||
+        contains_ascii_substring_ignore_case(body, "unauthenticated")) {
+        return true;
+    }
+    if (body.find("\"code\":16") != std::string_view::npos ||
+        body.find("\"code\": 16") != std::string_view::npos ||
+        body.find("\"grpc_code\":16") != std::string_view::npos ||
+        body.find("\"grpc_code\": 16") != std::string_view::npos) {
+        return true;
+    }
+    return false;
+}
+
+// ---- Response parsers ----
+
 inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_responses(
     const json::Json& root,
     std::span<const PipelineOpType> operation_types)
@@ -950,17 +1402,20 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
     if (succeeded_field.valid()) {
         auto succeeded_result = succeeded_field.as_bool();
         if (succeeded_result.has_value() && !succeeded_result.value()) {
-            return std::unexpected(EtcdError(EtcdErrorType::kServer, "pipeline txn returned succeeded=false"));
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kServer, "pipeline txn returned succeeded=false"));
         }
     }
 
     const json::Json responses_field = root.at("responses");
     if (!responses_field.valid()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, "pipeline txn response missing responses field"));
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kParse, "pipeline txn response missing responses field"));
     }
 
     if (!responses_field.is_array()) {
-        return std::unexpected(make_json_parse_error("parse pipeline responses as array", "JSON value is not an array"));
+        return std::unexpected(
+            make_json_parse_error("parse pipeline responses as array", "JSON value is not an array"));
     }
 
     if (responses_field.size() != operation_types.size()) {
@@ -1047,13 +1502,6 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
     return pipeline_results;
 }
 
-/**
- * @brief 解析 Pipeline 事务响应（PipelineOp 重载）
- * @details 从操作列表中提取类型信息后委托给类型版本的重载。
- * @param root 响应 JSON 对象
- * @param operations Pipeline 操作列表
- * @return 成功返回 Pipeline 结果列表，失败返回 EtcdError
- */
 inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_responses(
     const json::Json& root,
     std::span<const PipelineOp> operations)
@@ -1063,16 +1511,12 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
     for (const auto& op : operations) {
         operation_types.push_back(op.type);
     }
-    return parse_pipeline_responses(root, std::span<const PipelineOpType>(operation_types.data(), operation_types.size()));
+    return parse_pipeline_responses(
+        root,
+        std::span<const PipelineOpType>(operation_types.data(), operation_types.size()));
 }
 
-/**
- * @brief 解析 Put 操作响应
- * @details 解析响应体并检查是否包含 etcd 服务端错误字段。
- * @param body HTTP 响应体
- * @return 成功返回 void，失败返回 EtcdError
- */
-inline std::expected<void, EtcdError> parse_put_response(const std::string& body)
+inline std::expected<void, EtcdError> parse_put_response(std::string_view body)
 {
     auto root = parse_etcd_success_object(body, "parse put response");
     if (!root.has_value()) {
@@ -1081,13 +1525,8 @@ inline std::expected<void, EtcdError> parse_put_response(const std::string& body
     return {};
 }
 
-/**
- * @brief 解析 Range(Get) 操作响应
- * @details 解析响应体中的 kvs 数组，返回键值对列表。
- * @param body HTTP 响应体
- * @return 成功返回键值对列表，失败返回 EtcdError
- */
-inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_get_response_kvs(const std::string& body)
+inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_get_response_kvs(
+    std::string_view body)
 {
     auto root = parse_etcd_success_object(body, "parse get response");
     if (!root.has_value()) {
@@ -1096,13 +1535,7 @@ inline std::expected<std::vector<EtcdKeyValue>, EtcdError> parse_get_response_kv
     return parse_kvs_from_object(root.value(), "parse get response");
 }
 
-/**
- * @brief 解析 DeleteRange 操作响应
- * @details 从响应体中提取 deleted 字段，返回删除的键数量。
- * @param body HTTP 响应体
- * @return 成功返回删除数量，失败返回 EtcdError
- */
-inline std::expected<int64_t, EtcdError> parse_delete_response_deleted_count(const std::string& body)
+inline std::expected<int64_t, EtcdError> parse_delete_response_deleted_count(std::string_view body)
 {
     auto root = parse_etcd_success_object(body, "parse delete response");
     if (!root.has_value()) {
@@ -1111,13 +1544,7 @@ inline std::expected<int64_t, EtcdError> parse_delete_response_deleted_count(con
     return find_int_field(root.value(), "deleted").value_or(0);
 }
 
-/**
- * @brief 解析 LeaseGrant 操作响应
- * @details 从响应体中提取 ID 字段，返回分配的租约 ID。
- * @param body HTTP 响应体
- * @return 成功返回租约 ID，失败返回 EtcdError
- */
-inline std::expected<int64_t, EtcdError> parse_lease_grant_response_id(const std::string& body)
+inline std::expected<int64_t, EtcdError> parse_lease_grant_response_id(std::string_view body)
 {
     auto root = parse_etcd_success_object(body, "parse lease grant response");
     if (!root.has_value()) {
@@ -1133,33 +1560,59 @@ inline std::expected<int64_t, EtcdError> parse_lease_grant_response_id(const std
 
 /**
  * @brief 解析 LeaseKeepAlive 操作响应
- * @details 从响应体中提取 ID 字段并与期望的租约 ID 进行比对。
- * @param body HTTP 响应体
- * @param expected_lease_id 期望续期的租约 ID
- * @return 成功返回租约 ID，ID 不匹配或解析失败返回 EtcdError
+ * @details 解包流式响应中的 "result" 对象（若存在），校验 "ID" == expected_lease_id，
+ *          并要求 "TTL" > 0；当 "TTL" 缺失或 <= 0 时返回 kServer 表示租约已过期或不存在。
  */
 inline std::expected<int64_t, EtcdError> parse_lease_keep_alive_response_id(
-    const std::string& body,
+    std::string_view body,
     int64_t expected_lease_id)
 {
-    auto root = parse_etcd_success_object(body, "parse lease keepalive response");
+    const std::string_view trimmed = trim_ascii(body);
+    const size_t newline = trimmed.find('\n');
+    const std::string_view first_chunk = newline == std::string_view::npos
+        ? trimmed
+        : trim_ascii(trimmed.substr(0, newline));
+
+    auto root = parse_etcd_success_object(first_chunk, "parse lease keepalive response");
     if (!root.has_value()) {
         return std::unexpected(root.error());
     }
 
-    const auto response_id = find_int_field(root.value(), "ID");
-    if (response_id.has_value() && response_id.value() != expected_lease_id) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, "lease keepalive response id mismatch"));
+    json::Json payload = root.value();
+    const json::Json result_field = root.value().at("result");
+    if (result_field.valid()) {
+        if (!result_field.is_object()) {
+            return std::unexpected(make_json_parse_error(
+                "parse lease keepalive result as object",
+                "JSON value is not an object"));
+        }
+        if (auto nested_err = extract_etcd_error_envelope(result_field); nested_err.has_value()) {
+            return std::unexpected(std::move(*nested_err));
+        }
+        payload = result_field;
     }
-    return expected_lease_id;
+
+    const auto response_id = find_int_field(payload, "ID");
+    if (expected_lease_id > 0) {
+        if (!response_id.has_value() || response_id.value() != expected_lease_id) {
+            return std::unexpected(
+                EtcdError(EtcdErrorType::kParse, "lease keepalive response id mismatch"));
+        }
+    } else if (response_id.has_value() && response_id.value() <= 0) {
+        return std::unexpected(
+            EtcdError(EtcdErrorType::kParse, "lease keepalive response invalid ID"));
+    }
+
+    const auto ttl = find_int_field(payload, "TTL");
+    if (!ttl.has_value() || ttl.value() <= 0) {
+        return std::unexpected(
+            EtcdError(EtcdErrorCode::kServer, "lease expired or not found"));
+    }
+
+    return response_id.value_or(expected_lease_id);
 }
 
-/**
- * @brief 解析 LeaseRevoke 操作响应
- * @param body HTTP 响应体
- * @return 成功返回 void，失败返回 EtcdError
- */
-inline std::expected<void, EtcdError> parse_lease_revoke_response(const std::string& body)
+inline std::expected<void, EtcdError> parse_lease_revoke_response(std::string_view body)
 {
     auto root = parse_etcd_success_object(body, "parse lease revoke response");
     if (!root.has_value()) {
@@ -1168,15 +1621,8 @@ inline std::expected<void, EtcdError> parse_lease_revoke_response(const std::str
     return {};
 }
 
-/**
- * @brief 解析 Pipeline 事务(Txn) 响应（操作类型版本）
- * @details 先解析顶层响应体，再委托给 parse_pipeline_responses 进行逐条解析。
- * @param body HTTP 响应体
- * @param operation_types 各操作对应的类型列表
- * @return 成功返回 Pipeline 结果列表，失败返回 EtcdError
- */
 inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_txn_response(
-    const std::string& body,
+    std::string_view body,
     std::span<const PipelineOpType> operation_types)
 {
     auto root = parse_etcd_success_object(body, "parse pipeline txn response");
@@ -1186,15 +1632,8 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
     return parse_pipeline_responses(root.value(), operation_types);
 }
 
-/**
- * @brief 解析 Pipeline 事务(Txn) 响应（PipelineOp 版本）
- * @details 先解析顶层响应体，再委托给 parse_pipeline_responses 进行逐条解析。
- * @param body HTTP 响应体
- * @param operations Pipeline 操作列表
- * @return 成功返回 Pipeline 结果列表，失败返回 EtcdError
- */
 inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_txn_response(
-    const std::string& body,
+    std::string_view body,
     std::span<const PipelineOp> operations)
 {
     auto root = parse_etcd_success_object(body, "parse pipeline txn response");
@@ -1205,19 +1644,19 @@ inline std::expected<std::vector<PipelineItemResult>, EtcdError> parse_pipeline_
 }
 
 /**
- * @brief 解析 Watch 响应
- * @details 解析 watch 事件流的单个 JSON 响应，提取 watch_id、created、canceled、
- *          compact_revision 等元信息，以及事件列表中每个事件的类型(PUT/DELETE)
- *          和键值对（包含可选的 prev_kv）。
- * @param body Watch 响应体字符串
- * @return 成功返回 EtcdWatchResponse，解析失败返回 EtcdError
+ * @brief 解析 Watch 响应（直接接受 string_view，支持中段 {"error": ...} 流式错误包识别）
  */
-inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const std::string& body)
+inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(std::string_view body)
 {
     EtcdError parse_error(EtcdErrorType::kSuccess);
-    auto root = parse_json_object(body, thread_local_json_parser(), &parse_error, "parse watch response");
+    auto root = parse_json_object(
+        body, thread_local_json_parser(), &parse_error, "parse watch response");
     if (!root.has_value()) {
         return std::unexpected(std::move(parse_error));
+    }
+
+    if (auto stream_err = extract_etcd_error_envelope(root.value()); stream_err.has_value()) {
+        return std::unexpected(std::move(*stream_err));
     }
 
     const json::Json result_field = root.value().at("result");
@@ -1226,10 +1665,14 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
     }
 
     if (!result_field.is_object()) {
-        return std::unexpected(make_json_parse_error("parse watch result as object", "JSON value is not an object"));
+        return std::unexpected(
+            make_json_parse_error("parse watch result as object", "JSON value is not an object"));
     }
 
     const json::Json& result_object = result_field;
+    if (auto nested_err = extract_etcd_error_envelope(result_object); nested_err.has_value()) {
+        return std::unexpected(std::move(*nested_err));
+    }
 
     EtcdWatchResponse response;
     if (const json::Json header_field = result_object.at("header");
@@ -1238,6 +1681,10 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
     }
     response.watch_id = find_int_field(result_object, "watch_id").value_or(0);
     response.compact_revision = find_int_field(result_object, "compact_revision").value_or(0);
+    if (auto cancel_reason = find_string_field(result_object, "cancel_reason");
+        cancel_reason.has_value()) {
+        response.cancel_reason = std::move(*cancel_reason);
+    }
 
     if (const json::Json created_field = result_object.at("created"); created_field.valid()) {
         auto created_result = created_field.as_bool();
@@ -1259,21 +1706,25 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
     }
 
     if (!events_field.is_array()) {
-        return std::unexpected(make_json_parse_error("parse watch events as array", "JSON value is not an array"));
+        return std::unexpected(
+            make_json_parse_error("parse watch events as array", "JSON value is not an array"));
     }
 
+    response.events.reserve(events_field.size());
     for (size_t event_index = 0; event_index < events_field.size(); ++event_index) {
         const json::Json event_object = events_field.at(event_index);
         if (!event_object.is_object()) {
-            return std::unexpected(make_json_parse_error("parse watch event as object", "JSON value is not an object"));
+            return std::unexpected(
+                make_json_parse_error("parse watch event as object", "JSON value is not an object"));
         }
 
         EtcdWatchEvent event;
 
-        if (auto type_string = find_string_field(event_object, "type"); type_string.has_value()) {
-            if (type_string.value() == "PUT") {
+        if (auto type_string = find_string_view_field(event_object, "type");
+            type_string.has_value()) {
+            if (*type_string == "PUT") {
                 event.type = EtcdWatchEventType::Put;
-            } else if (type_string.value() == "DELETE") {
+            } else if (*type_string == "DELETE") {
                 event.type = EtcdWatchEventType::Delete;
             } else {
                 event.type = EtcdWatchEventType::Unknown;
@@ -1283,7 +1734,8 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
         const json::Json kv_field = event_object.at("kv");
         if (kv_field.valid()) {
             if (!kv_field.is_object()) {
-                return std::unexpected(make_json_parse_error("parse watch kv as object", "JSON value is not an object"));
+                return std::unexpected(
+                    make_json_parse_error("parse watch kv as object", "JSON value is not an object"));
             }
             auto kv_result = parse_kv_object(kv_field, "parse watch kv");
             if (!kv_result.has_value()) {
@@ -1300,7 +1752,9 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(const st
         const json::Json prev_kv_field = event_object.at("prev_kv");
         if (prev_kv_field.valid()) {
             if (!prev_kv_field.is_object()) {
-                return std::unexpected(make_json_parse_error("parse watch prev_kv as object", "JSON value is not an object"));
+                return std::unexpected(make_json_parse_error(
+                    "parse watch prev_kv as object",
+                    "JSON value is not an object"));
             }
             auto prev_kv_result = parse_kv_object(prev_kv_field, "parse watch prev_kv");
             if (!prev_kv_result.has_value()) {

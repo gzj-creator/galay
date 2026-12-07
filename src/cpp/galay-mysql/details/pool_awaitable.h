@@ -12,10 +12,12 @@
 namespace galay::mysql::detail
 {
 
-/** @brief 为公共连接池 awaitable 提供 MySQL 类型、错误和访问入口。 */
+/** @brief 为公共连接池 awaitable 提供 MySQL 类型、错误和共享状态访问入口。 */
 struct MysqlPoolAwaitableTraits
 {
     using Pool = MysqlConnectionPool;
+    using PoolState = MysqlPoolSharedState;
+    using PoolStatePtr = std::shared_ptr<MysqlPoolSharedState>;
     using Client = AsyncMysqlClient<>;
     using Waiter = MysqlPoolWaiter;
     using ConnectAwaitable = MysqlConnectAwaitable<>;
@@ -23,94 +25,113 @@ struct MysqlPoolAwaitableTraits
     using Error = MysqlError;
     using TaskRef = galay::kernel::TaskRef;
 
-    static galay::kernel::Task<void> reconnect_trampoline(std::shared_ptr<Waiter> waiter)
+    static PoolStatePtr pool_state(Pool& pool) noexcept
     {
-        if (waiter != nullptr && waiter->run_reconnect != nullptr) {
-            waiter->run_reconnect(*waiter);
-        }
-        co_return;
+        return pool.m_state;
     }
 
-    template <typename SchedulerPtr>
-    static bool dispatch_reconnect_trampoline(void* raw_scheduler,
-                                              std::shared_ptr<Waiter> waiter)
+    static size_t max_connections(const PoolState& state) noexcept
     {
-        auto* scheduler = static_cast<SchedulerPtr>(raw_scheduler);
-        if (scheduler == nullptr || waiter == nullptr) {
-            return false;
-        }
-        if constexpr (requires {
-            { galay::kernel::schedule_task(scheduler, reconnect_trampoline(std::move(waiter))) }
-                -> std::convertible_to<bool>;
-        }) {
-            return galay::kernel::schedule_task(scheduler, reconnect_trampoline(std::move(waiter)));
-        } else if constexpr (requires {
-            { galay::kernel::schedule_task(*scheduler, reconnect_trampoline(std::move(waiter))) }
-                -> std::convertible_to<bool>;
-        }) {
-            return galay::kernel::schedule_task(*scheduler, reconnect_trampoline(std::move(waiter)));
-        } else {
-            auto* io_scheduler = static_cast<galay::kernel::IOScheduler*>(scheduler);
-            return galay::kernel::schedule_task(
-                io_scheduler, reconnect_trampoline(std::move(waiter)));
-        }
+        return state.max_connections();
     }
 
-    /**
-     * @brief 创建绑定当前协程唤醒器的 MySQL 等待节点。
-     * @tparam Promise 协程 promise 类型。
-     * @param pool 目标连接池引用。
-     * @param handle 当前协程句柄。
-     * @param awaitable 当前获取等待体指针。
-     * @param runner 所属调度器上执行的重连启动函数。
-     * @return 连接池等待节点。
-     */
+    static bool is_pool_closed(const PoolState& state) noexcept
+    {
+        return state.is_closed();
+    }
+
+    static bool is_on_owner_scheduler(const PoolState& state) noexcept
+    {
+        return state.is_on_owner_scheduler();
+    }
+
+    static void prepare_slot_for_connect_on_owner(PoolState& state, Client* slot)
+    {
+        state.prepare_slot_for_connect_on_owner(slot);
+    }
+
+    static Client* try_acquire(PoolState& state)
+    {
+        return state.try_acquire();
+    }
+
+    static Client* create_client(PoolState& state)
+    {
+        return state.create_client();
+    }
+
+    static const MysqlConfig& connect_config(const PoolState& state) noexcept
+    {
+        return state.mysql_config();
+    }
+
     template <typename Promise>
     static std::shared_ptr<Waiter> make_waiter(
-        Pool& pool,
-        std::coroutine_handle<Promise> handle,
-        void* awaitable = nullptr,
-        typename Waiter::ReconnectRunner runner = nullptr)
+        const PoolStatePtr& state,
+        std::coroutine_handle<Promise> handle)
     {
+        galay::kernel::IOScheduler* fallback_io = nullptr;
         auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
-        if (belong_sched != nullptr) {
-            using BelongSchedulerPtr = decltype(belong_sched);
-            return std::make_shared<Waiter>(
-                galay::kernel::Waker(handle),
-                awaitable,
-                static_cast<void*>(belong_sched),
-                runner,
-                &dispatch_reconnect_trampoline<BelongSchedulerPtr>,
-                pool.m_alive_token);
+        if (belong_sched != nullptr && belong_sched->type() == galay::kernel::kIOScheduler) {
+            fallback_io = static_cast<galay::kernel::IOScheduler*>(belong_sched);
         }
-        return std::make_shared<Waiter>(
-            galay::kernel::Waker(handle),
-            awaitable,
-            static_cast<void*>(pool.m_scheduler),
-            runner,
-            &dispatch_reconnect_trampoline<galay::kernel::IOScheduler*>,
-            pool.m_alive_token);
+        return std::make_shared<Waiter>(state, galay::kernel::Waker(handle), fallback_io);
     }
 
-    static Client* try_acquire(Pool& pool) { return pool.try_acquire(); }
-    static Client* create_client(Pool& pool) { return pool.create_client(); }
-
-    static bool enqueue_waiter(Pool& pool,
-                               const std::shared_ptr<Waiter>& waiter)
+    static bool enqueue_waiter(PoolState& state, const std::shared_ptr<Waiter>& waiter)
     {
-        return pool.enqueue_waiter(waiter);
+        return state.enqueue_waiter(waiter);
     }
 
-    static bool has_idle_connection(Pool& pool) noexcept
+    static bool has_idle_connection(const PoolState& state) noexcept
     {
-        return pool.has_available_slot();
+        return state.has_available_slot();
     }
 
-    static bool wake_one_waiter(Pool& pool) { return pool.wake_one_waiter(); }
-
-    static const MysqlConfig& connect_config(Pool& pool) noexcept
+    static bool wake_one_waiter(PoolState& state)
     {
-        return pool.m_mysql_config;
+        return state.wake_one_waiter();
+    }
+
+    static bool schedule_waiter_reconnect(const PoolStatePtr& state,
+                                          const std::shared_ptr<Waiter>& waiter,
+                                          Client* slot)
+    {
+        if (state == nullptr || waiter == nullptr || slot == nullptr) {
+            return false;
+        }
+        waiter->client.store(slot, std::memory_order_release);
+        waiter->needs_reconnect.store(true, std::memory_order_release);
+        waiter->phase.store(
+            galay::utils::detail::PoolWaiterPhase::kReconnecting,
+            std::memory_order_release);
+        if (state->dispatch_waiter_reconnect(waiter)) {
+            return true;
+        }
+        waiter->client.store(nullptr, std::memory_order_release);
+        waiter->needs_reconnect.store(false, std::memory_order_release);
+        waiter->phase.store(
+            galay::utils::detail::PoolWaiterPhase::kCancelled,
+            std::memory_order_release);
+        return false;
+    }
+
+    static bool arm_waiter(Waiter& waiter,
+                           galay::utils::detail::PoolWaiterPhase target_phase) noexcept
+    {
+        using Phase = galay::utils::detail::PoolWaiterPhase;
+        if (target_phase == Phase::kWaiting) {
+            Phase expected = Phase::kSuspending;
+            if (!waiter.phase.compare_exchange_strong(
+                    expected,
+                    Phase::kWaiting,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                waiter.waker.clear_waker();
+                return false;
+            }
+        }
+        return waiter.waker.arm();
     }
 
     static Client* take_waiter_client(Waiter& waiter) noexcept
@@ -118,24 +139,16 @@ struct MysqlPoolAwaitableTraits
         return waiter.client.exchange(nullptr, std::memory_order_acq_rel);
     }
 
+    static std::optional<Error> take_waiter_error(Waiter& waiter) noexcept
+    {
+        auto err = std::move(waiter.connect_error);
+        waiter.connect_error.reset();
+        return err;
+    }
+
     static bool waiter_needs_reconnect(Waiter& waiter) noexcept
     {
         return waiter.needs_reconnect.load(std::memory_order_acquire);
-    }
-
-    static void* waiter_awaitable(Waiter& waiter) noexcept
-    {
-        return waiter.awaitable.load(std::memory_order_acquire);
-    }
-
-    static void set_waiter_awaitable(Waiter& waiter, void* awaitable) noexcept
-    {
-        waiter.awaitable.store(awaitable, std::memory_order_release);
-    }
-
-    static void clear_waiter_awaitable(Waiter& waiter) noexcept
-    {
-        waiter.awaitable.store(nullptr, std::memory_order_release);
     }
 
     static std::atomic<galay::utils::detail::PoolWaiterPhase>&
@@ -144,40 +157,29 @@ struct MysqlPoolAwaitableTraits
         return waiter.phase;
     }
 
-    static void wake_waiter(Waiter& waiter) noexcept
+    static void clear_waiter_waker(Waiter& waiter) noexcept
     {
-        waiter.waker.wake_up();
+        waiter.waker.clear_waker();
     }
 
-    static void release_client(Pool& pool, Client* client)
+    static void release_client(const PoolStatePtr& state, Client* client)
     {
-        pool.release(client);
+        if (state != nullptr) {
+            state->release(client);
+        }
     }
 
-    static void recycle_waiter_orphan(Waiter& waiter, Client* client)
+    static void on_connect_failure(const PoolStatePtr& state, Client* client)
     {
-        if (client == nullptr || waiter.pool_token == nullptr) {
+        if (state == nullptr || client == nullptr) {
             return;
         }
-        if (auto* pool = waiter.pool_token->load(std::memory_order_acquire); pool != nullptr) {
-            on_connect_failure(*pool, client);
-        }
-    }
-
-    /** @brief MySQL 建连失败时把客户端槽位放回可重建队列，并尝试唤醒后续等待者避免池永久卡死。 */
-    static void on_connect_failure(Pool& pool, Client* client)
-    {
-        pool.recycle_disconnected(client);
-        if (pool.wake_one_waiter()) {
+        state->recycle_disconnected(client);
+        if (state->wake_one_waiter()) {
             MYSQL_LOG_TRACE("[pool]", "Reassigned MySQL slot after connect failure");
         }
     }
 
-    /**
-     * @brief 把公共错误分类转换为 MySQL 错误。
-     * @param code 公共等待体错误分类。
-     * @return 带 MySQL 内部错误码的协议错误。
-     */
     static Error make_error(
         galay::utils::detail::ConnectionPoolAwaitableErrorCode code)
     {
@@ -202,13 +204,21 @@ struct MysqlPoolAwaitableTraits
                 "Failed to enqueue connection waiter");
         case ErrorCode::kInvalidState:
             return MysqlError(MysqlErrorType::kInternal, "Invalid acquire state");
+        case ErrorCode::kInvalidParam:
+            return MysqlError(
+                MysqlErrorType::kInvalidParam,
+                "MySQL connection pool max_connections must be greater than 0");
+        case ErrorCode::kTimeout:
+            return MysqlError(
+                MysqlErrorType::kTimeout,
+                "Timed out acquiring MySQL connection from pool");
         }
         return MysqlError(MysqlErrorType::kInternal, "Invalid acquire state");
     }
 
-    static Lease make_lease(Pool& pool, Client* client) noexcept
+    static Lease make_lease(PoolStatePtr state, Client* client) noexcept
     {
-        return Lease(&pool, client);
+        return Lease(std::move(state), client);
     }
 };
 
@@ -221,6 +231,7 @@ namespace galay::mysql
 class MysqlConnectionPool::AcquireAwaitable
     : public galay::utils::detail::ConnectionPoolAcquireAwaitable<
           detail::MysqlPoolAwaitableTraits>
+    , public galay::kernel::TimeoutSupport<MysqlConnectionPool::AcquireAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolAcquireAwaitable<
@@ -232,6 +243,7 @@ public:
 class MysqlConnectionPool::LeaseAwaitable
     : public galay::utils::detail::ConnectionPoolLeaseAwaitable<
           detail::MysqlPoolAwaitableTraits>
+    , public galay::kernel::TimeoutSupport<MysqlConnectionPool::LeaseAwaitable>
 {
 public:
     using Base = galay::utils::detail::ConnectionPoolLeaseAwaitable<

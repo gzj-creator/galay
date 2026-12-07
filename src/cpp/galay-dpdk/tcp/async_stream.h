@@ -67,6 +67,7 @@ struct DpdkStreamHubStats {
     uint64_t rx_enqueue_failures = 0;
     uint64_t accept_enqueue_failures = 0;
     uint64_t abandoned_reaped = 0;
+    uint64_t channels_reused = 0;
 };
 
 class DpdkStreamHub {
@@ -110,7 +111,7 @@ public:
         [[nodiscard]] WaitState wait_while_processing() const noexcept {
             auto cur = state.load(std::memory_order_acquire);
             while (cur == WaitState::kProcessing) {
-                rte_pause();
+                dpdk::detail::cpu_pause();
                 cur = state.load(std::memory_order_acquire);
             }
             return cur;
@@ -177,7 +178,7 @@ public:
             std::atomic_flag& flag;
             explicit RxHeadLock(std::atomic_flag& f) noexcept : flag(f) {
                 while (flag.test_and_set(std::memory_order_acquire)) {
-                    rte_pause();
+                    dpdk::detail::cpu_pause();
                 }
             }
             ~RxHeadLock() { flag.clear(std::memory_order_release); }
@@ -219,40 +220,95 @@ public:
             static_cast<Channel*>(raw)->close_error.reset();
         }
 
-        std::optional<galay::tcp::TcpPayload> take_rx_current() noexcept {
-            RxHeadLock lock(rx_head_busy);
-            auto out = std::move(rx_current);
+        void reinit(galay::tcp::ConnectionId conn_id) noexcept {
+            id = conn_id;
             rx_current.reset();
-            return out;
+            galay::tcp::TcpPayload stale;
+            while (rx_queue.try_dequeue(stale)) {
+                stale = galay::tcp::TcpPayload{};
+            }
+            rx_head_busy.clear(std::memory_order_relaxed);
+            pending_consume.store(0, std::memory_order_relaxed);
+            read_slot.clear_and_idle();
+            write_slot.clear_and_idle(&Channel::reset_write_context, this);
+            close_slot.clear_and_idle(&Channel::reset_close_context, this);
+            peer_closed.store(false, std::memory_order_relaxed);
+            closed.store(false, std::memory_order_relaxed);
+            owner_closed.store(false, std::memory_order_relaxed);
+            owner_abandoned.store(false, std::memory_order_relaxed);
+            error_code.store(static_cast<uint8_t>(galay::tcp::TcpErrorCode::kNone), std::memory_order_relaxed);
         }
 
         std::optional<galay::tcp::TcpPayload> take_next_rx() noexcept {
-            if (auto cur = take_rx_current(); cur.has_value()) {
-                return cur;
+            RxHeadLock lock(rx_head_busy);
+            if (closed.load(std::memory_order_acquire)) {
+                return std::nullopt;
+            }
+            if (rx_current.has_value()) {
+                auto out = std::move(rx_current);
+                rx_current.reset();
+                return out;
             }
             galay::tcp::TcpPayload next;
             return rx_queue.try_dequeue(next) ? std::optional<galay::tcp::TcpPayload>(std::move(next)) : std::nullopt;
         }
 
-        size_t put_rx_current_if_open(galay::tcp::TcpPayload&& leftover) noexcept {
+        bool try_consume_rx(char* dst, size_t max_len, size_t& out_total, bool& out_notify_consume) noexcept {
+            size_t total = 0;
+            size_t extra_consumed = 0;
+            out_notify_consume = false;
             {
                 RxHeadLock lock(rx_head_busy);
-                if (!closed.load(std::memory_order_acquire)) {
-                    rx_current.emplace(std::move(leftover));
-                    return 0;
+                if (closed.load(std::memory_order_acquire)) {
+                    return false;
+                }
+                std::optional<galay::tcp::TcpPayload> chunk = std::move(rx_current);
+                rx_current.reset();
+                if (!chunk.has_value()) {
+                    galay::tcp::TcpPayload first;
+                    if (!rx_queue.try_dequeue(first)) {
+                        return false;
+                    }
+                    chunk.emplace(std::move(first));
+                }
+                for (;;) {
+                    const auto bytes = chunk->bytes();
+                    const size_t take = std::min(bytes.size(), max_len - total);
+                    if (take > 0) {
+                        std::memcpy(dst + total, bytes.data(), take);
+                        total += take;
+                    }
+                    if (take < bytes.size()) {
+                        auto leftover = chunk->slice(take);
+                        chunk.reset();
+                        if (!closed.load(std::memory_order_acquire)) {
+                            rx_current.emplace(std::move(leftover));
+                        } else {
+                            extra_consumed += leftover.size();
+                        }
+                        break;
+                    }
+                    chunk.reset();
+                    if (total >= max_len || closed.load(std::memory_order_acquire)) {
+                        break;
+                    }
+                    galay::tcp::TcpPayload next;
+                    if (!rx_queue.try_dequeue(next)) {
+                        break;
+                    }
+                    chunk.emplace(std::move(next));
+                }
+                if (const size_t consume_bytes = total + extra_consumed; consume_bytes > 0) {
+                    out_notify_consume = (pending_consume.fetch_add(consume_bytes, std::memory_order_acq_rel) == 0);
                 }
             }
-            const size_t dropped = leftover.size();
-            leftover = galay::tcp::TcpPayload{};
-            return dropped;
+            out_total = total;
+            return true;
         }
 
         bool has_unread_rx() noexcept {
-            bool has_cur = false;
-            {
-                RxHeadLock lock(rx_head_busy);
-                has_cur = rx_current.has_value() && !rx_current->empty();
-            }
+            RxHeadLock lock(rx_head_busy);
+            const bool has_cur = rx_current.has_value() && !rx_current->empty();
             return has_cur || rx_queue.size_approx() > 0;
         }
 
@@ -272,7 +328,9 @@ public:
         size_t length = 0;
     };
 
-    explicit DpdkStreamHub(size_t slot_capacity) : m_slots(slot_capacity) {}
+    explicit DpdkStreamHub(size_t slot_capacity)
+        : m_slots(slot_capacity),
+          m_channel_pool(std::make_shared<ChannelPool>(slot_capacity)) {}
     DpdkStreamHub(const DpdkStreamHub&) = delete;
     DpdkStreamHub& operator=(const DpdkStreamHub&) = delete;
 
@@ -285,7 +343,7 @@ public:
         }
         switch (event.type) {
         case galay::tcp::TcpEventType::kConnected: {
-            std::shared_ptr<Channel> channel(new (std::nothrow) Channel(event.connection));
+            auto channel = acquire_channel(event.connection);
             if (!channel || !m_accepted.enqueue(channel)) {
                 ++m_stats.accept_enqueue_failures;
                 reset_if_active(stack, event.connection);
@@ -382,7 +440,7 @@ public:
                 flush_pending_consume(stack, *channel);
                 break;
             case CommandType::kClose: {
-                auto pinned = channel;
+                auto pinned = std::move(m_slots[cmd.id.slot]);
                 pinned->closed.store(true, std::memory_order_release);
                 std::atomic_thread_fence(std::memory_order_seq_cst);
                 size_t discarded_rx = 0;
@@ -390,7 +448,6 @@ public:
                 std::optional<IOError> close_err;
                 if (discarded_rx > 0) {
                     reset_if_active(stack, cmd.id);
-                    m_slots[cmd.id.slot].reset();
                 } else if (const auto res = stack.shutdown_write(cmd.id);
                            !res && res.error() != galay::tcp::TcpErrorCode::kInvalidState &&
                            res.error() != galay::tcp::TcpErrorCode::kNoConnection) {
@@ -476,8 +533,10 @@ private:
 
     [[nodiscard]] static size_t drain_unread_rx_payloads(Channel& channel) noexcept {
         size_t unread_drained = 0;
-        if (auto cur = channel.take_rx_current(); cur.has_value()) {
-            unread_drained += cur->size();
+        Channel::RxHeadLock lock(channel.rx_head_busy);
+        if (channel.rx_current.has_value()) {
+            unread_drained += channel.rx_current->size();
+            channel.rx_current.reset();
         }
         galay::tcp::TcpPayload queued;
         while (channel.rx_queue.try_dequeue(queued)) {
@@ -488,8 +547,8 @@ private:
     }
 
     void drain_and_consume_rx(galay::tcp::TcpStack& stack, Channel& channel, size_t* out_unread = nullptr) noexcept {
-        const size_t already_read = channel.pending_consume.exchange(0, std::memory_order_acq_rel);
         const size_t unread_drained = drain_unread_rx_payloads(channel);
+        const size_t already_read = channel.pending_consume.exchange(0, std::memory_order_acq_rel);
         m_stats.unread_bytes_discarded += unread_drained;
         consume_if_active(stack, channel.id, already_read + unread_drained);
         if (out_unread != nullptr) {
@@ -568,7 +627,65 @@ private:
         finalize_channel_waiters(channel, write_err, std::nullopt);
     }
 
+    struct ChannelPool {
+        explicit ChannelPool(size_t max_cached) noexcept : capacity(max_cached) {}
+        ~ChannelPool() {
+            Channel* raw = nullptr;
+            while (free_list.try_dequeue(raw)) {
+                delete raw;
+            }
+        }
+        const size_t capacity;
+        std::atomic<size_t> cached{0};
+        moodycamel::ConcurrentQueue<Channel*> free_list{};
+    };
+
+    struct ChannelDeleter {
+        std::shared_ptr<ChannelPool> pool;
+
+        void operator()(Channel* ch) const noexcept {
+            if (!ch) {
+                return;
+            }
+            ch->rx_current.reset();
+            galay::tcp::TcpPayload stale;
+            while (ch->rx_queue.try_dequeue(stale)) {
+                stale = galay::tcp::TcpPayload{};
+            }
+            if (pool && pool->capacity > 0) {
+                size_t cur = pool->cached.load(std::memory_order_relaxed);
+                while (cur < pool->capacity) {
+                    if (pool->cached.compare_exchange_weak(
+                            cur, cur + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                        if (pool->free_list.enqueue(ch)) {
+                            return;
+                        }
+                        pool->cached.fetch_sub(1, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            delete ch;
+        }
+    };
+
+    std::shared_ptr<Channel> acquire_channel(galay::tcp::ConnectionId conn_id) noexcept {
+        Channel* raw = nullptr;
+        if (m_channel_pool && m_channel_pool->free_list.try_dequeue(raw)) {
+            m_channel_pool->cached.fetch_sub(1, std::memory_order_relaxed);
+            raw->reinit(conn_id);
+            ++m_stats.channels_reused;
+        } else {
+            raw = new (std::nothrow) Channel(conn_id);
+            if (!raw) {
+                return nullptr;
+            }
+        }
+        return std::shared_ptr<Channel>(raw, ChannelDeleter{m_channel_pool});
+    }
+
     std::vector<std::shared_ptr<Channel>> m_slots;
+    std::shared_ptr<ChannelPool> m_channel_pool;
     moodycamel::ConcurrentQueue<std::shared_ptr<Channel>> m_accepted{};
     moodycamel::ConcurrentQueue<Command> m_commands{};
     WaitSlot m_accept_slot{};
@@ -731,35 +848,19 @@ public:
         }
 
     private:
-        void consume_rx_chunks(galay::tcp::TcpPayload chunk) noexcept {
+        bool try_dequeue_into_buffer() noexcept {
             size_t total = 0;
-            size_t extra_consumed = 0;
-            for (;;) {
-                const auto bytes = chunk.bytes();
-                const size_t take = std::min(bytes.size(), m_length - total);
-                if (take > 0) {
-                    std::memcpy(m_buffer + total, bytes.data(), take);
-                    total += take;
-                }
-                if (take < bytes.size()) {
-                    auto leftover = chunk.slice(take);
-                    chunk = galay::tcp::TcpPayload{};
-                    extra_consumed += m_channel->put_rx_current_if_open(std::move(leftover));
-                    break;
-                }
-                chunk = galay::tcp::TcpPayload{};
-                if (total >= m_length || !m_channel->rx_queue.try_dequeue(chunk)) {
-                    break;
-                }
+            bool notify_consume = false;
+            if (!m_channel->try_consume_rx(m_buffer, m_length, total, notify_consume)) {
+                return false;
             }
-            if (const size_t consume_bytes = total + extra_consumed; consume_bytes > 0) {
-                if (m_channel->pending_consume.fetch_add(consume_bytes, std::memory_order_acq_rel) == 0) {
-                    if (!m_hub->submit_command({DpdkStreamHub::CommandType::kConsume, m_channel->id, 0})) {
-                        m_hub->notify_deferred_consume();
-                    }
+            if (notify_consume && !m_channel->closed.load(std::memory_order_acquire)) {
+                if (!m_hub->submit_command({DpdkStreamHub::CommandType::kConsume, m_channel->id, 0})) {
+                    m_hub->notify_deferred_consume();
                 }
             }
             m_result = total;
+            return true;
         }
 
         bool try_complete() noexcept {
@@ -771,8 +872,7 @@ public:
                 m_result = size_t{0};
                 return true;
             }
-            if (auto current = m_channel->take_next_rx(); current.has_value()) {
-                consume_rx_chunks(std::move(*current));
+            if (try_dequeue_into_buffer()) {
                 return true;
             }
             // Load closed / peer_closed (acquire) BEFORE error_code (acquire) so kReset is never reported as 0 EOF.
@@ -785,8 +885,7 @@ public:
                 return true;
             }
             if (is_closed || is_peer_closed) {
-                if (auto tail = m_channel->take_next_rx(); tail.has_value()) {
-                    consume_rx_chunks(std::move(*tail));
+                if (!is_closed && try_dequeue_into_buffer()) {
                     return true;
                 }
                 const auto final_err = static_cast<galay::tcp::TcpErrorCode>(

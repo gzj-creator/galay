@@ -60,7 +60,7 @@ kernel::Task<http::HttpResponseResult> execute_route(std::shared_ptr<RouteState<
             if (auto checked = validate_contract(**task_result); !checked) {
                 failure = ApiError{ApiErrorCode::kEncodingError, std::move(checked.error().message), 500};
                 HTTP_LOG_ERROR("[api] [contract-fail]", "operation={} error={}", state->operation_id, failure->message);
-            } else if (!head) {
+            } else {
                 auto encoded = json::serialize(**task_result);
                 if (!encoded) {
                     failure = ApiError{ApiErrorCode::kEncodingError, std::move(encoded.error()), 500};
@@ -74,22 +74,20 @@ kernel::Task<http::HttpResponseResult> execute_route(std::shared_ptr<RouteState<
     }
     if (failure) {
         status = failure->status;
-        if (!head) {
-            auto encoded = encode_error(*failure);
+        auto encoded = encode_error(*failure);
+        if (!encoded) {
+            HTTP_LOG_ERROR("[api] [error-encode-fail]", "operation={} error={}",
+                          state->operation_id, encoded.error().message);
+            status = 500;
+            encoded = encode_error(ApiError{ApiErrorCode::kEncodingError, "API error response could not be encoded", 500});
             if (!encoded) {
                 HTTP_LOG_ERROR("[api] [error-encode-fail]", "operation={} error={}",
                               state->operation_id, encoded.error().message);
-                status = 500;
-                encoded = encode_error(ApiError{ApiErrorCode::kEncodingError, "API error response could not be encoded", 500});
-                if (!encoded) {
-                    HTTP_LOG_ERROR("[api] [error-encode-fail]", "operation={} error={}",
-                                  state->operation_id, encoded.error().message);
-                    co_return std::unexpected(http::HttpError{http::kInternalError, encoded.error().message});
-                }
+                co_return std::unexpected(http::HttpError{http::kInternalError, encoded.error().message});
             }
-            body = std::move(*encoded);
-            json_body = true;
         }
+        body = std::move(*encoded);
+        json_body = true;
     }
 
     co_return make_response(status, std::move(body), json_body, head);

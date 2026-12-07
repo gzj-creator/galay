@@ -1,4 +1,6 @@
 #include "test_common.hpp"
+#include <map>
+#include <set>
 
 void test_base64() {
     std::cout << "=== Testing Base64 ===" << std::endl;

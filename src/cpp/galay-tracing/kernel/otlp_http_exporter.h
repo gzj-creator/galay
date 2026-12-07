@@ -158,6 +158,8 @@ private:
 
     OtlpHttpExporterConfig m_config;       ///< 导出器配置
     std::vector<OtlpHttpHeader> m_headers; ///< 编码后的请求头
+    std::string m_json_prefix;             ///< 预序列化的 resourceSpans/scopeSpans JSON 前缀
+    std::size_t m_body_capacity_hint{0};   ///< 历史批次 JSON 体积预留水位
     OtlpHttpTransport m_transport;         ///< HTTP 传输函数
     std::function<void()> m_shutdown_hook; ///< 内置传输层优雅停止钩子
 };

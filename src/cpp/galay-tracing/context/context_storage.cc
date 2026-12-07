@@ -119,6 +119,7 @@ SavedContextToken push_context_state(CurrentContextState next) noexcept {
         }
         SavedContextToken token;
         token.saved_node = prev;
+        token.owner_task = task_state;
         token.from_coroutine = true;
         token.engaged = true;
         return token;
@@ -140,9 +141,10 @@ void pop_context_state(SavedContextToken& token) noexcept {
     token.engaged = false;
     if (token.from_coroutine) {
         auto* prev = static_cast<galay::kernel::detail::CoroutineContextBase*>(token.saved_node);
+        auto* owner = token.owner_task;
         token.saved_node = nullptr;
-        galay::kernel::detail::adopt_task_context(
-            galay::kernel::detail::current_task_state(), prev);
+        token.owner_task = nullptr;
+        galay::kernel::detail::adopt_task_context(owner, prev);
         return;
     }
 

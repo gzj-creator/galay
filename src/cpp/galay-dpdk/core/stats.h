@@ -23,6 +23,8 @@ struct Stats {
     uint64_t tx_rejected = 0;
     /// @brief 报文池拒绝分配的次数（例如池耗尽或长度越界）。
     uint64_t allocation_failures = 0;
+    /// @brief 由跨线程无锁 MPSC 回收环转交本轮询线程批量释放回 L1 cache 的 mbuf 数。
+    uint64_t async_mbuf_returns = 0;
 };
 
 /// @brief 端口级 PMD 硬件统计快照（对应 rte_eth_stats）。

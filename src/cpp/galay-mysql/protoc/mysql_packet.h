@@ -24,6 +24,7 @@ namespace galay::mysql::protocol
 
 inline constexpr uint32_t MYSQL_PACKET_HEADER_SIZE = 4;    ///< MySQL包头大小（4字节）
 inline constexpr uint32_t MYSQL_MAX_PACKET_SIZE = 0xFFFFFF; ///< MySQL单包最大大小（16MB - 1）
+inline constexpr size_t MYSQL_DEFAULT_MAX_PACKET_SIZE = 64ULL * 1024ULL * 1024ULL; ///< 默认最大逻辑包大小（64MB）
 
 /**
  * @brief MySQL命令类型枚举

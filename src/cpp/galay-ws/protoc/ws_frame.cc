@@ -153,7 +153,263 @@ private:
     size_t m_consumed;
 };
 
+alignas(64) constexpr uint8_t kUtf8Dfa[364] = {
+    // Character classes for 0x00..0xFF:
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,  0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,
+    1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,  9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,
+    7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,  7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,7,
+    8,8,2,2,2,2,2,2,2,2,2,2,2,2,2,2,  2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,2,
+    10,3,3,3,3,3,3,3,3,3,3,3,3,4,3,3, 11,6,6,6,5,8,8,8,8,8,8,8,8,8,8,8,
+
+    // State transition table (9 states x 12 classes):
+    0,12,24,36,60,96,84,12,12,12,48,72,  // state 0  (accept)
+    12,12,12,12,12,12,12,12,12,12,12,12, // state 12 (reject)
+    12, 0,12,12,12,12,12, 0,12, 0,12,12, // state 24
+    12,24,12,12,12,12,12,24,12,24,12,12, // state 36
+    12,12,12,12,12,12,12,24,12,12,12,12, // state 48 (after 0xE0)
+    12,24,12,12,12,12,12,12,12,24,12,12, // state 60 (after 0xED)
+    12,12,12,12,12,12,12,36,12,36,12,12, // state 72 (after 0xF0)
+    12,36,12,12,12,12,12,36,12,36,12,12, // state 84 (after 0xF1..0xF3)
+    12,36,12,12,12,12,12,12,12,12,12,12, // state 96 (after 0xF4)
+};
+
+inline uint32_t utf8_dfa_step(uint32_t state, uint8_t byte) noexcept
+{
+    const uint32_t type = kUtf8Dfa[byte];
+    return kUtf8Dfa[256 + state + type];
+}
+
+constexpr bool is_valid_ws_wire_close_code(uint16_t code) noexcept
+{
+    return ((code >= 1000 && code <= 1014) &&
+            code != 1004 &&
+            code != 1005 &&
+            code != 1006) ||
+           (code >= 3000 && code <= 4999);
+}
+
 } // namespace
+
+bool WsUtf8Validator::feed(const char* data, size_t len) noexcept
+{
+    if (state == kReject) {
+        return false;
+    }
+    if (data == nullptr || len == 0) {
+        return true;
+    }
+
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    uint32_t s = state;
+
+    while (i < len) {
+        if (s == kAccept && i + 16 <= len) {
+#if defined(GALAY_WS_SIMD_NEON)
+            const uint8x16_t high_bit_mask = vdupq_n_u8(0x80);
+            while (i + 16 <= len) {
+                const uint8x16_t chunk = vld1q_u8(ptr + i);
+                const uint64x2_t result = vreinterpretq_u64_u8(vandq_u8(chunk, high_bit_mask));
+                if (vgetq_lane_u64(result, 0) != 0 || vgetq_lane_u64(result, 1) != 0) {
+                    break;
+                }
+                i += 16;
+            }
+#elif defined(GALAY_WS_SIMD_X86)
+            const __m128i high_bit_mask = _mm_set1_epi8(static_cast<char>(0x80));
+            while (i + 16 <= len) {
+                const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i));
+                if (_mm_movemask_epi8(_mm_and_si128(chunk, high_bit_mask)) != 0) {
+                    break;
+                }
+                i += 16;
+            }
+#endif
+            if (i >= len) {
+                break;
+            }
+        }
+        s = utf8_dfa_step(s, ptr[i++]);
+        if (s == kReject) {
+            state = kReject;
+            return false;
+        }
+    }
+
+    state = s;
+    return true;
+}
+
+bool WsUtf8Validator::feed_masked(const char* data,
+                                  size_t len,
+                                  const uint8_t masking_key[4],
+                                  size_t mask_offset) noexcept
+{
+    if (state == kReject) {
+        return false;
+    }
+    if (data == nullptr || len == 0) {
+        return true;
+    }
+
+    const auto* ptr = reinterpret_cast<const uint8_t*>(data);
+    size_t i = 0;
+    uint32_t s = state;
+
+#if defined(GALAY_WS_SIMD_NEON) || defined(GALAY_WS_SIMD_X86)
+    uint8_t mask_array[16];
+    for (size_t j = 0; j < 16; ++j) {
+        mask_array[j] = masking_key[(mask_offset + j) & 3U];
+    }
+#endif
+
+    while (i < len) {
+        if (s == kAccept && ((i & 3U) == 0U) && i + 16 <= len) {
+#if defined(GALAY_WS_SIMD_NEON)
+            const uint8x16_t mask_vec = vld1q_u8(mask_array);
+            const uint8x16_t high_bit_mask = vdupq_n_u8(0x80);
+            while (i + 16 <= len) {
+                const uint8x16_t unmasked = veorq_u8(vld1q_u8(ptr + i), mask_vec);
+                const uint64x2_t result = vreinterpretq_u64_u8(vandq_u8(unmasked, high_bit_mask));
+                if (vgetq_lane_u64(result, 0) != 0 || vgetq_lane_u64(result, 1) != 0) {
+                    break;
+                }
+                i += 16;
+            }
+#elif defined(GALAY_WS_SIMD_X86)
+            const __m128i mask_vec = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mask_array));
+            const __m128i high_bit_mask = _mm_set1_epi8(static_cast<char>(0x80));
+            while (i + 16 <= len) {
+                const __m128i unmasked =
+                    _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ptr + i)), mask_vec);
+                if (_mm_movemask_epi8(_mm_and_si128(unmasked, high_bit_mask)) != 0) {
+                    break;
+                }
+                i += 16;
+            }
+#endif
+            if (i >= len) {
+                break;
+            }
+        }
+
+        const uint8_t byte = ptr[i] ^ masking_key[(mask_offset + i) & 3U];
+        ++i;
+        s = utf8_dfa_step(s, byte);
+        if (s == kReject) {
+            state = kReject;
+            return false;
+        }
+    }
+
+    state = s;
+    return true;
+}
+
+std::expected<void, WsError>
+WsFrameParser::parse_header_from_io_vec(const struct iovec* iovecs,
+                                        size_t iovec_count,
+                                        WsFrameHeader& header,
+                                        size_t& header_bytes,
+                                        bool is_server)
+{
+    header_bytes = 0;
+    const size_t total_length = get_total_length(iovecs, iovec_count);
+    if (total_length < 2) {
+        return std::unexpected(WsError(kWsIncomplete));
+    }
+
+    IovecCursor cursor(iovecs, iovec_count, total_length);
+    uint8_t byte1 = 0;
+    uint8_t byte2 = 0;
+    if (!cursor.read_byte(byte1)) {
+        return std::unexpected(WsError(kWsIncomplete));
+    }
+
+    header.fin = (byte1 & 0x80) != 0;
+    header.rsv1 = (byte1 & 0x40) != 0;
+    header.rsv2 = (byte1 & 0x20) != 0;
+    header.rsv3 = (byte1 & 0x10) != 0;
+
+    if (header.rsv1 || header.rsv2 || header.rsv3) {
+        return std::unexpected(WsError(kWsReservedBitsSet));
+    }
+
+    const uint8_t opcode_value = byte1 & 0x0F;
+    if (opcode_value > 0x0A || (opcode_value > 0x02 && opcode_value < 0x08)) {
+        return std::unexpected(WsError(kWsInvalidOpcode));
+    }
+    header.opcode = static_cast<WsOpcode>(opcode_value);
+
+    if (is_control_frame(header.opcode) && !header.fin) {
+        return std::unexpected(WsError(kWsControlFrameFragmented));
+    }
+
+    if (!cursor.read_byte(byte2)) {
+        return std::unexpected(WsError(kWsIncomplete));
+    }
+
+    header.mask = (byte2 & 0x80) != 0;
+    if (is_server && !header.mask) {
+        return std::unexpected(WsError(kWsMaskRequired));
+    }
+    if (!is_server && header.mask) {
+        return std::unexpected(WsError(kWsMaskNotAllowed));
+    }
+
+    const uint8_t payload_len = byte2 & 0x7F;
+    if (payload_len < 126) {
+        header.payload_length = payload_len;
+    } else if (payload_len == 126) {
+        uint8_t len_buf[2];
+        if (!cursor.read_bytes(len_buf, sizeof(len_buf))) {
+            return std::unexpected(WsError(kWsIncomplete));
+        }
+        const uint16_t extended_len = (static_cast<uint16_t>(len_buf[0]) << 8) | len_buf[1];
+        if (extended_len < 126) {
+            return std::unexpected(WsError(kWsInvalidPayloadLength));
+        }
+        header.payload_length = extended_len;
+    } else {
+        uint8_t len_buf[8];
+        if (!cursor.read_bytes(len_buf, sizeof(len_buf))) {
+            return std::unexpected(WsError(kWsIncomplete));
+        }
+        if ((len_buf[0] & 0x80) != 0) {
+            return std::unexpected(WsError(kWsInvalidPayloadLength));
+        }
+        uint64_t extended_len = 0;
+        for (size_t i = 0; i < sizeof(len_buf); ++i) {
+            extended_len = (extended_len << 8) | len_buf[i];
+        }
+        if (extended_len <= 0xFFFF) {
+            return std::unexpected(WsError(kWsInvalidPayloadLength));
+        }
+        header.payload_length = extended_len;
+    }
+
+    if (is_control_frame(header.opcode) && header.payload_length > 125) {
+        return std::unexpected(WsError(kWsControlFrameTooLarge));
+    }
+
+    if (header.payload_length > static_cast<uint64_t>(std::numeric_limits<size_t>::max())) {
+        return std::unexpected(WsError(kWsInvalidFrame));
+    }
+
+    if (header.mask) {
+        if (!cursor.read_bytes(header.masking_key, sizeof(header.masking_key))) {
+            return std::unexpected(WsError(kWsIncomplete));
+        }
+    } else {
+        std::memset(header.masking_key, 0, sizeof(header.masking_key));
+    }
+
+    header_bytes = cursor.consumed();
+    return {};
+}
 
 std::expected<size_t, WsError>
 WsFrameParser::from_io_vec(const std::vector<iovec>& iovecs, WsFrame& frame, bool is_server)
@@ -290,13 +546,7 @@ WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFra
             const uint16_t code =
                 (static_cast<uint16_t>(static_cast<uint8_t>(frame.payload[0])) << 8) |
                 static_cast<uint8_t>(frame.payload[1]);
-            const bool valid_code =
-                (code >= 1000 && code <= 4999) &&
-                code != 1004 &&
-                code != 1005 &&
-                code != 1006 &&
-                code != 1015;
-            if (!valid_code) {
+            if (!is_valid_ws_wire_close_code(code)) {
                 return std::unexpected(WsError(kWsInvalidCloseCode));
             }
             if (payload_size > 2 &&
@@ -306,9 +556,11 @@ WsFrameParser::from_io_vec(const struct iovec* iovecs, size_t iovec_count, WsFra
         }
     }
 
-    // 验证文本帧的UTF-8编码
-    if (frame.header.opcode == WsOpcode::Text && frame.header.fin) {
-        if (!is_valid_utf8(frame.payload)) {
+    // 验证文本帧的UTF-8编码（FIN=0 时利用增量 DFA 立即拒绝非法序列，允许合法截断尾字节）
+    if (frame.header.opcode == WsOpcode::Text) {
+        WsUtf8Validator utf8_validator;
+        if (!utf8_validator.feed(frame.payload.data(), frame.payload.size()) ||
+            (frame.header.fin && !utf8_validator.accepted())) {
             return std::unexpected(WsError(kWsInvalidUtf8));
         }
     }

@@ -68,7 +68,9 @@ public:
         struct sigaction sa{};
         sa.sa_handler = &SignalHandler::signal_callback;
         sa.sa_flags = SA_RESTART;
-        sigemptyset(&sa.sa_mask);
+        if (sigemptyset(&sa.sa_mask) != 0) {
+            return false;
+        }
         const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #endif
         if (!ok) {
@@ -101,7 +103,9 @@ public:
 #else
         struct sigaction sa{};
         sa.sa_handler = SIG_DFL;
-        sigemptyset(&sa.sa_mask);
+        if (sigemptyset(&sa.sa_mask) != 0) {
+            return false;
+        }
         const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #endif
         if (!ok) {
@@ -131,7 +135,9 @@ public:
 #else
         struct sigaction sa{};
         sa.sa_handler = SIG_IGN;
-        sigemptyset(&sa.sa_mask);
+        if (sigemptyset(&sa.sa_mask) != 0) {
+            return false;
+        }
         const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #endif
         if (!ok) {
@@ -153,8 +159,9 @@ public:
             return false;
         }
         sigset_t set;
-        sigemptyset(&set);
-        sigaddset(&set, signal);
+        if (sigemptyset(&set) != 0 || sigaddset(&set, signal) != 0) {
+            return false;
+        }
         return pthread_sigmask(SIG_BLOCK, &set, nullptr) == 0;
 #endif
     }
@@ -167,8 +174,9 @@ public:
             return false;
         }
         sigset_t set;
-        sigemptyset(&set);
-        sigaddset(&set, signal);
+        if (sigemptyset(&set) != 0 || sigaddset(&set, signal) != 0) {
+            return false;
+        }
         return pthread_sigmask(SIG_UNBLOCK, &set, nullptr) == 0;
 #endif
     }
@@ -249,8 +257,11 @@ private:
     static_assert(std::atomic<uint32_t>::is_always_lock_free,
                   "SignalHandler requires lock-free counter atomics");
 
-    SignalHandler() noexcept = default;
+    SignalHandler() noexcept {
+        s_live_instance.store(this, std::memory_order_release);
+    }
     ~SignalHandler() {
+        s_live_instance.store(nullptr, std::memory_order_seq_cst);
         for (int sig = 1; sig < kMaxSignals; ++sig) {
             if (m_registered[static_cast<size_t>(sig)].exchange(false, std::memory_order_seq_cst)) {
 #if defined(_WIN32)
@@ -260,8 +271,7 @@ private:
 #else
                 struct sigaction sa{};
                 sa.sa_handler = SIG_DFL;
-                sigemptyset(&sa.sa_mask);
-                if (::sigaction(sig, &sa, nullptr) != 0) {
+                if (sigemptyset(&sa.sa_mask) != 0 || ::sigaction(sig, &sa, nullptr) != 0) {
                     m_teardown_restore_failures.fetch_add(1, std::memory_order_seq_cst);
                 }
 #endif
@@ -350,16 +360,22 @@ private:
             errno = saved_errno;
             return;
         }
-        auto& self = instance();
+        SignalHandler* self = s_live_instance.load(std::memory_order_acquire);
+        if (self == nullptr) {
+            errno = saved_errno;
+            return;
+        }
         const auto idx = static_cast<size_t>(signal);
-        self.m_in_signal[idx].fetch_add(1, std::memory_order_seq_cst);
-        const HandlerSlot* slot = self.m_slots[idx].load(std::memory_order_seq_cst);
+        self->m_in_signal[idx].fetch_add(1, std::memory_order_seq_cst);
+        const HandlerSlot* slot = self->m_slots[idx].load(std::memory_order_seq_cst);
         if (slot != nullptr && slot->fn) {
             slot->fn(signal);
         }
-        self.m_in_signal[idx].fetch_sub(1, std::memory_order_seq_cst);
+        self->m_in_signal[idx].fetch_sub(1, std::memory_order_seq_cst);
         errno = saved_errno;
     }
+
+    inline static std::atomic<SignalHandler*> s_live_instance{nullptr};
 
     std::atomic_flag m_control_lock = ATOMIC_FLAG_INIT;
     std::array<std::atomic<HandlerSlot*>, kMaxSignals> m_slots{};

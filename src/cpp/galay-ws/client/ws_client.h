@@ -20,11 +20,13 @@
 #include "../../galay-http/protoc/http_request.h"
 #include "../../galay-http/protoc/http_response.h"
 #include "../../galay-http/builder/http_builder.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-utils/buffer/bytes.hpp"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/task.h"
+#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <expected>
@@ -246,10 +248,18 @@ public:
     }
 
     void set_send_error(const galay::kernel::IOError& io_error) {
+        if (galay::kernel::IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
+            m_error = WsError(kWsTimeout, io_error.message());
+            return;
+        }
         m_error = WsError(kWsSendError, io_error.message());
     }
 
     void set_recv_error(const galay::kernel::IOError& io_error) {
+        if (galay::kernel::IOError::contains(io_error.code(), galay::kernel::kTimeout)) {
+            m_error = WsError(kWsTimeout, io_error.message());
+            return;
+        }
         if (galay::kernel::IOError::contains(io_error.code(), galay::kernel::kDisconnectError)) {
             m_error = WsError(kWsConnectionClosed, io_error.message());
             return;
@@ -551,9 +561,9 @@ public:
 private:
     SocketType* m_socket;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
-    const WsUrl& m_url;
-    const WsReaderSetting& m_reader_setting;
-    const WsWriterSetting& m_writer_setting;
+    WsUrl m_url;
+    WsReaderSetting m_reader_setting;
+    WsWriterSetting m_writer_setting;
     std::unique_ptr<WsConnImpl<SocketType>>* m_ws_conn_ptr;
 };
 
@@ -594,7 +604,14 @@ public:
             }
         }
 
-        m_socket.reset(new (std::nothrow) SocketType(IPType::IPV4));
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket.reset(new (std::nothrow) SocketType(ip_type));
         if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
@@ -613,8 +630,7 @@ public:
             }
         }
 
-        Host server_host(IPType::IPV4, m_url.host, m_url.port);
-        auto connect_result = co_await m_socket->connect(server_host);
+        auto connect_result = co_await m_socket->connect(*resolved);
         if (!connect_result) {
             m_socket.reset();
             co_return std::unexpected(connect_result.error());
@@ -703,7 +719,7 @@ inline WsClient WsClientBuilder::build() const { return WsClient(m_config); }
 struct WssClientConfig
 {
     std::string ca_path;            ///< CA 证书路径
-    bool verify_peer = false;       ///< 是否校验服务端证书
+    bool verify_peer = true;        ///< 是否校验服务端证书（默认开启）
     int verify_depth = 4;           ///< 证书链校验深度
     bool tcp_no_delay = true;       ///< 是否为底层 TCP 连接启用 TCP_NODELAY
     HeaderPair::Mode header_mode = HeaderPair::Mode::ClientSide; ///< HTTP 头部归一化策略
@@ -766,9 +782,17 @@ public:
         }
 
         if (!m_url.is_secure) {
+            co_return std::unexpected(IOError(kParamInvalid, 0));
         }
 
-        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx));
+        auto resolved = co_await galay::kernel::async_resolve_host(
+            m_url.host, static_cast<uint16_t>(m_url.port));
+        if (!resolved) {
+            co_return std::unexpected(resolved.error());
+        }
+
+        const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
+        m_socket.reset(new (std::nothrow) galay::ssl::SslSocket(&m_ssl_ctx, ip_type));
         if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));
@@ -787,14 +811,24 @@ public:
             }
         }
 
-        auto sni_result = m_socket->set_hostname(m_url.host);
-        if (!sni_result) {
-            m_socket.reset();
-            co_return std::unexpected(IOError(kParamInvalid, 0));
+        std::string sni_host = m_url.host;
+        if (sni_host.size() >= 2 && sni_host.front() == '[' && sni_host.back() == ']') {
+            sni_host = sni_host.substr(1, sni_host.size() - 2);
+        }
+        in_addr ipv4_tmp{};
+        in6_addr ipv6_tmp{};
+        const bool is_ip_literal =
+            ::inet_pton(AF_INET, sni_host.c_str(), &ipv4_tmp) == 1 ||
+            ::inet_pton(AF_INET6, sni_host.c_str(), &ipv6_tmp) == 1;
+        if (!sni_host.empty() && !is_ip_literal) {
+            auto sni_result = m_socket->set_hostname(sni_host);
+            if (!sni_result) {
+                m_socket.reset();
+                co_return std::unexpected(IOError(kParamInvalid, 0));
+            }
         }
 
-        Host server_host(IPType::IPV4, m_url.host, m_url.port);
-        auto connect_result = co_await m_socket->connect(server_host);
+        auto connect_result = co_await m_socket->connect(*resolved);
         if (!connect_result) {
             m_socket.reset();
             co_return std::unexpected(connect_result.error());
@@ -834,6 +868,12 @@ private:
         if (!m_wss_config.ca_path.empty()) {
             auto result = m_ssl_ctx.load_ca_certificate(m_wss_config.ca_path);
             if (!result) {
+                m_ssl_context_ready = false;
+                return;
+            }
+        } else if (m_wss_config.verify_peer) {
+            auto default_ca_res = m_ssl_ctx.use_default_ca();
+            if (!default_ca_res) {
                 m_ssl_context_ready = false;
                 return;
             }

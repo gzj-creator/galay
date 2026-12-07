@@ -35,15 +35,35 @@ using IOResult = std::expected<size_t, IOError>;
 
 class TestEpollScheduler final : public EpollScheduler {
 public:
-    bool poll_once_after_stop() {
-        if (!m_worker.reopen_resume_admission()) {
+    bool init_manual() {
+        this->m_threadId = std::this_thread::get_id();
+        this->m_timer_manager.bind_current_thread();
+        if (!m_reactor.start()) {
             return false;
         }
+        return m_worker.reopen_resume_admission();
+    }
+
+    void run_ready_and_flush() {
+        detail::SchedulerThreadScope scope(this);
+        while (m_core.has_pending_work()) {
+            (void)m_core.run_ready_pass(
+                [this](TaskRef& next) { resume(next); },
+                [this](size_t drained) {
+                    m_wake_coordinator.on_remote_collected(drained);
+                });
+        }
+        (void)m_reactor.flush_pending_changes();
+    }
+
+    bool poll_once_manual() {
+        detail::SchedulerThreadScope scope(this);
         m_reactor.poll(timespec{}, m_wake_coordinator);
         return true;
     }
 
     void finish_manual_dispatch() {
+        detail::SchedulerThreadScope scope(this);
         for (int round = 0; round < 4; ++round) {
             while (m_core.has_pending_work()) {
                 (void)m_core.run_ready_pass(
@@ -253,22 +273,23 @@ int main() {
 
     SharedState state(fds[0]);
     TestEpollScheduler scheduler;
-    auto started = scheduler.start();
-    if (!started ||
+    if (!scheduler.init_manual() ||
         !schedule_task(scheduler, read_sequence(&state)) ||
-        !schedule_task(scheduler, simple_write(&state)) ||
-        !wait_until([&]() {
-            return state.read_suspended.load(std::memory_order_acquire) &&
-                   state.write_suspended.load(std::memory_order_acquire);
-        })) {
+        !schedule_task(scheduler, simple_write(&state))) {
+        std::cerr << "[T177] failed to schedule mixed awaitables\n";
+        const bool first_closed = close_socket(fds[0]);
+        const bool second_closed = close_socket(fds[1]);
+        return first_closed && second_closed ? 1 : 2;
+    }
+    scheduler.run_ready_and_flush();
+    if (!state.read_suspended.load(std::memory_order_acquire) ||
+        !state.write_suspended.load(std::memory_order_acquire)) {
         std::cerr << "[T177] mixed awaitables did not both suspend\n";
-        scheduler.stop();
         const bool first_closed = close_socket(fds[0]);
         const bool second_closed = close_socket(fds[1]);
         return first_closed && second_closed ? 1 : 2;
     }
 
-    scheduler.stop();
     if (!write_byte(fds[1], 'r') || !drain_socket(fds[1])) {
         std::cerr << "[T177] failed to create simultaneous read/write readiness\n";
         const bool first_closed = close_socket(fds[0]);
@@ -276,7 +297,7 @@ int main() {
         return first_closed && second_closed ? 1 : 2;
     }
 
-    const bool polled = scheduler.poll_once_after_stop();
+    const bool polled = scheduler.poll_once_manual();
     const bool sequence_dispatched =
         state.controller.m_sequence_owner[IOController::READ] == nullptr;
 

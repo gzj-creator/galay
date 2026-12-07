@@ -74,9 +74,13 @@ int main() {
         missing.push_back(stable_hash(i + 10000000ULL));
     }
 
-    galay::utils::BloomFilter<uint64_t> filter =
+    auto filter_res =
         galay::utils::BloomFilter<uint64_t>::from_expected_items(
             items, targetFalsePositiveRate);
+    if (!filter_res) {
+        return 1;
+    }
+    galay::utils::BloomFilter<uint64_t> filter = std::move(*filter_res);
 
     std::cout << "BloomFilter benchmark\n";
     std::cout << "Build with -O3 -DNDEBUG. Items=" << items

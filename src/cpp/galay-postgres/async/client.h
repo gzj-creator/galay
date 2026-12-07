@@ -7,6 +7,7 @@
 #include "../protoc/builder.h"
 #include "../protoc/postgres_auth.h"
 #include "../protoc/postgres_protocol.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/common/host.hpp"
 #include "../../galay-kernel/core/awaitable.h"
@@ -47,6 +48,17 @@ template<RingBufferBackendStrategy Strategy> class PostgresQueryAwaitable;
 template<RingBufferBackendStrategy Strategy> class PostgresPrepareAwaitable;
 template<RingBufferBackendStrategy Strategy> class PostgresExecuteAwaitable;
 template<RingBufferBackendStrategy Strategy> class PostgresPipelineAwaitable;
+
+namespace detail
+{
+template<RingBufferBackendStrategy Strategy>
+std::expected<std::optional<protocol::MessageView>, PostgresError>
+peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch);
+
+template<RingBufferBackendStrategy Strategy>
+void consume_message(AsyncPostgresClient<Strategy>& client,
+                     const protocol::MessageView& message) noexcept;
+} // namespace detail
 } // namespace details
 
 template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
@@ -68,6 +80,7 @@ public:
     AsyncPostgresClientBuilder& send_timeout(std::chrono::milliseconds timeout) noexcept;
     AsyncPostgresClientBuilder& recv_timeout(std::chrono::milliseconds timeout) noexcept;
     AsyncPostgresClientBuilder& buffer_size(size_t size) noexcept;
+    AsyncPostgresClientBuilder& max_packet_size(size_t size) noexcept;
     AsyncPostgresClientBuilder& result_row_reserve_hint(size_t hint) noexcept;
     AsyncPostgresClientBuilder& tcp_no_delay(bool enabled) noexcept;
 
@@ -141,6 +154,19 @@ public:
     [[nodiscard]] bool is_closed() const noexcept;
     [[nodiscard]] bool is_tls_active() const noexcept;
     [[nodiscard]] bool is_tls_peer_closed() const noexcept;
+    [[nodiscard]] bool has_pending_large_frame() const noexcept
+    {
+        return m_large_frame_expected != 0 || !m_large_frame_buf.empty();
+    }
+    [[nodiscard]] size_t effective_max_packet_size() const noexcept
+    {
+        if (m_active_max_packet_size > 0) {
+            return m_active_max_packet_size;
+        }
+        return m_config.max_packet_size > 0
+            ? m_config.max_packet_size
+            : protocol::kDefaultMaxPacketSize;
+    }
     [[nodiscard]] char transaction_status() const noexcept { return m_transaction_status; }
     [[nodiscard]] const std::unordered_map<std::string, std::string>& server_parameters() const noexcept
     {
@@ -168,19 +194,25 @@ public:
         m_is_closed = closed;
         if (closed) {
             m_prepared_fields.clear();
-            clear_tls();
+            m_large_frame_buf.clear();
+            m_large_frame_expected = 0;
+            deactivate_tls_without_free();
         }
     }
 
     struct TlsState;
     [[nodiscard]] std::expected<void, PostgresError> init_tls(const PostgresConfig& config);
     void clear_tls() noexcept;
+    void deactivate_tls_without_free() noexcept;
     [[nodiscard]] TlsState* tls_state() noexcept { return m_tls.get(); }
     [[nodiscard]] const TlsState* tls_state() const noexcept { return m_tls.get(); }
 
     void cache_prepared_fields(std::string_view name, std::span<const PostgresField> fields);
     void erase_prepared_fields(std::string_view name) noexcept;
+    void clear_prepared_fields() noexcept;
     [[nodiscard]] const std::vector<PostgresField>* find_prepared_fields(std::string_view name) const noexcept;
+    [[nodiscard]] std::shared_ptr<const std::vector<PostgresField>>
+    find_prepared_fields_shared(std::string_view name) const noexcept;
 
 private:
     struct TransparentStringHash
@@ -196,24 +228,41 @@ private:
         }
     };
 
+    void ensure_socket_for_ip_type(galay::kernel::IPType ip_type, bool force_recreate);
+
     friend class details::PostgresConnectAwaitable<Strategy>;
     friend class details::PostgresQueryAwaitable<Strategy>;
     friend class details::PostgresPrepareAwaitable<Strategy>;
     friend class details::PostgresExecuteAwaitable<Strategy>;
     friend class details::PostgresPipelineAwaitable<Strategy>;
 
+    template<RingBufferBackendStrategy S>
+    friend std::expected<std::optional<protocol::MessageView>, PostgresError>
+    details::detail::peek_message(AsyncPostgresClient<S>& client, std::string& scratch);
+
+    template<RingBufferBackendStrategy S>
+    friend void details::detail::consume_message(AsyncPostgresClient<S>& client,
+                                                 const protocol::MessageView& message) noexcept;
+
     galay::async::AsyncTcpSocket m_socket;
     RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer;
     std::string m_parse_scratch;
+    std::string m_large_frame_buf;
+    size_t m_large_frame_expected = 0;
+    size_t m_active_max_packet_size = protocol::kDefaultMaxPacketSize;
     std::vector<std::optional<std::string_view>> m_row_view_scratch;
     std::unordered_map<std::string, std::string> m_server_parameters;
-    std::unordered_map<std::string, std::vector<PostgresField>, TransparentStringHash, std::equal_to<>> m_prepared_fields;
+    std::unordered_map<std::string,
+                       std::shared_ptr<const std::vector<PostgresField>>,
+                       TransparentStringHash,
+                       std::equal_to<>> m_prepared_fields;
     AsyncPostgresConfig m_config;
     std::optional<protocol::BackendKeyDataInfo> m_backend_key_data;
     galay::kernel::IOScheduler* m_scheduler = nullptr;
     protocol::PostgresParser m_parser;
     protocol::PostgresEncoder m_encoder;
     std::unique_ptr<TlsState> m_tls;
+    galay::kernel::IPType m_socket_ip_type = galay::kernel::IPType::IPV4;
     char m_transaction_status = 'I';
     bool m_socket_used = false;
     bool m_is_closed = true;
@@ -292,14 +341,16 @@ public:
         if (m_client == nullptr || !m_active) {
             co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "transaction is not active"));
         }
-        m_active = false;
         auto res = co_await m_client->commit();
         if (!res) {
+            m_active = !m_client->is_closed() && (m_client->transaction_status() != 'I');
             co_return std::unexpected(std::move(res.error()));
         }
         if (!res->has_value()) {
+            m_active = !m_client->is_closed() && (m_client->transaction_status() != 'I');
             co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "COMMIT did not complete"));
         }
+        m_active = false;
         co_return std::expected<void, PostgresError>{};
     }
 
@@ -308,14 +359,18 @@ public:
         if (m_client == nullptr || !m_active) {
             co_return std::expected<void, PostgresError>{};
         }
-        m_active = false;
         auto res = co_await m_client->rollback();
         if (!res) {
+            m_active = false;
+            m_client->set_closed(true);
             co_return std::unexpected(std::move(res.error()));
         }
         if (!res->has_value()) {
+            m_active = false;
+            m_client->set_closed(true);
             co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "ROLLBACK did not complete"));
         }
+        m_active = false;
         co_return std::expected<void, PostgresError>{};
     }
 
@@ -348,37 +403,54 @@ auto with_transaction(AsyncPostgresClient<Strategy>& client, Fn fn)
     using ResultT = typename detail::PostgresTxTaskResult<
         std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncPostgresClient<Strategy>&>>>::type;
 
-    auto began = co_await client.begin_transaction();
+    PostgresTransactionGuard<Strategy> guard(client);
+    auto began = co_await guard.begin();
     if (!began) {
-        co_return std::unexpected(std::move(began.error()));
+        co_return std::unexpected(
+            PostgresError(PostgresErrorType::kTransaction, "BEGIN task failed"));
     }
     if (!began->has_value()) {
-        co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "BEGIN did not complete"));
+        co_return std::unexpected(std::move(began->error()));
     }
 
     auto body_res = co_await fn(client);
     if (!body_res) {
-        auto rb = co_await client.rollback();
+        auto rb = co_await guard.rollback();
         if (!rb || !rb->has_value()) {
             client.set_closed(true);
         }
-        co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "transaction callback task failed"));
+        co_return std::unexpected(
+            PostgresError(PostgresErrorType::kTransaction, "transaction callback task failed"));
     }
     if (!body_res->has_value()) {
         auto err = std::move(body_res->error());
-        auto rb = co_await client.rollback();
+        auto rb = co_await guard.rollback();
         if (!rb || !rb->has_value()) {
             client.set_closed(true);
         }
         co_return std::unexpected(std::move(err));
     }
 
-    auto committed = co_await client.commit();
+    auto committed = co_await guard.commit();
     if (!committed) {
-        co_return std::unexpected(std::move(committed.error()));
+        if (guard.is_active()) {
+            auto rb = co_await guard.rollback();
+            if (!rb || !rb->has_value()) {
+                client.set_closed(true);
+            }
+        }
+        co_return std::unexpected(
+            PostgresError(PostgresErrorType::kTransaction, "COMMIT task failed"));
     }
     if (!committed->has_value()) {
-        co_return std::unexpected(PostgresError(PostgresErrorType::kTransaction, "COMMIT did not complete"));
+        auto err = std::move(committed->error());
+        if (guard.is_active()) {
+            auto rb = co_await guard.rollback();
+            if (!rb || !rb->has_value()) {
+                client.set_closed(true);
+            }
+        }
+        co_return std::unexpected(std::move(err));
     }
 
     if constexpr (std::is_void_v<typename ResultT::value_type>) {

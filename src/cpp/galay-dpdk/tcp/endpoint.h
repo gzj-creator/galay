@@ -118,6 +118,7 @@ public:
         }
         const uint32_t count = static_cast<uint32_t>(range.last) - range.first + 1;
         const uint32_t start = entropy % count;
+        std::optional<uint16_t> reusable_tw;
         for (uint32_t offset = 0; offset < count; ++offset) {
             const auto candidate = static_cast<uint16_t>(range.first + (start + offset) % count);
             if (m_stack.port_available(remote, remote_port, candidate)) {
@@ -127,6 +128,16 @@ public:
                 }
                 return make_connect_ok(*connected);
             }
+            if (!reusable_tw && m_stack.port_reusable_time_wait(remote, remote_port, candidate)) {
+                reusable_tw = candidate;
+            }
+        }
+        if (reusable_tw) {
+            const auto connected = m_stack.connect(remote, remote_port, *reusable_tw);
+            if (!connected) {
+                return std::unexpected(TcpConnectError{connected.error()});
+            }
+            return make_connect_ok(*connected);
         }
         return std::unexpected(TcpConnectError{DpdkError{DpdkErrorCode::kSourcePortUnavailable, EADDRNOTAVAIL}});
     }
@@ -179,6 +190,8 @@ public:
         if (&context != &m_context) {
             return;
         }
+        // 顺带批量释放跨线程归还的 mbuf，忽略本次回收计数。
+        static_cast<void>(m_context.drain_returned_mbufs());
         if (m_in_burst) {
             const uint64_t now = m_context.now_tsc();
             m_stack.finish_rx_burst([&](net::Ipv4Address peer_ip) noexcept {
@@ -189,12 +202,17 @@ public:
         drain(arp);
     }
 
-    /// @brief 每轮推进毫秒定时器并按底层剩余槽位拉取待发段（含应用在 on_tick 外部调用 send 产生的数据）。
+    /// @brief 每轮推进毫秒定时器、驱动异步流命令并按底层剩余槽位拉取待发段。
     void on_tick(QueueContext& context, stack::ArpResolver& arp) {
         if (&context != &m_context) {
             return;
         }
+        // 顺带批量释放跨线程归还的 mbuf，忽略本次回收计数。
+        static_cast<void>(m_context.drain_returned_mbufs());
         advance();
+        if constexpr (requires { m_app.drive_commands(m_stack); }) {
+            m_app.drive_commands(m_stack);
+        }
         drain(arp);
     }
 
@@ -205,7 +223,7 @@ private:
                 uint64_t tsc_hz, uint64_t now_ms, const Port* port,
                 std::unique_ptr<detail::TcpNeighborCacheEntry[]> cache) noexcept
         : m_context(context), m_stack(stack), m_port(port), m_mac(mac), m_app(app),
-          m_neighbor_cache(std::move(cache)), m_tsc_hz(tsc_hz), m_base(rte_get_tsc_cycles()),
+          m_neighbor_cache(std::move(cache)), m_tsc_hz(tsc_hz), m_base(dpdk::detail::read_tsc()),
           m_ticks_per_ms(std::max<uint64_t>(1, tsc_hz / 1000)),
           m_next_ms_tsc(m_base + m_ticks_per_ms), m_start_ms(now_ms), m_current_ms(now_ms) {
         if (!m_context.has_tso() || !m_context.has_multi_seg_tx()) {

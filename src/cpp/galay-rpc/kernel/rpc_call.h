@@ -15,13 +15,59 @@
 
 #include <chrono>
 #include <functional>
+#include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace galay::rpc
 {
 
 using RpcClock = std::chrono::steady_clock;  ///< RPC deadline使用的单调时钟
+
+namespace detail {
+
+template<typename Rep, typename Period>
+constexpr RpcClock::time_point saturating_add_time_point(
+    RpcClock::time_point base,
+    std::chrono::duration<Rep, Period> delta) noexcept
+{
+    using ClockDuration = RpcClock::duration;
+    if (delta == std::chrono::duration<Rep, Period>::zero()) {
+        return base;
+    }
+    if (delta > std::chrono::duration<Rep, Period>::zero()) {
+        const ClockDuration max_delta = RpcClock::time_point::max() - base;
+        if constexpr (std::is_floating_point_v<Rep>) {
+            const auto max_fp = std::chrono::duration_cast<std::chrono::duration<Rep, Period>>(max_delta);
+            if (delta >= max_fp) {
+                return RpcClock::time_point::max();
+            }
+        } else {
+            using Common = std::common_type_t<ClockDuration, std::chrono::duration<Rep, Period>>;
+            if (Common(delta) >= Common(max_delta)) {
+                return RpcClock::time_point::max();
+            }
+        }
+        return base + std::chrono::duration_cast<ClockDuration>(delta);
+    }
+
+    const ClockDuration min_delta = RpcClock::time_point::min() - base;
+    if constexpr (std::is_floating_point_v<Rep>) {
+        const auto min_fp = std::chrono::duration_cast<std::chrono::duration<Rep, Period>>(min_delta);
+        if (delta <= min_fp) {
+            return RpcClock::time_point::min();
+        }
+    } else {
+        using Common = std::common_type_t<ClockDuration, std::chrono::duration<Rep, Period>>;
+        if (Common(delta) <= Common(min_delta)) {
+            return RpcClock::time_point::min();
+        }
+    }
+    return base + std::chrono::duration_cast<ClockDuration>(delta);
+}
+
+} // namespace detail
 
 class RpcCancellationRegistration;
 
@@ -255,7 +301,7 @@ public:
             return m_deadline;
         }
         if (m_timeout.has_value()) {
-            return now + *m_timeout;
+            return detail::saturating_add_time_point(now, *m_timeout);
         }
         return std::nullopt;
     }

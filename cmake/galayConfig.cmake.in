@@ -61,7 +61,11 @@ endif()
 include("${CMAKE_CURRENT_LIST_DIR}/galayTargets.cmake")
 
 if(@GALAY_CONFIG_SERDE_MODULE_ALIAS@ AND NOT TARGET galay::serde)
-    add_library(galay::serde ALIAS serde::serde-cpp23-modules)
+    if(TARGET serde::serde-cpp23-modules)
+        add_library(galay::serde ALIAS serde::serde-cpp23-modules)
+    elseif(TARGET serde::serde)
+        add_library(galay::serde ALIAS serde::serde)
+    endif()
 endif()
 
 if("dpdk" IN_LIST galay_FIND_COMPONENTS)

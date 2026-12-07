@@ -1,5 +1,7 @@
 #include "builder.h"
 
+#include <limits>
+
 namespace galay::mysql::protocol
 {
 
@@ -22,6 +24,7 @@ MysqlCommandBuilder::MysqlCommandBuilder(MysqlCommandBuilder&& other) noexcept
     , m_commands(std::move(other.m_commands))
     , m_command_views()
     , m_views_dirty(true)
+    , m_max_packet_size(other.m_max_packet_size)
 {
     other.clear();
 }
@@ -36,6 +39,7 @@ MysqlCommandBuilder& MysqlCommandBuilder::operator=(MysqlCommandBuilder&& other)
     m_commands = std::move(other.m_commands);
     m_command_views.clear();
     m_views_dirty = true;
+    m_max_packet_size = other.m_max_packet_size;
     other.clear();
     return *this;
 }
@@ -47,6 +51,7 @@ MysqlCommandBuilder MysqlCommandBuilder::clone() const
     copy.m_commands = m_commands;
     copy.m_command_views.clear();
     copy.m_views_dirty = true;
+    copy.m_max_packet_size = m_max_packet_size;
     return copy;
 }
 
@@ -103,11 +108,16 @@ MysqlCommandBuilder& MysqlCommandBuilder::append_simple(CommandType cmd,
                                                        uint8_t sequence_id,
                                                        MysqlCommandKind kind)
 {
-    if (payload.size() > MYSQL_MAX_PACKET_SIZE - 1U) {
+    if (m_max_packet_size < 1U || payload.size() > m_max_packet_size - 1U) {
         append_invalid(kind, sequence_id);
         return *this;
     }
-    m_encoded.reserve(m_encoded.size() + estimate_simple_packet_bytes(payload.size()));
+    const size_t est = estimate_simple_packet_bytes(payload.size());
+    if (est == 0 || m_encoded.size() > std::numeric_limits<size_t>::max() - est) {
+        append_invalid(kind, sequence_id);
+        return *this;
+    }
+    m_encoded.reserve(m_encoded.size() + est);
     return append_fast(cmd, payload, sequence_id, kind);
 }
 
@@ -177,7 +187,16 @@ void MysqlCommandBuilder::append_packet_header_fast(std::string& out, uint32_t p
 
 size_t MysqlCommandBuilder::estimate_simple_packet_bytes(size_t payload_size) noexcept
 {
-    return MYSQL_PACKET_HEADER_SIZE + 1 + payload_size;
+    if (payload_size == std::numeric_limits<size_t>::max()) {
+        return 0;
+    }
+    const size_t total_len = 1U + payload_size;
+    const size_t full_chunks = total_len / MYSQL_MAX_PACKET_SIZE;
+    const size_t total_headers = (full_chunks + 1U) * MYSQL_PACKET_HEADER_SIZE;
+    if (total_len > std::numeric_limits<size_t>::max() - total_headers) {
+        return 0;
+    }
+    return total_headers + total_len;
 }
 
 void MysqlCommandBuilder::append_invalid(MysqlCommandKind kind, uint8_t sequence_id)
@@ -201,21 +220,44 @@ bool MysqlCommandBuilder::has_invalid_command() const noexcept
 }
 
 void MysqlCommandBuilder::append_simple_fast(CommandType cmd,
-                                           std::string_view payload,
-                                           uint8_t sequence_id,
-                                           MysqlCommandKind kind)
+                                             std::string_view payload,
+                                             uint8_t sequence_id,
+                                             MysqlCommandKind kind)
 {
-    if (payload.size() > MYSQL_MAX_PACKET_SIZE - 1U) {
+    if (m_max_packet_size < 1U || payload.size() > m_max_packet_size - 1U) {
         append_invalid(kind, sequence_id);
         return;
     }
-    const uint32_t payload_len = 1U + static_cast<uint32_t>(payload.size());
+    const size_t total_len = 1U + payload.size();
     const size_t begin = m_encoded.size();
 
-    append_packet_header_fast(m_encoded, payload_len, sequence_id);
-    m_encoded.push_back(static_cast<char>(cmd));
-    if (!payload.empty()) {
-        m_encoded.append(payload.data(), payload.size());
+    if (total_len < MYSQL_MAX_PACKET_SIZE) {
+        append_packet_header_fast(m_encoded, static_cast<uint32_t>(total_len), sequence_id);
+        m_encoded.push_back(static_cast<char>(cmd));
+        if (!payload.empty()) {
+            m_encoded.append(payload.data(), payload.size());
+        }
+    } else {
+        const size_t full_chunks = total_len / MYSQL_MAX_PACKET_SIZE;
+        const size_t rem = total_len % MYSQL_MAX_PACKET_SIZE;
+        uint8_t seq = sequence_id;
+
+        append_packet_header_fast(m_encoded, MYSQL_MAX_PACKET_SIZE, seq++);
+        m_encoded.push_back(static_cast<char>(cmd));
+        const size_t first_chunk = MYSQL_MAX_PACKET_SIZE - 1U;
+        m_encoded.append(payload.data(), first_chunk);
+        size_t offset = first_chunk;
+
+        for (size_t c = 1; c < full_chunks; ++c) {
+            append_packet_header_fast(m_encoded, MYSQL_MAX_PACKET_SIZE, seq++);
+            m_encoded.append(payload.data() + offset, MYSQL_MAX_PACKET_SIZE);
+            offset += MYSQL_MAX_PACKET_SIZE;
+        }
+
+        append_packet_header_fast(m_encoded, static_cast<uint32_t>(rem), seq);
+        if (rem > 0) {
+            m_encoded.append(payload.data() + offset, rem);
+        }
     }
 
     const size_t end = m_encoded.size();

@@ -57,14 +57,18 @@ protected:
 private:
     friend class IOSchedulerBase<Derived, Reactor>;
 
-    void poll_backend()
+    void poll_backend(bool non_blocking = false)
     {
         if constexpr (Kind == IOSchedulerBackendKind::kIOUring) {
-            m_reactor.poll(
-                scheduler_poll_timeout_io_uring_nanoseconds(), m_wake_coordinator);
+            const uint64_t timeout_ns = non_blocking
+                ? 0ULL
+                : (this->m_timer_manager.empty()
+                    ? UINT64_MAX
+                    : scheduler_poll_timeout_io_uring_nanoseconds());
+            m_reactor.poll(timeout_ns, m_wake_coordinator);
         } else {
             // epoll（epoll_pwait2）与 kqueue 都接受纳秒精度的 timespec。
-            const uint64_t ns = scheduler_poll_timeout_nanoseconds();
+            const uint64_t ns = non_blocking ? 0ULL : scheduler_poll_timeout_nanoseconds();
             const timespec timeout{
                 .tv_sec = static_cast<::time_t>(ns / 1'000'000'000ULL),
                 .tv_nsec = static_cast<long>(ns % 1'000'000'000ULL),

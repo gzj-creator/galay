@@ -296,11 +296,24 @@ void test_encoder()
 
 void test_encoder_rejects_oversized_packet()
 {
-    std::cout << "Testing encoder oversized packet rejection..." << std::endl;
+    std::cout << "Testing encoder multi-packet split & max_packet_size rejection..." << std::endl;
 
     MysqlEncoder encoder;
-    const std::string oversized_sql(MYSQL_MAX_PACKET_SIZE, 'x');
+    // 1) Payload with total logical size == MYSQL_MAX_PACKET_SIZE + 1 splits into 2 wire packets
+    const std::string multi_pkt_sql(MYSQL_MAX_PACKET_SIZE, 'x');
+    auto split_pkt = encoder.encode_query(multi_pkt_sql, 0);
+    assert(split_pkt.size() == (1U + multi_pkt_sql.size()) + 2U * MYSQL_PACKET_HEADER_SIZE);
+    assert(read_uint24(split_pkt.data()) == MYSQL_MAX_PACKET_SIZE);
+    assert(static_cast<uint8_t>(split_pkt[3]) == 0);
+    assert(static_cast<uint8_t>(split_pkt[4]) == static_cast<uint8_t>(CommandType::COM_QUERY));
+    const size_t second_hdr = MYSQL_PACKET_HEADER_SIZE + MYSQL_MAX_PACKET_SIZE;
+    assert(read_uint24(split_pkt.data() + second_hdr) == 1U);
+    assert(static_cast<uint8_t>(split_pkt[second_hdr + 3]) == 1);
+    assert(split_pkt[second_hdr + 4] == 'x');
 
+    // 2) Payload exceeding configured max_packet_size is rejected
+    encoder.set_max_packet_size(4096);
+    const std::string oversized_sql(4096, 'x');
     assert(encoder.encode_query(oversized_sql).empty());
     assert(encoder.encode_stmt_prepare(oversized_sql).empty());
 
@@ -358,7 +371,8 @@ void test_command_builder_rejects_oversized_packet()
     std::cout << "Testing command builder oversized packet rejection..." << std::endl;
 
     MysqlCommandBuilder builder;
-    const std::string oversized_sql(MYSQL_MAX_PACKET_SIZE, 'x');
+    builder.set_max_packet_size(4096);
+    const std::string oversized_sql(4096, 'x');
     builder.append_query("SELECT 1");
     builder.append_query(oversized_sql);
     builder.append_query("SELECT 2");
@@ -378,8 +392,9 @@ void test_command_builder_invalid_batch_not_released()
 {
     std::cout << "Testing command builder invalid batch release..." << std::endl;
 
-    const std::string oversized_sql(MYSQL_MAX_PACKET_SIZE, 'x');
+    const std::string oversized_sql(4096, 'x');
     MysqlCommandBuilder copy_builder;
+    copy_builder.set_max_packet_size(4096);
     copy_builder.append_query("SELECT 1");
     copy_builder.append_query(oversized_sql);
     copy_builder.append_query("SELECT 2");
@@ -389,6 +404,7 @@ void test_command_builder_invalid_batch_not_released()
     require(copied.expected_responses == 0, "invalid copied batch must not expect unsent responses");
 
     MysqlCommandBuilder release_builder;
+    release_builder.set_max_packet_size(4096);
     release_builder.append_query("SELECT 1");
     release_builder.append_query(oversized_sql);
     release_builder.append_query("SELECT 2");

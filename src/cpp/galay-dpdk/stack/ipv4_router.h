@@ -167,22 +167,44 @@ private:
         }
         const auto message = arp::parse_arp(ethernet.payload());
         if (!message || message->sender_mac != ethernet.source() || (message->sender_mac[0] & 1) ||
-            message->sender_mac == net::MacAddress{}) {
+            message->sender_mac == net::MacAddress{} ||
+            message->sender_ip[0] == 127 || message->sender_ip[0] >= 224) {
             ++m_stats.invalid_arp;
             return;
         }
+        // RFC 826 Merge_flag：广播免费 ARP（sender_ip == target_ip）仅允许原地更新已缓存的有效邻居（修复 VRRP 切换 60s 黑洞），绝不插入新表项。
+        if (ethernet.destination() == broadcast &&
+            message->sender_ip == message->target_ip &&
+            message->sender_ip != m_address &&
+            message->sender_ip != net::Ipv4Address{}) {
+            if (m_arp.update_existing(context, message->sender_ip, message->sender_mac)) {
+                ++m_stats.arp_learned;
+            } else {
+                ++m_stats.filtered;
+            }
+            return;
+        }
         if (message->target_ip != m_address ||
-            (message->operation == arp::ArpOperation::kReply && message->target_mac != m_mac)) {
+            (message->sender_ip != net::Ipv4Address{} && !m_arp.is_valid_neighbor(message->sender_ip))) {
             ++m_stats.filtered;
             return;
         }
-        // 先排入 ARP 应答，再由 learn() 冲刷待发队列，避免大量积压数据帧占满 TX 批次饿死 ARP Reply。
-        if (message->operation == arp::ArpOperation::kRequest) {
-            if (detail::reply_arp(context, packet, *message, m_address, m_mac)) {
-                ++m_stats.arp_replied;
-            } else {
-                ++m_stats.response_errors;
+        if (message->operation == arp::ArpOperation::kReply) {
+            if (ethernet.destination() != m_mac || message->target_mac != m_mac ||
+                !m_arp.is_solicited_or_known(message->sender_ip, context.now_tsc())) {
+                ++m_stats.filtered;
+                return;
             }
+            if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
+                ++m_stats.arp_learned;
+            }
+            return;
+        }
+        // 先排入 ARP 应答，再由 learn() 冲刷待发队列，避免大量积压数据帧占满 TX 批次饿死 ARP Reply。
+        if (detail::reply_arp(context, packet, *message, m_address, m_mac)) {
+            ++m_stats.arp_replied;
+        } else {
+            ++m_stats.response_errors;
         }
         if (m_arp.learn(context, message->sender_ip, message->sender_mac)) {
             ++m_stats.arp_learned;

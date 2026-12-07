@@ -84,6 +84,7 @@ SpanGuard::SpanGuard(SpanGuard&& other) noexcept
       m_active(other.m_active) {
     other.m_savedToken.engaged = false;
     other.m_savedToken.saved_node = nullptr;
+    other.m_savedToken.owner_task = nullptr;
     other.m_active = false;
 }
 
@@ -97,6 +98,7 @@ SpanGuard& SpanGuard::operator=(SpanGuard&& other) noexcept {
         m_active = other.m_active;
         other.m_savedToken.engaged = false;
         other.m_savedToken.saved_node = nullptr;
+        other.m_savedToken.owner_task = nullptr;
         other.m_active = false;
     }
     return *this;
@@ -116,11 +118,15 @@ void SpanGuard::restore() noexcept {
     end();
     if (m_span.span_context().sampled()) {
         if (auto* processor = current_span_processor(); processor != nullptr) {
+#if defined(__cpp_exceptions)
             // 用户自定义 SpanProcessor 可能抛出异常；noexcept 析构边界必须兜底避免 std::terminate
             try {
                 processor->on_end(std::move(m_span));
             } catch (...) {
             }
+#else
+            processor->on_end(std::move(m_span));
+#endif
         }
     }
     if (m_savedToken.engaged) {
@@ -141,9 +147,19 @@ SpanGuard start_span(std::string_view name) {
         : nullptr;
     auto context = make_next_context(parent);
     apply_sampling(context, parent);
+    if (!context.sampled()) {
+        std::string tracestate = (parent != nullptr && !previous->tracestate.empty())
+            ? previous->tracestate
+            : std::string{};
+        Span span(std::string{}, context, std::string{}, SpanTimingPolicy::kDisabled);
+        auto token = detail::push_context_state(detail::CurrentContextState{
+            .tracestate = std::move(tracestate),
+            .spanContext = context,
+        });
+        return SpanGuard(std::move(span), std::move(token));
+    }
     std::string tracestate = (parent != nullptr) ? previous->tracestate : std::string();
-    const auto timing = context.sampled() ? span_timing_policy() : SpanTimingPolicy::kDisabled;
-    Span span(std::string(name), context, tracestate, timing);
+    Span span(std::string(name), context, tracestate, span_timing_policy());
     auto token = detail::push_context_state(detail::CurrentContextState{
         .tracestate = std::move(tracestate),
         .spanContext = context,
@@ -155,9 +171,20 @@ SpanGuard start_server_span(std::string_view name, const TraceContext& parent) {
     auto context = parent.is_valid() ? make_child_context(parent) : make_root_context();
     auto samplingParent = parent.is_valid() ? std::optional<SpanContext>(SpanContext(parent)) : std::nullopt;
     apply_sampling(context, samplingParent.has_value() ? &*samplingParent : nullptr);
+    if (!context.sampled()) {
+        std::string tracestate = (parent.is_valid() && !parent.tracestate().empty())
+            ? parent.tracestate()
+            : std::string{};
+        Span span(std::string{}, context, std::string{}, SpanTimingPolicy::kDisabled);
+        span.set_kind(SpanKind::kServer);
+        auto token = detail::push_context_state(detail::CurrentContextState{
+            .tracestate = std::move(tracestate),
+            .spanContext = context,
+        });
+        return SpanGuard(std::move(span), std::move(token));
+    }
     std::string tracestate = parent.is_valid() ? parent.tracestate() : std::string();
-    const auto timing = context.sampled() ? span_timing_policy() : SpanTimingPolicy::kDisabled;
-    Span span(std::string(name), context, tracestate, timing);
+    Span span(std::string(name), context, tracestate, span_timing_policy());
     span.set_kind(SpanKind::kServer);
     auto token = detail::push_context_state(detail::CurrentContextState{
         .tracestate = std::move(tracestate),

@@ -48,14 +48,6 @@ namespace galay::redis
         kInternal,             ///< 内部错误
     };
 
-    // 为了兼容性，提供别名
-    using RedisErrorCode = RedisErrorType; ///< 错误码类型别名
-
-    // 便捷的错误码常量
-    inline constexpr RedisErrorType NetworkError = RedisErrorType::kNetwork;           ///< 网络错误常量
-    inline constexpr RedisErrorType ConnectionClosed = RedisErrorType::kConnectionClosed;   ///< 连接关闭常量
-
-
     /**
      * @brief Redis 错误类
      * @details 封装 Redis 错误类型和附加消息，支持从 IO 错误转换

@@ -202,6 +202,37 @@ public:
             0
         };
     }
+    /// @brief 设置payload（移动模式）
+    void payload(std::vector<char>&& data) {
+        m_payload = std::move(data);
+        m_payload_owned = true;
+        m_payload_view = RpcPayloadView{
+            m_payload.data(),
+            m_payload.size(),
+            nullptr,
+            0
+        };
+    }
+    /// @brief 从 iovec 数组中直接拷入自有 payload 缓冲（复用已有容量）
+    bool assign_payload_from_iovecs(std::span<const struct iovec> iovecs,
+                                    size_t src_offset,
+                                    size_t bytes) {
+        m_payload.resize(bytes);
+        if (bytes > 0 && !detail::copy_from_iovecs(iovecs, src_offset, m_payload.data(), bytes)) {
+            m_payload.clear();
+            m_payload_view = RpcPayloadView{};
+            m_payload_owned = true;
+            return false;
+        }
+        m_payload_owned = true;
+        m_payload_view = RpcPayloadView{
+            m_payload.data(),
+            m_payload.size(),
+            nullptr,
+            0
+        };
+        return true;
+    }
     /**
      * @brief 设置借用型 payload 视图
      * @param view 外部 payload 视图
@@ -500,16 +531,29 @@ public:
     bool parse_from_ring_buffer()
     {
         auto& rb = this->ring_buffer();
+        if (m_state == State::ReadOversizedBody) {
+            if (this->direct_read_remaining() > 0) {
+                return false;
+            }
+            m_message->payload(std::move(m_oversized_body));
+            m_state = State::ReadHeader;
+            return true;
+        }
+
         std::array<struct iovec, 2> read_iovecs_storage{};
         size_t read_iovecs_count = rb.get_read_iovecs(read_iovecs_storage);
         std::span<const struct iovec> read_iovecs(read_iovecs_storage.data(), read_iovecs_count);
         size_t total_readable = iovecs_readable_bytes(read_iovecs);
 
         if (m_state == State::DiscardInvalidControlBody) {
-            if (total_readable < m_body_length) {
+            if (total_readable > 0 && m_body_length > 0) {
+                const size_t drop = std::min(total_readable, m_body_length);
+                rb.consume(drop);
+                m_body_length -= drop;
+            }
+            if (m_body_length > 0) {
                 return false;
             }
-            rb.consume(m_body_length);
             m_state = State::ReadHeader;
             this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest,
                                         "RPC stream control frame must not carry a body"));
@@ -534,32 +578,38 @@ public:
 
             auto msg_type = static_cast<RpcMessageType>(m_header.m_type);
             m_message->message_type(msg_type);
+            const bool is_end_frame =
+                (msg_type == RpcMessageType::STREAM_END || msg_type == RpcMessageType::STREAM_CANCEL);
+            m_message->set_end(is_end_frame);
 
-            if (msg_type == RpcMessageType::STREAM_END || msg_type == RpcMessageType::STREAM_CANCEL) {
+            if (is_end_frame) {
                 if (m_body_length != 0) {
-                    m_message->set_end(true);
                     m_message->payload_view(RpcPayloadView{});
-                    if (total_readable < RPC_HEADER_SIZE + m_body_length) {
-                        rb.consume(RPC_HEADER_SIZE);
+                    rb.consume(RPC_HEADER_SIZE);
+                    const size_t avail_after = total_readable - RPC_HEADER_SIZE;
+                    if (avail_after < m_body_length) {
+                        if (avail_after > 0) {
+                            rb.consume(avail_after);
+                            m_body_length -= avail_after;
+                        }
                         m_state = State::DiscardInvalidControlBody;
                         return false;
                     }
-                    rb.consume(RPC_HEADER_SIZE + m_body_length);
+                    rb.consume(m_body_length);
                     m_state = State::ReadHeader;
                     this->set_read_error(RpcError(RpcErrorCode::kInvalidRequest,
                                                 "RPC stream control frame must not carry a body"));
                     return true;
                 }
                 rb.consume(RPC_HEADER_SIZE);
-                m_message->set_end(true);
-                m_message->payload_view(RpcPayloadView{});
+                m_message->payload(nullptr, 0);
                 m_state = State::ReadHeader;
                 return true;
             }
 
             if (m_body_length == 0) {
                 rb.consume(RPC_HEADER_SIZE);
-                m_message->payload_view(RpcPayloadView{});
+                m_message->payload(nullptr, 0);
                 m_state = State::ReadHeader;
                 return true;
             }
@@ -572,6 +622,24 @@ public:
             }
 
             rb.consume(RPC_HEADER_SIZE);
+            if (m_body_length > rb.capacity()) {
+                m_oversized_body.resize(m_body_length);
+                const size_t buffered = std::min(rb.readable(), m_body_length);
+                if (buffered > 0) {
+                    read_iovecs_count = rb.get_read_iovecs(read_iovecs_storage);
+                    read_iovecs = std::span<const struct iovec>(read_iovecs_storage.data(), read_iovecs_count);
+                    copy_from_iovecs(read_iovecs, 0, m_oversized_body.data(), buffered);
+                    rb.consume(buffered);
+                }
+                m_state = State::ReadOversizedBody;
+                this->set_direct_read_target(m_oversized_body.data() + buffered, m_body_length - buffered);
+                if (buffered == m_body_length) {
+                    m_message->payload(std::move(m_oversized_body));
+                    m_state = State::ReadHeader;
+                    return true;
+                }
+                return false;
+            }
             m_state = State::ReadBody;
         }
 
@@ -582,13 +650,11 @@ public:
                 return false;
             }
 
-            RpcPayloadView payload_view;
-            if (!payload_view_from_iovecs(read_iovecs, 0, m_body_length, payload_view)) {
+            if (!m_message->assign_payload_from_iovecs(read_iovecs, 0, m_body_length)) {
                 this->set_read_error(RpcError(RpcErrorCode::kDeserializationError, "Invalid stream payload view"));
                 return true;
             }
 
-            m_message->payload_view(payload_view);
             rb.consume(m_body_length);
             m_state = State::ReadHeader;
             return true;
@@ -601,6 +667,7 @@ private:
     enum class State {
         ReadHeader,                ///< 读取头部阶段
         ReadBody,                  ///< 读取消息体阶段
+        ReadOversizedBody,         ///< 超大帧消息体直读阶段
         DiscardInvalidControlBody  ///< 丢弃非法控制帧body
     };
 
@@ -608,6 +675,7 @@ private:
     State m_state = State::ReadHeader;    ///< 当前读取阶段
     RpcHeader m_header;                    ///< 临时头部
     size_t m_body_length = 0;             ///< 待读取的体长度
+    std::vector<char> m_oversized_body;   ///< 超大帧暂存消息体
     RpcStreamLimits m_limits;             ///< 流帧边界配置
 };
 
@@ -1014,8 +1082,10 @@ public:
                   RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
                   uint32_t stream_id,
                   std::string service_name = {},
-                  std::string method_name = {})
-        : m_socket(&socket)
+                  std::string method_name = {},
+                  std::shared_ptr<void> owner_lifetime = nullptr)
+        : m_owner_lifetime(std::move(owner_lifetime))
+        , m_socket(&socket)
         , m_ring_buffer(&ring_buffer)
         , m_stream_id(stream_id)
         , m_service_name(std::move(service_name))
@@ -1030,7 +1100,8 @@ private:
 public:
 
     RpcStreamImpl(RpcStreamImpl&& other) noexcept
-        : m_socket(other.m_socket)
+        : m_owner_lifetime(std::move(other.m_owner_lifetime))
+        , m_socket(other.m_socket)
         , m_ring_buffer(other.m_ring_buffer)
         , m_stream_id(other.m_stream_id)
         , m_service_name(std::move(other.m_service_name))
@@ -1129,6 +1200,11 @@ public:
     /// @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
     SendStreamDataAwaitable<SocketType> send_cancel() { return m_writer.send_cancel(); }
 
+    /// @brief 绑定底层连接/通道生命周期，防止客户端重连或关闭导致活跃流悬空
+    void set_owner_lifetime(std::shared_ptr<void> owner_lifetime) noexcept {
+        m_owner_lifetime = std::move(owner_lifetime);
+    }
+
     /// @brief 获取底层Socket
     /// @return SocketType& 引用
     SocketType& socket() { return *m_socket; }
@@ -1137,6 +1213,7 @@ public:
     RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return *m_ring_buffer; }
 
 private:
+    std::shared_ptr<void> m_owner_lifetime;                  ///< 持有的底层通道生命周期守卫
     SocketType* m_socket = nullptr;                          ///< Socket指针
     RingBuffer<Strategy, std::dynamic_extent>* m_ring_buffer = nullptr;           ///< 环形缓冲区指针
     uint32_t m_stream_id;                                    ///< 流ID

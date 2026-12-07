@@ -12,12 +12,13 @@
 #define GALAY_WS_URL_H
 
 #include "../../galay-utils/encoding/base64.hpp"
+#include "../utils/ws_helper.h"
 #include <algorithm>
 #include <cctype>
 #include <charconv>
 #include <optional>
-#include <random>
 #include <string>
+#include <string_view>
 #include <system_error>
 
 namespace galay::websocket
@@ -40,6 +41,15 @@ struct WsUrl {
      * @return 解析成功返回 WsUrl，格式不合法返回 std::nullopt
      */
     static std::optional<WsUrl> parse(const std::string& url) {
+        if (url.find('#') != std::string::npos) {
+            return std::nullopt;
+        }
+        for (unsigned char ch : url) {
+            if (ch <= 0x20 || ch == 0x7F) {
+                return std::nullopt;
+            }
+        }
+
         const auto scheme_end = url.find("://");
         if (scheme_end == std::string::npos || scheme_end == 0) {
             return std::nullopt;
@@ -55,7 +65,7 @@ struct WsUrl {
         result.is_secure = (result.scheme == "wss");
 
         const size_t authority_begin = scheme_end + 3;
-        const size_t path_begin = url.find('/', authority_begin);
+        size_t path_begin = url.find_first_of("/?", authority_begin);
         const std::string authority = path_begin == std::string::npos
             ? url.substr(authority_begin)
             : url.substr(authority_begin, path_begin - authority_begin);
@@ -63,16 +73,50 @@ struct WsUrl {
             return std::nullopt;
         }
 
-        const size_t colon = authority.find(':');
-        if (colon == std::string::npos) {
-            result.host = authority;
-            result.port = result.is_secure ? 443 : 80;
-        } else {
-            result.host = authority.substr(0, colon);
-            const std::string port_text = authority.substr(colon + 1);
-            if (result.host.empty() || port_text.empty()) {
+        std::string port_text;
+        if (authority.front() == '[') {
+            const size_t close_bracket = authority.find(']');
+            if (close_bracket == std::string::npos || close_bracket == 1) {
                 return std::nullopt;
             }
+            result.host = authority.substr(1, close_bracket - 1);
+            for (unsigned char ch : result.host) {
+                if (!std::isxdigit(ch) && ch != ':' && ch != '.') {
+                    return std::nullopt;
+                }
+            }
+            if (close_bracket + 1 < authority.size()) {
+                if (authority[close_bracket + 1] != ':') {
+                    return std::nullopt;
+                }
+                port_text = authority.substr(close_bracket + 2);
+                if (port_text.empty()) {
+                    return std::nullopt;
+                }
+            }
+        } else {
+            const size_t colon = authority.find(':');
+            if (colon == std::string::npos) {
+                result.host = authority;
+            } else {
+                if (authority.find(':', colon + 1) != std::string::npos) {
+                    return std::nullopt;
+                }
+                result.host = authority.substr(0, colon);
+                port_text = authority.substr(colon + 1);
+                if (result.host.empty() || port_text.empty()) {
+                    return std::nullopt;
+                }
+            }
+        }
+
+        if (result.host.empty()) {
+            return std::nullopt;
+        }
+
+        if (port_text.empty()) {
+            result.port = result.is_secure ? 443 : 80;
+        } else {
             int port = 0;
             const auto* begin = port_text.data();
             const auto* end = begin + port_text.size();
@@ -83,12 +127,10 @@ struct WsUrl {
             result.port = port;
         }
 
-        if (result.host.empty()) {
-            return std::nullopt;
-        }
-
         if (path_begin == std::string::npos) {
             result.path = "/";
+        } else if (url[path_begin] == '?') {
+            result.path = "/" + url.substr(path_begin);
         } else {
             result.path = url.substr(path_begin);
         }
@@ -102,16 +144,9 @@ struct WsUrl {
  * @return Base64 编码的 16 字节随机密钥
  */
 inline std::string generate_web_socket_key() {
-    std::random_device rd;
-    std::mt19937 gen(rd());
-    std::uniform_int_distribution<> dis(0, 255);
-
     unsigned char random_bytes[16];
-    for (int i = 0; i < 16; i++) {
-        random_bytes[i] = static_cast<unsigned char>(dis(gen));
-    }
-
-    return galay::utils::Base64Util::base64_encode(random_bytes, 16);
+    fill_ws_random_bytes(random_bytes, sizeof(random_bytes));
+    return galay::utils::Base64Util::base64_encode(random_bytes, sizeof(random_bytes));
 }
 
 } // namespace galay::websocket

@@ -125,13 +125,16 @@ BenchResult run_text_row_view(std::string_view payload, size_t column_count, siz
 {
     MysqlParser parser;
     BenchResult result;
+    std::vector<std::optional<std::string_view>> row_scratch;
+    row_scratch.reserve(column_count);
     const auto started = std::chrono::steady_clock::now();
     for (size_t i = 0; i < iterations; ++i) {
-        auto row = parser.parse_text_row_view(payload.data(), payload.size(), column_count);
-        if (!row || row->size() != column_count) {
+        const auto err = parser.parse_text_row_view_into(
+            payload.data(), payload.size(), column_count, row_scratch);
+        if (err != ParseError::kSuccess || row_scratch.size() != column_count) {
             return result;
         }
-        for (const auto& value : row.value()) {
+        for (const auto& value : row_scratch) {
             if (!value.has_value()) {
                 return result;
             }

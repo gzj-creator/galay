@@ -178,11 +178,26 @@ public:
      * @return 成功时返回空值，失败时返回 DiscoveryError 错误
      */
     std::expected<void, DiscoveryError> register_service(const ServiceEndpoint& endpoint) {
-        m_services[endpoint.service_name].push_back(endpoint);
+        auto& endpoints = m_services[endpoint.service_name];
+        auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
+            [&](const ServiceEndpoint& existing) {
+                if (!endpoint.instance_id.empty()) {
+                    return existing.instance_id == endpoint.instance_id;
+                }
+                return existing.host == endpoint.host && existing.port == endpoint.port;
+            });
+
+        ServiceEventType ev_type = ServiceEventType::ADDED;
+        if (ep_it != endpoints.end()) {
+            *ep_it = endpoint;
+            ev_type = ServiceEventType::UPDATED;
+        } else {
+            endpoints.push_back(endpoint);
+        }
 
         // 触发回调
         if (auto it = m_watchers.find(endpoint.service_name); it != m_watchers.end()) {
-            ServiceEvent event{ServiceEventType::ADDED, endpoint};
+            ServiceEvent event{ev_type, endpoint};
             for (auto& callback : it->second) {
                 callback(event);
             }
@@ -322,11 +337,26 @@ public:
             co_return;
         }
 
-        m_services[endpoint.service_name].push_back(endpoint);
+        auto& endpoints = m_services[endpoint.service_name];
+        auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
+            [&](const ServiceEndpoint& existing) {
+                if (!endpoint.instance_id.empty()) {
+                    return existing.instance_id == endpoint.instance_id;
+                }
+                return existing.host == endpoint.host && existing.port == endpoint.port;
+            });
+
+        ServiceEventType ev_type = ServiceEventType::ADDED;
+        if (ep_it != endpoints.end()) {
+            *ep_it = endpoint;
+            ev_type = ServiceEventType::UPDATED;
+        } else {
+            endpoints.push_back(endpoint);
+        }
 
         // 触发回调
         if (auto it = m_watchers.find(endpoint.service_name); it != m_watchers.end()) {
-            ServiceEvent event{ServiceEventType::ADDED, endpoint};
+            ServiceEvent event{ev_type, endpoint};
             for (auto& callback : it->second) {
                 callback(event);
             }

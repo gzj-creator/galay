@@ -11,9 +11,6 @@
 #ifndef GALAY_REDIS_SYNC_SESSION_H
 #define GALAY_REDIS_SYNC_SESSION_H
 
-#include "../../galay-kernel/core/runtime.h"
-#include <string>
-#include <memory>
 #include "../../galay-kernel/common/defn.hpp"
 #include "../../galay-kernel/core/runtime.h"
 #include "../../galay-kernel/core/task.h"
@@ -23,6 +20,13 @@
 #include "../base/redis_base.h"
 #include "../protoc/connection.h"
 #include "../protoc/redis_protocol.h"
+#include <cstddef>
+#include <cstdint>
+#include <expected>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <vector>
 
 namespace galay::redis
 {
@@ -48,8 +52,8 @@ namespace galay::redis
          */
         RedisSession& operator=(const RedisSession&) = delete;
     public:
-        RedisSession(RedisSession&& other);
-        RedisSession& operator=(RedisSession&& other);
+        RedisSession(RedisSession&& other) noexcept;
+        RedisSession& operator=(RedisSession&& other) noexcept;
 
         /**
          * @brief 使用构造时保存的 RedisSessionConfig 连接到 Redis 服务器
@@ -59,7 +63,7 @@ namespace galay::redis
 
         /**
          * @brief 通过 URL 连接到 Redis 服务器
-         * @param url Redis 连接 URL，格式：redis://user:password@host:port/db_index
+         * @param url Redis 连接 URL，格式：redis://[user:password@]host[:port][/db_index][?version=3]
          * @return 成功或错误
          */
         std::expected<void, RedisError> connect(const std::string& url);
@@ -102,6 +106,11 @@ namespace galay::redis
          * @return 成功或错误
          */
         std::expected<void, RedisError> disconnect();
+
+        /**
+         * @brief 检查当前同步会话是否处于连接状态
+         */
+        bool is_connected() const noexcept;
 
         /**
          * @brief 选择数据库
@@ -417,16 +426,26 @@ namespace galay::redis
         std::expected<RedisValue, RedisError> zrem(const std::string& key, Key... members);
 
         /**
-         * @brief 执行原始 Redis 命令
-         * @param cmd 原始命令字符串
+         * @brief 执行原始已编码 Redis 命令并读取单个回复
+         * @param cmd 已编码的 RESP 命令字节串
          * @return RedisValue
          */
         std::expected<RedisValue, RedisError> redis_command(const std::string& cmd);
 
+        /**
+         * @brief 接收单个待处理的 Redis 回复（用于 Pub/Sub 或手动流水线接收）
+         */
+        std::expected<RedisValue, RedisError> receive_reply();
+
+        /**
+         * @brief 同步发送一批已编码命令并按序接收 expected_replies 个回复
+         */
+        std::expected<std::vector<RedisValue>, RedisError> pipeline(std::string_view encoded_commands,
+                                                                    size_t expected_replies);
+
         ~RedisSession();
 
     private:
-        std::ostringstream m_stream;                            ///< 字符串输出流（用于命令编码）
         RedisSessionConfig m_config;                            ///< 连接配置
         std::unique_ptr<protocol::Connection> m_connection;     ///< 底层 TCP 连接
         protocol::RespEncoder m_encoder;                        ///< RESP 编码器
@@ -434,5 +453,6 @@ namespace galay::redis
 
 }
 
+#include "redis_session.inl"
 
 #endif

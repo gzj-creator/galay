@@ -42,17 +42,31 @@ public:
     bool is_running() const noexcept;
 
 private:
-    struct ToolEntry { Tool tool; ToolHandler handler; };
-    struct ResourceEntry { Resource resource; ResourceReader reader; };
-    struct PromptEntry { Prompt prompt; PromptGetter getter; };
+    struct ToolEntry {
+        Tool tool;
+        std::expected<std::string, McpError> encoded_json;
+        ToolHandler handler;
+    };
+    struct ResourceEntry {
+        Resource resource;
+        std::expected<std::string, McpError> encoded_json;
+        ResourceReader reader;
+    };
+    struct PromptEntry {
+        Prompt prompt;
+        std::expected<std::string, McpError> encoded_json;
+        PromptGetter getter;
+    };
 
+    void rebuild_cached_payloads();
     std::expected<std::string, McpError> read_message();
     std::expected<void, McpError> write_message(std::string_view message);
     std::string dispatch(const ParsedRequest& request);
-    std::string make_list(std::string_view field, const std::vector<std::string>& items) const;
-    std::string normalize_prompt_result(std::string_view resultJson) const;
-    std::string error(const RequestId& id, const McpError& errorValue) const;
-    std::string error(const RequestId& id, int code, std::string_view message,
+    std::string result_or_error(const RequestId& id,
+                                const std::expected<std::string, McpError>& payload) const;
+    std::expected<std::string, McpError> normalize_prompt_result(std::string_view resultJson) const;
+    std::string error(const std::optional<RequestId>& id, const McpError& errorValue) const;
+    std::string error(const std::optional<RequestId>& id, int code, std::string_view message,
                      std::optional<std::string_view> data = std::nullopt) const;
 
     std::string m_serverName{"galay-mcp-v2-stdio"};
@@ -61,6 +75,10 @@ private:
     std::map<std::string, ToolEntry> m_tools;
     std::map<std::string, ResourceEntry> m_resources;
     std::map<std::string, PromptEntry> m_prompts;
+    std::expected<std::string, McpError> m_cachedDiscoverJson;
+    std::expected<std::string, McpError> m_cachedToolsListJson;
+    std::expected<std::string, McpError> m_cachedResourcesListJson;
+    std::expected<std::string, McpError> m_cachedPromptsListJson;
     std::istream* m_input{&std::cin};
     std::ostream* m_output{&std::cout};
     std::atomic<bool> m_running{false};

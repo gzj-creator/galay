@@ -197,7 +197,6 @@ public:
                                    closed.error().message());
                 }
             }
-            m_mutex.unlock();
             co_return false;
         }
 

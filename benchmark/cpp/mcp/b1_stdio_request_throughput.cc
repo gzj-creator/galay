@@ -1,265 +1,140 @@
 /**
- * @file B1-StdioPerformance.cc
- * @brief Stdio MCP性能测试
- * @details 测试基于标准输入输出的MCP协议性能，包括吞吐量、延迟等指标
+ * @file b1_stdio_request_throughput.cc
+ * @brief Stdio MCP v2 performance benchmark.
  */
 
 #include "../common/benchmark_environment.h"
 
-#include <galay/cpp/galay-mcp/v1/client/client.h>
-#include <galay/cpp/galay-mcp/v1/server/stdio_server.h>
-#include <iostream>
+#include <galay/cpp/galay-mcp/v2/client/client.h>
+#include <galay/cpp/galay-mcp/v2/server/stdio_server.h>
+
+#include <algorithm>
+#include <charconv>
 #include <chrono>
-#include <vector>
-#include <numeric>
 #include <cmath>
 #include <iomanip>
+#include <iostream>
+#include <limits>
+#include <string>
+#include <string_view>
+#include <vector>
 
 using namespace galay::mcp;
 using namespace std::chrono;
 
-// 性能统计结构
 struct PerformanceStats {
-    size_t totalRequests = 0;
-    double totalTimeMs = 0.0;
-    double minLatencyMs = std::numeric_limits<double>::max();
-    double maxLatencyMs = 0.0;
+    size_t total_requests = 0;
+    double total_time_ms = 0.0;
+    double min_latency_ms = std::numeric_limits<double>::max();
+    double max_latency_ms = 0.0;
     std::vector<double> latencies;
 
-    void add_latency(double latencyMs) {
-        latencies.push_back(latencyMs);
-        totalTimeMs += latencyMs;
-        minLatencyMs = std::min(minLatencyMs, latencyMs);
-        maxLatencyMs = std::max(maxLatencyMs, latencyMs);
-        totalRequests++;
+    void add_latency(double latency_ms) {
+        latencies.push_back(latency_ms);
+        total_time_ms += latency_ms;
+        min_latency_ms = std::min(min_latency_ms, latency_ms);
+        max_latency_ms = std::max(max_latency_ms, latency_ms);
+        total_requests++;
     }
 
     double get_avg_latency_ms() const {
-        return totalRequests > 0 ? totalTimeMs / totalRequests : 0.0;
+        return total_requests > 0 ? total_time_ms / static_cast<double>(total_requests) : 0.0;
     }
 
-    double get_median_latency_ms() {
-        if (latencies.empty()) return 0.0;
-        std::vector<double> sorted = latencies;
-        std::sort(sorted.begin(), sorted.end());
-        size_t mid = sorted.size() / 2;
-        if (sorted.size() % 2 == 0) {
-            return (sorted[mid - 1] + sorted[mid]) / 2.0;
-        }
-        return sorted[mid];
-    }
-
-    double get_p95_latency_ms() {
-        if (latencies.empty()) return 0.0;
-        std::vector<double> sorted = latencies;
-        std::sort(sorted.begin(), sorted.end());
-        size_t idx = static_cast<size_t>(sorted.size() * 0.95);
-        return sorted[std::min(idx, sorted.size() - 1)];
-    }
-
-    double get_p99_latency_ms() {
-        if (latencies.empty()) return 0.0;
-        std::vector<double> sorted = latencies;
-        std::sort(sorted.begin(), sorted.end());
-        size_t idx = static_cast<size_t>(sorted.size() * 0.99);
-        return sorted[std::min(idx, sorted.size() - 1)];
-    }
-
-    double get_std_dev_ms() const {
-        if (latencies.size() < 2) return 0.0;
-        double avg = get_avg_latency_ms();
-        double sumSquares = 0.0;
-        for (double lat : latencies) {
-            double diff = lat - avg;
-            sumSquares += diff * diff;
-        }
-        return std::sqrt(sumSquares / latencies.size());
-    }
-
-    void print_report(const std::string& testName) const {
-        std::cerr << "\n=== " << testName << " Performance Report ===" << std::endl;
+    void print_report(const std::string& test_name) const {
+        std::cerr << "\n=== " << test_name << " Performance Report ===" << std::endl;
         std::cerr << std::fixed << std::setprecision(2);
-        std::cerr << "Total Requests:  " << totalRequests << std::endl;
-        std::cerr << "Total Time:      " << totalTimeMs << " ms" << std::endl;
-        std::cerr << "Avg Latency:     " << const_cast<PerformanceStats*>(this)->get_avg_latency_ms() << " ms" << std::endl;
-        std::cerr << "Median Latency:  " << const_cast<PerformanceStats*>(this)->get_median_latency_ms() << " ms" << std::endl;
-        std::cerr << "Min Latency:     " << minLatencyMs << " ms" << std::endl;
-        std::cerr << "Max Latency:     " << maxLatencyMs << " ms" << std::endl;
-        std::cerr << "P95 Latency:     " << const_cast<PerformanceStats*>(this)->get_p95_latency_ms() << " ms" << std::endl;
-        std::cerr << "P99 Latency:     " << const_cast<PerformanceStats*>(this)->get_p99_latency_ms() << " ms" << std::endl;
-        std::cerr << "Std Dev:         " << get_std_dev_ms() << " ms" << std::endl;
-        if (totalTimeMs > 0) {
-            std::cerr << "Throughput:      " << (totalRequests * 1000.0 / totalTimeMs) << " req/s" << std::endl;
+        std::cerr << "Total Requests:  " << total_requests << std::endl;
+        std::cerr << "Total Time:      " << total_time_ms << " ms" << std::endl;
+        if (!latencies.empty()) {
+            std::vector<double> sorted = latencies;
+            std::sort(sorted.begin(), sorted.end());
+            const size_t mid = sorted.size() / 2;
+            const double median = (sorted.size() % 2 == 0)
+                ? (sorted[mid - 1] + sorted[mid]) / 2.0
+                : sorted[mid];
+            const size_t p95_idx = std::min(static_cast<size_t>(sorted.size() * 0.95), sorted.size() - 1);
+            const size_t p99_idx = std::min(static_cast<size_t>(sorted.size() * 0.99), sorted.size() - 1);
+            std::cerr << "Avg Latency:     " << get_avg_latency_ms() << " ms" << std::endl;
+            std::cerr << "Median Latency:  " << median << " ms" << std::endl;
+            std::cerr << "Min Latency:     " << min_latency_ms << " ms" << std::endl;
+            std::cerr << "Max Latency:     " << max_latency_ms << " ms" << std::endl;
+            std::cerr << "P95 Latency:     " << sorted[p95_idx] << " ms" << std::endl;
+            std::cerr << "P99 Latency:     " << sorted[p99_idx] << " ms" << std::endl;
+        }
+        if (total_time_ms > 0.0) {
+            std::cerr << "Throughput:      "
+                      << (static_cast<double>(total_requests) * 1000.0 / total_time_ms)
+                      << " req/s" << std::endl;
         }
     }
 };
 
-// 测试工具调用性能
-void benchmark_tool_call(McpClient& client, size_t iterations) {
+static void benchmark_discover(v2::McpStdioClient& client, size_t iterations) {
     PerformanceStats stats;
-
-    std::cerr << "\nBenchmarking tool calls (" << iterations << " iterations)..." << std::endl;
-
     for (size_t i = 0; i < iterations; ++i) {
-        std::string args;
-        auto argsWriter = json::stream::StreamWriter{[&args](std::string_view chunk) -> json::result<void> { args.append(chunk); return {}; }};
-        // StreamWriter 失败粘滞：中间结果统一丢弃，由 finish() 统一检查
-        (void)argsWriter.start_object();
-        (void)argsWriter.key("a");
-        (void)argsWriter.number(static_cast<int64_t>(i));
-        (void)argsWriter.key("b");
-        (void)argsWriter.number(static_cast<int64_t>(i + 1));
-        (void)argsWriter.end_object();
-        if (!argsWriter.finish()) {
-            std::cerr << "Failed to encode tool arguments" << std::endl;
-            return;
-        }
-
-        auto start = high_resolution_clock::now();
-        auto result = client.call_tool("add", args);
-        auto end = high_resolution_clock::now();
-
-        if (!result) {
-            std::cerr << "Error in iteration " << i << ": " << result.error().to_string() << std::endl;
-            continue;
-        }
-
-        double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-        stats.add_latency(latencyMs);
-
-        // 进度显示
-        if ((i + 1) % 100 == 0) {
-            std::cerr << "Progress: " << (i + 1) << "/" << iterations << "\r" << std::flush;
-        }
+        const auto start = high_resolution_clock::now();
+        auto result = client.discover();
+        const auto end = high_resolution_clock::now();
+        if (!result) continue;
+        stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
     }
+    stats.print_report("Discover");
+}
 
+static void benchmark_tool_call(v2::McpStdioClient& client, size_t iterations) {
+    PerformanceStats stats;
+    for (size_t i = 0; i < iterations; ++i) {
+        std::string args = "{\"a\":" + std::to_string(i) + ",\"b\":" + std::to_string(i + 1) + "}";
+        const auto start = high_resolution_clock::now();
+        auto result = client.call_tool("add", args);
+        const auto end = high_resolution_clock::now();
+        if (!result) continue;
+        stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
+    }
     stats.print_report("Tool Call");
 }
 
-// 测试资源读取性能
-void benchmark_resource_read(McpClient& client, size_t iterations) {
+static void benchmark_resource_read(v2::McpStdioClient& client, size_t iterations) {
     PerformanceStats stats;
-
-    std::cerr << "\nBenchmarking resource reads (" << iterations << " iterations)..." << std::endl;
-
     for (size_t i = 0; i < iterations; ++i) {
-        auto start = high_resolution_clock::now();
+        const auto start = high_resolution_clock::now();
         auto result = client.read_resource("file:///test.txt");
-        auto end = high_resolution_clock::now();
-
-        if (!result) {
-            std::cerr << "Error in iteration " << i << ": " << result.error().to_string() << std::endl;
-            continue;
-        }
-
-        double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-        stats.add_latency(latencyMs);
-
-        // 进度显示
-        if ((i + 1) % 100 == 0) {
-            std::cerr << "Progress: " << (i + 1) << "/" << iterations << "\r" << std::flush;
-        }
+        const auto end = high_resolution_clock::now();
+        if (!result) continue;
+        stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
     }
-
     stats.print_report("Resource Read");
 }
 
-// 测试列表操作性能
-void benchmark_list_operations(McpClient& client, size_t iterations) {
-    PerformanceStats toolsStats;
-    PerformanceStats resourcesStats;
-    PerformanceStats promptsStats;
-
-    std::cerr << "\nBenchmarking list operations (" << iterations << " iterations)..." << std::endl;
+static void benchmark_list_operations(v2::McpStdioClient& client, size_t iterations) {
+    PerformanceStats tools_stats;
+    PerformanceStats resources_stats;
+    PerformanceStats prompts_stats;
 
     for (size_t i = 0; i < iterations; ++i) {
-        // 测试 list_tools
         {
-            auto start = high_resolution_clock::now();
-            auto result = client.list_tools();
-            auto end = high_resolution_clock::now();
-            if (result) {
-                double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-                toolsStats.add_latency(latencyMs);
-            }
+            const auto start = high_resolution_clock::now();
+            auto res = client.list_tools();
+            const auto end = high_resolution_clock::now();
+            if (res) tools_stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
         }
-
-        // 测试 list_resources
         {
-            auto start = high_resolution_clock::now();
-            auto result = client.list_resources();
-            auto end = high_resolution_clock::now();
-            if (result) {
-                double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-                resourcesStats.add_latency(latencyMs);
-            }
+            const auto start = high_resolution_clock::now();
+            auto res = client.list_resources();
+            const auto end = high_resolution_clock::now();
+            if (res) resources_stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
         }
-
-        // 测试 list_prompts
         {
-            auto start = high_resolution_clock::now();
-            auto result = client.list_prompts();
-            auto end = high_resolution_clock::now();
-            if (result) {
-                double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-                promptsStats.add_latency(latencyMs);
-            }
-        }
-
-        // 进度显示
-        if ((i + 1) % 100 == 0) {
-            std::cerr << "Progress: " << (i + 1) << "/" << iterations << "\r" << std::flush;
+            const auto start = high_resolution_clock::now();
+            auto res = client.list_prompts();
+            const auto end = high_resolution_clock::now();
+            if (res) prompts_stats.add_latency(static_cast<double>(duration_cast<microseconds>(end - start).count()) / 1000.0);
         }
     }
-
-    toolsStats.print_report("List Tools");
-    resourcesStats.print_report("List Resources");
-    promptsStats.print_report("List Prompts");
-}
-
-// 测试Ping性能
-void benchmark_ping(McpClient& client, size_t iterations) {
-    PerformanceStats stats;
-
-    std::cerr << "\nBenchmarking ping (" << iterations << " iterations)..." << std::endl;
-
-    for (size_t i = 0; i < iterations; ++i) {
-        auto start = high_resolution_clock::now();
-        auto result = client.ping();
-        auto end = high_resolution_clock::now();
-
-        if (!result) {
-            std::cerr << "Error in iteration " << i << ": " << result.error().to_string() << std::endl;
-            continue;
-        }
-
-        double latencyMs = duration_cast<microseconds>(end - start).count() / 1000.0;
-        stats.add_latency(latencyMs);
-
-        // 进度显示
-        if ((i + 1) % 100 == 0) {
-            std::cerr << "Progress: " << (i + 1) << "/" << iterations << "\r" << std::flush;
-        }
-    }
-
-    stats.print_report("Ping");
-}
-
-void print_system_info() {
-    std::cerr << "\n=== System Information ===" << std::endl;
-    std::cerr << "Test Date: " << __DATE__ << " " << __TIME__ << std::endl;
-
-    // 获取系统信息（简化版）
-    #ifdef __APPLE__
-    std::cerr << "Platform: macOS" << std::endl;
-    #elif __linux__
-    std::cerr << "Platform: Linux" << std::endl;
-    #else
-    std::cerr << "Platform: Unknown" << std::endl;
-    #endif
-
-    std::cerr << "Compiler: " << __VERSION__ << std::endl;
-    std::cerr << "C++ Standard: " << __cplusplus << std::endl;
+    tools_stats.print_report("List Tools");
+    resources_stats.print_report("List Resources");
+    prompts_stats.print_report("List Prompts");
 }
 
 int main(int argc, char* argv[]) {
@@ -267,44 +142,30 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    print_system_info();
-
-    std::cerr << "\n=== Stdio MCP Performance Benchmark ===" << std::endl;
-    std::cerr << "This benchmark requires a running MCP server on stdin/stdout" << std::endl;
-    std::cerr << "Run with: ./B1-StdioPerformance [iterations] | ./T2-StdioServer" << std::endl;
-
-    McpClient client(McpStdioClientConfig{});
-
-    // 初始化
-    std::cerr << "\nInitializing client..." << std::endl;
-    auto initResult = client.initialize("benchmark-client", "1.0.0");
-    if (!initResult) {
-        std::cerr << "Failed to initialize: " << initResult.error().to_string() << std::endl;
-        return 1;
-    }
-    std::cerr << "Connected to: " << client.get_server_info().name << std::endl;
-
-    // 运行各项性能测试
     size_t iterations = 1000;
     if (argc > 1) {
-        try {
-            iterations = static_cast<size_t>(std::stoul(argv[1]));
-        } catch (const std::exception&) {
-            std::cerr << "Invalid iterations value, using default 1000" << std::endl;
-            iterations = 1000;
+        const std::string_view text(argv[1]);
+        size_t parsed = 0;
+        const auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        if (ec == std::errc{} && ptr == text.data() + text.size() && parsed > 0) {
+            iterations = parsed;
         }
     }
 
-    benchmark_ping(client, iterations);
+    v2::ClientConfig config;
+    config.clientName = "benchmark-client";
+    config.clientVersion = "2.0.0";
+    v2::McpStdioClient client(std::cin, std::cout, std::move(config));
+
+    auto discovered = client.discover();
+    if (!discovered) {
+        std::cerr << "Failed to discover server: " << discovered.error().to_string() << std::endl;
+        return 1;
+    }
+
+    benchmark_discover(client, iterations);
     benchmark_tool_call(client, iterations);
     benchmark_resource_read(client, iterations);
     benchmark_list_operations(client, iterations);
-
-    // 断开连接
-    client.disconnect();
-
-    std::cerr << "\n=== Benchmark Complete ===" << std::endl;
-    std::cerr << "\nNote: Save these results to docs/B1-Stdio性能测试.md" << std::endl;
-
     return 0;
 }

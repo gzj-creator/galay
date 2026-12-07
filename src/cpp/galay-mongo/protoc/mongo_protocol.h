@@ -6,8 +6,8 @@
  *
  * @details 实现 MongoDB Wire Protocol 中 OP_MSG 消息格式的编解码，包括：
  * - MongoMessageHeader：16 字节消息头结构
- * - MongoMessage：解码后的完整消息
- * - MongoProtocol：OP_MSG 编解码与命令构造工具类
+ * - MongoMessage：解码后的完整消息（含 Section Kind 0 及 Section Kind 1 Document Sequence 合并）
+ * - MongoProtocol：OP_MSG 编解码（含 CRC32C 校验与必选标志位检查）与命令构造工具类
  *
  * @note 当前仅支持 OP_MSG（opcode 2013），不支持旧版 OP_QUERY/OP_REPLY
  */
@@ -32,9 +32,12 @@ inline constexpr int32_t kMongoOpReply = 1;          ///< OP_REPLY（旧版响�
 inline constexpr int32_t kMongoOpCompressed = 2012;  ///< OP_COMPRESSED 压缩消息
 inline constexpr int32_t kMongoOpMsg = 2013;         ///< OP_MSG 标准消息格式
 
+inline constexpr int32_t kOpMsgFlagChecksumPresent = 0x0001; ///< OP_MSG bit 0: 尾部携带 4 字节 CRC32C
+inline constexpr int32_t kOpMsgFlagMoreToCome = 0x0002;      ///< OP_MSG bit 1: 发送方仍有后续帧，无需立即回包
+inline constexpr uint32_t kOpMsgRequiredUnknownFlagsMask = 0xFFFCU; ///< bits 2..15 为未知必选标志位
+
 /**
  * @brief MongoDB 消息头（16 字节）
- * @details 包含消息长度、请求 ID、响应关联 ID 和操作码
  */
 struct MongoMessageHeader
 {
@@ -46,26 +49,27 @@ struct MongoMessageHeader
 
 /**
  * @brief 解码后的 MongoDB 消息
- * @details 包含消息头、OP_MSG 标志位和消息体文档
  */
 struct MongoMessage
 {
     MongoMessage() = default;
-    MongoMessage(MongoMessage&&) noexcept = default;             ///< 移动构造，转移消息体所有权
-    /**
-     * @brief 移动赋值，转移消息体所有权
-     * @return 当前对象引用
-     */
+    MongoMessage(MongoMessage&&) noexcept = default;
     MongoMessage& operator=(MongoMessage&&) noexcept = default;
 
-    /**
-     * @brief 显式深拷贝解码后的消息
-     * @return 消息体递归 clone 后的新消息
-     */
     [[nodiscard]] MongoMessage clone() const;
 
+    [[nodiscard]] bool checksum_present() const noexcept
+    {
+        return (static_cast<uint32_t>(flags) & static_cast<uint32_t>(kOpMsgFlagChecksumPresent)) != 0;
+    }
+
+    [[nodiscard]] bool more_to_come() const noexcept
+    {
+        return (static_cast<uint32_t>(flags) & static_cast<uint32_t>(kOpMsgFlagMoreToCome)) != 0;
+    }
+
     MongoMessageHeader header;   ///< 消息头
-    MongoDocument body;          ///< 消息体（Section Kind 0）
+    MongoDocument body;          ///< 消息体（Section Kind 0 与 Section Kind 1 合并结果）
     int32_t flags = 0;           ///< OP_MSG 标志位
 
 private:
@@ -75,78 +79,31 @@ private:
 
 /**
  * @brief MongoDB OP_MSG 协议编解码及命令构造工具
- * @details 提供静态方法用于 OP_MSG 的编码、解码和常用命令文档的构造
  */
 class MongoProtocol
 {
 public:
-    /**
-     * @brief 将命令文档编码为 OP_MSG 二进制数据
-     * @param request_id 请求 ID
-     * @param body       命令文档
-     * @param flags      OP_MSG 标志位，默认 0
-     * @return 成功时返回 OP_MSG 二进制字符串；失败时返回错误描述
-     */
     static std::expected<std::string, std::string> encode_op_msg(int32_t request_id,
                                                                const MongoDocument& body,
                                                                int32_t flags = 0);
 
-    /**
-     * @brief 将命令文档追加编码到已有字符串缓冲区尾部
-     * @param out 输出缓冲区
-     * @param request_id 请求 ID
-     * @param body 命令文档
-     * @param flags OP_MSG 标志位
-     * @return 成功时返回空值；失败时返回错误描述且不保留本次追加的部分数据
-     * @note 减少临时字符串分配，适合批量编码场景
-     */
     static std::expected<void, std::string> append_op_msg(std::string& out,
                                                         int32_t request_id,
                                                         const MongoDocument& body,
                                                         int32_t flags = 0);
 
-    /**
-     * @brief 将命令文档追加编码为 OP_MSG；若命令缺少 `$db` 字段则按需补齐
-     * @param out 输出缓冲区
-     * @param request_id 请求 ID
-     * @param body 命令文档
-     * @param database 默认数据库名
-     * @param flags OP_MSG 标志位
-     * @return 成功时返回空值；失败时返回错误描述且不保留本次追加的部分数据
-     */
     static std::expected<void, std::string> append_op_msg_with_database(std::string& out,
                                                                     int32_t request_id,
                                                                     const MongoDocument& body,
                                                                     std::string_view database,
                                                                     int32_t flags = 0);
 
-    /**
-     * @brief 从完整消息二进制数据解码为 MongoMessage
-     * @param data 数据指针
-     * @param len  数据长度
-     * @return 解码后的消息，或 MongoError
-     */
     static std::expected<MongoMessage, MongoError> decode_message(const char* data, size_t len);
 
-    /**
-     * @brief 从数据流中提取一条完整消息（带消费字节数输出）
-     * @param data     数据指针
-     * @param len      可用数据长度
-     * @param consumed [out] 实际消费的字节数
-     * @return 解码后的消息，或 MongoError
-     */
     static std::expected<MongoMessage, MongoError> extract_message(const char* data,
                                                                   size_t len,
                                                                   size_t& consumed);
 
-    /**
-     * @brief 构造 MongoDB 命令文档
-     * @param db            目标数据库名
-     * @param command_name  命令名称（如 "find", "insert"）
-     * @param command_value 命令值（通常为集合名）
-     * @param arguments     附加参数
-     * @return 构造好的命令文档
-     */
     static MongoDocument make_command(std::string db,
                                      std::string command_name,
                                      MongoValue command_value,

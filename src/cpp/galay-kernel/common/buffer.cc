@@ -6,6 +6,7 @@
  */
 
 #include "buffer.h"
+#include <cstring>
 
 namespace galay::kernel
 {
@@ -22,7 +23,9 @@ namespace galay::kernel
      */
     Buffer::Buffer(size_t capacity)
     {
-        m_data = galay::utils::malloc_bytes(capacity);
+        if (auto allocated = galay::utils::malloc_bytes(capacity)) {
+            m_data = *allocated;
+        }
     }
 
     /**
@@ -32,9 +35,17 @@ namespace galay::kernel
      */
     Buffer::Buffer(const void *data, size_t size)
     {
-        m_data = galay::utils::malloc_bytes(size);
-        memcpy(m_data.data, data, size);
-        m_data.size = size;
+        if (size > 0 && data == nullptr) {
+            return;
+        }
+        if (auto allocated = galay::utils::malloc_bytes(size)) {
+            m_data = *allocated;
+            if (size > 0 && data != nullptr && m_data.data != nullptr) {
+                std::memcpy(m_data.data, data, size);
+                m_data.size = size;
+                m_data.data[size] = 0;
+            }
+        }
     }
 
     /**
@@ -43,9 +54,14 @@ namespace galay::kernel
      */
     Buffer::Buffer(const std::string &str)
     {
-        m_data = galay::utils::malloc_bytes(str.size());
-        memcpy(m_data.data, str.data(), str.size());
-        m_data.size = str.size();
+        if (auto allocated = galay::utils::malloc_bytes(str.size())) {
+            m_data = *allocated;
+            if (!str.empty() && m_data.data != nullptr) {
+                std::memcpy(m_data.data, str.data(), str.size());
+                m_data.size = str.size();
+                m_data.data[str.size()] = 0;
+            }
+        }
     }
 
     /**
@@ -65,7 +81,9 @@ namespace galay::kernel
     Buffer Buffer::clone() const
     {
         Buffer copy;
-        copy.m_data = galay::utils::deep_copy_bytes(m_data);
+        if (auto cloned = galay::utils::deep_copy_bytes(m_data)) {
+            copy.m_data = *cloned;
+        }
         return copy;
     }
 
@@ -121,7 +139,9 @@ namespace galay::kernel
      */
     void Buffer::resize(size_t capacity)
     {
-        galay::utils::realloc_bytes(m_data, capacity);
+        if (auto resized = galay::utils::realloc_bytes(m_data, capacity); !resized) {
+            // realloc_bytes 失败时保持原 m_data 有效不变。
+        }
     }
 
     /**
@@ -130,6 +150,9 @@ namespace galay::kernel
      */
     std::string Buffer::to_string() const
     {
+        if (m_data.data == nullptr || m_data.size == 0) {
+            return {};
+        }
         return std::string(reinterpret_cast<const char*>(m_data.data), m_data.size);
     }
 
@@ -139,6 +162,9 @@ namespace galay::kernel
      */
     std::string_view Buffer::to_string_view() const
     {
+        if (m_data.data == nullptr || m_data.size == 0) {
+            return {};
+        }
         return std::string_view(reinterpret_cast<const char*>(m_data.data), m_data.size);
     }
 

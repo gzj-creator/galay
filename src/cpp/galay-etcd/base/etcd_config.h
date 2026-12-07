@@ -17,6 +17,7 @@
 #include <chrono>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace galay::etcd
@@ -68,10 +69,21 @@ struct EtcdCredentialConfig
     std::string username;      ///< 用户名
     std::string password;      ///< 密码
     std::string bearer_token;  ///< Bearer token
+    std::string auth_token;    ///< etcd v3 静态鉴权 token
+
+    [[nodiscard]] std::string_view effective_static_token() const noexcept
+    {
+        return !auth_token.empty() ? std::string_view(auth_token) : std::string_view(bearer_token);
+    }
+
+    [[nodiscard]] bool has_password_credentials() const noexcept
+    {
+        return !username.empty();
+    }
 
     /**
      * @brief 返回脱敏后的配置字符串
-     * @return 不包含明文 password / bearer token 的调试字符串
+     * @return 不包含明文 password / bearer token / auth token 的调试字符串
      */
     [[nodiscard]] std::string redacted_string() const
     {
@@ -81,6 +93,9 @@ struct EtcdCredentialConfig
         out += password.empty() ? "<empty>" : "<redacted>";
         out += ", bearer_token=";
         out += bearer_token.empty() ? "<empty>" : "<redacted>";
+        if (!auth_token.empty()) {
+            out += ", auth_token=<redacted>";
+        }
         out += "}";
         return out;
     }

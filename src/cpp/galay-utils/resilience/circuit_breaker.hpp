@@ -4,8 +4,8 @@
  * @author galay-utils
  * @version 1.0.0
  *
- * @details 使用原子变量实现熔断器状态管理，适合高并发场景和协程环境。
- *          支持 Closed -> Open -> HalfOpen 状态转换和带降级的执行模式。
+ * @details 使用单 64 位原子打包字 `{state, epoch, in_flight, count}` 实现无锁状态转换，
+ *          适合高并发场景和协程环境。支持 Closed -> Open -> HalfOpen 状态转换和带降级的执行模式。
  */
 
 #ifndef GALAY_UTILS_CIRCUIT_BREAKER_HPP
@@ -13,12 +13,14 @@
 
 #include "../common/cache_line.hpp"
 #include "../common/defn.hpp"
-#include <chrono>
+#include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <concepts>
 #include <cstdint>
 #include <expected>
 #include <functional>
+#include <limits>
 #include <type_traits>
 #include <utility>
 
@@ -87,15 +89,6 @@ struct CircuitBreakerConfig {
 /**
  * @brief 无锁熔断器实现
  * @tparam ClockType 时间源类型，需要提供 now() 和 time_point；默认使用 std::chrono::steady_clock
- *
- * 使用原子变量实现状态管理，适合高并发场景和协程环境。
- * BasicCircuitBreaker 可用于注入手动时钟做确定性测试；CircuitBreaker 是默认时钟别名。
- *
- * 状态转换：
- * - Closed -> Open: 连续失败次数达到阈值
- * - Open -> HalfOpen: 超时后自动转换
- * - HalfOpen -> Closed: 连续成功次数达到阈值
- * - HalfOpen -> Open: 发生失败
  */
 template<typename ClockType = std::chrono::steady_clock>
 class BasicCircuitBreaker {
@@ -106,54 +99,17 @@ public:
     explicit BasicCircuitBreaker(CircuitBreakerConfig config = {})
         : m_config(normalize_config(config))
         , m_resetTimeoutNs(timeout_to_ns(m_config.resetTimeout))
-        , m_state(static_cast<int>(CircuitState::Closed))
-        , m_failureCount(0)
-        , m_successCount(0)
-        , m_halfOpenInFlight(0)
-        , m_lastFailureTimeNs(0) {}
+        , m_packed(pack_word(CircuitState::Closed, 0, 0, 0))
+        , m_lastFailureTimeNs(std::numeric_limits<int64_t>::min()) {}
 
     /**
      * @brief 判断是否允许请求通过
      * @return 允许请求返回 true，熔断中返回 false
      */
     bool allow_request() {
-        auto currentState = static_cast<CircuitState>(m_state.load(std::memory_order_acquire));
-
-        switch (currentState) {
-            case CircuitState::Closed:
-                return true;
-
-            case CircuitState::Open: {
-                auto now = now_ns();
-                auto lastFailure = m_lastFailureTimeNs.load(std::memory_order_acquire);
-                auto timeoutNs = m_resetTimeoutNs;
-
-                if (now >= lastFailure && now - lastFailure >= timeoutNs) {
-                    // 尝试转换到 HalfOpen
-                    int expected = static_cast<int>(CircuitState::Open);
-                    if (m_state.compare_exchange_strong(expected,
-                            static_cast<int>(CircuitState::HalfOpen),
-                            std::memory_order_acq_rel)) {
-                        m_successCount.store(0, std::memory_order_release);
-                        m_failureCount.store(0, std::memory_order_release);
-                        m_halfOpenInFlight.store(0, std::memory_order_release);
-                    }
-
-                    auto observedState = static_cast<CircuitState>(
-                        m_state.load(std::memory_order_acquire));
-                    if (observedState == CircuitState::HalfOpen) {
-                        return try_acquire_half_open_probe();
-                    }
-                    return observedState == CircuitState::Closed;
-                }
-                return false;
-            }
-
-            case CircuitState::HalfOpen:
-                return try_acquire_half_open_probe();
-        }
-
-        return false;
+        uint16_t epoch = 0;
+        bool is_probe = false;
+        return try_acquire_request(epoch, is_probe);
     }
 
     /**
@@ -161,35 +117,7 @@ public:
      * @return 无返回值
      */
     void on_success() {
-        auto currentState = static_cast<CircuitState>(m_state.load(std::memory_order_acquire));
-
-        switch (currentState) {
-            case CircuitState::Closed:
-                if (m_failureCount.load(std::memory_order_relaxed) != 0) {
-                    m_failureCount.store(0, std::memory_order_relaxed);
-                }
-                break;
-
-            case CircuitState::HalfOpen: {
-                release_half_open_probe();
-                auto count = m_successCount.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (count >= m_config.successThreshold) {
-                    // 尝试转换到 Closed
-                    int expected = static_cast<int>(CircuitState::HalfOpen);
-                    if (m_state.compare_exchange_strong(expected,
-                            static_cast<int>(CircuitState::Closed),
-                            std::memory_order_acq_rel)) {
-                        m_failureCount.store(0, std::memory_order_relaxed);
-                        m_successCount.store(0, std::memory_order_relaxed);
-                        m_halfOpenInFlight.store(0, std::memory_order_relaxed);
-                    }
-                }
-                break;
-            }
-
-            case CircuitState::Open:
-                break;
-        }
+        record_success(false, 0);
     }
 
     /**
@@ -197,94 +125,51 @@ public:
      * @return 无返回值
      */
     void on_failure() {
-        auto now = now_ns();
-        m_lastFailureTimeNs.store(now, std::memory_order_release);
-
-        auto currentState = static_cast<CircuitState>(m_state.load(std::memory_order_acquire));
-
-        switch (currentState) {
-            case CircuitState::Closed: {
-                auto count = m_failureCount.fetch_add(1, std::memory_order_relaxed) + 1;
-                if (count >= m_config.failureThreshold) {
-                    // 尝试转换到 Open
-                    int expected = static_cast<int>(CircuitState::Closed);
-                    m_state.compare_exchange_strong(expected,
-                        static_cast<int>(CircuitState::Open),
-                        std::memory_order_acq_rel);
-                }
-                break;
-            }
-
-            case CircuitState::HalfOpen: {
-                // 直接转换到 Open
-                release_half_open_probe();
-                int expected = static_cast<int>(CircuitState::HalfOpen);
-                if (m_state.compare_exchange_strong(expected,
-                        static_cast<int>(CircuitState::Open),
-                        std::memory_order_acq_rel)) {
-                    m_failureCount.store(0, std::memory_order_relaxed);
-                    m_successCount.store(0, std::memory_order_relaxed);
-                    m_halfOpenInFlight.store(0, std::memory_order_relaxed);
-                }
-                break;
-            }
-
-            case CircuitState::Open:
-                break;
-        }
+        record_failure(false, 0);
     }
 
     /**
      * @brief 在熔断保护下执行返回 expected-like 结果的函数
-     * @tparam F 无参可调用对象类型，返回值需要满足 CircuitBreakerExpected，
-     *           且 error_type 可从 CircuitBreakerError 构造
-     * @param f 待执行的函数；熔断器允许请求时才会调用
-     * @return 函数返回的结果；熔断打开时返回包含 CircuitBreakerError::kOpen 的失败结果
-     * @details 不捕获异常，也不通过异常判断失败。返回结果 has_value() 为 true 时记录成功，
-     *          否则记录失败并原样返回失败结果。error_type 需可从 CircuitBreakerError 构造。
      */
     template<typename F>
     requires detail::CircuitBreakerOperation<F&&>
     auto execute(F&& f) -> std::invoke_result_t<F&&> {
         using Result = std::remove_cvref_t<std::invoke_result_t<F&&>>;
 
-        if (!allow_request()) {
+        uint16_t epoch = 0;
+        bool is_probe = false;
+        if (!try_acquire_request(epoch, is_probe)) {
             return make_open_result<Result>();
         }
 
         auto result = std::invoke(std::forward<F>(f));
         if (result.has_value()) {
-            on_success();
+            record_success(is_probe, epoch);
         } else {
-            on_failure();
+            record_failure(is_probe, epoch);
         }
         return result;
     }
 
     /**
      * @brief 在熔断保护下执行返回 expected-like 结果的函数，失败时调用降级函数
-     * @tparam F 主函数类型，返回值需要满足 CircuitBreakerExpected
-     * @tparam Fallback 降级函数类型，返回值需要与主函数完全一致
-     * @param f 待执行的主函数；熔断器允许请求时才会调用
-     * @param fallback 降级函数；主函数返回失败结果或熔断打开时调用
-     * @return 主函数成功结果或降级函数结果
-     * @details 不捕获异常，也不通过异常判断失败。主函数返回失败结果时记录失败，再返回
-     *          fallback() 的结果；熔断打开时不调用主函数，直接返回 fallback()。
      */
     template<typename F, typename Fallback>
     requires detail::CircuitBreakerFallbackPair<F&&, Fallback&&>
     auto execute_with_fallback(F&& f, Fallback&& fallback) -> std::invoke_result_t<F&&> {
-        if (!allow_request()) {
+        uint16_t epoch = 0;
+        bool is_probe = false;
+        if (!try_acquire_request(epoch, is_probe)) {
             return std::invoke(std::forward<Fallback>(fallback));
         }
 
         auto result = std::invoke(std::forward<F>(f));
         if (result.has_value()) {
-            on_success();
+            record_success(is_probe, epoch);
             return result;
         }
 
-        on_failure();
+        record_failure(is_probe, epoch);
         return std::invoke(std::forward<Fallback>(fallback));
     }
 
@@ -293,7 +178,7 @@ public:
      * @return 当前状态枚举值
      */
     CircuitState state() const {
-        return static_cast<CircuitState>(m_state.load(std::memory_order_acquire));
+        return unpack_state(m_packed.load(std::memory_order_acquire));
     }
 
     /**
@@ -314,7 +199,8 @@ public:
      * @return 当前失败次数
      */
     size_t failure_count() const {
-        return m_failureCount.load(std::memory_order_acquire);
+        const uint64_t word = m_packed.load(std::memory_order_acquire);
+        return unpack_state(word) == CircuitState::Closed ? unpack_count(word) : 0;
     }
 
     /**
@@ -322,7 +208,8 @@ public:
      * @return 当前成功次数
      */
     size_t success_count() const {
-        return m_successCount.load(std::memory_order_acquire);
+        const uint64_t word = m_packed.load(std::memory_order_acquire);
+        return unpack_state(word) == CircuitState::HalfOpen ? unpack_count(word) : 0;
     }
 
     /**
@@ -330,11 +217,16 @@ public:
      * @return 无返回值
      */
     void reset() {
-        m_state.store(static_cast<int>(CircuitState::Closed), std::memory_order_release);
-        m_failureCount.store(0, std::memory_order_relaxed);
-        m_successCount.store(0, std::memory_order_relaxed);
-        m_halfOpenInFlight.store(0, std::memory_order_relaxed);
-        m_lastFailureTimeNs.store(0, std::memory_order_relaxed);
+        m_lastFailureTimeNs.store(std::numeric_limits<int64_t>::min(), std::memory_order_release);
+        uint64_t word = m_packed.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint16_t next_epoch = static_cast<uint16_t>((unpack_epoch(word) + 1U) & kEpochMask);
+            const uint64_t desired = pack_word(CircuitState::Closed, next_epoch, 0, 0);
+            if (m_packed.compare_exchange_weak(word, desired,
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return;
+            }
+        }
     }
 
     /**
@@ -342,11 +234,16 @@ public:
      * @return 无返回值
      */
     void force_open() {
-        m_lastFailureTimeNs.store(now_ns(), std::memory_order_release);
-        m_failureCount.store(0, std::memory_order_relaxed);
-        m_successCount.store(0, std::memory_order_relaxed);
-        m_halfOpenInFlight.store(0, std::memory_order_relaxed);
-        m_state.store(static_cast<int>(CircuitState::Open), std::memory_order_release);
+        store_monotonic_failure_time(now_ns());
+        uint64_t word = m_packed.load(std::memory_order_relaxed);
+        for (;;) {
+            const uint16_t next_epoch = static_cast<uint16_t>((unpack_epoch(word) + 1U) & kEpochMask);
+            const uint64_t desired = pack_word(CircuitState::Open, next_epoch, 0, 0);
+            if (m_packed.compare_exchange_weak(word, desired,
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return;
+            }
+        }
     }
 
     /**
@@ -356,6 +253,45 @@ public:
     const CircuitBreakerConfig& config() const { return m_config; }
 
 private:
+    static_assert(std::atomic<uint64_t>::is_always_lock_free,
+                  "BasicCircuitBreaker requires lock-free uint64_t atomics");
+    static_assert(std::atomic<int64_t>::is_always_lock_free,
+                  "BasicCircuitBreaker requires lock-free int64_t atomics");
+
+    static constexpr uint64_t kStateMask = 0x3ULL;
+    static constexpr unsigned kEpochShift = 2;
+    static constexpr uint64_t kEpochMask = 0x3fffULL;
+    static constexpr unsigned kInFlightShift = 16;
+    static constexpr unsigned kCountShift = 40;
+    static constexpr uint64_t kPackedCountMask = 0xffffffULL;
+    static constexpr size_t kMaxPackedCount = static_cast<size_t>(kPackedCountMask);
+
+    static constexpr uint64_t pack_word(CircuitState st,
+                                        uint16_t epoch,
+                                        size_t in_flight,
+                                        size_t count) noexcept {
+        return (static_cast<uint64_t>(st) & kStateMask) |
+               ((static_cast<uint64_t>(epoch) & kEpochMask) << kEpochShift) |
+               ((static_cast<uint64_t>(in_flight) & kPackedCountMask) << kInFlightShift) |
+               ((static_cast<uint64_t>(count) & kPackedCountMask) << kCountShift);
+    }
+
+    static constexpr CircuitState unpack_state(uint64_t word) noexcept {
+        return static_cast<CircuitState>(word & kStateMask);
+    }
+
+    static constexpr uint16_t unpack_epoch(uint64_t word) noexcept {
+        return static_cast<uint16_t>((word >> kEpochShift) & kEpochMask);
+    }
+
+    static constexpr size_t unpack_in_flight(uint64_t word) noexcept {
+        return static_cast<size_t>((word >> kInFlightShift) & kPackedCountMask);
+    }
+
+    static constexpr size_t unpack_count(uint64_t word) noexcept {
+        return static_cast<size_t>((word >> kCountShift) & kPackedCountMask);
+    }
+
     template<detail::CircuitBreakerOpenExpected Result>
     static Result make_open_result() {
         using Error = typename std::remove_cvref_t<Result>::error_type;
@@ -363,15 +299,9 @@ private:
     }
 
     static CircuitBreakerConfig normalize_config(CircuitBreakerConfig config) {
-        if (config.failureThreshold == 0) {
-            config.failureThreshold = 1;
-        }
-        if (config.successThreshold == 0) {
-            config.successThreshold = 1;
-        }
-        if (config.halfOpenMaxRequests == 0) {
-            config.halfOpenMaxRequests = 1;
-        }
+        config.failureThreshold = std::clamp<size_t>(config.failureThreshold, 1, kMaxPackedCount);
+        config.successThreshold = std::clamp<size_t>(config.successThreshold, 1, kMaxPackedCount);
+        config.halfOpenMaxRequests = std::clamp<size_t>(config.halfOpenMaxRequests, 1, kMaxPackedCount);
         if (config.resetTimeout < std::chrono::seconds::zero()) {
             config.resetTimeout = std::chrono::seconds::zero();
         }
@@ -379,6 +309,14 @@ private:
     }
 
     static int64_t timeout_to_ns(std::chrono::seconds timeout) {
+        if (timeout <= std::chrono::seconds::zero()) {
+            return 0;
+        }
+        constexpr auto max_sec = std::chrono::duration_cast<std::chrono::seconds>(
+            std::chrono::nanoseconds::max());
+        if (timeout >= max_sec) {
+            return std::chrono::nanoseconds::max().count();
+        }
         return std::chrono::duration_cast<std::chrono::nanoseconds>(timeout).count();
     }
 
@@ -387,39 +325,157 @@ private:
             Clock::now().time_since_epoch()).count();
     }
 
-    bool try_acquire_half_open_probe() {
-        auto current = m_halfOpenInFlight.load(std::memory_order_relaxed);
-        while (current < m_config.halfOpenMaxRequests) {
-            if (m_halfOpenInFlight.compare_exchange_weak(current,
-                    current + 1,
-                    std::memory_order_relaxed,
-                    std::memory_order_relaxed)) {
-                return true;
-            }
+    static bool timeout_elapsed(int64_t now, int64_t last_failure, int64_t timeout_ns) noexcept {
+        if (last_failure == std::numeric_limits<int64_t>::min()) {
+            return true;
         }
-        return false;
+        if (now < last_failure) {
+            return false;
+        }
+        const uint64_t diff = static_cast<uint64_t>(now) - static_cast<uint64_t>(last_failure);
+        return diff >= static_cast<uint64_t>(timeout_ns);
     }
 
-    void release_half_open_probe() {
-        auto current = m_halfOpenInFlight.load(std::memory_order_relaxed);
-        while (current > 0) {
-            if (m_halfOpenInFlight.compare_exchange_weak(current,
-                    current - 1,
-                    std::memory_order_relaxed,
-                    std::memory_order_relaxed)) {
+    void store_monotonic_failure_time(int64_t now) noexcept {
+        int64_t prev = m_lastFailureTimeNs.load(std::memory_order_relaxed);
+        while (now > prev) {
+            if (m_lastFailureTimeNs.compare_exchange_weak(prev, now,
+                    std::memory_order_release, std::memory_order_relaxed)) {
                 return;
             }
         }
     }
 
-    // 将只读配置与高频读的 m_state 与高频写计数隔离在不同缓存行，消除多核伪共享。
+    bool try_acquire_request(uint16_t& out_epoch, bool& out_is_probe) {
+        uint64_t word = m_packed.load(std::memory_order_acquire);
+        for (;;) {
+            const CircuitState st = unpack_state(word);
+            if (st == CircuitState::Closed) {
+                out_epoch = unpack_epoch(word);
+                out_is_probe = false;
+                return true;
+            }
+
+            if (st == CircuitState::Open) {
+                const int64_t now = now_ns();
+                const int64_t last_failure = m_lastFailureTimeNs.load(std::memory_order_acquire);
+                if (!timeout_elapsed(now, last_failure, m_resetTimeoutNs)) {
+                    return false;
+                }
+                const uint16_t next_epoch = static_cast<uint16_t>((unpack_epoch(word) + 1U) & kEpochMask);
+                const uint64_t desired = pack_word(CircuitState::HalfOpen, next_epoch, 1, 0);
+                if (m_packed.compare_exchange_weak(word, desired,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    out_epoch = next_epoch;
+                    out_is_probe = true;
+                    return true;
+                }
+                continue;
+            }
+
+            // HalfOpen
+            const size_t in_flight = unpack_in_flight(word);
+            if (in_flight >= m_config.halfOpenMaxRequests) {
+                return false;
+            }
+            const uint16_t epoch = unpack_epoch(word);
+            const uint64_t desired = pack_word(
+                CircuitState::HalfOpen, epoch, in_flight + 1, unpack_count(word));
+            if (m_packed.compare_exchange_weak(word, desired,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                out_epoch = epoch;
+                out_is_probe = true;
+                return true;
+            }
+        }
+    }
+
+    void record_success(bool check_epoch, uint16_t expected_epoch) noexcept {
+        uint64_t word = m_packed.load(std::memory_order_acquire);
+        for (;;) {
+            const CircuitState st = unpack_state(word);
+            if (st == CircuitState::Open) {
+                return;
+            }
+            if (st == CircuitState::Closed) {
+                if (check_epoch || unpack_count(word) == 0) {
+                    return;
+                }
+                const uint64_t desired = pack_word(
+                    CircuitState::Closed, unpack_epoch(word), 0, 0);
+                if (m_packed.compare_exchange_weak(word, desired,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
+                continue;
+            }
+
+            // HalfOpen
+            const uint16_t epoch = unpack_epoch(word);
+            if (check_epoch && epoch != expected_epoch) {
+                return;
+            }
+            const size_t in_flight = unpack_in_flight(word);
+            const size_t next_in_flight = in_flight > 0 ? (in_flight - 1) : 0;
+            const size_t next_success = std::min(kMaxPackedCount, unpack_count(word) + 1);
+            uint64_t desired = 0;
+            if (next_success >= m_config.successThreshold) {
+                const uint16_t next_epoch = static_cast<uint16_t>((epoch + 1U) & kEpochMask);
+                desired = pack_word(CircuitState::Closed, next_epoch, 0, 0);
+            } else {
+                desired = pack_word(CircuitState::HalfOpen, epoch, next_in_flight, next_success);
+            }
+            if (m_packed.compare_exchange_weak(word, desired,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
+    void record_failure(bool check_epoch, uint16_t expected_epoch) noexcept {
+        store_monotonic_failure_time(now_ns());
+
+        uint64_t word = m_packed.load(std::memory_order_acquire);
+        for (;;) {
+            const CircuitState st = unpack_state(word);
+            if (st == CircuitState::Open) {
+                return;
+            }
+            const uint16_t epoch = unpack_epoch(word);
+            if (check_epoch && epoch != expected_epoch) {
+                return;
+            }
+
+            if (st == CircuitState::Closed) {
+                const size_t next_failures = std::min(kMaxPackedCount, unpack_count(word) + 1);
+                uint64_t desired = 0;
+                if (next_failures >= m_config.failureThreshold) {
+                    const uint16_t next_epoch = static_cast<uint16_t>((epoch + 1U) & kEpochMask);
+                    desired = pack_word(CircuitState::Open, next_epoch, 0, 0);
+                } else {
+                    desired = pack_word(CircuitState::Closed, epoch, 0, next_failures);
+                }
+                if (m_packed.compare_exchange_weak(word, desired,
+                        std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    return;
+                }
+                continue;
+            }
+
+            // HalfOpen -> Open
+            const uint16_t next_epoch = static_cast<uint16_t>((epoch + 1U) & kEpochMask);
+            const uint64_t desired = pack_word(CircuitState::Open, next_epoch, 0, 0);
+            if (m_packed.compare_exchange_weak(word, desired,
+                    std::memory_order_acq_rel, std::memory_order_acquire)) {
+                return;
+            }
+        }
+    }
+
     CircuitBreakerConfig m_config;
     int64_t m_resetTimeoutNs;
-    std::atomic<int> m_state;
-    alignas(kCacheLineSize) std::atomic<size_t> m_failureCount;
-    std::atomic<size_t> m_successCount;
-    std::atomic<size_t> m_halfOpenInFlight;
-    std::atomic<int64_t> m_lastFailureTimeNs;
+    alignas(kCacheLineSize) std::atomic<uint64_t> m_packed;
+    alignas(kCacheLineSize) std::atomic<int64_t> m_lastFailureTimeNs;
 };
 
 using CircuitBreaker = BasicCircuitBreaker<>;

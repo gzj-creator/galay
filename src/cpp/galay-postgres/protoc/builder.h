@@ -45,7 +45,9 @@ class PostgresEncodedBatch
 {
 public:
     PostgresEncodedBatch() = default;
-    PostgresEncodedBatch(std::string encoded_data, size_t ready_count) noexcept;
+    PostgresEncodedBatch(std::string encoded_data,
+                         size_t ready_count,
+                         bool invalidates_cache = false) noexcept;
     PostgresEncodedBatch(PostgresEncodedBatch&&) noexcept = default;
     PostgresEncodedBatch& operator=(PostgresEncodedBatch&&) noexcept = default;
 
@@ -53,6 +55,7 @@ public:
 
     std::string encoded;
     size_t expected_ready = 0;
+    bool invalidates_prepared_cache = false;
 
 private:
     PostgresEncodedBatch(const PostgresEncodedBatch&) = delete;
@@ -117,7 +120,7 @@ private:
         PostgresCommandKind kind = PostgresCommandKind::Raw;
     };
 
-    PostgresCommandBuilder& append_encoded(std::string encoded, PostgresCommandKind kind);
+    PostgresCommandBuilder& commit_appended_slice(size_t offset, PostgresCommandKind kind);
     void append_invalid(PostgresCommandKind kind);
     [[nodiscard]] bool has_invalid_command() const noexcept;
     void rebuild_views_if_needed() const;
@@ -126,6 +129,7 @@ private:
     std::vector<CommandMeta> m_commands;
     mutable std::vector<PostgresCommandView> m_command_views;
     size_t m_expected_ready = 0;
+    bool m_invalidates_prepared_cache = false;
     mutable bool m_views_dirty = true;
 
     PostgresCommandBuilder(const PostgresCommandBuilder&) = delete;

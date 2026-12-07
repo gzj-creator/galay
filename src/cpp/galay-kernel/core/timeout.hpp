@@ -88,8 +88,9 @@ public:
             return true;
         }
         if (expected == State::kPending) {
-            // request_wake() 不会离开 kPending，只有注册方在这里消费该状态。
+            // request_wake() / take_wake() 不会离开 kPending，只有注册方在这里消费该状态并释放引用。
             m_state.store(State::kIssued, std::memory_order_release);
+            clear_waker();
         }
         return false;
     }
@@ -97,7 +98,7 @@ public:
     /**
      * @brief 请求完成当前等待。
      * @return 当前调用首次发布 pending 或实际发出唤醒时返回 true；重复请求返回 false。
-     * @note 实际 wake_up() 是成功路径的最后一步，调用后不再访问本对象。
+     * @note 实际 wake_up() 是成功路径的最后一步，调用前已释放本对象持有的 TaskRef。
      */
     [[nodiscard]] bool request_wake() noexcept
     {
@@ -116,11 +117,13 @@ public:
                 return false;
             }
 
-            Waker waker = m_waker;
             if (m_state.compare_exchange_weak(state,
-                                              State::kIssued,
+                                              State::kClaiming,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
+                Waker waker = std::move(m_waker);
+                m_waker.reset();
+                m_state.store(State::kIssued, std::memory_order_release);
                 waker.wake_up();
                 return true;
             }
@@ -128,7 +131,7 @@ public:
     }
 
     /**
-     * @brief 原子认领完成唤醒并返回栈上 Waker 副本，供调用方先释放等待节点引用再唤醒。
+     * @brief 原子认领完成唤醒并移走内部 Waker，打破 TaskState <-> WaiterNode 循环引用。
      * @return 若由当前调用从 kArmed 转为 kIssued 则返回有效 Waker；若仍处 kArming
      *         则记录 kPending 并返回空 Waker；若已发布则返回空 Waker。
      */
@@ -149,11 +152,13 @@ public:
                 return Waker();
             }
 
-            Waker waker = m_waker;
             if (m_state.compare_exchange_weak(state,
-                                              State::kIssued,
+                                              State::kClaiming,
                                               std::memory_order_acq_rel,
                                               std::memory_order_acquire)) {
+                Waker waker = std::move(m_waker);
+                m_waker.reset();
+                m_state.store(State::kIssued, std::memory_order_release);
                 return waker;
             }
         }
@@ -165,7 +170,15 @@ public:
      */
     void clear_waker() noexcept
     {
-        m_waker = Waker();
+        while (m_state.load(std::memory_order_acquire) == State::kClaiming) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            asm volatile("yield" ::: "memory");
+#endif
+        }
+        Waker detached = std::move(m_waker);
+        detached.reset();
     }
 
 private:
@@ -173,6 +186,7 @@ private:
         kArming,
         kArmed,
         kPending,
+        kClaiming,
         kIssued,
     };
 
@@ -430,8 +444,8 @@ public:
      */
     void reset_for_reuse(std::chrono::milliseconds duration) noexcept
     {
-        m_delay = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
-        m_expireTime = 0;
+        m_delay = detail::clamp_timer_delay_ns(duration);
+        m_expireTime.store(0, std::memory_order_relaxed);
         m_flag.store(0, std::memory_order_relaxed);
         m_completion.store(Completion::kPending, std::memory_order_relaxed);
         // DeferredWaker 禁止移动赋值，原地重建恢复初始 kArming 状态。
@@ -465,6 +479,8 @@ public:
      * @return 无返回值
      */
     void clear_waker() noexcept { m_waker.clear_waker(); }
+
+    void on_wheel_clear() noexcept override { clear_waker(); }
 
     /**
      * @brief 发布外层 await_suspend 已完成全部注册访问。

@@ -32,6 +32,27 @@ namespace galay::kernel
 namespace detail
 {
 
+inline uint64_t current_cancellation_thread_tag() noexcept
+{
+    static std::atomic<uint64_t> g_next_tag{1};
+    thread_local const uint64_t t_tag =
+        g_next_tag.fetch_add(1, std::memory_order_relaxed);
+    return t_tag;
+}
+
+inline void cancellation_spin_pause(uint32_t& spins) noexcept
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#endif
+    if (++spins >= 64u) {
+        spins = 0;
+        std::this_thread::yield();
+    }
+}
+
 struct CancellationNode
 {
     static constexpr uint8_t kActive = 0;
@@ -41,8 +62,9 @@ struct CancellationNode
     CancellationNode* next = nullptr;
     Waker waker{};
     std::function<void()> callback{};
+    bool has_callback = false;
     std::atomic<uint8_t> state{kActive};
-    std::atomic<std::thread::id> executing_thread{};
+    std::atomic<uint64_t> executing_owner{0};
     std::atomic<uint32_t> refs{1};
 
     void retain() noexcept
@@ -142,12 +164,14 @@ public:
                 CancellationNode::kInactive,
                 std::memory_order_acq_rel,
                 std::memory_order_acquire)) {
-            if (expected == CancellationNode::kExecuting &&
-                node->executing_thread.load(std::memory_order_acquire) !=
-                    std::this_thread::get_id()) {
+            if (node->has_callback &&
+                expected == CancellationNode::kExecuting &&
+                node->executing_owner.load(std::memory_order_acquire) !=
+                    current_cancellation_thread_tag()) {
+                uint32_t spins = 0;
                 while (node->state.load(std::memory_order_acquire) ==
                        CancellationNode::kExecuting) {
-                    node->state.wait(CancellationNode::kExecuting, std::memory_order_acquire);
+                    cancellation_spin_pause(spins);
                 }
             }
             return;
@@ -190,22 +214,21 @@ private:
 
     void wait_compaction() noexcept
     {
-        if (!m_compacting.load(std::memory_order_acquire)) {
+        const uint64_t my_tag = current_cancellation_thread_tag();
+        uint64_t owner = m_compacting_owner.load(std::memory_order_acquire);
+        if (owner == 0 || owner == my_tag) {
             return;
         }
-        if (m_compacting_thread.load(std::memory_order_acquire) == std::this_thread::get_id()) {
-            return;
-        }
-        while (m_compacting.load(std::memory_order_acquire)) {
-            m_compacting.wait(true, std::memory_order_acquire);
+        uint32_t spins = 0;
+        while ((owner = m_compacting_owner.load(std::memory_order_acquire)) != 0 &&
+               owner != my_tag) {
+            cancellation_spin_pause(spins);
         }
     }
 
     void finish_compaction() noexcept
     {
-        m_compacting_thread.store(std::thread::id{}, std::memory_order_release);
-        m_compacting.store(false, std::memory_order_release);
-        m_compacting.notify_all();
+        m_compacting_owner.store(0, std::memory_order_release);
     }
 
     static void drain_and_fire(CancellationNode* head) noexcept
@@ -219,11 +242,11 @@ private:
             curr = next;
         }
 
+        const uint64_t my_tag = current_cancellation_thread_tag();
         curr = prev;
         while (curr != nullptr) {
             auto* next = curr->next;
-            curr->executing_thread.store(std::this_thread::get_id(),
-                                         std::memory_order_relaxed);
+            curr->executing_owner.store(my_tag, std::memory_order_release);
             uint8_t expected = CancellationNode::kActive;
             if (curr->state.compare_exchange_strong(
                     expected,
@@ -237,7 +260,6 @@ private:
                     cb = {};
                 }
                 curr->state.store(CancellationNode::kInactive, std::memory_order_release);
-                curr->state.notify_all();
                 waker.wake_up();
                 waker = {};
             }
@@ -248,10 +270,15 @@ private:
 
     void try_compact() noexcept
     {
-        if (m_compacting.exchange(true, std::memory_order_acq_rel)) {
+        const uint64_t my_tag = current_cancellation_thread_tag();
+        uint64_t expected_owner = 0;
+        if (!m_compacting_owner.compare_exchange_strong(
+                expected_owner,
+                my_tag,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
             return;
         }
-        m_compacting_thread.store(std::this_thread::get_id(), std::memory_order_release);
 
         if (is_cancelled()) {
             finish_compaction();
@@ -322,8 +349,7 @@ private:
 
     std::atomic<uintptr_t> m_head{0};
     std::atomic<size_t> m_dead_count{0};
-    std::atomic<bool> m_compacting{false};
-    std::atomic<std::thread::id> m_compacting_thread{};
+    std::atomic<uint64_t> m_compacting_owner{0};
     std::shared_ptr<CancellationState> m_parent_state{};
     std::atomic<CancellationNode*> m_parent_node{nullptr};
 };
@@ -502,6 +528,7 @@ public:
             return {};
         }
         node->callback = std::move(callback);
+        node->has_callback = true;
         node->retain(); // 1 份引用归栈，1 份引用归 CancellationRegistration
         if (!m_state->push_node(node)) {
             auto cb = std::move(node->callback);
@@ -592,6 +619,7 @@ public:
                 }
             }
         };
+        node->has_callback = true;
         node->retain(); // 1 份引用归父栈，1 份引用归 child->m_parent_node
         child.m_state->bind_parent(parent.m_state, node);
         if (!parent.m_state->push_node(node)) {

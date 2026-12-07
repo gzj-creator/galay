@@ -24,9 +24,11 @@
 #include <chrono>
 #include <cstdint>
 #include <expected>
+#include <functional>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -133,6 +135,17 @@ public:
     EtcdClientBuilder& tcp_no_delay(bool enabled)
     {
         m_config.tcp_no_delay = enabled;
+        return *this;
+    }
+
+    /**
+     * @brief 设置鉴权凭据配置
+     * @param credentials 用户名/密码或 token 配置
+     * @return 构建器引用，支持链式调用
+     */
+    EtcdClientBuilder& credentials(EtcdCredentialConfig credentials)
+    {
+        m_config.credentials = std::move(credentials);
         return *this;
     }
 
@@ -248,6 +261,18 @@ public:
                       std::optional<int64_t> limit = std::nullopt);
 
     /**
+     * @brief 同步按前缀读取键值对
+     * @param prefix_key 前缀键名
+     * @param limit 返回数量限制
+     * @return 成功返回键值对列表，失败返回 EtcdError
+     */
+    EtcdGetResult get_prefix(const std::string& prefix_key,
+                             std::optional<int64_t> limit = std::nullopt)
+    {
+        return get(prefix_key, true, limit);
+    }
+
+    /**
      * @brief 同步删除键值对
      * @param key 键名
      * @param prefix 是否为前缀删除
@@ -311,7 +336,14 @@ private:
     void reset_last_operation();
     void set_error(EtcdErrorType type, const std::string& message);
     void set_error(EtcdError error);
+    void close_socket_quietly() noexcept;
+    EtcdBoolResult connect_tcp_socket();
+    EtcdVoidResult authenticate_sync(bool count_as_refresh);
     EtcdVoidResult apply_socket_timeout(std::optional<std::chrono::milliseconds> timeout);
+    std::expected<std::string, EtcdError> execute_serialized_request(
+        std::string_view api_path,
+        std::optional<std::chrono::milliseconds> force_timeout,
+        const std::function<EtcdVoidResult(std::string&, std::string_view)>& build_fn);
     std::expected<std::string, EtcdError> post_json_internal(
         const std::string& api_path,
         std::string body,
@@ -322,6 +354,7 @@ private:
     EtcdNetworkConfig m_network_config;                                 ///< 网络配置
     std::string m_api_prefix;                                           ///< API 路径前缀
     std::string m_host_header;                                          ///< HTTP Host 头
+    std::string m_auth_token;                                           ///< 当前生效的鉴权 token
     std::string m_endpoint_host;                                        ///< 端点主机名
     std::string m_endpoint_error;                                       ///< 端点解析错误信息
     std::string m_request_buffer;                                       ///< 请求缓冲区

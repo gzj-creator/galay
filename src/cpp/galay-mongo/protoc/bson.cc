@@ -10,7 +10,6 @@ namespace galay::mongo::protocol
 
 namespace
 {
-constexpr uint8_t kBinarySubtypeGeneric = 0x00;
 
 int32_t read_int32_le_unchecked(const char* p)
 {
@@ -304,7 +303,7 @@ void BsonCodec::write_double(std::string& out, double value)
 
 std::expected<void, std::string> BsonCodec::write_c_string(std::string& out, std::string_view value)
 {
-    if (value.find('\0') != std::string::npos) {
+    if (!value.empty() && std::memchr(value.data(), '\0', value.size()) != nullptr) {
         return std::unexpected("BSON CString must not contain embedded NUL bytes");
     }
     out.append(value.data(), value.size());
@@ -347,17 +346,15 @@ std::expected<std::string, std::string> BsonCodec::read_c_string(const char* dat
         return std::unexpected("readCString out of range");
     }
 
-    size_t start = pos;
-    while (pos < len && data[pos] != '\0') {
-        ++pos;
-    }
-
-    if (pos >= len) {
+    const void* term = std::memchr(data + pos, '\0', len - pos);
+    if (term == nullptr) {
+        pos = len;
         return std::unexpected("CString terminator not found");
     }
 
-    std::string value(data + start, pos - start);
-    ++pos; // skip '\0'
+    const size_t end = static_cast<size_t>(static_cast<const char*>(term) - data);
+    std::string value(data + pos, end - pos);
+    pos = end + 1;
     return value;
 }
 
@@ -439,14 +436,31 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
     }
     case MongoValueType::Binary: {
         const auto& binary = value.to_binary();
-        if (binary.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            return std::unexpected("BSON binary exceeds maximum int32 length");
+        const uint8_t subtype = value.binary_subtype();
+        if (subtype == MongoBinary::kSubtypeBinaryLegacy) {
+            if (binary.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 4) {
+                return std::unexpected("BSON legacy binary exceeds maximum int32 length");
+            }
+            out.push_back(static_cast<char>(BsonType::Binary));
+            if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+            write_int32(out, static_cast<int32_t>(binary.size() + 4));
+            out.push_back(static_cast<char>(subtype));
+            write_int32(out, static_cast<int32_t>(binary.size()));
+            if (!binary.empty()) {
+                out.append(reinterpret_cast<const char*>(binary.data()), binary.size());
+            }
+        } else {
+            if (binary.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+                return std::unexpected("BSON binary exceeds maximum int32 length");
+            }
+            out.push_back(static_cast<char>(BsonType::Binary));
+            if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+            write_int32(out, static_cast<int32_t>(binary.size()));
+            out.push_back(static_cast<char>(subtype));
+            if (!binary.empty()) {
+                out.append(reinterpret_cast<const char*>(binary.data()), binary.size());
+            }
         }
-        out.push_back(static_cast<char>(BsonType::Binary));
-        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
-        write_int32(out, static_cast<int32_t>(binary.size()));
-        out.push_back(static_cast<char>(kBinarySubtypeGeneric));
-        out.append(reinterpret_cast<const char*>(binary.data()), binary.size());
         break;
     }
     case MongoValueType::Bool:
@@ -485,6 +499,45 @@ std::expected<void, std::string> BsonCodec::encode_element(std::string& out,
         if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
         write_int64(out, value.to_int64());
         break;
+    case MongoValueType::Decimal128: {
+        out.push_back(static_cast<char>(BsonType::Decimal128));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        const auto& bytes = value.to_decimal128_bytes();
+        out.append(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+        break;
+    }
+    case MongoValueType::Regex: {
+        const auto& regex = value.to_regex();
+        out.push_back(static_cast<char>(BsonType::Regex));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        if (auto written = write_c_string(out, regex.pattern); !written) return std::unexpected(written.error());
+        if (auto written = write_c_string(out, regex.options); !written) return std::unexpected(written.error());
+        break;
+    }
+    case MongoValueType::MinKey:
+        out.push_back(static_cast<char>(BsonType::MinKey));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        break;
+    case MongoValueType::MaxKey:
+        out.push_back(static_cast<char>(BsonType::MaxKey));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        break;
+    case MongoValueType::Undefined:
+        out.push_back(static_cast<char>(BsonType::Undefined));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        break;
+    case MongoValueType::JavaScript: {
+        const auto& code = value.to_javascript();
+        if (code.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) - 1) {
+            return std::unexpected("BSON JavaScript exceeds maximum int32 length");
+        }
+        out.push_back(static_cast<char>(BsonType::JavaScript));
+        if (auto written = write_c_string(out, key); !written) return std::unexpected(written.error());
+        write_int32(out, static_cast<int32_t>(code.size() + 1));
+        out.append(code);
+        out.push_back('\0');
+        break;
+    }
     }
     return {};
 }
@@ -553,14 +606,36 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         if (pos + 1 + static_cast<size_t>(blob_len) > len) {
             return std::unexpected("BSON binary out of range");
         }
-        ++pos; // subtype
+        const uint8_t subtype = static_cast<uint8_t>(data[pos++]);
+        if (subtype == MongoBinary::kSubtypeBinaryLegacy) {
+            if (blob_len < 4) {
+                return std::unexpected("Invalid BSON legacy binary outer length");
+            }
+            auto inner_len_or_err = read_int32(data, len, pos);
+            if (!inner_len_or_err) {
+                return std::unexpected(inner_len_or_err.error());
+            }
+            const int32_t inner_len = inner_len_or_err.value();
+            if (inner_len < 0 || inner_len != blob_len - 4) {
+                return std::unexpected("BSON legacy binary inner length mismatch");
+            }
+            pos += 4;
+            MongoValue::Binary binary(static_cast<size_t>(inner_len));
+            if (inner_len > 0) {
+                std::memcpy(binary.data(), data + pos, static_cast<size_t>(inner_len));
+            }
+            pos += static_cast<size_t>(inner_len);
+            return MongoValue(std::move(binary), subtype);
+        }
         MongoValue::Binary binary(static_cast<size_t>(blob_len));
         if (blob_len > 0) {
             std::memcpy(binary.data(), data + pos, static_cast<size_t>(blob_len));
         }
         pos += static_cast<size_t>(blob_len);
-        return MongoValue(std::move(binary));
+        return MongoValue(std::move(binary), subtype);
     }
+    case BsonType::Undefined:
+        return MongoValue::from_undefined();
     case BsonType::ObjectId: {
         if (pos + 12 > len) {
             return std::unexpected("BSON ObjectId out of range");
@@ -585,6 +660,33 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
     }
     case BsonType::Null:
         return MongoValue(nullptr);
+    case BsonType::Regex: {
+        auto pattern = read_c_string(data, len, pos);
+        if (!pattern) return std::unexpected(pattern.error());
+        auto options = read_c_string(data, len, pos);
+        if (!options) return std::unexpected(options.error());
+        return MongoValue::from_regex(std::move(*pattern), std::move(*options));
+    }
+    case BsonType::JavaScript: {
+        auto str_len_or_err = read_int32(data, len, pos);
+        if (!str_len_or_err) {
+            return std::unexpected(str_len_or_err.error());
+        }
+        const int32_t str_len = str_len_or_err.value();
+        if (str_len <= 0) {
+            return std::unexpected("Invalid BSON JavaScript length");
+        }
+        pos += 4;
+        if (pos + static_cast<size_t>(str_len) > len) {
+            return std::unexpected("BSON JavaScript out of range");
+        }
+        if (data[pos + str_len - 1] != '\0') {
+            return std::unexpected("BSON JavaScript not null terminated");
+        }
+        std::string code(data + pos, static_cast<size_t>(str_len - 1));
+        pos += static_cast<size_t>(str_len);
+        return MongoValue::from_javascript(std::move(code));
+    }
     case BsonType::Int32: {
         auto i32 = read_int32(data, len, pos);
         if (!i32) return std::unexpected(i32.error());
@@ -603,6 +705,19 @@ std::expected<MongoValue, std::string> BsonCodec::decode_element_value(BsonType 
         pos += 8;
         return MongoValue(i64.value());
     }
+    case BsonType::Decimal128: {
+        if (pos + 16 > len) {
+            return std::unexpected("BSON Decimal128 out of range");
+        }
+        MongoValue::Decimal128Bytes bytes{};
+        std::memcpy(bytes.data(), data + pos, bytes.size());
+        pos += 16;
+        return MongoValue::from_decimal128(bytes);
+    }
+    case BsonType::MaxKey:
+        return MongoValue::from_max_key();
+    case BsonType::MinKey:
+        return MongoValue::from_min_key();
     default:
         return std::unexpected("Unsupported BSON type: " + std::to_string(static_cast<int>(type)));
     }

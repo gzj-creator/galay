@@ -42,11 +42,16 @@ ApiResult<void> check_schema(const Schema& schema, std::vector<const Schema*>& p
     const auto invalid = [](std::string message) -> ApiResult<void> {
         return std::unexpected(failure(ApiErrorCode::kInvalidSchema, std::move(message)));
     };
-    const bool numeric = schema.type == "integer" || schema.type == "number";
-    const bool string = schema.type == "string";
-    const bool array = schema.type == "array";
-    const bool object = schema.type == "object";
-    if (!numeric && !string && !array && !object && schema.type != "boolean" && schema.type != "null") {
+    const bool any = schema.any_value;
+    const bool numeric = !any && (schema.type == "integer" || schema.type == "number");
+    const bool string = !any && schema.type == "string";
+    const bool array = !any && schema.type == "array";
+    const bool object = !any && schema.type == "object";
+    if (any) {
+        if (!schema.type.empty() || !schema.format.empty() || !schema.enum_values.empty()) {
+            return invalid("any-value schema cannot declare an explicit type, format or enum");
+        }
+    } else if (!numeric && !string && !array && !object && schema.type != "boolean" && schema.type != "null") {
         return invalid("schema type is unsupported or empty");
     }
     if (auto checked = text_metadata(schema.format, ApiErrorCode::kInvalidSchema); !checked) return checked;
@@ -146,6 +151,20 @@ json::result<void> write_number(Writer& writer, const SchemaNumber& number) {
 
 json::result<void> write_schema(Writer& writer, const Schema& schema) {
     if (auto written = writer.start_object(); !written) return written;
+    if (schema.any_value) {
+        if (!schema.nullable) {
+            if (auto written = writer.key("type"); !written) return written;
+            if (auto written = writer.start_array(); !written) return written;
+            for (const std::string_view kind : {"boolean", "integer", "number", "string", "array", "object"}) {
+                if (auto written = writer.string(kind); !written) return written;
+            }
+            if (auto written = writer.end_array(); !written) return written;
+        }
+        if (!schema.description.empty()) {
+            if (auto written = member(writer, "description", schema.description); !written) return written;
+        }
+        return writer.end_object();
+    }
     if (schema.nullable && schema.type != "null") {
         if (auto written = writer.key("type"); !written) return written;
         if (auto written = writer.start_array(); !written) return written;

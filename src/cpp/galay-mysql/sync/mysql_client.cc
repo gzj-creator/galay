@@ -1,15 +1,17 @@
 #include "mysql_client.h"
 
+#include "../../galay-kernel/async/async_dns.h"
+
 #include <algorithm>
-#include <arpa/inet.h>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -19,41 +21,33 @@ namespace galay::mysql
 namespace
 {
 
-inline std::string_view linearize_read_iovecs(std::span<const struct iovec> iovecs, std::string& scratch)
-{
-    if (iovecs.empty()) {
-        return {};
-    }
-    if (iovecs.size() == 1) {
-        return std::string_view(static_cast<const char*>(iovecs[0].iov_base), iovecs[0].iov_len);
-    }
+#ifdef MSG_NOSIGNAL
+constexpr int kSyncSendFlags = MSG_NOSIGNAL;
+#else
+constexpr int kSyncSendFlags = 0;
+#endif
 
-    scratch.clear();
-    for (const auto& iov : iovecs) {
-        if (iov.iov_len == 0) continue;
-        scratch.append(static_cast<const char*>(iov.iov_base), iov.iov_len);
+inline MysqlError make_sys_error(MysqlErrorType type, const std::string& prefix, int err_num = errno)
+{
+    if (err_num == EAGAIN || err_num == EWOULDBLOCK || err_num == ETIMEDOUT) {
+        return MysqlError(MysqlErrorType::kTimeout, prefix + ": " + std::string(std::strerror(err_num)));
     }
-    return std::string_view(scratch);
+    return MysqlError(type, prefix + ": " + std::string(std::strerror(err_num)));
 }
 
-inline MysqlError make_sys_error(MysqlErrorType type, const std::string& prefix)
+inline bool set_socket_timeval_opt(int fd, int optname, uint32_t timeout_ms) noexcept
 {
-    return MysqlError(type, prefix + ": " + std::string(strerror(errno)));
+    struct timeval tv{};
+    tv.tv_sec = static_cast<time_t>(timeout_ms / 1000U);
+    tv.tv_usec = static_cast<suseconds_t>((timeout_ms % 1000U) * 1000U);
+    return ::setsockopt(fd, SOL_SOCKET, optname, &tv, sizeof(tv)) == 0;
 }
 
-inline std::string encode_raw_packet(std::string_view payload, uint8_t sequence_id)
+inline std::string encode_raw_packet(std::string_view payload,
+                                     uint8_t sequence_id,
+                                     size_t max_packet_size = protocol::MYSQL_DEFAULT_MAX_PACKET_SIZE)
 {
-    std::string packet;
-    packet.reserve(protocol::MYSQL_PACKET_HEADER_SIZE + payload.size());
-    const uint32_t payload_len = static_cast<uint32_t>(payload.size());
-    packet.push_back(static_cast<char>(payload_len & 0xFF));
-    packet.push_back(static_cast<char>((payload_len >> 8) & 0xFF));
-    packet.push_back(static_cast<char>((payload_len >> 16) & 0xFF));
-    packet.push_back(static_cast<char>(sequence_id));
-    if (!payload.empty()) {
-        packet.append(payload.data(), payload.size());
-    }
-    return packet;
+    return protocol::wrap_mysql_payload(payload, sequence_id, max_packet_size);
 }
 
 } // namespace
@@ -63,6 +57,7 @@ MysqlClient::MysqlClient()
     , m_socket_fd(-1)
     , m_connected(false)
 {
+    m_encoder.set_max_packet_size(m_max_packet_size);
 }
 
 MysqlClient::~MysqlClient()
@@ -73,15 +68,20 @@ MysqlClient::~MysqlClient()
 MysqlClient::MysqlClient(MysqlClient&& other) noexcept
     : m_recv_ring_buffer(std::move(other.m_recv_ring_buffer))
     , m_parse_scratch(std::move(other.m_parse_scratch))
-    , m_server_capabilities(other.m_server_capabilities)
-    , m_socket_fd(other.m_socket_fd)
+    , m_large_frame_buf(std::move(other.m_large_frame_buf))
+    , m_row_view_scratch(std::move(other.m_row_view_scratch))
+    , m_max_packet_size(other.m_max_packet_size)
+    , m_phys_remaining(std::exchange(other.m_phys_remaining, 0))
+    , m_server_capabilities(std::exchange(other.m_server_capabilities, 0))
+    , m_status_flags(std::exchange(other.m_status_flags, protocol::SERVER_STATUS_AUTOCOMMIT))
+    , m_socket_fd(std::exchange(other.m_socket_fd, -1))
     , m_parser(std::move(other.m_parser))
     , m_encoder(std::move(other.m_encoder))
-    , m_connected(other.m_connected)
+    , m_large_seq_id(std::exchange(other.m_large_seq_id, 0))
+    , m_need_continuation_pkt(std::exchange(other.m_need_continuation_pkt, false))
+    , m_in_large_frame(std::exchange(other.m_in_large_frame, false))
+    , m_connected(std::exchange(other.m_connected, false))
 {
-    other.m_socket_fd = -1;
-    other.m_connected = false;
-    other.m_server_capabilities = 0;
 }
 
 MysqlClient& MysqlClient::operator=(MysqlClient&& other) noexcept
@@ -91,93 +91,126 @@ MysqlClient& MysqlClient::operator=(MysqlClient&& other) noexcept
 
         m_recv_ring_buffer = std::move(other.m_recv_ring_buffer);
         m_parse_scratch = std::move(other.m_parse_scratch);
-        m_server_capabilities = other.m_server_capabilities;
-        m_socket_fd = other.m_socket_fd;
+        m_large_frame_buf = std::move(other.m_large_frame_buf);
+        m_row_view_scratch = std::move(other.m_row_view_scratch);
+        m_max_packet_size = other.m_max_packet_size;
+        m_phys_remaining = std::exchange(other.m_phys_remaining, 0);
+        m_server_capabilities = std::exchange(other.m_server_capabilities, 0);
+        m_status_flags = std::exchange(other.m_status_flags, protocol::SERVER_STATUS_AUTOCOMMIT);
+        m_socket_fd = std::exchange(other.m_socket_fd, -1);
         m_parser = std::move(other.m_parser);
         m_encoder = std::move(other.m_encoder);
-        m_connected = other.m_connected;
-
-        other.m_socket_fd = -1;
-        other.m_connected = false;
-        other.m_server_capabilities = 0;
+        m_large_seq_id = std::exchange(other.m_large_seq_id, 0);
+        m_need_continuation_pkt = std::exchange(other.m_need_continuation_pkt, false);
+        m_in_large_frame = std::exchange(other.m_in_large_frame, false);
+        m_connected = std::exchange(other.m_connected, false);
     }
     return *this;
 }
 
 MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t port,
-                                           uint32_t timeout_ms,
-                                           bool tcp_no_delay)
+                                            uint32_t timeout_ms,
+                                            bool tcp_no_delay,
+                                            uint32_t read_timeout_ms,
+                                            uint32_t write_timeout_ms)
 {
     close_socket();
 
-    m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (host.empty() || port == 0) {
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kInvalidParam, "MySQL host must be non-empty and port non-zero"));
+    }
+
+    auto resolved = galay::kernel::resolve_host_sync(host, port, galay::kernel::IPType::AUTO);
+    if (!resolved) {
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kConnection, "Failed to resolve host: " + host));
+    }
+
+    const int family = resolved->is_ipv6() ? AF_INET6 : AF_INET;
+    m_socket_fd = ::socket(family, SOCK_STREAM, 0);
     if (m_socket_fd < 0) {
         return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to create socket"));
     }
 
-    const int original_flags = fcntl(m_socket_fd, F_GETFL, 0);
+#ifdef SO_NOSIGPIPE
+    {
+        const int one = 1;
+        (void)::setsockopt(m_socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+    }
+#endif
+
+    const int original_flags = ::fcntl(m_socket_fd, F_GETFL, 0);
     if (original_flags < 0) {
+        auto err = make_sys_error(MysqlErrorType::kConnection, "Failed to get socket flags");
         close_socket();
-        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to get socket flags"));
+        return std::unexpected(std::move(err));
     }
 
-    if (fcntl(m_socket_fd, F_SETFL, original_flags | O_NONBLOCK) < 0) {
+    if (::fcntl(m_socket_fd, F_SETFL, original_flags | O_NONBLOCK) < 0) {
+        auto err = make_sys_error(MysqlErrorType::kConnection, "Failed to set non-block socket");
         close_socket();
-        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to set non-block socket"));
+        return std::unexpected(std::move(err));
     }
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-
-    if (::inet_pton(AF_INET, host.c_str(), &addr.sin_addr) <= 0) {
-        struct addrinfo hints{};
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-
-        struct addrinfo* result = nullptr;
-        const int ret = ::getaddrinfo(host.c_str(), nullptr, &hints, &result);
-        if (ret != 0 || result == nullptr) {
-            close_socket();
-            return std::unexpected(MysqlError(MysqlErrorType::kConnection, "Failed to resolve host: " + host));
-        }
-
-        addr.sin_addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr)->sin_addr;
-        ::freeaddrinfo(result);
-    }
-
-    int ret = ::connect(m_socket_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    int ret = ::connect(m_socket_fd, resolved->sock_addr(), *resolved->addr_len());
     if (ret < 0 && errno != EINPROGRESS) {
+        auto err = make_sys_error(MysqlErrorType::kConnection, "Connect failed");
         close_socket();
-        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Connect failed"));
+        return std::unexpected(std::move(err));
     }
 
     if (ret < 0) {
-        struct pollfd pfd{};
-        pfd.fd = m_socket_fd;
-        pfd.events = POLLOUT;
-        const int poll_ret = ::poll(&pfd, 1, static_cast<int>(timeout_ms));
-        if (poll_ret <= 0) {
-            close_socket();
-            return std::unexpected(MysqlError(MysqlErrorType::kTimeout, "Connection timed out"));
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(timeout_ms);
+        while (true) {
+            int wait_ms = -1;
+            if (timeout_ms > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    close_socket();
+                    return std::unexpected(MysqlError(MysqlErrorType::kTimeout, "Connection timed out"));
+                }
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                wait_ms = static_cast<int>(std::max<int64_t>(1, rem));
+            }
+            struct pollfd pfd{};
+            pfd.fd = m_socket_fd;
+            pfd.events = POLLOUT;
+            const int poll_ret = ::poll(&pfd, 1, wait_ms);
+            if (poll_ret < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                auto err = make_sys_error(MysqlErrorType::kConnection, "Poll during connect failed");
+                close_socket();
+                return std::unexpected(std::move(err));
+            }
+            if (poll_ret == 0) {
+                close_socket();
+                return std::unexpected(MysqlError(MysqlErrorType::kTimeout, "Connection timed out"));
+            }
+            break;
         }
 
         int sock_error = 0;
         socklen_t sock_error_len = sizeof(sock_error);
         if (::getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &sock_error, &sock_error_len) < 0) {
+            auto err = make_sys_error(MysqlErrorType::kConnection, "getsockopt failed");
             close_socket();
-            return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "getsockopt failed"));
+            return std::unexpected(std::move(err));
         }
         if (sock_error != 0) {
             close_socket();
-            return std::unexpected(MysqlError(MysqlErrorType::kConnection,
-                                              "Connect failed: " + std::string(strerror(sock_error))));
+            return std::unexpected(
+                make_sys_error(MysqlErrorType::kConnection, "Connect failed", sock_error));
         }
     }
 
-    if (fcntl(m_socket_fd, F_SETFL, original_flags) < 0) {
+    if (::fcntl(m_socket_fd, F_SETFL, original_flags) < 0) {
+        auto err = make_sys_error(MysqlErrorType::kConnection, "Failed to restore socket flags");
         close_socket();
-        return std::unexpected(make_sys_error(MysqlErrorType::kConnection, "Failed to restore socket flags"));
+        return std::unexpected(std::move(err));
     }
 
     if (tcp_no_delay) {
@@ -189,42 +222,87 @@ MysqlVoidResult MysqlClient::connect_socket(const std::string& host, uint16_t po
         }
     }
 
+    if (read_timeout_ms > 0 && !set_socket_timeval_opt(m_socket_fd, SO_RCVTIMEO, read_timeout_ms)) {
+        auto error = make_sys_error(MysqlErrorType::kConnection, "Failed to set SO_RCVTIMEO");
+        close_socket();
+        return std::unexpected(std::move(error));
+    }
+    if (write_timeout_ms > 0 && !set_socket_timeval_opt(m_socket_fd, SO_SNDTIMEO, write_timeout_ms)) {
+        auto error = make_sys_error(MysqlErrorType::kConnection, "Failed to set SO_SNDTIMEO");
+        close_socket();
+        return std::unexpected(std::move(error));
+    }
+
     m_connected = true;
+    m_status_flags = protocol::SERVER_STATUS_AUTOCOMMIT;
     m_recv_ring_buffer.clear();
     m_parse_scratch.clear();
+    m_large_frame_buf.clear();
+    m_phys_remaining = 0;
+    m_large_seq_id = 0;
+    m_need_continuation_pkt = false;
+    m_in_large_frame = false;
     return {};
 }
 
 void MysqlClient::close_socket() noexcept
 {
     if (m_socket_fd >= 0) {
-        ::close(m_socket_fd);
+        (void)::close(m_socket_fd); // Best-effort OS fd close during teardown
         m_socket_fd = -1;
     }
     m_connected = false;
+    m_status_flags = protocol::SERVER_STATUS_AUTOCOMMIT;
     m_recv_ring_buffer.clear();
     m_parse_scratch.clear();
+    m_large_frame_buf.clear();
+    if (m_large_frame_buf.capacity() > (1ULL << 20)) {
+        m_large_frame_buf.shrink_to_fit();
+    }
+    m_phys_remaining = 0;
+    m_large_seq_id = 0;
+    m_need_continuation_pkt = false;
+    m_in_large_frame = false;
 }
 
 MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
 {
-    auto conn_result = connect_socket(config.host, config.port, config.connect_timeout_ms, config.tcp_no_delay);
+    if (config.ssl_mode != MysqlSslMode::kDisable) {
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kConnection,
+            "Synchronous MysqlClient does not support TLS; use AsyncMysqlClient or set ssl_mode = MysqlSslMode::kDisable"));
+    }
+
+    m_max_packet_size = config.max_packet_size > 0
+        ? config.max_packet_size
+        : protocol::MYSQL_DEFAULT_MAX_PACKET_SIZE;
+    m_encoder.set_max_packet_size(m_max_packet_size);
+
+    auto conn_result = connect_socket(config.host,
+                                      config.port,
+                                      config.connect_timeout_ms,
+                                      config.tcp_no_delay,
+                                      config.read_timeout_ms,
+                                      config.write_timeout_ms);
     if (!conn_result) {
         return std::unexpected(conn_result.error());
     }
 
     auto pkt_result = recv_packet();
     if (!pkt_result) {
+        close_socket();
         return std::unexpected(pkt_result.error());
     }
     auto& [seq_id, payload] = pkt_result.value();
 
     if (payload.empty()) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty handshake payload"));
     }
 
     if (static_cast<uint8_t>(payload[0]) == 0xFF) {
         auto err = m_parser.parse_err(payload.data(), payload.size(), protocol::CLIENT_PROTOCOL_41);
+        close_socket();
         if (err) {
             return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
         }
@@ -233,6 +311,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
 
     auto hs = m_parser.parse_handshake(payload.data(), payload.size());
     if (!hs) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse handshake"));
     }
     m_server_capabilities = hs->capability_flags;
@@ -242,17 +321,23 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         | protocol::CLIENT_SECURE_CONNECTION
         | protocol::CLIENT_PLUGIN_AUTH
         | protocol::CLIENT_TRANSACTIONS
-        | protocol::CLIENT_MULTI_STATEMENTS
         | protocol::CLIENT_MULTI_RESULTS
         | protocol::CLIENT_PS_MULTI_RESULTS
+        | protocol::CLIENT_DEPRECATE_EOF
         | protocol::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA;
 
+    if (config.multi_statements) {
+        resp.capability_flags |= protocol::CLIENT_MULTI_STATEMENTS;
+    }
     if (!config.database.empty()) {
         resp.capability_flags |= protocol::CLIENT_CONNECT_WITH_DB;
     }
 
     resp.capability_flags &= hs->capability_flags;
     m_server_capabilities = resp.capability_flags;
+    resp.max_packet_size = m_max_packet_size > 0xFFFFFFFFULL
+        ? 0xFFFFFFFFU
+        : static_cast<uint32_t>(m_max_packet_size);
     resp.character_set = protocol::CHARSET_UTF8MB4_GENERAL_CI;
     resp.username = config.username;
     resp.database = config.database;
@@ -273,29 +358,44 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
     }
 
     auto auth_packet = m_encoder.encode_handshake_response(resp, static_cast<uint8_t>(seq_id + 1));
+    if (auth_packet.empty()) {
+        close_socket();
+        return std::unexpected(MysqlError(
+            MysqlErrorType::kInvalidParam, "Failed to encode MySQL handshake response"));
+    }
     auto send_result = send_all(auth_packet);
     if (!send_result) {
+        close_socket();
         return std::unexpected(send_result.error());
     }
 
     while (true) {
         auto auth_result = recv_packet();
         if (!auth_result) {
+            close_socket();
             return std::unexpected(auth_result.error());
         }
         auto& [auth_seq, auth_payload] = auth_result.value();
 
         if (auth_payload.empty()) {
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Empty auth response"));
         }
 
         const uint8_t first_byte = static_cast<uint8_t>(auth_payload[0]);
         if (first_byte == 0x00) {
+            auto ok = m_parser.parse_ok(auth_payload.data(), auth_payload.size(), m_server_capabilities);
+            if (!ok) {
+                close_socket();
+                return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse auth OK packet"));
+            }
+            m_status_flags = ok->status_flags;
             return {};
         }
 
         if (first_byte == 0xFF) {
             auto err = m_parser.parse_err(auth_payload.data(), auth_payload.size(), m_server_capabilities);
+            close_socket();
             if (err) {
                 return std::unexpected(MysqlError(MysqlErrorType::kAuth, err->error_code, err->error_message));
             }
@@ -305,6 +405,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         if (first_byte == 0xFE) {
             auto auth_switch = m_parser.parse_auth_switch_request(auth_payload.data(), auth_payload.size());
             if (!auth_switch) {
+                close_socket();
                 return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Failed to parse auth switch request"));
             }
 
@@ -315,18 +416,26 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
                 config.password,
                 auth_plugin_data);
             if (!switched_auth) {
+                close_socket();
                 return std::unexpected(MysqlError(MysqlErrorType::kAuth, switched_auth.error()));
             }
 
-            auto switched_packet = encode_raw_packet(*switched_auth, static_cast<uint8_t>(auth_seq + 1));
+            auto switched_packet = encode_raw_packet(
+                *switched_auth, static_cast<uint8_t>(auth_seq + 1), m_max_packet_size);
+            if (switched_packet.empty()) {
+                close_socket();
+                return std::unexpected(MysqlError(MysqlErrorType::kBufferOverflow, "Auth switch packet too large"));
+            }
             auto switched_result = send_all(switched_packet);
             if (!switched_result) {
+                close_socket();
                 return std::unexpected(switched_result.error());
             }
             continue;
         }
 
         if (first_byte != 0x01) {
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Unexpected auth response"));
         }
 
@@ -338,25 +447,30 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             static_cast<uint8_t>(auth_payload[1]) == 0x04 &&
             auth_plugin_name == "caching_sha2_password") {
             const std::string public_key_request(1, '\x02');
-            auto request_packet = encode_raw_packet(public_key_request, static_cast<uint8_t>(auth_seq + 1));
+            auto request_packet = encode_raw_packet(
+                public_key_request, static_cast<uint8_t>(auth_seq + 1), m_max_packet_size);
             auto request_result = send_all(request_packet);
             if (!request_result) {
+                close_socket();
                 return std::unexpected(request_result.error());
             }
 
             auto public_key_result = recv_packet();
             if (!public_key_result) {
+                close_socket();
                 return std::unexpected(public_key_result.error());
             }
             auto& [public_key_seq, public_key_payload] = public_key_result.value();
 
             if (public_key_payload.empty()) {
+                close_socket();
                 return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Empty public key response"));
             }
             if (static_cast<uint8_t>(public_key_payload[0]) == 0xFF) {
                 auto err = m_parser.parse_err(public_key_payload.data(),
-                                             public_key_payload.size(),
-                                             m_server_capabilities);
+                                              public_key_payload.size(),
+                                              m_server_capabilities);
+                close_socket();
                 if (err) {
                     return std::unexpected(MysqlError(MysqlErrorType::kAuth,
                                                       err->error_code,
@@ -373,21 +487,28 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             }
 
             auto encrypted = protocol::AuthPlugin::caching_sha2_full_auth(config.password,
-                                                                       auth_plugin_data,
-                                                                       public_key_data);
+                                                                          auth_plugin_data,
+                                                                          public_key_data);
             if (!encrypted) {
+                close_socket();
                 return std::unexpected(MysqlError(MysqlErrorType::kAuth, encrypted.error()));
             }
 
-            auto encrypted_packet = encode_raw_packet(*encrypted,
-                                                    static_cast<uint8_t>(public_key_seq + 1));
+            auto encrypted_packet = encode_raw_packet(
+                *encrypted, static_cast<uint8_t>(public_key_seq + 1), m_max_packet_size);
+            if (encrypted_packet.empty()) {
+                close_socket();
+                return std::unexpected(MysqlError(MysqlErrorType::kBufferOverflow, "Encrypted auth packet too large"));
+            }
             auto encrypted_result = send_all(encrypted_packet);
             if (!encrypted_result) {
+                close_socket();
                 return std::unexpected(encrypted_result.error());
             }
             continue;
         }
 
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Full auth not supported"));
     }
 }
@@ -410,16 +531,17 @@ MysqlVoidResult MysqlClient::send_all(std::string_view data)
         const ssize_t n = ::send(m_socket_fd,
                                  data.data() + total_sent,
                                  data.size() - total_sent,
-                                 0);
+                                 kSyncSendFlags);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            m_connected = false;
-            return std::unexpected(make_sys_error(MysqlErrorType::kSend, "Send failed"));
+            auto err = make_sys_error(MysqlErrorType::kSend, "Send failed");
+            close_socket();
+            return std::unexpected(std::move(err));
         }
         if (n == 0) {
-            m_connected = false;
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                               "Connection closed during send"));
         }
@@ -455,13 +577,7 @@ MysqlVoidResult MysqlClient::send_allv(std::span<const struct iovec> iovecs)
         size_t cursor_offset = iov_offset;
         while (cursor < iovecs.size() && window_count < kMaxWritevIov) {
             const auto& src = iovecs[cursor];
-            if (src.iov_len == 0) {
-                ++cursor;
-                cursor_offset = 0;
-                continue;
-            }
-
-            if (cursor_offset >= src.iov_len) {
+            if (src.iov_len == 0 || cursor_offset >= src.iov_len) {
                 ++cursor;
                 cursor_offset = 0;
                 continue;
@@ -479,16 +595,21 @@ MysqlVoidResult MysqlClient::send_allv(std::span<const struct iovec> iovecs)
             break;
         }
 
-        const ssize_t n = ::writev(m_socket_fd, window, window_count);
+        struct msghdr msg{};
+        msg.msg_iov = window;
+        msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(window_count);
+
+        const ssize_t n = ::sendmsg(m_socket_fd, &msg, kSyncSendFlags);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
             }
-            m_connected = false;
-            return std::unexpected(make_sys_error(MysqlErrorType::kSend, "Writev failed"));
+            auto err = make_sys_error(MysqlErrorType::kSend, "Sendmsg failed");
+            close_socket();
+            return std::unexpected(std::move(err));
         }
         if (n == 0) {
-            m_connected = false;
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                               "Connection closed during writev"));
         }
@@ -526,7 +647,8 @@ MysqlVoidResult MysqlClient::recv_into_ring_buffer()
     struct iovec write_iovecs[2];
     const size_t write_count = m_recv_ring_buffer.get_write_iovecs(write_iovecs, 2);
     if (write_count == 0) {
-        return std::unexpected(MysqlError(MysqlErrorType::kRecv,
+        close_socket();
+        return std::unexpected(MysqlError(MysqlErrorType::kBufferOverflow,
                                           "Ring buffer exhausted before parsing complete MySQL responses"));
     }
 
@@ -540,12 +662,13 @@ MysqlVoidResult MysqlClient::recv_into_ring_buffer()
     }
 
     if (n < 0) {
-        m_connected = false;
-        return std::unexpected(make_sys_error(MysqlErrorType::kRecv, "Readv failed"));
+        auto err = make_sys_error(MysqlErrorType::kRecv, "Readv failed");
+        close_socket();
+        return std::unexpected(std::move(err));
     }
 
     if (n == 0) {
-        m_connected = false;
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed,
                                           "Connection closed during recv"));
     }
@@ -556,32 +679,133 @@ MysqlVoidResult MysqlClient::recv_into_ring_buffer()
 
 std::expected<std::optional<MysqlClient::Packet>, MysqlError> MysqlClient::try_extract_packet()
 {
-    struct iovec read_iovecs[2];
-    const size_t read_count = m_recv_ring_buffer.get_read_iovecs(read_iovecs, 2);
-    if (read_count == 0) {
-        return std::optional<Packet>{};
-    }
+    while (true) {
+        if (m_phys_remaining > 0) {
+            struct iovec read_iovecs[2];
+            const size_t count = m_recv_ring_buffer.get_read_iovecs(read_iovecs, 2);
+            if (count == 0) {
+                return std::optional<Packet>{};
+            }
+            size_t total_drained = 0;
+            for (size_t i = 0; i < count && m_phys_remaining > 0; ++i) {
+                const size_t take = std::min(m_phys_remaining, read_iovecs[i].iov_len);
+                if (take > 0) {
+                    if (m_large_frame_buf.size() + take > m_large_frame_buf.capacity()) {
+                        const size_t target = std::min(
+                            m_max_packet_size,
+                            std::max(m_large_frame_buf.capacity() * 2, m_large_frame_buf.size() + take));
+                        m_large_frame_buf.reserve(target);
+                    }
+                    m_large_frame_buf.append(static_cast<const char*>(read_iovecs[i].iov_base), take);
+                    m_phys_remaining -= take;
+                    total_drained += take;
+                }
+            }
+            if (total_drained > 0) {
+                m_recv_ring_buffer.consume(total_drained);
+            }
+            if (m_phys_remaining > 0) {
+                return std::optional<Packet>{};
+            }
+            if (!m_need_continuation_pkt) {
+                Packet out{m_large_seq_id, std::move(m_large_frame_buf)};
+                m_large_frame_buf.clear();
+                m_in_large_frame = false;
+                return std::optional<Packet>(std::move(out));
+            }
+        }
 
-    auto linear = linearize_read_iovecs(std::span<const struct iovec>(read_iovecs, read_count), m_parse_scratch);
-    if (linear.empty()) {
-        return std::optional<Packet>{};
-    }
-
-    size_t consumed = 0;
-    auto packet = m_parser.extract_packet(linear.data(), linear.size(), consumed);
-    if (!packet) {
-        if (packet.error() == protocol::ParseError::kIncomplete) {
+        struct iovec read_iovecs[2];
+        const size_t count = m_recv_ring_buffer.get_read_iovecs(read_iovecs, 2);
+        if (count == 0) {
             return std::optional<Packet>{};
         }
-        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse MySQL packet"));
-    }
+        const size_t first_len = read_iovecs[0].iov_len;
+        const size_t second_len = count > 1 ? read_iovecs[1].iov_len : 0;
+        const size_t total_readable = first_len + second_len;
+        if (total_readable < protocol::MYSQL_PACKET_HEADER_SIZE) {
+            return std::optional<Packet>{};
+        }
 
-    Packet out{
-        packet->sequence_id,
-        std::string(packet->payload, packet->payload_len)
-    };
-    m_recv_ring_buffer.consume(consumed);
-    return std::optional<Packet>(std::move(out));
+        const char* first_ptr = static_cast<const char*>(read_iovecs[0].iov_base);
+        uint32_t payload_len = 0;
+        uint8_t sequence_id = 0;
+        if (first_len >= protocol::MYSQL_PACKET_HEADER_SIZE) {
+            payload_len = protocol::read_uint24(first_ptr);
+            sequence_id = static_cast<uint8_t>(first_ptr[3]);
+        } else {
+            char hdr[protocol::MYSQL_PACKET_HEADER_SIZE];
+            std::memcpy(hdr, first_ptr, first_len);
+            std::memcpy(hdr + first_len,
+                        read_iovecs[1].iov_base,
+                        protocol::MYSQL_PACKET_HEADER_SIZE - first_len);
+            payload_len = protocol::read_uint24(hdr);
+            sequence_id = static_cast<uint8_t>(hdr[3]);
+        }
+
+        const size_t current_logical = m_in_large_frame ? m_large_frame_buf.size() : 0;
+        if (static_cast<size_t>(payload_len) > m_max_packet_size ||
+            current_logical > m_max_packet_size - static_cast<size_t>(payload_len)) {
+            close_socket();
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kBufferOverflow, "MySQL packet exceeds configured max_packet_size"));
+        }
+
+        if (m_in_large_frame && m_need_continuation_pkt) {
+            if (sequence_id != static_cast<uint8_t>(m_large_seq_id + 1U)) {
+                close_socket();
+                return std::unexpected(MysqlError(
+                    MysqlErrorType::kProtocol, "Out-of-order MySQL multi-packet sequence id"));
+            }
+        }
+
+        const size_t frame_len =
+            protocol::MYSQL_PACKET_HEADER_SIZE + static_cast<size_t>(payload_len);
+        if (!m_in_large_frame &&
+            payload_len < protocol::MYSQL_MAX_PACKET_SIZE &&
+            frame_len <= m_recv_ring_buffer.capacity()) {
+            if (total_readable < frame_len) {
+                return std::optional<Packet>{};
+            }
+            std::string payload;
+            payload.reserve(payload_len);
+            if (first_len >= frame_len) {
+                payload.assign(first_ptr + protocol::MYSQL_PACKET_HEADER_SIZE, payload_len);
+            } else if (first_len < protocol::MYSQL_PACKET_HEADER_SIZE) {
+                const size_t second_offset = protocol::MYSQL_PACKET_HEADER_SIZE - first_len;
+                payload.assign(static_cast<const char*>(read_iovecs[1].iov_base) + second_offset,
+                               payload_len);
+            } else {
+                const size_t first_payload = first_len - protocol::MYSQL_PACKET_HEADER_SIZE;
+                if (first_payload > 0) {
+                    payload.append(first_ptr + protocol::MYSQL_PACKET_HEADER_SIZE, first_payload);
+                }
+                payload.append(static_cast<const char*>(read_iovecs[1].iov_base),
+                               static_cast<size_t>(payload_len) - first_payload);
+            }
+            m_recv_ring_buffer.consume(frame_len);
+            return std::optional<Packet>(Packet{sequence_id, std::move(payload)});
+        }
+
+        m_recv_ring_buffer.consume(protocol::MYSQL_PACKET_HEADER_SIZE);
+        if (!m_in_large_frame) {
+            m_in_large_frame = true;
+            m_large_frame_buf.clear();
+            const size_t initial_reserve = std::min<size_t>(payload_len, 1ULL << 20);
+            if (m_large_frame_buf.capacity() < initial_reserve) {
+                m_large_frame_buf.reserve(initial_reserve);
+            }
+        }
+        m_large_seq_id = sequence_id;
+        m_phys_remaining = static_cast<size_t>(payload_len);
+        m_need_continuation_pkt = (payload_len == protocol::MYSQL_MAX_PACKET_SIZE);
+        if (m_phys_remaining == 0 && !m_need_continuation_pkt) {
+            Packet out{m_large_seq_id, std::move(m_large_frame_buf)};
+            m_large_frame_buf.clear();
+            m_in_large_frame = false;
+            return std::optional<Packet>(std::move(out));
+        }
+    }
 }
 
 std::expected<MysqlClient::Packet, MysqlError> MysqlClient::recv_packet()
@@ -607,7 +831,10 @@ MysqlResult MysqlClient::query(const std::string& sql)
     auto cmd = m_encoder.encode_query(sql, 0);
     if (cmd.empty()) {
         return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
-                                          "MySQL query exceeds single-packet limit"));
+                                          "MySQL query exceeds max_packet_size"));
+    }
+    if (!m_connected) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
     }
 
     auto send_result = send_all(cmd);
@@ -637,20 +864,36 @@ MysqlBatchResult MysqlClient::batch(std::span<const protocol::MysqlCommandView> 
         iovecs.push_back(iov);
     }
 
+    if (!m_connected) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
+    }
+
     auto send_result = send_allv(std::span<const struct iovec>(iovecs.data(), iovecs.size()));
     if (!send_result) {
         return std::unexpected(send_result.error());
     }
 
     results.reserve(commands.size());
+    std::optional<MysqlError> first_server_err;
     for (size_t i = 0; i < commands.size(); ++i) {
-        auto one = receive_result_set();
+        auto one = receive_result_set(false);
         if (!one) {
+            if (one.error().type() == MysqlErrorType::kServer && m_connected) {
+                if (!first_server_err.has_value()) {
+                    first_server_err = std::move(one.error());
+                }
+                continue;
+            }
             return std::unexpected(one.error());
         }
-        results.push_back(std::move(one.value()));
+        if (!first_server_err.has_value()) {
+            results.push_back(std::move(one.value()));
+        }
     }
 
+    if (first_server_err.has_value()) {
+        return std::unexpected(std::move(*first_server_err));
+    }
     return results;
 }
 
@@ -666,6 +909,7 @@ MysqlBatchResult MysqlClient::pipeline(std::span<const std::string_view> sqls)
     }
 
     protocol::MysqlCommandBuilder builder;
+    builder.set_max_packet_size(m_max_packet_size);
     builder.reserve(sqls.size(), reserve_bytes);
     for (const auto sql : sqls) {
         builder.append_query(sql);
@@ -674,7 +918,9 @@ MysqlBatchResult MysqlClient::pipeline(std::span<const std::string_view> sqls)
     return batch(builder.commands());
 }
 
-MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
+MysqlVoidResult MysqlClient::receive_single_result_set(bool binary_protocol,
+                                                       bool discard_rows,
+                                                       MysqlResultSet& rs)
 {
     auto pkt_result = recv_packet();
     if (!pkt_result) {
@@ -685,6 +931,7 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
     (void)seq_id;
 
     if (payload.empty()) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty server payload"));
     }
 
@@ -695,32 +942,46 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         if (err) {
             return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
         }
-        return std::unexpected(MysqlError(MysqlErrorType::kQuery, "Query error"));
+        close_socket();
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Malformed ERR packet"));
     }
 
     if (first_byte == 0x00) {
         auto ok = m_parser.parse_ok(payload.data(), payload.size(), m_server_capabilities);
         if (!ok) {
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse OK packet"));
         }
 
-        MysqlResultSet rs;
-        rs.set_affected_rows(ok->affected_rows);
-        rs.set_last_insert_id(ok->last_insert_id);
-        rs.set_warnings(ok->warnings);
-        rs.set_status_flags(ok->status_flags);
-        rs.set_info(ok->info);
-        return rs;
+        m_status_flags = ok->status_flags;
+        if (!discard_rows) {
+            rs.set_affected_rows(ok->affected_rows);
+            rs.set_last_insert_id(ok->last_insert_id);
+            rs.set_warnings(ok->warnings);
+            rs.set_status_flags(ok->status_flags);
+            rs.set_info(std::move(ok->info));
+        }
+        return {};
+    }
+
+    if (first_byte == 0xFB) {
+        close_socket();
+        return std::unexpected(
+            MysqlError(MysqlErrorType::kProtocol, "MySQL LOCAL INFILE request is not supported"));
     }
 
     size_t int_consumed = 0;
     auto col_count_result = protocol::read_len_enc_int(payload.data(), payload.size(), int_consumed);
-    if (!col_count_result) {
+    if (!col_count_result || col_count_result.value() == 0 ||
+        col_count_result.value() > 65535 || int_consumed != payload.size()) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse column count"));
     }
 
     const uint64_t col_count = col_count_result.value();
-    MysqlResultSet rs;
+    MysqlResultSet local_fields_holder;
+    MysqlResultSet& target_rs = discard_rows ? local_fields_holder : rs;
+    target_rs.reserve_fields(static_cast<size_t>(col_count));
 
     for (uint64_t i = 0; i < col_count; ++i) {
         auto col_pkt = recv_packet();
@@ -732,21 +993,24 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         (void)cseq;
         auto col = m_parser.parse_column_definition(cpayload.data(), cpayload.size());
         if (!col) {
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse column definition"));
         }
 
-        MysqlField field(col->name,
+        MysqlField field(std::move(col->name),
                          static_cast<MysqlFieldType>(col->column_type),
                          col->flags,
                          col->column_length,
                          col->decimals);
-        field.set_catalog(col->catalog);
-        field.set_schema(col->schema);
-        field.set_table(col->table);
-        field.set_org_table(col->org_table);
-        field.set_org_name(col->org_name);
-        field.set_character_set(col->character_set);
-        rs.add_field(std::move(field));
+        if (!discard_rows) {
+            field.set_catalog(std::move(col->catalog));
+            field.set_schema(std::move(col->schema));
+            field.set_table(std::move(col->table));
+            field.set_org_table(std::move(col->org_table));
+            field.set_org_name(std::move(col->org_name));
+            field.set_character_set(col->character_set);
+        }
+        target_rs.add_field(std::move(field));
     }
 
     if (!(m_server_capabilities & protocol::CLIENT_DEPRECATE_EOF)) {
@@ -754,6 +1018,22 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         if (!eof_pkt) {
             return std::unexpected(eof_pkt.error());
         }
+        const auto& epayload = eof_pkt->second;
+        if (!epayload.empty() && static_cast<uint8_t>(epayload[0]) == 0xFF) {
+            auto err = m_parser.parse_err(epayload.data(), epayload.size(), m_server_capabilities);
+            if (err) {
+                return std::unexpected(
+                    MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
+            }
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Malformed column ERR packet"));
+        }
+        auto eof = m_parser.parse_eof(epayload.data(), epayload.size());
+        if (!eof) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse column EOF packet"));
+        }
+        m_status_flags = eof->status_flags;
     }
 
     while (true) {
@@ -766,20 +1046,33 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
         (void)rseq;
 
         if (rpayload.empty()) {
+            close_socket();
             return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty row payload"));
         }
 
         const uint8_t fb = static_cast<uint8_t>(rpayload[0]);
-        if (fb == 0xFE && rpayload.size() < 0xFFFFFF) {
+        if (fb == 0xFE && rpayload.size() < protocol::MYSQL_MAX_PACKET_SIZE) {
             if (m_server_capabilities & protocol::CLIENT_DEPRECATE_EOF) {
                 auto ok = m_parser.parse_ok(rpayload.data(), rpayload.size(), m_server_capabilities);
-                if (ok) {
+                if (!ok) {
+                    close_socket();
+                    return std::unexpected(
+                        MysqlError(MysqlErrorType::kProtocol, "Failed to parse result-set OK packet"));
+                }
+                m_status_flags = ok->status_flags;
+                if (!discard_rows) {
                     rs.set_warnings(ok->warnings);
                     rs.set_status_flags(ok->status_flags);
                 }
             } else {
                 auto eof = m_parser.parse_eof(rpayload.data(), rpayload.size());
-                if (eof) {
+                if (!eof) {
+                    close_socket();
+                    return std::unexpected(
+                        MysqlError(MysqlErrorType::kProtocol, "Failed to parse result-set EOF packet"));
+                }
+                m_status_flags = eof->status_flags;
+                if (!discard_rows) {
                     rs.set_warnings(eof->warnings);
                     rs.set_status_flags(eof->status_flags);
                 }
@@ -792,18 +1085,66 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
             if (err) {
                 return std::unexpected(MysqlError(MysqlErrorType::kServer, err->error_code, err->error_message));
             }
-            return std::unexpected(MysqlError(MysqlErrorType::kQuery, "Error during row fetch"));
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Malformed row ERR packet"));
         }
 
-        auto row = binary_protocol
-            ? m_parser.parse_binary_row(rpayload.data(), rpayload.size(), rs.fields())
-            : m_parser.parse_text_row(rpayload.data(), rpayload.size(), col_count);
-        if (!row) {
+        if (discard_rows) {
+            if (binary_protocol) {
+                auto row = m_parser.parse_binary_row(rpayload.data(), rpayload.size(), target_rs.fields());
+                if (!row) {
+                    const auto terr = m_parser.parse_text_row_view_into(
+                        rpayload.data(), rpayload.size(), static_cast<size_t>(col_count), m_row_view_scratch);
+                    if (terr != protocol::ParseError::kSuccess) {
+                        close_socket();
+                        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse trailing row"));
+                    }
+                }
+            } else {
+                const auto terr = m_parser.parse_text_row_view_into(
+                    rpayload.data(), rpayload.size(), static_cast<size_t>(col_count), m_row_view_scratch);
+                if (terr != protocol::ParseError::kSuccess) {
+                    close_socket();
+                    return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse trailing text row"));
+                }
+            }
+            continue;
+        }
+
+        const auto row_err = binary_protocol
+            ? m_parser.parse_binary_row_into_result(rpayload.data(), rpayload.size(), rs.fields(), rs)
+            : m_parser.parse_text_row_into_result(
+                  rpayload.data(), rpayload.size(), static_cast<size_t>(col_count), rs);
+        if (row_err != protocol::ParseError::kSuccess) {
+            close_socket();
             return std::unexpected(MysqlError(
                 MysqlErrorType::kProtocol,
                 binary_protocol ? "Failed to parse binary row" : "Failed to parse text row"));
         }
-        rs.add_row(MysqlRow(std::move(row.value())));
+    }
+
+    return {};
+}
+
+MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
+{
+    MysqlResultSet rs;
+    if (auto first = receive_single_result_set(binary_protocol, false, rs); !first) {
+        if ((m_status_flags & protocol::SERVER_MORE_RESULTS_EXISTS) != 0) {
+            close_socket();
+        }
+        return std::unexpected(std::move(first.error()));
+    }
+
+    while ((m_status_flags & protocol::SERVER_MORE_RESULTS_EXISTS) != 0) {
+        MysqlResultSet discarded;
+        if (auto extra = receive_single_result_set(binary_protocol, true, discarded); !extra) {
+            if ((m_status_flags & protocol::SERVER_MORE_RESULTS_EXISTS) != 0) {
+                close_socket();
+            }
+            return std::unexpected(std::move(extra.error()));
+        }
+        rs.set_status_flags(m_status_flags);
     }
 
     return rs;
@@ -811,10 +1152,13 @@ MysqlResult MysqlClient::receive_result_set(bool binary_protocol)
 
 std::expected<MysqlClient::PrepareResult, MysqlError> MysqlClient::prepare(const std::string& sql)
 {
+    if (!m_connected) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
+    }
     auto cmd = m_encoder.encode_stmt_prepare(sql, 0);
     if (cmd.empty()) {
         return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
-                                          "MySQL prepare exceeds single-packet limit"));
+                                          "MySQL prepare exceeds max_packet_size"));
     }
 
     auto send_result = send_all(cmd);
@@ -831,6 +1175,7 @@ std::expected<MysqlClient::PrepareResult, MysqlError> MysqlClient::prepare(const
     (void)seq_id;
 
     if (payload.empty()) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Empty prepare response"));
     }
 
@@ -841,43 +1186,68 @@ std::expected<MysqlClient::PrepareResult, MysqlError> MysqlClient::prepare(const
                                               err->error_code,
                                               err->error_message));
         }
-        return std::unexpected(MysqlError(MysqlErrorType::kPreparedStmt, "Prepare failed"));
+        close_socket();
+        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Malformed prepare ERR packet"));
     }
 
     auto ok = m_parser.parse_stmt_prepare_ok(payload.data(), payload.size());
     if (!ok) {
+        close_socket();
         return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare ok"));
     }
 
     for (uint16_t i = 0; i < ok->num_params; ++i) {
         auto p = recv_packet();
         if (!p) return std::unexpected(p.error());
+        if (!m_parser.parse_column_definition(p->second.data(), p->second.size())) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare param def"));
+        }
     }
     if (ok->num_params > 0 && !(m_server_capabilities & protocol::CLIENT_DEPRECATE_EOF)) {
-        auto eof = recv_packet();
-        if (!eof) return std::unexpected(eof.error());
+        auto eof_pkt = recv_packet();
+        if (!eof_pkt) return std::unexpected(eof_pkt.error());
+        auto eof = m_parser.parse_eof(eof_pkt->second.data(), eof_pkt->second.size());
+        if (!eof) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare param EOF"));
+        }
+        m_status_flags = eof->status_flags;
     }
 
     for (uint16_t i = 0; i < ok->num_columns; ++i) {
         auto c = recv_packet();
         if (!c) return std::unexpected(c.error());
+        if (!m_parser.parse_column_definition(c->second.data(), c->second.size())) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare column def"));
+        }
     }
     if (ok->num_columns > 0 && !(m_server_capabilities & protocol::CLIENT_DEPRECATE_EOF)) {
-        auto eof = recv_packet();
-        if (!eof) return std::unexpected(eof.error());
+        auto eof_pkt = recv_packet();
+        if (!eof_pkt) return std::unexpected(eof_pkt.error());
+        auto eof = m_parser.parse_eof(eof_pkt->second.data(), eof_pkt->second.size());
+        if (!eof) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Failed to parse prepare column EOF"));
+        }
+        m_status_flags = eof->status_flags;
     }
 
     return PrepareResult{ok->statement_id, ok->num_columns, ok->num_params};
 }
 
 MysqlResult MysqlClient::stmt_execute(uint32_t stmt_id,
-                                     const std::vector<std::optional<std::string>>& params,
-                                     const std::vector<uint8_t>& param_types)
+                                      const std::vector<std::optional<std::string>>& params,
+                                      const std::vector<uint8_t>& param_types)
 {
+    if (!m_connected) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
+    }
     auto cmd = m_encoder.encode_stmt_execute(stmt_id, params, param_types, 0);
     if (cmd.empty()) {
         return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
-                                          "MySQL statement execute exceeds single-packet limit"));
+                                          "MySQL statement execute invalid or exceeds max_packet_size"));
     }
 
     auto send_result = send_all(cmd);
@@ -905,6 +1275,7 @@ MysqlVoidResult MysqlClient::run_simple_statement(const std::string& sql)
 MysqlVoidResult MysqlClient::begin_transaction() { return run_simple_statement("BEGIN"); }
 MysqlVoidResult MysqlClient::commit() { return run_simple_statement("COMMIT"); }
 MysqlVoidResult MysqlClient::rollback() { return run_simple_statement("ROLLBACK"); }
+
 MysqlVoidResult MysqlClient::ping()
 {
     auto cmd = m_encoder.encode_ping(0);
@@ -932,7 +1303,11 @@ MysqlVoidResult MysqlClient::reset_connection()
     }
     return {};
 }
-MysqlVoidResult MysqlClient::use_database(const std::string& database) { return run_simple_statement("USE " + database); }
+
+MysqlVoidResult MysqlClient::use_database(const std::string& database)
+{
+    return run_simple_statement("USE " + database);
+}
 
 void MysqlClient::close()
 {
@@ -942,7 +1317,7 @@ void MysqlClient::close()
     }
 
     auto quit = m_encoder.encode_quit(0);
-    (void)send_all(quit);  // best effort
+    (void)send_all(quit); // Best-effort COM_QUIT before socket teardown
     close_socket();
 }
 

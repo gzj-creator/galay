@@ -1,21 +1,100 @@
 #include "ws_helper.h"
 
+#include <array>
+#include <cerrno>
 #include <cstring>
-#include <random>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <unistd.h>
 
 namespace galay::websocket
 {
 
 namespace {
 
+struct ThreadLocalCsprngPool
+{
+    static constexpr size_t kPoolBytes = 256;
+    std::array<uint8_t, kPoolBytes> buffer{};
+    size_t offset = kPoolBytes;
+
+    static void fill_from_os(uint8_t* dst, size_t len) noexcept
+    {
+        size_t filled = 0;
+        while (filled < len) {
+            const ssize_t n = ::getrandom(dst + filled, len - filled, 0);
+            if (n > 0) {
+                filled += static_cast<size_t>(n);
+                continue;
+            }
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (filled >= len) {
+            return;
+        }
+
+        const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            while (filled < len) {
+                const ssize_t n = ::read(fd, dst + filled, len - filled);
+                if (n > 0) {
+                    filled += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                break;
+            }
+            // 关闭只读 /dev/urandom 描述符失败无可恢复动作。
+            (void)::close(fd);
+        }
+        if (filled < len) {
+            std::memset(dst + filled, 0xA5, len - filled);
+        }
+    }
+
+    void generate(void* dst, size_t len) noexcept
+    {
+        if (dst == nullptr || len == 0) {
+            return;
+        }
+        auto* out = static_cast<uint8_t*>(dst);
+        if (len >= kPoolBytes) {
+            fill_from_os(out, len);
+            return;
+        }
+        size_t copied = 0;
+        while (copied < len) {
+            if (offset >= kPoolBytes) {
+                fill_from_os(buffer.data(), kPoolBytes);
+                offset = 0;
+            }
+            const size_t take = (len - copied) < (kPoolBytes - offset)
+                ? (len - copied)
+                : (kPoolBytes - offset);
+            std::memcpy(out + copied, buffer.data() + offset, take);
+            offset += take;
+            copied += take;
+        }
+    }
+};
+
 void fill_masking_key(uint8_t masking_key[4])
 {
-    thread_local static std::mt19937 gen{std::random_device{}()};
-    const uint32_t word = gen();
-    std::memcpy(masking_key, &word, 4);
+    fill_ws_random_bytes(masking_key, 4);
 }
 
 } // namespace
+
+void fill_ws_random_bytes(void* dst, size_t len) noexcept
+{
+    thread_local ThreadLocalCsprngPool pool;
+    pool.generate(dst, len);
+}
 
 size_t ws_frame_header_length(uint64_t payload_len, bool use_mask)
 {

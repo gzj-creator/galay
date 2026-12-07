@@ -1,16 +1,21 @@
 /** @file checksum.h
- *  @brief 高速 64 位字宽 Internet checksum、分段累加器与 IPv4 传输层伪首部。
+ *  @brief 高速 AVX2 / 64 位无进位标量 Internet checksum、分段累加器与 IPv4 传输层伪首部。
  *  @author galay-net
- *  @version 2.0
- *  @details 校验和以主机序返回；支持 8 字节字宽折叠与多段跨奇偶边界累加。
+ *  @version 2.1
+ *  @details 校验和以主机序返回；支持 AVX2 向量宽累加、无进位分支 64 位标量累加与多段奇偶对齐累加。
  */
 #ifndef GALAY_NET_COMMON_CHECKSUM_H
 #define GALAY_NET_COMMON_CHECKSUM_H
 
 #include "binary.h"
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstring>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 namespace galay::net {
 
@@ -29,80 +34,98 @@ inline uint16_t internet_checksum_finish(uint32_t sum) noexcept {
     return static_cast<uint16_t>(~sum);
 }
 
-/** @brief 计算连续字节区的未取反 16 位主机序校验和（64 位字宽批量折叠）。
+/** @brief 计算连续字节区的未取反 16 位主机序校验和（AVX2 向量宽累加 + 无进位分支 64 位标量累加）。
  *  @param bytes 待校验数据；奇数长度的末字节视作网络序高字节。
  *  @return 主机序未取反折叠和，可直接继续累加或交由 internet_checksum_finish 取反。
  */
 inline uint32_t internet_checksum_sum(std::span<const std::byte> bytes) noexcept {
     const auto* ptr = bytes.data();
     size_t remaining = bytes.size();
-    uint64_t s0 = 0;
-    uint64_t s1 = 0;
-    uint64_t s2 = 0;
-    uint64_t s3 = 0;
+    uint64_t raw_sum = 0;
+
+#if defined(__AVX2__)
+    if constexpr (std::endian::native == std::endian::little) {
+        const __m256i zero = _mm256_setzero_si256();
+        while (remaining >= 64) {
+            const size_t block = std::min(remaining & ~size_t{63}, size_t{1} << 30);
+            const auto* end = ptr + block;
+            __m256i acc0 = _mm256_setzero_si256();
+            __m256i acc1 = _mm256_setzero_si256();
+            while (ptr < end) {
+                const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+                const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+                acc0 = _mm256_add_epi64(acc0, _mm256_unpacklo_epi32(v0, zero));
+                acc0 = _mm256_add_epi64(acc0, _mm256_unpackhi_epi32(v0, zero));
+                acc1 = _mm256_add_epi64(acc1, _mm256_unpacklo_epi32(v1, zero));
+                acc1 = _mm256_add_epi64(acc1, _mm256_unpackhi_epi32(v1, zero));
+                ptr += 64;
+            }
+            remaining -= block;
+            const __m256i sum_vec = _mm256_add_epi64(acc0, acc1);
+            std::array<uint64_t, 4> lanes{};
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(lanes.data()), sum_vec);
+            raw_sum += static_cast<uint64_t>(internet_checksum_fold(lanes[0])) +
+                       internet_checksum_fold(lanes[1]) +
+                       internet_checksum_fold(lanes[2]) +
+                       internet_checksum_fold(lanes[3]);
+        }
+    }
+#endif
 
     while (remaining >= 32) {
-        uint64_t w0 = 0;
-        uint64_t w1 = 0;
-        uint64_t w2 = 0;
-        uint64_t w3 = 0;
-        std::memcpy(&w0, ptr, 8);
-        std::memcpy(&w1, ptr + 8, 8);
-        std::memcpy(&w2, ptr + 16, 8);
-        std::memcpy(&w3, ptr + 24, 8);
-        s0 += w0;
-        s0 += s0 < w0;
-        s1 += w1;
-        s1 += s1 < w1;
-        s2 += w2;
-        s2 += s2 < w2;
-        s3 += w3;
-        s3 += s3 < w3;
-        ptr += 32;
-        remaining -= 32;
+        const size_t block = std::min(remaining & ~size_t{31}, size_t{1} << 30);
+        const auto* end = ptr + block;
+        uint64_t s0 = 0;
+        uint64_t s1 = 0;
+        while (ptr < end) {
+            uint32_t w0 = 0;
+            uint32_t w1 = 0;
+            uint32_t w2 = 0;
+            uint32_t w3 = 0;
+            uint32_t w4 = 0;
+            uint32_t w5 = 0;
+            uint32_t w6 = 0;
+            uint32_t w7 = 0;
+            std::memcpy(&w0, ptr, 4);
+            std::memcpy(&w1, ptr + 4, 4);
+            std::memcpy(&w2, ptr + 8, 4);
+            std::memcpy(&w3, ptr + 12, 4);
+            std::memcpy(&w4, ptr + 16, 4);
+            std::memcpy(&w5, ptr + 20, 4);
+            std::memcpy(&w6, ptr + 24, 4);
+            std::memcpy(&w7, ptr + 28, 4);
+            s0 += static_cast<uint64_t>(w0) + w1 + w2 + w3;
+            s1 += static_cast<uint64_t>(w4) + w5 + w6 + w7;
+            ptr += 32;
+        }
+        remaining -= block;
+        raw_sum += static_cast<uint64_t>(internet_checksum_fold(s0)) + internet_checksum_fold(s1);
     }
 
-    s0 += s1;
-    s0 += s0 < s1;
-    s2 += s3;
-    s2 += s2 < s3;
-    uint64_t raw_sum = s0 + s2;
-    raw_sum += raw_sum < s2;
-    while (remaining >= 8) {
-        uint64_t w = 0;
-        std::memcpy(&w, ptr, 8);
-        raw_sum += w;
-        raw_sum += raw_sum < w;
-        ptr += 8;
-        remaining -= 8;
-    }
-    if (remaining >= 4) {
+    uint64_t tail_sum = 0;
+    while (remaining >= 4) {
         uint32_t w = 0;
         std::memcpy(&w, ptr, 4);
-        raw_sum += w;
-        raw_sum += raw_sum < w;
+        tail_sum += w;
         ptr += 4;
         remaining -= 4;
     }
     if (remaining >= 2) {
         uint16_t w = 0;
         std::memcpy(&w, ptr, 2);
-        raw_sum += w;
-        raw_sum += raw_sum < w;
+        tail_sum += w;
         ptr += 2;
         remaining -= 2;
     }
     if (remaining == 1) {
         const uint64_t tail = std::to_integer<uint8_t>(*ptr);
         if constexpr (std::endian::native == std::endian::little) {
-            raw_sum += tail;
-            raw_sum += raw_sum < tail;
+            tail_sum += tail;
         } else {
-            const uint64_t shifted = tail << 8;
-            raw_sum += shifted;
-            raw_sum += raw_sum < shifted;
+            tail_sum += tail << 8;
         }
     }
+    raw_sum += internet_checksum_fold(tail_sum);
 
     uint16_t folded = internet_checksum_fold(raw_sum);
     if constexpr (std::endian::native == std::endian::little) {

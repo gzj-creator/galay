@@ -87,6 +87,19 @@ bool TcpStack::port_available(net::Ipv4Address remote, uint16_t remote_port, uin
            !m_flow_map.contains(TcpFlow{m_config.address, remote, local_port, remote_port});
 }
 
+bool TcpStack::port_reusable_time_wait(net::Ipv4Address remote, uint16_t remote_port,
+                                       uint16_t local_port) const noexcept {
+    if (local_port == 0 || find_listener(local_port) != nullptr) {
+        return false;
+    }
+    const auto slot = m_flow_map.find(TcpFlow{m_config.address, remote, local_port, remote_port});
+    if (!slot) {
+        return false;
+    }
+    const auto* conn = m_pool.at_slot(*slot);
+    return conn != nullptr && conn->state == TcpState::kTimeWait && m_now >= conn->time_wait_at + 1000ULL;
+}
+
 TcpStack::Control* TcpStack::add_connection(const TcpFlow& flow) {
     const auto allocated = m_pool.allocate();
     if (!allocated) {
@@ -130,15 +143,28 @@ TcpStack::connect(net::Ipv4Address remote, uint16_t remote_port, uint16_t local_
         (remote == m_config.address && remote_port == local_port)) {
         return std::unexpected(TcpErrorCode::kInvalidAddress);
     }
+    const TcpFlow flow{m_config.address, remote, local_port, remote_port};
+    std::optional<uint32_t> tw_prev_end;
     if (!port_available(remote, remote_port, local_port)) {
-        return std::unexpected(TcpErrorCode::kAddressInUse);
+        if (!port_reusable_time_wait(remote, remote_port, local_port)) {
+            return std::unexpected(TcpErrorCode::kAddressInUse);
+        }
+        if (const auto tw_slot = m_flow_map.find(flow)) {
+            if (auto* tw_conn = m_pool.at_slot(*tw_slot)) {
+                tw_prev_end = tw_conn->send_next;
+                remove(*tw_conn);
+            }
+        }
     }
     if (m_pool.size() - m_time_wait >= m_config.max_connections) {
         return std::unexpected(TcpErrorCode::kCapacity);
     }
-    auto* connection = add_connection(TcpFlow{m_config.address, remote, local_port, remote_port});
+    auto* connection = add_connection(flow);
     if (!connection) {
         return std::unexpected(TcpErrorCode::kCapacity);
+    }
+    if (tw_prev_end && !seq_before(*tw_prev_end, connection->send_next)) {
+        connection->send_unacknowledged = connection->send_next = *tw_prev_end + 65536u + 1u;
     }
     connection->pending_syn = true;
     enqueue_tx_ready(*connection);
@@ -381,6 +407,8 @@ bool TcpStack::try_accept_syn_cookie(const TcpSegment& ack) {
     connection->send_unacknowledged = connection->send_next = ack.acknowledgement;
     connection->receive_next = ack.sequence;
     connection->last_ack_sent = ack.sequence;
+    connection->last_window_sent = std::min<uint32_t>(m_config.receive_capacity, 65535u);
+    connection->window_advertised = true;
     connection->send_mss = std::min<uint16_t>(static_cast<uint16_t>(m_config.mtu - 40), kSynCookieMssTable[mss_index]);
     connection->congestion.reset(connection->send_mss, m_config.congestion);
     connection->send_window = ack.window;
@@ -416,7 +444,21 @@ TcpSegment TcpStack::build_segment(const Control& connection, uint32_t sequence,
         .payload = payload,
     };
     if (!flags.rst) {
-        const auto window = receive_window(connection);
+        uint32_t window = receive_window(connection);
+        if (!flags.syn && flags.ack && connection.window_advertised) {
+            const uint32_t logical_cap = connection.window_scaling
+                                             ? m_config.receive_capacity
+                                             : std::min(m_config.receive_capacity, 65535u);
+            const uint32_t sws_threshold =
+                std::min<uint32_t>(connection.send_mss, std::max<uint32_t>(1u, logical_cap / 2u));
+            const uint32_t prev_right_edge = connection.last_ack_sent + connection.last_window_sent;
+            const uint32_t floor_window = seq_before(connection.receive_next, prev_right_edge)
+                                              ? (prev_right_edge - connection.receive_next)
+                                              : 0u;
+            if (window > floor_window && window < logical_cap && (window - floor_window) < sws_threshold) {
+                window = floor_window;
+            }
+        }
         const auto shift = flags.syn || !connection.window_scaling ? 0 : connection.receive_scale;
         segment.window = static_cast<uint16_t>(std::min(window >> shift, 65535u));
         if (flags.syn) {
@@ -474,9 +516,14 @@ void TcpStack::commit_ack_sent(Control& connection, const TcpSegment& segment) n
     const auto shift = segment.flags.syn || !connection.window_scaling ? 0 : connection.receive_scale;
     connection.last_ack_sent = segment.acknowledgement;
     connection.last_window_sent = static_cast<uint32_t>(segment.window) << shift;
-    connection.delayed_acks = 0;
-    connection.ack_at = kNoDeadline;
-    connection.pending_ack = false;
+    connection.window_advertised = true;
+    const bool needs_sack_ack = connection.pending_ack && connection.sack &&
+                                !connection.out_of_order.empty() && segment.sack_count == 0;
+    if (!needs_sack_ack) {
+        connection.delayed_acks = 0;
+        connection.ack_at = kNoDeadline;
+        connection.pending_ack = false;
+    }
 }
 
 uint32_t TcpStack::compute_pipe(const Control& connection) const noexcept {
@@ -567,27 +614,49 @@ bool TcpStack::update_sack(Control& connection, const TcpSegment& segment) {
             }
         }
     }
-    // RFC 6675 IsLost：仅在本轮新增 SACK 标记时反向扫描记分牌，避免重复 SACK 块触发 O(flight) 空扫。
+    // RFC 6675 IsLost：仅在本轮新增 SACK 标记时反向扫描记分牌；对已重传段须有 >= 3 个在其重传后发出的段被 SACK 才判丢。
     if (changed && have_sacked && !connection.flight.empty()) {
         uint32_t sacked_segs_after = 0;
         uint32_t sacked_bytes_after = 0;
+        std::array<uint32_t, 3> top_sacked_seq{};
+        size_t top_count = 0;
         const uint32_t threshold_bytes = 3u * connection.send_mss;
         for (auto it = connection.flight.rbegin(); it != connection.flight.rend(); ++it) {
             if (it->sacked) {
                 ++sacked_segs_after;
                 sacked_bytes_after += it->seq_len();
-            } else if (!it->lost && !it->payload.empty() &&
-                       (sacked_segs_after >= 3 || sacked_bytes_after >= threshold_bytes)) {
-                it->lost = true;
-                connection.lost_bytes += it->seq_len();
-                changed = true;
+                const uint32_t eff_seq = it->retransmitted ? it->retransmitted_seq : it->sequence;
+                size_t pos = top_count;
+                if (top_count < top_sacked_seq.size()) {
+                    ++top_count;
+                } else if (!seq_before(top_sacked_seq[2], eff_seq)) {
+                    pos = top_sacked_seq.size();
+                } else {
+                    pos = 2;
+                }
+                if (pos < top_sacked_seq.size()) {
+                    while (pos > 0 && seq_before(top_sacked_seq[pos - 1], eff_seq)) {
+                        top_sacked_seq[pos] = top_sacked_seq[pos - 1];
+                        --pos;
+                    }
+                    top_sacked_seq[pos] = eff_seq;
+                }
+            } else if (!it->lost && !it->payload.empty()) {
+                const bool lost_now = it->retransmitted
+                    ? (top_count == 3 && !seq_before(top_sacked_seq[2], it->retransmitted_seq))
+                    : (sacked_segs_after >= 3 || sacked_bytes_after >= threshold_bytes);
+                if (lost_now) {
+                    it->lost = true;
+                    connection.lost_bytes += it->seq_len();
+                    changed = true;
+                }
             }
         }
     }
     return changed;
 }
 
-bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
+bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment, bool unscaled_window) {
     const auto ack = segment.acknowledgement;
     if (seq_before(connection.send_next, ack)) {
         schedule_ack(connection);
@@ -597,9 +666,11 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
         return true;
     }
     const auto previous_window = connection.send_window;
+    const bool was_persisting = connection.persist_at != kNoDeadline;
     if (seq_before(connection.window_sequence, segment.sequence) ||
         (connection.window_sequence == segment.sequence && !seq_before(ack, connection.window_ack))) {
-        connection.send_window = static_cast<uint32_t>(segment.window) << (segment.flags.syn ? 0 : connection.send_scale);
+        const uint8_t win_shift = (segment.flags.syn || unscaled_window) ? 0 : connection.send_scale;
+        connection.send_window = static_cast<uint32_t>(segment.window) << win_shift;
         connection.window_sequence = segment.sequence;
         connection.window_ack = ack;
     }
@@ -631,16 +702,19 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
         } else {
             connection.congestion.reset_duplicates();
         }
-        // 零窗口重新打开：标记所有未确认段（或至少队首）待恢复并重启 RTO（修复 B6）。
-        if (!previous_window && connection.send_window && !connection.flight.empty()) {
+        // 零窗口重新打开：标记所有未确认段待恢复并重启 RTO。
+        if ((was_persisting || !previous_window) && connection.send_window) {
             connection.persist_at = kNoDeadline;
-            for (auto& sent : connection.flight) {
-                if (!sent.sacked && !sent.lost) {
-                    sent.lost = true;
-                    connection.lost_bytes += sent.seq_len();
+            connection.persist_probes = 0;
+            if (!connection.flight.empty()) {
+                for (auto& sent : connection.flight) {
+                    if (!sent.sacked && !sent.lost) {
+                        sent.lost = true;
+                        connection.lost_bytes += sent.seq_len();
+                    }
                 }
+                connection.rto_at = m_now + connection.rto;
             }
-            connection.rto_at = m_now + connection.rto;
             enqueue_tx_ready(connection);
         }
         return true;
@@ -693,7 +767,21 @@ bool TcpStack::acknowledge(Control& connection, const TcpSegment& segment) {
     }
     connection.send_unacknowledged = ack;
     connection.retries = 0;
+    connection.persist_probes = 0;
     connection.send_buffered -= acknowledged_bytes;
+    if ((was_persisting || !previous_window) && connection.send_window) {
+        connection.persist_at = kNoDeadline;
+        for (auto& sent : connection.flight) {
+            if (!sent.sacked && !sent.lost) {
+                sent.lost = true;
+                connection.lost_bytes += sent.seq_len();
+            }
+        }
+    }
+    if (acknowledged_bytes > 0 && connection.shutdown && can_send(connection.state) &&
+        connection.close_at != kNoDeadline) {
+        connection.close_at = m_now + m_config.fin_wait_ms;
+    }
     connection.rto = estimate_rto(connection);
     connection.rto_at = connection.flight.empty() ? kNoDeadline : m_now + connection.rto;
     connection.ack_progressed_in_burst = true;
@@ -741,6 +829,7 @@ void TcpStack::enter_time_wait(Control& connection) {
     }
     ++m_time_wait;
     connection.state = TcpState::kTimeWait;
+    connection.time_wait_at = m_now;
     connection.close_at = m_now + m_config.time_wait_ms;
     connection.rto_at = kNoDeadline;
     connection.pto_at = kNoDeadline;
@@ -812,9 +901,13 @@ std::expected<void, TcpErrorCode> TcpStack::consume(ConnectionId id, size_t leng
     const auto right_edge = connection->receive_next + window;
     const auto previous_edge = connection->last_ack_sent + connection->last_window_sent;
     const auto growth = std::bit_cast<int32_t>(right_edge - previous_edge);
+    const uint32_t logical_cap = connection->window_scaling
+                                     ? m_config.receive_capacity
+                                     : std::min(m_config.receive_capacity, 65535u);
+    const uint32_t sws_threshold =
+        std::min<uint32_t>(connection->send_mss, std::max<uint32_t>(1u, logical_cap / 2u));
     if (length && connection->state != TcpState::kTimeWait && growth > 0 && window &&
-        (!connection->last_window_sent || static_cast<uint32_t>(growth) >=
-            std::min<uint32_t>(connection->send_mss, m_config.receive_capacity / 2))) {
+        static_cast<uint32_t>(growth) >= sws_threshold) {
         schedule_ack(*connection);
     }
     refresh_timer(*connection);
@@ -830,6 +923,9 @@ std::expected<void, TcpErrorCode> TcpStack::shutdown_write(ConnectionId id) {
         return std::unexpected(TcpErrorCode::kInvalidState);
     }
     connection->shutdown = true;
+    if (!connection->send_window && connection->close_at == kNoDeadline) {
+        connection->close_at = m_now + m_config.fin_wait_ms;
+    }
     schedule_tx_work(*connection);
     refresh_timer(*connection);
     return {};
@@ -844,8 +940,9 @@ std::expected<void, TcpErrorCode> TcpStack::reset(ConnectionId id) {
         return std::unexpected(TcpErrorCode::kInvalidState);
     }
     if (connection->state != TcpState::kSynSent) {
-        m_stateless_tx.emplace_back(build_segment(*connection, connection->send_next, {.rst = true}, {}));
-        m_stateless_tx.back().connection = {};
+        auto rst = build_segment(*connection, connection->send_next, {.rst = true}, {});
+        rst.connection = {};
+        m_stateless_tx.emplace_back(std::move(rst));
     }
     remove(*connection, TcpErrorCode::kReset);
     return {};
@@ -862,18 +959,24 @@ void TcpStack::schedule_tx_work(Control& connection) noexcept {
             connection.persist = connection.rto;
             connection.persist_at = m_now + connection.persist;
         }
+        if (connection.shutdown && can_send(connection.state) && connection.close_at == kNoDeadline) {
+            connection.close_at = m_now + m_config.fin_wait_ms;
+        }
         connection.rto_at = kNoDeadline;
         connection.pto_at = kNoDeadline;
         return;
     }
     if (connection.persist_at != kNoDeadline) {
         connection.persist_at = kNoDeadline;
+        connection.persist_probes = 0;
         if (!connection.flight.empty() && connection.rto_at == kNoDeadline) {
             connection.rto_at = m_now + connection.rto;
         }
     }
     const uint32_t window = effective_send_window(connection);
-    if (connection.lost_bytes > 0 && compute_pipe(connection) < window) {
+    const bool snd_una_lost = !connection.flight.empty() && connection.flight.front().lost &&
+                              connection.send_window > 0;
+    if (connection.lost_bytes > 0 && (compute_pipe(connection) < window || snd_una_lost)) {
         enqueue_tx_ready(connection);
         return;
     }
@@ -889,7 +992,8 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
         return false;
     }
     const uint32_t mss = std::min<uint32_t>(connection.send_mss, m_config.mtu - (connection.timestamps ? 52 : 40));
-    const uint32_t max_seg = (m_config.max_tso_size > mss) ? std::min(m_config.max_tso_size, 65535u - 60u) : mss;
+    const uint32_t max_seg =
+        (m_config.max_tso_size > mss && mss >= 536u) ? std::min(m_config.max_tso_size, 65535u - 60u) : mss;
     const uint32_t unsent = connection.send_buffered - (connection.send_next - connection.send_unacknowledged);
     const uint32_t size = std::min({max_seg, max_bytes, unsent});
     if (size == 0) {
@@ -904,6 +1008,18 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
 
     if (connection.pending.front().size() >= size) {
         out_payload = connection.pending.front().slice(0, size);
+    } else if (size <= kSmallPacketCopyThreshold) {
+        std::array<std::byte, kSmallPacketCopyThreshold> combined{};
+        size_t offset = 0;
+        for (const auto& chunk : connection.pending) {
+            const size_t take = std::min<size_t>(size - offset, chunk.size());
+            std::memcpy(combined.data() + offset, chunk.bytes().data(), take);
+            offset += take;
+            if (offset == size) {
+                break;
+            }
+        }
+        out_payload = TcpPayload::copy(std::span<const std::byte>{combined.data(), size});
     } else {
         std::vector<std::byte> combined;
         combined.reserve(size);

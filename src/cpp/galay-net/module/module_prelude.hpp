@@ -12,6 +12,16 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
+#if __has_include(<algorithm>)
+#include <algorithm>
+#endif
 #if __has_include(<array>)
 #include <array>
 #endif
@@ -29,6 +39,9 @@
 #endif
 #if __has_include(<expected>)
 #include <expected>
+#endif
+#if __has_include(<immintrin.h>)
+#include <immintrin.h>
 #endif
 #if __has_include(<span>)
 #include <span>

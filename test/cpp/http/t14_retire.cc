@@ -160,8 +160,8 @@ int main() {
                   << g_successful_rounds.load(std::memory_order_acquire) << "\n";
         return 1;
     }
-    if (g_active_deliveries.load(std::memory_order_acquire) != 3) {
-        std::cerr << "[T44] expected 3 active stream deliveries, got "
+    if (g_active_deliveries.load(std::memory_order_acquire) != 4) {
+        std::cerr << "[T44] expected 4 active stream deliveries (1 upgrade + 3 post), got "
                   << g_active_deliveries.load(std::memory_order_acquire) << "\n";
         return 1;
     }

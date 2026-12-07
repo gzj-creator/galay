@@ -1,15 +1,16 @@
 #include "connection.h"
 #include "../base/mongo_config.h"
 
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/common/handle_option.h"
 
 #include <algorithm>
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
+#include <chrono>
+#include <climits>
 #include <cstring>
 #include <fcntl.h>
-#include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -95,15 +96,34 @@ Connection& Connection::operator=(Connection&& other) noexcept
 std::expected<void, MongoError>
 Connection::connect(const ConnectOptions& options)
 {
-    if (m_connected) {
+    if (m_socket_fd >= 0 || m_connected) {
         disconnect();
     }
 
-    m_socket_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    auto resolved = ::galay::kernel::resolve_host_sync(
+        options.host, options.port, ::galay::kernel::IPType::AUTO);
+    if (!resolved.has_value() || !resolved->valid()) {
+        return std::unexpected(MongoError(
+            MongoErrorType::kConnection,
+            "Failed to resolve host: " + options.host +
+                (resolved.has_value() ? std::string{} : " (" + resolved.error().message() + ")")));
+    }
+
+    const int family = resolved->sock_addr()->sa_family;
+    m_socket_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (m_socket_fd < 0) {
         return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to create socket: " + std::string(std::strerror(errno))));
     }
+
+#ifdef SO_NOSIGPIPE
+    {
+        int nosigpipe = 1;
+        // SO_NOSIGPIPE 仅用于 BSD/macOS 抑制 SIGPIPE；若不支持则由 send 侧处理。
+        [[maybe_unused]] const int rc =
+            ::setsockopt(m_socket_fd, SOL_SOCKET, SO_NOSIGPIPE, &nosigpipe, sizeof(nosigpipe));
+    }
+#endif
 
     int flags = ::fcntl(m_socket_fd, F_GETFL, 0);
     if (flags < 0) {
@@ -121,49 +141,62 @@ Connection::connect(const ConnectOptions& options)
                                           std::string(std::strerror(errno))));
     }
 
-    struct sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(options.port);
-
-    if (::inet_pton(AF_INET, options.host.c_str(), &addr.sin_addr) <= 0) {
-        struct addrinfo hints{};
-        struct addrinfo* result = nullptr;
-        hints.ai_family = AF_INET;
-        hints.ai_socktype = SOCK_STREAM;
-        int ret = ::getaddrinfo(options.host.c_str(), nullptr, &hints, &result);
-        if (ret != 0 || result == nullptr) {
-            ::close(m_socket_fd);
-            m_socket_fd = -1;
-            return std::unexpected(MongoError(MongoErrorType::kConnection,
-                                              "Failed to resolve host: " + options.host));
-        }
-        addr.sin_addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr)->sin_addr;
-        ::freeaddrinfo(result);
-    }
-
-    int ret = ::connect(m_socket_fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr));
+    int ret = ::connect(m_socket_fd, resolved->sock_addr(), *resolved->addr_len());
     if (ret < 0 && errno != EINPROGRESS) {
+        const int err = errno;
         ::close(m_socket_fd);
         m_socket_fd = -1;
         return std::unexpected(MongoError(MongoErrorType::kConnection,
-                                          "Connect failed: " + std::string(std::strerror(errno))));
+                                          "Connect failed: " + std::string(std::strerror(err))));
     }
 
     if (ret < 0) {
-        struct pollfd pfd{};
-        pfd.fd = m_socket_fd;
-        pfd.events = POLLOUT;
-
-        const int poll_ret = ::poll(&pfd, 1, static_cast<int>(options.timeout_ms));
-        if (poll_ret <= 0) {
+        const auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeout_ms);
+        int poll_ret = 0;
+        while (true) {
+            int wait_ms = 0;
+            if (options.timeout_ms > 0) {
+                const auto now = std::chrono::steady_clock::now();
+                if (now >= deadline) {
+                    poll_ret = 0;
+                    break;
+                }
+                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+                wait_ms = static_cast<int>(std::min<long long>(std::max<long long>(1, rem), INT_MAX));
+            }
+            struct pollfd pfd{};
+            pfd.fd = m_socket_fd;
+            pfd.events = POLLOUT;
+            poll_ret = ::poll(&pfd, 1, wait_ms);
+            if (poll_ret < 0 && errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (poll_ret == 0) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
             return std::unexpected(MongoError(MongoErrorType::kTimeout, "Connection timeout"));
         }
+        if (poll_ret < 0) {
+            const int err = errno;
+            ::close(m_socket_fd);
+            m_socket_fd = -1;
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
+                                              "Poll connect failed: " + std::string(std::strerror(err))));
+        }
 
         int error = 0;
         socklen_t error_len = sizeof(error);
-        ::getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &error, &error_len);
+        if (::getsockopt(m_socket_fd, SOL_SOCKET, SO_ERROR, &error, &error_len) != 0) {
+            const int err = errno;
+            ::close(m_socket_fd);
+            m_socket_fd = -1;
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
+                                              "getsockopt(SO_ERROR) failed: " +
+                                                  std::string(std::strerror(err))));
+        }
         if (error != 0) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
@@ -220,11 +253,16 @@ std::expected<void, MongoError> Connection::send(const std::string& data)
     }
 
     size_t sent_total = 0;
+#ifdef MSG_NOSIGNAL
+    constexpr int kSendFlags = MSG_NOSIGNAL;
+#else
+    constexpr int kSendFlags = 0;
+#endif
     while (sent_total < data.size()) {
         const ssize_t n = ::send(m_socket_fd,
                                  data.data() + sent_total,
                                  data.size() - sent_total,
-                                 0);
+                                 kSendFlags);
         if (n < 0) {
             if (errno == EINTR) {
                 continue;
@@ -291,35 +329,6 @@ std::expected<void, MongoError> Connection::ensure_data(size_t n)
         m_recv_ring.produce(static_cast<size_t>(received));
     }
 
-    return {};
-}
-
-std::expected<void, MongoError> Connection::recv_exact(char* buffer, size_t n)
-{
-    size_t received_total = 0;
-    while (received_total < n) {
-        const ssize_t received = ::recv(m_socket_fd,
-                                        buffer + received_total,
-                                        n - received_total,
-                                        0);
-        if (received < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            m_connected = false;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
-            }
-            return std::unexpected(MongoError(MongoErrorType::kRecv,
-                                              "Recv failed: " + std::string(std::strerror(errno))));
-        }
-        if (received == 0) {
-            m_connected = false;
-            return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
-                                              "Connection closed during recv"));
-        }
-        received_total += static_cast<size_t>(received);
-    }
     return {};
 }
 

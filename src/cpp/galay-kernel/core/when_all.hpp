@@ -630,11 +630,14 @@ public:
                 store_task_error(child_state, TaskResultError(TaskResultErrorCode::kScheduleFailed));
                 complete_task_state(child_state);
                 std::size_t expected = WhenAnySharedState<T>::kNoWinner;
-                (void)state->m_winner.compare_exchange_strong(
-                    expected,
-                    branch.index,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire);
+                if (state->m_winner.compare_exchange_strong(
+                        expected,
+                        branch.index,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    state->m_gate.store(WhenAnySharedState<T>::kGateWonBeforeSuspend,
+                                        std::memory_order_release);
+                }
                 state->release();
             }
         }

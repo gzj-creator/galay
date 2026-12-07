@@ -18,6 +18,7 @@
 #include "../../core/timeout.hpp"
 #include "../detail/asymmetric_memory_barrier.h"
 #include "../detail/channel_cpu_pause.h"
+#include "../detail/channel_waiter.h"
 #include "../detail/channel_waiter_state.h"
 #include "../../../galay-utils/common/defn.hpp"
 #include "../../../galay-utils/buffer/type_ring_buffer.hpp"
@@ -245,6 +246,47 @@ public:
     explicit BoundedSendAwaitable(BoundedChannel<T, Capacity>* channel, T&& value)
         : m_channel(channel), m_value(std::move(value)) {}
 
+    BoundedSendAwaitable(const BoundedSendAwaitable&) = delete;
+    BoundedSendAwaitable& operator=(const BoundedSendAwaitable&) = delete;
+
+    BoundedSendAwaitable(BoundedSendAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_value(std::move(other.m_value))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_waiterGeneration(std::exchange(other.m_waiterGeneration, 0))
+        , m_registrationSystemError(other.m_registrationSystemError)
+        , m_sent(other.m_sent)
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    BoundedSendAwaitable& operator=(BoundedSendAwaitable&& other) noexcept(
+        std::is_nothrow_move_assignable_v<T>)
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_value = std::move(other.m_value);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+            m_waiterGeneration = std::exchange(other.m_waiterGeneration, 0);
+            m_registrationSystemError = other.m_registrationSystemError;
+            m_sent = other.m_sent;
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~BoundedSendAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
+
     /**
      * @brief 尝试在不挂起协程的情况下完成发送。
      *
@@ -289,6 +331,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     BoundedChannel<T, Capacity>* m_channel;
     T m_value;
     TimeoutTimer::ptr m_timeoutTimer;
@@ -298,6 +342,7 @@ private:
     bool m_sent = false;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -317,6 +362,45 @@ public:
      */
     explicit BoundedRecvAwaitable(BoundedChannel<T, Capacity>* channel)
         : m_channel(channel) {}
+
+    BoundedRecvAwaitable(const BoundedRecvAwaitable&) = delete;
+    BoundedRecvAwaitable& operator=(const BoundedRecvAwaitable&) = delete;
+
+    BoundedRecvAwaitable(BoundedRecvAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_ready(std::move(other.m_ready))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_waiterGeneration(std::exchange(other.m_waiterGeneration, 0))
+        , m_registrationSystemError(other.m_registrationSystemError)
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    BoundedRecvAwaitable& operator=(BoundedRecvAwaitable&& other) noexcept(
+        std::is_nothrow_move_assignable_v<T>)
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_ready = std::move(other.m_ready);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+            m_waiterGeneration = std::exchange(other.m_waiterGeneration, 0);
+            m_registrationSystemError = other.m_registrationSystemError;
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~BoundedRecvAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 尝试在不挂起协程的情况下接收一条消息。
@@ -362,6 +446,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     BoundedChannel<T, Capacity>* m_channel;
     std::optional<T> m_ready;
     TimeoutTimer::ptr m_timeoutTimer;
@@ -370,6 +456,7 @@ private:
     uint32_t m_registrationSystemError = 0;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -393,6 +480,48 @@ public:
     BoundedRecvBatchAwaitable(BoundedChannel<T, Capacity>* channel, size_t count)
         : m_channel(channel), m_count(count)
     {}
+
+    BoundedRecvBatchAwaitable(const BoundedRecvBatchAwaitable&) = delete;
+    BoundedRecvBatchAwaitable& operator=(const BoundedRecvBatchAwaitable&) = delete;
+
+    BoundedRecvBatchAwaitable(BoundedRecvBatchAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_count(other.m_count)
+        , m_values(std::move(other.m_values))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_waiterGeneration(std::exchange(other.m_waiterGeneration, 0))
+        , m_registrationSystemError(other.m_registrationSystemError)
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_batchReady(other.m_batchReady)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    BoundedRecvBatchAwaitable& operator=(BoundedRecvBatchAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_count = other.m_count;
+            m_values = std::move(other.m_values);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+            m_waiterGeneration = std::exchange(other.m_waiterGeneration, 0);
+            m_registrationSystemError = other.m_registrationSystemError;
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_batchReady = other.m_batchReady;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~BoundedRecvBatchAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 尝试在不挂起协程的情况下取得一批消息。
@@ -438,6 +567,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     BoundedChannel<T, Capacity>* m_channel;
     size_t m_count;
     std::vector<T> m_values;
@@ -448,6 +579,7 @@ private:
     bool m_timedOut = false;
     bool m_registrationFailed = false;
     bool m_batchReady = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -466,9 +598,48 @@ public:
     BoundedRecvBatchToAwaitable(const BoundedRecvBatchToAwaitable&) = delete;
     BoundedRecvBatchToAwaitable& operator=(
         const BoundedRecvBatchToAwaitable&) = delete;
-    BoundedRecvBatchToAwaitable(BoundedRecvBatchToAwaitable&&) noexcept = default;
+    BoundedRecvBatchToAwaitable(BoundedRecvBatchToAwaitable&& other) noexcept
+        : m_waiterReady(std::move(other.m_waiterReady))
+        , m_output(other.m_output)
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_channel(std::exchange(other.m_channel, nullptr))
+        , m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_waiterGeneration(std::exchange(other.m_waiterGeneration, 0))
+        , m_readyCount(other.m_readyCount)
+        , m_registrationSystemError(other.m_registrationSystemError)
+        , m_ready(other.m_ready)
+        , m_timedOut(other.m_timedOut)
+        , m_registrationFailed(other.m_registrationFailed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
     BoundedRecvBatchToAwaitable& operator=(
-        BoundedRecvBatchToAwaitable&&) noexcept = default;
+        BoundedRecvBatchToAwaitable&& other) noexcept(
+        std::is_nothrow_move_assignable_v<T>)
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_waiterReady = std::move(other.m_waiterReady);
+            m_output = other.m_output;
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_waiter = std::exchange(other.m_waiter, nullptr);
+            m_waiterGeneration = std::exchange(other.m_waiterGeneration, 0);
+            m_readyCount = other.m_readyCount;
+            m_registrationSystemError = other.m_registrationSystemError;
+            m_ready = other.m_ready;
+            m_timedOut = other.m_timedOut;
+            m_registrationFailed = other.m_registrationFailed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~BoundedRecvBatchToAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
 
     /**
      * @brief 尝试立即填充 output。
@@ -515,6 +686,8 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     std::optional<T> m_waiterReady;
     std::span<T> m_output;
     TimeoutTimer::ptr m_timeoutTimer;
@@ -526,6 +699,7 @@ private:
     bool m_ready = false;
     bool m_timedOut = false;
     bool m_registrationFailed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -700,8 +874,13 @@ public:
      */
     std::optional<T> try_recv()
     {
-        PendingWakes pendingWakes;
         std::optional<T> value;
+        if (m_requeued.try_pop_to([&value](T&& item) noexcept {
+                value.emplace(std::move(item));
+            })) {
+            return value;
+        }
+        PendingWakes pendingWakes;
         if (ring_dequeue_to([&value](T&& item) {
                 value.emplace(std::move(item));
             })) {
@@ -764,6 +943,13 @@ public:
 
         PendingWakes pendingWakes;
         size_t received = 0;
+        while (received < output.size() &&
+               m_requeued.try_pop_to([&output, received](T&& value) noexcept {
+                   output[received] = std::move(value);
+               })) {
+            ++received;
+        }
+        size_t ringReceived = 0;
         while (received < output.size()) {
             const bool dequeued = ring_dequeue_to([&output, received](T&& value) noexcept {
                 output[received] = std::move(value);
@@ -772,8 +958,9 @@ public:
                 break;
             }
             ++received;
+            ++ringReceived;
         }
-        if (received != 0 &&
+        if (ringReceived != 0 &&
             m_sendWaiterPathUsed.load(std::memory_order_seq_cst)) {
             drain_one_send_waiter(pendingWakes);
         }
@@ -884,11 +1071,12 @@ public:
      */
     size_t size() const noexcept
     {
+        const size_t requeued = m_requeued.size();
         const size_t tail = m_tail.load(std::memory_order_relaxed);
         const size_t head = m_head.load(std::memory_order_relaxed);
         const size_t count = tail - head;
         const size_t ringCapacity = capacity();
-        return count < ringCapacity ? count : ringCapacity;
+        return requeued + (count < ringCapacity ? count : ringCapacity);
     }
 
     /**
@@ -1421,6 +1609,9 @@ private:
      */
     bool is_receive_closed() const noexcept
     {
+        if (!m_requeued.empty()) {
+            return false;
+        }
         if (!m_closed.load(std::memory_order_acquire)) {
             return false;
         }
@@ -1439,12 +1630,27 @@ private:
      */
     bool has_ready_slot() const noexcept
     {
+        if (!m_requeued.empty()) {
+            return true;
+        }
         if (!is_valid()) {
             return false;
         }
         const size_t position = m_head.load(std::memory_order_relaxed);
         return slot_at(position & ring_mask()).ready.load(std::memory_order_acquire) ==
             SlotState::kReady;
+    }
+
+    void requeue_unconsumed_value(T&& value) noexcept
+    {
+        if (!m_requeued.push(std::move(value))) {
+            return;
+        }
+        if (m_recvWaiterPathUsed.load(std::memory_order_seq_cst)) {
+            PendingWakes pendingWakes;
+            wake_one_consumer_if_any(pendingWakes);
+            pendingWakes.wake_all();
+        }
     }
 
     /**
@@ -1841,11 +2047,16 @@ retry_timeout_operation:
                 waiter->retryRequested.load(std::memory_order_seq_cst);
 
             const bool wakeOnly = waiter->recvValue == nullptr;
+            bool poppedRequeued = false;
             const bool ready = wakeOnly
                 ? has_ready_slot()
-                : ring_dequeue_to([&waiter](T&& value) {
-                      waiter->recvValue->emplace(std::move(value));
-                  });
+                : (m_requeued.try_pop_to([&waiter, &poppedRequeued](T&& value) noexcept {
+                       poppedRequeued = true;
+                       waiter->recvValue->emplace(std::move(value));
+                   }) ||
+                   ring_dequeue_to([&waiter](T&& value) {
+                       waiter->recvValue->emplace(std::move(value));
+                   }));
             if (ready) {
                 waiter->state.store(channel_detail::ChannelWaiterState::kFulfilled,
                                     std::memory_order_release);
@@ -1855,7 +2066,7 @@ retry_timeout_operation:
                     waiter->state.store(channel_detail::ChannelWaiterState::kFailed,
                                         std::memory_order_release);
                 }
-                if (!wakeOnly) {
+                if (!wakeOnly && !poppedRequeued) {
                     drain_one_send_waiter(pendingWakes);
                 }
                 remove_queued_waiter(m_recvWaiters, waiter);
@@ -2064,6 +2275,7 @@ retry_timeout_operation:
     bool m_useAsymmetricBarrier =
         kernel::detail::asymmetric_memory_barrier_support().has_value();
     RingError m_error = RingError::kNone;
+    channel_detail::ChannelRequeueList<T> m_requeued;
     alignas(::galay::utils::kCacheLineSize) Waiter m_recvWaiterSlot;
     alignas(::galay::utils::kCacheLineSize) Waiter m_sendWaiterSlot;
     WaiterQueue m_recvWaiters;
@@ -2193,6 +2405,7 @@ template <BoundedValue T, size_t Capacity>
 inline std::expected<void, IOError>
 BoundedSendAwaitable<T, Capacity>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_sent) {
         return {};
     }
@@ -2230,6 +2443,35 @@ BoundedSendAwaitable<T, Capacity>::await_resume() noexcept
         return std::unexpected(IOError(kClosed, 0));
     }
     return std::unexpected(IOError(kNotReady, 0));
+}
+
+template <BoundedValue T, size_t Capacity>
+inline void BoundedSendAwaitable<T, Capacity>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiter != nullptr) {
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
+            channel_detail::ChannelWaiterState expected =
+                channel_detail::ChannelWaiterState::kWaiting;
+            if (m_waiter->state.compare_exchange_strong(
+                    expected,
+                    channel_detail::ChannelWaiterState::kCancelled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire) ||
+                expected == channel_detail::ChannelWaiterState::kCancelled) {
+                m_channel->remove_queued_waiter(m_channel->m_sendWaiters, m_waiter);
+            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+            }
+            [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
+                m_channel->m_sendWaiters, *m_waiter, m_waiterGeneration);
+        }
+        m_waiter = nullptr;
+        m_waiterGeneration = 0;
+    }
 }
 
 template <BoundedValue T, size_t Capacity>
@@ -2319,6 +2561,7 @@ template <BoundedValue T, size_t Capacity>
 inline std::expected<T, IOError>
 BoundedRecvAwaitable<T, Capacity>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_registrationFailed) {
         return std::unexpected(IOError(kNotReady, 0));
     }
@@ -2362,6 +2605,39 @@ BoundedRecvAwaitable<T, Capacity>::await_resume() noexcept
         return std::move(*value);
     }
     return std::unexpected(IOError(kNotReady, 0));
+}
+
+template <BoundedValue T, size_t Capacity>
+inline void BoundedRecvAwaitable<T, Capacity>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiter != nullptr) {
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
+            channel_detail::ChannelWaiterState expected =
+                channel_detail::ChannelWaiterState::kWaiting;
+            if (m_waiter->state.compare_exchange_strong(
+                    expected,
+                    channel_detail::ChannelWaiterState::kCancelled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire) ||
+                expected == channel_detail::ChannelWaiterState::kCancelled) {
+                m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
+            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+            }
+            [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
+                m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
+        }
+        m_waiter = nullptr;
+        m_waiterGeneration = 0;
+    }
+    if (m_ready.has_value()) {
+        m_channel->requeue_unconsumed_value(std::move(*m_ready));
+        m_ready.reset();
+    }
 }
 
 template <BoundedValue T, size_t Capacity>
@@ -2464,6 +2740,7 @@ template <BoundedValue T, size_t Capacity>
 inline std::expected<size_t, IOError>
 BoundedRecvBatchToAwaitable<T, Capacity>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_ready) {
         return m_readyCount;
     }
@@ -2514,6 +2791,46 @@ BoundedRecvBatchToAwaitable<T, Capacity>::await_resume() noexcept
         return m_readyCount;
     }
     return std::unexpected(IOError(kNotReady, 0));
+}
+
+template <BoundedValue T, size_t Capacity>
+inline void BoundedRecvBatchToAwaitable<T, Capacity>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiter != nullptr) {
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
+            channel_detail::ChannelWaiterState expected =
+                channel_detail::ChannelWaiterState::kWaiting;
+            if (m_waiter->state.compare_exchange_strong(
+                    expected,
+                    channel_detail::ChannelWaiterState::kCancelled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire) ||
+                expected == channel_detail::ChannelWaiterState::kCancelled) {
+                m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
+            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+            }
+            [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
+                m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
+        }
+        m_waiter = nullptr;
+        m_waiterGeneration = 0;
+    }
+    if (m_waiterReady.has_value()) {
+        m_channel->requeue_unconsumed_value(std::move(*m_waiterReady));
+        m_waiterReady.reset();
+    }
+    if (m_ready && m_readyCount > 0 && m_readyCount <= m_output.size()) {
+        for (size_t i = 0; i < m_readyCount; ++i) {
+            m_channel->requeue_unconsumed_value(std::move(m_output[i]));
+        }
+        m_readyCount = 0;
+        m_ready = false;
+    }
 }
 
 template <BoundedValue T, size_t Capacity>
@@ -2630,6 +2947,7 @@ template <BoundedValue T, size_t Capacity>
 inline std::expected<std::vector<T>, IOError>
 BoundedRecvBatchAwaitable<T, Capacity>::await_resume()
 {
+    m_resumed = true;
     if (m_batchReady) {
         return std::move(m_values);
     }
@@ -2670,6 +2988,42 @@ BoundedRecvBatchAwaitable<T, Capacity>::await_resume()
         return std::move(m_values);
     }
     return std::unexpected(IOError(kNotReady, 0));
+}
+
+template <BoundedValue T, size_t Capacity>
+inline void BoundedRecvBatchAwaitable<T, Capacity>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_waiter != nullptr) {
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
+            channel_detail::ChannelWaiterState expected =
+                channel_detail::ChannelWaiterState::kWaiting;
+            if (m_waiter->state.compare_exchange_strong(
+                    expected,
+                    channel_detail::ChannelWaiterState::kCancelled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire) ||
+                expected == channel_detail::ChannelWaiterState::kCancelled) {
+                m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
+            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+            }
+            [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
+                m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
+        }
+        m_waiter = nullptr;
+        m_waiterGeneration = 0;
+    }
+    if (!m_values.empty()) {
+        for (auto& item : m_values) {
+            m_channel->requeue_unconsumed_value(std::move(item));
+        }
+        m_values.clear();
+        m_batchReady = false;
+    }
 }
 
 template <BoundedValue T, size_t Capacity>

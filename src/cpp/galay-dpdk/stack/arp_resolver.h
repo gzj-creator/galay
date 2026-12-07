@@ -77,8 +77,14 @@ public:
 
     /// @brief 按子网掩码与默认网关解析目的 IP 的二层下一跳地址。
     net::Ipv4Address resolve_next_hop(net::Ipv4Address destination) const noexcept;
+    /// @brief 判断某 IPv4 地址是否为合法的同子网邻居或已配置默认网关（拒绝 127.0.0.0/8、本机地址与跨网段非网关地址）。
+    bool is_valid_neighbor(net::Ipv4Address ip) const noexcept;
+    /// @brief 判断某邻居当前是否处于活跃缓存或正在等待本队列 ARP 请求应答（拒绝未请求的伪造新邻居 ARP Reply）。
+    bool is_solicited_or_known(net::Ipv4Address ip, uint64_t now) noexcept;
     /// @brief 更新本队列邻居表并尽力向其他队列广播；返回是否学习成功。
     bool learn(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
+    /// @brief 仅当邻居已在本队列表内有效时原地更新 MAC 与可达时间并广播（RFC 826 Merge_flag，支持 VRRP 免费 ARP 秒级切换）。
+    bool update_existing(QueueContext& context, net::Ipv4Address ip, net::MacAddress mac);
     /// @brief 上层双向确认（例如收到合法 TCP ACK）后刷新对应下一跳邻居的可达时间戳。
     void confirm_reachable(net::Ipv4Address destination, uint64_t now) noexcept;
     /// @brief 以 TSC 周期为时间戳查找本队列中的有效邻居；不发出请求。

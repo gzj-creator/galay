@@ -3,8 +3,8 @@
  * @brief 锁定 stdio/http 注册路径按 move 接收 handler，避免注册阶段复制 callable。
  */
 
-#include <galay/cpp/galay-mcp/v1/server/http_server.h>
-#include <galay/cpp/galay-mcp/v1/server/stdio_server.h>
+#include <galay/cpp/galay-mcp/v2/server/http_server.h>
+#include <galay/cpp/galay-mcp/v2/server/stdio_server.h>
 
 #include <atomic>
 #include <expected>
@@ -145,15 +145,15 @@ bool stdio_registration_moves_handlers()
     auto resourceStats = std::make_shared<CopyStats>();
     auto promptStats = std::make_shared<CopyStats>();
 
-    galay::mcp::McpStdioServer server;
-    auto tool = make_counting_function<galay::mcp::McpStdioServer::ToolHandler, StdioToolHandler>(toolStats);
+    galay::mcp::v2::McpStdioServer server;
+    auto tool = make_counting_function<galay::mcp::v2::McpStdioServer::ToolHandler, StdioToolHandler>(toolStats);
     auto resource =
-        make_counting_function<galay::mcp::McpStdioServer::ResourceReader, StdioResourceReader>(resourceStats);
+        make_counting_function<galay::mcp::v2::McpStdioServer::ResourceReader, StdioResourceReader>(resourceStats);
     auto prompt =
-        make_counting_function<galay::mcp::McpStdioServer::PromptGetter, StdioPromptGetter>(promptStats);
+        make_counting_function<galay::mcp::v2::McpStdioServer::PromptGetter, StdioPromptGetter>(promptStats);
 
-    std::vector<galay::mcp::PromptArgument> arguments;
-    arguments.push_back(galay::mcp::PromptArgument{.name = "topic", .description = "Topic", .required = true});
+    std::vector<galay::mcp::v2::PromptArgument> arguments;
+    arguments.push_back(galay::mcp::v2::PromptArgument{.name = "topic", .description = "Topic", .required = true});
 
     server.add_tool(std::string("echo"), std::string("Echo"), std::string("{}"), std::move(tool));
     server.add_resource(std::string("mem://one"),
@@ -177,13 +177,13 @@ bool http_registration_moves_handlers()
     auto resourceStats = std::make_shared<CopyStats>();
     auto promptStats = std::make_shared<CopyStats>();
 
-    galay::mcp::McpHttpServer server("127.0.0.1", 0, 1, 1);
-    auto tool = make_counting_function<galay::mcp::McpHttpServer::ToolHandler, HttpToolHandler>(toolStats);
-    auto resource = make_counting_function<galay::mcp::McpHttpServer::ResourceReader, HttpResourceReader>(resourceStats);
-    auto prompt = make_counting_function<galay::mcp::McpHttpServer::PromptGetter, HttpPromptGetter>(promptStats);
+    galay::mcp::v2::McpHttpServer server("127.0.0.1", 0, 1, 1);
+    auto tool = make_counting_function<galay::mcp::v2::McpHttpServer::ToolHandler, HttpToolHandler>(toolStats);
+    auto resource = make_counting_function<galay::mcp::v2::McpHttpServer::ResourceReader, HttpResourceReader>(resourceStats);
+    auto prompt = make_counting_function<galay::mcp::v2::McpHttpServer::PromptGetter, HttpPromptGetter>(promptStats);
 
-    std::vector<galay::mcp::PromptArgument> arguments;
-    arguments.push_back(galay::mcp::PromptArgument{.name = "topic", .description = "Topic", .required = true});
+    std::vector<galay::mcp::v2::PromptArgument> arguments;
+    arguments.push_back(galay::mcp::v2::PromptArgument{.name = "topic", .description = "Topic", .required = true});
 
     server.add_tool(std::string("echo"), std::string("Echo"), std::string("{}"), std::move(tool));
     server.add_resource(std::string("mem://one"),

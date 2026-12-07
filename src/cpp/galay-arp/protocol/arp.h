@@ -52,6 +52,8 @@ public:
 
     /// @brief 记录或刷新有效映射；满表时优先淘汰最久未访问（LRU）表项。
     bool learn(net::Ipv4Address address, net::MacAddress mac, uint64_t now) noexcept;
+    /// @brief 仅在目标 IP 已存在且未过期时原地更新其 MAC 与时间戳（RFC 826 Merge_flag，防免费 ARP 污染新表项）。
+    bool update_existing(net::Ipv4Address address, net::MacAddress mac, uint64_t now) noexcept;
     /// @brief 查找有效 MAC；无表项或已过期时返回空，并移除过期项。
     std::optional<net::MacAddress> lookup(net::Ipv4Address address, uint64_t now) noexcept;
     /// @brief 查找有效 MAC 并返回预刷新建议与当前 epoch（接近 75% 生存期时建议单播续期）。

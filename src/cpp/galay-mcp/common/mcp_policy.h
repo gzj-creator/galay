@@ -32,6 +32,7 @@ struct McpTransportLimits {
     std::size_t max_response_bytes = 32U * 1024U * 1024U; ///< 单个响应最大字节数
     std::size_t max_in_flight_requests = 1024; ///< 服务端同时处理的最大请求数
     std::size_t max_keep_alive_requests = 1000; ///< 单个HTTP keep-alive连接最大请求数
+    std::size_t max_subscriptions = 1024; ///< 服务端同时维持的最大SSE订阅数，0表示不限制
 };
 
 /**

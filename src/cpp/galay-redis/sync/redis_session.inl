@@ -2,9 +2,24 @@
 #define GALAY_REDIS_SYNC_SESSION_INL
 
 #include "redis_session.h"
+#include <charconv>
 
 namespace galay::redis
 {
+
+namespace detail
+{
+template<typename ScoreT>
+inline std::string format_score_arg(ScoreT score)
+{
+    char buf[64];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), score);
+    if (ec != std::errc{}) {
+        return "0";
+    }
+    return std::string(buf, static_cast<size_t>(ptr - buf));
+}
+} // namespace detail
 
 template <KVPair... KV>
 inline std::expected<RedisValue, RedisError> RedisSession::mset(KV... pairs)
@@ -129,7 +144,7 @@ inline std::expected<RedisValue, RedisError> RedisSession::zadd(const std::strin
     std::vector<std::string> cmd_parts;
     cmd_parts.push_back("ZADD");
     cmd_parts.push_back(key);
-    ((cmd_parts.push_back(std::to_string(std::get<0>(values))), cmd_parts.push_back(std::get<1>(values))), ...);
+    ((cmd_parts.push_back(detail::format_score_arg(std::get<0>(values))), cmd_parts.push_back(std::get<1>(values))), ...);
     auto reply = redis_command(m_encoder.encode_command(cmd_parts));
     return reply;
 }

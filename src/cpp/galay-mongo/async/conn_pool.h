@@ -4,26 +4,282 @@
  * @author galay-mongo
  * @version 1.0.0
  *
- * @details 基于 AsyncSemaphore 与无锁 ConcurrentQueue 实现：
+ * @details 基于无锁许可控制器（AsyncWaiter + ConcurrentQueue）实现：
  * - 零阻塞锁、零异常；
- * - 租约 RAII 自动归还健康连接或淘汰断连连接，确保信号量许可与连接槽位零泄漏。
+ * - 支持 wait_queue_timeout 排队超时与 max_idle_time 空闲连接淘汰；
+ * - 跨调度器关闭自动投递回 m_scheduler，确保信号量许可与连接槽位零泄漏。
  */
 
 #ifndef GALAY_MONGO_ASYNC_CONN_POOL_H
 #define GALAY_MONGO_ASYNC_CONN_POOL_H
 
 #include "client.h"
-#include "../../galay-kernel/async/async_semaphore.h"
+#include "../../galay-kernel/async/async_waiter.h"
 
 #include <atomic>
+#include <chrono>
 #include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <cstddef>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace galay::mongo
 {
+
+namespace detail
+{
+
+enum class PoolPermitOutcome : uint8_t
+{
+    kGranted,
+    kClosed,
+};
+
+struct PoolPermitWaiterSlot
+{
+    static constexpr uint8_t kPending = 0;
+    static constexpr uint8_t kGranted = 1;
+    static constexpr uint8_t kCancelled = 2;
+    static constexpr uint8_t kClosed = 3;
+
+    galay::kernel::AsyncWaiter<PoolPermitOutcome> waiter;
+    std::atomic<uint8_t> claim_state{kPending};
+};
+
+class PoolPermitController
+{
+public:
+    explicit PoolPermitController(size_t initial_permits) noexcept
+        : m_available(initial_permits == 0 ? 1 : initial_permits)
+    {
+    }
+
+    PoolPermitController(const PoolPermitController&) = delete;
+    PoolPermitController& operator=(const PoolPermitController&) = delete;
+
+    [[nodiscard]] bool is_closed() const noexcept
+    {
+        return m_closed.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] size_t available_permits() const noexcept
+    {
+        if (m_closed.load(std::memory_order_acquire)) {
+            return 0;
+        }
+        return m_available.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool try_acquire() noexcept
+    {
+        if (m_closed.load(std::memory_order_acquire)) {
+            return false;
+        }
+        size_t cur = m_available.load(std::memory_order_acquire);
+        while (cur > 0) {
+            if (m_available.compare_exchange_weak(
+                    cur,
+                    cur - 1,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                if (m_closed.load(std::memory_order_acquire)) {
+                    m_available.fetch_add(1, std::memory_order_acq_rel);
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void enqueue_waiter(const std::shared_ptr<PoolPermitWaiterSlot>& slot)
+    {
+        m_waiters.enqueue(slot);
+        if (m_closed.load(std::memory_order_seq_cst)) {
+            drain_waiters_on_close();
+            return;
+        }
+        pump_available_to_waiters();
+    }
+
+    void release_permit() noexcept
+    {
+        if (m_closed.load(std::memory_order_acquire)) {
+            drain_waiters_on_close();
+            return;
+        }
+
+        std::shared_ptr<PoolPermitWaiterSlot> slot;
+        while (m_waiters.try_dequeue(slot)) {
+            if (!slot) {
+                continue;
+            }
+            uint8_t expected = PoolPermitWaiterSlot::kPending;
+            if (slot->claim_state.compare_exchange_strong(
+                    expected,
+                    PoolPermitWaiterSlot::kGranted,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                if (m_closed.load(std::memory_order_seq_cst)) {
+                    slot->claim_state.store(PoolPermitWaiterSlot::kClosed, std::memory_order_release);
+                    (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+                    drain_waiters_on_close();
+                    return;
+                }
+                (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
+                return;
+            }
+        }
+
+        m_available.fetch_add(1, std::memory_order_seq_cst);
+        if (m_closed.load(std::memory_order_seq_cst)) {
+            drain_waiters_on_close();
+            return;
+        }
+        pump_available_to_waiters();
+    }
+
+    void close() noexcept
+    {
+        m_closed.store(true, std::memory_order_seq_cst);
+        drain_waiters_on_close();
+    }
+
+private:
+    void pump_available_to_waiters() noexcept
+    {
+        while (!m_closed.load(std::memory_order_acquire) &&
+               m_waiters.size_approx() > 0 &&
+               try_acquire()) {
+            bool handed_off = false;
+            std::shared_ptr<PoolPermitWaiterSlot> slot;
+            while (m_waiters.try_dequeue(slot)) {
+                if (!slot) {
+                    continue;
+                }
+                uint8_t expected = PoolPermitWaiterSlot::kPending;
+                if (slot->claim_state.compare_exchange_strong(
+                        expected,
+                        PoolPermitWaiterSlot::kGranted,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    if (m_closed.load(std::memory_order_seq_cst)) {
+                        slot->claim_state.store(
+                            PoolPermitWaiterSlot::kClosed, std::memory_order_release);
+                        (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+                        handed_off = true;
+                        break;
+                    }
+                    (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
+                    handed_off = true;
+                    break;
+                }
+            }
+            if (!handed_off) {
+                m_available.fetch_add(1, std::memory_order_seq_cst);
+                break;
+            }
+        }
+    }
+
+    void drain_waiters_on_close() noexcept
+    {
+        std::shared_ptr<PoolPermitWaiterSlot> slot;
+        while (m_waiters.try_dequeue(slot)) {
+            if (!slot) {
+                continue;
+            }
+            uint8_t expected = PoolPermitWaiterSlot::kPending;
+            if (slot->claim_state.compare_exchange_strong(
+                    expected,
+                    PoolPermitWaiterSlot::kClosed,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+            }
+        }
+    }
+
+    std::atomic<size_t> m_available{1};
+    std::atomic<bool> m_closed{false};
+    moodycamel::ConcurrentQueue<std::shared_ptr<PoolPermitWaiterSlot>> m_waiters;
+};
+
+class MongoPoolPermitGuard
+{
+public:
+    MongoPoolPermitGuard() noexcept = default;
+    explicit MongoPoolPermitGuard(std::shared_ptr<PoolPermitController> controller) noexcept
+        : m_controller(std::move(controller))
+    {
+    }
+
+    MongoPoolPermitGuard(const MongoPoolPermitGuard&) = delete;
+    MongoPoolPermitGuard& operator=(const MongoPoolPermitGuard&) = delete;
+
+    MongoPoolPermitGuard(MongoPoolPermitGuard&& other) noexcept
+        : m_controller(std::move(other.m_controller))
+    {
+    }
+
+    MongoPoolPermitGuard& operator=(MongoPoolPermitGuard&& other) noexcept
+    {
+        if (this != &other) {
+            release();
+            m_controller = std::move(other.m_controller);
+        }
+        return *this;
+    }
+
+    ~MongoPoolPermitGuard() noexcept
+    {
+        release();
+    }
+
+    void release() noexcept
+    {
+        if (m_controller != nullptr) {
+            auto controller = std::move(m_controller);
+            controller->release_permit();
+        }
+    }
+
+    [[nodiscard]] bool owns_permit() const noexcept { return m_controller != nullptr; }
+    explicit operator bool() const noexcept { return owns_permit(); }
+
+private:
+    std::shared_ptr<PoolPermitController> m_controller;
+};
+
+struct WaiterSlotClaimCleanup
+{
+    std::shared_ptr<PoolPermitController> controller;
+    std::shared_ptr<PoolPermitWaiterSlot> slot;
+    bool transferred = false;
+
+    ~WaiterSlotClaimCleanup() noexcept
+    {
+        if (transferred || slot == nullptr) {
+            return;
+        }
+        uint8_t expected = PoolPermitWaiterSlot::kPending;
+        if (slot->claim_state.compare_exchange_strong(
+                expected,
+                PoolPermitWaiterSlot::kCancelled,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return;
+        }
+        if (expected == PoolPermitWaiterSlot::kGranted && controller != nullptr) {
+            controller->release_permit();
+        }
+    }
+};
+
+} // namespace detail
 
 struct MongoConnectionPoolConfig
 {
@@ -40,7 +296,7 @@ public:
     MongoConnectionLease() noexcept = default;
     MongoConnectionLease(MongoConnectionPool* pool,
                          std::shared_ptr<AsyncMongoClient> client,
-                         galay::kernel::AsyncSemaphoreGuard permit) noexcept
+                         detail::MongoPoolPermitGuard permit) noexcept
         : m_pool(pool)
         , m_client(std::move(client))
         , m_permit(std::move(permit))
@@ -89,7 +345,7 @@ public:
 private:
     MongoConnectionPool* m_pool = nullptr;
     std::shared_ptr<AsyncMongoClient> m_client;
-    galay::kernel::AsyncSemaphoreGuard m_permit;
+    detail::MongoPoolPermitGuard m_permit;
     bool m_broken = false;
 };
 
@@ -99,7 +355,8 @@ public:
     MongoConnectionPool(IOScheduler* scheduler, MongoConnectionPoolConfig config)
         : m_scheduler(scheduler)
         , m_config(std::move(config))
-        , m_semaphore(m_config.max_connections == 0 ? 1 : m_config.max_connections)
+        , m_permits(std::make_shared<detail::PoolPermitController>(
+              resolve_max_connections(m_config)))
     {
     }
 
@@ -117,15 +374,76 @@ public:
                                                  "MongoConnectionPool requires a valid IOScheduler"));
         }
 
-        auto permit = co_await m_semaphore.acquire_guard();
+        detail::MongoPoolPermitGuard permit;
+        if (m_permits->try_acquire()) {
+            permit = detail::MongoPoolPermitGuard(m_permits);
+        } else {
+            const auto wait_timeout = m_config.mongo.pool.wait_queue_timeout;
+            if (wait_timeout == std::chrono::milliseconds(0)) {
+                co_return std::unexpected(MongoError(
+                    MongoErrorType::kTimeout,
+                    "Timed out waiting for MongoDB connection from pool"));
+            }
+
+            auto slot = std::make_shared<detail::PoolPermitWaiterSlot>();
+            detail::WaiterSlotClaimCleanup slot_cleanup{m_permits, slot, false};
+            m_permits->enqueue_waiter(slot);
+
+            std::expected<detail::PoolPermitOutcome, IOError> wait_res =
+                (wait_timeout > std::chrono::milliseconds(0))
+                    ? co_await slot->waiter.wait().timeout(wait_timeout)
+                    : co_await slot->waiter.wait();
+
+            uint8_t expected = detail::PoolPermitWaiterSlot::kPending;
+            if (slot->claim_state.compare_exchange_strong(
+                    expected,
+                    detail::PoolPermitWaiterSlot::kCancelled,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                slot_cleanup.transferred = true;
+                if (m_closed.load(std::memory_order_acquire)) {
+                    co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                         "MongoConnectionPool is closed"));
+                }
+                co_return std::unexpected(MongoError(
+                    MongoErrorType::kTimeout,
+                    "Timed out waiting for MongoDB connection from pool"));
+            }
+
+            if (expected == detail::PoolPermitWaiterSlot::kClosed) {
+                slot_cleanup.transferred = true;
+                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                     "MongoConnectionPool is closed"));
+            }
+
+            slot_cleanup.transferred = true;
+            detail::MongoPoolPermitGuard claimed_permit(m_permits);
+            if (m_closed.load(std::memory_order_acquire)) {
+                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                     "MongoConnectionPool is closed"));
+            }
+            if (!wait_res.has_value()) {
+                co_return std::unexpected(MongoError(
+                    MongoErrorType::kTimeout,
+                    "Timed out waiting for MongoDB connection from pool"));
+            }
+            if (*wait_res == detail::PoolPermitOutcome::kClosed) {
+                co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
+                                                     "MongoConnectionPool is closed"));
+            }
+            permit = std::move(claimed_permit);
+        }
+
         if (!permit || m_closed.load(std::memory_order_acquire)) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                                  "MongoConnectionPool is closed"));
         }
 
-        std::shared_ptr<AsyncMongoClient> client;
-        while (m_idle.try_dequeue(client)) {
+        const auto now = std::chrono::steady_clock::now();
+        IdleEntry entry;
+        while (m_idle.try_dequeue(entry)) {
             m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            auto client = std::move(entry.client);
             if (m_closed.load(std::memory_order_acquire)) {
                 if (client && !client->is_closed()) {
                     auto close_res = co_await client->close();
@@ -136,10 +454,17 @@ public:
                 co_return std::unexpected(MongoError(MongoErrorType::kConnectionClosed,
                                                      "MongoConnectionPool is closed"));
             }
-            if (client && !client->is_closed()) {
-                co_return MongoConnectionLease(this, std::move(client), std::move(permit));
+            if (!client || client->is_closed()) {
+                continue;
             }
-            client.reset();
+            if (is_idle_expired(entry.idle_since, now)) {
+                auto close_res = co_await client->close();
+                if (!close_res) {
+                    MONGO_LOG_DEBUG("[pool]", "close expired idle client failed");
+                }
+                continue;
+            }
+            co_return MongoConnectionLease(this, std::move(client), std::move(permit));
         }
 
         auto fresh = std::make_shared<AsyncMongoClient>(m_scheduler, m_config.async_config);
@@ -167,49 +492,91 @@ public:
         if (!client) {
             return;
         }
-        if (broken || client->is_closed() || m_closed.load(std::memory_order_acquire)) {
-            if (!client->is_closed()) {
-                close_client_sync(*client);
-            }
+        if (broken ||
+            client->is_closed() ||
+            m_closed.load(std::memory_order_acquire) ||
+            m_config.mongo.pool.max_idle_time == std::chrono::milliseconds(0)) {
+            retire_client_safely(std::move(client));
             return;
         }
 
+        const auto now = std::chrono::steady_clock::now();
         m_idle_count.fetch_add(1, std::memory_order_acq_rel);
-        if (!m_idle.enqueue(client)) {
+        if (!m_idle.enqueue(IdleEntry{client, now})) {
             m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-            if (!client->is_closed()) {
-                close_client_sync(*client);
-            }
+            retire_client_safely(std::move(client));
             return;
         }
         client.reset();
 
         if (m_closed.load(std::memory_order_seq_cst)) {
-            std::shared_ptr<AsyncMongoClient> drained;
+            IdleEntry drained;
             while (m_idle.try_dequeue(drained)) {
                 m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-                if (drained && !drained->is_closed()) {
-                    close_client_sync(*drained);
+                if (drained.client) {
+                    retire_client_safely(std::move(drained.client));
                 }
-                drained.reset();
             }
         }
+    }
+
+    Task<size_t> evict_expired_idle()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<IdleEntry> kept;
+        std::vector<std::shared_ptr<AsyncMongoClient>> expired;
+
+        IdleEntry entry;
+        while (m_idle.try_dequeue(entry)) {
+            m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            if (!entry.client || entry.client->is_closed()) {
+                continue;
+            }
+            if (m_closed.load(std::memory_order_acquire) ||
+                is_idle_expired(entry.idle_since, now)) {
+                expired.push_back(std::move(entry.client));
+            } else {
+                kept.push_back(std::move(entry));
+            }
+        }
+
+        for (auto& live : kept) {
+            if (m_closed.load(std::memory_order_acquire)) {
+                expired.push_back(std::move(live.client));
+                continue;
+            }
+            m_idle_count.fetch_add(1, std::memory_order_acq_rel);
+            if (!m_idle.enqueue(std::move(live))) {
+                m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        }
+
+        size_t evicted_count = 0;
+        for (auto& dead : expired) {
+            if (dead && !dead->is_closed()) {
+                auto close_res = co_await dead->close();
+                if (!close_res) {
+                    MONGO_LOG_DEBUG("[pool]", "close evicted idle client failed");
+                }
+            }
+            ++evicted_count;
+        }
+        co_return evicted_count;
     }
 
     Task<void> close()
     {
         m_closed.store(true, std::memory_order_seq_cst);
-        m_semaphore.close();
-        std::shared_ptr<AsyncMongoClient> client;
-        while (m_idle.try_dequeue(client)) {
+        m_permits->close();
+        IdleEntry entry;
+        while (m_idle.try_dequeue(entry)) {
             m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
-            if (client && !client->is_closed()) {
-                auto close_res = co_await client->close();
+            if (entry.client && !entry.client->is_closed()) {
+                auto close_res = co_await entry.client->close();
                 if (!close_res) {
                     MONGO_LOG_DEBUG("[pool]", "close idle client failed");
                 }
             }
-            client.reset();
         }
         co_return;
     }
@@ -221,26 +588,49 @@ public:
 
     [[nodiscard]] size_t available_permits() const noexcept
     {
-        return m_semaphore.available_permits();
+        return m_permits->available_permits();
     }
 
 private:
-    static void close_client_sync(AsyncMongoClient& client) noexcept
+    struct IdleEntry
     {
-        if (const int fd = client.socket().handle().fd; fd >= 0) {
-            if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
-                MONGO_LOG_DEBUG("[pool]", "shutdown client socket failed");
-            }
+        std::shared_ptr<AsyncMongoClient> client;
+        std::chrono::steady_clock::time_point idle_since{};
+    };
+
+    static size_t resolve_max_connections(const MongoConnectionPoolConfig& config) noexcept
+    {
+        if (config.max_connections != 16) {
+            return config.max_connections == 0 ? 1 : config.max_connections;
         }
-        auto close_op = client.close();
-        if (close_op.m_controller == nullptr) {
-            return;
+        if (config.mongo.pool.max_size > 1) {
+            return config.mongo.pool.max_size;
+        }
+        return config.max_connections == 0 ? 1 : config.max_connections;
+    }
+
+    [[nodiscard]] bool is_idle_expired(
+        std::chrono::steady_clock::time_point idle_since,
+        std::chrono::steady_clock::time_point now) const noexcept
+    {
+        const auto max_idle = m_config.mongo.pool.max_idle_time;
+        if (max_idle < std::chrono::milliseconds(0)) {
+            return false;
+        }
+        return (now - idle_since) >= max_idle;
+    }
+
+    static void retire_client_safely(std::shared_ptr<AsyncMongoClient> client) noexcept
+    {
+        if (client && !client->is_closed()) {
+            client->close_detached();
         }
     }
+
     IOScheduler* m_scheduler = nullptr;
     MongoConnectionPoolConfig m_config;
-    galay::kernel::AsyncSemaphore m_semaphore;
-    moodycamel::ConcurrentQueue<std::shared_ptr<AsyncMongoClient>> m_idle;
+    std::shared_ptr<detail::PoolPermitController> m_permits;
+    moodycamel::ConcurrentQueue<IdleEntry> m_idle;
     std::atomic<size_t> m_idle_count{0};
     std::atomic<bool> m_closed{false};
 };

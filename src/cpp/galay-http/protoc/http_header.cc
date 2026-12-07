@@ -267,6 +267,81 @@ namespace galay::http
         return HttpVersion::HttpVersion_Unknown;
     }
 
+    bool is_hex_digit_ascii(char ch) noexcept
+    {
+        return (ch >= '0' && ch <= '9') ||
+               (ch >= 'A' && ch <= 'F') ||
+               (ch >= 'a' && ch <= 'f');
+    }
+
+    void append_percent_hex_byte(std::string& out, unsigned char byte)
+    {
+        static constexpr char kHex[] = "0123456789ABCDEF";
+        out.push_back('%');
+        out.push_back(kHex[(byte >> 4) & 0x0F]);
+        out.push_back(kHex[byte & 0x0F]);
+    }
+
+    void append_encoded_query_component(std::string& out, std::string_view value)
+    {
+        for (const char raw_ch : value) {
+            const auto ch = static_cast<unsigned char>(raw_ch);
+            if (ch <= 0x20 || ch >= 0x7F ||
+                raw_ch == '%' || raw_ch == '&' || raw_ch == '=' ||
+                raw_ch == '+' || raw_ch == '?' || raw_ch == '#') {
+                append_percent_hex_byte(out, ch);
+            } else {
+                out.push_back(raw_ch);
+            }
+        }
+    }
+
+    void append_encoded_path_with_args(std::string& out, std::string_view path)
+    {
+        for (const char raw_ch : path) {
+            const auto ch = static_cast<unsigned char>(raw_ch);
+            if (ch <= 0x20 || ch >= 0x7F ||
+                raw_ch == '%' || raw_ch == '?' || raw_ch == '#') {
+                append_percent_hex_byte(out, ch);
+            } else {
+                out.push_back(raw_ch);
+            }
+        }
+    }
+
+    void append_sanitized_client_target(std::string& out, std::string_view target)
+    {
+        for (size_t i = 0; i < target.size(); ++i) {
+            const char raw_ch = target[i];
+            const auto ch = static_cast<unsigned char>(raw_ch);
+            if (raw_ch == '%') {
+                if (i + 2 < target.size() &&
+                    is_hex_digit_ascii(target[i + 1]) &&
+                    is_hex_digit_ascii(target[i + 2])) {
+                    out.append(target.data() + i, 3);
+                    i += 2;
+                    continue;
+                }
+                if (i + 5 < target.size() && target[i + 1] == 'u' &&
+                    is_hex_digit_ascii(target[i + 2]) &&
+                    is_hex_digit_ascii(target[i + 3]) &&
+                    is_hex_digit_ascii(target[i + 4]) &&
+                    is_hex_digit_ascii(target[i + 5])) {
+                    out.append(target.data() + i, 6);
+                    i += 5;
+                    continue;
+                }
+                append_percent_hex_byte(out, ch);
+                continue;
+            }
+            if (ch <= 0x20 || ch >= 0x7F || raw_ch == '#') {
+                append_percent_hex_byte(out, ch);
+            } else {
+                out.push_back(raw_ch);
+            }
+        }
+    }
+
     } // namespace
 
     HeaderPair::HeaderPair(Mode mode)
@@ -423,7 +498,8 @@ namespace galay::http
             }
         }
 
-        for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
+        bool removed_any = false;
+        for (size_t i = 0; i < m_inlineHeaderCount;) {
             if (equals_ignore_case_ascii(m_inlineHeaders[i].first, key)) {
                 if (!m_overflowHeaders.empty()) {
                     m_inlineHeaders[i] = std::move(m_overflowHeaders.back());
@@ -436,19 +512,23 @@ namespace galay::http
                     m_inlineHeaders[m_inlineHeaderCount - 1].second.clear();
                     --m_inlineHeaderCount;
                 }
-                return kNoError;
+                removed_any = true;
+                continue;
             }
+            ++i;
         }
-        for (size_t i = 0; i < m_overflowHeaders.size(); ++i) {
+        for (size_t i = 0; i < m_overflowHeaders.size();) {
             if (equals_ignore_case_ascii(m_overflowHeaders[i].first, key)) {
                 if (i + 1 < m_overflowHeaders.size()) {
                     m_overflowHeaders[i] = std::move(m_overflowHeaders.back());
                 }
                 m_overflowHeaders.pop_back();
-                return kNoError;
+                removed_any = true;
+                continue;
             }
+            ++i;
         }
-        return kHeaderPairNotExist;
+        return removed_any ? kNoError : kHeaderPairNotExist;
     }
 
     HttpErrorCode HeaderPair::add_header_pair_if_not_exist(std::string_view key, std::string_view value)
@@ -475,6 +555,11 @@ namespace galay::http
 
     HttpErrorCode HeaderPair::add_header_pair(std::string_view key, std::string_view value)
     {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            emplace_uncommon_entry(key, value);
+            return kNoError;
+        }
+
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
@@ -504,8 +589,94 @@ namespace galay::http
         return kNoError;
     }
 
+    HttpErrorCode HeaderPair::merge_wire_header_pair(std::string_view key, std::string_view value)
+    {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            emplace_uncommon_entry(key, value);
+            return kNoError;
+        }
+
+        if (m_mode == Mode::ServerSide) {
+            const CommonHeaderIndex idx = match_common_header(key);
+            if (idx != CommonHeaderIndex::NotCommon) {
+                const size_t i = static_cast<size_t>(idx);
+                if (m_commonHeaderPresent.test(i)) {
+                    const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
+                    m_commonHeaders[i].append(sep, 2);
+                    m_commonHeaders[i].append(value.data(), value.size());
+                } else {
+                    m_commonHeaders[i].assign(value.data(), value.size());
+                    m_commonHeaderPresent.set(i);
+                }
+                return kNoError;
+            }
+        }
+
+        if (Entry* existing = find_uncommon_mutable(key); existing != nullptr) {
+            const char* sep = (match_common_header(key) == CommonHeaderIndex::Cookie) ? "; " : ", ";
+            existing->second.append(sep, 2);
+            existing->second.append(value.data(), value.size());
+            return kNoError;
+        }
+        emplace_uncommon_entry(key, value);
+        return kNoError;
+    }
+
+    HttpErrorCode HeaderPair::set_header_pair(std::string_view key, std::string_view value)
+    {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            (void)remove_header_pair(key);
+            emplace_uncommon_entry(key, value);
+            return kNoError;
+        }
+        if (m_mode == Mode::ServerSide) {
+            const CommonHeaderIndex idx = match_common_header(key);
+            if (idx != CommonHeaderIndex::NotCommon) {
+                const size_t i = static_cast<size_t>(idx);
+                m_commonHeaders[i].assign(value.data(), value.size());
+                m_commonHeaderPresent.set(i);
+                return kNoError;
+            }
+        }
+        if (Entry* existing = find_uncommon_mutable(key); existing != nullptr) {
+            existing->second.assign(value.data(), value.size());
+            return kNoError;
+        }
+        emplace_uncommon_entry(key, value);
+        return kNoError;
+    }
+
+    std::vector<std::string_view> HeaderPair::get_values(std::string_view key) const
+    {
+        std::vector<std::string_view> values;
+        if (m_mode == Mode::ServerSide) {
+            const CommonHeaderIndex idx = match_common_header(key);
+            if (idx != CommonHeaderIndex::NotCommon) {
+                if (has_common_header(idx)) {
+                    values.push_back(m_commonHeaders[static_cast<size_t>(idx)]);
+                }
+                return values;
+            }
+        }
+        for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
+            if (equals_ignore_case_ascii(m_inlineHeaders[i].first, key)) {
+                values.push_back(m_inlineHeaders[i].second);
+            }
+        }
+        for (const auto& entry : m_overflowHeaders) {
+            if (equals_ignore_case_ascii(entry.first, key)) {
+                values.push_back(entry.second);
+            }
+        }
+        return values;
+    }
+
     HttpErrorCode HeaderPair::add_normalized_header_pair(std::string key, std::string value)
     {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            emplace_uncommon_entry_move(std::move(key), std::move(value));
+            return kNoError;
+        }
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
@@ -522,6 +693,10 @@ namespace galay::http
 
     void HeaderPair::set_normalized_uncommon_header_pair(std::string key, std::string value)
     {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            emplace_uncommon_entry_move(std::move(key), std::move(value));
+            return;
+        }
         if (Entry* existing = find_uncommon_mutable(key); existing != nullptr) {
             existing->second = std::move(value);
             return;
@@ -531,8 +706,13 @@ namespace galay::http
 
     void HeaderPair::merge_normalized_uncommon_header_pair(std::string key, std::string value)
     {
+        if (equals_ignore_case_ascii(key, "set-cookie")) {
+            emplace_uncommon_entry_move(std::move(key), std::move(value));
+            return;
+        }
         if (Entry* existing = find_uncommon_mutable(key); existing != nullptr) {
-            existing->second.append(", ", 2);
+            const char* sep = (match_common_header(key) == CommonHeaderIndex::Cookie) ? "; " : ", ";
+            existing->second.append(sep, 2);
             existing->second.append(value);
             return;
         }
@@ -707,7 +887,9 @@ namespace galay::http
     {
         if (target.empty()) return kBadRequest;
         if (m_maxUriSize != 0 && target.size() > m_maxUriSize) return kUriTooLong;
+        if (target.find('\0') != std::string_view::npos) return kUriEncodeError;
         m_uri.clear();
+        m_rawTarget.clear();
         m_argList.clear();
         m_uriDecodeError = false;
 
@@ -727,6 +909,7 @@ namespace galay::http
         }
 
         if (raw_query.empty()) {
+            m_rawTarget.assign(target.data(), target.size());
             return kNoError;
         }
 
@@ -765,6 +948,7 @@ namespace galay::http
             }
             pos = amp + 1;
         }
+        m_rawTarget.assign(target.data(), target.size());
         return kNoError;
     }
 
@@ -782,6 +966,7 @@ namespace galay::http
     {
         HttpRequestHeader copy;
         copy.m_uri = m_uri;
+        copy.m_rawTarget = m_rawTarget;
         copy.m_argList = m_argList.clone();
         copy.m_headerPairs = m_headerPairs.clone();
         copy.m_parseMethodStr = m_parseMethodStr;
@@ -801,6 +986,7 @@ namespace galay::http
         copy.m_currentCommonHeaderIdx = m_currentCommonHeaderIdx;
         copy.m_uriDecodeError = m_uriDecodeError;
         copy.m_hasContentLength = m_hasContentLength;
+        copy.m_hasHost = m_hasHost;
         return copy;
     }
 
@@ -837,6 +1023,17 @@ namespace galay::http
             m_contentLengthValue = parsed_length.value();
         }
 
+        const bool is_host_header =
+            (m_headerPairs.mode() == HeaderPair::Mode::ServerSide)
+                ? (m_currentCommonHeaderIdx == CommonHeaderIndex::Host)
+                : equals_ignore_case_ascii(m_parseHeaderKey, "host");
+        if (is_host_header) {
+            if (m_hasHost) {
+                return kBadRequest;
+            }
+            m_hasHost = true;
+        }
+
         if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
             // Server 端：使用 fast path
             if (m_currentCommonHeaderIdx != CommonHeaderIndex::NotCommon) {
@@ -844,16 +1041,20 @@ namespace galay::http
                     m_currentCommonHeaderIdx,
                     std::move(m_parseHeaderValue)
                 );
-        } else {
-            // 罕见 header，key 已经是小写；重复字段按逗号合并，供请求层做严格协议校验。
-            m_headerPairs.merge_normalized_uncommon_header_pair(
-                std::move(m_parseHeaderKey),
-                std::move(m_parseHeaderValue)
-            );
-        }
+            } else {
+                // 罕见 header，key 已经是小写；重复字段按逗号合并，供请求层做严格协议校验。
+                m_headerPairs.merge_normalized_uncommon_header_pair(
+                    std::move(m_parseHeaderKey),
+                    std::move(m_parseHeaderValue)
+                );
+            }
         } else {
             // Client 端：直接存 map，不转小写
-            m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+            const HttpErrorCode add_err =
+                m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+            if (add_err != kNoError) {
+                return add_err;
+            }
         }
 
         m_parseHeaderKey.clear();
@@ -1382,22 +1583,27 @@ namespace galay::http
     void HttpRequestHeader::append_to(std::string& out) const
     {
         // 构建 URI（带参数）
-        std::string uri_str = m_uri;
+        std::string uri_str;
+        uri_str.reserve(m_uri.size() + (m_argList.empty() ? 0 : 32));
         if (!m_argList.empty())
         {
-            uri_str += '?';
-            int i = 0;
+            append_encoded_path_with_args(uri_str, m_uri);
+            uri_str.push_back('?');
+            size_t idx = 0;
             for (const auto& [k, v] : m_argList)
             {
-                uri_str += k;
-                uri_str += '=';
-                uri_str += v;
-                if(i++ < static_cast<int>(m_argList.size()) - 1) {
-                    uri_str += '&';
+                if (idx++ > 0) {
+                    uri_str.push_back('&');
                 }
+                append_encoded_query_component(uri_str, k);
+                uri_str.push_back('=');
+                append_encoded_query_component(uri_str, v);
             }
         }
-        uri_str = convert_to_uri(std::move(uri_str));
+        else
+        {
+            append_sanitized_client_target(uri_str, m_uri);
+        }
 
         const std::string_view method_str = http_method_to_string_view(this->m_method);
         const std::string_view version_str = http_version_to_string_view(this->m_version);
@@ -1461,9 +1667,11 @@ namespace galay::http
     {
         this->m_method = header.m_method;
         this->m_uri = header.m_uri;
+        this->m_rawTarget = header.m_rawTarget;
         this->m_version = header.m_version;
         this->m_argList = header.m_argList.clone();
         this->m_headerPairs = header.m_headerPairs.clone();
+        this->m_hasHost = header.m_hasHost;
     }
 
     void HttpRequestHeader::reset()
@@ -1471,6 +1679,7 @@ namespace galay::http
         m_version = HttpVersion::HttpVersion_Unknown;
         m_method = HttpMethod::UNKNOWN;
         if(!m_uri.empty()) m_uri.clear();
+        if(!m_rawTarget.empty()) m_rawTarget.clear();
         if(!m_argList.empty()) m_argList.clear();
         m_headerPairs.clear();
         // 重置解析状态
@@ -1486,6 +1695,7 @@ namespace galay::http
         m_headerCount = 0;
         m_hasContentLength = false;
         m_contentLengthValue = 0;
+        m_hasHost = false;
     }
 
     void HttpRequestHeader::parse_args(std::string_view uri)
@@ -1520,6 +1730,10 @@ namespace galay::http
         m_uriDecodeError = false;
         for (size_t i = 0; i < url.size(); i++)
         {
+            if (url[i] == '\0') {
+                m_uriDecodeError = true;
+                return {};
+            }
             if (url[i] == '%')
             {
                 if (i + 1 >= url.size()) {
@@ -1530,7 +1744,7 @@ namespace galay::http
                 if (url[i + 1] == 'u')
                 {
                     auto val = 0;
-                    if (!from_hex_to_i(url, i + 2, 4, val)) {
+                    if (!from_hex_to_i(url, i + 2, 4, val) || val == 0) {
                         m_uriDecodeError = true;
                         return {};
                     }
@@ -1546,7 +1760,7 @@ namespace galay::http
                 else
                 {
                     auto val = 0;
-                    if (!from_hex_to_i(url, i + 1, 2, val)) {
+                    if (!from_hex_to_i(url, i + 1, 2, val) || val == 0) {
                         m_uriDecodeError = true;
                         return {};
                     }
@@ -1570,54 +1784,9 @@ namespace galay::http
     std::string HttpRequestHeader::convert_to_uri(std::string&& url) const
     {
         std::string result;
-        size_t n = url.size();
-        for (size_t i = 0; i < n ; i++)
-        {
-            switch (url[i])
-            {
-            case ' ':
-                result += "%20";
-                break;
-            case '+':
-                result += "%2B";
-                break;
-            case '\r':
-                result += "%0D";
-                break;
-            case '\n':
-                result += "%0A";
-                break;
-            case '\'':
-                result += "%27";
-                break;
-            case ',':
-                result += "%2C";
-                break;
-                // case ':': result += "%3A"; break; // ok? probably...
-            case ';':
-                result += "%3B";
-                break;
-            default:
-                auto c = static_cast<uint8_t>(url[i]);
-                if (c >= 0x80)
-                {
-                    result += '%';
-                    char hex[4];
-                    auto len = snprintf(hex, sizeof(hex) - 1, "%02X", c);
-                    if (len == 2) {
-                        result.append(hex, static_cast<size_t>(len));
-                    }
-                }
-                else
-                {
-                    result += url[i];
-                }
-                break;
-            }
-        }
-
+        result.reserve(url.size());
+        append_sanitized_client_target(result, url);
         return result;
-
     }
 
     bool HttpRequestHeader::is_hex(const char c, int& v)
@@ -1735,6 +1904,7 @@ namespace galay::http
         copy.m_currentCommonHeaderIdx = m_currentCommonHeaderIdx;
         copy.m_hasContentLength = m_hasContentLength;
         copy.m_duplicateContentLength = m_duplicateContentLength;
+        copy.m_forceClose = m_forceClose;
         return copy;
     }
 
@@ -1760,15 +1930,15 @@ namespace galay::http
                     std::move(m_parseHeaderValue)
                 );
             } else {
-                // 罕见 header，key 已经是小写
-                m_headerPairs.set_normalized_uncommon_header_pair(
+                // 罕见 header，key 已经是小写；Set-Cookie 保留多条，其余标准头按逗号折叠
+                m_headerPairs.merge_normalized_uncommon_header_pair(
                     std::move(m_parseHeaderKey),
                     std::move(m_parseHeaderValue)
                 );
             }
         } else {
             // Client 端：直接存 map，不转小写
-            m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+            (void)m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
         }
 
         m_parseHeaderKey.clear();
@@ -1778,6 +1948,9 @@ namespace galay::http
 
     bool HttpResponseHeader::is_keep_alive() const
     {
+        if (m_forceClose) {
+            return false;
+        }
         const auto* conn = m_headerPairs.get_value_ptr("connection");
         if (conn == nullptr || conn->empty()) {
             return m_version == HttpVersion::HttpVersion_1_1;
@@ -2378,6 +2551,7 @@ namespace galay::http
         m_parsedBytes = 0;
         m_hasContentLength = false;
         m_duplicateContentLength = false;
+        m_forceClose = false;
     }
 
     void HttpResponseHeader::copy_from(const HttpResponseHeader &header)
@@ -2385,5 +2559,6 @@ namespace galay::http
         this->m_code = header.m_code;
         this->m_version = header.m_version;
         this->m_headerPairs = header.m_headerPairs.clone();
+        this->m_forceClose = header.m_forceClose;
     }
 }

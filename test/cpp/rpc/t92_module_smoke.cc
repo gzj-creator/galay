@@ -1,3 +1,5 @@
+#include <string>
+
 import galay.rpc;
 
 int main()

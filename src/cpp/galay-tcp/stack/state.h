@@ -71,6 +71,7 @@ struct TcpTransmission {
     TcpFlags flags{};
     TcpPayload payload{};
     uint64_t sent_at = 0;
+    uint32_t retransmitted_seq = 0;
     bool retransmitted = false;
     bool sacked = false;
     bool lost = false;
@@ -98,6 +99,7 @@ struct TcpControlBlock {
     bool timestamps = false;
     bool sack = false;
     bool window_scaling = false;
+    bool window_advertised = false;
     uint8_t send_scale = 0;
     uint8_t receive_scale = 0;
     uint16_t send_mss = 536;
@@ -121,12 +123,14 @@ struct TcpControlBlock {
 
     uint32_t timestamp_recent = 0;
     uint64_t timestamp_recent_at = 0;
+    uint64_t time_wait_at = 0;
     uint32_t sack_hint = 0;
     std::optional<uint32_t> received_fin{};
 
     uint8_t delayed_acks = 0;
     uint8_t retries = 0;
     uint8_t keepalive_probes = 0;
+    uint8_t persist_probes = 0;
     uint32_t rto = 1000;
     uint32_t smoothed_rtt = 0;
     uint32_t rtt_variance = 0;
@@ -162,6 +166,83 @@ struct TcpControlBlock {
     std::deque<TcpPayload> pending;
     std::deque<TcpTransmission> flight;
     std::vector<TcpFragment> out_of_order;
+
+    void reset() noexcept {
+        id = {};
+        flow = {};
+        state = TcpState::kSynSent;
+        passive = false;
+        peer_closed = false;
+        shutdown = false;
+        timestamps = false;
+        sack = false;
+        window_scaling = false;
+        window_advertised = false;
+        send_scale = 0;
+        receive_scale = 0;
+        send_mss = 536;
+
+        send_unacknowledged = 0;
+        send_next = 0;
+        sacked_bytes = 0;
+        lost_bytes = 0;
+        send_window = 0;
+        window_sequence = 0;
+        window_ack = 0;
+
+        receive_next = 0;
+        last_ack_sent = 0;
+        last_window_sent = 0;
+        receive_buffered = 0;
+        receive_truesize = 0;
+        ooo_bytes = 0;
+        ooo_truesize = 0;
+        send_buffered = 0;
+
+        timestamp_recent = 0;
+        timestamp_recent_at = 0;
+        time_wait_at = 0;
+        sack_hint = 0;
+        received_fin.reset();
+
+        delayed_acks = 0;
+        retries = 0;
+        keepalive_probes = 0;
+        persist_probes = 0;
+        rto = 1000;
+        smoothed_rtt = 0;
+        rtt_variance = 0;
+        persist = 1000;
+
+        rto_at = kNoDeadline;
+        pto_at = kNoDeadline;
+        ack_at = kNoDeadline;
+        keepalive_at = kNoDeadline;
+        persist_at = kNoDeadline;
+        close_at = kNoDeadline;
+
+        congestion = NewReno{};
+        timer = TimerNode{};
+
+        in_tx_queue = false;
+        tx_next = kInvalidSlot;
+        pending_syn = false;
+        pending_syn_ack = false;
+        pending_ack = false;
+        pending_persist_probe = false;
+        pending_keepalive_probe = false;
+        pending_tlp_probe = false;
+        rx_burst_ack_needed = false;
+        in_rx_dirty_list = false;
+        ack_progressed_in_burst = false;
+
+        tw_prev = kInvalidSlot;
+        tw_next = kInvalidSlot;
+
+        pending.clear();
+        flight.clear();
+        out_of_order.clear();
+    }
 };
 
 } // namespace detail

@@ -54,6 +54,8 @@ struct Schema {
     std::shared_ptr<const Schema> items; ///< 数组元素 Schema。
     std::shared_ptr<const Schema> additional_properties; ///< 附加对象属性的值 Schema。
     bool allow_additional_properties = false; ///< 是否允许未列出的对象属性。
+    bool any_value = false; ///< 是否表示任意合法 JSON 值（如原始 JSON 字段）。
+    bool preserve_additional_properties = false; ///< 请求体严格化时是否保留开放对象属性（如 raw object / presence object）。
 };
 
 /**

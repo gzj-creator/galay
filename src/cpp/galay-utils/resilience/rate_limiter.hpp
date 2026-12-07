@@ -19,6 +19,13 @@
 #include <chrono>
 #include <cstdint>
 #include <limits>
+#include <thread>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#endif
 
 namespace galay::utils {
 
@@ -35,10 +42,43 @@ static_assert(std::atomic<int64_t>::is_always_lock_free,
 static_assert(std::atomic<uint64_t>::is_always_lock_free,
     "Rate limiter requires lock-free uint64_t atomics.");
 
+inline void rate_limiter_cpu_pause() noexcept {
+#if defined(_MSC_VER)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__APPLE__) && defined(__aarch64__)
+    __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+inline int64_t saturating_add_ns(int64_t a, int64_t b) noexcept {
+    if (b > 0 && a > std::numeric_limits<int64_t>::max() - b) {
+        return std::numeric_limits<int64_t>::max();
+    }
+    if (b < 0 && a < std::numeric_limits<int64_t>::min() - b) {
+        return std::numeric_limits<int64_t>::min();
+    }
+    return a + b;
+}
+
+inline int64_t saturating_mul_cost(size_t count, int64_t unit_cost_ns) noexcept {
+    if (count == 0 || unit_cost_ns <= 0) {
+        return 0;
+    }
+    const __int128 prod = static_cast<__int128>(count) * static_cast<__int128>(unit_cost_ns);
+    if (prod >= static_cast<__int128>(kMaxRateDurationNs)) {
+        return kMaxRateDurationNs;
+    }
+    return static_cast<int64_t>(prod);
+}
+
 inline int64_t to_rate_limiter_units(size_t value) noexcept {
-    constexpr size_t maxWholeUnits =
+    constexpr size_t max_whole_units =
         static_cast<size_t>(std::numeric_limits<int64_t>::max() / kRateLimiterPrecision);
-    if (value > maxWholeUnits) {
+    if (value > max_whole_units) {
         return std::numeric_limits<int64_t>::max();
     }
     return static_cast<int64_t>(value) * kRateLimiterPrecision;
@@ -72,6 +112,11 @@ inline int64_t non_negative_duration_ns(std::chrono::milliseconds duration) noex
     if (duration <= std::chrono::milliseconds::zero()) {
         return 0;
     }
+    constexpr auto max_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::nanoseconds(kMaxRateDurationNs));
+    if (duration >= max_ms) {
+        return kMaxRateDurationNs;
+    }
     return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
 }
 
@@ -87,24 +132,12 @@ inline int64_t units_to_ns_ceil(int64_t units, int64_t rate_units) noexcept {
     return static_cast<int64_t>(res);
 }
 
-inline int64_t units_to_ns_floor(int64_t units, int64_t rate_units) noexcept {
-    if (units <= 0 || rate_units <= 0) {
+inline int64_t ns_to_units_floor_by_cost(int64_t duration_ns, int64_t unit_cost_ns) noexcept {
+    if (duration_ns <= 0 || unit_cost_ns <= 0) {
         return 0;
     }
-    const __int128 num = static_cast<__int128>(units) * static_cast<__int128>(kNsPerSecond);
-    const __int128 res = num / static_cast<__int128>(rate_units);
-    if (res >= static_cast<__int128>(kMaxRateDurationNs)) {
-        return kMaxRateDurationNs;
-    }
-    return static_cast<int64_t>(res);
-}
-
-inline int64_t ns_to_units_floor(int64_t duration_ns, int64_t rate_units) noexcept {
-    if (duration_ns <= 0 || rate_units <= 0) {
-        return 0;
-    }
-    const __int128 num = static_cast<__int128>(duration_ns) * static_cast<__int128>(rate_units);
-    const __int128 res = num / static_cast<__int128>(kNsPerSecond);
+    const __int128 num = static_cast<__int128>(duration_ns) * static_cast<__int128>(kRateLimiterPrecision);
+    const __int128 res = num / static_cast<__int128>(unit_cost_ns);
     if (res >= static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
         return std::numeric_limits<int64_t>::max();
     }
@@ -168,15 +201,16 @@ private:
  * @brief 非阻塞令牌桶限流器
  * @details 采用单原子纯整数 GCRA（理论到达时间）算法实现单次 CAS 扣减，
  *          零浮点热路径运算；rate == 0 时退化为纯计数单次 CAS（零时钟系统调用）。
+ *          配置字段通过无锁顺序快照读取，避免并发 set_rate/set_capacity 撕裂读。
  */
 class TokenBucketLimiter {
 public:
     TokenBucketLimiter(double rate, size_t capacity)
         : m_rate_units(detail::to_rate_limiter_units(rate))
+        , m_capacity(capacity)
         , m_capacity_units(detail::to_rate_limiter_units(capacity))
-        , m_unit_cost_ns(compute_unit_cost_ns(m_rate_units.load(std::memory_order_relaxed)))
-        , m_burst_ns(compute_burst_ns(m_capacity_units.load(std::memory_order_relaxed),
-                                      m_rate_units.load(std::memory_order_relaxed)))
+        , m_unit_cost_ns(compute_unit_cost_ns(detail::to_rate_limiter_units(rate)))
+        , m_burst_ns(compute_burst_ns(capacity, compute_unit_cost_ns(detail::to_rate_limiter_units(rate))))
         , m_tokens(detail::to_rate_limiter_units(capacity))
         , m_tat_ns(detail::steady_now_ns()) {}
 
@@ -186,13 +220,17 @@ public:
      * @return 令牌充足返回 true，否则返回 false
      */
     bool try_acquire(size_t tokens = 1) {
-        const int64_t needed_units = detail::to_rate_limiter_units(tokens);
-        if (needed_units == 0) {
+        if (tokens == 0) {
             return true;
         }
 
-        const int64_t rate_units = m_rate_units.load(std::memory_order_acquire);
-        if (rate_units <= 0) {
+        const ConfigSnapshot cfg = load_config();
+        if (tokens > cfg.capacity) {
+            return false;
+        }
+
+        const int64_t needed_units = detail::to_rate_limiter_units(tokens);
+        if (cfg.rate_units <= 0) {
             int64_t current = m_tokens.load(std::memory_order_acquire);
             while (current >= needed_units) {
                 if (m_tokens.compare_exchange_weak(current, current - needed_units,
@@ -203,25 +241,20 @@ public:
             return false;
         }
 
-        const int64_t cap_units = m_capacity_units.load(std::memory_order_acquire);
-        if (needed_units > cap_units) {
-            return false;
-        }
-
         const int64_t cost_ns = (tokens == 1)
-            ? m_unit_cost_ns.load(std::memory_order_acquire)
-            : detail::units_to_ns_ceil(needed_units, rate_units);
-        const int64_t burst_ns = m_burst_ns.load(std::memory_order_acquire);
-        if (cost_ns > burst_ns) {
+            ? cfg.unit_cost_ns
+            : detail::saturating_mul_cost(tokens, cfg.unit_cost_ns);
+        if (cost_ns > cfg.burst_ns) {
             return false;
         }
 
         const int64_t now = detail::steady_now_ns();
+        const int64_t max_tat = detail::saturating_add_ns(now, cfg.burst_ns);
         int64_t tat = m_tat_ns.load(std::memory_order_relaxed);
         for (;;) {
             const int64_t base = tat > now ? tat : now;
-            const int64_t next_tat = base + cost_ns;
-            if (next_tat - now > burst_ns) {
+            const int64_t next_tat = detail::saturating_add_ns(base, cost_ns);
+            if (next_tat > max_tat) {
                 return false;
             }
             if (m_tat_ns.compare_exchange_weak(tat, next_tat,
@@ -236,21 +269,23 @@ public:
      * @return 令牌数量（浮点值）
      */
     double available_tokens() const {
-        const int64_t rate_units = m_rate_units.load(std::memory_order_acquire);
-        if (rate_units <= 0) {
+        const ConfigSnapshot cfg = load_config();
+        if (cfg.rate_units <= 0) {
             return static_cast<double>(m_tokens.load(std::memory_order_acquire)) /
                 detail::kRateLimiterPrecision;
         }
-        const int64_t cap_units = m_capacity_units.load(std::memory_order_acquire);
-        const int64_t burst_ns = detail::units_to_ns_floor(cap_units, rate_units);
+        if (cfg.capacity == 0 || cfg.burst_ns <= 0) {
+            return 0.0;
+        }
         const int64_t now = detail::steady_now_ns();
         const int64_t tat = m_tat_ns.load(std::memory_order_acquire);
         const int64_t deficit_ns = tat > now ? (tat - now) : 0;
-        if (deficit_ns >= burst_ns) {
+        if (deficit_ns >= cfg.burst_ns) {
             return 0.0;
         }
-        const int64_t avail_units = detail::ns_to_units_floor(burst_ns - deficit_ns, rate_units);
-        return static_cast<double>(std::min(cap_units, avail_units)) /
+        const int64_t avail_units = detail::ns_to_units_floor_by_cost(
+            cfg.burst_ns - deficit_ns, cfg.unit_cost_ns);
+        return static_cast<double>(std::min(cfg.cap_units, avail_units)) /
             detail::kRateLimiterPrecision;
     }
 
@@ -260,33 +295,43 @@ public:
      * @return 无返回值
      */
     void set_rate(double rate) {
-        const int64_t old_rate = m_rate_units.load(std::memory_order_acquire);
-        const int64_t cap_units = m_capacity_units.load(std::memory_order_acquire);
+        ConfigWriteGuard guard(m_config_write_lock);
+        const ConfigSnapshot old_cfg = load_config_relaxed();
         const int64_t now = detail::steady_now_ns();
 
         int64_t avail_units = 0;
-        if (old_rate <= 0) {
-            avail_units = std::clamp<int64_t>(m_tokens.load(std::memory_order_acquire), 0, cap_units);
-        } else {
-            const int64_t old_burst_ns = detail::units_to_ns_floor(cap_units, old_rate);
+        if (old_cfg.rate_units <= 0) {
+            avail_units = std::clamp<int64_t>(
+                m_tokens.load(std::memory_order_acquire), 0, old_cfg.cap_units);
+        } else if (old_cfg.burst_ns > 0) {
             const int64_t tat = m_tat_ns.load(std::memory_order_acquire);
             const int64_t deficit_ns = tat > now ? (tat - now) : 0;
-            avail_units = deficit_ns >= old_burst_ns
+            avail_units = deficit_ns >= old_cfg.burst_ns
                 ? 0
-                : std::min(cap_units, detail::ns_to_units_floor(old_burst_ns - deficit_ns, old_rate));
+                : std::min(old_cfg.cap_units,
+                           detail::ns_to_units_floor_by_cost(
+                               old_cfg.burst_ns - deficit_ns, old_cfg.unit_cost_ns));
         }
 
         const int64_t new_rate = detail::to_rate_limiter_units(rate);
+        const int64_t new_unit_cost = compute_unit_cost_ns(new_rate);
+        const int64_t new_burst_ns = compute_burst_ns(old_cfg.capacity, new_unit_cost);
+
         if (new_rate <= 0) {
             m_tokens.store(avail_units, std::memory_order_release);
         } else {
-            const int64_t deficit_units = std::max<int64_t>(0, cap_units - avail_units);
-            m_tat_ns.store(now + detail::units_to_ns_ceil(deficit_units, new_rate),
-                           std::memory_order_release);
+            const int64_t deficit_units = std::max<int64_t>(0, old_cfg.cap_units - avail_units);
+            const int64_t deficit_ns = compute_deficit_ns(deficit_units, new_unit_cost);
+            m_tat_ns.store(detail::saturating_add_ns(now, deficit_ns), std::memory_order_release);
         }
-        m_unit_cost_ns.store(compute_unit_cost_ns(new_rate), std::memory_order_release);
-        m_burst_ns.store(compute_burst_ns(cap_units, new_rate), std::memory_order_release);
-        m_rate_units.store(new_rate, std::memory_order_release);
+
+        publish_config(ConfigSnapshot{
+            new_rate,
+            old_cfg.capacity,
+            old_cfg.cap_units,
+            new_unit_cost,
+            new_burst_ns,
+        });
     }
 
     /**
@@ -295,12 +340,18 @@ public:
      * @return 无返回值
      */
     void set_capacity(size_t capacity) {
-        const int64_t old_cap = m_capacity_units.load(std::memory_order_acquire);
+        ConfigWriteGuard guard(m_config_write_lock);
+        const ConfigSnapshot old_cfg = load_config_relaxed();
         const int64_t new_cap = detail::to_rate_limiter_units(capacity);
-        const int64_t rate_units = m_rate_units.load(std::memory_order_acquire);
 
-        if (rate_units <= 0) {
-            m_capacity_units.store(new_cap, std::memory_order_release);
+        if (old_cfg.rate_units <= 0) {
+            publish_config(ConfigSnapshot{
+                old_cfg.rate_units,
+                capacity,
+                new_cap,
+                0,
+                0,
+            });
             int64_t current = m_tokens.load(std::memory_order_acquire);
             while (current > new_cap) {
                 if (m_tokens.compare_exchange_weak(current, new_cap,
@@ -312,19 +363,26 @@ public:
         }
 
         const int64_t now = detail::steady_now_ns();
-        const int64_t old_burst_ns = detail::units_to_ns_floor(old_cap, rate_units);
         const int64_t tat = m_tat_ns.load(std::memory_order_acquire);
         const int64_t deficit_ns = tat > now ? (tat - now) : 0;
-        const int64_t old_avail = deficit_ns >= old_burst_ns
+        const int64_t old_avail = (old_cfg.burst_ns <= 0 || deficit_ns >= old_cfg.burst_ns)
             ? 0
-            : std::min(old_cap, detail::ns_to_units_floor(old_burst_ns - deficit_ns, rate_units));
+            : std::min(old_cfg.cap_units,
+                       detail::ns_to_units_floor_by_cost(
+                           old_cfg.burst_ns - deficit_ns, old_cfg.unit_cost_ns));
         const int64_t clamped_avail = std::min(old_avail, new_cap);
-        const int64_t new_deficit_ns = detail::units_to_ns_ceil(
-            std::max<int64_t>(0, new_cap - clamped_avail), rate_units);
+        const int64_t new_deficit_ns = compute_deficit_ns(
+            std::max<int64_t>(0, new_cap - clamped_avail), old_cfg.unit_cost_ns);
+        const int64_t new_burst_ns = compute_burst_ns(capacity, old_cfg.unit_cost_ns);
 
-        m_burst_ns.store(compute_burst_ns(new_cap, rate_units), std::memory_order_release);
-        m_capacity_units.store(new_cap, std::memory_order_release);
-        m_tat_ns.store(now + new_deficit_ns, std::memory_order_release);
+        m_tat_ns.store(detail::saturating_add_ns(now, new_deficit_ns), std::memory_order_release);
+        publish_config(ConfigSnapshot{
+            old_cfg.rate_units,
+            capacity,
+            new_cap,
+            old_cfg.unit_cost_ns,
+            new_burst_ns,
+        });
     }
 
     /**
@@ -332,7 +390,7 @@ public:
      * @return 每秒令牌数
      */
     double rate() const {
-        return static_cast<double>(m_rate_units.load(std::memory_order_acquire)) /
+        return static_cast<double>(load_config().rate_units) /
             detail::kRateLimiterPrecision;
     }
 
@@ -341,21 +399,103 @@ public:
      * @return 最大令牌数量
      */
     size_t capacity() const {
-        return detail::from_rate_limiter_units(m_capacity_units.load(std::memory_order_acquire));
+        return load_config().capacity;
     }
 
 private:
+    struct ConfigSnapshot {
+        int64_t rate_units = 0;
+        size_t capacity = 0;
+        int64_t cap_units = 0;
+        int64_t unit_cost_ns = 0;
+        int64_t burst_ns = 0;
+    };
+
+    class ConfigWriteGuard {
+    public:
+        explicit ConfigWriteGuard(std::atomic_flag& flag) noexcept : m_flag(flag) {
+            uint32_t spins = 0;
+            while (m_flag.test_and_set(std::memory_order_acquire)) {
+                detail::rate_limiter_cpu_pause();
+                if ((++spins & 0x3fU) == 0U) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+        ~ConfigWriteGuard() {
+            m_flag.clear(std::memory_order_release);
+        }
+        ConfigWriteGuard(const ConfigWriteGuard&) = delete;
+        ConfigWriteGuard& operator=(const ConfigWriteGuard&) = delete;
+
+    private:
+        std::atomic_flag& m_flag;
+    };
+
     static int64_t compute_unit_cost_ns(int64_t rate_units) noexcept {
         return rate_units > 0
             ? detail::units_to_ns_ceil(detail::to_rate_limiter_units(static_cast<size_t>(1)), rate_units)
             : 0;
     }
 
-    static int64_t compute_burst_ns(int64_t cap_units, int64_t rate_units) noexcept {
-        return rate_units > 0 ? detail::units_to_ns_floor(cap_units, rate_units) : 0;
+    static int64_t compute_burst_ns(size_t capacity, int64_t unit_cost_ns) noexcept {
+        return detail::saturating_mul_cost(capacity, unit_cost_ns);
     }
 
-    alignas(kCacheLineSize) std::atomic<int64_t> m_rate_units;
+    static int64_t compute_deficit_ns(int64_t deficit_units, int64_t unit_cost_ns) noexcept {
+        if (deficit_units <= 0 || unit_cost_ns <= 0) {
+            return 0;
+        }
+        const __int128 num = static_cast<__int128>(deficit_units) * static_cast<__int128>(unit_cost_ns);
+        const __int128 res = (num + detail::kRateLimiterPrecision - 1) / detail::kRateLimiterPrecision;
+        if (res >= static_cast<__int128>(detail::kMaxRateDurationNs)) {
+            return detail::kMaxRateDurationNs;
+        }
+        return static_cast<int64_t>(res);
+    }
+
+    ConfigSnapshot load_config_relaxed() const noexcept {
+        return ConfigSnapshot{
+            m_rate_units.load(std::memory_order_relaxed),
+            m_capacity.load(std::memory_order_relaxed),
+            m_capacity_units.load(std::memory_order_relaxed),
+            m_unit_cost_ns.load(std::memory_order_relaxed),
+            m_burst_ns.load(std::memory_order_relaxed),
+        };
+    }
+
+    ConfigSnapshot load_config() const noexcept {
+        for (;;) {
+            const uint64_t seq1 = m_config_seq.load(std::memory_order_acquire);
+            if ((seq1 & 1ULL) != 0ULL) {
+                detail::rate_limiter_cpu_pause();
+                continue;
+            }
+            const ConfigSnapshot snap = load_config_relaxed();
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t seq2 = m_config_seq.load(std::memory_order_relaxed);
+            if (seq1 == seq2) {
+                return snap;
+            }
+        }
+    }
+
+    void publish_config(const ConfigSnapshot& next) noexcept {
+        const uint64_t seq = m_config_seq.load(std::memory_order_relaxed);
+        m_config_seq.store(seq + 1, std::memory_order_release);
+        std::atomic_thread_fence(std::memory_order_release);
+        m_rate_units.store(next.rate_units, std::memory_order_relaxed);
+        m_capacity.store(next.capacity, std::memory_order_relaxed);
+        m_capacity_units.store(next.cap_units, std::memory_order_relaxed);
+        m_unit_cost_ns.store(next.unit_cost_ns, std::memory_order_relaxed);
+        m_burst_ns.store(next.burst_ns, std::memory_order_relaxed);
+        m_config_seq.store(seq + 2, std::memory_order_release);
+    }
+
+    alignas(kCacheLineSize) std::atomic<uint64_t> m_config_seq{0};
+    std::atomic_flag m_config_write_lock = ATOMIC_FLAG_INIT;
+    std::atomic<int64_t> m_rate_units;
+    std::atomic<size_t> m_capacity;
     std::atomic<int64_t> m_capacity_units;
     std::atomic<int64_t> m_unit_cost_ns;
     std::atomic<int64_t> m_burst_ns;
@@ -468,7 +608,12 @@ class LeakyBucketLimiter {
 public:
     LeakyBucketLimiter(double rate, size_t capacity)
         : m_rate_units(detail::to_rate_limiter_units(rate))
+        , m_capacity(capacity)
         , m_capacity_units(detail::to_rate_limiter_units(capacity))
+        , m_unit_cost_ns(m_rate_units > 0
+            ? detail::units_to_ns_ceil(detail::to_rate_limiter_units(static_cast<size_t>(1)), m_rate_units)
+            : 0)
+        , m_burst_ns(detail::saturating_mul_cost(capacity, m_unit_cost_ns))
         , m_water(0)
         , m_tat_ns(detail::steady_now_ns()) {}
 
@@ -478,16 +623,17 @@ public:
      * @return 容量允许返回 true，否则返回 false
      */
     bool try_acquire(size_t amount = 1) {
-        const int64_t requested = detail::to_rate_limiter_units(amount);
-        if (requested == 0) {
+        if (amount == 0) {
             return true;
         }
+        if (amount > m_capacity) {
+            return false;
+        }
 
-        const int64_t rate_units = m_rate_units.load(std::memory_order_acquire);
-        const int64_t max_water = m_capacity_units.load(std::memory_order_acquire);
-        if (rate_units <= 0) {
+        const int64_t requested = detail::to_rate_limiter_units(amount);
+        if (m_rate_units <= 0) {
             int64_t current = m_water.load(std::memory_order_acquire);
-            while (current <= max_water && requested <= max_water - current) {
+            while (current <= m_capacity_units && requested <= m_capacity_units - current) {
                 if (m_water.compare_exchange_weak(current, current + requested,
                         std::memory_order_acq_rel, std::memory_order_acquire)) {
                     return true;
@@ -496,22 +642,20 @@ public:
             return false;
         }
 
-        if (requested > max_water) {
-            return false;
-        }
-
-        const int64_t cost_ns = detail::units_to_ns_ceil(requested, rate_units);
-        const int64_t burst_ns = detail::units_to_ns_floor(max_water, rate_units);
-        if (cost_ns > burst_ns) {
+        const int64_t cost_ns = (amount == 1)
+            ? m_unit_cost_ns
+            : detail::saturating_mul_cost(amount, m_unit_cost_ns);
+        if (cost_ns > m_burst_ns) {
             return false;
         }
 
         const int64_t now = detail::steady_now_ns();
+        const int64_t max_tat = detail::saturating_add_ns(now, m_burst_ns);
         int64_t tat = m_tat_ns.load(std::memory_order_relaxed);
         for (;;) {
             const int64_t base = tat > now ? tat : now;
-            const int64_t next_tat = base + cost_ns;
-            if (next_tat - now > burst_ns) {
+            const int64_t next_tat = detail::saturating_add_ns(base, cost_ns);
+            if (next_tat > max_tat) {
                 return false;
             }
             if (m_tat_ns.compare_exchange_weak(tat, next_tat,
@@ -526,19 +670,17 @@ public:
      * @return 水量（浮点值）
      */
     double current_water() const {
-        const int64_t rate_units = m_rate_units.load(std::memory_order_acquire);
-        if (rate_units <= 0) {
+        if (m_rate_units <= 0) {
             return static_cast<double>(m_water.load(std::memory_order_acquire)) /
                 detail::kRateLimiterPrecision;
         }
-        const int64_t max_water = m_capacity_units.load(std::memory_order_acquire);
         const int64_t now = detail::steady_now_ns();
         const int64_t tat = m_tat_ns.load(std::memory_order_acquire);
         if (tat <= now) {
             return 0.0;
         }
-        const int64_t water_units = detail::ns_to_units_floor(tat - now, rate_units);
-        return static_cast<double>(std::min(max_water, water_units)) /
+        const int64_t water_units = detail::ns_to_units_floor_by_cost(tat - now, m_unit_cost_ns);
+        return static_cast<double>(std::min(m_capacity_units, water_units)) /
             detail::kRateLimiterPrecision;
     }
 
@@ -547,8 +689,7 @@ public:
      * @return 每秒漏水单位数
      */
     double rate() const {
-        return static_cast<double>(m_rate_units.load(std::memory_order_acquire)) /
-            detail::kRateLimiterPrecision;
+        return static_cast<double>(m_rate_units) / detail::kRateLimiterPrecision;
     }
 
     /**
@@ -556,12 +697,15 @@ public:
      * @return 最大水量
      */
     size_t capacity() const {
-        return detail::from_rate_limiter_units(m_capacity_units.load(std::memory_order_acquire));
+        return m_capacity;
     }
 
 private:
-    alignas(kCacheLineSize) std::atomic<int64_t> m_rate_units;
-    std::atomic<int64_t> m_capacity_units;
+    int64_t m_rate_units;
+    size_t m_capacity;
+    int64_t m_capacity_units;
+    int64_t m_unit_cost_ns;
+    int64_t m_burst_ns;
     alignas(kCacheLineSize) std::atomic<int64_t> m_water;
     alignas(kCacheLineSize) std::atomic<int64_t> m_tat_ns;
 };

@@ -146,6 +146,39 @@ REFLECT_FIELDS(BadFieldName, BAD_FIELDS)
 struct EmptyDto {};
 REFLECT_EMPTY(EmptyDto)
 
+struct TemporalAndPolicyDto {
+    json::date d{};
+    json::time t{};
+    json::local_date_time ldt{};
+    json::offset_date_time odt{};
+    int optional_int = 7;
+    std::optional<int> non_null_opt{};
+    std::optional<std::string> omitted_opt{};
+    bool omitted_bool = false;
+    bool presence = false;
+    std::string raw_obj = "{}";
+    std::string raw_any = "null";
+};
+
+constexpr auto reflect_fields(std::type_identity<TemporalAndPolicyDto>) {
+    return std::make_tuple(
+        json::make_field("d", &TemporalAndPolicyDto::d),
+        json::make_field("t", &TemporalAndPolicyDto::t),
+        json::make_field("ldt", &TemporalAndPolicyDto::ldt),
+        json::make_field("odt", &TemporalAndPolicyDto::odt),
+        json::make_field("optional_int", &TemporalAndPolicyDto::optional_int, json::FieldPolicy{.optional = true}),
+        json::make_field("non_null_opt", &TemporalAndPolicyDto::non_null_opt, json::FieldPolicy{.reject_null = true}),
+        json::make_field("omitted_opt", &TemporalAndPolicyDto::omitted_opt, json::FieldPolicy{.omit_empty = true}),
+        json::make_field("omitted_bool", &TemporalAndPolicyDto::omitted_bool, json::FieldPolicy{.omit_false = true}),
+        json::make_field("presence", &TemporalAndPolicyDto::presence, json::FieldPolicy{.optional = true, .presence_object = true}),
+        json::make_field("raw_obj", &TemporalAndPolicyDto::raw_obj, json::FieldPolicy{.raw = true, .object_only = true}),
+        json::make_field("raw_any", &TemporalAndPolicyDto::raw_any, json::FieldPolicy{.raw = true, .reject_null = true})
+    );
+}
+constexpr auto reflect_fields(const TemporalAndPolicyDto&) {
+    return reflect_fields(std::type_identity<TemporalAndPolicyDto>{});
+}
+
 template<class T>
 struct Box { T value; };
 
@@ -375,6 +408,24 @@ int main(int argc, char** argv) {
     cycle->items = cycle;
     passed &= error_is(schema_json(*cycle), ApiErrorCode::kInvalidSchema, "public schema pointer cycle detected");
     cycle->items.reset();
+
+    const auto tp_in = schema_for<fixture::TemporalAndPolicyDto>(SchemaUse::input);
+    const auto tp_out = schema_for<fixture::TemporalAndPolicyDto>(SchemaUse::output);
+    passed &= expect(tp_in && tp_out, "temporal and wire_policy DTO schema");
+    if (tp_in && tp_out) {
+        passed &= expect(tp_in->properties.at("d").type == "string" && tp_in->properties.at("d").format == "date", "json::date format");
+        passed &= expect(tp_in->properties.at("t").type == "string" && tp_in->properties.at("t").format == "time", "json::time format");
+        passed &= expect(tp_in->properties.at("ldt").type == "string" && tp_in->properties.at("ldt").format == "local-date-time", "json::local_date_time format");
+        passed &= expect(tp_in->properties.at("odt").type == "string" && tp_in->properties.at("odt").format == "date-time", "json::offset_date_time format");
+        passed &= expect(!has_required(*tp_in, "optional_int") && has_required(*tp_out, "optional_int"), "wire_policy.optional omitted only on input");
+        passed &= expect(!tp_in->properties.at("non_null_opt").nullable && !tp_out->properties.at("non_null_opt").nullable, "wire_policy.reject_null clears nullable");
+        passed &= expect(!has_required(*tp_out, "omitted_opt") && !has_required(*tp_out, "omitted_bool") && !has_required(*tp_out, "presence"),
+                         "omit_empty/omit_false/presence_object omitted from output required");
+        passed &= expect(tp_in->properties.at("presence").type == "object" && tp_in->properties.at("raw_obj").type == "object" &&
+                         tp_in->properties.at("raw_any").any_value && !tp_in->properties.at("raw_any").nullable,
+                         "presence_object and raw wire_policy shapes");
+        passed &= expect(schema_json(*tp_in).has_value() && schema_json(*tp_out).has_value(), "temporal and wire_policy schema JSON");
+    }
     if (passed) std::cout << "api schema contract passed\n";
     return passed ? 0 : 1;
 }

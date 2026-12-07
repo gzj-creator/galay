@@ -12,8 +12,147 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
+#if __has_include("../../galay-kernel/async/async_byte_stream.h")
+#include "../../galay-kernel/async/async_byte_stream.h"
+#endif
+#if __has_include("../../galay-kernel/common/concepts.h")
+#include "../../galay-kernel/common/concepts.h"
+#endif
+#if __has_include("../../galay-kernel/common/defn.hpp")
+#include "../../galay-kernel/common/defn.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/error.h")
+#include "../../galay-kernel/common/error.h"
+#endif
+#if __has_include("../../galay-kernel/common/host.hpp")
+#include "../../galay-kernel/common/host.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/kernel_config.h")
+#include "../../galay-kernel/common/kernel_config.h"
+#endif
+#if __has_include("../../galay-kernel/common/scheduler_config.h")
+#include "../../galay-kernel/common/scheduler_config.h"
+#endif
+#if __has_include("../../galay-kernel/common/timer.hpp")
+#include "../../galay-kernel/common/timer.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/timer_manager.hpp")
+#include "../../galay-kernel/common/timer_manager.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/timer_manager_mt.hpp")
+#include "../../galay-kernel/common/timer_manager_mt.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/timer_wheel.hpp")
+#include "../../galay-kernel/common/timer_wheel.hpp"
+#endif
+#if __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
+#include "../../galay-kernel/common/timer_wheel_core.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/backend_reactor.h")
+#include "../../galay-kernel/core/backend_reactor.h"
+#endif
+#if __has_include("../../galay-kernel/core/epoll_reactor.h")
+#include "../../galay-kernel/core/epoll_reactor.h"
+#endif
+#if __has_include("../../galay-kernel/core/epoll_scheduler.h")
+#include "../../galay-kernel/core/epoll_scheduler.h"
+#endif
+#if __has_include("../../galay-kernel/core/io_controller.hpp")
+#include "../../galay-kernel/core/io_controller.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_ready_queue.hpp")
+#include "../../galay-kernel/core/io_ready_queue.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_scheduler.hpp")
+#include "../../galay-kernel/core/io_scheduler.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
+#include "../../galay-kernel/core/io_scheduler_adapter.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
+#include "../../galay-kernel/core/io_scheduler_base.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/kqueue_reactor.h")
+#include "../../galay-kernel/core/kqueue_reactor.h"
+#endif
+#if __has_include("../../galay-kernel/core/kqueue_scheduler.h")
+#include "../../galay-kernel/core/kqueue_scheduler.h"
+#endif
+#if __has_include("../../galay-kernel/core/operation_completion.hpp")
+#include "../../galay-kernel/core/operation_completion.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/operation_key.hpp")
+#include "../../galay-kernel/core/operation_key.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/operation_state.hpp")
+#include "../../galay-kernel/core/operation_state.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/ready_entry.h")
+#include "../../galay-kernel/core/ready_entry.h"
+#endif
+#if __has_include("../../galay-kernel/core/sched_loop.hpp")
+#include "../../galay-kernel/core/sched_loop.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/scheduler.hpp")
+#include "../../galay-kernel/core/scheduler.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/scheduler_core.h")
+#include "../../galay-kernel/core/scheduler_core.h"
+#endif
+#if __has_include("../../galay-kernel/core/scheduler_dispatch.hpp")
+#include "../../galay-kernel/core/scheduler_dispatch.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/task.h")
+#include "../../galay-kernel/core/task.h"
+#endif
+#if __has_include("../../galay-kernel/core/task_ref.h")
+#include "../../galay-kernel/core/task_ref.h"
+#endif
+#if __has_include("../../galay-kernel/core/timeout.hpp")
+#include "../../galay-kernel/core/timeout.hpp"
+#endif
+#if __has_include("../../galay-kernel/core/timer_scheduler.h")
+#include "../../galay-kernel/core/timer_scheduler.h"
+#endif
+#if __has_include("../../galay-kernel/core/uring_reactor.h")
+#include "../../galay-kernel/core/uring_reactor.h"
+#endif
+#if __has_include("../../galay-kernel/core/uring_scheduler.h")
+#include "../../galay-kernel/core/uring_scheduler.h"
+#endif
+#if __has_include("../../galay-kernel/core/wake_coordinator.h")
+#include "../../galay-kernel/core/wake_coordinator.h"
+#endif
+#if __has_include("../../galay-kernel/core/waker.h")
+#include "../../galay-kernel/core/waker.h"
+#endif
+#if __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
+#include "../../galay-kernel/parallel/parallel_scheduler.h"
+#endif
+#if __has_include("../../galay-utils/common/cache_line.hpp")
+#include "../../galay-utils/common/cache_line.hpp"
+#endif
+#if __has_include("../../galay-utils/common/defn.hpp")
+#include "../../galay-utils/common/defn.hpp"
+#endif
+#if __has_include("../../galay-utils/common/macro.hpp")
+#include "../../galay-utils/common/macro.hpp"
+#endif
+#if __has_include(<WinSock2.h>)
+#include <WinSock2.h>
+#endif
 #if __has_include(<algorithm>)
 #include <algorithm>
+#endif
+#if __has_include(<arpa/inet.h>)
+#include <arpa/inet.h>
 #endif
 #if __has_include(<array>)
 #include <array>
@@ -27,11 +166,17 @@
 #if __has_include(<cerrno>)
 #include <cerrno>
 #endif
+#if __has_include(<chrono>)
+#include <chrono>
+#endif
 #if __has_include(<compare>)
 #include <compare>
 #endif
 #if __has_include(<concepts>)
 #include <concepts>
+#endif
+#if __has_include(<coroutine>)
+#include <coroutine>
 #endif
 #if __has_include(<cstddef>)
 #include <cstddef>
@@ -39,8 +184,20 @@
 #if __has_include(<cstdint>)
 #include <cstdint>
 #endif
+#if __has_include(<cstring>)
+#include <cstring>
+#endif
+#if __has_include(<ctime>)
+#include <ctime>
+#endif
 #if __has_include(<expected>)
 #include <expected>
+#endif
+#if __has_include(<functional>)
+#include <functional>
+#endif
+#if __has_include(<future>)
+#include <future>
 #endif
 #if __has_include(<galay/cpp/galay-arp/protocol/arp.h>)
 #include <galay/cpp/galay-arp/protocol/arp.h>
@@ -63,11 +220,30 @@
 #if __has_include(<galay/cpp/galay-udp/protocol/udp.h>)
 #include <galay/cpp/galay-udp/protocol/udp.h>
 #endif
+#if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
+#endif
+// liburing 通过 Linux 头文件暴露通用的 BLOCK_SIZE 宏；清理该宏以免与 vendored concurrentqueue 的同名类成员冲突。
+#if __has_include(<liburing.h>)
+#include <liburing.h>
+#endif
+#ifdef BLOCK_SIZE
+#undef BLOCK_SIZE
+#endif
 #if __has_include(<limits>)
 #include <limits>
 #endif
+#if __has_include(<linux/time_types.h>)
+#include <linux/time_types.h>
+#endif
 #if __has_include(<memory>)
 #include <memory>
+#endif
+#if __has_include(<mutex>)
+#include <mutex>
+#endif
+#if __has_include(<netinet/in.h>)
+#include <netinet/in.h>
 #endif
 #if __has_include(<new>)
 #include <new>
@@ -87,6 +263,9 @@
 #if __has_include(<rte_thread.h>)
 #include <rte_thread.h>
 #endif
+#if __has_include(<semaphore>)
+#include <semaphore>
+#endif
 #if __has_include(<span>)
 #include <span>
 #endif
@@ -95,6 +274,36 @@
 #endif
 #if __has_include(<string>)
 #include <string>
+#endif
+#if __has_include(<string_view>)
+#include <string_view>
+#endif
+#if __has_include(<sys/epoll.h>)
+#include <sys/epoll.h>
+#endif
+#if __has_include(<sys/event.h>)
+#include <sys/event.h>
+#endif
+#if __has_include(<sys/socket.h>)
+#include <sys/socket.h>
+#endif
+#if __has_include(<sys/uio.h>)
+#include <sys/uio.h>
+#endif
+#if __has_include(<system_error>)
+#include <system_error>
+#endif
+#if __has_include(<thread>)
+#include <thread>
+#endif
+#if __has_include(<type_traits>)
+#include <type_traits>
+#endif
+#if __has_include(<unistd.h>)
+#include <unistd.h>
+#endif
+#if __has_include(<unordered_map>)
+#include <unordered_map>
 #endif
 #if __has_include(<utility>)
 #include <utility>

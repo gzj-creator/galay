@@ -2,6 +2,7 @@
 #include "../common/ssl_log.h"
 #include <algorithm>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 
 namespace galay::ssl
@@ -10,13 +11,20 @@ namespace galay::ssl
 namespace {
 
 std::once_flag g_ssl_init_once;
+int g_ssl_ctx_ex_data_index = -1;
 
 void initialize_open_ssl() {
     std::call_once(g_ssl_init_once, [] {
         SSL_library_init();
         SSL_load_error_strings();
         OpenSSL_add_all_algorithms();
+        g_ssl_ctx_ex_data_index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
     });
+}
+
+int ssl_ctx_ex_data_index() noexcept {
+    initialize_open_ssl();
+    return g_ssl_ctx_ex_data_index;
 }
 
 const SSL_METHOD* get_method(SslMethod method) {
@@ -59,6 +67,7 @@ SslContext::SslContext(SslMethod method)
 {
     initialize_open_ssl();
 
+    ERR_clear_error();
     m_ctx = SSL_CTX_new(get_method(method));
     if (!m_ctx) {
         SSL_LOG_ERROR("[context] [create]", "SSL_CTX_new failed");
@@ -71,9 +80,9 @@ SslContext::SslContext(SslMethod method)
     // 空闲连接自动释放 OpenSSL 读写缓冲，显著降低高并发空闲 TLS 连接常驻内存
     SSL_CTX_set_mode(m_ctx, SSL_MODE_RELEASE_BUFFERS);
 
-    // 仅在服务端启用 Session 缓存并关闭每 256 次握手的同步自动清理锁竞争；客户端不被动入表
+    // 仅在服务端启用 Session 缓存（保留自动过期清理）；客户端不被动入表
     const long target_cache_mode = is_server_method(method)
-        ? (SSL_SESS_CACHE_SERVER | SSL_SESS_CACHE_NO_AUTO_CLEAR)
+        ? SSL_SESS_CACHE_SERVER
         : SSL_SESS_CACHE_OFF;
     SSL_CTX_set_session_cache_mode(m_ctx, target_cache_mode);
     if ((SSL_CTX_get_session_cache_mode(m_ctx) & target_cache_mode) != target_cache_mode) {
@@ -95,6 +104,7 @@ SslContext::SslContext(SslMethod method)
         }
         SSL_CTX_set_options(m_ctx, SSL_OP_NO_TICKET);
         if (SSL_CTX_set_num_tickets(m_ctx, 0) != 1) {
+            ERR_clear_error();
             SSL_LOG_WARN("[context] [tickets]", "failed to disable default TLS 1.3 tickets");
         }
     }
@@ -159,8 +169,10 @@ std::expected<void, SslError> SslContext::load_certificate(
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_use_certificate_file(m_ctx, certFile.c_str(), static_cast<int>(type)) != 1) {
         unsigned long _cert_err = ERR_get_error();
+        ERR_clear_error();
         SSL_LOG_ERROR("[context] [cert]", "path={} error={}", certFile, ERR_error_string(_cert_err, nullptr));
         return std::unexpected(SslError(SslErrorCode::kCertificateLoadFailed, _cert_err));
     }
@@ -174,6 +186,7 @@ std::expected<void, SslError> SslContext::load_certificate_chain(const std::stri
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_use_certificate_chain_file(m_ctx, certChainFile.c_str()) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kCertificateLoadFailed));
     }
@@ -189,8 +202,10 @@ std::expected<void, SslError> SslContext::load_private_key(
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_use_PrivateKey_file(m_ctx, keyFile.c_str(), static_cast<int>(type)) != 1) {
         unsigned long _key_err = ERR_get_error();
+        ERR_clear_error();
         SSL_LOG_ERROR("[context] [key]", "path={} error={}", keyFile, ERR_error_string(_key_err, nullptr));
         return std::unexpected(SslError(SslErrorCode::kPrivateKeyLoadFailed, _key_err));
     }
@@ -198,6 +213,7 @@ std::expected<void, SslError> SslContext::load_private_key(
     // 验证私钥与证书匹配
     if (SSL_CTX_check_private_key(m_ctx) != 1) {
         unsigned long _mismatch_err = ERR_get_error();
+        ERR_clear_error();
         SSL_LOG_ERROR("[context] [key]", "path={} mismatch error={}", keyFile, ERR_error_string(_mismatch_err, nullptr));
         return std::unexpected(SslError(SslErrorCode::kPrivateKeyMismatch, _mismatch_err));
     }
@@ -211,6 +227,7 @@ std::expected<void, SslError> SslContext::load_ca_certificate(const std::string&
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_load_verify_locations(m_ctx, caFile.c_str(), nullptr) != 1) {
         SSL_LOG_ERROR("[context] [ca]", "path={}", caFile);
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kCACertificateLoadFailed));
@@ -225,6 +242,7 @@ std::expected<void, SslError> SslContext::load_ca_path(const std::string& ca_pat
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_load_verify_locations(m_ctx, nullptr, ca_path.c_str()) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kCACertificateLoadFailed));
     }
@@ -238,6 +256,7 @@ std::expected<void, SslError> SslContext::use_default_ca()
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
+    ERR_clear_error();
     if (SSL_CTX_set_default_verify_paths(m_ctx) != 1) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kCACertificateLoadFailed));
     }
@@ -266,7 +285,9 @@ void SslContext::set_verify_mode(SslVerifyMode mode,
                 if (!ssl_ctx) return preverify_ok;
 
                 // 获取 SslContext 指针
-                SslContext* self = static_cast<SslContext*>(SSL_CTX_get_ex_data(ssl_ctx, 0));
+                const int ex_idx = ssl_ctx_ex_data_index();
+                if (ex_idx < 0) return preverify_ok;
+                SslContext* self = static_cast<SslContext*>(SSL_CTX_get_ex_data(ssl_ctx, ex_idx));
                 if (!self || !self->m_verify_callback) return preverify_ok;
 
                 if (preverify_ok == 0) {
@@ -284,7 +305,10 @@ void SslContext::set_verify_mode(SslVerifyMode mode,
             });
 
         // 存储 this 指针
-        SSL_CTX_set_ex_data(m_ctx, 0, this);
+        const int ex_idx = ssl_ctx_ex_data_index();
+        if (ex_idx >= 0) {
+            (void)SSL_CTX_set_ex_data(m_ctx, ex_idx, this);
+        }
     } else {
         SSL_CTX_set_verify(m_ctx, static_cast<int>(mode), nullptr);
     }
@@ -390,8 +414,9 @@ std::expected<void, SslError> SslContext::set_alpn_protocols(const std::vector<s
         alpn.insert(alpn.end(), proto.begin(), proto.end());
     }
 
+    ERR_clear_error();
     if (SSL_CTX_set_alpn_protos(m_ctx, alpn.data(), static_cast<unsigned int>(alpn.size())) != 0) {
-        return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kALPNSetFailed));
     }
 
     return {};
@@ -455,7 +480,10 @@ void SslContext::refresh_callback_context() noexcept
         return;
     }
     if (m_verify_callback) {
-        SSL_CTX_set_ex_data(m_ctx, 0, this);
+        const int ex_idx = ssl_ctx_ex_data_index();
+        if (ex_idx >= 0) {
+            (void)SSL_CTX_set_ex_data(m_ctx, ex_idx, this);
+        }
     }
     if (!m_alpnSelectProtocols.empty()) {
         SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, this);
@@ -494,6 +522,18 @@ void SslContext::disable_session_cache()
 {
     if (m_ctx) {
         SSL_CTX_set_session_cache_mode(m_ctx, SSL_SESS_CACHE_OFF);
+    }
+}
+
+void SslContext::flush_sessions(long tm)
+{
+    if (m_ctx) {
+        const std::time_t cutoff = (tm == 0) ? std::time(nullptr) : static_cast<std::time_t>(tm);
+#if defined(OPENSSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30400000L
+        SSL_CTX_flush_sessions_ex(m_ctx, cutoff);
+#else
+        SSL_CTX_flush_sessions(m_ctx, static_cast<long>(cutoff));
+#endif
     }
 }
 

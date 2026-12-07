@@ -28,9 +28,16 @@ bool require(bool condition, std::string_view message)
 
 int main()
 {
-    const auto tool_result = json::deserialize<json::Object>(v2::ToolCallResult{}.encode());
-    const auto resource_result = json::deserialize<json::Object>(v2::ReadResourceResult{}.encode());
-    const auto empty_prompt_result = json::deserialize<json::Object>(v2::GetPromptResult{}.encode());
+    const auto tool_encoded = v2::ToolCallResult{}.encode();
+    const auto resource_encoded = v2::ReadResourceResult{}.encode();
+    const auto empty_prompt_encoded = v2::GetPromptResult{}.encode();
+    if (!require(tool_encoded.has_value() && resource_encoded.has_value() && empty_prompt_encoded.has_value(),
+                 "empty v2 results failed to encode")) {
+        return 1;
+    }
+    const auto tool_result = json::deserialize<json::Object>(*tool_encoded);
+    const auto resource_result = json::deserialize<json::Object>(*resource_encoded);
+    const auto empty_prompt_result = json::deserialize<json::Object>(*empty_prompt_encoded);
     if (!require(tool_result && tool_result->contains("content") &&
                      tool_result->at("content").text == "[]" && !tool_result->contains("ttlMs") &&
                      resource_result && resource_result->contains("contents") &&
@@ -63,10 +70,14 @@ int main()
     meta.clientCapabilities = "{}";
     meta.clientInfo = v2::Implementation{.name = "protocol-test", .version = "1.0.0"};
 
+    auto discover_params = v2::make_request_params(meta);
+    if (!require(discover_params.has_value(), "make_request_params failed")) {
+        return 1;
+    }
     v2::JsonRpcRequest discover;
     discover.id = 7;
     discover.method = v2::Methods::SERVER_DISCOVER;
-    discover.params = v2::make_request_params(meta);
+    discover.params = std::move(*discover_params);
 
     const auto request_wire = json::serialize(discover);
     if (!require(request_wire && v2::parse_request(*request_wire).has_value(),
@@ -74,7 +85,11 @@ int main()
         return 1;
     }
 
-    auto parsed = v2::parse_request(discover.encode());
+    const auto discover_encoded = discover.encode();
+    if (!require(discover_encoded.has_value(), "discover.encode() failed")) {
+        return 1;
+    }
+    auto parsed = v2::parse_request(*discover_encoded);
     if (!require(parsed.has_value(), "valid v2 discover request was rejected")) {
         return 1;
     }
@@ -88,7 +103,11 @@ int main()
     }
 
     discover.id = std::string("discover-8");
-    auto stringId = v2::parse_request(discover.encode());
+    const auto string_encoded = discover.encode();
+    if (!require(string_encoded.has_value(), "discover string id encode failed")) {
+        return 1;
+    }
+    auto stringId = v2::parse_request(*string_encoded);
     if (!require(stringId.has_value() &&
                      std::get<std::string>(stringId->request.id) == "discover-8",
                  "string request id was not preserved")) {
@@ -126,8 +145,9 @@ int main()
 
     auto unsupported = v2::make_unsupported_protocol_version_response(
         9, "1900-01-01", {v2::MCP_VERSION});
-    if (!require(unsupported.find("\"code\":-32022") != std::string::npos &&
-                     unsupported.find("\"supported\":[\"2026-07-28\"]") != std::string::npos,
+    if (!require(unsupported.has_value() &&
+                     unsupported->find("\"code\":-32022") != std::string::npos &&
+                     unsupported->find("\"supported\":[\"2026-07-28\"]") != std::string::npos,
                  "unsupported-version response does not match the v2 schema")) {
         return 1;
     }
@@ -140,7 +160,11 @@ int main()
     discovery.cacheScope = v2::CacheScope::Public;
     discovery.serverInfo = v2::Implementation{.name = "test-server", .version = "2.0.0"};
 
-    const auto discoveryJson = discovery.encode();
+    const auto discoveryEncoded = discovery.encode();
+    if (!require(discoveryEncoded.has_value(), "discovery.encode() failed")) {
+        return 1;
+    }
+    const auto& discoveryJson = *discoveryEncoded;
     if (!require(discoveryJson.find("\"resultType\":\"complete\"") != std::string::npos &&
                      discoveryJson.find("\"ttlMs\":30000") != std::string::npos &&
                      discoveryJson.find("\"cacheScope\":\"public\"") != std::string::npos &&
@@ -168,7 +192,9 @@ int main()
     tool.description = "Echo text";
     tool.inputSchema = R"({"type":"object","properties":{"text":{"type":"string"}}})";
     tool.outputSchema = R"({"type":"object"})";
-    auto toolDocument = json::parse(tool.encode());
+    auto toolEncoded = tool.encode();
+    if (!require(toolEncoded.has_value(), "tool.encode() failed")) return 1;
+    auto toolDocument = json::parse(*toolEncoded);
     auto parsedTool = toolDocument
         ? v2::Tool::decode(toolDocument.value())
         : std::expected<v2::Tool, McpError>(std::unexpected(McpError::parse_error(toolDocument.error())));
@@ -191,7 +217,9 @@ int main()
     resource.name = "hello";
     resource.mimeType = "text/plain";
     resource.size = 5;
-    auto resourceDocument = json::parse(resource.encode());
+    auto resourceEncoded = resource.encode();
+    if (!require(resourceEncoded.has_value(), "resource.encode() failed")) return 1;
+    auto resourceDocument = json::parse(*resourceEncoded);
     auto parsedResource = resourceDocument
         ? v2::Resource::decode(resourceDocument.value())
         : std::expected<v2::Resource, McpError>(std::unexpected(McpError::parse_error(resourceDocument.error())));
@@ -204,7 +232,9 @@ int main()
     prompt.name = "review";
     prompt.arguments.push_back(v2::PromptArgument{
         .name = "code", .description = "Code to review", .required = true});
-    auto promptDocument = json::parse(prompt.encode());
+    auto promptEncoded = prompt.encode();
+    if (!require(promptEncoded.has_value(), "prompt.encode() failed")) return 1;
+    auto promptDocument = json::parse(*promptEncoded);
     auto parsedPrompt = promptDocument
         ? v2::Prompt::decode(promptDocument.value())
         : std::expected<v2::Prompt, McpError>(std::unexpected(McpError::parse_error(promptDocument.error())));
@@ -219,7 +249,9 @@ int main()
     filter.promptsListChanged = true;
     filter.resourcesListChanged = true;
     filter.resourceSubscriptions = {"mem://hello", "mem://config"};
-    auto filterDocument = json::parse(filter.encode());
+    auto filterEncoded = filter.encode();
+    if (!require(filterEncoded.has_value(), "filter.encode() failed")) return 1;
+    auto filterDocument = json::parse(*filterEncoded);
     auto parsedFilter = filterDocument
         ? v2::SubscriptionFilter::decode(filterDocument.value())
         : std::expected<v2::SubscriptionFilter, McpError>(
@@ -238,8 +270,10 @@ int main()
                  "malformed subscription filter was accepted")) {
         return 1;
     }
-    const auto acknowledged = v2::make_subscription_acknowledged_notification(
+    const auto acknowledgedRes = v2::make_subscription_acknowledged_notification(
         std::string("listen-1"), filter);
+    if (!require(acknowledgedRes.has_value(), "make_subscription_acknowledged_notification failed")) return 1;
+    const auto& acknowledged = *acknowledgedRes;
     if (!require(acknowledged.find(
                      "\"method\":\"notifications/subscriptions/acknowledged\"") !=
                      std::string::npos &&
@@ -250,10 +284,12 @@ int main()
                  "subscription acknowledgement is missing its filter or id")) {
         return 1;
     }
-    const auto resourceUpdated = v2::make_subscription_notification(
+    const auto resourceUpdatedRes = v2::make_subscription_notification(
         v2::NotificationMethods::RESOURCES_UPDATED,
         int64_t{7},
         std::optional<std::string_view>("mem://hello"));
+    if (!require(resourceUpdatedRes.has_value(), "make_subscription_notification failed")) return 1;
+    const auto& resourceUpdated = *resourceUpdatedRes;
     if (!require(resourceUpdated.find("\"uri\":\"mem://hello\"") !=
                          std::string::npos &&
                      resourceUpdated.find(
@@ -262,8 +298,10 @@ int main()
                  "resource update notification is missing its uri or subscription id")) {
         return 1;
     }
-    const auto listenComplete = v2::make_subscription_complete_response(
+    const auto listenCompleteRes = v2::make_subscription_complete_response(
         std::string("listen-1"));
+    if (!require(listenCompleteRes.has_value(), "make_subscription_complete_response failed")) return 1;
+    const auto& listenComplete = *listenCompleteRes;
     if (!require(listenComplete.find("\"resultType\":\"complete\"") !=
                          std::string::npos &&
                      listenComplete.find(
@@ -288,7 +326,9 @@ int main()
     list.items = {R"({"name":"echo","inputSchema":{"type":"object"}})"};
     list.ttlMs = 1000;
     list.cacheScope = v2::CacheScope::Private;
-    const auto listJson = list.encode();
+    const auto listEncoded = list.encode();
+    if (!require(listEncoded.has_value(), "list.encode() failed")) return 1;
+    const auto& listJson = *listEncoded;
     if (!require(listJson.find("\"resultType\":\"complete\"") != std::string::npos &&
                      listJson.find("\"cacheScope\":\"private\"") != std::string::npos,
                  "cacheable list result is missing required v2 fields")) {
@@ -314,9 +354,13 @@ int main()
     }
 
     auto callResult = v2::ToolCallResult::text("hello");
-    callResult.structuredContent = R"({"echo":"hello"})";
-    const auto callResponse = v2::make_result_response(std::string("call-1"), callResult.encode());
-    auto parsedCallResponse = v2::parse_response(callResponse);
+    if (!require(callResult.has_value(), "ToolCallResult::text failed")) return 1;
+    callResult->structuredContent = R"({"echo":"hello"})";
+    const auto callResultEncoded = callResult->encode();
+    if (!require(callResultEncoded.has_value(), "callResult->encode() failed")) return 1;
+    const auto callResponse = v2::make_result_response(std::string("call-1"), *callResultEncoded);
+    if (!require(callResponse.has_value(), "make_result_response failed")) return 1;
+    auto parsedCallResponse = v2::parse_response(*callResponse);
     if (!require(parsedCallResponse.has_value() && parsedCallResponse->response.hasResult &&
                      !parsedCallResponse->response.hasError &&
                      std::get<std::string>(parsedCallResponse->response.id) == "call-1",
@@ -324,8 +368,9 @@ int main()
         return 1;
     }
 
-    auto parsedErrorResponse = v2::parse_response(
-        v2::make_error_response(int64_t{3}, v2::ErrorCodes::INVALID_PARAMS, "bad params"));
+    const auto errRespWire = v2::make_error_response(int64_t{3}, v2::ErrorCodes::INVALID_PARAMS, "bad params");
+    if (!require(errRespWire.has_value(), "make_error_response failed")) return 1;
+    auto parsedErrorResponse = v2::parse_response(*errRespWire);
     if (!require(parsedErrorResponse.has_value() &&
                      !parsedErrorResponse->response.hasResult &&
                      parsedErrorResponse->response.hasError,
@@ -386,7 +431,10 @@ int main()
     }
 
     const auto readResult = v2::ReadResourceResult::text("mem://hello", "hello", "text/plain");
-    const auto readJson = readResult.encode();
+    if (!require(readResult.has_value(), "ReadResourceResult::text failed")) return 1;
+    const auto readEncoded = readResult->encode();
+    if (!require(readEncoded.has_value(), "readResult->encode() failed")) return 1;
+    const auto& readJson = *readEncoded;
     if (!require(readJson.find("\"resultType\":\"complete\"") != std::string::npos &&
                      readJson.find("\"uri\":\"mem://hello\"") != std::string::npos &&
                      readJson.find("\"text\":\"hello\"") != std::string::npos,
@@ -396,8 +444,9 @@ int main()
 
     v2::GetPromptResult prompt_result;
     prompt_result.messages = {R"({"role":"user","content":{"type":"text","text":"Review"}})"};
-    if (!require(prompt_result.encode().find("\"resultType\":\"complete\"") !=
-                     std::string::npos,
+    const auto promptResultEncoded = prompt_result.encode();
+    if (!require(promptResultEncoded.has_value() &&
+                     promptResultEncoded->find("\"resultType\":\"complete\"") != std::string::npos,
                  "v2 prompt result is missing resultType")) {
         return 1;
     }

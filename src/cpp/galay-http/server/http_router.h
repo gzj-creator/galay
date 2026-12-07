@@ -73,6 +73,7 @@ struct HttpRouteEntry {
     HttpRouteHandler handler;
     HttpRequestHandler request_handler;
     HttpFastHandler fast_handler;
+    bool managed_conn_handler = false;
 };
 
 /**
@@ -186,6 +187,7 @@ public:
     }
 
     bool has_connection_handlers() const;
+    bool has_unmanaged_connection_handlers() const;
 
     /**
      * @brief 零分配路由匹配（热路径专用，直接填充 RouteParamsView 并返回路由条目指针）
@@ -321,6 +323,11 @@ private:
      * @param handler 处理函数
      * @return 无返回值
      */
+    template<HttpMethod... Methods>
+    void add_managed_handler(const std::string& path, HttpRouteHandler handler) {
+        (add_route(Methods, path, HttpRouteEntry{handler, {}, {}, true}), ...);
+    }
+
     void add_handler_internal(HttpMethod method, const std::string& path, HttpRouteHandler handler);
     void add_route(HttpMethod method, const std::string& path, HttpRouteEntry handlers);
 

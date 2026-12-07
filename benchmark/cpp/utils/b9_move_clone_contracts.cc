@@ -71,7 +71,8 @@ void print_result(const Result& result) {
 }
 
 galay::utils::BloomFilter<uint64_t> make_bloom(std::size_t items) {
-    auto filter = galay::utils::BloomFilter<uint64_t>::from_expected_items(items, 0.01);
+    auto filter_res = galay::utils::BloomFilter<uint64_t>::from_expected_items(items, 0.01);
+    auto filter = std::move(*filter_res);
     for (std::size_t i = 0; i < items; ++i) {
         filter.add_hash(stable_hash(i));
     }
@@ -138,13 +139,14 @@ int main(int argc, char** argv) {
     }
 
     print_result(measure("Bloom construct", iterations, [&](std::size_t i) {
-        auto filter = galay::utils::BloomFilter<uint64_t>::from_expected_items(items, 0.01);
-        filter.add_hash(stable_hash(i));
-        return filter.bit_count() + filter.insertion_count();
+        auto filter_res = galay::utils::BloomFilter<uint64_t>::from_expected_items(items, 0.01);
+        filter_res->add_hash(stable_hash(i));
+        return filter_res->bit_count() + filter_res->insertion_count();
     }));
 
     const auto huffmanData = make_huffman_data(items);
-    const auto huffman = galay::utils::HuffmanBuilder<char>::build_from_data(huffmanData);
+    const auto huffman_res = galay::utils::HuffmanBuilder<char>::build_from_data(huffmanData);
+    const auto& huffman = *huffman_res;
     print_result(measure("Huffman clone", iterations, [&](std::size_t i) {
         auto copy = huffman.clone();
         return copy.size() + (copy.has_symbol(static_cast<char>('a' + (i % 8))) ? 1u : 0u);
@@ -164,21 +166,22 @@ int main(int argc, char** argv) {
 
     print_result(measure("Huffman build", iterations, [&](std::size_t) {
         auto table = galay::utils::HuffmanBuilder<char>::build_from_data(huffmanData);
-        return table.size();
+        return table ? table->size() : 0u;
     }));
 
     const std::string payload(items, 'x');
-    const galay::utils::Bytes bytes(payload.data(), payload.size());
+    const auto bytes_res = galay::utils::Bytes::create(payload.data(), payload.size());
+    const auto& bytes = *bytes_res;
     print_result(measure("Bytes clone", iterations, [&](std::size_t) {
         auto copy = bytes.clone();
-        return copy.size() + copy.capacity();
+        return copy ? (copy->size() + copy->capacity()) : 0u;
     }));
 
     {
         std::vector<galay::utils::Bytes> copies;
         copies.reserve(iterations);
         for (std::size_t i = 0; i < iterations; ++i) {
-            copies.emplace_back(bytes.clone());
+            copies.emplace_back(std::move(*bytes.clone()));
         }
         print_result(measure("Bytes move", iterations, [&](std::size_t i) {
             galay::utils::Bytes moved(std::move(copies[i]));
@@ -187,8 +190,8 @@ int main(int argc, char** argv) {
     }
 
     print_result(measure("Bytes construct", iterations, [&](std::size_t) {
-        galay::utils::Bytes constructed(payload.data(), payload.size());
-        return constructed.size() + constructed.capacity();
+        auto constructed = galay::utils::Bytes::create(payload.data(), payload.size());
+        return constructed ? (constructed->size() + constructed->capacity()) : 0u;
     }));
 
     const std::string prefix(ringCapacity / 2, 'a');

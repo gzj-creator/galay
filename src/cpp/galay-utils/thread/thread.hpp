@@ -3,14 +3,17 @@
 
 #include "../common/defn.hpp"
 #include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
+#include <atomic>
 #include <chrono>
-#include <thread>
-#include <vector>
+#include <expected>
 #include <functional>
 #include <future>
-#include <atomic>
 #include <memory>
-#include <stdexcept>
+#include <semaphore>
+#include <thread>
+#include <type_traits>
+#include <utility>
+#include <vector>
 
 namespace galay::utils {
 
@@ -18,10 +21,29 @@ namespace galay::utils {
  * @file thread.hpp
  * @brief 线程池和任务等待器
  * @author galay-utils
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供高性能线程池（ThreadPool）和任务等待器（TaskWaiter）等并发工具。
+ * @details 提供零异常高性能线程池（ThreadPool）和共享状态任务等待器（TaskWaiter）。
  */
+
+/// 线程池提交错误码
+enum class ThreadPoolError {
+    kStopped,       ///< 线程池已停止，拒绝新任务
+    kEnqueueFailed, ///< 无锁队列分配或入队失败
+};
+
+/**
+ * @brief 获取 ThreadPoolError 的静态描述字符串
+ */
+[[nodiscard]] inline constexpr const char* thread_pool_error_string(ThreadPoolError error) noexcept {
+    switch (error) {
+    case ThreadPoolError::kStopped:
+        return "thread pool is stopped";
+    case ThreadPoolError::kEnqueueFailed:
+        return "thread pool task enqueue failed";
+    }
+    return "unknown thread pool error";
+}
 
 /**
  * @brief 高性能线程池
@@ -53,15 +75,16 @@ public:
 
     /**
      * @brief 提交带返回值的异步任务
-     * @tparam F 函数类型
-     * @tparam Args 参数类型
-     * @param f 待执行的函数
-     * @param args 函数参数
-     * @return 包含返回值的 future 对象
+     * @return 成功返回 std::future，失败返回 ThreadPoolError
      */
     template<typename F, typename... Args>
-    auto add_task(F&& f, Args&&... args) -> std::future<std::invoke_result_t<F, Args...>> {
+    [[nodiscard]] auto add_task(F&& f, Args&&... args)
+        -> std::expected<std::future<std::invoke_result_t<F, Args...>>, ThreadPoolError> {
         using ReturnType = std::invoke_result_t<F, Args...>;
+
+        if (!m_accepting.load(std::memory_order_acquire)) {
+            return std::unexpected(ThreadPoolError::kStopped);
+        }
 
         auto task = std::make_shared<std::packaged_task<ReturnType()>>(
             std::bind(std::forward<F>(f), std::forward<Args>(args)...)
@@ -69,8 +92,9 @@ public:
 
         std::future<ReturnType> result = task->get_future();
 
-        if (!enqueue_task([task]() { (*task)(); })) {
-            throw std::runtime_error("ThreadPool is stopped");
+        auto enqueued = enqueue_task([task]() { (*task)(); });
+        if (!enqueued) {
+            return std::unexpected(enqueued.error());
         }
 
         return result;
@@ -78,38 +102,33 @@ public:
 
     /**
      * @brief 执行无返回值的异步任务
-     * @tparam F 函数类型
-     * @param f 待执行的函数
-     * @return 无返回值
+     * @return 入队成功返回 true，线程池已停止或入队失败返回 false
      */
     template<typename F>
-    void execute(F&& f) {
-        (void)enqueue_task(std::function<void()>(std::forward<F>(f)));
+    bool execute(F&& f) {
+        return enqueue_task(std::function<void()>(std::forward<F>(f))).has_value();
     }
 
     /**
-     * @brief 获取线程数量
-     * @return 对应的大小或数量
+     * @brief 提交无返回值的异步任务并返回显式错误原因
      */
-    size_t thread_count() const { return m_workers.size(); }
+    template<typename F>
+    [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) {
+        return enqueue_task(std::function<void()>(std::forward<F>(f)));
+    }
 
-    /**
-     * @brief 获取待处理任务数量
-     * @return 待处理任务数量
-     */
-    size_t pending_tasks() const {
+    size_t thread_count() const noexcept { return m_workers.size(); }
+
+    size_t pending_tasks() const noexcept {
         return m_pendingTasks.load(std::memory_order_acquire);
     }
 
-    /**
-     * @brief 判断线程池是否已停止
-     * @return 满足所检查条件时返回 true，否则返回 false
-     */
-    bool is_stopped() const { return m_stopped; }
+    bool is_stopped() const noexcept {
+        return m_stopped.load(std::memory_order_acquire);
+    }
 
     /**
      * @brief 阻塞等待所有任务完成
-     * @return 无返回值
      * @warning 会阻塞当前线程，不要在协程中使用
      */
     void wait_all() {
@@ -122,7 +141,6 @@ public:
 
     /**
      * @brief 优雅停止线程池（等待所有任务完成后停止）
-     * @return 无返回值
      */
     void stop() {
         if (m_stopped.exchange(true, std::memory_order_acq_rel)) {
@@ -143,7 +161,6 @@ public:
 
     /**
      * @brief 立即停止线程池（丢弃所有未完成任务）
-     * @return 无返回值
      */
     void stop_now() {
         if (m_stopped.exchange(true, std::memory_order_acq_rel)) {
@@ -171,7 +188,7 @@ public:
     }
 
 private:
-    bool begin_submit() {
+    bool begin_submit() noexcept {
         while (true) {
             if (!m_accepting.load(std::memory_order_acquire)) {
                 return false;
@@ -186,13 +203,13 @@ private:
         }
     }
 
-    void end_submit() {
+    void end_submit() noexcept {
         if (m_submitters.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             m_submitters.notify_all();
         }
     }
 
-    void wait_for_submitters() {
+    void wait_for_submitters() noexcept {
         size_t submitters = m_submitters.load(std::memory_order_acquire);
         while (submitters != 0) {
             m_submitters.wait(submitters, std::memory_order_acquire);
@@ -200,9 +217,9 @@ private:
         }
     }
 
-    bool enqueue_task(std::function<void()> task) {
+    std::expected<void, ThreadPoolError> enqueue_task(std::function<void()> task) {
         if (!begin_submit()) {
-            return false;
+            return std::unexpected(ThreadPoolError::kStopped);
         }
 
         m_pendingTasks.fetch_add(1, std::memory_order_acq_rel);
@@ -214,25 +231,28 @@ private:
         if (!enqueued) {
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
             finish_queued_task();
-            throw std::bad_alloc();
+            return std::unexpected(ThreadPoolError::kEnqueueFailed);
         }
 
-        return true;
+        return {};
     }
 
-    void enqueue_stop_signals() {
+    void enqueue_stop_signals() noexcept {
         for (size_t i = 0; i < m_workers.size(); ++i) {
-            (void)m_tasks.enqueue(std::function<void()>{});
+            if (!m_tasks.enqueue(std::function<void()>{})) {
+                // OOM fallback: workers use wait_dequeue_timed and observe m_stopped without hanging.
+                break;
+            }
         }
     }
 
-    void finish_queued_task() {
+    void finish_queued_task() noexcept {
         if (m_unfinishedTasks.fetch_sub(1, std::memory_order_acq_rel) == 1) {
             m_unfinishedTasks.notify_all();
         }
     }
 
-    void finish_active_task() {
+    void finish_active_task() noexcept {
         m_activeTasks.fetch_sub(1, std::memory_order_acq_rel);
         finish_queued_task();
     }
@@ -240,7 +260,12 @@ private:
     void worker_loop() {
         while (true) {
             std::function<void()> task;
-            m_tasks.wait_dequeue(task);
+            if (!m_tasks.wait_dequeue_timed(task, std::chrono::milliseconds(20))) {
+                if (m_stopped.load(std::memory_order_acquire)) {
+                    return;
+                }
+                continue;
+            }
 
             if (!task) {
                 if (m_stopped.load(std::memory_order_acquire)) {
@@ -252,12 +277,7 @@ private:
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
             m_activeTasks.fetch_add(1, std::memory_order_acq_rel);
 
-            try {
-                task();
-            } catch (...) {
-                finish_active_task();
-                throw;
-            }
+            task();
             finish_active_task();
         }
     }
@@ -274,75 +294,115 @@ private:
 
 /**
  * @brief 任务等待器
- * @details 用于等待线程池中的多个任务完成。
+ * @details 使用 shared_ptr 状态持有引用计数与信号量，即使 wait_for 超时后销毁 TaskWaiter
+ *          也不会在后台任务完成时触发 UAF，同时消除 wait_for 的 100% CPU 自旋。
  */
 class TaskWaiter {
 public:
-    TaskWaiter() : m_count(0) {}
+    TaskWaiter() : m_state(std::make_shared<State>()) {}
 
     /**
      * @brief 向线程池添加任务并跟踪计数
-     * @tparam F 函数类型
-     * @param pool 线程池引用
-     * @param f 待执行的任务
-     * @return 无返回值
+     * @return 成功返回空 expected，失败返回 ThreadPoolError
      */
     template<typename F>
-    void add_task(ThreadPool& pool, F&& f) {
-        m_count.fetch_add(1, std::memory_order_acq_rel);
-        try {
-            (void)pool.add_task([this, func = std::forward<F>(f)]() {
-                try {
-                    func();
-                } catch (...) {
-                }
-                finish_one();
-            });
-        } catch (...) {
-            finish_one();
-            throw;
+    std::expected<void, ThreadPoolError> add_task(ThreadPool& pool, F&& f) {
+        auto state = m_state;
+        state->count.fetch_add(1, std::memory_order_acq_rel);
+        auto submitted = pool.submit([state, func = std::forward<F>(f)]() mutable {
+            func();
+            state->finish_one();
+        });
+        if (!submitted) {
+            state->finish_one();
+            return submitted;
         }
+        return {};
     }
 
     /**
      * @brief 阻塞等待所有任务完成
-     * @return 无返回值
      * @warning 会阻塞当前线程，不要在协程中使用
      */
     void wait() {
-        size_t count = m_count.load(std::memory_order_acquire);
+        size_t count = m_state->count.load(std::memory_order_acquire);
         while (count != 0) {
-            m_count.wait(count, std::memory_order_acquire);
-            count = m_count.load(std::memory_order_acquire);
+            m_state->count.wait(count, std::memory_order_acquire);
+            count = m_state->count.load(std::memory_order_acquire);
         }
     }
 
     /**
-     * @brief 带超时的阻塞等待
-     * @param timeout 超时时长
-     * @return 在超时前完成等待时返回 true，否则返回 false
+     * @brief 带超时的低功耗阻塞等待（无忙等自旋）
      * @warning 会阻塞当前线程，不要在协程中使用
      */
     template<typename Rep, typename Period>
     bool wait_for(const std::chrono::duration<Rep, Period>& timeout) {
-        const auto deadline = std::chrono::steady_clock::now() + timeout;
-        while (m_count.load(std::memory_order_acquire) != 0) {
+        if (m_state->count.load(std::memory_order_acquire) == 0) {
+            return true;
+        }
+        if (timeout <= std::chrono::duration<Rep, Period>::zero()) {
+            return m_state->count.load(std::memory_order_acquire) == 0;
+        }
+
+        const auto now = std::chrono::steady_clock::now();
+        const auto clamped = std::chrono::duration_cast<std::chrono::steady_clock::duration>(timeout);
+        const auto deadline = (clamped > std::chrono::steady_clock::time_point::max() - now)
+            ? std::chrono::steady_clock::time_point::max()
+            : (now + clamped);
+
+        while (m_state->count.load(std::memory_order_acquire) != 0) {
             if (std::chrono::steady_clock::now() >= deadline) {
                 return false;
             }
-            std::this_thread::yield();
+
+            m_state->timed_waiters.fetch_add(1, std::memory_order_seq_cst);
+            if (m_state->count.load(std::memory_order_seq_cst) == 0) {
+                m_state->cancel_or_drain_timed_waiter();
+                return true;
+            }
+
+            if (!m_state->sem.try_acquire_until(deadline)) {
+                m_state->cancel_or_drain_timed_waiter();
+                return m_state->count.load(std::memory_order_acquire) == 0;
+            }
         }
         return true;
     }
 
 private:
-    void finish_one() {
-        if (m_count.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-            m_count.notify_all();
-        }
-    }
+    struct State {
+        std::atomic<size_t> count{0};
+        std::atomic<size_t> timed_waiters{0};
+        std::counting_semaphore<> sem{0};
 
-    std::atomic<size_t> m_count;
+        void finish_one() noexcept {
+            if (count.fetch_sub(1, std::memory_order_seq_cst) == 1) {
+                count.notify_all();
+                const size_t waiters = timed_waiters.exchange(0, std::memory_order_seq_cst);
+                if (waiters > 0) {
+                    sem.release(static_cast<std::ptrdiff_t>(waiters));
+                }
+            }
+        }
+
+        void cancel_or_drain_timed_waiter() noexcept {
+            size_t observed = timed_waiters.load(std::memory_order_acquire);
+            while (observed > 0) {
+                if (timed_waiters.compare_exchange_weak(
+                        observed, observed - 1,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    return;
+                }
+            }
+            if (!sem.try_acquire()) {
+                // Concurrent finish_one exchanged timed_waiters and is about to call sem.release.
+            }
+        }
+    };
+
+    std::shared_ptr<State> m_state;
 };
 
 } // namespace galay::utils

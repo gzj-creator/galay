@@ -155,6 +155,7 @@ namespace galay::http
             case kInvalidChunkFormat:
             case kInvalidChunkLength:
             case kChunkHasError:
+            case kChunkSizeConvertError:
                 return HttpStatusCode::BadRequest_400;
                 
             case kBodyInComplete:

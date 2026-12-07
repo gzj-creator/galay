@@ -187,6 +187,17 @@ constexpr auto reflect_fields(std::type_identity<EnvelopeFields>) {
 inline EnvelopeFields to_wire(const JsonRpcRequest& value) {
     return {JSONRPC_VERSION, value.id, value.method, value.params, {}, {}};
 }
+struct ErrorEnvelopeFields {
+    std::string version{JSONRPC_VERSION};
+    std::optional<RequestId> id;
+    std::string error;
+};
+constexpr auto reflect_fields(std::type_identity<ErrorEnvelopeFields>) {
+    return std::make_tuple(
+        json::make_field("jsonrpc", &ErrorEnvelopeFields::version),
+        json::make_field("id", &ErrorEnvelopeFields::id),
+        json::make_field("error", &ErrorEnvelopeFields::error, json::FieldPolicy{.raw = true}));
+}
 struct ToolResultFields {
     std::string result_type{"complete"};
     std::optional<ServerMeta> meta;

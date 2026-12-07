@@ -200,15 +200,14 @@ int KqueueReactor::update_simple_interest(IOController* controller,
         const int16_t filter = slot == IOController::READ ? EVFILT_READ : EVFILT_WRITE;
         const uint16_t flags = desired ? static_cast<uint16_t>(EV_ADD | EV_CLEAR)
                                        : static_cast<uint16_t>(EV_DELETE);
-        struct kevent change;
-        EV_SET(&change,
-               controller->m_handle.fd,
-               filter,
-               flags,
-               0,
-               0,
-               desired ? encode_event_token(controller->m_handle.fd, entry->generation) : nullptr);
-        m_pending_changes.push_back(change);
+        m_pending_changes.push_back(PendingChange{
+            .entry = desired ? entry : nullptr,
+            .fd = controller->m_handle.fd,
+            .filter = filter,
+            .flags = flags,
+            .fflags = 0,
+            .data = 0,
+        });
     }
     controller->m_simple_armed_mask = new_simple;
 
@@ -234,10 +233,12 @@ void KqueueReactor::discard_pending_changes(IOController* controller) {
         return;
     }
 
-    const uintptr_t fd = static_cast<uintptr_t>(controller->m_handle.fd);
+    const int fd = controller->m_handle.fd;
+    auto* entry = find_entry(fd);
     size_t index = 0;
     while (index < m_pending_changes.size()) {
-        if (m_pending_changes[index].ident == fd) {
+        if (m_pending_changes[index].fd == fd ||
+            (entry != nullptr && m_pending_changes[index].entry == entry)) {
             const auto next = m_pending_changes.erase(m_pending_changes.begin() + index);
             index = static_cast<size_t>(next - m_pending_changes.begin());
             continue;
@@ -251,10 +252,13 @@ void KqueueReactor::discard_pending_changes(IOController* controller, int16_t fi
         return;
     }
 
-    const uintptr_t fd = static_cast<uintptr_t>(controller->m_handle.fd);
+    const int fd = controller->m_handle.fd;
+    auto* entry = find_entry(fd);
     size_t index = 0;
     while (index < m_pending_changes.size()) {
-        if (m_pending_changes[index].ident == fd && m_pending_changes[index].filter == filter) {
+        if ((m_pending_changes[index].fd == fd ||
+             (entry != nullptr && m_pending_changes[index].entry == entry)) &&
+            m_pending_changes[index].filter == filter) {
             const auto next = m_pending_changes.erase(m_pending_changes.begin() + index);
             index = static_cast<size_t>(next - m_pending_changes.begin());
             continue;
@@ -314,6 +318,30 @@ void KqueueReactor::stop_accepts()
     }
 }
 
+void KqueueReactor::stop_non_accepts()
+{
+    m_pending_changes.clear();
+    std::vector<IOController*> controllers;
+    for (auto& chunk : m_fd_chunks) {
+        if (!chunk) {
+            continue;
+        }
+        for (auto& entry : *chunk) {
+            if (entry.controller != nullptr) {
+                controllers.push_back(entry.controller);
+            }
+        }
+    }
+
+    std::vector<Waker> pending;
+    for (auto* controller : controllers) {
+        detail::fail_parked_controller_awaitables(controller, pending);
+    }
+    for (auto& waker : pending) {
+        waker.wake_up();
+    }
+}
+
 int KqueueReactor::add_connect(IOController* controller) {
     auto* awaitable = controller->get_awaitable<ConnectAwaitable>();
     if (awaitable == nullptr) return -1;
@@ -331,7 +359,8 @@ int KqueueReactor::add_connect(IOController* controller) {
 int KqueueReactor::add_recv(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::READ, true);
@@ -340,7 +369,8 @@ int KqueueReactor::add_recv(IOController* controller) {
 int KqueueReactor::add_send(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::WRITE, true);
@@ -349,7 +379,8 @@ int KqueueReactor::add_send(IOController* controller) {
 int KqueueReactor::add_readv(IOController* controller) {
     auto* awaitable = controller->get_awaitable<ReadvAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::READ, true);
@@ -358,7 +389,8 @@ int KqueueReactor::add_readv(IOController* controller) {
 int KqueueReactor::add_writev(IOController* controller) {
     auto* awaitable = controller->get_awaitable<WritevAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::WRITE, true);
@@ -455,7 +487,8 @@ int KqueueReactor::add_file_write(IOController* controller) {
 int KqueueReactor::add_recv_from(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvFromAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::READ, true);
@@ -464,7 +497,8 @@ int KqueueReactor::add_recv_from(IOController* controller) {
 int KqueueReactor::add_send_to(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendToAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::WRITE, true);
@@ -493,7 +527,8 @@ int KqueueReactor::add_file_watch(IOController* controller) {
 int KqueueReactor::add_send_file(IOController* controller) {
     auto* awaitable = controller->get_awaitable<SendFileAwaitable>();
     if (awaitable == nullptr) return -1;
-    if (awaitable->handle_complete(controller->m_handle)) {
+    if (!std::exchange(awaitable->m_optimistic_tried, false) &&
+        awaitable->handle_complete(controller->m_handle)) {
         return 1;
     }
     return update_simple_interest(controller, IOController::WRITE, true);
@@ -548,20 +583,41 @@ int KqueueReactor::flush_pending_changes() {
     }
     int first_error = 0;
 #ifdef EV_RECEIPT
+    std::array<struct kevent, BATCH_THRESHOLD> changes{};
     std::array<struct kevent, BATCH_THRESHOLD> receipts{};
     const struct timespec zero_timeout{0, 0};
     size_t offset = 0;
     while (offset < m_pending_changes.size()) {
         const size_t chunk = std::min(BATCH_THRESHOLD, m_pending_changes.size() - offset);
+        size_t count = 0;
         for (size_t i = 0; i < chunk; ++i) {
-            m_pending_changes[offset + i].flags =
-                static_cast<uint16_t>(m_pending_changes[offset + i].flags | EV_RECEIPT);
+            const auto& pending = m_pending_changes[offset + i];
+            void* udata = nullptr;
+            if ((pending.flags & EV_ADD) != 0) {
+                if (pending.entry == nullptr ||
+                    pending.entry->controller == nullptr ||
+                    pending.entry->controller->m_handle.fd != pending.fd) {
+                    continue;
+                }
+                udata = encode_event_token(pending.fd, pending.entry->generation);
+            }
+            EV_SET(&changes[count++],
+                   pending.fd,
+                   pending.filter,
+                   static_cast<uint16_t>(pending.flags | EV_RECEIPT),
+                   pending.fflags,
+                   pending.data,
+                   udata);
+        }
+        if (count == 0) {
+            offset += chunk;
+            continue;
         }
         const int ret = kevent(m_kqueue_fd,
-                               m_pending_changes.data() + offset,
-                               static_cast<int>(chunk),
+                               changes.data(),
+                               static_cast<int>(count),
                                receipts.data(),
-                               static_cast<int>(chunk),
+                               static_cast<int>(count),
                                &zero_timeout);
         if (ret < 0) {
             if (errno == EINTR) {
@@ -585,8 +641,21 @@ int KqueueReactor::flush_pending_changes() {
     const struct timespec zero_timeout{0, 0};
     size_t index = 0;
     while (index < m_pending_changes.size()) {
+        const auto& pending = m_pending_changes[index];
+        void* udata = nullptr;
+        if ((pending.flags & EV_ADD) != 0) {
+            if (pending.entry == nullptr ||
+                pending.entry->controller == nullptr ||
+                pending.entry->controller->m_handle.fd != pending.fd) {
+                ++index;
+                continue;
+            }
+            udata = encode_event_token(pending.fd, pending.entry->generation);
+        }
+        struct kevent ev{};
+        EV_SET(&ev, pending.fd, pending.filter, pending.flags, pending.fflags, pending.data, udata);
         const int ret = kevent(m_kqueue_fd,
-                               &m_pending_changes[index],
+                               &ev,
                                1,
                                nullptr,
                                0,
@@ -846,19 +915,18 @@ int KqueueReactor::apply_sequence_interest(IOController* controller, uint8_t des
 
     const auto append_change = [&](IOController::Index slot, uint16_t flags) {
         const int16_t filter = slot == IOController::READ ? EVFILT_READ : EVFILT_WRITE;
-        const uintptr_t fflags =
+        const uint32_t fflags =
             (slot == IOController::WRITE && (flags & EV_ADD) != 0) ? NOTE_LOWAT : 0;
         const intptr_t data =
             (slot == IOController::WRITE && (flags & EV_ADD) != 0) ? 1 : 0;
-        struct kevent change;
-        EV_SET(&change,
-               fd,
-               filter,
-               flags,
-               fflags,
-               data,
-               (flags & EV_ADD) != 0 ? encode_event_token(fd, entry->generation) : nullptr);
-        m_pending_changes.push_back(change);
+        m_pending_changes.push_back(PendingChange{
+            .entry = (flags & EV_ADD) != 0 ? entry : nullptr,
+            .fd = fd,
+            .filter = filter,
+            .flags = flags,
+            .fflags = fflags,
+            .data = data,
+        });
     };
 
     if (sequence_mask_uses_slot(to_delete, IOController::READ)) {

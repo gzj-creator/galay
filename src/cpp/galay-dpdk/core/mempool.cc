@@ -6,9 +6,31 @@
 #include <algorithm>
 #include <cerrno>
 #include <utility>
+#include <rte_cycles.h>
 #include <rte_errno.h>
 
 namespace galay::dpdk {
+
+namespace detail {
+
+uint64_t read_tsc_fallback() noexcept {
+    return rte_get_tsc_cycles();
+}
+
+void free_mbuf(rte_mbuf* raw) noexcept {
+    rte_pktmbuf_free(raw);
+}
+
+int chain_mbuf(rte_mbuf* head, rte_mbuf* tail) noexcept {
+    return rte_pktmbuf_chain(head, tail);
+}
+
+void retain_mbuf(rte_mbuf* raw) noexcept {
+    // rte_pktmbuf_refcnt_update 已自动遍历整条多段链，禁止外层再按 seg->next 循环。
+    rte_pktmbuf_refcnt_update(raw, 1);
+}
+
+} // namespace detail
 
 /// @brief 验证名称、容量和数据区配置，以默认或指定的数据区大小创建 DPDK 池。
 std::expected<Mempool, DpdkError> Mempool::create(const MempoolConfig& config) {

@@ -629,14 +629,7 @@ private:
     }
 
     size_t metadata_wire_size() const {
-        if (m_metadata.empty()) {
-            return 0;
-        }
-
-        size_t size = sizeof(uint16_t) + sizeof(uint16_t);
-        for (const auto& [key, value] : m_metadata) {
-            size += sizeof(uint16_t) + sizeof(uint16_t) + key.size() + value.size();
-        }
+        const size_t size = m_metadata.encoded_wire_size();
         if (size > kRpcMetadataMaxWireSize) {
             return kRpcMetadataMaxWireSize + 1;
         }
@@ -1066,5 +1059,142 @@ private:
 };
 
 } // namespace galay::rpc
+
+namespace galay::rpc::detail {
+
+/**
+ * @brief 直接从视图参数计算并校验请求帧头+前缀（不含 payload）大小
+ */
+inline std::expected<size_t, RpcError> calc_request_prefix_size(
+    std::string_view service,
+    std::string_view method,
+    const RpcMetadata& metadata,
+    size_t payload_len)
+{
+    if (service.size() > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "RPC service name too large"));
+    }
+    if (method.size() > std::numeric_limits<uint16_t>::max()) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "RPC method name too large"));
+    }
+    const size_t meta_bytes = metadata.encoded_wire_size();
+    if (meta_bytes > kRpcMetadataMaxWireSize) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "RPC metadata too large"));
+    }
+    const size_t prefix_body_bytes = meta_bytes + 2 + service.size() + 2 + method.size();
+    if (payload_len > RPC_MAX_BODY_SIZE ||
+        prefix_body_bytes > RPC_MAX_BODY_SIZE - payload_len) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "RPC request body too large"));
+    }
+    return RPC_HEADER_SIZE + prefix_body_bytes;
+}
+
+/**
+ * @brief 将请求帧头+元数据+服务名+方法名前缀直接写入指定连续内存（返回写入字节数）
+ */
+inline size_t write_request_prefix_unchecked(
+    char* dst,
+    uint32_t request_id,
+    RpcCallMode call_mode,
+    bool end_of_stream,
+    std::string_view service,
+    std::string_view method,
+    const RpcMetadata& metadata,
+    size_t payload_len) noexcept
+{
+    const size_t meta_bytes = metadata.encoded_wire_size();
+    const size_t body_size = meta_bytes + 2 + service.size() + 2 + method.size() + payload_len;
+
+    RpcHeader header;
+    header.m_type = static_cast<uint8_t>(RpcMessageType::REQUEST);
+    header.m_flags = rpc_encode_flags(call_mode, end_of_stream);
+    if (!metadata.empty()) {
+        header.m_reserved = RPC_RESERVED_METADATA;
+    }
+    header.m_request_id = request_id;
+    header.m_body_length = static_cast<uint32_t>(body_size);
+    header.serialize(dst);
+
+    size_t offset = RPC_HEADER_SIZE;
+    if (!metadata.empty()) {
+        uint16_t marker = rpc_htons(kRpcRequestMetadataMarker);
+        uint16_t count = rpc_htons(static_cast<uint16_t>(metadata.size()));
+        std::memcpy(dst + offset, &marker, sizeof(marker));
+        offset += sizeof(marker);
+        std::memcpy(dst + offset, &count, sizeof(count));
+        offset += sizeof(count);
+        for (const auto& [key, value] : metadata) {
+            uint16_t key_len = rpc_htons(static_cast<uint16_t>(key.size()));
+            uint16_t value_len = rpc_htons(static_cast<uint16_t>(value.size()));
+            std::memcpy(dst + offset, &key_len, sizeof(key_len));
+            offset += sizeof(key_len);
+            std::memcpy(dst + offset, &value_len, sizeof(value_len));
+            offset += sizeof(value_len);
+            if (!key.empty()) {
+                std::memcpy(dst + offset, key.data(), key.size());
+                offset += key.size();
+            }
+            if (!value.empty()) {
+                std::memcpy(dst + offset, value.data(), value.size());
+                offset += value.size();
+            }
+        }
+    }
+
+    uint16_t service_len = rpc_htons(static_cast<uint16_t>(service.size()));
+    std::memcpy(dst + offset, &service_len, 2);
+    offset += 2;
+    if (!service.empty()) {
+        std::memcpy(dst + offset, service.data(), service.size());
+        offset += service.size();
+    }
+
+    uint16_t method_len = rpc_htons(static_cast<uint16_t>(method.size()));
+    std::memcpy(dst + offset, &method_len, 2);
+    offset += 2;
+    if (!method.empty()) {
+        std::memcpy(dst + offset, method.data(), method.size());
+        offset += method.size();
+    }
+    return offset;
+}
+
+/**
+ * @brief 直接将完整请求帧序列化到复用 vector 缓冲区（无需先构造 RpcRequest）
+ */
+inline std::expected<void, RpcError> serialize_request_frame_into(
+    std::vector<char>& out,
+    uint32_t request_id,
+    RpcCallMode call_mode,
+    bool end_of_stream,
+    std::string_view service,
+    std::string_view method,
+    const RpcMetadata& metadata,
+    const char* payload,
+    size_t payload_len)
+{
+    auto prefix_res = calc_request_prefix_size(service, method, metadata, payload_len);
+    if (!prefix_res.has_value()) {
+        return std::unexpected(prefix_res.error());
+    }
+    const size_t prefix_size = *prefix_res;
+    const size_t base = out.size();
+    out.resize(base + prefix_size + payload_len);
+    write_request_prefix_unchecked(
+        out.data() + base,
+        request_id,
+        call_mode,
+        end_of_stream,
+        service,
+        method,
+        metadata,
+        payload_len);
+    if (payload_len > 0 && payload != nullptr) {
+        std::memcpy(out.data() + base + prefix_size, payload, payload_len);
+    }
+    return {};
+}
+
+} // namespace galay::rpc::detail
 
 #endif // GALAY_RPC_MESSAGE_H

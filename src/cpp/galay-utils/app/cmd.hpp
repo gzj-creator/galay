@@ -300,7 +300,7 @@ Cmd::handle_long(std::string_view token, int argc, const char* const* argv, int&
     }
 
     if (!hasInlineValue) {
-        if (index + 1 >= argc) {
+        if (index + 1 >= argc || argv[index + 1] == nullptr) {
             return std::unexpected(make_cli_error(CliErrorCode::kMissingValue, reported));
         }
         inlineValue = argv[++index];
@@ -347,7 +347,7 @@ Cmd::handle_short(std::string_view token, int argc, const char* const* argv, int
         if (i + 1 < token.size()) {
             value = token.substr(token[i + 1] == '=' ? i + 2 : i + 1);
             i = token.size();
-        } else if (index + 1 < argc) {
+        } else if (index + 1 < argc && argv[index + 1] != nullptr) {
             value = argv[++index];
         } else {
             return std::unexpected(make_cli_error(CliErrorCode::kMissingValue, reported));
@@ -394,13 +394,22 @@ namespace detail {
  * @details 帮助优先于必选校验：`app sub --help` 不应先报父命令缺少必选参数。
  *          `--` 之后的内容按普通取值处理，不参与扫描。
  */
-inline bool contains_help_token(int argc, const char* const* argv, int from) noexcept {
+inline bool contains_help_token(int argc,
+                                const char* const* argv,
+                                int from,
+                                bool short_h_is_help = true) noexcept {
+    if (argv == nullptr) {
+        return false;
+    }
     for (int i = from; i < argc; ++i) {
+        if (argv[i] == nullptr) {
+            continue;
+        }
         const std::string_view token = argv[i];
         if (token == "--") {
             return false;
         }
-        if (token == "--help" || token == "-h") {
+        if (token == "--help" || (short_h_is_help && token == "-h")) {
             return true;
         }
     }
@@ -429,10 +438,10 @@ inline std::expected<void, CliError> Cmd::parse(int argc, const char* const* arg
     m_positionalCursor = 0;
     bool endOfOptions = false;
 
-    // 帮助优先：即使缺少必选参数，--help 也应正常输出帮助
-    const bool helpRequested = detail::contains_help_token(argc, argv, startIndex);
-
     for (int i = startIndex; i < argc; ++i) {
+        if (argv == nullptr || argv[i] == nullptr) {
+            continue;
+        }
         const std::string_view token = argv[i];
 
         if (!endOfOptions && token == "--") {
@@ -461,8 +470,9 @@ inline std::expected<void, CliError> Cmd::parse(int argc, const char* const* arg
             Cmd* sub = find_sub(token);
             if (sub != nullptr) {
                 m_activeSub = sub;
-                // 子命令后跟 --help 时跳过父命令必选校验，直接交由子命令输出帮助
-                if (!detail::contains_help_token(argc, argv, i + 1)) {
+                // 子命令后跟帮助请求时跳过父命令必选校验，直接交由子命令输出帮助
+                const bool sub_short_h_is_help = (sub->find_short('h') == nullptr);
+                if (!detail::contains_help_token(argc, argv, i + 1, sub_short_h_is_help)) {
                     auto required = check_required();
                     if (!required) {
                         return required;
@@ -482,11 +492,9 @@ inline std::expected<void, CliError> Cmd::parse(int argc, const char* const* arg
         }
     }
 
-    if (!helpRequested) {
-        auto required = check_required();
-        if (!required) {
-            return required;
-        }
+    auto required = check_required();
+    if (!required) {
+        return required;
     }
     flush_bindings();
     return {};

@@ -132,6 +132,18 @@ void test_rate_limiter() {
     std::this_thread::sleep_for(std::chrono::milliseconds(120));
     assert(slowLeakyBucket.try_acquire(1));
 
+    // Regression: capacity >= 1 must NEVER reject initial burst due to ns ceil/floor rounding (e.g. rate = 3, 6, 7...)
+    for (double rate : {1.0, 3.0, 6.0, 7.0, 9.0, 11.0, 13.0, 17.0, 19.0, 333.0}) {
+        TokenBucketLimiter singleCapBucket(rate, 1);
+        assert(singleCapBucket.try_acquire(1));
+        TokenBucketLimiter multiCapBucket(rate, 5);
+        for (int i = 0; i < 5; ++i) {
+            assert(multiCapBucket.try_acquire(1));
+        }
+        LeakyBucketLimiter singleCapLeaky(rate, 1);
+        assert(singleCapLeaky.try_acquire(1));
+    }
+
     std::cout << "RateLimiter tests passed!" << std::endl;
 }
 

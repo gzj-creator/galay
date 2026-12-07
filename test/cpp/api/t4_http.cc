@@ -345,12 +345,31 @@ void test_loopback() {
             "ApiContext request remains valid through handler completion and response encoding");
     expect_error(call(port, "GET", "/encoding-error"), 500, "encoding_error");
     for (const auto& [method, path, status] : std::vector<std::tuple<std::string, std::string, int>>{
-            {"GET", "/empty", 200}, {"GET", "/no-content", 204}, {"POST", "/reset-content", 205},
-            {"HEAD", "/head/7", 200}, {"HEAD", "/head/7?verbose=1", 400}}) {
+            {"GET", "/empty", 200}, {"GET", "/no-content", 204}, {"POST", "/reset-content", 205}}) {
         const auto empty = call(port, method, path);
-        require(empty.status == status && empty.body.empty(), "HEAD/NoContent/204/205 really empty");
-        require(empty.headers.find("content-type:") == std::string::npos, "empty response does not advertise JSON body");
+        require(empty.status == status && empty.body.empty(), "NoContent/204/205 really empty");
+        require(empty.headers.find("Content-Type:") == std::string::npos &&
+                empty.headers.find("content-type:") == std::string::npos,
+                "empty response does not advertise JSON body");
     }
+    const auto head_ok = call(port, "HEAD", "/head/7");
+    const auto get_ok = call(port, "GET", "/users/7");
+    require(head_ok.status == 200 && head_ok.body.empty(), "HEAD 200 has empty body");
+    require(head_ok.headers.find("Content-Type: application/json; charset=utf-8") != std::string::npos ||
+            head_ok.headers.find("content-type: application/json; charset=utf-8") != std::string::npos,
+            "HEAD 200 preserves JSON Content-Type");
+    require(head_ok.headers.find("Content-Length: " + std::to_string(get_ok.body.size())) != std::string::npos ||
+            head_ok.headers.find("content-length: " + std::to_string(get_ok.body.size())) != std::string::npos,
+            "HEAD 200 preserves exact JSON Content-Length");
+    const auto head_err = call(port, "HEAD", "/head/7?verbose=1");
+    const auto get_err = call(port, "GET", "/users/7?verbose=1");
+    require(head_err.status == 400 && head_err.body.empty(), "HEAD 400 has empty body");
+    require(head_err.headers.find("Content-Type: application/json; charset=utf-8") != std::string::npos ||
+            head_err.headers.find("content-type: application/json; charset=utf-8") != std::string::npos,
+            "HEAD 400 preserves JSON Content-Type");
+    require(head_err.headers.find("Content-Length: " + std::to_string(get_err.body.size())) != std::string::npos ||
+            head_err.headers.find("content-length: " + std::to_string(get_err.body.size())) != std::string::npos,
+            "HEAD 400 preserves exact error Content-Length");
     for (int i = 1; i <= 12; ++i) {
         response = call(port, "GET", "/async/" + std::to_string(i));
         output = json::deserialize<fixture::Output>(response.body);

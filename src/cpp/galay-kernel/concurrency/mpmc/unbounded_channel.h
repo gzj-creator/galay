@@ -125,6 +125,40 @@ public:
     {
     }
 
+    UnboundedRecvAwaitable(const UnboundedRecvAwaitable&) = delete;
+    UnboundedRecvAwaitable& operator=(const UnboundedRecvAwaitable&) = delete;
+
+    UnboundedRecvAwaitable(UnboundedRecvAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_ready(std::move(other.m_ready))
+        , m_waiter(std::move(other.m_waiter))
+        , m_timedOut(other.m_timedOut)
+        , m_failed(other.m_failed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    UnboundedRecvAwaitable& operator=(UnboundedRecvAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_ready = std::move(other.m_ready);
+            m_waiter = std::move(other.m_waiter);
+            m_timedOut = other.m_timedOut;
+            m_failed = other.m_failed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
+    }
+
     /**
      * @brief 已有消息或通道已关闭时返回 true。
      * @return 无需挂起时返回 true，否则返回 false
@@ -160,13 +194,15 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     UnboundedChannel<T>* m_channel;
     TimeoutTimer::ptr m_timeoutTimer;
     std::optional<T> m_ready;
-    channel_detail::InlineChannelWaiterStorage<T> m_inlineWaiter;
     UnboundedChannelWaiterPtr<T> m_waiter;
     bool m_timedOut = false;
     bool m_failed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -186,6 +222,42 @@ public:
     UnboundedRecvBatchAwaitable(UnboundedChannel<T>* channel, size_t count)
         : m_channel(channel), m_count(count)
     {
+    }
+
+    UnboundedRecvBatchAwaitable(const UnboundedRecvBatchAwaitable&) = delete;
+    UnboundedRecvBatchAwaitable& operator=(const UnboundedRecvBatchAwaitable&) = delete;
+
+    UnboundedRecvBatchAwaitable(UnboundedRecvBatchAwaitable&& other) noexcept
+        : m_channel(std::exchange(other.m_channel, nullptr))
+        , m_timeoutTimer(std::move(other.m_timeoutTimer))
+        , m_count(other.m_count)
+        , m_ready(std::move(other.m_ready))
+        , m_waiter(std::move(other.m_waiter))
+        , m_timedOut(other.m_timedOut)
+        , m_failed(other.m_failed)
+        , m_resumed(std::exchange(other.m_resumed, true))
+    {
+    }
+
+    UnboundedRecvBatchAwaitable& operator=(UnboundedRecvBatchAwaitable&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_pending_on_destroy();
+            m_channel = std::exchange(other.m_channel, nullptr);
+            m_timeoutTimer = std::move(other.m_timeoutTimer);
+            m_count = other.m_count;
+            m_ready = std::move(other.m_ready);
+            m_waiter = std::move(other.m_waiter);
+            m_timedOut = other.m_timedOut;
+            m_failed = other.m_failed;
+            m_resumed = std::exchange(other.m_resumed, true);
+        }
+        return *this;
+    }
+
+    ~UnboundedRecvBatchAwaitable() noexcept
+    {
+        cancel_pending_on_destroy();
     }
 
     /**
@@ -223,14 +295,16 @@ private:
         m_timeoutTimer = timer;
     }
 
+    void cancel_pending_on_destroy() noexcept;
+
     UnboundedChannel<T>* m_channel;
     TimeoutTimer::ptr m_timeoutTimer;
     size_t m_count;
     std::optional<std::vector<T>> m_ready;
-    channel_detail::InlineChannelWaiterStorage<T> m_inlineWaiter;
     UnboundedChannelWaiterPtr<T> m_waiter;
     bool m_timedOut = false;
     bool m_failed = false;
+    bool m_resumed = false;
 };
 
 /**
@@ -281,9 +355,30 @@ private:
         std::array<Slot, kSlotsPerBlock> slots;
     };
 
+    static constexpr size_t kMaxDefaultProducerCacheEntries = 64;
+
+    struct DefaultProducerLifetime
+    {
+        std::atomic<uint32_t> refs{1};
+        std::atomic<bool> detached{false};
+
+        void add_ref() noexcept
+        {
+            refs.fetch_add(1, std::memory_order_relaxed);
+        }
+
+        void release_ref() noexcept
+        {
+            if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                delete this;
+            }
+        }
+    };
+
     struct DefaultProducerCacheEntry
     {
         const UnboundedChannel* channel = nullptr;
+        DefaultProducerLifetime* lifetime = nullptr;
         Block* block = nullptr;
         DefaultProducerCacheEntry* next = nullptr;
         uint64_t generation = 0;
@@ -292,7 +387,7 @@ private:
 
     /**
      * @brief 默认 send() 的线程本地 producer 缓存。
-     * @note 析构只释放缓存节点，绝不访问已可能销毁的 channel 或 producer。
+     * @note 析构只释放缓存节点与引用计数存活标记，绝不访问已销毁的 channel。
      */
     struct DefaultProducerCache
     {
@@ -301,9 +396,13 @@ private:
         {
             while (head != nullptr) {
                 DefaultProducerCacheEntry* next = head->next;
+                if (head->lifetime != nullptr) {
+                    head->lifetime->release_ref();
+                }
                 delete head;
                 head = next;
             }
+            size = 0;
         }
         DefaultProducerCache(const DefaultProducerCache&) = delete;
         DefaultProducerCache& operator=(const DefaultProducerCache&) = delete;
@@ -311,6 +410,7 @@ private:
         DefaultProducerCache& operator=(DefaultProducerCache&&) = delete;
 
         DefaultProducerCacheEntry* head = nullptr;
+        size_t size = 0;
     };
 
 public:
@@ -447,6 +547,11 @@ public:
     }
     ~UnboundedChannel() noexcept
     {
+        if (auto* lifetime = m_defaultProducerLifetime.exchange(
+                nullptr, std::memory_order_acq_rel)) {
+            lifetime->detached.store(true, std::memory_order_release);
+            lifetime->release_ref();
+        }
         Block* block = m_allBlocks;
         while (block != nullptr) {
             Block* next = block->allNext;
@@ -692,10 +797,11 @@ public:
      */
     size_t size() const noexcept
     {
+        const size_t requeued = m_requeued.size();
         const uint64_t tail =
             m_tail.load(std::memory_order_relaxed) & kPositionMask;
         const uint64_t head = m_head.load(std::memory_order_relaxed);
-        return static_cast<size_t>(tail >= head ? tail - head : 0);
+        return requeued + static_cast<size_t>(tail >= head ? tail - head : 0);
     }
 
     /**
@@ -1050,28 +1156,87 @@ private:
         return nullptr;
     }
 
+    DefaultProducerLifetime* ensure_default_producer_lifetime() noexcept
+    {
+        DefaultProducerLifetime* existing =
+            m_defaultProducerLifetime.load(std::memory_order_acquire);
+        if (existing != nullptr) [[likely]] {
+            return existing;
+        }
+        auto* candidate = new (std::nothrow) DefaultProducerLifetime;
+        if (candidate == nullptr) {
+            return nullptr;
+        }
+        if (m_defaultProducerLifetime.compare_exchange_strong(
+                existing,
+                candidate,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            return candidate;
+        }
+        delete candidate;
+        return existing;
+    }
+
     DefaultProducerCacheEntry* default_producer_entry() noexcept
     {
         DefaultProducerCache& cache = default_producer_cache();
         DefaultProducerCacheEntry** link = &cache.head;
+        DefaultProducerCacheEntry* found = nullptr;
         while (*link != nullptr) {
             DefaultProducerCacheEntry* entry = *link;
-            if (entry->channel == this && entry->generation == m_generation) {
+            if (entry->lifetime != nullptr &&
+                entry->lifetime->detached.load(std::memory_order_acquire)) {
+                *link = entry->next;
+                entry->lifetime->release_ref();
+                delete entry;
+                if (cache.size > 0) {
+                    --cache.size;
+                }
+                continue;
+            }
+            if (found == nullptr &&
+                entry->channel == this &&
+                entry->generation == m_generation) {
+                found = entry;
                 if (link != &cache.head) {
                     *link = entry->next;
                     entry->next = cache.head;
                     cache.head = entry;
+                    continue;
                 }
-                return entry;
             }
             link = &entry->next;
         }
+        if (found != nullptr) {
+            return found;
+        }
 
+        DefaultProducerLifetime* lifetime = ensure_default_producer_lifetime();
+        if (lifetime == nullptr) {
+            return nullptr;
+        }
         auto* entry = new (std::nothrow) DefaultProducerCacheEntry;
         if (entry == nullptr) {
             return nullptr;
         }
+        while (cache.size >= kMaxDefaultProducerCacheEntries &&
+               cache.head != nullptr) {
+            DefaultProducerCacheEntry** tailLink = &cache.head;
+            while ((*tailLink)->next != nullptr) {
+                tailLink = &(*tailLink)->next;
+            }
+            DefaultProducerCacheEntry* victim = *tailLink;
+            *tailLink = nullptr;
+            if (victim->lifetime != nullptr) {
+                victim->lifetime->release_ref();
+            }
+            delete victim;
+            --cache.size;
+        }
+        lifetime->add_ref();
         entry->channel = this;
+        entry->lifetime = lifetime;
         entry->generation = m_generation;
         entry->block = m_tailBlock.load(std::memory_order_acquire);
         entry->blockBase = entry->block != nullptr
@@ -1079,6 +1244,7 @@ private:
             : kInvalidBlockBase;
         entry->next = cache.head;
         cache.head = entry;
+        ++cache.size;
         return entry;
     }
 
@@ -1182,6 +1348,9 @@ private:
      */
     bool send_side_quiescent_after_close() const noexcept
     {
+        if (!m_requeued.empty()) {
+            return false;
+        }
         const uint64_t tail = m_tail.load(std::memory_order_acquire);
         return (tail & kClosedBit) != 0 &&
             (tail & kPositionMask) == m_head.load(std::memory_order_acquire);
@@ -1297,6 +1466,12 @@ private:
 #endif
     std::optional<T> try_recv_token_fast(ConsumerToken& token)
     {
+        std::optional<T> requeuedValue;
+        if (m_requeued.try_pop_to([&requeuedValue](T&& item) noexcept {
+                requeuedValue.emplace(std::move(item));
+            })) {
+            return requeuedValue;
+        }
         uint64_t position = m_head.load(std::memory_order_relaxed);
         uint32_t backoffStep = 0;
         for (;;) {
@@ -1446,6 +1621,12 @@ private:
 #endif
     std::optional<T> try_recv_impl(ConsumerToken* token)
     {
+        std::optional<T> requeuedValue;
+        if (m_requeued.try_pop_to([&requeuedValue](T&& item) noexcept {
+                requeuedValue.emplace(std::move(item));
+            })) {
+            return requeuedValue;
+        }
         Block* uncached = nullptr;
         uint64_t uncachedBase = kInvalidBlockBase;
         Block*& cachedBlock = token != nullptr ? token->m_block : uncached;
@@ -1551,26 +1732,50 @@ private:
         return false;
     }
 
+    void requeue_unconsumed_value(T&& value) noexcept
+    {
+        if (!m_requeued.push(std::move(value))) {
+            return;
+        }
+        if (waiter_path_used_after_publish()) {
+            request_recv_pump_after_send();
+        }
+    }
+
     bool waiter_path_used_after_publish() noexcept
     {
-        // 读到 1 时由 producer 请求 pump；读到 0 的并发注册方会在发布 waiter 后
-        // 无条件请求 pump，因此两种顺序都不会漏掉已入队消息。
+        // Linux 进程级非对称屏障保证 0->1 注册前的重屏障排空所有在飞生产者的编译器屏障；
+        // 不支持 membarrier 时退化为 seq_cst 全栅栏以维持严格 Dekker 顺序。
+        if (m_useAsymmetricBarrier.load(std::memory_order_relaxed)) {
+            channel_detail::channel_asymmetric_light_barrier();
+            return (m_recvWaiterPathUsed.load(std::memory_order_relaxed) &
+                    kRecvWaiterPathUsed) != 0;
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         return (m_recvWaiterPathUsed.load(std::memory_order_seq_cst) &
                 kRecvWaiterPathUsed) != 0;
     }
 
     void register_recv_waiter_path() noexcept
     {
-        // waiter 已先进入等待队列；生产者读到 1 时会请求 recv pump 推进。
-        uint8_t observed = m_recvWaiterPathUsed.load(std::memory_order_seq_cst);
-        while ((observed & kRecvWaiterPathUsed) == 0 &&
-               !m_recvWaiterPathUsed.compare_exchange_weak(
-                   observed,
-                   static_cast<uint8_t>(observed | kRecvWaiterPathUsed),
-                   std::memory_order_seq_cst,
-                   std::memory_order_seq_cst)) {
-            channel_detail::channel_cpu_pause();
+        // waiter 已先进入等待队列；0->1 首次启用时执行进程级重屏障，确保在先发布的消息不漏检。
+        if (m_useAsymmetricBarrier.load(std::memory_order_acquire)) {
+            if (m_recvWaiterBarrierDone.load(std::memory_order_acquire)) [[likely]] {
+                return;
+            }
+            m_recvWaiterPathUsed.fetch_or(kRecvWaiterPathUsed,
+                                          std::memory_order_seq_cst);
+            if (!channel_detail::channel_asymmetric_heavy_barrier()) {
+                m_useAsymmetricBarrier.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                return;
+            }
+            m_recvWaiterBarrierDone.store(true, std::memory_order_release);
+            return;
         }
+        m_recvWaiterPathUsed.fetch_or(kRecvWaiterPathUsed,
+                                      std::memory_order_seq_cst);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
     }
 
     bool take_recv_cleanup_request() noexcept
@@ -1823,9 +2028,14 @@ private:
         std::atomic<uint8_t> m_recvPumpState{0};
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<uint8_t> m_recvWaiterPathUsed{0};
+    std::atomic<bool> m_recvWaiterBarrierDone{false};
+    std::atomic<bool> m_useAsymmetricBarrier{
+        channel_detail::channel_asymmetric_barrier_supported()};
+    std::atomic<DefaultProducerLifetime*> m_defaultProducerLifetime{nullptr};
     std::atomic_flag m_blockPoolLock = ATOMIC_FLAG_INIT;
     Block* m_retiredBlocks = nullptr;
     Block* m_allBlocks = nullptr;
+    channel_detail::ChannelRequeueList<T> m_requeued;
     WaiterQueue m_recvWaiters;
     const uint64_t m_generation;
 };
@@ -1859,17 +2069,14 @@ inline bool UnboundedRecvAwaitable<T>::await_suspend(
 
     TimeoutTimer::ptr timeoutTimer = std::move(m_timeoutTimer);
     const bool hasTimeout = (timeoutTimer != nullptr);
-    if (hasTimeout) {
-        m_waiter = UnboundedChannelWaiterPtr<T>::make_heap(
-            Waker(handle), std::move(timeoutTimer));
-        if (!m_waiter) {
-            m_failed = true;
-            return false;
-        }
-    } else {
-        m_waiter = m_inlineWaiter.emplace(Waker(handle));
+    m_waiter = UnboundedChannelWaiterPtr<T>::make_pooled(
+        Waker(handle), std::move(timeoutTimer));
+    if (!m_waiter) {
+        m_failed = true;
+        return false;
     }
-    channel->enqueue_waiter_nonnull(*m_waiter);
+    auto waiter = m_waiter;
+    channel->enqueue_waiter_nonnull(*waiter);
     channel->register_recv_waiter_path();
     channel->request_recv_pump();
     if (hasTimeout) {
@@ -1877,12 +2084,13 @@ inline bool UnboundedRecvAwaitable<T>::await_suspend(
         return true;
     }
     // arm() 后完成方可能立即恢复并销毁 awaiter/channel，因此必须直接返回。
-    return m_waiter->completionWaker->arm();
+    return waiter->completionWaker->arm();
 }
 
 template <UnboundedValue T>
 inline std::expected<T, IOError> UnboundedRecvAwaitable<T>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_ready.has_value()) {
         return std::move(*m_ready);
     }
@@ -1891,7 +2099,6 @@ inline std::expected<T, IOError> UnboundedRecvAwaitable<T>::await_resume() noexc
     }
     if (m_waiter) {
         detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
-        m_inlineWaiter.wait_until_only_owner_ref();
         const auto state = m_waiter->state.load(std::memory_order_acquire);
         m_waiter->completionWaker->clear_waker();
         if (state == channel_detail::ChannelWaiterState::kFulfilled && m_waiter->value.has_value()) {
@@ -1922,6 +2129,43 @@ inline std::expected<T, IOError> UnboundedRecvAwaitable<T>::await_resume() noexc
             ? kClosed
             : kTimeout,
         0));
+}
+
+template <UnboundedValue T>
+inline void UnboundedRecvAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_ready.has_value()) {
+        m_channel->requeue_unconsumed_value(std::move(*m_ready));
+        m_ready.reset();
+    }
+    if (!m_waiter) {
+        return;
+    }
+    channel_detail::ChannelWaiterState expected =
+        channel_detail::ChannelWaiterState::kWaiting;
+    if (m_waiter->state.compare_exchange_strong(
+            expected,
+            channel_detail::ChannelWaiterState::kCancelled,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        m_waiter->completionWaker->clear_waker();
+        m_channel->request_recv_cleanup();
+    } else {
+        if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+            detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
+        }
+        m_waiter->completionWaker->clear_waker();
+        if (m_waiter->state.load(std::memory_order_acquire) ==
+                channel_detail::ChannelWaiterState::kFulfilled &&
+            m_waiter->value.has_value()) {
+            m_channel->requeue_unconsumed_value(std::move(*m_waiter->value));
+            m_waiter->value.reset();
+        }
+    }
+    m_waiter.reset();
 }
 
 template <UnboundedValue T>
@@ -1972,29 +2216,27 @@ inline bool UnboundedRecvBatchAwaitable<T>::await_suspend(
 
     TimeoutTimer::ptr timeoutTimer = std::move(m_timeoutTimer);
     const bool hasTimeout = (timeoutTimer != nullptr);
-    if (hasTimeout) {
-        m_waiter = UnboundedChannelWaiterPtr<T>::make_heap(
-            Waker(handle), std::move(timeoutTimer));
-        if (!m_waiter) {
-            m_failed = true;
-            return false;
-        }
-    } else {
-        m_waiter = m_inlineWaiter.emplace(Waker(handle));
+    m_waiter = UnboundedChannelWaiterPtr<T>::make_pooled(
+        Waker(handle), std::move(timeoutTimer));
+    if (!m_waiter) {
+        m_failed = true;
+        return false;
     }
-    channel->enqueue_waiter_nonnull(*m_waiter);
+    auto waiter = m_waiter;
+    channel->enqueue_waiter_nonnull(*waiter);
     channel->register_recv_waiter_path();
     channel->request_recv_pump();
     if (hasTimeout) {
         return true;
     }
-    return m_waiter->completionWaker->arm();
+    return waiter->completionWaker->arm();
 }
 
 template <UnboundedValue T>
 inline std::expected<std::vector<T>, IOError>
 UnboundedRecvBatchAwaitable<T>::await_resume() noexcept
 {
+    m_resumed = true;
     if (m_ready.has_value()) {
         return std::move(*m_ready);
     }
@@ -2003,7 +2245,6 @@ UnboundedRecvBatchAwaitable<T>::await_resume() noexcept
     }
     if (m_waiter) {
         detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
-        m_inlineWaiter.wait_until_only_owner_ref();
         const auto state = m_waiter->state.load(std::memory_order_acquire);
         m_waiter->completionWaker->clear_waker();
         if (state == channel_detail::ChannelWaiterState::kFulfilled && m_waiter->value.has_value()) {
@@ -2040,6 +2281,45 @@ UnboundedRecvBatchAwaitable<T>::await_resume() noexcept
         return std::move(*values);
     }
     return std::unexpected(IOError(kClosed, 0));
+}
+
+template <UnboundedValue T>
+inline void UnboundedRecvBatchAwaitable<T>::cancel_pending_on_destroy() noexcept
+{
+    if (m_resumed || m_channel == nullptr) {
+        return;
+    }
+    if (m_ready.has_value()) {
+        for (auto& item : *m_ready) {
+            m_channel->requeue_unconsumed_value(std::move(item));
+        }
+        m_ready.reset();
+    }
+    if (!m_waiter) {
+        return;
+    }
+    channel_detail::ChannelWaiterState expected =
+        channel_detail::ChannelWaiterState::kWaiting;
+    if (m_waiter->state.compare_exchange_strong(
+            expected,
+            channel_detail::ChannelWaiterState::kCancelled,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        m_waiter->completionWaker->clear_waker();
+        m_channel->request_recv_cleanup();
+    } else {
+        if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+            detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
+        }
+        m_waiter->completionWaker->clear_waker();
+        if (m_waiter->state.load(std::memory_order_acquire) ==
+                channel_detail::ChannelWaiterState::kFulfilled &&
+            m_waiter->value.has_value()) {
+            m_channel->requeue_unconsumed_value(std::move(*m_waiter->value));
+            m_waiter->value.reset();
+        }
+    }
+    m_waiter.reset();
 }
 
 template <UnboundedValue T>

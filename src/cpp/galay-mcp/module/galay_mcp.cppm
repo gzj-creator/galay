@@ -9,6 +9,8 @@ export module galay.mcp;
 // transitional interface is consumed by GCC modules.
 export extern "C++" {
 #include "../common/mcp_error.h"
+#include "../common/mcp_log.h"
+#include "../common/mcp_policy.h"
 #include "../common/mcp_base.h"
 #include "../common/request_codec.h"
 #include "../common/schema_builder.h"
@@ -18,9 +20,4 @@ export extern "C++" {
 #include "../v2/server/stdio_server.h"
 #include "../v2/server/http_server.h"
 #include "../v2/client/client.h"
-
-#include "../v1/client/client.h"
-
-#include "../v1/server/stdio_server.h"
-#include "../v1/server/http_server.h"
 }

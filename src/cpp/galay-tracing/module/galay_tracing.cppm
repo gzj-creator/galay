@@ -16,6 +16,7 @@ module;
 // 本模块头：显式在全局片段中包含（prelude 只承担外部头，见
 // scripts/common/106_gen_module_prelude.py 的不变量），名称经下方 using 列表导出。
 #include "../adapters/http_headers.h"
+#include "../adapters/kernel_context.h"
 #include "../common/source_location.h"
 #include "../common/span_id.h"
 #include "../common/trace_id.h"
@@ -50,6 +51,7 @@ using ::galay::tracing::ConsoleSink;
 using ::galay::tracing::ExportResult;
 using ::galay::tracing::FileSpanExporter;
 using ::galay::tracing::InstrumentationScopeConfig;
+using ::galay::tracing::KernelTraceContextScope;
 using ::galay::tracing::LogLevel;
 using ::galay::tracing::LogField;
 using ::galay::tracing::LogFieldType;
@@ -91,6 +93,7 @@ using ::galay::tracing::TraceHeaderSetter;
 using ::galay::tracing::TraceId;
 using ::galay::tracing::TraceIdRatioSampler;
 using ::galay::tracing::TraceparentError;
+using ::galay::tracing::capture_trace_context;
 using ::galay::tracing::clear_current_context;
 using ::galay::tracing::current_context;
 using ::galay::tracing::current_sampler;

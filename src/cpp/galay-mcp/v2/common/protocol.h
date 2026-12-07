@@ -9,8 +9,10 @@
 #include "../../common/mcp_error.h"
 #include <serde/json/json.hpp>
 
+#include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <istream>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -67,7 +69,7 @@ struct Implementation {
     std::optional<std::string> websiteUrl;
     std::string icons;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<Implementation, McpError> decode(const json::Json& element);
 };
 
@@ -79,7 +81,7 @@ struct RequestMeta {
     std::optional<std::string> logLevel;
     std::optional<RequestId> progressToken;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<RequestMeta, McpError> decode(const json::Json& element);
 };
 
@@ -96,7 +98,7 @@ struct ServerCapabilities {
     bool resourceSubscriptions = false;
     bool promptsListChanged = false;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<ServerCapabilities, McpError> decode(const json::Json& element);
 };
 
@@ -111,7 +113,7 @@ struct Tool {
     std::optional<std::string> icons;
     std::optional<std::string> meta;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<Tool, McpError> decode(const json::Json& element);
 };
 
@@ -126,7 +128,7 @@ struct Resource {
     std::optional<std::string> icons;
     std::optional<std::string> meta;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<Resource, McpError> decode(const json::Json& element);
 };
 
@@ -136,7 +138,7 @@ struct PromptArgument {
     std::optional<std::string> description;
     bool required = false;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<PromptArgument, McpError> decode(const json::Json& element);
 };
 
@@ -148,7 +150,7 @@ struct Prompt {
     std::optional<std::string> icons;
     std::optional<std::string> meta;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<Prompt, McpError> decode(const json::Json& element);
 };
 
@@ -188,7 +190,7 @@ struct DiscoverResult {
     uint64_t ttlMs = 0;
     CacheScope cacheScope{CacheScope::Private};
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<DiscoverResult, McpError> decode(const json::Json& element);
 };
 
@@ -201,7 +203,7 @@ struct ListResult {
     CacheScope cacheScope{CacheScope::Private};
     std::optional<Implementation> serverInfo;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
 struct JsonRpcRequest {
@@ -209,7 +211,7 @@ struct JsonRpcRequest {
     std::string method;
     std::optional<std::string> params;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
 /** @brief 工具执行结果。content 中每项必须是一个完整内容块 JSON 对象。 */
@@ -219,8 +221,8 @@ struct ToolCallResult {
     bool isError = false;
     std::optional<Implementation> serverInfo;
 
-    static ToolCallResult text(std::string value);
-    std::string encode() const;
+    [[nodiscard]] static std::expected<ToolCallResult, McpError> text(std::string value);
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
 /** @brief 资源读取结果。contents 中每项必须是 Text/BlobResourceContents JSON。 */
@@ -230,10 +232,11 @@ struct ReadResourceResult {
     CacheScope cacheScope{CacheScope::Private};
     std::optional<Implementation> serverInfo;
 
-    static ReadResourceResult text(std::string uri,
-                                   std::string value,
-                                   std::optional<std::string> mimeType = std::nullopt);
-    std::string encode() const;
+    [[nodiscard]] static std::expected<ReadResourceResult, McpError> text(
+        std::string uri,
+        std::string value,
+        std::optional<std::string> mimeType = std::nullopt);
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
 /** @brief 提示获取结果。messages 中每项必须是完整 PromptMessage JSON。 */
@@ -242,7 +245,7 @@ struct GetPromptResult {
     std::optional<std::string> description;
     std::optional<Implementation> serverInfo;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
 };
 
 struct RequestView {
@@ -262,12 +265,41 @@ struct ParsedRequest {
     ParsedRequest& operator=(const ParsedRequest&) = delete;
 };
 
+enum class InboundKind {
+    Request,
+    Notification,
+};
+
+struct NotificationView {
+    std::string method;
+    json::Json params;
+    bool hasParams = false;
+};
+
+struct InboundMessage {
+    InboundKind kind{InboundKind::Request};
+    ParsedRequest request;
+    NotificationView notification;
+
+    InboundMessage() = default;
+    InboundMessage(InboundMessage&&) noexcept = default;
+    InboundMessage& operator=(InboundMessage&&) noexcept = default;
+    InboundMessage(const InboundMessage&) = delete;
+    InboundMessage& operator=(const InboundMessage&) = delete;
+};
+
+struct InboundError {
+    std::optional<RequestId> id;
+    McpError error;
+};
+
 struct ResponseView {
     RequestId id{int64_t{0}};
     json::Json result;
     json::Json error;
     bool hasResult = false;
     bool hasError = false;
+    bool hasNullId = false;
 };
 
 struct ParsedResponse {
@@ -287,96 +319,57 @@ struct SubscriptionFilter {
     bool resourcesListChanged = false;
     bool promptsListChanged = false;
 
-    std::string encode() const;
+    [[nodiscard]] std::expected<std::string, McpError> encode() const;
     static std::expected<SubscriptionFilter, McpError> decode(
         const json::Json& element);
 };
 
-/**
- * @brief 构建只包含必需 `_meta` 的请求参数对象。
- * @param meta 元数据
- * @return 处理后的 std::string 结果
- */
-std::string make_request_params(const RequestMeta& meta);
+[[nodiscard]] std::expected<std::string, McpError> make_request_params(
+    const RequestMeta& meta);
 
-/**
- * @brief 合并业务参数对象与必需 `_meta`；fieldsJson 必须是 JSON 对象。
- * @param meta 元数据
- * @param fieldsJson JSON 字段定义
- * @return 成功时返回 std::string，失败时返回 McpError 错误
- */
-std::expected<std::string, McpError> make_request_params(const RequestMeta& meta,
-                                                      std::string_view fieldsJson);
+[[nodiscard]] std::expected<std::string, McpError> make_request_params(
+    const RequestMeta& meta,
+    std::string_view fieldsJson);
 
-/**
- * @brief 解析并校验 2026-07-28 JSON-RPC 请求和必需的每请求元数据。
- * @param body 消息体
- * @return 成功时返回 ParsedRequest，失败时返回 McpError 错误
- */
+std::expected<InboundMessage, InboundError> parse_inbound_message(std::string_view body);
 std::expected<ParsedRequest, McpError> parse_request(std::string_view body);
-
-/**
- * @brief 解析 2026-07-28 结果；该版本缺失 `resultType` 视为错误。
- * @param body 消息体
- * @return 成功时返回 ParsedResult，失败时返回 McpError 错误
- */
 std::expected<ParsedResult, McpError> parse_result(std::string_view body);
-
+std::expected<ParsedResponse, McpError> parse_response_doc(const json::Json& document);
 std::expected<ParsedResponse, McpError> parse_response(std::string_view body);
 
-std::string make_result_response(const RequestId& id, std::string_view resultJson);
-std::string make_error_response(const std::optional<RequestId>& id,
-                             int code,
-                             std::string_view message,
-                             std::optional<std::string_view> details = std::nullopt);
-std::string make_unsupported_protocol_version_response(
+[[nodiscard]] std::expected<std::string, McpError> make_result_response(
+    const RequestId& id,
+    std::string_view resultJson);
+[[nodiscard]] std::expected<std::string, McpError> make_error_response(
+    const std::optional<RequestId>& id,
+    int code,
+    std::string_view message,
+    std::optional<std::string_view> details = std::nullopt);
+[[nodiscard]] std::expected<std::string, McpError> make_unsupported_protocol_version_response(
     const RequestId& id,
     std::string_view requested,
     const std::vector<std::string>& supported);
 
-/**
- * @brief 构建 listen 流的首条确认通知。
- * @param id 标识符
- * @param accepted 是否接受请求
- * @return 处理后的 std::string 结果
- */
-std::string make_subscription_acknowledged_notification(
+[[nodiscard]] std::expected<std::string, McpError> make_subscription_acknowledged_notification(
     const RequestId& id,
     const SubscriptionFilter& accepted);
 
-/**
- * @brief 构建带 subscriptionId 的列表或资源变更通知。
- * @param method 方法名称
- * @param id 标识符
- * @param uri 资源 URI
- * @return 处理后的 std::string 结果
- */
-std::string make_subscription_notification(
+[[nodiscard]] std::expected<std::string, McpError> make_subscription_notification(
     std::string_view method,
     const RequestId& id,
     std::optional<std::string_view> uri = std::nullopt);
 
-/**
- * @brief 构建服务端主动结束 listen 流时的最终响应。
- * @param id 标识符
- * @return 处理后的 std::string 结果
- */
-std::string make_subscription_complete_response(const RequestId& id);
+[[nodiscard]] std::expected<std::string, McpError> make_subscription_complete_response(
+    const RequestId& id);
 
-/**
- * @brief 把一条 JSON-RPC 消息编码为 SSE data event。
- * @param message 消息
- * @return 处理后的 std::string 结果
- */
 std::string encode_sse_event(std::string_view message);
-
-/**
- * @brief 解析一个完整 SSE event。
- * @param event 事件
- * @return data event 返回 JSON 字符串，comment/空 event 返回 nullopt。
- */
+std::optional<std::string> extract_sse_event_data(std::string_view event);
 std::expected<std::optional<std::string>, McpError> parse_sse_event(
     std::string_view event);
+
+std::expected<std::string, McpError> read_bounded_stdio_line(
+    std::istream& input,
+    std::size_t max_bytes);
 
 } // namespace galay::mcp::v2
 

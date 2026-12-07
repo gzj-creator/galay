@@ -42,15 +42,57 @@ using namespace galay::kernel;
 AioCommitAwaitable::AioCommitAwaitable(IOController* controller,
                                        io_context_t aio_ctx, int event_fd,
                                        std::vector<struct iocb>&& pending_cbs)
-    : m_controller(controller)
+    : m_state(std::make_shared<AioBatchState>())
+    , m_controller(controller)
     , m_aio_ctx(aio_ctx)
     , m_event_fd(event_fd)
-    , m_pending_cbs(std::move(pending_cbs))
-    , m_pending_count(m_pending_cbs.size())
+    , m_pending_count(pending_cbs.size())
 {
-    m_pending_ptrs.reserve(m_pending_count);
-    for (auto& cb : m_pending_cbs) {
-        m_pending_ptrs.push_back(&cb);
+    m_state->m_controller = controller;
+    m_state->m_aio_ctx = aio_ctx;
+    m_state->m_event_fd = event_fd;
+    m_state->m_pending_cbs = std::move(pending_cbs);
+    m_state->m_pending_count = m_state->m_pending_cbs.size();
+    m_state->m_pending_ptrs.reserve(m_state->m_pending_count);
+    for (size_t i = 0; i < m_state->m_pending_count; ++i) {
+        auto& cb = m_state->m_pending_cbs[i];
+        cb.data = reinterpret_cast<void*>(static_cast<uintptr_t>(i));
+        m_state->m_pending_ptrs.push_back(&cb);
+    }
+}
+
+AioCommitAwaitable::AioCommitAwaitable(AioCommitAwaitable&& other) noexcept
+    : m_state(std::move(other.m_state))
+    , m_controller(std::exchange(other.m_controller, nullptr))
+    , m_aio_ctx(std::exchange(other.m_aio_ctx, nullptr))
+    , m_event_fd(std::exchange(other.m_event_fd, -1))
+    , m_pending_count(std::exchange(other.m_pending_count, 0))
+    , m_waker(std::move(other.m_waker))
+    , m_result(std::move(other.m_result))
+{
+}
+
+AioCommitAwaitable& AioCommitAwaitable::operator=(AioCommitAwaitable&& other) noexcept
+{
+    if (this != &other) {
+        if (m_state) {
+            m_state->unregister_if_needed();
+        }
+        m_state = std::move(other.m_state);
+        m_controller = std::exchange(other.m_controller, nullptr);
+        m_aio_ctx = std::exchange(other.m_aio_ctx, nullptr);
+        m_event_fd = std::exchange(other.m_event_fd, -1);
+        m_pending_count = std::exchange(other.m_pending_count, 0);
+        m_waker = std::move(other.m_waker);
+        m_result = std::move(other.m_result);
+    }
+    return *this;
+}
+
+AioCommitAwaitable::~AioCommitAwaitable() noexcept
+{
+    if (m_state) {
+        m_state->unregister_if_needed();
     }
 }
 
@@ -60,6 +102,15 @@ AioCommitAwaitable::AioCommitAwaitable(IOController* controller,
  */
 std::expected<std::vector<ssize_t>, IOError> AioCommitAwaitable::await_resume()
 {
+    if (m_state) {
+        m_state->unregister_if_needed();
+        if (m_state->m_completed_count > 0 || !m_state->m_result.has_value()) {
+            return std::move(m_state->m_result);
+        }
+        if (m_pending_count == 0) {
+            return std::vector<ssize_t>{};
+        }
+    }
     return std::move(m_result);
 }
 

@@ -173,6 +173,9 @@ bool Span::set_attribute(SpanAttribute attribute) {
     if (m_attributes.size() >= kMaxAttributes) {
         return false;
     }
+    if (m_attributes.empty() && m_context.sampled()) {
+        m_attributes.reserve(8);
+    }
     m_attributes.push_back(std::move(attribute));
     return true;
 }

@@ -21,6 +21,9 @@ namespace galay::http
         copy.m_chunkParser = m_chunkParser.clone();
         copy.m_headerParsed = m_headerParsed;
         copy.m_body_suppressed = m_body_suppressed;
+        copy.m_is_chunked = m_is_chunked;
+        copy.m_close_delimited = m_close_delimited;
+        copy.m_eof_completed = m_eof_completed;
         return copy;
     }
 
@@ -51,13 +54,25 @@ namespace galay::http
 
     std::string HttpResponse::to_string()
     {
-        if(!m_header.is_chunked()) {
-            m_header.header_pairs().add_header_pair_if_not_exist("Content-Length", std::to_string(m_body.size()));
+        const int status_int = static_cast<int>(m_header.code());
+        const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
+        const bool suppress_body = is_1xx_or_204 || status_int == 205 || status_int == 304;
+
+        if (is_1xx_or_204) {
+            (void)m_header.header_pairs().remove_header_pair("Content-Length");
+            (void)m_header.header_pairs().remove_header_pair("Transfer-Encoding");
+        } else if (status_int == 205) {
+            (void)m_header.header_pairs().remove_header_pair("Transfer-Encoding");
+            (void)m_header.header_pairs().set_header_pair("Content-Length", "0");
+        } else if (!suppress_body && !m_header.is_chunked()) {
+            const HttpErrorCode cl_err =
+                m_header.header_pairs().add_header_pair_if_not_exist("Content-Length", std::to_string(m_body.size()));
+            (void)cl_err; // kHeaderPairExist is expected when caller already set Content-Length
         }
 
         std::string header_str = m_header.to_string();
 
-        if(m_header.is_chunked()) {
+        if (suppress_body || m_header.is_chunked()) {
             return header_str;
         }
 
@@ -100,6 +115,7 @@ namespace galay::http
             m_body_suppressed = (request_method == HttpMethod::HEAD) ||
                                 (status_int >= 100 && status_int < 200) ||
                                 status_int == 204 ||
+                                status_int == 205 ||
                                 status_int == 304;
             const auto* te = detail::get_header_value_ptr_loose(m_header.header_pairs(), "transfer-encoding");
             const auto* content_length = detail::get_header_value_ptr_loose(m_header.header_pairs(), "content-length");
@@ -109,6 +125,7 @@ namespace galay::http
                 }
                 is_chunked = detail::header_value_contains_token(*te, "chunked");
             }
+            m_is_chunked = is_chunked && !m_body_suppressed;
             if (content_length != nullptr) {
                 if (m_header.has_duplicate_content_length()) {
                     return {kBadRequest, -1};
@@ -128,24 +145,24 @@ namespace galay::http
                 return {kNoError, newly_consumed};
             }
 
-            if (is_chunked) {
+            if (m_is_chunked) {
                 // chunked body 继续往下解析
+            } else if (content_length == nullptr) {
+                // RFC 9112 §6.3 Rule 8: close-delimited response body until EOF
+                m_close_delimited = true;
+                m_header.set_force_close(true);
             } else {
-                if (content_length == nullptr || m_contentLength == 0) {
-                    // 没有body，解析完成
+                if (m_contentLength == 0) {
                     return {kNoError, newly_consumed};
                 }
                 constexpr size_t kInitialBodyReserveLimit = 64 * 1024;
                 m_body.reserve(std::min(m_contentLength, kInitialBodyReserveLimit));
             }
         } else {
-            if (m_body_suppressed) {
+            if (m_body_suppressed || m_eof_completed) {
                 return {kNoError, 0};
             }
-            if (const auto* te = detail::get_header_value_ptr_loose(m_header.header_pairs(), "transfer-encoding");
-                te != nullptr) {
-                is_chunked = detail::header_value_contains_token(*te, "chunked");
-            }
+            is_chunked = m_is_chunked;
         }
 
         if (is_chunked) {
@@ -165,10 +182,11 @@ namespace galay::http
             newly_consumed += chunk_result.value().second;
 
             if (chunk_result.value().first) {
+                m_is_chunked = false;
                 detail::remove_header_pair_loose(m_header.header_pairs(), "transfer-encoding");
                 detail::remove_header_pair_loose(m_header.header_pairs(), "content-length");
                 const HttpErrorCode cl_err =
-                    m_header.header_pairs().add_header_pair("content-length", std::to_string(m_body.size()));
+                    m_header.header_pairs().set_header_pair("content-length", std::to_string(m_body.size()));
                 if (cl_err != kNoError) {
                     return {cl_err, -1};
                 }
@@ -176,6 +194,39 @@ namespace galay::http
                 m_bodyParsed = m_contentLength;
             }
 
+            return {kNoError, newly_consumed};
+        }
+
+        if (m_close_delimited) {
+            size_t iov_idx = 0;
+            size_t byte_idx = 0;
+            while (header_bytes > 0 && iov_idx < iovecs.size()) {
+                const size_t available = iovecs[iov_idx].iov_len - byte_idx;
+                if (available <= header_bytes) {
+                    header_bytes -= available;
+                    ++iov_idx;
+                    byte_idx = 0;
+                } else {
+                    byte_idx += header_bytes;
+                    header_bytes = 0;
+                }
+            }
+            size_t body_read = 0;
+            while (iov_idx < iovecs.size()) {
+                const size_t available = iovecs[iov_idx].iov_len - byte_idx;
+                if (available > 0) {
+                    if (max_body_size != 0 &&
+                        (available > max_body_size || m_body.size() > max_body_size - available)) {
+                        return {kRequestEntityTooLarge, -1};
+                    }
+                    m_body.append(static_cast<const char*>(iovecs[iov_idx].iov_base) + byte_idx, available);
+                    body_read += available;
+                }
+                ++iov_idx;
+                byte_idx = 0;
+            }
+            m_bodyParsed = m_body.size();
+            newly_consumed += static_cast<ssize_t>(body_read);
             return {kNoError, newly_consumed};
         }
 
@@ -230,8 +281,11 @@ namespace galay::http
         if (m_body_suppressed) {
             return true;
         }
-        if (m_header.is_chunked()) {
-            return false; // chunked需要单独处理
+        if (m_close_delimited) {
+            return m_eof_completed;
+        }
+        if (m_is_chunked) {
+            return false;
         }
         return m_bodyParsed >= m_contentLength;
     }
@@ -242,8 +296,12 @@ namespace galay::http
         m_body.clear();
         m_contentLength = 0;
         m_bodyParsed = 0;
+        m_headerLength = 0;
         m_headerParsed = false;
         m_body_suppressed = false;
+        m_is_chunked = false;
+        m_close_delimited = false;
+        m_eof_completed = false;
         m_chunkParser.reset();
     }
 }

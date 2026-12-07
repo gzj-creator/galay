@@ -162,16 +162,18 @@ void ResumeToken::copy_from(const ResumeToken& other) noexcept
 
 void ResumeToken::release() noexcept
 {
-    if (kind() == Kind::CppTask && state() != nullptr) {
+    const uintptr_t encoded = std::exchange(m_encoded, 0);
+    const auto token_kind = static_cast<Kind>(encoded & kKindMask);
+    void* const raw_state = reinterpret_cast<void*>(encoded & ~kKindMask);
+    if (token_kind == Kind::CppTask && raw_state != nullptr) {
         [[maybe_unused]] TaskRef released =
-            TaskRefStorageAccess::adopt_state(static_cast<TaskState*>(state()));
-    } else if (kind() == Kind::CCoroutine && state() != nullptr) {
-        auto* header = static_cast<ResumeTokenHeader*>(state());
+            TaskRefStorageAccess::adopt_state(static_cast<TaskState*>(raw_state));
+    } else if (token_kind == Kind::CCoroutine && raw_state != nullptr) {
+        auto* header = static_cast<ResumeTokenHeader*>(raw_state);
         if (header->hooks != nullptr && header->hooks->release != nullptr) {
-            header->hooks->release(state());
+            header->hooks->release(raw_state);
         }
     }
-    m_encoded = 0;
 }
 
 void* ResumeToken::state() const noexcept

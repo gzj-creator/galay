@@ -72,6 +72,10 @@ public:
             }
 
             std::string key = parser_detail::trim(line.substr(0, equal_pos));
+            if (key.empty()) {
+                m_last_error = "Empty key at line " + std::to_string(line_num);
+                return false;
+            }
             std::string value = parser_detail::trim(line.substr(equal_pos + 1));
             value = parser_detail::unquote(value);
 

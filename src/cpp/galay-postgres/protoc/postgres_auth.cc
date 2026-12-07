@@ -95,6 +95,9 @@ strict_base64_decode(std::string_view encoded)
     return std::vector<uint8_t>(bytes, bytes + decoded.size());
 }
 
+constexpr size_t kMaxScramSaltBytes = 128;
+constexpr uint32_t kMaxScramIterations = 1'000'000U;
+
 struct ScramDerivedKeys
 {
     std::array<uint8_t, 32> client_key{};
@@ -104,54 +107,115 @@ struct ScramDerivedKeys
 
 struct ScramKeyCacheEntry
 {
-    std::string password;
-    std::vector<uint8_t> salt;
+    std::array<uint8_t, 32> digest{};
     uint32_t iterations = 0;
     ScramDerivedKeys keys{};
     bool valid = false;
 };
 
+void write_u64_le(uint8_t* dst, uint64_t val) noexcept
+{
+    for (size_t i = 0; i < 8; ++i) {
+        dst[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xFFU);
+    }
+}
+
+void write_u32_le(uint8_t* dst, uint32_t val) noexcept
+{
+    for (size_t i = 0; i < 4; ++i) {
+        dst[i] = static_cast<uint8_t>((val >> (i * 8)) & 0xFFU);
+    }
+}
+
 struct ScramKeyCache
 {
-    static constexpr size_t kCapacity = 16;
+    static constexpr size_t kCapacity = 64;
+    std::array<uint8_t, 32> secret{};
     std::array<ScramKeyCacheEntry, kCapacity> entries{};
     size_t cursor = 0;
 
+    ScramKeyCache()
+    {
+        const std::vector<uint8_t> rand_bytes = galay::utils::SaltGenerator::generate_secure_bytes(32);
+        if (rand_bytes.size() == secret.size()) {
+            std::copy(rand_bytes.begin(), rand_bytes.end(), secret.begin());
+        } else {
+            const auto now_ns = static_cast<uint64_t>(
+                std::chrono::steady_clock::now().time_since_epoch().count());
+            uint8_t seed[16]{};
+            write_u64_le(seed, now_ns);
+            write_u64_le(seed + 8, reinterpret_cast< uintptr_t >(this));
+            secret = galay::utils::SHA256::hash(seed, sizeof(seed));
+        }
+    }
+
     ~ScramKeyCache() noexcept
     {
+        std::fill(secret.begin(), secret.end(), uint8_t{0});
         for (auto& entry : entries) {
-            std::fill(entry.password.begin(), entry.password.end(), '\0');
+            std::fill(entry.digest.begin(), entry.digest.end(), uint8_t{0});
             std::fill(entry.keys.client_key.begin(), entry.keys.client_key.end(), uint8_t{0});
             std::fill(entry.keys.stored_key.begin(), entry.keys.stored_key.end(), uint8_t{0});
             std::fill(entry.keys.server_key.begin(), entry.keys.server_key.end(), uint8_t{0});
         }
     }
 
-    std::optional<ScramDerivedKeys> lookup(std::string_view password,
-                                           std::span<const uint8_t> salt,
-                                           uint32_t iterations) const
+    [[nodiscard]] std::array<uint8_t, 32> compute_digest(std::string_view password,
+                                                         std::span<const uint8_t> salt,
+                                                         uint32_t iterations) const
+    {
+        const size_t total = 8 + password.size() + 8 + salt.size() + 4;
+        std::array<uint8_t, 384> stack_buf{};
+        std::vector<uint8_t> heap_buf;
+        uint8_t* buf = nullptr;
+        if (total <= stack_buf.size()) {
+            buf = stack_buf.data();
+        } else {
+            heap_buf.resize(total);
+            buf = heap_buf.data();
+        }
+        size_t offset = 0;
+        write_u64_le(buf + offset, static_cast<uint64_t>(password.size()));
+        offset += 8;
+        if (!password.empty()) {
+            std::copy_n(reinterpret_cast<const uint8_t*>(password.data()), password.size(), buf + offset);
+            offset += password.size();
+        }
+        write_u64_le(buf + offset, static_cast<uint64_t>(salt.size()));
+        offset += 8;
+        if (!salt.empty()) {
+            std::copy_n(salt.data(), salt.size(), buf + offset);
+            offset += salt.size();
+        }
+        write_u32_le(buf + offset, iterations);
+        offset += 4;
+
+        const auto digest = galay::utils::HMAC::hmac_sha256(
+            secret.data(), secret.size(), buf, offset);
+        std::fill_n(buf, offset, uint8_t{0});
+        return digest;
+    }
+
+    std::optional<ScramDerivedKeys> lookup(const std::array<uint8_t, 32>& digest,
+                                           uint32_t iterations) const noexcept
     {
         for (const auto& entry : entries) {
             if (entry.valid &&
                 entry.iterations == iterations &&
-                entry.password == password &&
-                entry.salt.size() == salt.size() &&
-                std::equal(entry.salt.begin(), entry.salt.end(), salt.begin())) {
+                entry.digest == digest) {
                 return entry.keys;
             }
         }
         return std::nullopt;
     }
 
-    void insert(std::string_view password,
-                std::span<const uint8_t> salt,
+    void insert(const std::array<uint8_t, 32>& digest,
                 uint32_t iterations,
-                const ScramDerivedKeys& keys)
+                const ScramDerivedKeys& keys) noexcept
     {
         auto& slot = entries[cursor];
         cursor = (cursor + 1) % kCapacity;
-        slot.password.assign(password);
-        slot.salt.assign(salt.begin(), salt.end());
+        slot.digest = digest;
         slot.iterations = iterations;
         slot.keys = keys;
         slot.valid = true;
@@ -164,7 +228,8 @@ derive_or_lookup_scram_keys(std::string_view password,
                             uint32_t iterations)
 {
     thread_local ScramKeyCache t_cache;
-    if (auto cached = t_cache.lookup(password, salt, iterations); cached.has_value()) {
+    const auto digest = t_cache.compute_digest(password, salt, iterations);
+    if (auto cached = t_cache.lookup(digest, iterations); cached.has_value()) {
         return *cached;
     }
 
@@ -192,7 +257,7 @@ derive_or_lookup_scram_keys(std::string_view password,
         reinterpret_cast<const uint8_t*>(kServerKeyLabel.data()), kServerKeyLabel.size());
     std::fill(salted_password.begin(), salted_password.end(), uint8_t{0});
 
-    t_cache.insert(password, salt, iterations, keys);
+    t_cache.insert(digest, iterations, keys);
     return keys;
 }
 
@@ -269,6 +334,9 @@ ScramSha256::parse_server_first(std::string_view server_first)
     if (!salt) {
         return std::unexpected("invalid SCRAM salt: " + salt.error());
     }
+    if (salt->size() > kMaxScramSaltBytes) {
+        return std::unexpected("SCRAM salt exceeds maximum length");
+    }
 
     const std::string_view iteration_text = iteration_attribute.substr(2);
     uint32_t iterations = 0;
@@ -278,6 +346,9 @@ ScramSha256::parse_server_first(std::string_view server_first)
     if (iteration_text.empty() || parsed.ec != std::errc{} ||
         parsed.ptr != iteration_text.data() + iteration_text.size() || iterations == 0) {
         return std::unexpected("invalid SCRAM iteration count");
+    }
+    if (iterations > kMaxScramIterations) {
+        return std::unexpected("SCRAM iteration count exceeds maximum allowed limit");
     }
 
     m_server_first.assign(server_first);

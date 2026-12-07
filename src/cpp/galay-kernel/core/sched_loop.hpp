@@ -54,19 +54,30 @@ void run_io_scheduler_event_loop(std::atomic<bool>& running,
         local_followup_pass_limit = 16;
     }
 
+    size_t consecutive_busy_passes = 0;
     while (running.load(std::memory_order_acquire)) {
+        timer_manager.begin_ready_pass();
         (void)core.run_local_followup_passes(
             local_followup_pass_limit,
             std::forward<ResumeFn>(resume_fn),
             [&](size_t drained) { wake_coordinator.on_remote_collected(drained); });
+        timer_manager.end_ready_pass();
         post_passes_fn();
         timer_manager.tick();
         wake_coordinator.mark_sleeping();
+        if (!running.load(std::memory_order_acquire)) {
+            wake_coordinator.mark_awake();
+            break;
+        }
         if (core.has_pending_work()) {
             wake_coordinator.mark_awake();
+            if ((++consecutive_busy_passes & 63U) == 0) {
+                poll_fn(/*non_blocking=*/true);
+            }
             continue;
         }
-        poll_fn();
+        consecutive_busy_passes = 0;
+        poll_fn(/*non_blocking=*/false);
         wake_coordinator.mark_awake();
     }
 

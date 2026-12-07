@@ -131,6 +131,7 @@
         RECVFROM    = 1u << 10,///< 等待 recvfrom()
         SENDTO      = 1u << 11,///< 等待 sendto()
         SEQUENCE    = 1u << 12,///< 复合顺序等待器
+        AIO         = 1u << 13,///< Linux AIO eventfd 完成等待
     };
 
     inline IOEventType operator|(IOEventType a, IOEventType b) {  ///< 组合两个事件位掩码

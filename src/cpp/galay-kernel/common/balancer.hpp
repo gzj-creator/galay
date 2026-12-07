@@ -97,15 +97,15 @@ class WeightRoundRobinLoadBalancer
 private:
     struct alignas(::galay::utils::kCacheLineSize) Node {
         Type node;
-        int32_t current_weight;
-        const int32_t fixed_weight;
+        int64_t current_weight;
+        int64_t fixed_weight;
 
-        Node(Type n, int32_t weight)
+        Node(Type n, int64_t weight)
             : node(std::move(n)), current_weight(0), fixed_weight(weight) {}
     };
 
     std::vector<Node> m_nodes;
-    int32_t m_total_weight;
+    int64_t m_total_weight;
 
 public:
     using value_type = Type;
@@ -131,8 +131,9 @@ public:
         } else {
             m_nodes.reserve(nodes.size());
             for (size_t i = 0; i < nodes.size(); ++i) {
-                m_nodes.emplace_back(nodes[i], static_cast<int32_t>(weights[i]));
-                m_total_weight += static_cast<int32_t>(weights[i]);
+                const int64_t w = static_cast<int64_t>(weights[i]);
+                m_nodes.emplace_back(nodes[i], w);
+                m_total_weight += w;
             }
         }
     }
@@ -143,7 +144,7 @@ public:
      * @note 仅在单线程上下文或使用外部锁时使用
      */
     std::optional<Type> select() {
-        if (m_nodes.empty()) {
+        if (m_nodes.empty() || m_total_weight <= 0) {
             return std::nullopt;
         }
 
@@ -175,8 +176,9 @@ public:
      * @return 无返回值
      */
     void append(Type node, uint32_t weight) {
-        m_nodes.emplace_back(std::move(node), static_cast<int32_t>(weight));
-        m_total_weight += static_cast<int32_t>(weight);
+        const int64_t w = static_cast<int64_t>(weight);
+        m_nodes.emplace_back(std::move(node), w);
+        m_total_weight += w;
     }
 };
 
@@ -262,8 +264,8 @@ private:
     };
 
     std::vector<Node> m_nodes;
-    uint32_t m_total_weight;
-    std::mt19937 m_rng;
+    uint64_t m_total_weight;
+    std::mt19937_64 m_rng;
 
 public:
     using value_type = Type;
@@ -311,8 +313,8 @@ public:
             return std::nullopt;
         }
 
-        std::uniform_int_distribution<uint32_t> dist(1, m_total_weight);
-        uint32_t random_weight = dist(m_rng);
+        std::uniform_int_distribution<uint64_t> dist(1, m_total_weight);
+        uint64_t random_weight = dist(m_rng);
 
         for (const auto& n : m_nodes) {
             if (random_weight <= n.weight) {

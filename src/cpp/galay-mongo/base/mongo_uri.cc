@@ -54,7 +54,45 @@ std::expected<MongoEndpoint, MongoError> parse_endpoint(std::string_view text)
     }
 
     MongoEndpoint endpoint;
+    if (text.starts_with('[')) {
+        const size_t closing = text.find(']');
+        if (closing == std::string_view::npos || closing == 1) {
+            return invalid_param("malformed IPv6 seed");
+        }
+        const std::string_view ipv6_host = text.substr(1, closing - 1);
+        if (ipv6_host.find('[') != std::string_view::npos ||
+            ipv6_host.find(':') == std::string_view::npos) {
+            return invalid_param("malformed IPv6 seed");
+        }
+        endpoint.host = std::string(ipv6_host);
+        const std::string_view after_bracket = text.substr(closing + 1);
+        if (after_bracket.empty()) {
+            endpoint.port = MongoConfig::kDefaultPort;
+        } else if (after_bracket.starts_with(':')) {
+            const std::string_view port_text = after_bracket.substr(1);
+            if (port_text.empty()) {
+                return invalid_param("malformed seed");
+            }
+            auto port = parse_port(port_text);
+            if (!port) {
+                return std::unexpected(port.error());
+            }
+            endpoint.port = *port;
+        } else {
+            return invalid_param("malformed IPv6 seed");
+        }
+        return endpoint;
+    }
+
+    if (text.find(']') != std::string_view::npos) {
+        return invalid_param("malformed seed");
+    }
+
+    const auto first_colon = text.find(':');
     const auto colon = text.rfind(':');
+    if (first_colon != colon) {
+        return invalid_param("IPv6 host must be enclosed in brackets");
+    }
     if (colon == std::string_view::npos) {
         endpoint.host = std::string(text);
         endpoint.port = MongoConfig::kDefaultPort;

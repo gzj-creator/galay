@@ -12,14 +12,24 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
 #endif
-#if __has_include("../../galay-kernel/async/async_semaphore.h")
-#include "../../galay-kernel/async/async_semaphore.h"
+#if __has_include("../../galay-kernel/async/async_mutex.h")
+#include "../../galay-kernel/async/async_mutex.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
+#endif
+#if __has_include("../../galay-kernel/async/async_waiter.h")
+#include "../../galay-kernel/async/async_waiter.h"
 #endif
 #if __has_include("../../galay-kernel/common/concepts.h")
 #include "../../galay-kernel/common/concepts.h"

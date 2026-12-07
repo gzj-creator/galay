@@ -481,6 +481,7 @@ private:
         std::atomic<std::size_t> pending_predecessors{0};
         std::atomic<NodeState> state{NodeState::kPending};
         Node* validation_next = nullptr;
+        ParallelNodeId skip_next = ParallelError::kNoNode;
         ParallelError error{};
     };
 
@@ -730,18 +731,53 @@ private:
 
     void skip_node(ParallelNodeId id, ParallelError cause) noexcept
     {
-        auto& node = *m_graph.m_nodes[id];
-        auto expected = ParallelGraph::NodeState::kPending;
-        if (!node.state.compare_exchange_strong(expected,
-                                                ParallelGraph::NodeState::kSkipped,
-                                                std::memory_order_acq_rel,
-                                                std::memory_order_acquire)) {
+        const auto try_claim_skip = [this](ParallelNodeId target, ParallelError reason) noexcept -> bool {
+            auto& candidate = *m_graph.m_nodes[target];
+            auto expected = ParallelGraph::NodeState::kPending;
+            if (!candidate.state.compare_exchange_strong(expected,
+                                                         ParallelGraph::NodeState::kSkipped,
+                                                         std::memory_order_acq_rel,
+                                                         std::memory_order_acquire)) {
+                return false;
+            }
+            candidate.error = ParallelError(ParallelErrorCode::kSkipped, reason.node());
+            candidate.state.store(ParallelGraph::NodeState::kSkipped, std::memory_order_release);
+            candidate.skip_next = ParallelError::kNoNode;
+            return true;
+        };
+
+        if (!try_claim_skip(id, cause)) {
             return;
         }
 
-        node.error = ParallelError(ParallelErrorCode::kSkipped, cause.node());
-        node.state.store(ParallelGraph::NodeState::kSkipped, std::memory_order_release);
-        finish_node(id, false);
+        ParallelNodeId head = id;
+        ParallelNodeId tail = id;
+        std::size_t skipped_count = 0;
+
+        while (head != ParallelError::kNoNode) {
+            const ParallelNodeId current_id = head;
+            auto& current = *m_graph.m_nodes[current_id];
+            head = current.skip_next;
+            current.skip_next = ParallelError::kNoNode;
+            if (head == ParallelError::kNoNode) {
+                tail = ParallelError::kNoNode;
+            }
+
+            ++skipped_count;
+            const auto current_cause = current.error;
+            for (const auto successor : current.successors) {
+                if (try_claim_skip(successor, current_cause)) {
+                    if (tail != ParallelError::kNoNode) {
+                        m_graph.m_nodes[tail]->skip_next = successor;
+                    } else {
+                        head = successor;
+                    }
+                    tail = successor;
+                }
+            }
+        }
+
+        complete_remaining_batch(skipped_count);
     }
 
     void finish_node(ParallelNodeId id, bool succeeded) noexcept
@@ -763,7 +799,15 @@ private:
             }
         }
 
-        if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        complete_remaining_batch(1);
+    }
+
+    void complete_remaining_batch(std::size_t count) noexcept
+    {
+        if (count == 0) {
+            return;
+        }
+        if (m_remaining.fetch_sub(count, std::memory_order_acq_rel) == count) {
             m_completed.store(true, std::memory_order_release);
             // ParallelState 同时持有 parent state。恢复 parent 之前先移出该引用，
             // 避免 owner scheduler 停止时恢复被拒绝，留下

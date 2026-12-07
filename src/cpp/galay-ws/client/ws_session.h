@@ -103,10 +103,66 @@ private:
 
 namespace detail {
 
+inline std::string_view trim_ws_header_ascii(std::string_view value) noexcept {
+    size_t begin = 0;
+    size_t end = value.size();
+    while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) {
+        ++begin;
+    }
+    while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
+        --end;
+    }
+    return value.substr(begin, end - begin);
+}
+
+inline bool equals_ws_ascii_ci(std::string_view lhs, std::string_view rhs) noexcept {
+    if (lhs.size() != rhs.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(lhs[i])) !=
+            std::tolower(static_cast<unsigned char>(rhs[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool ws_header_contains_token_ci(std::string_view raw,
+                                        std::string_view expected_token) noexcept {
+    size_t pos = 0;
+    while (pos < raw.size()) {
+        const size_t comma = raw.find(',', pos);
+        const size_t end = (comma == std::string_view::npos) ? raw.size() : comma;
+        const std::string_view token = trim_ws_header_ascii(raw.substr(pos, end - pos));
+        if (!token.empty() && equals_ws_ascii_ci(token, expected_token)) {
+            return true;
+        }
+        if (comma == std::string_view::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return false;
+}
+
+inline std::string format_ws_host_header(const WsUrl& url) {
+    std::string host_part = url.host;
+    if (host_part.find(':') != std::string::npos &&
+        (host_part.empty() || host_part.front() != '[')) {
+        host_part = "[" + host_part + "]";
+    }
+    const int default_port = url.is_secure ? 443 : 80;
+    if (url.port > 0 && url.port != default_port) {
+        return host_part + ":" + std::to_string(url.port);
+    }
+    return host_part;
+}
+
 inline std::string build_ws_upgrade_request_string(const WsUrl& url, std::string& out_ws_key) {
     out_ws_key = generate_web_socket_key();
     auto request = Http1_1RequestBuilder::get(url.path)
-        .header("Host", url.host + ":" + std::to_string(url.port))
+        .header("Host", format_ws_host_header(url))
         .header("Upgrade", "websocket")
         .header("Connection", "Upgrade")
         .header("Sec-WebSocket-Key", out_ws_key)
@@ -118,18 +174,38 @@ inline std::string build_ws_upgrade_request_string(const WsUrl& url, std::string
 inline std::optional<WsError> validate_ws_upgrade_response_headers(
     HttpResponse& response,
     const std::string& ws_key) {
+    if (response.header().version() != HttpVersion::HttpVersion_1_1) {
+        return WsError(kWsUpgradeFailed, "Invalid HTTP version in upgrade response");
+    }
     if (response.header().code() != HttpStatusCode::SwitchingProtocol_101) {
         return WsError(
             kWsUpgradeFailed,
             "Upgrade failed with status " +
                 std::to_string(static_cast<int>(response.header().code())));
     }
-    if (!response.header().header_pairs().has_key("Sec-WebSocket-Accept")) {
+    auto& headers = response.header().header_pairs();
+    if (!headers.has_key("Upgrade") ||
+        !ws_header_contains_token_ci(headers.get_value("Upgrade"), "websocket")) {
+        return WsError(kWsUpgradeFailed, "Missing or invalid Upgrade header");
+    }
+    if (!headers.has_key("Connection") ||
+        !ws_header_contains_token_ci(headers.get_value("Connection"), "upgrade")) {
+        return WsError(kWsUpgradeFailed, "Missing or invalid Connection header");
+    }
+    if (!headers.has_key("Sec-WebSocket-Accept")) {
         return WsError(kWsUpgradeFailed, "Missing Sec-WebSocket-Accept header");
     }
-    const std::string accept_key = response.header().header_pairs().get_value("Sec-WebSocket-Accept");
-    if (accept_key != WsUpgrade::generate_accept_key(ws_key)) {
+    const std::string raw_accept_key = headers.get_value("Sec-WebSocket-Accept");
+    if (trim_ws_header_ascii(raw_accept_key) != WsUpgrade::generate_accept_key(ws_key)) {
         return WsError(kWsUpgradeFailed, "Invalid Sec-WebSocket-Accept value");
+    }
+    if (headers.has_key("Sec-WebSocket-Extensions") &&
+        !trim_ws_header_ascii(headers.get_value("Sec-WebSocket-Extensions")).empty()) {
+        return WsError(kWsUpgradeFailed, "Unsolicited Sec-WebSocket-Extensions header");
+    }
+    if (headers.has_key("Sec-WebSocket-Protocol") &&
+        !trim_ws_header_ascii(headers.get_value("Sec-WebSocket-Protocol")).empty()) {
+        return WsError(kWsUpgradeFailed, "Unsolicited Sec-WebSocket-Protocol header");
     }
     return std::nullopt;
 }
@@ -203,7 +279,7 @@ public:
             cleanup_inner_if_armed();
             const auto& io_error = m_result.error();
             if (IOError::contains(io_error.code(), kTimeout)) {
-                return std::unexpected(WsError(kWsConnectionError, "Upgrade timeout"));
+                return std::unexpected(WsError(kWsTimeout, "Upgrade timeout"));
             }
             if (IOError::contains(io_error.code(), kDisconnectError)) {
                 return std::unexpected(WsError(kWsConnectionClosed, io_error.message()));
@@ -347,16 +423,23 @@ struct WsSessionTcpUpgradeFlow : WsSessionUpgradeFlowBase {
 
     void on_send(SequenceOps<ResultType, 4>& ops, SendIOContext& send_ctx) {
         if (!send_ctx.m_result) {
-            ops.complete(std::unexpected(WsError(kWsSendError, send_ctx.m_result.error().message())));
+            const auto& error = send_ctx.m_result.error();
+            const auto code = IOError::contains(error.code(), kTimeout)
+                ? kWsTimeout
+                : kWsSendError;
+            ops.complete(std::unexpected(WsError(code, error.message())));
         }
     }
 
     void on_recv(SequenceOps<ResultType, 4>& ops, RecvIOContext& recv_ctx) {
         if (!recv_ctx.m_result) {
             const auto& error = recv_ctx.m_result.error();
-            const auto code = IOError::contains(error.code(), kDisconnectError)
-                ? kWsConnectionClosed
-                : kWsConnectionError;
+            WsErrorCode code = kWsConnectionError;
+            if (IOError::contains(error.code(), kTimeout)) {
+                code = kWsTimeout;
+            } else if (IOError::contains(error.code(), kDisconnectError)) {
+                code = kWsConnectionClosed;
+            }
             ops.complete(std::unexpected(WsError(code, error.message())));
             return;
         }
@@ -621,17 +704,17 @@ class WsSessionImpl
 {
 public:
     WsSessionImpl(SocketType& socket,
-                  const WsUrl& url,
+                  WsUrl url,
                   const WsWriterSetting& writer_setting,
                   size_t ring_buffer_size = 8192,
                   const WsReaderSetting& reader_setting = WsReaderSetting())
         : m_socket(socket)
-        , m_url(url)
+        , m_url(std::move(url))
         , m_ring_buffer(ring_buffer_size)
-        , m_write_mutex(std::make_shared<galay::kernel::AsyncMutex>())
+        , m_write_mutex()
         , m_writer_setting(writer_setting)
         , m_reader(m_ring_buffer, reader_setting, socket, false, true)  // is_server=false, use_mask=true (客户端)
-        , m_writer(writer_setting, socket, m_write_mutex)
+        , m_writer(writer_setting, socket, &m_write_mutex)
         , m_upgraded(false)
     {
     }
@@ -709,7 +792,7 @@ public:
         WsOpcode& opcode,
         const WsHeartbeatConfig& heartbeat)
     {
-        WsWriterImpl<SocketType> control_writer(m_writer_setting, m_socket, m_write_mutex);
+        WsWriterImpl<SocketType> control_writer(m_writer_setting, m_socket, &m_write_mutex);
         auto res = co_await WsConnImpl<SocketType>::read_ws_message_with_heartbeat(
             m_reader, control_writer, message, opcode, heartbeat);
         if (!res) {
@@ -739,9 +822,9 @@ public:
 
 private:
     SocketType& m_socket;
-    const WsUrl& m_url;
+    WsUrl m_url;
     RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
-    std::shared_ptr<galay::kernel::AsyncMutex> m_write_mutex;
+    galay::kernel::AsyncMutex m_write_mutex;
     WsWriterSetting m_writer_setting;
     WsReaderImpl<SocketType> m_reader;
     WsWriterImpl<SocketType> m_writer;

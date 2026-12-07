@@ -41,20 +41,6 @@ void write_int32_le_at(std::string& out, size_t pos, int32_t value)
     out[pos + 3] = static_cast<char>((u >> 24) & 0xFF);
 }
 
-void append_uint32_le(std::string& out, uint32_t value)
-{
-    out.push_back(static_cast<char>(value & 0xFF));
-    out.push_back(static_cast<char>((value >> 8) & 0xFF));
-    out.push_back(static_cast<char>((value >> 16) & 0xFF));
-    out.push_back(static_cast<char>((value >> 24) & 0xFF));
-}
-
-void append_checksum(std::string& wire)
-{
-    write_int32_le_at(wire, 0, static_cast<int32_t>(wire.size() + 4));
-    append_uint32_le(wire, crc32c(wire));
-}
-
 bool fail_case(const std::string& message)
 {
     std::cerr << "  FAILED: " << message << std::endl;
@@ -305,7 +291,18 @@ bool test_op_msg_checksum()
         return fail_case("encodeOpMsg(checksum) failed: " + valid_or_err.error());
     }
     auto valid = std::move(valid_or_err.value());
-    append_checksum(valid);
+    if (valid.size() < 20) {
+        return fail_case("encoded OP_MSG with checksum is unexpectedly short");
+    }
+    const uint32_t expected_crc = crc32c(std::string_view(valid.data(), valid.size() - 4));
+    const uint32_t actual_crc =
+        (static_cast<uint32_t>(static_cast<unsigned char>(valid[valid.size() - 4]))      ) |
+        (static_cast<uint32_t>(static_cast<unsigned char>(valid[valid.size() - 3])) <<  8) |
+        (static_cast<uint32_t>(static_cast<unsigned char>(valid[valid.size() - 2])) << 16) |
+        (static_cast<uint32_t>(static_cast<unsigned char>(valid[valid.size() - 1])) << 24);
+    if (actual_crc != expected_crc) {
+        return fail_case("encoded OP_MSG trailing CRC32C mismatch");
+    }
     auto parsed = MongoProtocol::decode_message(valid.data(), valid.size());
     if (!parsed) {
         return fail_case("valid OP_MSG checksum should decode: " + parsed.error().message());

@@ -333,7 +333,7 @@ private:
 
     std::unique_ptr<IOController> m_controller;  ///< 地址稳定、独占持有的 IO 事件控制器
     SslEngine m_engine;         ///< SSL 引擎
-    std::vector<char> m_cipher_buffer;     ///< 复用的单一密文收发缓冲区（单连接串行驱动共享）
+    std::unique_ptr<char[]> m_retired_read_buffer; ///< 超时取消时仍在途的底层读缓冲兜底托管（正常空闲为 nullptr / 0B）
     SslContext* m_ctx;          ///< SSL 上下文（不拥有）
     bool m_isServer;            ///< 是否为服务端模式
     bool m_engineInitialized;   ///< SSL 引擎是否已初始化

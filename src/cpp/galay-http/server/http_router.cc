@@ -206,13 +206,13 @@ void apply_forward_headers(HttpConn& conn, HeaderPair& headers, const std::strin
         } else {
             xff += ", " + client_ip;
         }
-        headers.add_header_pair("X-Forwarded-For", xff);
-        headers.add_header_pair("X-Real-IP", client_ip);
+        (void)headers.set_header_pair("X-Forwarded-For", xff);
+        (void)headers.set_header_pair("X-Real-IP", client_ip);
     }
 
-    headers.add_header_pair("X-Forwarded-Proto", "http");
+    (void)headers.set_header_pair("X-Forwarded-Proto", "http");
     if (!original_host.empty()) {
-        headers.add_header_pair("X-Forwarded-Host", original_host);
+        (void)headers.set_header_pair("X-Forwarded-Host", original_host);
     }
 }
 
@@ -246,6 +246,56 @@ std::string rewrite_proxy_uri(const std::string& routePrefix, const std::string&
     return requestUri;
 }
 
+std::string rewrite_proxy_target(const std::string& routePrefix, const HttpRequestHeader& req_header,
+                                 const std::string& decoded_uri) {
+    const std::string& raw_target = req_header.raw_target();
+    if (!raw_target.empty()) {
+        const size_t qpos = raw_target.find('?');
+        const std::string_view raw_path =
+            (qpos == std::string::npos) ? std::string_view(raw_target)
+                                        : std::string_view(raw_target).substr(0, qpos);
+        const std::string_view raw_query =
+            (qpos == std::string::npos) ? std::string_view{}
+                                        : std::string_view(raw_target).substr(qpos);
+        std::string rewritten_path;
+        if (routePrefix == "/") {
+            rewritten_path.assign(raw_path.data(), raw_path.size());
+        } else if (raw_path == routePrefix) {
+            rewritten_path = "/";
+        } else if (raw_path.size() > routePrefix.size() &&
+                   raw_path.substr(0, routePrefix.size()) == routePrefix &&
+                   raw_path[routePrefix.size()] == '/') {
+            rewritten_path.assign(raw_path.data() + routePrefix.size(),
+                                  raw_path.size() - routePrefix.size());
+        } else {
+            // Client percent-encoded part of routePrefix; rewrite decoded path and preserve raw_query verbatim.
+            const std::string stripped = rewrite_proxy_uri(routePrefix, decoded_uri);
+            static constexpr char kHex[] = "0123456789ABCDEF";
+            rewritten_path.reserve(stripped.size());
+            for (const char ch : stripped) {
+                const auto u = static_cast<unsigned char>(ch);
+                if (u <= 0x20 || u >= 0x7F || ch == '%' || ch == '?' || ch == '#') {
+                    rewritten_path.push_back('%');
+                    rewritten_path.push_back(kHex[(u >> 4) & 0x0F]);
+                    rewritten_path.push_back(kHex[u & 0x0F]);
+                } else {
+                    rewritten_path.push_back(ch);
+                }
+            }
+        }
+        if (rewritten_path.empty()) {
+            rewritten_path = "/";
+        } else if (rewritten_path.front() != '/') {
+            rewritten_path.insert(rewritten_path.begin(), '/');
+        }
+        if (!raw_query.empty()) {
+            rewritten_path.append(raw_query.data(), raw_query.size());
+        }
+        return rewritten_path;
+    }
+
+    return rewrite_proxy_uri(routePrefix, decoded_uri);
+}
 bool is_likely_streaming_request(const std::string& uri, const HeaderPair& headers)
 {
     const std::string accept = to_lower_ascii(get_header_value_loose(headers, "Accept"));
@@ -488,6 +538,29 @@ bool HttpRouter::has_connection_handlers() const
     return false;
 }
 
+bool HttpRouter::has_unmanaged_connection_handlers() const
+{
+    for (const auto& routes : m_exactRoutes) {
+        for (const auto& [path, entry] : routes) {
+            if (entry.handler && !entry.managed_conn_handler) return true;
+        }
+    }
+    const auto contains = [](auto&& self, const RouteTrieNode* node) -> bool {
+        if (!node) return false;
+        if (node->handlers.handler && !node->handlers.managed_conn_handler) return true;
+        if (self(self, node->param_child.get())) return true;
+        if (self(self, node->wildcard_child.get())) return true;
+        if (self(self, node->greedy_child.get())) return true;
+        for (const auto& [segment, child] : node->children) {
+            if (self(self, child.get())) return true;
+        }
+        return false;
+    };
+    for (const auto& root : m_fuzzyRoutes) {
+        if (contains(contains, root.get())) return true;
+    }
+    return false;
+}
 bool HttpRouter::del_handler(HttpMethod method, const std::string& path)
 {
     auto& methodRoutes = m_exactRoutes[method_index(method)];
@@ -605,6 +678,12 @@ HttpRouteEntry* HttpRouter::search_route(RouteTrieNode* root, const std::vector<
                 }
                 return &node->handlers;
             }
+            if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+                for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
+                    (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
+                }
+                return &node->greedy_child->handlers;
+            }
             return nullptr;
         }
 
@@ -626,6 +705,9 @@ HttpRouteEntry* HttpRouter::search_route(RouteTrieNode* root, const std::vector<
             }
         }
         if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+            for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
+                (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
+            }
             return &node->greedy_child->handlers;
         }
         return nullptr;
@@ -696,13 +778,19 @@ HttpRouteEntry* HttpRouter::search_route_path_recursive(
     size_t next_offset = offset;
     const bool has_segment = next_route_segment(path, offset, segment, next_offset);
     if (!has_segment) {
-        if (!node->isEnd) {
-            return nullptr;
+        if (node->isEnd) {
+            for (size_t i = 0; i < node->paramNames.size() && i < paramDepth; ++i) {
+                (void)params.emplace(node->paramNames[i], paramValues[i]);
+            }
+            return &node->handlers;
         }
-        for (size_t i = 0; i < node->paramNames.size() && i < paramDepth; ++i) {
-            (void)params.emplace(node->paramNames[i], paramValues[i]);
+        if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+            for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
+                (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
+            }
+            return &node->greedy_child->handlers;
         }
-        return &node->handlers;
+        return nullptr;
     }
 
     if (!node->children.empty()) {
@@ -730,6 +818,9 @@ HttpRouteEntry* HttpRouter::search_route_path_recursive(
     }
 
     if (node->greedy_child != nullptr && node->greedy_child->isEnd) {
+        for (size_t i = 0; i < node->greedy_child->paramNames.size() && i < paramDepth; ++i) {
+            (void)params.emplace(node->greedy_child->paramNames[i], paramValues[i]);
+        }
         return &node->greedy_child->handlers;
     }
 
@@ -883,7 +974,7 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
     wildcardPath += "**";
 
     // 为 GET 和 HEAD 方法注册路由
-    add_handler<HttpMethod::GET, HttpMethod::HEAD>(wildcardPath, handler);
+    add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(wildcardPath, handler);
 
     HTTP_LOG_INFO("[mount]", "dir={} route={}", dirPath, routePrefix);
 }
@@ -937,9 +1028,9 @@ void HttpRouter::try_files(const std::string& routePrefix,
     }
     wildcardPath += "**";
 
-    add_handler<HttpMethod::GET, HttpMethod::HEAD>(wildcardPath, handler);
+    add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(wildcardPath, handler);
     if (normalizedPrefix != "/") {
-        add_handler<HttpMethod::GET, HttpMethod::HEAD>(normalizedPrefix, handler);
+        add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(normalizedPrefix, handler);
     }
 
     HTTP_LOG_INFO("[try-files]",
@@ -967,15 +1058,15 @@ void HttpRouter::proxy(const std::string& routePrefix,
     auto handler = create_proxy_handler(normalizedPrefix, upstreamHost, upstreamPort, mode);
 
     std::string wildcardPath = normalizedPrefix == "/" ? "/**" : normalizedPrefix + "/**";
-    add_handler<HttpMethod::GET, HttpMethod::POST, HttpMethod::PUT,
-               HttpMethod::PATCH, HttpMethod::DELETE, HttpMethod::HEAD,
-               HttpMethod::OPTIONS>(wildcardPath, handler);
+    add_managed_handler<HttpMethod::GET, HttpMethod::POST, HttpMethod::PUT,
+                        HttpMethod::PATCH, HttpMethod::DELETE, HttpMethod::HEAD,
+                        HttpMethod::OPTIONS>(wildcardPath, handler);
 
     // 让 /api 本身也命中代理，等价转发为上游 /
     if (normalizedPrefix != "/") {
-        add_handler<HttpMethod::GET, HttpMethod::POST, HttpMethod::PUT,
-                   HttpMethod::PATCH, HttpMethod::DELETE, HttpMethod::HEAD,
-                   HttpMethod::OPTIONS>(normalizedPrefix, handler);
+        add_managed_handler<HttpMethod::GET, HttpMethod::POST, HttpMethod::PUT,
+                            HttpMethod::PATCH, HttpMethod::DELETE, HttpMethod::HEAD,
+                            HttpMethod::OPTIONS>(normalizedPrefix, handler);
     } else {
         // 统一语义：proxy("/") 同时作为本地路由未命中时的 fallback proxy
         if (!m_fallbackProxyHandlerState) {
@@ -1021,28 +1112,78 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
     if (canonical_dir_error) {
         canonicalDir = fs::path(dirPath);
     }
+    canonicalDir = canonicalDir.lexically_normal();
+    if (canonicalDir.filename().empty() && canonicalDir != canonicalDir.root_path()) {
+        canonicalDir = canonicalDir.parent_path();
+    }
+    fs::path lexicalRoot = fs::path(dirPath).lexically_normal();
+    if (lexicalRoot.filename().empty() && lexicalRoot != lexicalRoot.root_path()) {
+        lexicalRoot = lexicalRoot.parent_path();
+    }
 
     // 捕获 routePrefix、dirPath 和 config，返回一个协程处理器
-    return [routePrefix, dirPath, canonicalDir, config, fallback_handler](HttpConn& conn, HttpRequest req) -> Task<void> {
+    return [routePrefix, dirPath, canonicalDir, lexicalRoot, config, fallback_handler](HttpConn& conn, HttpRequest req) -> Task<void> {
         namespace fs = std::filesystem;
+
+        auto send_forbidden = [&]() -> Task<void> {
+            auto response = Http1_1ResponseBuilder()
+                .status(HttpStatusCode::Forbidden_403)
+                .body("403 Forbidden")
+                .build_move();
+            auto writer = conn.get_writer();
+            while (true) {
+                auto send_result = co_await writer.send_response(response);
+                if (!send_result || send_result.value()) break;
+            }
+        };
 
         // 获取请求的路径参数（通配符匹配的部分）
         std::string requestPath = req.header().uri();
+        if (requestPath.find('\0') != std::string::npos) {
+            co_await send_forbidden();
+            co_return;
+        }
 
-        // 从 URI 中提取相对路径
-        // 例如：/static/css/style.css -> css/style.css
+        // 从 URI 中提取相对路径，剥离全部前导 '/' 与 '\\' 防止绝对路径覆盖
         std::string relativePath;
         if (requestPath.size() > routePrefix.size()) {
-            // 跳过 routePrefix 和后面的 /
             size_t start = routePrefix.size();
-            if (requestPath[start] == '/') {
-                start++;
+            while (start < requestPath.size() &&
+                   (requestPath[start] == '/' || requestPath[start] == '\\')) {
+                ++start;
             }
             relativePath = requestPath.substr(start);
         }
+        std::replace(relativePath.begin(), relativePath.end(), '\\', '/');
+        while (!relativePath.empty() && relativePath.front() == '/') {
+            relativePath.erase(relativePath.begin());
+        }
 
-        // 构建完整文件路径
-        fs::path fullPath = fs::path(dirPath) / relativePath;
+        // 在调用 inspect() 之前先做词法根目录包含性校验，阻断越界路径存在性探测
+        fs::path relFsPath(relativePath);
+        if (relFsPath.is_absolute()) {
+            HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+            co_await send_forbidden();
+            co_return;
+        }
+        for (const auto& comp : relFsPath.lexically_normal()) {
+            if (comp == "..") {
+                HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+                co_await send_forbidden();
+                co_return;
+            }
+        }
+        fs::path fullPath = (lexicalRoot / relFsPath).lexically_normal();
+        {
+            auto [rootIt, fullIt] = std::mismatch(
+                lexicalRoot.begin(), lexicalRoot.end(), fullPath.begin(), fullPath.end());
+            (void)fullIt;
+            if (rootIt != lexicalRoot.end()) {
+                HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
+                co_await send_forbidden();
+                co_return;
+            }
+        }
 
         auto inspected = co_await StaticFileReader::inspect(fullPath.string());
         if (!inspected.has_value() || !inspected.value().has_value()) {
@@ -1064,23 +1205,16 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
         }
 
         StaticFileMetadata metadata = std::move(inspected.value().value());
-        fs::path canonicalFile(metadata.canonical_path);
+        fs::path canonicalFile = fs::path(metadata.canonical_path).lexically_normal();
 
-        // 检查文件是否在允许的目录内
+        // 4 迭代器检查解析符号链接后的真实路径仍在允许的目录内
         auto [dirIt, fileIt] = std::mismatch(canonicalDir.begin(), canonicalDir.end(),
-                                              canonicalFile.begin());
+                                              canonicalFile.begin(), canonicalFile.end());
+        (void)fileIt;
         if (dirIt != canonicalDir.end()) {
             // 路径遍历攻击
             HTTP_LOG_WARN("[path] [traversal]", "request={}", requestPath);
-            auto response = Http1_1ResponseBuilder()
-                .status(HttpStatusCode::Forbidden_403)
-                .body("403 Forbidden")
-                .build_move();
-            auto writer = conn.get_writer();
-            while (true) {
-                auto send_result = co_await writer.send_response(response);
-                if (!send_result || send_result.value()) break;
-            }
+            co_await send_forbidden();
             co_return;
         }
 
@@ -1178,7 +1312,7 @@ void HttpRouter::register_files_recursively(const std::string& routePrefix,
             auto handler = create_single_file_handler(filePath, config);
 
             // 注册路由
-            add_handler<HttpMethod::GET, HttpMethod::HEAD>(routePath, handler);
+            add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(routePath, handler);
         } else if (entry_error) {
             HTTP_LOG_ERROR("[file] [entry-fail]",
                            "path={} error={}",
@@ -1238,10 +1372,16 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                                                 ProxyMode mode)
 {
     return [routePrefix, upstreamHost, mode, upstreamPort](HttpConn& conn, HttpRequest req) -> Task<void> {
+        const bool downstream_keep_alive =
+            req.header().is_keep_alive() && !req.header().is_connection_close();
         const std::string request_uri = req.header().uri();
-        const std::string upstream_uri = rewrite_proxy_uri(routePrefix, request_uri);
-        const std::string pool_key = build_upstream_key(upstreamHost, upstreamPort);
-        const std::string upstream_connect_url = "http://" + upstreamHost + ":" +
+        const std::string upstream_uri = rewrite_proxy_target(routePrefix, req.header(), request_uri);
+        const bool is_ipv6_upstream = upstreamHost.find(':') != std::string::npos &&
+                                      upstreamHost.front() != '[';
+        const std::string formatted_upstream_host =
+            is_ipv6_upstream ? ("[" + upstreamHost + "]") : upstreamHost;
+        const std::string pool_key = build_upstream_key(formatted_upstream_host, upstreamPort);
+        const std::string upstream_connect_url = "http://" + formatted_upstream_host + ":" +
                                                  std::to_string(upstreamPort) + "/";
 
         auto& headers = req.header().header_pairs();
@@ -1272,9 +1412,11 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
         apply_forward_headers(conn, headers, original_host);
         remove_header_pair_loose(headers, "Host");
-        headers.add_header_pair("Host", upstreamHost + ":" + std::to_string(upstreamPort));
-        headers.add_header_pair("Connection", effective_mode == ProxyMode::Raw ? "close" : "keep-alive");
+        (void)headers.set_header_pair("Host", formatted_upstream_host + ":" + std::to_string(upstreamPort));
+        (void)headers.set_header_pair("Connection", effective_mode == ProxyMode::Raw ? "close" : "keep-alive");
 
+        // upstream_uri already carries the validated raw query verbatim; clear m_argList to avoid re-encoding/injection.
+        req.header().args().clear();
         req.header().uri() = upstream_uri;
 
         if (effective_mode == ProxyMode::Raw) {
@@ -1359,6 +1501,12 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                 HTTP_LOG_WARN("[proxy] [client-close-fail]",
                               "context=raw-complete error={}",
                               close_result.error().message());
+            }
+            auto downstream_close = co_await conn.close();
+            if (!downstream_close && downstream_close.error().code() != kClosed) {
+                HTTP_LOG_WARN("[proxy-raw] [downstream-close-fail]",
+                              "error={}",
+                              downstream_close.error().message());
             }
             co_return;
         }
@@ -1454,15 +1602,10 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
             auto& upstream_reader = session->get_reader();
             upstream_response.reset();
-            const bool is_head_request = req.header().method() == HttpMethod::HEAD;
             bool recv_ok = false;
             while (true) {
-                // HEAD 响应没有 body，只等响应头即可；get_response 会按 Content-Length
-                // 等待不存在的 body 而挂起。
                 std::expected<bool, HttpError> recv_result =
-                    is_head_request
-                        ? co_await upstream_reader.get_response_header(upstream_response.header())
-                        : co_await upstream_reader.get_response(upstream_response);
+                    co_await upstream_reader.get_response(upstream_response, req.header().method());
                 if (!recv_result) {
                     HTTP_LOG_WARN("[proxy] [recv-fail]",
                                   "error={}",
@@ -1507,10 +1650,46 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             request_ok = true;
         }
 
+        const bool is_head_request = (req.header().method() == HttpMethod::HEAD);
+        const int upstream_status = static_cast<int>(upstream_response.header().code());
+        const bool body_suppressed_response =
+            is_head_request ||
+            (upstream_status >= 100 && upstream_status < 200) ||
+            upstream_status == 204 ||
+            upstream_status == 205 ||
+            upstream_status == 304;
+        const bool has_explicit_framing =
+            body_suppressed_response ||
+            upstream_response.header().is_chunked() ||
+            upstream_response.header().header_pairs().has_key("content-length");
+        const bool upstream_wants_keep_alive =
+            has_explicit_framing &&
+            !upstream_response.is_close_delimited() &&
+            upstream_response.header().is_keep_alive() &&
+            !upstream_response.header().is_connection_close();
+
+        // Strip RFC 9110 §7.6.1 hop-by-hop headers from upstream response before forwarding downstream
+        auto& resp_headers = upstream_response.header().header_pairs();
+        const std::string upstream_conn_hdr = get_header_value_loose(resp_headers, "Connection");
+        const std::vector<std::string> resp_hop_tokens = split_connection_tokens(upstream_conn_hdr);
+        remove_header_pair_loose(resp_headers, "Connection");
+        remove_header_pair_loose(resp_headers, "Proxy-Connection");
+        remove_header_pair_loose(resp_headers, "Keep-Alive");
+        remove_header_pair_loose(resp_headers, "TE");
+        remove_header_pair_loose(resp_headers, "Trailer");
+        remove_header_pair_loose(resp_headers, "Transfer-Encoding");
+        remove_header_pair_loose(resp_headers, "Upgrade");
+        for (const auto& token : resp_hop_tokens) {
+            remove_header_pair_loose(resp_headers, token);
+        }
+        (void)resp_headers.set_header_pair("Connection", downstream_keep_alive ? "keep-alive" : "close");
+
         auto downstream_writer = conn.get_writer();
         bool downstream_ok = false;
         while (true) {
-            auto forward_result = co_await downstream_writer.send_response(upstream_response);
+            auto forward_result = is_head_request
+                ? co_await downstream_writer.send_header(upstream_response.header())
+                : co_await downstream_writer.send_response(upstream_response);
             if (!forward_result) {
                 HTTP_LOG_ERROR("[proxy] [forward-fail]",
                                "error={}",
@@ -1523,22 +1702,10 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
         }
 
-        const int upstream_status = static_cast<int>(upstream_response.header().code());
-        const bool body_suppressed_response =
-            (req.header().method() == HttpMethod::HEAD) ||
-            (upstream_status >= 100 && upstream_status < 200) ||
-            upstream_status == 204 ||
-            upstream_status == 304;
-        const bool has_explicit_framing =
-            body_suppressed_response ||
-            upstream_response.header().is_chunked() ||
-            upstream_response.header().header_pairs().has_key("content-length");
         bool keep_upstream = downstream_ok &&
                              session != nullptr &&
                              session->get_ring_buffer().readable() == 0 &&
-                             has_explicit_framing &&
-                             upstream_response.header().is_keep_alive() &&
-                             !upstream_response.header().is_connection_close();
+                             upstream_wants_keep_alive;
 
         if (keep_upstream) {
             auto& idle = g_proxyClientPools[pool_key];
@@ -1591,7 +1758,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
     std::string etag;
     if (enableEtag) {
         etag = (inode != 0)
-            ? ETagGenerator::format_strong(inode, fileSize, lastModified)
+            ? ETagGenerator::format_strong(inode, fileSize, lastModified, static_cast<long>(lastModifiedNsec))
             : ETagGenerator::generate_strong(filePath, fileSize, lastModified);
     }
     std::string lastModifiedStr = ETagGenerator::format_http_date(lastModified);

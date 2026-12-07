@@ -316,6 +316,7 @@ struct IOContextBase: public AwaitableBase {
 #else
     virtual bool handle_complete(GHandle handle) = 0;  ///< 在传统后端上消费一次就绪事件并返回该操作是否已完成
 #endif
+    bool m_optimistic_tried = false;  ///< await_ready() 已执行过一次非阻塞尝试，避免 add_* / sequence 重复 EAGAIN 系统调用
 
 };
 
@@ -344,6 +345,8 @@ int register_io_scheduler_event(Scheduler* scheduler,
                              IOController* controller) noexcept;
 int register_io_scheduler_close(Scheduler* scheduler,
                              IOController* controller) noexcept;
+void fail_parked_controller_awaitables(IOController* controller,
+                                       std::vector<Waker>& wakers) noexcept;
 
 using SequenceInterestMask = uint8_t;
 
@@ -998,6 +1001,9 @@ struct ConnectIOContext: public IOContextBase {
 
     Host m_host;  ///< 目标地址
     std::expected<void, IOError> m_result;  ///< 连接结果
+#ifndef USE_IOURING
+    bool m_connect_initiated = false;  ///< 是否已发起首次非阻塞 ::connect()
+#endif
 };
 
 /**
@@ -1129,6 +1135,11 @@ private:
     void release_owned_ownership() noexcept {
         if (m_owned && m_owned.use_count() == 1 && m_controller != nullptr &&
             m_controller->m_handle != GHandle::invalid()) {
+#ifdef USE_IOURING
+            if (m_controller->m_recv_multishot_armed || m_controller->m_accept_multishot_armed) {
+                (void)::shutdown(m_controller->m_handle.fd, SHUT_RDWR);
+            }
+#endif
             (void)galay_close(m_controller->m_handle.fd);
             m_controller->m_handle = GHandle::invalid();
         }
@@ -1178,7 +1189,7 @@ struct RecvFromAwaitable: public RecvFromIOContext, public TimeoutSupport<RecvFr
     RecvFromAwaitable(IOController* controller, char* buffer, size_t length, Host* from)
         : RecvFromIOContext(buffer, length, from), m_controller(controller) {}
 
-    bool await_ready() { return false; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<RecvFromAwaitable, RECVFROM, kRecvFailed>(
@@ -1235,7 +1246,7 @@ struct SendToAwaitable: public SendToIOContext, public TimeoutSupport<SendToAwai
     SendToAwaitable(IOController* controller, const char* buffer, size_t length, const Host& to)
         : SendToIOContext(buffer, length, to), m_controller(controller) {}
 
-    bool await_ready() { return false; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<SendToAwaitable, SENDTO, kSendFailed>(
@@ -1527,7 +1538,7 @@ struct SendFileAwaitable: public SendFileIOContext, public TimeoutSupport<SendFi
     SendFileAwaitable(IOController* controller, int file_fd, off_t offset, size_t count)
         : SendFileIOContext(file_fd, offset, count), m_controller(controller) {}
 
-    bool await_ready() { return false; }
+    bool await_ready();
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) {
         return detail::suspend_registered_awaitable<SendFileAwaitable, SENDFILE, kSendFailed>(
@@ -1677,6 +1688,12 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         : m_controller(controller)
         , m_requested_domain(requested_domain)
         , m_registered_domain(requested_domain) {}
+
+    ~SequenceAwaitableBase() override {
+        if (m_registered) {
+            release_registered_domain();
+        }
+    }
 
     /**
      * @brief 返回当前队首任务；为空时返回 nullptr
@@ -1836,6 +1853,7 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
     Waker m_waker;  ///< 恢复等待协程的唤醒器
     uint64_t m_registered = 0;  ///< 当前是否已登记到 controller
     bool m_completed = false;  ///< 当前 sequence 是否已完成清理
+    bool m_in_await_suspend = false;  ///< 当前正处于首次 await_suspend 注册阶段（同步完成不得调用 wake_up）
     SequenceOwnerDomain m_requested_domain = SequenceOwnerDomain::ReadWrite;  ///< 期望占用的读写域
     SequenceOwnerDomain m_registered_domain = SequenceOwnerDomain::ReadWrite;  ///< 实际已登记的读写域
 };
@@ -1917,8 +1935,15 @@ inline bool suspend_sequence_awaitable(SequenceAwaitableBase& awaitable,
         awaitable.m_error = IOError(kNotRunningOnIOScheduler, errno);
         return false;
     }
-    const int ret = register_io_scheduler_event(scheduler, SEQUENCE, awaitable.m_controller);
+    const auto register_on_scheduler = [&]() -> int {
+        awaitable.m_in_await_suspend = true;
+        const int rc = register_io_scheduler_event(scheduler, SEQUENCE, awaitable.m_controller);
+        awaitable.m_in_await_suspend = false;
+        return rc;
+    };
+    const int ret = register_on_scheduler();
     if (ret == 1) {
+        awaitable.on_completed();
         return false;
     }
     if (ret < 0) {
@@ -2168,6 +2193,9 @@ public:
 
 #ifdef USE_IOURING
     SequenceProgress prepare_for_submit() override {
+        if (m_result_set || m_error.has_value()) {
+            return SequenceProgress::kCompleted;
+        }
         while (auto* entry = front()) {
             auto* task = static_cast<TaskBase*>(entry->task);
             if (!task) {
@@ -2177,7 +2205,7 @@ public:
             if (task->is_local()) {
                 task->on_event(*this, nullptr, m_controller->m_handle);
                 consume_front_if_same(task);
-                if (m_result_set) {
+                if (m_result_set || m_error.has_value()) {
                     return SequenceProgress::kCompleted;
                 }
                 continue;
@@ -2190,6 +2218,9 @@ public:
     }
 
     SequenceProgress on_active_event(struct io_uring_cqe* cqe, GHandle handle) override {
+        if (m_result_set || m_error.has_value()) {
+            return SequenceProgress::kCompleted;
+        }
         auto* entry = front();
         if (!entry) {
             return SequenceProgress::kCompleted;
@@ -2202,13 +2233,16 @@ public:
         if (task->on_event(*this, cqe, handle)) {
             consume_front_if_same(task);
         }
-        if (m_result_set) {
+        if (m_result_set || m_error.has_value()) {
             return SequenceProgress::kCompleted;
         }
         return prepare_for_submit();
     }
 #else
     SequenceProgress prepare_for_submit(GHandle handle) override {
+        if (m_result_set || m_error.has_value()) {
+            return SequenceProgress::kCompleted;
+        }
         while (auto* entry = front()) {
             auto* task = static_cast<TaskBase*>(entry->task);
             if (!task) {
@@ -2219,7 +2253,7 @@ public:
             entry->context = task->context_base();
             if (task->on_ready(*this, handle)) {
                 consume_front_if_same(task);
-                if (m_result_set) {
+                if (m_result_set || m_error.has_value()) {
                     return SequenceProgress::kCompleted;
                 }
                 continue;
@@ -2230,6 +2264,9 @@ public:
     }
 
     SequenceProgress on_active_event(GHandle handle) override {
+        if (m_result_set || m_error.has_value()) {
+            return SequenceProgress::kCompleted;
+        }
         auto* entry = front();
         if (!entry) {
             return SequenceProgress::kCompleted;
@@ -2242,7 +2279,7 @@ public:
         if (task->on_event(*this, handle)) {
             consume_front_if_same(task);
         }
-        if (m_result_set) {
+        if (m_result_set || m_error.has_value()) {
             return SequenceProgress::kCompleted;
         }
         return prepare_for_submit(handle);
@@ -2339,7 +2376,35 @@ public:
     }
 
     bool await_ready() {
-        return m_result_set || m_error.has_value();
+        if (m_result_set || m_error.has_value()) {
+            return true;
+        }
+        if (m_controller == nullptr || m_controller->m_handle == GHandle::invalid()) {
+            return false;
+        }
+        auto* scheduler = detail::current_scheduler();
+        auto* task_state = detail::current_task_state();
+        if (scheduler == nullptr ||
+            scheduler->type() != kIOScheduler ||
+            task_state == nullptr ||
+            task_state->m_scheduler != scheduler) {
+            return false;
+        }
+        if (!can_optimistically_use_domain()) {
+            return false;
+        }
+        if (!m_context_bound) {
+            if constexpr (requires(MachineT& t, const AwaitContext& context) {
+                t.on_await_context(context);
+            }) {
+                m_machine.on_await_context(AwaitContext{
+                    .task = TaskRef(task_state, true),
+                    .scheduler = scheduler,
+                });
+            }
+            m_context_bound = true;
+        }
+        return try_optimistic_complete();
     }
 
     template <typename Promise>
@@ -2387,6 +2452,8 @@ public:
     IOTask* front() override {
         return m_has_active_task ? &m_active_task : nullptr;
     }
+
+    MachineT& machine() noexcept { return m_machine; }
 
     const IOTask* front() const override {
         return m_has_active_task ? &m_active_task : nullptr;
@@ -2491,7 +2558,7 @@ public:
     }
 #else
     SequenceProgress prepare_for_submit(GHandle handle) override {
-        for (size_t i = 0; i < kInlineTransitionCap; ++i) {
+        for (size_t i = 0; i < kMaxIoProgressSteps; ++i) {
             const SequenceProgress progress = pump();
             if (progress == SequenceProgress::kCompleted) {
                 return progress;
@@ -2501,8 +2568,11 @@ public:
             }
             if (m_active_kind == ActiveKind::kRead) {
                 auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
-                if (!ctx || !ctx->handle_complete(handle)) {
-                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                if (!ctx) {
+                    return SequenceProgress::kCompleted;
+                }
+                if (std::exchange(ctx->m_optimistic_tried, false) || !ctx->handle_complete(handle)) {
+                    return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(ctx->m_result);
                 clear_active_task();
@@ -2511,8 +2581,11 @@ public:
             }
             if (m_active_kind == ActiveKind::kReadv) {
                 auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
-                if (!ctx || !ctx->handle_complete(handle)) {
-                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                if (!ctx) {
+                    return SequenceProgress::kCompleted;
+                }
+                if (std::exchange(ctx->m_optimistic_tried, false) || !ctx->handle_complete(handle)) {
+                    return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(ctx->m_result);
                 clear_active_task();
@@ -2521,8 +2594,11 @@ public:
             }
             if (m_active_kind == ActiveKind::kWrite) {
                 auto* ctx = std::get_if<SendIOContext>(&m_io_context);
-                if (!ctx || !ctx->handle_complete(handle)) {
-                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                if (!ctx) {
+                    return SequenceProgress::kCompleted;
+                }
+                if (std::exchange(ctx->m_optimistic_tried, false) || !ctx->handle_complete(handle)) {
+                    return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(ctx->m_result);
                 clear_active_task();
@@ -2531,8 +2607,11 @@ public:
             }
             if (m_active_kind == ActiveKind::kWritev) {
                 auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
-                if (!ctx || !ctx->handle_complete(handle)) {
-                    return ctx ? SequenceProgress::kNeedWait : SequenceProgress::kCompleted;
+                if (!ctx) {
+                    return SequenceProgress::kCompleted;
+                }
+                if (std::exchange(ctx->m_optimistic_tried, false) || !ctx->handle_complete(handle)) {
+                    return SequenceProgress::kNeedWait;
                 }
                 auto io_result = std::move(ctx->m_result);
                 clear_active_task();
@@ -2630,6 +2709,131 @@ private:
     };
 
     static constexpr size_t kInlineTransitionCap = 64;
+    static constexpr size_t kMaxIoProgressSteps = 1u << 20;
+
+    bool can_optimistically_use_domain() const noexcept {
+        const bool need_read =
+            detail::sequence_owner_domain_uses_slot(m_requested_domain, IOController::READ);
+        const bool need_write =
+            detail::sequence_owner_domain_uses_slot(m_requested_domain, IOController::WRITE);
+        const auto slot_free = [this](IOController::Index slot) noexcept {
+            return m_controller->m_awaitable[slot] == nullptr &&
+                   (m_controller->m_sequence_owner[slot] == nullptr ||
+                    m_controller->m_sequence_owner[slot] == this);
+        };
+        return (!need_read || slot_free(IOController::READ)) &&
+               (!need_write || slot_free(IOController::WRITE));
+    }
+
+    bool try_optimistic_complete() {
+#ifdef USE_IOURING
+        for (size_t i = 0; i < kInlineTransitionCap; ++i) {
+            if (pump() == SequenceProgress::kCompleted) {
+                return true;
+            }
+            if (!m_has_active_task) {
+                return true;
+            }
+            if (m_active_kind == ActiveKind::kRead) {
+                auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                std::expected<size_t, IOError> io_result;
+                if (m_controller->try_consume_ready_recv(ctx->m_buffer, ctx->m_length, io_result)) {
+                    clear_active_task();
+                    m_machine.on_read(std::move(io_result));
+                    continue;
+                }
+                return false;
+            }
+            if (m_active_kind == ActiveKind::kReadv) {
+                auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                std::expected<size_t, IOError> io_result;
+                if (m_controller->try_consume_ready_readv(
+                        ctx->m_iovecs.data(), ctx->m_iovecs.size(), io_result)) {
+                    clear_active_task();
+                    m_machine.on_read(std::move(io_result));
+                    continue;
+                }
+                return false;
+            }
+            return false;
+        }
+        return m_result_set || m_error.has_value();
+#else
+        const GHandle handle = m_controller->m_handle;
+        for (size_t i = 0; i < kMaxIoProgressSteps; ++i) {
+            if (pump() == SequenceProgress::kCompleted) {
+                return true;
+            }
+            if (!m_has_active_task) {
+                return true;
+            }
+            if (m_active_kind == ActiveKind::kRead) {
+                auto* ctx = std::get_if<RecvIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                if (!ctx->handle_complete(handle)) {
+                    ctx->m_optimistic_tried = true;
+                    return false;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_read(std::move(io_result));
+                continue;
+            }
+            if (m_active_kind == ActiveKind::kReadv) {
+                auto* ctx = std::get_if<ReadvIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                if (!ctx->handle_complete(handle)) {
+                    ctx->m_optimistic_tried = true;
+                    return false;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_read(std::move(io_result));
+                continue;
+            }
+            if (m_active_kind == ActiveKind::kWrite) {
+                auto* ctx = std::get_if<SendIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                if (!ctx->handle_complete(handle)) {
+                    ctx->m_optimistic_tried = true;
+                    return false;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_write(std::move(io_result));
+                continue;
+            }
+            if (m_active_kind == ActiveKind::kWritev) {
+                auto* ctx = std::get_if<WritevIOContext>(&m_io_context);
+                if (!ctx) {
+                    return true;
+                }
+                if (!ctx->handle_complete(handle)) {
+                    ctx->m_optimistic_tried = true;
+                    return false;
+                }
+                auto io_result = std::move(ctx->m_result);
+                clear_active_task();
+                m_machine.on_write(std::move(io_result));
+                continue;
+            }
+            return false;
+        }
+        return m_result_set || m_error.has_value();
+#endif
+    }
 
     SequenceProgress pump() {
         for (size_t i = 0; i < kInlineTransitionCap; ++i) {
@@ -3851,6 +4055,9 @@ struct ExactStreamMachine {
     size_t length = 0;
     size_t offset = 0;
     std::optional<IOError> error;
+#ifdef USE_IOURING
+    struct iovec read_iov{};
+#endif
 
     MachineAction<result_type> advance() {
         if (error.has_value()) {
@@ -3863,8 +4070,14 @@ struct ExactStreamMachine {
             return MachineAction<result_type>::wait_write(
                 write_buffer + offset, length - offset);
         } else {
+#ifdef USE_IOURING
+            read_iov.iov_base = read_buffer + offset;
+            read_iov.iov_len = length - offset;
+            return MachineAction<result_type>::wait_readv(&read_iov, 1);
+#else
             return MachineAction<result_type>::wait_read(
                 read_buffer + offset, length - offset);
+#endif
         }
     }
 

@@ -27,6 +27,7 @@
 #include <charconv>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <string>
@@ -301,6 +302,9 @@ inline bool is_valid_http_header_name(std::string_view name) noexcept
 inline bool validate_percent_uri(std::string_view input) noexcept
 {
     for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '\0') {
+            return false;
+        }
         if (input[i] != '%') {
             continue;
         }
@@ -309,7 +313,7 @@ inline bool validate_percent_uri(std::string_view input) noexcept
         }
         if (input[i + 1] == 'u') {
             int code = 0;
-            if (!decode_hex_chars(input, i + 2, 4, code)) {
+            if (!decode_hex_chars(input, i + 2, 4, code) || code == 0) {
                 return false;
             }
             char utf8[4];
@@ -319,7 +323,7 @@ inline bool validate_percent_uri(std::string_view input) noexcept
             i += 5;
         } else {
             int byte_val = 0;
-            if (!decode_hex_chars(input, i + 1, 2, byte_val)) {
+            if (!decode_hex_chars(input, i + 1, 2, byte_val) || byte_val == 0) {
                 return false;
             }
             i += 2;
@@ -331,6 +335,9 @@ inline bool validate_percent_uri(std::string_view input) noexcept
 inline bool append_decoded_percent_uri(std::string_view input, std::string& out)
 {
     for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] == '\0') {
+            return false;
+        }
         if (input[i] != '%') {
             out.push_back(input[i]);
             continue;
@@ -340,7 +347,7 @@ inline bool append_decoded_percent_uri(std::string_view input, std::string& out)
         }
         if (input[i + 1] == 'u') {
             int code = 0;
-            if (!decode_hex_chars(input, i + 2, 4, code)) {
+            if (!decode_hex_chars(input, i + 2, 4, code) || code == 0) {
                 return false;
             }
             char utf8[4];
@@ -352,7 +359,7 @@ inline bool append_decoded_percent_uri(std::string_view input, std::string& out)
             i += 5;
         } else {
             int byte_val = 0;
-            if (!decode_hex_chars(input, i + 1, 2, byte_val)) {
+            if (!decode_hex_chars(input, i + 1, 2, byte_val) || byte_val == 0) {
                 return false;
             }
             out.push_back(static_cast<char>(byte_val));
@@ -378,21 +385,143 @@ inline void append_uint_decimal(std::string& out, size_t value)
     }
 }
 
-inline HttpErrorCode decode_chunked_body_contiguous(const char* data,
-                                                    size_t len,
-                                                    size_t max_body_size,
-                                                    std::string& body_out,
-                                                    size_t& consumed_out)
+inline void format_rfc9110_date_29(std::time_t unix_sec, char out[29]) noexcept
 {
-    body_out.clear();
-    size_t pos = 0;
+    static constexpr const char kWeekdays[7][4] = {
+        "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+    static constexpr const char kMonths[12][4] = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+
+    int64_t sec = static_cast<int64_t>(unix_sec);
+    int64_t days = sec / 86400;
+    int64_t rem = sec % 86400;
+    if (rem < 0) {
+        rem += 86400;
+        --days;
+    }
+    int64_t wday = (days + 4) % 7;
+    if (wday < 0) {
+        wday += 7;
+    }
+
+    const int64_t z = days + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const int64_t y = static_cast<int64_t>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned day = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned month = mp < 10 ? mp + 3 : mp - 9;
+    int64_t year = y + (month <= 2 ? 1 : 0);
+    if (year < 0) {
+        year = 0;
+    } else if (year > 9999) {
+        year = 9999;
+    }
+
+    const unsigned hour = static_cast<unsigned>(rem / 3600);
+    rem %= 3600;
+    const unsigned minute = static_cast<unsigned>(rem / 60);
+    const unsigned second = static_cast<unsigned>(rem % 60);
+
+    std::memcpy(out, kWeekdays[wday], 3);
+    out[3] = ',';
+    out[4] = ' ';
+    out[5] = static_cast<char>('0' + (day / 10));
+    out[6] = static_cast<char>('0' + (day % 10));
+    out[7] = ' ';
+    std::memcpy(out + 8, kMonths[month - 1], 3);
+    out[11] = ' ';
+    out[12] = static_cast<char>('0' + ((year / 1000) % 10));
+    out[13] = static_cast<char>('0' + ((year / 100) % 10));
+    out[14] = static_cast<char>('0' + ((year / 10) % 10));
+    out[15] = static_cast<char>('0' + (year % 10));
+    out[16] = ' ';
+    out[17] = static_cast<char>('0' + (hour / 10));
+    out[18] = static_cast<char>('0' + (hour % 10));
+    out[19] = ':';
+    out[20] = static_cast<char>('0' + (minute / 10));
+    out[21] = static_cast<char>('0' + (minute % 10));
+    out[22] = ':';
+    out[23] = static_cast<char>('0' + (second / 10));
+    out[24] = static_cast<char>('0' + (second % 10));
+    std::memcpy(out + 25, " GMT", 4);
+}
+
+inline std::string_view cached_http_date_header_line() noexcept
+{
+    struct CachedDateHeader {
+        std::time_t sec = static_cast<std::time_t>(-1);
+        char line[37]{
+            'D', 'a', 't', 'e', ':', ' ',
+            'T', 'h', 'u', ',', ' ', '0', '1', ' ', 'J', 'a', 'n', ' ',
+            '1', '9', '7', '0', ' ', '0', '0', ':', '0', '0', ':', '0', '0', ' ', 'G', 'M', 'T',
+            '\r', '\n'};
+    };
+    thread_local CachedDateHeader cache{};
+
+    std::time_t now_sec = 0;
+#if defined(CLOCK_REALTIME_COARSE)
+    timespec ts{};
+    if (::clock_gettime(CLOCK_REALTIME_COARSE, &ts) == 0) {
+        now_sec = ts.tv_sec;
+    } else {
+        now_sec = std::time(nullptr);
+    }
+#else
+    now_sec = std::time(nullptr);
+#endif
+    if (now_sec != cache.sec) {
+        cache.sec = now_sec;
+        format_rfc9110_date_29(now_sec, cache.line + 6);
+    }
+    return std::string_view(cache.line, sizeof(cache.line));
+}
+
+inline bool is_valid_chunk_trailer_field(std::string_view line) noexcept
+{
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos || !is_valid_http_header_name(line.substr(0, colon))) {
+        return false;
+    }
+    const std::string_view val = line.substr(colon + 1);
+    return std::memchr(val.data(), '\0', val.size()) == nullptr &&
+           std::memchr(val.data(), '\n', val.size()) == nullptr;
+}
+
+inline HttpErrorCode decode_chunked_body_contiguous_incremental(const char* data,
+                                                                size_t len,
+                                                                size_t max_body_size,
+                                                                std::string& body_out,
+                                                                size_t& scan_pos_inout,
+                                                                size_t& consumed_out)
+{
+    static constexpr size_t kMaxChunkLineSize = 1024;
+    static constexpr size_t kMaxTrailerLines = 64;
+    if (scan_pos_inout == 0) {
+        body_out.clear();
+    }
+    size_t pos = scan_pos_inout;
     while (true) {
         const void* cr_void = std::memchr(data + pos, '\r', len - pos);
         if (cr_void == nullptr) {
+            if (len - pos > kMaxChunkLineSize) {
+                return kInvalidChunkLength;
+            }
+            scan_pos_inout = pos;
             return kIncomplete;
         }
         const size_t cr_pos = static_cast<size_t>(static_cast<const char*>(cr_void) - data);
+        if (cr_pos - pos > kMaxChunkLineSize) {
+            return kInvalidChunkLength;
+        }
+        if (std::memchr(data + pos, '\n', cr_pos - pos) != nullptr) {
+            return kInvalidChunkFormat;
+        }
         if (cr_pos + 1 >= len) {
+            scan_pos_inout = pos;
             return kIncomplete;
         }
         if (data[cr_pos + 1] != '\n') {
@@ -403,42 +532,62 @@ inline HttpErrorCode decode_chunked_body_contiguous(const char* data,
         if (const size_t semi = size_line.find(';'); semi != std::string_view::npos) {
             size_line = size_line.substr(0, semi);
         }
-        size_line = trim_ascii(size_line);
+        while (!size_line.empty() && (size_line.back() == ' ' || size_line.back() == '\t')) {
+            size_line.remove_suffix(1);
+        }
         if (size_line.empty()) {
-            return kInvalidChunkLength;
+            return kChunkSizeConvertError;
         }
         size_t chunk_size = 0;
         const auto [ptr, ec] = std::from_chars(size_line.data(),
                                                size_line.data() + size_line.size(),
                                                chunk_size,
                                                16);
-        if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
+        if (ec == std::errc::result_out_of_range) {
             return kInvalidChunkLength;
         }
+        if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
+            return kChunkSizeConvertError;
+        }
 
-        pos = cr_pos + 2;
+        const size_t data_pos = cr_pos + 2;
         if (chunk_size == 0) {
-            // Skip optional trailers until empty CRLF line
+            size_t tpos = data_pos;
+            size_t trailer_lines = 0;
             while (true) {
-                if (pos + 2 > len) {
+                if (tpos + 2 > len) {
+                    scan_pos_inout = pos;
                     return kIncomplete;
                 }
-                if (data[pos] == '\r' && data[pos + 1] == '\n') {
-                    consumed_out = pos + 2;
+                if (data[tpos] == '\r' && data[tpos + 1] == '\n') {
+                    consumed_out = tpos + 2;
+                    scan_pos_inout = 0;
                     return kNoError;
                 }
-                const void* tcr_void = std::memchr(data + pos, '\r', len - pos);
+                const void* tcr_void = std::memchr(data + tpos, '\r', len - tpos);
                 if (tcr_void == nullptr) {
+                    if (len - tpos > kMaxChunkLineSize) {
+                        return kInvalidChunkLength;
+                    }
+                    scan_pos_inout = pos;
                     return kIncomplete;
                 }
                 const size_t tcr = static_cast<size_t>(static_cast<const char*>(tcr_void) - data);
+                if (tcr - tpos > kMaxChunkLineSize) {
+                    return kInvalidChunkLength;
+                }
                 if (tcr + 1 >= len) {
+                    scan_pos_inout = pos;
                     return kIncomplete;
                 }
                 if (data[tcr + 1] != '\n') {
                     return kInvalidChunkFormat;
                 }
-                pos = tcr + 2;
+                if (++trailer_lines > kMaxTrailerLines ||
+                    !is_valid_chunk_trailer_field(std::string_view(data + tpos, tcr - tpos))) {
+                    return kInvalidChunkFormat;
+                }
+                tpos = tcr + 2;
             }
         }
 
@@ -446,19 +595,32 @@ inline HttpErrorCode decode_chunked_body_contiguous(const char* data,
             (chunk_size > max_body_size || body_out.size() > max_body_size - chunk_size)) {
             return kRequestEntityTooLarge;
         }
-        if (chunk_size > len - pos || len - pos - chunk_size < 2) {
+        if (chunk_size > len - data_pos || len - data_pos - chunk_size < 2) {
+            scan_pos_inout = pos;
             return kIncomplete;
         }
-        if (data[pos + chunk_size] != '\r' || data[pos + chunk_size + 1] != '\n') {
+        if (data[data_pos + chunk_size] != '\r' || data[data_pos + chunk_size + 1] != '\n') {
             return kInvalidChunkFormat;
         }
         if (body_out.size() > std::numeric_limits<size_t>::max() - chunk_size ||
             chunk_size > body_out.max_size() - body_out.size()) {
             return kRequestEntityTooLarge;
         }
-        body_out.append(data + pos, chunk_size);
-        pos += chunk_size + 2;
+        body_out.append(data + data_pos, chunk_size);
+        pos = data_pos + chunk_size + 2;
+        scan_pos_inout = pos;
     }
+}
+
+inline HttpErrorCode decode_chunked_body_contiguous(const char* data,
+                                                    size_t len,
+                                                    size_t max_body_size,
+                                                    std::string& body_out,
+                                                    size_t& consumed_out)
+{
+    size_t scan_pos = 0;
+    return decode_chunked_body_contiguous_incremental(
+        data, len, max_body_size, body_out, scan_pos, consumed_out);
 }
 
 } // namespace fast_detail
@@ -636,9 +798,18 @@ public:
 
     void clear() noexcept
     {
+        if (m_folded_common_mask != 0) {
+            for (size_t i = 0; i < m_folded_common.size(); ++i) {
+                if ((m_folded_common_mask & (uint16_t{1} << i)) != 0) {
+                    m_folded_common[i].clear();
+                }
+            }
+            m_folded_common_mask = 0;
+        }
         m_common_mask = 0;
         m_inline_size = 0;
         m_overflow.clear();
+        m_folded_uncommon_scratch.clear();
     }
 
     void add(std::string_view name, std::string_view value)
@@ -650,8 +821,21 @@ public:
     {
         if (common_idx != CommonHeaderIndex::NotCommon) {
             const size_t idx = static_cast<size_t>(common_idx);
-            m_common_values[idx] = value;
-            m_common_mask |= (uint16_t{1} << idx);
+            const uint16_t bit = static_cast<uint16_t>(uint16_t{1} << idx);
+            if ((m_common_mask & bit) != 0) {
+                const char* sep = (common_idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
+                std::string& folded = m_folded_common[idx];
+                if ((m_folded_common_mask & bit) == 0) {
+                    folded.assign(m_common_values[idx].data(), m_common_values[idx].size());
+                    m_folded_common_mask |= bit;
+                }
+                folded.append(sep, 2);
+                folded.append(value.data(), value.size());
+                m_common_values[idx] = folded;
+            } else {
+                m_common_values[idx] = value;
+                m_common_mask |= bit;
+            }
         }
         if (m_inline_size < kInlineCapacity) {
             m_inline[m_inline_size++] = {name, value};
@@ -677,17 +861,40 @@ public:
             return has_common(common) ? std::optional<std::string_view>(m_common_values[static_cast<size_t>(common)])
                                       : std::nullopt;
         }
-        for (size_t i = 0; i < m_inline_size; ++i) {
-            if (fast_detail::equals_ignore_case_ascii(m_inline[i].first, key)) {
-                return m_inline[i].second;
+        const bool is_set_cookie = fast_detail::equals_lower_literal(key, "set-cookie");
+        std::string_view first_match{};
+        bool found_first = false;
+        bool folded_any = false;
+        auto visit = [&](const Entry& entry) {
+            if (!fast_detail::equals_ignore_case_ascii(entry.first, key)) {
+                return;
             }
+            if (!found_first) {
+                first_match = entry.second;
+                found_first = true;
+                return;
+            }
+            if (is_set_cookie) {
+                return;
+            }
+            if (!folded_any) {
+                m_folded_uncommon_scratch.assign(first_match.data(), first_match.size());
+                folded_any = true;
+            }
+            m_folded_uncommon_scratch.append(", ", 2);
+            m_folded_uncommon_scratch.append(entry.second.data(), entry.second.size());
+        };
+        for (size_t i = 0; i < m_inline_size; ++i) {
+            visit(m_inline[i]);
         }
         for (const auto& entry : m_overflow) {
-            if (fast_detail::equals_ignore_case_ascii(entry.first, key)) {
-                return entry.second;
-            }
+            visit(entry);
         }
-        return std::nullopt;
+        if (!found_first) {
+            return std::nullopt;
+        }
+        return folded_any ? std::optional<std::string_view>(m_folded_uncommon_scratch)
+                          : std::optional<std::string_view>(first_match);
     }
 
     std::string_view get(std::string_view key, std::string_view default_value = {}) const noexcept
@@ -708,10 +915,29 @@ public:
 
 private:
     std::array<std::string_view, 15> m_common_values{};
+    std::array<std::string, 15> m_folded_common{};
     std::array<Entry, kInlineCapacity> m_inline{};
     std::vector<Entry> m_overflow;
+    mutable std::string m_folded_uncommon_scratch;
     size_t m_inline_size = 0;
     uint16_t m_common_mask = 0;
+    uint16_t m_folded_common_mask = 0;
+};
+
+struct HttpRequestParseCursor
+{
+    size_t header_length = 0;
+    size_t chunk_scan_offset = 0;
+    bool header_parsed = false;
+    bool views_dirty = false;
+
+    void reset() noexcept
+    {
+        header_length = 0;
+        chunk_scan_offset = 0;
+        header_parsed = false;
+        views_dirty = false;
+    }
 };
 
 /**
@@ -806,7 +1032,8 @@ private:
         HttpRequestView& out,
         std::string& uri_decode_scratch,
         std::string& chunk_body_scratch,
-        bool& header_complete_out);
+        bool& header_complete_out,
+        HttpRequestParseCursor* cursor);
 
     HttpMethod m_method = HttpMethod::UNKNOWN;
     HttpVersion m_version = HttpVersion::HttpVersion_Unknown;
@@ -838,37 +1065,112 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     HttpRequestView& out,
     std::string& uri_decode_scratch,
     std::string& chunk_body_scratch,
-    bool& header_complete_out)
+    bool& header_complete_out,
+    HttpRequestParseCursor* cursor = nullptr)
 {
     header_complete_out = false;
     if (len == 0) {
         return {kIncomplete, 0};
     }
 
-    const char* p = data;
     const char* const end = data + len;
+
+    auto finish_body = [&](size_t header_length) -> std::pair<HttpErrorCode, size_t> {
+        const char* const body_begin = data + header_length;
+        const size_t avail_body = static_cast<size_t>(end - body_begin);
+        header_complete_out = true;
+
+        if (out.m_is_chunked) {
+            size_t scan_offset = (cursor != nullptr) ? cursor->chunk_scan_offset : 0;
+            size_t chunk_consumed = 0;
+            const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous_incremental(
+                body_begin,
+                avail_body,
+                limits.max_body_size,
+                chunk_body_scratch,
+                scan_offset,
+                chunk_consumed);
+            if (chunk_err == kIncomplete) {
+                if (cursor != nullptr) {
+                    cursor->header_parsed = true;
+                    cursor->header_length = header_length;
+                    cursor->chunk_scan_offset = scan_offset;
+                }
+                return {kIncomplete, 0};
+            }
+            if (cursor != nullptr) {
+                cursor->reset();
+            }
+            if (chunk_err != kNoError) {
+                return {chunk_err, 0};
+            }
+            out.m_body = chunk_body_scratch;
+            out.m_content_length = chunk_body_scratch.size();
+            return {kNoError, header_length + chunk_consumed};
+        }
+
+        if (out.m_content_length == 0) {
+            if (cursor != nullptr) {
+                cursor->reset();
+            }
+            out.m_body = {};
+            return {kNoError, header_length};
+        }
+
+        if (limits.max_body_size != 0 && out.m_content_length > limits.max_body_size) {
+            if (cursor != nullptr) {
+                cursor->reset();
+            }
+            return {kRequestEntityTooLarge, 0};
+        }
+
+        if (avail_body < out.m_content_length) {
+            if (cursor != nullptr) {
+                cursor->header_parsed = true;
+                cursor->header_length = header_length;
+            }
+            return {kIncomplete, 0};
+        }
+
+        if (cursor != nullptr) {
+            cursor->reset();
+        }
+        out.m_body = std::string_view(body_begin, out.m_content_length);
+        return {kNoError, header_length + out.m_content_length};
+    };
+
+    if (cursor != nullptr && cursor->header_parsed && cursor->header_length <= len && !cursor->views_dirty) {
+        return finish_body(cursor->header_length);
+    }
+
+    const size_t header_scan_len =
+        (cursor != nullptr && cursor->header_parsed && cursor->header_length <= len)
+            ? cursor->header_length
+            : len;
+    const char* p = data;
+    const char* const scan_end = data + header_scan_len;
 
     // 1. Method (fast path on common 3-4 byte prefixes)
     HttpMethod method = HttpMethod::UNKNOWN;
-    if (len >= 4 && std::memcmp(p, "GET ", 4) == 0) {
+    if (header_scan_len >= 4 && std::memcmp(p, "GET ", 4) == 0) {
         method = HttpMethod::GET;
         p += 4;
-    } else if (len >= 5 && std::memcmp(p, "POST ", 5) == 0) {
+    } else if (header_scan_len >= 5 && std::memcmp(p, "POST ", 5) == 0) {
         method = HttpMethod::POST;
         p += 5;
-    } else if (len >= 5 && std::memcmp(p, "HEAD ", 5) == 0) {
+    } else if (header_scan_len >= 5 && std::memcmp(p, "HEAD ", 5) == 0) {
         method = HttpMethod::HEAD;
         p += 5;
-    } else if (len >= 4 && std::memcmp(p, "PUT ", 4) == 0) {
+    } else if (header_scan_len >= 4 && std::memcmp(p, "PUT ", 4) == 0) {
         method = HttpMethod::PUT;
         p += 4;
     } else {
-        const char* sp = static_cast<const char*>(std::memchr(p, ' ', static_cast<size_t>(end - p)));
+        const char* sp = static_cast<const char*>(std::memchr(p, ' ', static_cast<size_t>(scan_end - p)));
         if (sp == nullptr) {
-            if (std::memchr(p, '\r', len) != nullptr || std::memchr(p, '\n', len) != nullptr) {
+            if (std::memchr(p, '\r', header_scan_len) != nullptr || std::memchr(p, '\n', header_scan_len) != nullptr) {
                 return {kBadRequest, 0};
             }
-            if (len > 16) {
+            if (header_scan_len > 16) {
                 return {kBadRequest, 0};
             }
             return {kIncomplete, 0};
@@ -883,10 +1185,10 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
         p = sp + 1;
     }
 
-    while (p < end && *p == ' ') {
+    while (p < scan_end && *p == ' ') {
         ++p;
     }
-    if (p >= end) {
+    if (p >= scan_end) {
         return {kIncomplete, 0};
     }
     if (*p == '\r' || *p == '\n') {
@@ -895,20 +1197,20 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
 
     // 2. Request target (URI)
     const char* const uri_begin = p;
-    const char* const line_cr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(end - p)));
+    const char* const line_cr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(scan_end - p)));
     if (line_cr == nullptr) {
-        if (std::memchr(p, '\n', static_cast<size_t>(end - p)) != nullptr) {
+        if (std::memchr(p, '\n', static_cast<size_t>(scan_end - p)) != nullptr) {
             return {kBadRequest, 0};
         }
-        if (limits.max_uri_size != 0 && static_cast<size_t>(end - uri_begin) > limits.max_uri_size) {
+        if (limits.max_uri_size != 0 && static_cast<size_t>(scan_end - uri_begin) > limits.max_uri_size) {
             return {kUriTooLong, 0};
         }
-        if (limits.max_header_size != 0 && len >= limits.max_header_size) {
+        if (limits.max_header_size != 0 && header_scan_len >= limits.max_header_size) {
             return {kHeaderTooLarge, 0};
         }
         return {kIncomplete, 0};
     }
-    if (line_cr + 1 >= end) {
+    if (line_cr + 1 >= scan_end) {
         return {kIncomplete, 0};
     }
     if (line_cr[1] != '\n') {
@@ -922,6 +1224,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     const size_t uri_len = static_cast<size_t>(uri_end - uri_begin);
     if (uri_len == 0 || std::memchr(uri_begin, '\n', uri_len) != nullptr) {
         return {kBadRequest, 0};
+    }
+    if (std::memchr(uri_begin, '\0', uri_len) != nullptr) {
+        return {kUriEncodeError, 0};
     }
     if (limits.max_uri_size != 0 && uri_len > limits.max_uri_size) {
         return {kUriTooLong, 0};
@@ -983,14 +1288,14 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     bool saw_conn_keepalive = false;
 
     while (true) {
-        if (p >= end) {
-            if (limits.max_header_size != 0 && len >= limits.max_header_size) {
+        if (p >= scan_end) {
+            if (limits.max_header_size != 0 && header_scan_len >= limits.max_header_size) {
                 return {kHeaderTooLarge, 0};
             }
             return {kIncomplete, 0};
         }
         if (*p == '\r') {
-            if (p + 1 >= end) {
+            if (p + 1 >= scan_end) {
                 return {kIncomplete, 0};
             }
             if (p[1] != '\n') {
@@ -1003,14 +1308,14 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
             return {kBadRequest, 0};
         }
 
-        const char* hcr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(end - p)));
+        const char* hcr = static_cast<const char*>(std::memchr(p, '\r', static_cast<size_t>(scan_end - p)));
         if (hcr == nullptr) {
-            if (limits.max_header_size != 0 && len >= limits.max_header_size) {
+            if (limits.max_header_size != 0 && header_scan_len >= limits.max_header_size) {
                 return {kHeaderTooLarge, 0};
             }
             return {kIncomplete, 0};
         }
-        if (hcr + 1 >= end) {
+        if (hcr + 1 >= scan_end) {
             return {kIncomplete, 0};
         }
         if (hcr[1] != '\n') {
@@ -1048,7 +1353,11 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
         const std::string_view val_sv(val_begin, val_len);
         const CommonHeaderIndex common = fast_detail::match_common_header_icase(key_sv);
 
-        if (common == CommonHeaderIndex::ContentLength) {
+        if (common == CommonHeaderIndex::Host) {
+            if (out.m_headers.has_common(CommonHeaderIndex::Host)) {
+                return {kBadRequest, 0};
+            }
+        } else if (common == CommonHeaderIndex::ContentLength) {
             const auto parsed = fast_detail::parse_decimal_size_strict(val_sv);
             if (!parsed.has_value()) {
                 return {kBadRequest, 0};
@@ -1087,6 +1396,11 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
     out.m_header_length = header_length;
     header_complete_out = true;
 
+    if (version == HttpVersion::HttpVersion_1_1 &&
+        !out.m_headers.has_common(CommonHeaderIndex::Host)) {
+        return {kBadRequest, 0};
+    }
+
     if (has_transfer_encoding && out.m_has_content_length) {
         return {kBadRequest, 0};
     }
@@ -1100,39 +1414,12 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
         out.m_keep_alive = (version == HttpVersion::HttpVersion_1_1);
     }
 
+    if (cursor != nullptr) {
+        cursor->views_dirty = false;
+    }
+
     // 5. Body
-    if (out.m_is_chunked) {
-        size_t chunk_consumed = 0;
-        const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous(
-            p,
-            static_cast<size_t>(end - p),
-            limits.max_body_size,
-            chunk_body_scratch,
-            chunk_consumed);
-        if (chunk_err != kNoError) {
-            return {chunk_err, 0};
-        }
-        out.m_body = chunk_body_scratch;
-        out.m_content_length = chunk_body_scratch.size();
-        return {kNoError, header_length + chunk_consumed};
-    }
-
-    if (out.m_content_length == 0) {
-        out.m_body = {};
-        return {kNoError, header_length};
-    }
-
-    if (limits.max_body_size != 0 && out.m_content_length > limits.max_body_size) {
-        return {kRequestEntityTooLarge, 0};
-    }
-
-    const size_t avail_body = static_cast<size_t>(end - p);
-    if (avail_body < out.m_content_length) {
-        return {kIncomplete, 0};
-    }
-
-    out.m_body = std::string_view(p, out.m_content_length);
-    return {kNoError, header_length + out.m_content_length};
+    return finish_body(header_length);
 }
 
 /**
@@ -1360,6 +1647,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         (request_method == HttpMethod::HEAD) ||
         (status_int >= 100 && status_int < 200) ||
         status_int == 204 ||
+        status_int == 205 ||
         status_int == 304;
 
     size_t content_length = 0;
@@ -1388,6 +1676,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     out.m_headerLength = header_length;
     out.m_headerParsed = true;
     out.m_body_suppressed = body_suppressed;
+    out.m_is_chunked = is_chunked && !body_suppressed;
 
     auto& pairs = out.m_header.m_headerPairs;
     const bool server_mode = (pairs.mode() == HeaderPair::Mode::ServerSide);
@@ -1423,6 +1712,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         const HttpErrorCode chunk_err = fast_detail::decode_chunked_body_contiguous(
             p, avail_body, max_body_size, out.m_body, chunk_consumed);
         if (chunk_err == kNoError) {
+            out.m_is_chunked = false;
             const HttpErrorCode rm_te_err = pairs.remove_header_pair("transfer-encoding");
             if (rm_te_err != kNoError && rm_te_err != kHeaderPairNotExist) {
                 return {rm_te_err, 0};
@@ -1438,7 +1728,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
                 if (server_mode) {
                     pairs.set_common_header_view(CommonHeaderIndex::ContentLength, len_sv);
                 } else {
-                    const HttpErrorCode cl_err = pairs.add_header_pair("content-length", len_sv);
+                    const HttpErrorCode cl_err = pairs.set_header_pair("content-length", len_sv);
                     if (cl_err != kNoError) {
                         return {cl_err, 0};
                     }
@@ -1454,6 +1744,19 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
             return {kNoError, header_length};
         }
         return {chunk_err, 0};
+    }
+
+    if (!has_content_length) {
+        out.m_close_delimited = true;
+        out.m_header.set_force_close(true);
+        if (avail_body > 0) {
+            if (max_body_size != 0 && avail_body > max_body_size) {
+                return {kRequestEntityTooLarge, 0};
+            }
+            out.m_body.assign(p, avail_body);
+            out.m_bodyParsed = avail_body;
+        }
+        return {kNoError, header_length + avail_body};
     }
 
     out.m_contentLength = content_length;
@@ -1581,9 +1884,12 @@ public:
         m_committed = true;
 
         if (m_capture_body_only) {
+            m_captured_length = payload.size();
             if (!m_head_only &&
                 m_status != HttpStatusCode::NoContent_204 &&
+                m_status != HttpStatusCode::ResetContent_205 &&
                 m_status != HttpStatusCode::NotModified_304 &&
+                !(static_cast<int>(m_status) >= 100 && static_cast<int>(m_status) < 200) &&
                 !payload.empty()) {
                 m_out->assign(payload.data(), payload.size());
             }
@@ -1598,9 +1904,13 @@ public:
             !m_head_only &&
             m_content_type == "text/plain; charset=utf-8") {
             static constexpr std::string_view kPrefix =
-                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ";
-            m_out->reserve(m_out->size() + kPrefix.size() + 24 + payload.size());
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\n";
+            const std::string_view date_line = fast_detail::cached_http_date_header_line();
+            static constexpr std::string_view kClPrefix = "Content-Length: ";
+            m_out->reserve(m_out->size() + kPrefix.size() + date_line.size() + kClPrefix.size() + 24 + payload.size());
             m_out->append(kPrefix);
+            m_out->append(date_line.data(), date_line.size());
+            m_out->append(kClPrefix);
             fast_detail::append_uint_decimal(*m_out, payload.size());
             m_out->append("\r\n\r\n", 4);
             m_out->append(payload.data(), payload.size());
@@ -1608,8 +1918,11 @@ public:
         }
 
         const int status_int = static_cast<int>(m_status);
-        const bool is_1xx_or_204 = (status_int >= 100 && status_int < 200) || status_int == 204;
-        const bool bodiless_status = is_1xx_or_204 || status_int == 304;
+        const bool is_1xx = (status_int >= 100 && status_int < 200);
+        const bool is_1xx_or_204 = is_1xx || status_int == 204;
+        const bool bodiless_status = is_1xx_or_204 || status_int == 205 || status_int == 304;
+        bool saw_date_header = false;
+        bool saw_explicit_cl = false;
 
         write_status_line();
         if (!m_content_type.empty() && !bodiless_status) {
@@ -1618,27 +1931,43 @@ public:
             m_out->append("\r\n", 2);
         }
         for (size_t i = 0; i < m_extra_header_count; ++i) {
-            if (is_1xx_or_204 &&
-                fast_detail::match_common_header_icase(m_extra_headers[i].first) ==
-                    CommonHeaderIndex::ContentLength) {
-                continue;
+            const auto& [k, v] = m_extra_headers[i];
+            if (fast_detail::equals_lower_literal(k, "date")) {
+                saw_date_header = true;
             }
-            m_out->append(m_extra_headers[i].first.data(), m_extra_headers[i].first.size());
-            m_out->append(": ", 2);
-            m_out->append(m_extra_headers[i].second.data(), m_extra_headers[i].second.size());
-            m_out->append("\r\n", 2);
-        }
-        for (const auto& [k, v] : m_overflow_headers) {
-            if (is_1xx_or_204 &&
-                fast_detail::match_common_header_icase(k) == CommonHeaderIndex::ContentLength) {
-                continue;
+            if (fast_detail::match_common_header_icase(k) == CommonHeaderIndex::ContentLength) {
+                if (is_1xx_or_204 || status_int == 205) {
+                    continue;
+                }
+                saw_explicit_cl = true;
             }
             m_out->append(k.data(), k.size());
             m_out->append(": ", 2);
             m_out->append(v.data(), v.size());
             m_out->append("\r\n", 2);
         }
-        if (!bodiless_status) {
+        for (const auto& [k, v] : m_overflow_headers) {
+            if (fast_detail::equals_lower_literal(k, "date")) {
+                saw_date_header = true;
+            }
+            if (fast_detail::match_common_header_icase(k) == CommonHeaderIndex::ContentLength) {
+                if (is_1xx_or_204 || status_int == 205) {
+                    continue;
+                }
+                saw_explicit_cl = true;
+            }
+            m_out->append(k.data(), k.size());
+            m_out->append(": ", 2);
+            m_out->append(v.data(), v.size());
+            m_out->append("\r\n", 2);
+        }
+        if (!is_1xx && !saw_date_header) {
+            const std::string_view date_line = fast_detail::cached_http_date_header_line();
+            m_out->append(date_line.data(), date_line.size());
+        }
+        if (status_int == 205) {
+            m_out->append("Content-Length: 0\r\n", 19);
+        } else if (!bodiless_status && !saw_explicit_cl) {
             m_out->append("Content-Length: ", 16);
             fast_detail::append_uint_decimal(*m_out, payload.size());
             m_out->append("\r\n", 2);
@@ -1674,6 +2003,7 @@ public:
     bool used_raw_response() const noexcept { return m_raw_mode; }
     HttpStatusCode status_code() const noexcept { return m_status; }
     std::string_view content_type_view() const noexcept { return m_content_type; }
+    size_t captured_body_length() const noexcept { return m_captured_length; }
 
     template<typename Fn>
     void for_each_header(Fn&& fn) const
@@ -1706,6 +2036,7 @@ private:
     std::array<std::pair<std::string_view, std::string_view>, 8> m_extra_headers{};
     std::vector<std::pair<std::string_view, std::string_view>> m_overflow_headers;
     size_t m_extra_header_count = 0;
+    size_t m_captured_length = 0;
     HttpStatusCode m_status = HttpStatusCode::OK_200;
     bool m_keep_alive = true;
     bool m_head_only = false;
@@ -1717,38 +2048,48 @@ private:
 /**
  * @brief 将 owning `HttpResponse` 直接序列化到连接写缓冲（零临时 header 字符串分配）
  */
-inline void append_http_response_to_buffer(std::string& out,
-                                           HttpResponse& response,
-                                           bool keep_alive,
-                                           bool head_only)
+inline void append_http_response_headers_to_buffer(std::string& out,
+                                                   HttpResponse& response,
+                                                   bool keep_alive,
+                                                   bool head_only,
+                                                   bool& suppress_body_out)
 {
     auto& header = response.header();
     auto& pairs = header.header_pairs();
     const int status_int = static_cast<int>(header.code());
-    const bool is_1xx_or_204 =
-        (status_int >= 100 && status_int < 200) || status_int == 204;
-    const bool bodiless_status = is_1xx_or_204 || status_int == 304;
-    const bool suppress_body = head_only || bodiless_status;
+    const bool is_1xx = (status_int >= 100 && status_int < 200);
+    const bool is_1xx_or_204 = is_1xx || status_int == 204;
+    const bool bodiless_status = is_1xx_or_204 || status_int == 205 || status_int == 304;
+    suppress_body_out = head_only || bodiless_status;
     const std::string& body_str = response.body_str();
 
-    if (is_1xx_or_204 && pairs.has_key("content-length")) {
-        // RFC 9110 §8.6: 1xx/204 响应禁止发送 Content-Length；remove_header_pair 失败时无须中止序列化。
-        const HttpErrorCode rm_err = pairs.remove_header_pair("content-length");
-        if (rm_err != kNoError && rm_err != kHeaderPairNotExist) {
+    if (is_1xx_or_204) {
+        if (pairs.has_key("content-length")) {
+            const HttpErrorCode rm_err = pairs.remove_header_pair("content-length");
+            if (rm_err != kNoError && rm_err != kHeaderPairNotExist) {
+                return;
+            }
+        }
+        (void)pairs.remove_header_pair("transfer-encoding");
+    } else if (status_int == 205) {
+        (void)pairs.remove_header_pair("transfer-encoding");
+        const HttpErrorCode cl_err = pairs.set_header_pair("Content-Length", "0");
+        if (cl_err != kNoError) {
             return;
         }
     }
 
     const HttpErrorCode conn_err =
-        pairs.add_header_pair("Connection", keep_alive ? "keep-alive" : "close");
+        pairs.set_header_pair("Connection", keep_alive ? "keep-alive" : "close");
     if (conn_err != kNoError) {
         return;
     }
-    if (!suppress_body && !header.is_chunked() && !pairs.has_key("content-length")) {
+    if (!bodiless_status && !header.is_chunked() && !pairs.has_key("content-length") &&
+        (!head_only || !body_str.empty())) {
         char len_buf[32];
         const auto [ptr, ec] = std::to_chars(len_buf, len_buf + sizeof(len_buf), body_str.size());
         if (ec == std::errc{}) {
-            const HttpErrorCode cl_err = pairs.add_header_pair(
+            const HttpErrorCode cl_err = pairs.set_header_pair(
                 "Content-Length",
                 std::string_view(len_buf, static_cast<size_t>(ptr - len_buf)));
             if (cl_err != kNoError) {
@@ -1757,11 +2098,12 @@ inline void append_http_response_to_buffer(std::string& out,
         }
     }
 
+    const bool emit_date = !is_1xx && !pairs.has_key("date");
+    const std::string_view date_line = emit_date ? fast_detail::cached_http_date_header_line() : std::string_view{};
     const std::string_view version_sv = http_version_to_string_view(header.version());
     const std::string_view reason_sv = http_status_code_to_string_view(header.code());
     const size_t est = version_sv.size() + 1 + 3 + 1 + reason_sv.size() + 2 +
-                       pairs.estimated_serialized_size() + 2 +
-                       (suppress_body ? 0 : body_str.size());
+                       date_line.size() + pairs.estimated_serialized_size() + 2;
     out.reserve(out.size() + est);
 
     out.append(version_sv.data(), version_sv.size());
@@ -1770,8 +2112,24 @@ inline void append_http_response_to_buffer(std::string& out,
     out.push_back(' ');
     out.append(reason_sv.data(), reason_sv.size());
     out.append("\r\n", 2);
+    if (!date_line.empty()) {
+        out.append(date_line.data(), date_line.size());
+    }
     pairs.append_to(out);
     out.append("\r\n", 2);
+}
+
+inline void append_http_response_to_buffer(std::string& out,
+                                           HttpResponse& response,
+                                           bool keep_alive,
+                                           bool head_only)
+{
+    const std::string& body_str = response.body_str();
+    if (!head_only && !body_str.empty()) {
+        out.reserve(out.size() + 256 + body_str.size());
+    }
+    bool suppress_body = false;
+    append_http_response_headers_to_buffer(out, response, keep_alive, head_only, suppress_body);
     if (!suppress_body && !body_str.empty()) {
         out.append(body_str.data(), body_str.size());
     }

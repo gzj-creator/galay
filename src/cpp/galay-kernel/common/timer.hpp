@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <type_traits>
 
 #include "concepts.h"
 
@@ -39,6 +40,27 @@ inline uint64_t current_thread_timer_tag() noexcept {
 struct IntrusiveTimerList;
 class TimerWheelCore;
 using TimerUnlinkFn = void (*)(void* owner, ::galay::kernel::Timer* timer) noexcept;
+
+template <concepts::ChronoDuration Duration>
+constexpr uint64_t clamp_timer_delay_ns(Duration duration) noexcept {
+    if (duration <= Duration::zero()) {
+        return 0;
+    }
+    constexpr auto kMaxSafeNs = std::chrono::nanoseconds::max() / 2;
+    if constexpr (std::is_floating_point_v<typename Duration::rep>) {
+        const auto max_dur = std::chrono::duration_cast<Duration>(kMaxSafeNs);
+        if (duration >= max_dur) {
+            return static_cast<uint64_t>(kMaxSafeNs.count());
+        }
+    } else {
+        using Common = std::common_type_t<Duration, std::chrono::nanoseconds>;
+        if (Common(duration) >= Common(kMaxSafeNs)) {
+            return static_cast<uint64_t>(kMaxSafeNs.count());
+        }
+    }
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+}
 
 }  // namespace detail
 
@@ -72,10 +94,10 @@ public:
      */
     template<concepts::ChronoDuration Duration>
     Timer(Duration duration) {
-        // 存储相对时间间隔（纳秒）
-        m_delay = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+        // 存储相对时间间隔（纳秒，钳位负值与溢出上界）
+        m_delay = detail::clamp_timer_delay_ns(duration);
         // 过期时间延迟到 get_expire_time() 时计算
-        m_expireTime = 0;
+        m_expireTime.store(0, std::memory_order_relaxed);
     }
 
     virtual ~Timer() = default;
@@ -136,7 +158,7 @@ public:
      */
     void reset_inline_owner(uint64_t delay_ns) noexcept {
         m_delay = delay_ns;
-        m_expireTime = 0;
+        m_expireTime.store(0, std::memory_order_relaxed);
         m_flag.store(0, std::memory_order_relaxed);
     }
 
@@ -184,15 +206,16 @@ public:
      * @return 绝对过期时间（纳秒）
      */
     uint64_t get_expire_time() const {
-        if (m_expireTime == 0) {
-            // 第一次调用时计算过期时间
-            auto now = std::chrono::steady_clock::now();
+        uint64_t cached = m_expireTime.load(std::memory_order_acquire);
+        if (cached == 0) {
+            // 第一次调用时计算过期时间（原子 CAS 防止跨线程并发计算竞争）
+            const auto now = std::chrono::steady_clock::now();
             const uint64_t now_ns = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(
                     now.time_since_epoch()).count());
-            m_expireTime = now_ns + m_delay;
+            return get_expire_time(now_ns);
         }
-        return m_expireTime;
+        return cached;
     }
 
     /**
@@ -201,15 +224,21 @@ public:
      * @return 绝对过期时间（纳秒）
      */
     uint64_t get_expire_time(uint64_t now_ns) const noexcept {
-        if (m_expireTime == 0) {
-            m_expireTime = now_ns + m_delay;
+        const uint64_t cached = m_expireTime.load(std::memory_order_relaxed);
+        if (cached != 0) {
+            return cached;
         }
-        return m_expireTime;
+        uint64_t computed = (m_delay > UINT64_MAX - now_ns) ? UINT64_MAX : (now_ns + m_delay);
+        if (computed == 0) {
+            computed = 1;
+        }
+        m_expireTime.store(computed, std::memory_order_release);
+        return computed;
     }
 
 protected:
-    uint64_t m_delay = 0;                  ///< 相对延迟（纳秒）
-    mutable uint64_t m_expireTime = 0;     ///< 绝对过期时间（纳秒，延迟计算）
+    uint64_t m_delay = 0;                            ///< 相对延迟（纳秒）
+    mutable std::atomic<uint64_t> m_expireTime{0};   ///< 绝对过期时间（纳秒，延迟原子计算）
     std::atomic<int> m_flag{0};
 
 private:
@@ -354,6 +383,10 @@ public:
             m_callback();
         }
         Timer::handle_timeout();
+    }
+
+    void on_wheel_clear() noexcept override {
+        m_callback = nullptr;
     }
 private:
     std::function<void()> m_callback;

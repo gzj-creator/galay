@@ -32,7 +32,9 @@ namespace galay::kernel
 
 enum class AsyncWaiterState : uint8_t {
     kEmpty,
+    kRegistering,
     kWaiting,
+    kNotifying,
     kReady,
     kTimedOut,
 };
@@ -43,10 +45,32 @@ class AsyncWaiter;
 namespace detail
 {
 
+inline void waiter_spin_pause() noexcept
+{
+#if defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+    asm volatile("yield" ::: "memory");
+#endif
+}
+
 class AsyncWaiterCore
 {
 public:
     AsyncWaiterCore() noexcept = default;
+    ~AsyncWaiterCore() noexcept
+    {
+        while (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kNotifying) {
+            waiter_spin_pause();
+        }
+        m_state.store(AsyncWaiterState::kTimedOut, std::memory_order_release);
+        TimeoutTimer::ptr timer = std::move(m_timeout_timer);
+        if (timer != nullptr) {
+            timer->clear_waker();
+            timer.reset();
+        }
+        m_local_waker.clear_waker();
+    }
     AsyncWaiterCore(const AsyncWaiterCore&) = delete;
     AsyncWaiterCore& operator=(const AsyncWaiterCore&) = delete;
 
@@ -57,26 +81,70 @@ public:
 
     void publish_ready_and_wake() noexcept
     {
-        const auto previous = m_state.exchange(AsyncWaiterState::kReady, std::memory_order_acq_rel);
-        if (previous != AsyncWaiterState::kWaiting) {
-            return;
-        }
-        // m_state 从 kWaiting 原子转为 kReady：当前线程独占完成唤醒权，mark_timeout 的 CAS 必定失败。
-        if (m_timeout_timer != nullptr) {
-            auto timer = std::move(m_timeout_timer);
-            if (timer->try_complete_operation()) {
-                (void)timer->completion_waker().request_wake();
+        AsyncWaiterState state = m_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == AsyncWaiterState::kReady) {
+                return;
             }
-            return;
+            if (state == AsyncWaiterState::kWaiting) {
+                if (!m_state.compare_exchange_weak(state,
+                                                   AsyncWaiterState::kNotifying,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_acquire)) {
+                    continue;
+                }
+                // 2-phase kWaiting -> kNotifying -> kReady:
+                // 先把 m_timeout_timer 与 m_local_waker 提取到当前线程栈局部变量，
+                // 再发布 kReady；发布 kReady 后严禁再访问 this，彻底杜绝并发销毁 UAF。
+                TimeoutTimer::ptr timer = std::move(m_timeout_timer);
+                Waker waker;
+                if (!timer) {
+                    waker = m_local_waker.take_wake();
+                }
+                m_state.store(AsyncWaiterState::kReady, std::memory_order_release);
+
+                if (timer != nullptr) {
+                    if (timer->try_complete_operation()) {
+                        (void)timer->completion_waker().request_wake();
+                    }
+                    return;
+                }
+                waker.wake_up();
+                return;
+            }
+
+            // kEmpty / kRegistering / kTimedOut -> 直接原子发布 kReady（注册方会在 CAS 失败分支自行清理）
+            if (m_state.compare_exchange_weak(state,
+                                              AsyncWaiterState::kReady,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                return;
+            }
         }
-        (void)m_local_waker.request_wake();
     }
 
     bool prepare_wait(Waker&& waker, TimeoutTimer::ptr timeout_timer) noexcept
     {
-        if (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kReady) {
-            return false;
+        AsyncWaiterState state = m_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == AsyncWaiterState::kNotifying) {
+                waiter_spin_pause();
+                state = m_state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (state == AsyncWaiterState::kReady ||
+                state == AsyncWaiterState::kRegistering ||
+                state == AsyncWaiterState::kWaiting) {
+                return false;
+            }
+            if (m_state.compare_exchange_weak(state,
+                                              AsyncWaiterState::kRegistering,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                break;
+            }
         }
+
         m_has_timeout = static_cast<bool>(timeout_timer);
         if (m_has_timeout) {
             m_timeout_timer = std::move(timeout_timer);
@@ -98,28 +166,50 @@ public:
         if (m_has_timeout) {
             return true;
         }
-        return m_local_waker.arm();
+        if (!m_local_waker.arm()) {
+            m_local_waker.clear_waker();
+            return false;
+        }
+        return true;
     }
 
     void cancel_on_timeout() noexcept
     {
-        AsyncWaiterState expected = AsyncWaiterState::kWaiting;
-        if (m_state.compare_exchange_strong(expected,
-                                            AsyncWaiterState::kTimedOut,
-                                            std::memory_order_acq_rel,
-                                            std::memory_order_acquire)) {
-            // 当前线程独占将 kWaiting -> kTimedOut，notify() 的 exchange 不会触碰唤醒器。
-            m_timeout_timer.reset();
-            m_local_waker.clear_waker();
+        AsyncWaiterState state = m_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == AsyncWaiterState::kNotifying) {
+                waiter_spin_pause();
+                state = m_state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (state == AsyncWaiterState::kReady) {
+                // notify() 已完成 kNotifying -> kReady 发布，不再访问本地唤醒槽位。
+                m_timeout_timer.reset();
+                m_local_waker.clear_waker();
+                return;
+            }
+            if (state != AsyncWaiterState::kWaiting) {
+                return;
+            }
+            if (m_state.compare_exchange_weak(state,
+                                              AsyncWaiterState::kTimedOut,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                // 当前线程独占将 kWaiting -> kTimedOut，notify() 不会再触碰唤醒器。
+                m_timeout_timer.reset();
+                m_local_waker.clear_waker();
+                return;
+            }
         }
     }
 
     void cleanup_after_ready_resume() noexcept
     {
-        if (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kReady) {
-            m_timeout_timer.reset();
-            m_local_waker.clear_waker();
+        while (m_state.load(std::memory_order_acquire) == AsyncWaiterState::kNotifying) {
+            waiter_spin_pause();
         }
+        m_timeout_timer.reset();
+        m_local_waker.clear_waker();
     }
 
     bool is_waiting() const noexcept
@@ -158,6 +248,21 @@ public:
     {
     }
 
+    AsyncWaiterAwaitable(const AsyncWaiterAwaitable&) = delete;
+    AsyncWaiterAwaitable& operator=(const AsyncWaiterAwaitable&) = delete;
+
+    AsyncWaiterAwaitable(AsyncWaiterAwaitable&& other) noexcept
+        : m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_timeout_timer(std::move(other.m_timeout_timer))
+        , m_timed_out(std::exchange(other.m_timed_out, false))
+        , m_registered(std::exchange(other.m_registered, false))
+    {
+    }
+
+    AsyncWaiterAwaitable& operator=(AsyncWaiterAwaitable&& other) noexcept;
+
+    ~AsyncWaiterAwaitable() noexcept;
+
     bool await_ready() const noexcept;
 
     template <typename Promise>
@@ -177,6 +282,7 @@ private:
     AsyncWaiter<T>* m_waiter = nullptr;
     TimeoutTimer::ptr m_timeout_timer{};
     bool m_timed_out = false;
+    bool m_registered = false;
 };
 
 /**
@@ -190,6 +296,21 @@ public:
         : m_waiter(waiter)
     {
     }
+
+    AsyncWaiterAwaitable(const AsyncWaiterAwaitable&) = delete;
+    AsyncWaiterAwaitable& operator=(const AsyncWaiterAwaitable&) = delete;
+
+    AsyncWaiterAwaitable(AsyncWaiterAwaitable&& other) noexcept
+        : m_waiter(std::exchange(other.m_waiter, nullptr))
+        , m_timeout_timer(std::move(other.m_timeout_timer))
+        , m_result(std::move(other.m_result))
+        , m_registered(std::exchange(other.m_registered, false))
+    {
+    }
+
+    AsyncWaiterAwaitable& operator=(AsyncWaiterAwaitable&& other) noexcept;
+
+    ~AsyncWaiterAwaitable() noexcept;
 
     bool await_ready() const noexcept;
 
@@ -210,6 +331,7 @@ private:
     AsyncWaiter<void>* m_waiter = nullptr;
     TimeoutTimer::ptr m_timeout_timer{};
     std::expected<void, IOError> m_result{};
+    bool m_registered = false;
 };
 
 /**
@@ -290,6 +412,30 @@ private:
 };
 
 template <typename T>
+AsyncWaiterAwaitable<T>& AsyncWaiterAwaitable<T>::operator=(AsyncWaiterAwaitable&& other) noexcept
+{
+    if (this != &other) {
+        if (m_registered && m_waiter != nullptr) {
+            m_waiter->m_core.cancel_on_timeout();
+        }
+        m_waiter = std::exchange(other.m_waiter, nullptr);
+        m_timeout_timer = std::move(other.m_timeout_timer);
+        m_timed_out = std::exchange(other.m_timed_out, false);
+        m_registered = std::exchange(other.m_registered, false);
+    }
+    return *this;
+}
+
+template <typename T>
+AsyncWaiterAwaitable<T>::~AsyncWaiterAwaitable() noexcept
+{
+    if (m_registered && m_waiter != nullptr) {
+        m_waiter->m_core.cancel_on_timeout();
+        m_registered = false;
+    }
+}
+
+template <typename T>
 bool AsyncWaiterAwaitable<T>::await_ready() const noexcept
 {
     return m_waiter != nullptr && m_waiter->is_ready();
@@ -308,19 +454,22 @@ bool AsyncWaiterAwaitable<T>::await_suspend(std::coroutine_handle<Promise> handl
         return false;
     }
 
-    AsyncWaiterState expected = AsyncWaiterState::kEmpty;
+    AsyncWaiterState expected = AsyncWaiterState::kRegistering;
     const bool published = waiter->m_core.m_state.compare_exchange_strong(
         expected,
         AsyncWaiterState::kWaiting,
         std::memory_order_acq_rel,
         std::memory_order_acquire);
-    return waiter->m_core.finish_wait_after_cas(published);
+    const bool suspended = waiter->m_core.finish_wait_after_cas(published);
+    m_registered = suspended;
+    return suspended;
 }
 
 template <typename T>
 void AsyncWaiterAwaitable<T>::mark_timeout() noexcept
 {
     m_timed_out = true;
+    m_registered = false;
     if (m_waiter != nullptr) {
         m_waiter->m_core.cancel_on_timeout();
     }
@@ -329,6 +478,7 @@ void AsyncWaiterAwaitable<T>::mark_timeout() noexcept
 template <typename T>
 std::expected<T, IOError> AsyncWaiterAwaitable<T>::await_resume() noexcept
 {
+    m_registered = false;
     if (m_waiter == nullptr) {
         return std::unexpected(IOError(kParamInvalid, 0));
     }
@@ -340,6 +490,28 @@ std::expected<T, IOError> AsyncWaiterAwaitable<T>::await_resume() noexcept
         return std::move(*m_waiter->m_result);
     }
     return std::unexpected(IOError(kTimeout, 0));
+}
+
+inline AsyncWaiterAwaitable<void>& AsyncWaiterAwaitable<void>::operator=(AsyncWaiterAwaitable&& other) noexcept
+{
+    if (this != &other) {
+        if (m_registered && m_waiter != nullptr) {
+            m_waiter->m_core.cancel_on_timeout();
+        }
+        m_waiter = std::exchange(other.m_waiter, nullptr);
+        m_timeout_timer = std::move(other.m_timeout_timer);
+        m_result = std::move(other.m_result);
+        m_registered = std::exchange(other.m_registered, false);
+    }
+    return *this;
+}
+
+inline AsyncWaiterAwaitable<void>::~AsyncWaiterAwaitable() noexcept
+{
+    if (m_registered && m_waiter != nullptr) {
+        m_waiter->m_core.cancel_on_timeout();
+        m_registered = false;
+    }
 }
 
 inline bool AsyncWaiterAwaitable<void>::await_ready() const noexcept
@@ -359,18 +531,21 @@ inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Prom
         return false;
     }
 
-    AsyncWaiterState expected = AsyncWaiterState::kEmpty;
+    AsyncWaiterState expected = AsyncWaiterState::kRegistering;
     const bool published = waiter->m_core.m_state.compare_exchange_strong(
         expected,
         AsyncWaiterState::kWaiting,
         std::memory_order_acq_rel,
         std::memory_order_acquire);
-    return waiter->m_core.finish_wait_after_cas(published);
+    const bool suspended = waiter->m_core.finish_wait_after_cas(published);
+    m_registered = suspended;
+    return suspended;
 }
 
 inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept
 {
     m_result = std::unexpected(IOError(kTimeout, 0));
+    m_registered = false;
     if (m_waiter != nullptr) {
         m_waiter->m_core.cancel_on_timeout();
     }
@@ -378,6 +553,7 @@ inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept
 
 inline std::expected<void, IOError> AsyncWaiterAwaitable<void>::await_resume() noexcept
 {
+    m_registered = false;
     if (m_waiter == nullptr) {
         return std::unexpected(IOError(kParamInvalid, 0));
     }

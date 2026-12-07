@@ -96,15 +96,19 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
         (info.max_mtu != 0 && config.mtu > info.max_mtu)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMtuInvalid, EINVAL});
     }
-    if ((config.rx_offloads & ~info.rx_offload_capa) || (config.tx_offloads & ~info.tx_offload_capa)) {
+    const bool is_net_ring = info.driver_name && std::string_view{info.driver_name} == "net_ring";
+    const uint64_t sw_rx_capa = is_net_ring ? RTE_ETH_RX_OFFLOAD_SCATTER : 0;
+    const uint64_t sw_tx_capa = is_net_ring ? RTE_ETH_TX_OFFLOAD_MULTI_SEGS : 0;
+    if ((config.rx_offloads & ~(info.rx_offload_capa | sw_rx_capa)) ||
+        (config.tx_offloads & ~(info.tx_offload_capa | sw_tx_capa))) {
         return std::unexpected(DpdkError{DpdkErrorCode::kUnsupportedOffload, ENOTSUP});
     }
 
     uint64_t effective_rx_offloads = config.rx_offloads;
     uint64_t effective_tx_offloads = config.tx_offloads;
     if (config.auto_offloads) {
-        effective_rx_offloads |= (kAutoRxOffloads & info.rx_offload_capa);
-        uint64_t auto_tx = kAutoTxOffloads & info.tx_offload_capa;
+        effective_rx_offloads |= (kAutoRxOffloads & (info.rx_offload_capa | sw_rx_capa));
+        uint64_t auto_tx = kAutoTxOffloads & (info.tx_offload_capa | sw_tx_capa);
         // DPDK net_tap 的软件 GSO 路径按 L2+L3+L4+tso_segsz <= *txq->mtu 校验（把以太网头计入 L3 MTU），
         // 标准 MTU=1500/MSS=1448 的 TSO 帧（1514 > 1500）会被 tap_tx_burst 永久拒收，因此不对其自动启用 TSO。
         if (info.driver_name && std::string_view{info.driver_name} == "net_tap") {
@@ -131,7 +135,7 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     }
 
     const uint16_t data_room = rte_pktmbuf_data_room_size(raw_pool);
-    const bool rx_scatter = (effective_rx_offloads & RTE_ETH_RX_OFFLOAD_SCATTER) != 0;
+    const bool rx_scatter = is_net_ring || (effective_rx_offloads & RTE_ETH_RX_OFFLOAD_SCATTER) != 0;
     if (!rx_scatter &&
         (data_room <= RTE_PKTMBUF_HEADROOM ||
          static_cast<size_t>(data_room - RTE_PKTMBUF_HEADROOM) <
@@ -140,9 +144,11 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     }
 
     const bool rss = config.queue_count > 1;
+    const uint64_t hw_rx_offloads = effective_rx_offloads & info.rx_offload_capa;
+    const uint64_t hw_tx_offloads = effective_tx_offloads & info.tx_offload_capa;
     rte_eth_conf eth_config{};
-    eth_config.rxmode.offloads = effective_rx_offloads;
-    eth_config.txmode.offloads = effective_tx_offloads;
+    eth_config.rxmode.offloads = hw_rx_offloads;
+    eth_config.txmode.offloads = hw_tx_offloads;
     if (config.mtu != 1500) {
         eth_config.rxmode.mtu = config.mtu;
     }
@@ -197,8 +203,8 @@ std::expected<Port, DpdkError> Port::start(const PortConfig& config, const Mempo
     }
     auto rx_config = info.default_rxconf;
     auto tx_config = info.default_txconf;
-    rx_config.offloads = effective_rx_offloads;
-    tx_config.offloads = effective_tx_offloads;
+    rx_config.offloads = hw_rx_offloads;
+    tx_config.offloads = hw_tx_offloads;
     for (uint16_t queue = 0; queue < config.queue_count; ++queue) {
         const auto rx_status = rte_eth_rx_queue_setup(id, queue, rx_descriptors, socket, &rx_config, raw_pool);
         if (rx_status < 0) {

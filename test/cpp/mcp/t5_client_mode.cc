@@ -1,75 +1,54 @@
-#include <galay/cpp/galay-mcp/v1/client/client.h>
+#include <galay/cpp/galay-mcp/v2/client/client.h>
 #include <galay/cpp/galay-mcp/common/mcp_error.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
-#include <expected>
 #include <iostream>
-#include <vector>
+#include <sstream>
 
 using galay::kernel::Runtime;
 using galay::kernel::RuntimeBuilder;
-using galay::mcp::McpClient;
 using galay::mcp::McpErrorCode;
-using galay::mcp::McpHttpClientConfig;
-using galay::mcp::McpStdioClientConfig;
+using galay::mcp::v2::ClientConfig;
+using galay::mcp::v2::McpHttpClient;
+using galay::mcp::v2::McpStdioClient;
 
 int main()
 {
-    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(1).build();
-    McpClient http_client(runtime, McpHttpClientConfig{.url = "http://127.0.0.1:8080/mcp"});
-    auto wrong_sync = http_client.list_tools();
-    if (wrong_sync || wrong_sync.error().code() != McpErrorCode::kInvalidTransportMode) {
-        std::cerr << "HTTP client accepted stdio sync API\n";
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    ClientConfig cfg;
+    cfg.bearerToken = "test-token";
+    McpHttpClient http_client(runtime, "http://127.0.0.1:8080/mcp", cfg);
+
+    // Calling connect()/close() from non-owner thread must fail immediately with kInvalidParams
+    auto wrong_connect = http_client.connect();
+    if (wrong_connect || wrong_connect.error().code() != McpErrorCode::kInvalidParams) {
+        std::cerr << "HTTP client accepted connect() outside owner thread\n";
         return 1;
     }
-    auto wrong_disconnect = http_client.disconnect();
-    if (wrong_disconnect || wrong_disconnect.error().code() != McpErrorCode::kInvalidTransportMode) {
-        std::cerr << "HTTP client accepted stdio disconnect API\n";
+    auto wrong_close = http_client.close();
+    if (wrong_close || wrong_close.error().code() != McpErrorCode::kInvalidParams) {
+        std::cerr << "HTTP client accepted close() outside owner thread\n";
         return 1;
     }
 
-    McpClient stdio_client(McpStdioClientConfig{});
-    runtime.start();
-    std::expected<void, galay::mcp::McpError> wrong_async_result;
-    auto join = runtime.spawn_io(stdio_client.ping(wrong_async_result));
-    if (!join) {
-        runtime.stop();
-        std::cerr << "failed to spawn wrong-mode async task\n";
-        return 1;
-    }
-    auto join_result = join->join();
-    runtime.stop();
-    if (!join_result) {
-        std::cerr << "wrong-mode async task join failed\n";
-        return 1;
-    }
-    if (wrong_async_result || wrong_async_result.error().code() != McpErrorCode::kInvalidTransportMode) {
-        std::cerr << "stdio client accepted HTTP async API\n";
+    // Closed EOF stdio input returns kConnectionClosed
+    std::istringstream empty_input;
+    std::ostringstream output;
+    McpStdioClient eof_client(empty_input, output);
+    auto eof_res = eof_client.discover();
+    if (eof_res || eof_res.error().code() != McpErrorCode::kConnectionClosed) {
+        std::cerr << "stdio client did not report kConnectionClosed on EOF\n";
         return 1;
     }
 
-    if (stdio_client.mode() != galay::mcp::McpClientMode::Stdio) {
-        std::cerr << "stdio mode not recorded\n";
-        return 1;
-    }
-    if (http_client.mode() != galay::mcp::McpClientMode::Http) {
-        std::cerr << "http mode not recorded\n";
-        return 1;
-    }
-
-    McpClient null_input_client(McpStdioClientConfig{.input = nullptr, .output = &std::cout});
-    auto null_input_result = null_input_client.initialize("null-input", "1.0.0");
-    if (null_input_result ||
-        null_input_result.error().code() != McpErrorCode::kInvalidParams) {
-        std::cerr << "stdio client did not reject null input stream\n";
-        return 1;
-    }
-
-    McpClient null_output_client(McpStdioClientConfig{.input = &std::cin, .output = nullptr});
-    auto null_output_result = null_output_client.initialize("null-output", "1.0.0");
-    if (null_output_result ||
-        null_output_result.error().code() != McpErrorCode::kInvalidParams) {
-        std::cerr << "stdio client did not reject null output stream\n";
+    // Bad/failed output stream returns kWriteError
+    std::istringstream input2;
+    std::ostringstream bad_output;
+    bad_output.setstate(std::ios::badbit);
+    McpStdioClient bad_out_client(input2, bad_output);
+    auto write_err = bad_out_client.discover();
+    if (write_err || write_err.error().code() != McpErrorCode::kWriteError) {
+        std::cerr << "stdio client did not report kWriteError on bad output stream\n";
         return 1;
     }
 

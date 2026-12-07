@@ -266,7 +266,13 @@ int main()
                         rawReq.append(buf, static_cast<std::size_t>(n));
                     }
                 }
-                const std::string resultJson = galay::mcp::v2::DiscoverResult{}.encode();
+                const auto encodedDiscover = galay::mcp::v2::DiscoverResult{}.encode();
+                if (!encodedDiscover) {
+                    rawSendOk.store(false, std::memory_order_release);
+                    ::close(cfd);
+                    break;
+                }
+                const std::string& resultJson = *encodedDiscover;
                 const std::string body =
                     std::string(R"({"jsonrpc":"2.0","id":)") + std::to_string(reqIdx) +
                     R"(,"result":)" + resultJson + "}";

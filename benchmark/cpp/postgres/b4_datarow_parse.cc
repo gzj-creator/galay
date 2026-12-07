@@ -198,15 +198,17 @@ BenchResult run_owned(std::string_view payload, size_t column_count, size_t iter
 BenchResult run_view(std::string_view payload, size_t column_count, size_t iterations)
 {
     PostgresParser parser;
+    std::vector<std::optional<std::string_view>> row;
+    row.reserve(column_count);
     std::uint64_t checksum = 0;
     const auto started = std::chrono::steady_clock::now();
     for (size_t iteration = 0; iteration < iterations; ++iteration) {
-        auto row = parser.parse_data_row_view(payload.data(), payload.size());
-        if (!row || row->size() != column_count) {
+        auto parsed = parser.parse_data_row_view_into(payload.data(), payload.size(), row);
+        if (!parsed || row.size() != column_count) {
             std::cerr << "view DataRow parse failed at iteration " << iteration << '\n';
             return BenchResult{};
         }
-        checksum ^= checksum_values(*row) +
+        checksum ^= checksum_values(row) +
                     kHashPrime * static_cast<std::uint64_t>(iteration + 1);
     }
     do_not_optimize(checksum);

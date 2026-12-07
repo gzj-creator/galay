@@ -1,17 +1,19 @@
 #include <galay/cpp/galay-redis/async/client.h>
 #include <galay/cpp/galay-redis/async/conn_pool.h>
 #include <galay/cpp/galay-redis/async/topology_client.h>
+#include <galay/cpp/galay-redis/base/redis_url.h>
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <optional>
-#include <regex>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 using namespace galay::redis;
@@ -62,28 +64,27 @@ struct ParsedRedissUrl {
 
 std::optional<ParsedRedissUrl> parse_rediss_url(const std::string& url)
 {
-    static const std::regex kUrlPattern(
-        R"(^(rediss)://(?:[^@/]+@)?(\[[^\]]+\]|[^:/?#]+)(?::(\d+))?(?:/\d+)?$)",
-        std::regex::icase);
-
-    std::smatch matches;
-    if (!std::regex_match(url, matches, kUrlPattern)) {
+    auto parsed = galay::redis::detail::parse_redis_url(url, "rediss", 6380);
+    if (!parsed.has_value()) {
         return std::nullopt;
     }
+    ParsedRedissUrl out;
+    out.host = std::move(parsed->host);
+    out.port = parsed->port;
+    return out;
+}
 
-    ParsedRedissUrl parsed;
-    parsed.host = matches[2].str();
-    if (parsed.host.size() >= 2 && parsed.host.front() == '[' && parsed.host.back() == ']') {
-        parsed.host = parsed.host.substr(1, parsed.host.size() - 2);
+int32_t parse_port_or(const char* raw, int32_t fallback) noexcept
+{
+    if (raw == nullptr) {
+        return fallback;
     }
-    if (matches[3].matched) {
-        try {
-            parsed.port = static_cast<int32_t>(std::stoi(matches[3].str()));
-        } catch (...) {
-            return std::nullopt;
-        }
-    }
-    return parsed;
+    std::string_view sv(raw);
+    int32_t port = 0;
+    const auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), port);
+    return (ec == std::errc() && ptr == sv.data() + sv.size() && port > 0 && port <= 65535)
+        ? port
+        : fallback;
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -178,7 +179,7 @@ Task<void> run_rediss_pool_and_topology_smoke(IOScheduler* scheduler, TestState*
 
         RedisNodeAddress sentinel;
         sentinel.host = sentinel_host;
-        sentinel.port = sentinel_port ? static_cast<int32_t>(std::stoi(sentinel_port)) : 26379;
+        sentinel.port = parse_port_or(sentinel_port, 26379);
 
         auto sentinel_connect = co_await ms.add_sentinel(sentinel).timeout(5s);
         if (!sentinel_connect) {
@@ -204,7 +205,7 @@ Task<void> run_rediss_pool_and_topology_smoke(IOScheduler* scheduler, TestState*
 
         RedisClusterNodeAddress node;
         node.host = cluster_host;
-        node.port = cluster_port ? static_cast<int32_t>(std::stoi(cluster_port)) : parsed->port;
+        node.port = parse_port_or(cluster_port, parsed->port);
         auto node_connect = co_await cluster.add_node(node).timeout(5s);
         if (!node_connect) {
             finish(*state, false, "tls cluster addNode failed: " + node_connect.error().message());

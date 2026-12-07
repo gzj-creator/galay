@@ -64,6 +64,13 @@ void append_ws_frame_header(std::string& out,
                          uint8_t masking_key[4]);
 
 /**
+ * @brief Fill destination buffer with cryptographically secure random bytes.
+ * @param dst Destination byte buffer.
+ * @param len Number of random bytes to generate.
+ */
+void fill_ws_random_bytes(void* dst, size_t len) noexcept;
+
+/**
  * @brief Build the payload bytes for a WebSocket close frame.
  * @param code Close code encoded in network byte order.
  * @param reason Optional close reason appended after the code.

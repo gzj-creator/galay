@@ -90,7 +90,7 @@ public:
         const auto tx_before = m_context.stats().tx_packets;
         const auto limit = m_config.rx_burst > kMaxBurst ? kMaxBurst : m_config.rx_burst;
         const auto received = m_context.receive(std::span{m_packets}.first(limit), m_config.rx_prefetch);
-        m_context.set_now_tsc(rte_get_tsc_cycles());
+        m_context.set_now_tsc(detail::read_tsc());
         if (received) {
             auto packets = std::span{m_packets}.first(received);
             m_handler.on_packets(m_context, packets);
@@ -133,7 +133,7 @@ private:
             if (tx.pending == 0) {
                 break;
             }
-            rte_pause();
+            detail::cpu_pause();
         }
         return tx;
     }
@@ -153,7 +153,7 @@ private:
                     idle_reclaim = 0;
                 }
                 if (m_config.idle_pause_every && ++idle == m_config.idle_pause_every) {
-                    rte_pause();
+                    detail::cpu_pause();
                     idle = 0;
                 }
             }

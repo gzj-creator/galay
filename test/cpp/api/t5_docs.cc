@@ -474,8 +474,20 @@ void loopback_and_lifetime(const DocsConfig& config, bool from_directory)
                                     "If-None-Match: " + spec_etag + "\r\n",
                                     HttpStatusCode::NotModified_304);
     require(not_modified.body_str().empty(), "304 Not Modified must omit body");
+    auto list_not_modified = request_raw(port, "GET", config.spec_path,
+                                         "If-None-Match: \"unrelated\", W/" + spec_etag + "\r\n",
+                                         HttpStatusCode::NotModified_304);
+    require(list_not_modified.body_str().empty(), "304 must match weak ETag in comma-separated list");
+    auto unquoted_inm = request_raw(port, "GET", config.spec_path,
+                                    "If-None-Match: prefix" + spec_etag + "suffix\r\n",
+                                    HttpStatusCode::OK_200);
+    require(unquoted_inm.body_str() == document, "invalid unquoted substring must not trigger 304");
     auto head_spec = request_raw(port, "HEAD", config.spec_path, {}, HttpStatusCode::OK_200);
     require(head_spec.body_str().empty(), "HEAD docs response must omit body");
+    require(head_spec.header().header_pairs().get_value("Content-Type") == "application/json; charset=utf-8",
+            "HEAD docs response must preserve Content-Type");
+    require(head_spec.header().header_pairs().get_value("Content-Length") == std::to_string(document.size()),
+            "HEAD docs response must preserve exact Content-Length");
     auto html = request(port, config.ui_path);
     require(html.header().header_pairs().get_value("Content-Type") == "text/html; charset=utf-8",
             "UI content type must be HTML");

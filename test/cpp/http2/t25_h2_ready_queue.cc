@@ -158,7 +158,7 @@ int main()
 
     assert(g_done.load(std::memory_order_acquire));
     assert(g_ok.load(std::memory_order_acquire));
-    assert(g_deliveries.load(std::memory_order_acquire) == 8);
+    assert(g_deliveries.load(std::memory_order_acquire) == 9);
     assert(g_empty_batches.load(std::memory_order_acquire) == 0);
 
     std::cout << "t90_h2_ready_queue PASS\n";

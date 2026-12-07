@@ -181,7 +181,8 @@ void ArpTable::remove_slot(uint32_t slot) noexcept {
 }
 
 bool ArpTable::learn(net::Ipv4Address address, net::MacAddress mac, uint64_t now) noexcept {
-    if (m_capacity == 0 || address[0] == 0 || address[0] >= 224 || (mac[0] & 1) || mac == net::MacAddress{}) {
+    if (m_capacity == 0 || address[0] == 0 || address[0] == 127 || address[0] >= 224 ||
+        (mac[0] & 1) || mac == net::MacAddress{}) {
         return false;
     }
     const uint32_t key = ip_key(address);
@@ -214,6 +215,30 @@ bool ArpTable::learn(net::Ipv4Address address, net::MacAddress mac, uint64_t now
     ++m_size;
     insert_bucket(key, slot);
     push_front_lru(slot);
+    return true;
+}
+
+bool ArpTable::update_existing(net::Ipv4Address address, net::MacAddress mac, uint64_t now) noexcept {
+    if (m_capacity == 0 || address[0] == 0 || address[0] == 127 || address[0] >= 224 ||
+        (mac[0] & 1) || mac == net::MacAddress{}) {
+        return false;
+    }
+    const uint32_t existing = find_slot(ip_key(address));
+    if (existing == kEmpty) {
+        return false;
+    }
+    auto& node = m_nodes[existing];
+    if (now >= node.observed && now - node.observed >= m_lifetime) {
+        remove_slot(existing);
+        return false;
+    }
+    if (node.mac != mac) {
+        node.mac = mac;
+        ++m_epoch;
+    }
+    node.observed = now;
+    node.last_refresh_hint = 0;
+    touch_lru(existing);
     return true;
 }
 

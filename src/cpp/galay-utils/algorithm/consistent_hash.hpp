@@ -1,122 +1,70 @@
 /**
- * @file hash.hpp
+ * @file consistent_hash.hpp
  * @brief 一致性哈希实现
  * @author galay-utils
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details 提供带虚拟节点的一致性哈希环，支持节点动态添加/移除、
- *          健康检查、加权节点和多副本查询。使用原子快照发布避免阻塞调度线程。
+ * @details 提供带虚拟节点的一致性哈希环，采用平坦有序 std::vector 快照与
+ *          原生无锁原子指针发布（配合 Hazard Slot 延迟回收），消除 libstdc++
+ *          atomic<shared_ptr> 全局自旋锁争用与红黑树跳转。
  */
 
 #ifndef GALAY_UTILS_CONSISTENT_HASH_HPP
 #define GALAY_UTILS_CONSISTENT_HASH_HPP
 
 #include "../common/defn.hpp"
-#include <string>
-#include <map>
-#include <set>
-#include <vector>
-#include <functional>
-#include <optional>
+#include "murmur_hash3.hpp"
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
+#include <optional>
+#include <string>
+#include <thread>
 #include <unordered_map>
+#include <utility>
+#include <vector>
+
+#if defined(__linux__)
+#include <linux/membarrier.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <emmintrin.h>
+#endif
 
 namespace galay::utils {
 
 /**
- * @brief MurmurHash3 内部哈希实现
- * @details 用于一致性哈希环的哈希计算。
+ * @brief MurmurHash3 哈希包装（基于 memcpy 与 size_t 块计数的安全实现）
  */
 class MurmurHash3 {
 public:
-    /**
-     * @brief 计算 32 位 MurmurHash3 哈希值
-     * @param key 输入数据指针
-     * @param len 数据长度
-     * @param seed 哈希种子值
-     * @return 32 位哈希值
-     */
     static uint32_t hash32(const void* key, size_t len, uint32_t seed = 0) {
-        const uint8_t* data = static_cast<const uint8_t*>(key);
-        const int nblocks = static_cast<int>(len / 4);
-
-        uint32_t h1 = seed;
-        const uint32_t c1 = 0xcc9e2d51;
-        const uint32_t c2 = 0x1b873593;
-
-        const uint32_t* blocks = reinterpret_cast<const uint32_t*>(data + nblocks * 4);
-
-        for (int i = -nblocks; i; i++) {
-            uint32_t k1 = blocks[i];
-
-            k1 *= c1;
-            k1 = rotl32(k1, 15);
-            k1 *= c2;
-
-            h1 ^= k1;
-            h1 = rotl32(h1, 13);
-            h1 = h1 * 5 + 0xe6546b64;
-        }
-
-        const uint8_t* tail = data + nblocks * 4;
-        uint32_t k1 = 0;
-
-        switch (len & 3) {
-            case 3: k1 ^= tail[2] << 16; [[fallthrough]];
-            case 2: k1 ^= tail[1] << 8;  [[fallthrough]];
-            case 1: k1 ^= tail[0];
-                    k1 *= c1;
-                    k1 = rotl32(k1, 15);
-                    k1 *= c2;
-                    h1 ^= k1;
-        }
-
-        h1 ^= static_cast<uint32_t>(len);
-        h1 = fmix32(h1);
-
-        return h1;
+        return MurmurHash3Util::hash32(key, len, seed);
     }
 
-    /**
-     * @brief 计算字符串的 32 位 MurmurHash3 哈希值
-     * @param key 输入字符串
-     * @param seed 哈希种子值
-     * @return 32 位哈希值
-     */
     static uint32_t hash32(const std::string& key, uint32_t seed = 0) {
-        return hash32(key.data(), key.size(), seed);
-    }
-
-private:
-    static uint32_t rotl32(uint32_t x, int8_t r) {
-        return (x << r) | (x >> (32 - r));
-    }
-
-    static uint32_t fmix32(uint32_t h) {
-        h ^= h >> 16;
-        h *= 0x85ebca6b;
-        h ^= h >> 13;
-        h *= 0xc2b2ae35;
-        h ^= h >> 16;
-        return h;
+        return MurmurHash3Util::hash32(key, seed);
     }
 };
 
 /**
  * @brief 节点状态结构体
- * @details 记录节点的健康状态、请求计数和失败计数，所有字段均为原子类型。
  */
 struct NodeStatus {
     std::atomic<uint64_t> requestCount{0}; ///< 请求计数
     std::atomic<uint64_t> failureCount{0}; ///< 失败计数
-    std::atomic<bool> healthy{true}; ///< 是否健康
+    std::atomic<bool> healthy{true};       ///< 是否健康
 
-    /**
-     * @brief 记录一次请求
-     * @return 无返回值
-     */
     void record_request() {
         const uint64_t previous = requestCount.fetch_add(1, std::memory_order_relaxed);
         if (previous == std::numeric_limits<uint64_t>::max()) {
@@ -124,10 +72,6 @@ struct NodeStatus {
         }
     }
 
-    /**
-     * @brief 记录一次失败并标记为不健康
-     * @return 无返回值
-     */
     void record_failure() {
         const uint64_t previous = failureCount.fetch_add(1, std::memory_order_relaxed);
         if (previous == std::numeric_limits<uint64_t>::max()) {
@@ -136,16 +80,8 @@ struct NodeStatus {
         healthy.store(false, std::memory_order_release);
     }
 
-    /**
-     * @brief 标记为健康
-     * @return 无返回值
-     */
     void mark_healthy() { healthy.store(true, std::memory_order_release); }
 
-    /**
-     * @brief 重置所有计数器
-     * @return 无返回值
-     */
     void reset() {
         requestCount.store(0, std::memory_order_relaxed);
         failureCount.store(0, std::memory_order_relaxed);
@@ -155,12 +91,11 @@ struct NodeStatus {
 
 /**
  * @brief 节点配置结构体
- * @details 定义一致性哈希节点的标识、端点和权重。
  */
 struct NodeConfig {
-    std::string id; ///< 节点标识
-    std::string endpoint; ///< 节点端点地址
-    int weight = 1; ///< 节点权重
+    std::string id;         ///< 节点标识
+    std::string endpoint;   ///< 节点端点地址
+    uint32_t weight = 1;    ///< 节点无符号权重
 
     bool operator==(const NodeConfig& other) const {
         return id == other.id;
@@ -169,7 +104,6 @@ struct NodeConfig {
 
 /**
  * @brief 物理节点结构体
- * @details 包含节点配置和运行时状态。
  */
 struct PhysicalNode {
     NodeConfig config; ///< 节点配置
@@ -178,37 +112,196 @@ struct PhysicalNode {
     explicit PhysicalNode(NodeConfig cfg) : config(std::move(cfg)) {}
 };
 
+namespace detail {
+
+inline void consistent_hash_cpu_pause() noexcept {
+#if defined(_MSC_VER)
+    YieldProcessor();
+#elif defined(__x86_64__) || defined(__i386__)
+    _mm_pause();
+#elif defined(__APPLE__) && defined(__aarch64__)
+    __asm__ __volatile__("isb" ::: "memory");
+#elif defined(__aarch64__) || defined(__arm__)
+    __asm__ __volatile__("yield" ::: "memory");
+#endif
+}
+
+struct ConsistentHashHazardSlot {
+    std::atomic<const void*> protected_ptr{nullptr};
+    std::atomic<bool> active{true};
+    ConsistentHashHazardSlot* next{nullptr};
+};
+
+inline std::atomic<ConsistentHashHazardSlot*>& consistent_hash_hazard_head() noexcept {
+    static std::atomic<ConsistentHashHazardSlot*> head{nullptr};
+    return head;
+}
+
+inline ConsistentHashHazardSlot* acquire_thread_hazard_slot() {
+    struct ThreadSlotHolder {
+        ConsistentHashHazardSlot* slot = nullptr;
+
+        ThreadSlotHolder() {
+            auto& head = consistent_hash_hazard_head();
+            for (ConsistentHashHazardSlot* cur = head.load(std::memory_order_acquire);
+                 cur != nullptr;
+                 cur = cur->next) {
+                bool expected = false;
+                if (cur->active.compare_exchange_strong(
+                        expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    slot = cur;
+                    return;
+                }
+            }
+
+            auto* created = new ConsistentHashHazardSlot{};
+            ConsistentHashHazardSlot* observed = head.load(std::memory_order_relaxed);
+            do {
+                created->next = observed;
+            } while (!head.compare_exchange_weak(
+                observed, created, std::memory_order_release, std::memory_order_relaxed));
+            slot = created;
+        }
+
+        ~ThreadSlotHolder() {
+            if (slot != nullptr) {
+                slot->protected_ptr.store(nullptr, std::memory_order_release);
+                slot->active.store(false, std::memory_order_release);
+            }
+        }
+    };
+
+    thread_local ThreadSlotHolder holder;
+    return holder.slot;
+}
+
+inline bool consistent_hash_expedited_fence() noexcept {
+#if defined(__linux__) && defined(SYS_membarrier)
+    static const bool supported =
+        (::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0);
+    if (!supported) {
+        return false;
+    }
+    return ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0;
+#else
+    return false;
+#endif
+}
+
+inline bool is_pointer_hazard_protected(const void* candidate) noexcept {
+    for (ConsistentHashHazardSlot* cur = consistent_hash_hazard_head().load(std::memory_order_acquire);
+         cur != nullptr;
+         cur = cur->next) {
+        if (!cur->active.load(std::memory_order_acquire)) {
+            continue;
+        }
+        if (cur->protected_ptr.load(std::memory_order_acquire) == candidate) {
+            return true;
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
 /**
  * @brief 一致性哈希环
- * @details 基于虚拟节点的一致性哈希实现。拓扑通过 copy-on-write 快照更新，
- *          读路径只原子加载快照，不使用会阻塞协程调度线程的互斥锁。
- *          节点健康状态和计数使用原子字段，可在已发布快照中独立更新。
  */
 class ConsistentHash {
+    struct RingEntry {
+        uint32_t hash = 0;
+        std::shared_ptr<PhysicalNode> node;
+
+        bool operator<(const RingEntry& other) const noexcept {
+            if (hash != other.hash) {
+                return hash < other.hash;
+            }
+            return node->config.id < other.node->config.id;
+        }
+    };
+
     struct RingSnapshot {
-        std::map<uint32_t, std::shared_ptr<PhysicalNode>> ring;
+        std::vector<RingEntry> ring;
         std::unordered_map<std::string, std::shared_ptr<PhysicalNode>> nodes;
+        RingSnapshot* next_retired = nullptr;
+    };
+
+    class SnapshotGuard {
+    public:
+        explicit SnapshotGuard(const std::atomic<const RingSnapshot*>& state)
+            : m_slot(detail::acquire_thread_hazard_slot()) {
+            for (;;) {
+                const RingSnapshot* snap = state.load(std::memory_order_acquire);
+                m_slot->protected_ptr.store(snap, std::memory_order_release);
+                std::atomic_signal_fence(std::memory_order_acq_rel);
+                if (state.load(std::memory_order_acquire) == snap) {
+                    m_snap = snap;
+                    break;
+                }
+            }
+        }
+
+        ~SnapshotGuard() {
+            m_slot->protected_ptr.store(nullptr, std::memory_order_release);
+        }
+
+        SnapshotGuard(const SnapshotGuard&) = delete;
+        SnapshotGuard& operator=(const SnapshotGuard&) = delete;
+
+        const RingSnapshot* operator->() const noexcept { return m_snap; }
+        const RingSnapshot& operator*() const noexcept { return *m_snap; }
+
+    private:
+        detail::ConsistentHashHazardSlot* m_slot;
+        const RingSnapshot* m_snap = nullptr;
+    };
+
+    class UpdateLockGuard {
+    public:
+        explicit UpdateLockGuard(std::atomic_flag& flag) noexcept : m_flag(flag) {
+            uint32_t spins = 0;
+            while (m_flag.test_and_set(std::memory_order_acquire)) {
+                detail::consistent_hash_cpu_pause();
+                if ((++spins & 0x3fU) == 0U) {
+                    std::this_thread::yield();
+                }
+            }
+        }
+
+        ~UpdateLockGuard() {
+            m_flag.clear(std::memory_order_release);
+        }
+
+        UpdateLockGuard(const UpdateLockGuard&) = delete;
+        UpdateLockGuard& operator=(const UpdateLockGuard&) = delete;
+
+    private:
+        std::atomic_flag& m_flag;
     };
 
 public:
-    /// 哈希函数类型
     using HashFunc = std::function<uint32_t(const std::string&)>;
 
-    /**
-     * @brief 构造一致性哈希环
-     * @param virtualNodes 每个物理节点对应的虚拟节点数量（默认 150）
-     * @param hash_func 自定义哈希函数，为空时使用 MurmurHash3
-     */
     explicit ConsistentHash(size_t virtualNodes = 150,
                             HashFunc hash_func = nullptr)
         : m_virtualNodes(virtualNodes)
         , m_hash_func(hash_func ? std::move(hash_func) :
                      [](const std::string& key) { return MurmurHash3::hash32(key); })
-        , m_state(std::make_shared<const RingSnapshot>())
+        , m_state(new RingSnapshot())
     {
     }
 
-    ~ConsistentHash() = default;
+    ~ConsistentHash() {
+        const RingSnapshot* active = m_state.exchange(nullptr, std::memory_order_acq_rel);
+        delete active;
+        RingSnapshot* cur = m_retired;
+        m_retired = nullptr;
+        while (cur != nullptr) {
+            RingSnapshot* next = cur->next_retired;
+            delete cur;
+            cur = next;
+        }
+    }
 
     ConsistentHash(const ConsistentHash&) = delete;
     ConsistentHash& operator=(const ConsistentHash&) = delete;
@@ -216,174 +309,167 @@ public:
     ConsistentHash& operator=(ConsistentHash&&) = delete;
 
     /**
-     * @brief 添加节点到哈希环
-     * @param config 节点配置
-     * @return 无返回值
+     * @brief 添加或替换节点到哈希环（重入同名节点时先清理旧虚拟节点）
      */
     void add_node(const NodeConfig& config) {
         auto node = std::make_shared<PhysicalNode>(config);
-        auto current = m_state.load(std::memory_order_acquire);
-        while (true) {
-            auto next = clone_snapshot(*current);
-            next->nodes[config.id] = node;
+        UpdateLockGuard guard(m_update_lock);
 
-            size_t vnodes = m_virtualNodes * config.weight;
-            for (size_t i = 0; i < vnodes; ++i) {
-                std::string virtualKey = config.id + "#" + std::to_string(i);
-                uint32_t hash = m_hash_func(virtualKey);
-                next->ring[hash] = node;
-            }
+        const RingSnapshot* current = m_state.load(std::memory_order_acquire);
+        auto next = clone_snapshot(*current);
 
-            std::shared_ptr<const RingSnapshot> published = std::move(next);
-            if (m_state.compare_exchange_weak(
-                    current,
-                    published,
-                    std::memory_order_release,
-                    std::memory_order_acquire)) {
-                break;
-            }
+        if (next->nodes.find(config.id) != next->nodes.end()) {
+            erase_node_entries(next->ring, config.id);
         }
+        next->nodes[config.id] = node;
+
+        const size_t vnodes = compute_vnode_count(config.weight);
+        next->ring.reserve(next->ring.size() + vnodes);
+        for (size_t i = 0; i < vnodes; ++i) {
+            std::string virtual_key = config.id + "#" + std::to_string(i);
+            const uint32_t hash = m_hash_func(virtual_key);
+            next->ring.push_back(RingEntry{hash, node});
+        }
+        std::sort(next->ring.begin(), next->ring.end());
+
+        publish_and_retire(next.release());
     }
 
     /**
-     * @brief 从哈希环移除节点
-     * @param nodeId 节点标识
-     * @return 无返回值
+     * @brief 从哈希环移除节点（仅删除属于该 nodeId 的虚拟节点，哈希碰撞安全）
      */
     void remove_node(const std::string& nodeId) {
-        auto current = m_state.load(std::memory_order_acquire);
-        while (true) {
-            auto it = current->nodes.find(nodeId);
-            if (it == current->nodes.end()) {
-                return;
-            }
+        UpdateLockGuard guard(m_update_lock);
 
-            auto next = clone_snapshot(*current);
-            const auto& config = it->second->config;
-            size_t vnodes = m_virtualNodes * config.weight;
-
-            for (size_t i = 0; i < vnodes; ++i) {
-                std::string virtualKey = nodeId + "#" + std::to_string(i);
-                uint32_t hash = m_hash_func(virtualKey);
-                const size_t erased = next->ring.erase(hash);
-                if (erased == 0) {
-                    continue;
-                }
-            }
-
-            const size_t erased_node = next->nodes.erase(nodeId);
-            if (erased_node == 0) {
-                return;
-            }
-            std::shared_ptr<const RingSnapshot> published = std::move(next);
-            if (m_state.compare_exchange_weak(
-                    current,
-                    published,
-                    std::memory_order_release,
-                    std::memory_order_acquire)) {
-                break;
-            }
+        const RingSnapshot* current = m_state.load(std::memory_order_acquire);
+        if (current->nodes.find(nodeId) == current->nodes.end()) {
+            return;
         }
+
+        auto next = clone_snapshot(*current);
+        erase_node_entries(next->ring, nodeId);
+        next->nodes.erase(nodeId);
+
+        publish_and_retire(next.release());
     }
 
     /**
      * @brief 根据 key 获取对应的节点
-     * @param key 查找键
-     * @return 节点配置，环为空时返回 std::nullopt
      */
     std::optional<NodeConfig> get_node(const std::string& key) const {
-        const auto state = m_state.load(std::memory_order_acquire);
-
+        SnapshotGuard state(m_state);
         if (state->ring.empty()) {
             return std::nullopt;
         }
 
-        uint32_t hash = m_hash_func(key);
-        auto it = state->ring.lower_bound(hash);
-
-        if (it == state->ring.end()) {
-            it = state->ring.begin();
-        }
-
-        it->second->status.record_request();
-        return it->second->config;
+        const uint32_t hash = m_hash_func(key);
+        const size_t start = lower_bound_index(state->ring, hash);
+        const auto& chosen = state->ring[start].node;
+        chosen->status.record_request();
+        return chosen->config;
     }
 
     /**
-     * @brief 获取健康的节点（跳过不健康节点）
-     * @param key 查找键
-     * @param maxRetries 最大重试次数（默认 3）
-     * @return 健康的节点配置，未找到时返回 std::nullopt
+     * @brief 获取健康的节点（按不同物理节点计数跳过不健康节点）
      */
     std::optional<NodeConfig> get_healthy_node(const std::string& key, size_t maxRetries = 3) const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        if (maxRetries == 0) {
+            return std::nullopt;
+        }
 
+        SnapshotGuard state(m_state);
         if (state->ring.empty()) {
             return std::nullopt;
         }
 
-        uint32_t hash = m_hash_func(key);
-        auto it = state->ring.lower_bound(hash);
+        const size_t ring_size = state->ring.size();
+        const size_t total_physical = state->nodes.size();
+        const size_t max_distinct_probes = std::min(maxRetries, total_physical);
 
-        for (size_t retry = 0; retry < maxRetries; ++retry) {
-            if (it == state->ring.end()) {
-                it = state->ring.begin();
+        const uint32_t hash = m_hash_func(key);
+        size_t idx = lower_bound_index(state->ring, hash);
+
+        std::array<const PhysicalNode*, 8> inline_unhealthy{};
+        std::vector<const PhysicalNode*> extra_unhealthy;
+        size_t distinct_unhealthy = 0;
+
+        for (size_t step = 0; step < ring_size; ++step) {
+            const PhysicalNode* candidate = state->ring[idx].node.get();
+            idx = (idx + 1 == ring_size) ? 0 : (idx + 1);
+
+            if (candidate->status.healthy.load(std::memory_order_acquire)) {
+                state->ring[(idx == 0 ? ring_size : idx) - 1].node->status.record_request();
+                return candidate->config;
             }
 
-            if (it->second->status.healthy.load(std::memory_order_acquire)) {
-                it->second->status.record_request();
-                return it->second->config;
+            bool already_seen = false;
+            const size_t inline_count = std::min(distinct_unhealthy, inline_unhealthy.size());
+            for (size_t i = 0; i < inline_count; ++i) {
+                if (inline_unhealthy[i] == candidate) {
+                    already_seen = true;
+                    break;
+                }
+            }
+            if (!already_seen && distinct_unhealthy > inline_unhealthy.size()) {
+                for (const PhysicalNode* seen : extra_unhealthy) {
+                    if (seen == candidate) {
+                        already_seen = true;
+                        break;
+                    }
+                }
             }
 
-            ++it;
+            if (!already_seen) {
+                if (distinct_unhealthy < inline_unhealthy.size()) {
+                    inline_unhealthy[distinct_unhealthy] = candidate;
+                } else {
+                    extra_unhealthy.push_back(candidate);
+                }
+                ++distinct_unhealthy;
+                if (distinct_unhealthy >= max_distinct_probes) {
+                    break;
+                }
+            }
         }
 
         return std::nullopt;
     }
 
     /**
-     * @brief 获取多个不同的节点（用于多副本）
-     * @param key 查找键
-     * @param count 需要的节点数量
-     * @return 节点配置列表
+     * @brief 获取多个不同的物理节点（用于多副本）
      */
     std::vector<NodeConfig> get_nodes(const std::string& key, size_t count) const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
 
         std::vector<NodeConfig> result;
         if (state->ring.empty() || count == 0) {
             return result;
         }
 
-        uint32_t hash = m_hash_func(key);
-        auto it = state->ring.lower_bound(hash);
+        const size_t target = std::min(count, state->nodes.size());
+        result.reserve(target);
 
-        std::set<std::string> seen;
-        size_t iterations = 0;
-        size_t maxIterations = state->ring.size();
+        const size_t ring_size = state->ring.size();
+        size_t idx = lower_bound_index(state->ring, m_hash_func(key));
 
-        while (result.size() < count && iterations < maxIterations) {
-            if (it == state->ring.end()) {
-                it = state->ring.begin();
+        std::vector<const PhysicalNode*> seen;
+        seen.reserve(target);
+
+        for (size_t step = 0; step < ring_size && result.size() < target; ++step) {
+            const PhysicalNode* candidate = state->ring[idx].node.get();
+            idx = (idx + 1 == ring_size) ? 0 : (idx + 1);
+
+            if (std::find(seen.begin(), seen.end(), candidate) == seen.end()) {
+                seen.push_back(candidate);
+                result.push_back(candidate->config);
             }
-
-            const auto& nodeId = it->second->config.id;
-            if (seen.find(nodeId) == seen.end()) {
-                auto [seenIt, inserted] = seen.insert(nodeId);
-                if (inserted && seenIt != seen.end()) {
-                    result.push_back(it->second->config);
-                }
-            }
-
-            ++it;
-            ++iterations;
         }
 
         return result;
     }
 
     void mark_unhealthy(const std::string& nodeId) {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.record_failure();
@@ -391,7 +477,7 @@ public:
     }
 
     void mark_healthy(const std::string& nodeId) {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.mark_healthy();
@@ -399,7 +485,7 @@ public:
     }
 
     std::vector<NodeConfig> get_all_nodes() const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         std::vector<NodeConfig> result;
         result.reserve(state->nodes.size());
         for (const auto& entry : state->nodes) {
@@ -409,35 +495,105 @@ public:
     }
 
     size_t node_count() const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         return state->nodes.size();
     }
 
     size_t virtual_node_count() const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         return state->ring.size();
     }
 
     bool empty() const {
-        const auto state = m_state.load(std::memory_order_acquire);
+        SnapshotGuard state(m_state);
         return state->nodes.empty();
     }
 
     void clear() {
-        m_state.store(std::make_shared<const RingSnapshot>(), std::memory_order_release);
+        UpdateLockGuard guard(m_update_lock);
+        publish_and_retire(new RingSnapshot());
     }
 
 private:
-    std::shared_ptr<RingSnapshot> clone_snapshot(const RingSnapshot& source) {
-        auto next = std::make_shared<RingSnapshot>();
+    static_assert(std::atomic<const RingSnapshot*>::is_always_lock_free,
+                  "ConsistentHash requires lock-free pointer atomics");
+
+    size_t compute_vnode_count(uint32_t weight) const noexcept {
+        if (weight == 0 || m_virtualNodes == 0) {
+            return 0;
+        }
+        const size_t w = static_cast<size_t>(weight);
+        if (m_virtualNodes > std::numeric_limits<size_t>::max() / w) {
+            return std::numeric_limits<size_t>::max();
+        }
+        return m_virtualNodes * w;
+    }
+
+    static size_t lower_bound_index(const std::vector<RingEntry>& ring, uint32_t hash) noexcept {
+        auto it = std::lower_bound(
+            ring.begin(),
+            ring.end(),
+            hash,
+            [](const RingEntry& entry, uint32_t target) noexcept {
+                return entry.hash < target;
+            });
+        return it == ring.end() ? 0 : static_cast<size_t>(it - ring.begin());
+    }
+
+    static void erase_node_entries(std::vector<RingEntry>& ring, const std::string& node_id) {
+        ring.erase(
+            std::remove_if(ring.begin(), ring.end(),
+                           [&node_id](const RingEntry& entry) {
+                               return entry.node->config.id == node_id;
+                           }),
+            ring.end());
+    }
+
+    static std::unique_ptr<RingSnapshot> clone_snapshot(const RingSnapshot& source) {
+        auto next = std::make_unique<RingSnapshot>();
         next->ring = source.ring;
         next->nodes = source.nodes;
         return next;
     }
 
+    void publish_and_retire(RingSnapshot* next) noexcept {
+        auto* old = const_cast<RingSnapshot*>(m_state.load(std::memory_order_acquire));
+        m_state.store(next, std::memory_order_release);
+        if (old != nullptr) {
+            old->next_retired = m_retired;
+            m_retired = old;
+        }
+        reclaim_retired();
+    }
+
+    void reclaim_retired() noexcept {
+        if (m_retired == nullptr) {
+            return;
+        }
+        if (!detail::consistent_hash_expedited_fence()) {
+            return;
+        }
+
+        RingSnapshot* remaining = nullptr;
+        RingSnapshot* cur = m_retired;
+        while (cur != nullptr) {
+            RingSnapshot* next = cur->next_retired;
+            if (detail::is_pointer_hazard_protected(cur)) {
+                cur->next_retired = remaining;
+                remaining = cur;
+            } else {
+                delete cur;
+            }
+            cur = next;
+        }
+        m_retired = remaining;
+    }
+
     size_t m_virtualNodes;
     HashFunc m_hash_func;
-    std::atomic<std::shared_ptr<const RingSnapshot>> m_state;
+    std::atomic<const RingSnapshot*> m_state;
+    std::atomic_flag m_update_lock = ATOMIC_FLAG_INIT;
+    RingSnapshot* m_retired = nullptr;
 };
 
 } // namespace galay::utils

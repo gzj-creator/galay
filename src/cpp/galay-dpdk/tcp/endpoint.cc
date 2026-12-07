@@ -6,17 +6,35 @@
 #include <algorithm>
 #include <cstring>
 #include <rte_ethdev.h>
+#include <rte_lcore.h>
 
 namespace galay::dpdk::tcp::detail {
 
 namespace {
+
+constexpr uint16_t kMinTsoMss = 536;
 
 void retain_dpdk_mbuf(void* raw) noexcept {
     rte_pktmbuf_refcnt_update(static_cast<rte_mbuf*>(raw), 1);
 }
 
 void release_dpdk_mbuf(void* raw) noexcept {
-    rte_pktmbuf_free(static_cast<rte_mbuf*>(raw));
+    auto* mbuf = static_cast<rte_mbuf*>(raw);
+    if (!mbuf) {
+        return;
+    }
+    if (rte_lcore_id() == LCORE_ID_ANY && mbuf->nb_segs == 1) {
+        if (rte_mbuf_refcnt_read(mbuf) > 1) {
+            if (rte_mbuf_refcnt_update(mbuf, -1) != 0) {
+                return;
+            }
+            rte_mbuf_refcnt_set(mbuf, 1);
+        }
+        if (dpdk::detail::return_mbuf_async(mbuf, mbuf->port, mbuf->hash.txadapter.txq)) {
+            return;
+        }
+    }
+    rte_pktmbuf_free(mbuf);
 }
 
 } // namespace
@@ -26,8 +44,11 @@ galay::tcp::TcpPayload retain_input(Mbuf& packet, std::span<const std::byte> pay
         return {};
     }
     const uint32_t truesize = packet.buffer_length();
+    const uint16_t queue_id = packet.queue();
+    rte_mbuf* raw = packet.release();
+    raw->hash.txadapter.txq = queue_id;
     return galay::tcp::TcpPayload::adopt(
-        payload, packet.release(), &retain_dpdk_mbuf, &release_dpdk_mbuf, truesize);
+        payload, raw, &retain_dpdk_mbuf, &release_dpdk_mbuf, truesize);
 }
 
 std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::ArpResolver& arp,
@@ -42,7 +63,7 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
 
     const bool offload_ip = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_IPV4_CKSUM) != 0;
     const bool offload_tcp = (context.tx_offloads() & RTE_ETH_TX_OFFLOAD_TCP_CKSUM) != 0;
-    const bool use_tso = segment.gso_mss > 0 && context.has_tso();
+    const bool use_tso = segment.gso_mss >= kMinTsoMss && context.has_tso();
     // 1. 优先命中连接槽位的 MAC 缓存；存在 ARP 待发队列或缓存未命中时走解析器以严格保持 FIFO 顺序。
     net::MacAddress dst_mac{};
     bool mac_resolved = false;
@@ -118,23 +139,28 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
         }
     }
 
-    // 4. 大段（TSO 超大段）通过头池 + 数据池批量分配多段链封装；常规段走单连续 mbuf 快速路径。
-    if (use_tso && context.has_multi_seg_tx()) {
+    // 4. 大段（TSO 超大段或超出单 mbuf 可用空间的非 TSO 巨型帧）通过头池 + 数据池批量分配多段链封装；常规段走单连续 mbuf 快速路径。
+    const uint16_t data_room = context.data_room_size();
+    const size_t usable_single_mbuf_room =
+        data_room > RTE_PKTMBUF_HEADROOM ? static_cast<size_t>(data_room - RTE_PKTMBUF_HEADROOM) : 0;
+    if ((use_tso || total_length > usable_single_mbuf_room) && context.has_multi_seg_tx()) {
         auto head = context.allocate_chain(headers_length, segment.payload.bytes());
         if (!head) {
             return std::unexpected(head.error());
         }
         auto hdr_span = head->data();
         const uint16_t ip_total = static_cast<uint16_t>(l3_length + l4_length + payload_length);
-        if (!galay::tcp::encode_segment_header(hdr_span.subspan(l2_length + l3_length), segment,
-                                              galay::tcp::TcpChecksumMode::kHardwareTso) ||
-            !net::write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, true) ||
+        const auto cksum_mode = use_tso ? galay::tcp::TcpChecksumMode::kHardwareTso
+                              : (offload_tcp ? galay::tcp::TcpChecksumMode::kHardwareChecksum
+                                             : galay::tcp::TcpChecksumMode::kSoftware);
+        if (!galay::tcp::encode_segment_header(hdr_span.subspan(l2_length + l3_length), segment, cksum_mode) ||
+            !net::write_ipv4_header(hdr_span.subspan(l2_length), ip_total, ip, offload_ip || use_tso) ||
             !net::write_ethernet(hdr_span, dst_mac, mac, net::kEtherTypeIpv4)) {
             return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
         }
         head->set_tx_offload(offload_flags, static_cast<uint16_t>(l2_length),
                              static_cast<uint16_t>(l3_length), static_cast<uint16_t>(l4_length),
-                             segment.gso_mss);
+                             use_tso ? segment.gso_mss : 0);
         return mac_resolved ? context.send(std::move(*head))
                             : arp.transmit(context, segment.flow.remote_address, std::move(*head));
     }
@@ -144,8 +170,16 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
         return std::unexpected(packet.error());
     }
     auto frame = packet->data();
-    if (!galay::tcp::encode_segment(frame.subspan(l2_length + l3_length), segment, offload_tcp || use_tso) ||
-        !net::write_ipv4(frame.subspan(l2_length), ip, offload_ip || use_tso) ||
+    const uint16_t ip_total = static_cast<uint16_t>(l3_length + l4_length + payload_length);
+    const auto cksum_mode = use_tso ? galay::tcp::TcpChecksumMode::kHardwareTso
+                          : (offload_tcp ? galay::tcp::TcpChecksumMode::kHardwareChecksum
+                                         : galay::tcp::TcpChecksumMode::kSoftware);
+    const auto payload_bytes = segment.payload.bytes();
+    if (!payload_bytes.empty()) {
+        std::memcpy(frame.data() + headers_length, payload_bytes.data(), payload_bytes.size());
+    }
+    if (!galay::tcp::encode_segment_header(frame.subspan(l2_length + l3_length, l4_length), segment, cksum_mode) ||
+        !net::write_ipv4_header(frame.subspan(l2_length, l3_length), ip_total, ip, offload_ip || use_tso) ||
         !net::write_ethernet(frame, dst_mac, mac, net::kEtherTypeIpv4)) {
         return std::unexpected(DpdkError{DpdkErrorCode::kPacketEncodeFailed, EINVAL});
     }

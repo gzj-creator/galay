@@ -303,6 +303,7 @@ public:
         auto completion = std::make_shared<TaskCompletionState<Result>>();
         auto submitted = m_blockingExecutor.submit([runtime = this, completion, function = Fn(std::forward<F>(func))]() mutable {
             detail::CurrentRuntimeScope runtime_scope(runtime);
+#if defined(__cpp_exceptions)
             try {
                 if constexpr (std::is_void_v<Result>) {
                     std::invoke(function);
@@ -313,6 +314,14 @@ public:
             } catch (...) {
                 completion->set_error(detail::TaskResultError(detail::TaskResultErrorCode::kTaskException));
             }
+#else
+            if constexpr (std::is_void_v<Result>) {
+                std::invoke(function);
+                completion->set_value();
+            } else {
+                completion->set_value(std::invoke(function));
+            }
+#endif
         });
         if (!submitted.has_value()) {
             return std::unexpected(RuntimeError(RuntimeErrorCode::kBlockingSubmitFailed));
@@ -327,10 +336,17 @@ public:
      */
     RuntimeHandle handle() noexcept;
     /**
-     * @brief Runtime 当前是否已启动
+     * @brief 获取内部阻塞任务执行器引用
+     * @return BlockingExecutor& 引用
+     */
+    BlockingExecutor& blocking_executor() noexcept { return m_blockingExecutor; }
+    /**
+     * @brief Runtime 当前是否已启动完成
      * @return 满足所检查条件时返回 true，否则返回 false
      */
-    bool is_running() const { return m_running.load(std::memory_order_acquire); }
+    bool is_running() const noexcept {
+        return m_lifecycle_state.load(std::memory_order_acquire) == LifecycleState::kRunning;
+    }
     /**
      * @brief 返回当前受管 IO scheduler 数量
      * @return 对应的大小或数量
@@ -420,9 +436,19 @@ private:
     std::atomic<uint32_t> m_io_index{0};  ///< IO scheduler 轮询游标
     std::atomic<uint32_t> m_parallel_index{0};  ///< parallel scheduler 轮询游标
 
+    enum class LifecycleState : uint8_t {
+        kStopped = 0,
+        kStarting = 1,
+        kRunning = 2,
+        kStopping = 3,
+    };
+
+    void stop_started_components() noexcept;
+
     BlockingExecutor m_blockingExecutor;  ///< 阻塞任务线程池
     RuntimeConfig m_config;  ///< Runtime 启动和绑核配置
-    std::atomic<bool> m_running{false};  ///< Runtime 是否已经启动
+    std::atomic<LifecycleState> m_lifecycle_state{LifecycleState::kStopped};  ///< Runtime 生命周期状态
+    std::atomic<std::thread::id> m_transition_thread{};  ///< 当前执行 start/stop 状态转换的线程
     bool m_timer_scheduler_acquired = false;  ///< 是否持有 TimerScheduler 使用权；只在 start/stop 中访问
 };
 

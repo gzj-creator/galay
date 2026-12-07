@@ -43,9 +43,13 @@ struct MysqlConfig
     std::string ssl_key_path;           ///< 客户端私钥路径（可选 mTLS）
     std::string ssl_server_name;        ///< TLS SNI / 证书主机名校验目标
     uint32_t connect_timeout_ms = 5000; ///< 连接超时（毫秒）
+    uint32_t read_timeout_ms = 30000;   ///< 同步/默认读超时（毫秒，0 表示禁用）
+    uint32_t write_timeout_ms = 30000;  ///< 同步/默认写超时（毫秒，0 表示禁用）
+    size_t max_packet_size = 64ULL * 1024ULL * 1024ULL; ///< 最大逻辑消息包字节数（默认 64 MiB）
     uint16_t port = 3306;               ///< 服务器端口
     MysqlSslMode ssl_mode = MysqlSslMode::kDisable; ///< TLS 升级策略
     bool tcp_no_delay = true;           ///< 是否为连接 socket 启用 TCP_NODELAY
+    bool multi_statements = false;      ///< 是否启用 CLIENT_MULTI_STATEMENTS（默认关闭以防注入）
 
     /**
      * @brief 创建默认配置
@@ -84,6 +88,7 @@ struct AsyncMysqlConfig
     std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1);
     std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1);
     size_t buffer_size = 16384;
+    size_t max_packet_size = 64ULL * 1024ULL * 1024ULL; ///< 异步帧重组上限（默认 64 MiB）
     size_t result_row_reserve_hint = 0;
     bool tcp_no_delay = true; ///< 快捷 connect(host, ...) 使用的默认 TCP_NODELAY 策略
 

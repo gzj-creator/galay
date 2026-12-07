@@ -12,8 +12,18 @@
 
 #pragma once
 
+// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
+// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
+#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
+#undef _FORTIFY_SOURCE
+#define _FORTIFY_SOURCE 0
+#endif
+
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
+#endif
+#if __has_include("../../galay-kernel/async/async_mutex.h")
+#include "../../galay-kernel/async/async_mutex.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_tcp.h")
 #include "../../galay-kernel/async/async_tcp.h"
@@ -72,6 +82,9 @@
 #if __has_include("../../galay-kernel/core/backend_reactor.h")
 #include "../../galay-kernel/core/backend_reactor.h"
 #endif
+#if __has_include("../../galay-kernel/core/blocking_executor.h")
+#include "../../galay-kernel/core/blocking_executor.h"
+#endif
 #if __has_include("../../galay-kernel/core/epoll_reactor.h")
 #include "../../galay-kernel/core/epoll_reactor.h"
 #endif
@@ -113,6 +126,9 @@
 #endif
 #if __has_include("../../galay-kernel/core/ready_entry.h")
 #include "../../galay-kernel/core/ready_entry.h"
+#endif
+#if __has_include("../../galay-kernel/core/runtime.h")
+#include "../../galay-kernel/core/runtime.h"
 #endif
 #if __has_include("../../galay-kernel/core/sched_loop.hpp")
 #include "../../galay-kernel/core/sched_loop.hpp"
@@ -267,6 +283,9 @@
 #if __has_include(<initializer_list>)
 #include <initializer_list>
 #endif
+#if __has_include(<iterator>)
+#include <iterator>
+#endif
 // <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
 #if __has_include(<libaio.h>)
 #include <libaio.h>
@@ -367,6 +386,9 @@
 #endif
 #if __has_include(<unordered_map>)
 #include <unordered_map>
+#endif
+#if __has_include(<unordered_set>)
+#include <unordered_set>
 #endif
 #if __has_include(<utility>)
 #include <utility>

@@ -41,6 +41,7 @@ public:
 
 private:
     std::vector<TimerNode*> m_slots;
+    size_t m_mask = 0;
     uint32_t m_precision;
     uint64_t m_cursor;
 };

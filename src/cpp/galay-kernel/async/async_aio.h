@@ -22,6 +22,7 @@
 #include "../common/error.h"
 #include <cerrno>
 #include <expected>
+#include <memory>
 #include <string>
 #include <vector>
 #include <fcntl.h>
@@ -29,6 +30,43 @@
 
 namespace galay::async
 {
+
+struct AioBatchState {
+    galay::kernel::IOController* m_controller = nullptr;
+    galay::kernel::Scheduler* m_scheduler = nullptr;
+    io_context_t m_aio_ctx = nullptr;
+    int m_event_fd = -1;
+    std::vector<struct iocb> m_pending_cbs;
+    std::vector<struct iocb*> m_pending_ptrs;
+    size_t m_pending_count = 0;
+    size_t m_completed_count = 0;
+    galay::kernel::Waker m_waker;
+    std::vector<ssize_t> m_results;
+    std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;
+    bool m_registered = false;
+
+    void unregister_if_needed() noexcept {
+        if (!m_registered || m_controller == nullptr) {
+            m_registered = false;
+            m_waker.reset();
+            return;
+        }
+        m_registered = false;
+        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
+            if (m_scheduler != nullptr &&
+                m_scheduler->type() == galay::kernel::kIOScheduler &&
+                galay::kernel::detail::current_scheduler() == m_scheduler) {
+                auto* io_scheduler =
+                    static_cast<galay::kernel::IOSchedulerBackend*>(m_scheduler);
+                if (io_scheduler->remove(m_controller, galay::kernel::IOController::READ) < 0) {
+                    // 后端已记录移除错误；继续清理 awaitable 指针防悬垂。
+                }
+            }
+            m_controller->remove_awaitable(::IOEventType::AIO);
+        }
+        m_waker.reset();
+    }
+};
 /**
  * @brief AIO 文件打开模式
  * @details 基于 `O_DIRECT` 打开文件，要求调用方使用对齐缓冲区。
@@ -65,8 +103,9 @@ struct AioCommitAwaitable {
                        io_context_t aio_ctx, int event_fd,
                        std::vector<struct iocb>&& pending_cbs);
 
-    AioCommitAwaitable(AioCommitAwaitable&&) noexcept = default;
-    AioCommitAwaitable& operator=(AioCommitAwaitable&&) noexcept = default;
+    AioCommitAwaitable(AioCommitAwaitable&& other) noexcept;
+    AioCommitAwaitable& operator=(AioCommitAwaitable&& other) noexcept;
+    ~AioCommitAwaitable() noexcept;
 
 private:
     AioCommitAwaitable(const AioCommitAwaitable&) = delete;
@@ -77,7 +116,7 @@ public:
      * @brief 检查是否可以避免挂起
      * @return 如果没有待提交的操作则返回 true
      */
-    bool await_ready() { return m_pending_count == 0; }
+    bool await_ready() { return !m_state || m_state->m_pending_count == 0; }
 
     /**
      * @brief 提交所有待处理的 AIO 操作，并可选择挂起协程
@@ -98,15 +137,13 @@ public:
      */
     std::expected<std::vector<ssize_t>, galay::kernel::IOError> await_resume();
 
-    galay::kernel::IOController* m_controller;  ///< 关联的 IO 控制器
-    io_context_t m_aio_ctx;  ///< libaio 上下文
-    int m_event_fd;  ///< 完成通知用 eventfd
-    std::vector<struct iocb> m_pending_cbs;  ///< 本次提交独占拥有的 iocb 数组，避免 AsyncAio 扩容导致内核指针悬垂
-    std::vector<struct iocb*> m_pending_ptrs;  ///< 指向 m_pending_cbs 的提交指针集合
-    size_t m_pending_count;  ///< 本次需要提交的操作数
+    std::shared_ptr<AioBatchState> m_state;  ///< 引用计数批次状态，保证挂起协程提前销毁不产生悬垂指针
+    galay::kernel::IOController* m_controller = nullptr;  ///< 关联的 IO 控制器
+    io_context_t m_aio_ctx = nullptr;  ///< libaio 上下文
+    int m_event_fd = -1;  ///< 完成通知用 eventfd
+    size_t m_pending_count = 0;  ///< 本次需要提交的操作数
     galay::kernel::Waker m_waker;  ///< 完成后恢复提交协程的唤醒器
-    std::vector<ssize_t> m_results;  ///< 每个 iocb 对应的原始返回值
-    std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;  ///< 聚合后的提交结果
+    std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;  ///< 同步短路结果
 };
 
 /**
@@ -296,7 +333,7 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
 {
     m_waker = galay::kernel::Waker(handle);
 
-    if (m_pending_count == 0) {
+    if (!m_state || m_pending_count == 0) {
         m_result = std::vector<ssize_t>{};
         return false;
     }
@@ -314,18 +351,23 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
     }
 
     auto* io_scheduler = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
+    auto batch_state = m_state;
+    batch_state->m_controller = m_controller;
+    batch_state->m_scheduler = scheduler;
+    batch_state->m_waker = m_waker;
+    batch_state->m_completed_count = 0;
 
     m_controller->m_handle.fd = m_event_fd;
-    if (!m_controller->fill_awaitable(FILEREAD, this)) {
+    if (!m_controller->fill_awaitable(::IOEventType::AIO, batch_state.get())) {
+        batch_state->m_waker.reset();
         m_result = std::unexpected(
             galay::kernel::IOError(galay::kernel::kParamInvalid, EINVAL));
         return false;
     }
+    batch_state->m_registered = true;
     const int add_ret = io_scheduler->add_file_read(m_controller);
     if (add_ret < 0) {
-        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
-            m_controller->remove_awaitable(FILEREAD);
-        }
+        batch_state->unregister_if_needed();
         const uint32_t sys_code = (add_ret != -1)
             ? static_cast<uint32_t>(-add_ret)
             : static_cast<uint32_t>(errno);
@@ -336,13 +378,16 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
 
     const auto rollback_registration = [&]() -> int {
         const int remove_ret = io_scheduler->remove(m_controller, galay::kernel::IOController::READ);
-        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
-            m_controller->remove_awaitable(FILEREAD);
+        batch_state->m_registered = false;
+        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == batch_state.get()) {
+            m_controller->remove_awaitable(::IOEventType::AIO);
         }
+        batch_state->m_waker.reset();
         return remove_ret;
     };
 
-    const int ret = io_submit(m_aio_ctx, static_cast<long>(m_pending_count), m_pending_ptrs.data());
+    const int ret = io_submit(
+        m_aio_ctx, static_cast<long>(batch_state->m_pending_count), batch_state->m_pending_ptrs.data());
     if (ret < 0) {
         const int remove_ret = rollback_registration();
         const uint32_t submit_sys_code = static_cast<uint32_t>(-ret);
@@ -356,6 +401,7 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
     if (ret == 0) {
         const int remove_ret = rollback_registration();
         m_pending_count = 0;
+        batch_state->m_pending_count = 0;
         if (remove_ret < 0) {
             const uint32_t sys_code = (remove_ret != -1)
                 ? static_cast<uint32_t>(-remove_ret)
@@ -367,9 +413,11 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
         m_result = std::vector<ssize_t>{};
         return false;
     }
-    if (static_cast<size_t>(ret) < m_pending_count) {
+    if (static_cast<size_t>(ret) < batch_state->m_pending_count) {
+        batch_state->m_pending_count = static_cast<size_t>(ret);
         m_pending_count = static_cast<size_t>(ret);
     }
+    batch_state->m_results.assign(batch_state->m_pending_count, 0);
     return true;
 }
 

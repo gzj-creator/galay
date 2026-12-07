@@ -33,7 +33,8 @@ std::string request(int id, std::string_view method, std::string_view fields = "
     message.id = id;
     message.method = std::string(method);
     message.params = std::move(params.value());
-    return message.encode();
+    auto encoded = message.encode();
+    return encoded ? std::move(*encoded) : std::string{};
 }
 
 } // namespace

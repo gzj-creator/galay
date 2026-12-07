@@ -27,6 +27,24 @@ using HttpSerializedRequestTimeoutAwaitable =
     decltype(std::declval<HttpSerializedRequestAwaitable>().timeout(
         std::declval<std::chrono::milliseconds>()));
 
+struct EtcdWatchDrainState
+{
+    std::atomic<size_t> remaining{0};
+    std::atomic_flag error_lock = ATOMIC_FLAG_INIT;
+    std::optional<EtcdError> close_error;
+    galay::kernel::AsyncWaiter<void> waiter;
+};
+
+struct AsyncConnectWaitState
+{
+    galay::kernel::AsyncWaiter<EtcdBoolResult> waiter;
+};
+
+struct AsyncPostAuthWaitState
+{
+    galay::kernel::AsyncWaiter<std::expected<std::string, EtcdError>> waiter;
+};
+
 /**
  * @brief IO Awaitable 基类模板
  * @tparam AwaitableType 底层 IO Awaitable 类型
@@ -74,7 +92,7 @@ private:
 
 /**
  * @brief 连接操作 Awaitable
- * @note 操作通过绑定客户端的 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdBoolResult 返回。
+ * @note 支持快路径 StateMachine 建连，以及异步 DNS / 动态鉴权慢路径协程推进。
  */
 class ConnectAwaitable
 {
@@ -92,7 +110,17 @@ public:
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        return m_inner.await_suspend(handle);
+        if (m_use_async_flow) {
+            if (!m_client->start_async_connect_task(m_async_state)) {
+                return false;
+            }
+            m_async_waiter.emplace(m_async_state->waiter.wait());
+            if (m_async_waiter->await_ready()) {
+                return false;
+            }
+            return m_async_waiter->await_suspend(handle);
+        }
+        return m_inner->await_suspend(handle);
     }
     Result await_resume();
 
@@ -128,15 +156,20 @@ private:
     };
 
     using InnerAwaitable = galay::kernel::StateMachineAwaitable<Machine>;
+    using AsyncWaitAwaitable = galay::kernel::AsyncWaiterAwaitable<EtcdBoolResult>;
 
     static InnerAwaitable build_inner(AsyncEtcdClient& client);
 
-    InnerAwaitable m_inner;
+    AsyncEtcdClient* m_client = nullptr;
+    std::optional<InnerAwaitable> m_inner;
+    std::shared_ptr<AsyncConnectWaitState> m_async_state;
+    std::optional<AsyncWaitAwaitable> m_async_waiter;
+    bool m_use_async_flow = false;
 };
 
 /**
  * @brief 关闭连接 Awaitable
- * @note 操作通过绑定客户端的 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdBoolResult 返回。
+ * @note 构造阶段不修改 socket 或 watch 状态；关闭与跨调度器排空统一在 await_suspend 中确定性发起。
  */
 class CloseAwaitable : private IoAwaitableBase<CloseIoAwaitable>
 {
@@ -149,33 +182,75 @@ public:
     CloseAwaitable& operator=(CloseAwaitable&&) noexcept = default;
 
     bool await_ready() const noexcept;
+
     template <typename Promise>
-    decltype(auto) await_suspend(std::coroutine_handle<Promise> handle)
+    bool await_suspend(std::coroutine_handle<Promise> handle)
     {
-        if (m_drain_await.has_value()) {
+        if (m_already_closed) {
+            return false;
+        }
+        m_initiated = true;
+        m_client->reset_last_operation();
+        m_client->disable_watch_callbacks();
+
+        galay::kernel::Scheduler* belong = handle.promise().task_ref_view().belong_scheduler();
+        const bool on_owner_scheduler =
+            m_client->m_scheduler != nullptr &&
+            belong == m_client->m_scheduler &&
+            galay::kernel::detail::current_scheduler() == m_client->m_scheduler;
+
+        if (on_owner_scheduler && !m_client->has_active_watch_workers()) {
+            m_client->m_http_session.reset();
+            m_client->m_connected = false;
+            if (m_client->m_socket != nullptr) {
+                auto sock = std::move(m_client->m_socket);
+                start_io(sock->close());
+                return IoAwaitableBase::await_suspend(handle);
+            }
+            return false;
+        }
+
+        m_drain_state = m_client->begin_close_and_watch_drain();
+        if (m_drain_state != nullptr) {
+            m_drain_await.emplace(m_drain_state->waiter.wait());
+            if (m_drain_await->await_ready()) {
+                return false;
+            }
             return m_drain_await->await_suspend(handle);
         }
-        return IoAwaitableBase::await_suspend(handle);
+        return false;
     }
+
     EtcdBoolResult await_resume();
 
 private:
     using DrainWaitAwaitable =
         decltype(std::declval<galay::kernel::AsyncWaiter<void>&>().wait());
-    std::shared_ptr<AsyncEtcdClient::WatchDrainState> m_drain_state;
+    std::shared_ptr<EtcdWatchDrainState> m_drain_state;
     std::optional<DrainWaitAwaitable> m_drain_await;
+    bool m_already_closed = false;
+    bool m_initiated = false;
 };
 
 /**
  * @brief JSON POST 请求 Awaitable
- * @note 操作通过绑定客户端的 IOScheduler 挂起推进，不阻塞调用线程；错误通过 expected 返回。
+ * @note 支持直接传入单缓冲区预序列化报文，并在动态密码鉴权模式下自动处理 401 续签重试。
  */
 class PostJsonAwaitable
 {
 public:
+    struct PreSerializedTag
+    {
+    };
+
     PostJsonAwaitable(AsyncEtcdClient& client,
                       std::string api_path,
                       std::string body,
+                      std::optional<std::chrono::milliseconds> force_timeout);
+
+    PostJsonAwaitable(PreSerializedTag,
+                      AsyncEtcdClient& client,
+                      std::string serialized_http_request,
                       std::optional<std::chrono::milliseconds> force_timeout);
 
     PostJsonAwaitable(const PostJsonAwaitable&) = delete;
@@ -187,6 +262,20 @@ public:
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
     {
+        if (m_use_auth_task) {
+            if (!m_client->start_async_post_with_auth_task(
+                    std::move(m_auth_api_path),
+                    std::move(m_auth_body),
+                    m_auth_timeout,
+                    m_auth_wait_state)) {
+                return false;
+            }
+            m_auth_waiter.emplace(m_auth_wait_state->waiter.wait());
+            if (m_auth_waiter->await_ready()) {
+                return false;
+            }
+            return m_auth_waiter->await_suspend(handle);
+        }
         return std::visit(
             [handle](auto& inner) { return inner.await_suspend(handle); },
             m_ctx->awaitable);
@@ -197,15 +286,24 @@ private:
     struct Context
     {
         Context(AsyncEtcdClient& client,
-                std::string api_path,
-                std::string body,
+                std::string serialized_http_request,
                 std::optional<std::chrono::milliseconds> timeout);
 
         std::variant<HttpSerializedRequestAwaitable, HttpSerializedRequestTimeoutAwaitable> awaitable;
         AsyncEtcdClient* owner = nullptr;
     };
 
+    using AuthWaitAwaitable =
+        galay::kernel::AsyncWaiterAwaitable<std::expected<std::string, EtcdError>>;
+
+    AsyncEtcdClient* m_client = nullptr;
     std::optional<Context> m_ctx;
+    std::string m_auth_api_path;
+    std::string m_auth_body;
+    std::optional<std::chrono::milliseconds> m_auth_timeout;
+    std::shared_ptr<AsyncPostAuthWaitState> m_auth_wait_state;
+    std::optional<AuthWaitAwaitable> m_auth_waiter;
+    bool m_use_auth_task = false;
 };
 
 /**
@@ -217,8 +315,11 @@ protected:
     explicit JsonOpAwaitableBase(AsyncEtcdClient& client);
 
     void start_post(std::string api_path,
-                   std::string body,
-                   std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
+                    std::string body,
+                    std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
+    void start_preserialized_post(
+        std::string serialized_request,
+        std::optional<std::chrono::milliseconds> force_timeout = std::nullopt);
     bool await_ready() const noexcept;
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle)
@@ -233,7 +334,6 @@ protected:
 
 /**
  * @brief Put 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdBoolResult 返回。
  */
 class PutAwaitable : private JsonOpAwaitableBase
 {
@@ -259,7 +359,6 @@ public:
 
 /**
  * @brief Get 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdGetResult 返回。
  */
 class GetAwaitable : private JsonOpAwaitableBase
 {
@@ -285,7 +384,6 @@ public:
 
 /**
  * @brief Delete 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdDeleteResult 返回。
  */
 class DeleteAwaitable : private JsonOpAwaitableBase
 {
@@ -310,7 +408,6 @@ public:
 
 /**
  * @brief GrantLease 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdLeaseGrantResult 返回。
  */
 class GrantLeaseAwaitable : private JsonOpAwaitableBase
 {
@@ -333,7 +430,6 @@ public:
 
 /**
  * @brief KeepAlive 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdLeaseGrantResult 返回。
  */
 class KeepAliveAwaitable : private JsonOpAwaitableBase
 {
@@ -359,7 +455,6 @@ private:
 
 /**
  * @brief RevokeLease 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdBoolResult 返回。
  */
 class RevokeLeaseAwaitable : private JsonOpAwaitableBase
 {
@@ -382,7 +477,6 @@ public:
 
 /**
  * @brief Pipeline 操作 Awaitable
- * @note 通过 IOScheduler 挂起推进，不阻塞调用线程；错误通过 EtcdPipelineResult 返回。
  */
 class PipelineAwaitable : private JsonOpAwaitableBase
 {

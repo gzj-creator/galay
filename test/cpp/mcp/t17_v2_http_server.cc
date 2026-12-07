@@ -156,7 +156,8 @@ std::string make_body(std::string_view method, std::string_view fields)
     request.id = 1;
     request.method = std::string(method);
     request.params = std::move(params.value());
-    return request.encode();
+    auto encoded = request.encode();
+    return encoded ? std::move(*encoded) : std::string{};
 }
 
 } // namespace

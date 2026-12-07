@@ -70,6 +70,14 @@ void AsyncTcpSocket::release_shared_ownership() noexcept
     }
     if (m_controller.use_count() == 1 && m_controller->m_handle != GHandle::invalid()) {
         const int fd = m_controller->m_handle.fd;
+#ifdef USE_IOURING
+        if (m_controller->m_recv_multishot_armed || m_controller->m_accept_multishot_armed) {
+            // 触发内核中挂起的 multishot 请求立即结束并释放 struct file* 引用。
+            if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EINVAL) {
+                GALAY_KERNEL_LOG_WARN("[tcp] [shutdown]", "shutdown fd={} failed errno={}", fd, errno);
+            }
+        }
+#endif
         if (galay_close(fd) != 0) {
             GALAY_KERNEL_LOG_WARN("[tcp] [close]", "close fd={} failed errno={}", fd, errno);
         }

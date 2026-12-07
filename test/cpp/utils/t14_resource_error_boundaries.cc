@@ -33,6 +33,16 @@ void test_object_pool_lease_can_outlive_pool()
     }
 
     lease.reset();
+
+    galay::utils::BlockingObjectPool<Resettable>::Ptr blocking_lease;
+    {
+        galay::utils::BlockingObjectPool<Resettable> bpool(1);
+        blocking_lease = bpool.acquire();
+        assert(blocking_lease != nullptr);
+        blocking_lease->value = 77;
+    }
+
+    blocking_lease.reset();
 }
 
 inline void require_true(bool cond)
@@ -111,7 +121,9 @@ void test_base64_crlf_whitespace_decode()
 void test_bytes_owned_c_str_is_nul_terminated()
 {
     const char raw[] = {'a', 'b', 'c'};
-    galay::utils::Bytes bytes(raw, sizeof(raw));
+    auto created = galay::utils::Bytes::create(raw, sizeof(raw));
+    assert(created.has_value());
+    const galay::utils::Bytes bytes = std::move(*created);
 
     const char* text = bytes.c_str();
     assert(text != nullptr);
@@ -126,14 +138,9 @@ void test_bytes_terminator_allocation_overflow()
     const char byte = 'x';
     for (const auto length : {std::numeric_limits<std::size_t>::max(),
                              static_cast<std::size_t>(std::numeric_limits<std::ptrdiff_t>::max())}) {
-        bool rejected = false;
-        try {
-            const galay::utils::Bytes bytes(&byte, length);
-            assert(bytes.empty());
-        } catch (const std::bad_alloc&) {
-            rejected = true;
-        }
-        assert(rejected);
+        const auto res = galay::utils::Bytes::create(&byte, length);
+        assert(!res.has_value());
+        assert(res.error() == galay::utils::BytesError::kSizeOverflow);
     }
 }
 

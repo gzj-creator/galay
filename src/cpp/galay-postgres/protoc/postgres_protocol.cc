@@ -13,16 +13,24 @@ namespace galay::postgres::protocol
 namespace
 {
 
-bool has_embedded_null(std::string_view value)
+bool has_embedded_null(std::string_view value) noexcept
 {
     return value.find('\0') != std::string_view::npos;
 }
 
-bool valid_message_payload_size(size_t size)
+bool valid_message_payload_size(size_t size) noexcept
 {
     constexpr size_t kMaxPayload =
         static_cast<size_t>(std::numeric_limits<int32_t>::max()) - kLengthFieldSize;
     return size <= kMaxPayload;
+}
+
+void patch_int32_at(std::string& out, size_t offset, uint32_t value) noexcept
+{
+    out[offset]     = static_cast<char>((value >> 24) & 0xff);
+    out[offset + 1] = static_cast<char>((value >> 16) & 0xff);
+    out[offset + 2] = static_cast<char>((value >> 8) & 0xff);
+    out[offset + 3] = static_cast<char>(value & 0xff);
 }
 
 int16_t read_signed_int16(const char* data) noexcept
@@ -44,35 +52,82 @@ std::expected<void, ParseError> parse_empty_payload(size_t length)
 }
 
 template <typename ParameterSpan>
-std::expected<std::string, ParseError> build_bind_payload(std::string_view portal_name,
-                                                        std::string_view statement_name,
-                                                        ParameterSpan parameters)
+bool encode_bind_into_impl(std::string& out,
+                           std::string_view portal_name,
+                           std::string_view statement_name,
+                           ParameterSpan parameters)
 {
     if (has_embedded_null(portal_name) || has_embedded_null(statement_name) ||
         parameters.size() > static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
-        return std::unexpected(ParseError::kInvalidLength);
+        return false;
     }
 
-    std::string payload;
-    write_c_string(payload, portal_name);
-    write_c_string(payload, statement_name);
-    write_int16(payload, 0); // Zero format codes selects the default text format for all parameters.
-    write_int16(payload, static_cast<uint16_t>(parameters.size()));
+    size_t payload_size = portal_name.size() + 1 + statement_name.size() + 1 + 2 + 2 + 2;
     for (const auto& parameter : parameters) {
         if (!parameter.has_value()) {
-            write_int32(payload, std::numeric_limits<uint32_t>::max());
+            payload_size += 4;
             continue;
         }
         const std::string_view value = *parameter;
-        if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
-            return std::unexpected(ParseError::kInvalidLength);
+        if (value.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max()) ||
+            payload_size > std::numeric_limits<size_t>::max() - (4 + value.size())) {
+            return false;
         }
-        write_int32(payload, static_cast<uint32_t>(value.size()));
-        payload.append(value.data(), value.size());
+        payload_size += 4 + value.size();
     }
-    write_int16(payload, 0); // Request text results for every column.
-    return payload;
+    if (!valid_message_payload_size(payload_size)) {
+        return false;
+    }
+
+    const size_t total_msg = kMessageHeaderSize + payload_size;
+    if (out.capacity() < out.size() + total_msg) {
+        out.reserve(out.size() + total_msg);
+    }
+    out.push_back(kMsgBind);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    write_c_string(out, portal_name);
+    write_c_string(out, statement_name);
+    write_int16(out, 0);
+    write_int16(out, static_cast<uint16_t>(parameters.size()));
+    for (const auto& parameter : parameters) {
+        if (!parameter.has_value()) {
+            write_int32(out, std::numeric_limits<uint32_t>::max());
+            continue;
+        }
+        const std::string_view value = *parameter;
+        write_int32(out, static_cast<uint32_t>(value.size()));
+        out.append(value.data(), value.size());
+    }
+    write_int16(out, 0);
+    return true;
 }
+
+struct ArenaCheckpoint
+{
+    size_t cells_size = 0;
+    size_t blocks_size = 0;
+    size_t last_block_size = 0;
+
+    static ArenaCheckpoint capture(const detail::PostgresResultArena& arena) noexcept
+    {
+        return ArenaCheckpoint{
+            arena.cells.size(),
+            arena.blocks.size(),
+            arena.blocks.empty() ? 0 : arena.blocks.back().size()
+        };
+    }
+
+    void rollback(detail::PostgresResultArena& arena) const noexcept
+    {
+        arena.cells.resize(cells_size);
+        while (arena.blocks.size() > blocks_size) {
+            arena.blocks.pop_back();
+        }
+        if (!arena.blocks.empty() && blocks_size > 0) {
+            arena.blocks.back().resize(last_block_size);
+        }
+    }
+};
 
 } // namespace
 
@@ -105,8 +160,8 @@ void write_int32(std::string& output, uint32_t value)
 }
 
 std::expected<std::string, ParseError> read_c_string(const char* data,
-                                                   size_t length,
-                                                   size_t& consumed)
+                                                     size_t length,
+                                                     size_t& consumed)
 {
     if (length == 0) {
         return std::unexpected(ParseError::kIncomplete);
@@ -404,28 +459,35 @@ PostgresParser::parse_data_row_view_into(
     }
 
     out.clear();
-    out.resize(count);
+    if (out.capacity() < count) {
+        out.reserve(count);
+    }
     size_t position = 2;
     for (size_t index = 0; index < count; ++index) {
         if (length - position < 4) {
+            out.clear();
             return std::unexpected(ParseError::kIncomplete);
         }
         const int32_t value_length = read_signed_int32(data + position);
         position += 4;
         if (value_length == -1) {
+            out.emplace_back(std::nullopt);
             continue;
         }
         if (value_length < -1) {
+            out.clear();
             return std::unexpected(ParseError::kInvalidLength);
         }
         const size_t value_size = static_cast<size_t>(value_length);
         if (value_size > length - position) {
+            out.clear();
             return std::unexpected(ParseError::kIncomplete);
         }
-        out[index].emplace(data + position, value_size);
+        out.emplace_back(std::string_view(data + position, value_size));
         position += value_size;
     }
     if (position != length) {
+        out.clear();
         return std::unexpected(ParseError::kInvalidLength);
     }
     return {};
@@ -439,6 +501,62 @@ PostgresParser::parse_data_row(const char* data, size_t length) const
         return std::unexpected(values.error());
     }
     return PostgresRow(std::move(*values));
+}
+
+std::expected<void, ParseError>
+PostgresParser::parse_data_row_into_result(const char* data,
+                                           size_t length,
+                                           PostgresResultSet& result) const
+{
+    if (length < 2) {
+        return std::unexpected(ParseError::kIncomplete);
+    }
+    const int16_t signed_count = read_signed_int16(data);
+    if (signed_count < 0) {
+        return std::unexpected(ParseError::kInvalidLength);
+    }
+    const size_t count = static_cast<size_t>(signed_count);
+    if (result.field_count() != 0 && count != result.field_count()) {
+        return std::unexpected(ParseError::kInvalidFormat);
+    }
+    if (count > (length - 2) / 4) {
+        return std::unexpected(ParseError::kIncomplete);
+    }
+
+    auto& arena = result.ensure_arena();
+    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
+
+    size_t position = 2;
+    for (size_t index = 0; index < count; ++index) {
+        if (length - position < 4) {
+            ckpt.rollback(arena);
+            return std::unexpected(ParseError::kIncomplete);
+        }
+        const int32_t value_length = read_signed_int32(data + position);
+        position += 4;
+        if (value_length == -1) {
+            arena.append_null();
+            continue;
+        }
+        if (value_length < -1) {
+            ckpt.rollback(arena);
+            return std::unexpected(ParseError::kInvalidLength);
+        }
+        const size_t value_size = static_cast<size_t>(value_length);
+        if (value_size > length - position) {
+            ckpt.rollback(arena);
+            return std::unexpected(ParseError::kIncomplete);
+        }
+        arena.append_bytes(data + position, value_size);
+        position += value_size;
+    }
+    if (position != length) {
+        ckpt.rollback(arena);
+        return std::unexpected(ParseError::kInvalidLength);
+    }
+    result.commit_arena_row(row_offset, static_cast<uint32_t>(count));
+    return {};
 }
 
 std::expected<CommandCompleteInfo, ParseError>
@@ -494,8 +612,8 @@ PostgresParser::parse_parameter_status(const char* data, size_t length) const
     }
     size_t second_consumed = 0;
     auto value = read_c_string(data + first_consumed,
-                             length - first_consumed,
-                             second_consumed);
+                               length - first_consumed,
+                               second_consumed);
     if (!value) {
         return std::unexpected(value.error());
     }
@@ -517,6 +635,36 @@ PostgresParser::parse_backend_key_data(const char* data, size_t length) const
     return BackendKeyDataInfo{
         .process_id = read_int32(data),
         .secret_key = read_int32(data + 4),
+    };
+}
+
+std::expected<NotificationResponseInfo, ParseError>
+PostgresParser::parse_notification_response(const char* data, size_t length) const
+{
+    if (length < 6) {
+        return std::unexpected(ParseError::kIncomplete);
+    }
+    const uint32_t pid = read_int32(data);
+    size_t pos = 4;
+    size_t c1 = 0;
+    auto channel = read_c_string(data + pos, length - pos, c1);
+    if (!channel) {
+        return std::unexpected(channel.error());
+    }
+    pos += c1;
+    size_t c2 = 0;
+    auto payload = read_c_string(data + pos, length - pos, c2);
+    if (!payload) {
+        return std::unexpected(payload.error());
+    }
+    pos += c2;
+    if (pos != length || channel->empty()) {
+        return std::unexpected(ParseError::kInvalidFormat);
+    }
+    return NotificationResponseInfo{
+        .process_id = pid,
+        .channel = std::move(*channel),
+        .payload = std::move(*payload),
     };
 }
 
@@ -590,6 +738,160 @@ PostgresParser::parse_ssl_response(char response_byte) const noexcept
     return std::unexpected(ParseError::kInvalidType);
 }
 
+// ======================== PostgresEncoder Single-Buffer APIs ========================
+
+bool PostgresEncoder::encode_query_into(std::string& out, std::string_view sql) const
+{
+    if (has_embedded_null(sql) || !valid_message_payload_size(sql.size() + 1)) {
+        return false;
+    }
+    const size_t payload_size = sql.size() + 1;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgQuery);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    out.append(sql.data(), sql.size());
+    out.push_back('\0');
+    return true;
+}
+
+bool PostgresEncoder::encode_terminate_into(std::string& out) const
+{
+    static constexpr char kTerminateBytes[5] = {kMsgTerminate, 0, 0, 0, 4};
+    out.append(kTerminateBytes, sizeof(kTerminateBytes));
+    return true;
+}
+
+bool PostgresEncoder::encode_parse_into(std::string& out,
+                                        std::string_view statement_name,
+                                        std::string_view sql,
+                                        std::span<const uint32_t> parameter_type_oids) const
+{
+    if (has_embedded_null(statement_name) || has_embedded_null(sql) ||
+        parameter_type_oids.size() > static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
+        return false;
+    }
+    const size_t payload_size =
+        statement_name.size() + 1 + sql.size() + 1 + 2 + parameter_type_oids.size() * 4;
+    if (!valid_message_payload_size(payload_size)) {
+        return false;
+    }
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgParse);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    write_c_string(out, statement_name);
+    write_c_string(out, sql);
+    write_int16(out, static_cast<uint16_t>(parameter_type_oids.size()));
+    for (uint32_t oid : parameter_type_oids) {
+        write_int32(out, oid);
+    }
+    return true;
+}
+
+bool PostgresEncoder::encode_bind_into(
+    std::string& out,
+    std::string_view portal_name,
+    std::string_view statement_name,
+    std::span<const std::optional<std::string_view>> parameters) const
+{
+    return encode_bind_into_impl(out, portal_name, statement_name, parameters);
+}
+
+bool PostgresEncoder::encode_bind_into(
+    std::string& out,
+    std::string_view portal_name,
+    std::string_view statement_name,
+    std::span<const std::optional<std::string>> parameters) const
+{
+    return encode_bind_into_impl(out, portal_name, statement_name, parameters);
+}
+
+bool PostgresEncoder::encode_describe_statement_into(std::string& out,
+                                                     std::string_view statement_name) const
+{
+    if (has_embedded_null(statement_name) || !valid_message_payload_size(statement_name.size() + 2)) {
+        return false;
+    }
+    const size_t payload_size = statement_name.size() + 2;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgDescribe);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    out.push_back('S');
+    write_c_string(out, statement_name);
+    return true;
+}
+
+bool PostgresEncoder::encode_describe_portal_into(std::string& out,
+                                                  std::string_view portal_name) const
+{
+    if (has_embedded_null(portal_name) || !valid_message_payload_size(portal_name.size() + 2)) {
+        return false;
+    }
+    const size_t payload_size = portal_name.size() + 2;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgDescribe);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    out.push_back('P');
+    write_c_string(out, portal_name);
+    return true;
+}
+
+bool PostgresEncoder::encode_execute_into(std::string& out,
+                                          std::string_view portal_name,
+                                          uint32_t max_rows) const
+{
+    if (has_embedded_null(portal_name) ||
+        max_rows > static_cast<uint32_t>(std::numeric_limits<int32_t>::max()) ||
+        !valid_message_payload_size(portal_name.size() + 5)) {
+        return false;
+    }
+    const size_t payload_size = portal_name.size() + 5;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgExecute);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    write_c_string(out, portal_name);
+    write_int32(out, max_rows);
+    return true;
+}
+
+bool PostgresEncoder::encode_sync_into(std::string& out) const
+{
+    static constexpr char kSyncBytes[5] = {kMsgSync, 0, 0, 0, 4};
+    out.append(kSyncBytes, sizeof(kSyncBytes));
+    return true;
+}
+
+bool PostgresEncoder::encode_close_statement_into(std::string& out,
+                                                  std::string_view statement_name) const
+{
+    if (has_embedded_null(statement_name) || !valid_message_payload_size(statement_name.size() + 2)) {
+        return false;
+    }
+    const size_t payload_size = statement_name.size() + 2;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgClose);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    out.push_back('S');
+    write_c_string(out, statement_name);
+    return true;
+}
+
+bool PostgresEncoder::encode_close_portal_into(std::string& out,
+                                               std::string_view portal_name) const
+{
+    if (has_embedded_null(portal_name) || !valid_message_payload_size(portal_name.size() + 2)) {
+        return false;
+    }
+    const size_t payload_size = portal_name.size() + 2;
+    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    out.push_back(kMsgClose);
+    write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    out.push_back('P');
+    write_c_string(out, portal_name);
+    return true;
+}
+
+// ======================== PostgresEncoder Value APIs ========================
+
 std::string PostgresEncoder::wrap_message(char type, std::string_view payload) const
 {
     if (!valid_message_payload_size(payload.size())) {
@@ -619,44 +921,49 @@ std::string PostgresEncoder::encode_startup_message(const PostgresConfig& config
         return {};
     }
 
-    std::string payload;
-    write_int32(payload, kProtocolVersion3);
-    write_c_string(payload, "user");
-    write_c_string(payload, config.username);
+    std::string message;
+    message.reserve(64 + config.username.size() + config.database.size() + config.application_name.size());
+    write_int32(message, 0); // length placeholder
+    write_int32(message, kProtocolVersion3);
+    write_c_string(message, "user");
+    write_c_string(message, config.username);
     if (!config.database.empty()) {
-        write_c_string(payload, "database");
-        write_c_string(payload, config.database);
+        write_c_string(message, "database");
+        write_c_string(message, config.database);
     }
     if (!config.application_name.empty()) {
-        write_c_string(payload, "application_name");
-        write_c_string(payload, config.application_name);
+        write_c_string(message, "application_name");
+        write_c_string(message, config.application_name);
     }
-    payload.push_back('\0');
+    message.push_back('\0');
 
-    const size_t total_length = kLengthFieldSize + payload.size();
-    if (total_length > kMaxStartupPacketLength ||
-        total_length > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
+    if (message.size() > kMaxStartupPacketLength ||
+        message.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         return {};
     }
-    std::string message;
-    message.reserve(total_length);
-    write_int32(message, static_cast<uint32_t>(total_length));
-    message.append(payload);
+    patch_int32_at(message, 0, static_cast<uint32_t>(message.size()));
     return message;
 }
 
 std::string PostgresEncoder::encode_sasl_initial_response(std::string_view mechanism,
-                                                       std::string_view client_first) const
+                                                          std::string_view client_first) const
 {
     if (mechanism.empty() || has_embedded_null(mechanism) ||
         client_first.size() > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
         return {};
     }
-    std::string payload;
-    write_c_string(payload, mechanism);
-    write_int32(payload, static_cast<uint32_t>(client_first.size()));
-    payload.append(client_first.data(), client_first.size());
-    return wrap_message(kMsgPassword, payload);
+    const size_t payload_size = mechanism.size() + 1 + 4 + client_first.size();
+    if (!valid_message_payload_size(payload_size)) {
+        return {};
+    }
+    std::string message;
+    message.reserve(kMessageHeaderSize + payload_size);
+    message.push_back(kMsgPassword);
+    write_int32(message, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    write_c_string(message, mechanism);
+    write_int32(message, static_cast<uint32_t>(client_first.size()));
+    message.append(client_first.data(), client_first.size());
+    return message;
 }
 
 std::string PostgresEncoder::encode_sasl_response(std::string_view client_final) const
@@ -666,46 +973,45 @@ std::string PostgresEncoder::encode_sasl_response(std::string_view client_final)
 
 std::string PostgresEncoder::encode_password_message(std::string_view password) const
 {
-    if (has_embedded_null(password)) {
+    if (has_embedded_null(password) || !valid_message_payload_size(password.size() + 1)) {
         return {};
     }
-    std::string payload(password);
-    payload.push_back('\0');
-    return wrap_message(kMsgPassword, payload);
+    const size_t payload_size = password.size() + 1;
+    std::string message;
+    message.reserve(kMessageHeaderSize + payload_size);
+    message.push_back(kMsgPassword);
+    write_int32(message, static_cast<uint32_t>(kLengthFieldSize + payload_size));
+    message.append(password.data(), password.size());
+    message.push_back('\0');
+    return message;
 }
 
 std::string PostgresEncoder::encode_query(std::string_view sql) const
 {
-    if (has_embedded_null(sql)) {
+    std::string out;
+    if (!encode_query_into(out, sql)) {
         return {};
     }
-    std::string payload(sql);
-    payload.push_back('\0');
-    return wrap_message(kMsgQuery, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_terminate() const
 {
-    return wrap_message(kMsgTerminate, {});
+    std::string out;
+    out.reserve(5);
+    (void)encode_terminate_into(out);
+    return out;
 }
 
 std::string PostgresEncoder::encode_parse(std::string_view statement_name,
-                                         std::string_view sql,
-                                         std::span<const uint32_t> parameter_type_oids) const
+                                          std::string_view sql,
+                                          std::span<const uint32_t> parameter_type_oids) const
 {
-    if (has_embedded_null(statement_name) || has_embedded_null(sql) ||
-        parameter_type_oids.size() >
-            static_cast<size_t>(std::numeric_limits<int16_t>::max())) {
+    std::string out;
+    if (!encode_parse_into(out, statement_name, sql, parameter_type_oids)) {
         return {};
     }
-    std::string payload;
-    write_c_string(payload, statement_name);
-    write_c_string(payload, sql);
-    write_int16(payload, static_cast<uint16_t>(parameter_type_oids.size()));
-    for (uint32_t oid : parameter_type_oids) {
-        write_int32(payload, oid);
-    }
-    return wrap_message(kMsgParse, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_bind(
@@ -713,8 +1019,11 @@ std::string PostgresEncoder::encode_bind(
     std::string_view statement_name,
     std::span<const std::optional<std::string_view>> parameters) const
 {
-    auto payload = build_bind_payload(portal_name, statement_name, parameters);
-    return payload ? wrap_message(kMsgBind, *payload) : std::string{};
+    std::string out;
+    if (!encode_bind_into(out, portal_name, statement_name, parameters)) {
+        return {};
+    }
+    return out;
 }
 
 std::string PostgresEncoder::encode_bind(
@@ -722,62 +1031,81 @@ std::string PostgresEncoder::encode_bind(
     std::string_view statement_name,
     std::span<const std::optional<std::string>> parameters) const
 {
-    auto payload = build_bind_payload(portal_name, statement_name, parameters);
-    return payload ? wrap_message(kMsgBind, *payload) : std::string{};
+    std::string out;
+    if (!encode_bind_into(out, portal_name, statement_name, parameters)) {
+        return {};
+    }
+    return out;
 }
 
 std::string PostgresEncoder::encode_describe_statement(std::string_view statement_name) const
 {
-    if (has_embedded_null(statement_name)) {
+    std::string out;
+    if (!encode_describe_statement_into(out, statement_name)) {
         return {};
     }
-    std::string payload(1, 'S');
-    write_c_string(payload, statement_name);
-    return wrap_message(kMsgDescribe, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_describe_portal(std::string_view portal_name) const
 {
-    if (has_embedded_null(portal_name)) {
+    std::string out;
+    if (!encode_describe_portal_into(out, portal_name)) {
         return {};
     }
-    std::string payload(1, 'P');
-    write_c_string(payload, portal_name);
-    return wrap_message(kMsgDescribe, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_execute(std::string_view portal_name,
-                                           uint32_t max_rows) const
+                                            uint32_t max_rows) const
 {
-    if (has_embedded_null(portal_name) ||
-        max_rows > static_cast<uint32_t>(std::numeric_limits<int32_t>::max())) {
+    std::string out;
+    if (!encode_execute_into(out, portal_name, max_rows)) {
         return {};
     }
-    std::string payload;
-    write_c_string(payload, portal_name);
-    write_int32(payload, max_rows);
-    return wrap_message(kMsgExecute, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_sync() const
 {
-    return wrap_message(kMsgSync, {});
+    std::string out;
+    out.reserve(5);
+    (void)encode_sync_into(out);
+    return out;
 }
 
 std::string PostgresEncoder::encode_bind_describe_execute_sync(
     std::string_view statement_name,
     std::span<const std::optional<std::string_view>> parameters) const
 {
-    std::string packet = encode_bind({}, statement_name, parameters);
-    if (packet.empty()) {
-        return {};
-    }
-    // Static wire tail: DescribePortal("") (7B) + Execute("", 0) (10B) + Sync() (5B) = 22 bytes.
     static constexpr char kDescribeExecuteSyncTail[22] = {
         kMsgDescribe, 0, 0, 0, 6, 'P', 0,
         kMsgExecute,  0, 0, 0, 9, 0, 0, 0, 0, 0,
         kMsgSync,     0, 0, 0, 4,
     };
+    std::string packet;
+    packet.reserve(32 + statement_name.size() + parameters.size() * 8 + sizeof(kDescribeExecuteSyncTail));
+    if (!encode_bind_into(packet, {}, statement_name, parameters)) {
+        return {};
+    }
+    packet.append(kDescribeExecuteSyncTail, sizeof(kDescribeExecuteSyncTail));
+    return packet;
+}
+
+std::string PostgresEncoder::encode_bind_describe_execute_sync(
+    std::string_view statement_name,
+    std::span<const std::optional<std::string>> parameters) const
+{
+    static constexpr char kDescribeExecuteSyncTail[22] = {
+        kMsgDescribe, 0, 0, 0, 6, 'P', 0,
+        kMsgExecute,  0, 0, 0, 9, 0, 0, 0, 0, 0,
+        kMsgSync,     0, 0, 0, 4,
+    };
+    std::string packet;
+    packet.reserve(32 + statement_name.size() + parameters.size() * 8 + sizeof(kDescribeExecuteSyncTail));
+    if (!encode_bind_into(packet, {}, statement_name, parameters)) {
+        return {};
+    }
     packet.append(kDescribeExecuteSyncTail, sizeof(kDescribeExecuteSyncTail));
     return packet;
 }
@@ -786,37 +1114,35 @@ std::string PostgresEncoder::encode_bind_execute_sync(
     std::string_view statement_name,
     std::span<const std::optional<std::string_view>> parameters) const
 {
-    std::string packet = encode_bind({}, statement_name, parameters);
-    if (packet.empty()) {
-        return {};
-    }
-    // Static wire tail: Execute("", 0) (10B) + Sync() (5B) = 15 bytes (skips DescribePortal).
     static constexpr char kExecuteSyncTail[15] = {
         kMsgExecute,  0, 0, 0, 9, 0, 0, 0, 0, 0,
         kMsgSync,     0, 0, 0, 4,
     };
+    std::string packet;
+    packet.reserve(32 + statement_name.size() + parameters.size() * 8 + sizeof(kExecuteSyncTail));
+    if (!encode_bind_into(packet, {}, statement_name, parameters)) {
+        return {};
+    }
     packet.append(kExecuteSyncTail, sizeof(kExecuteSyncTail));
     return packet;
 }
 
 std::string PostgresEncoder::encode_close_statement(std::string_view statement_name) const
 {
-    if (has_embedded_null(statement_name)) {
+    std::string out;
+    if (!encode_close_statement_into(out, statement_name)) {
         return {};
     }
-    std::string payload(1, 'S');
-    write_c_string(payload, statement_name);
-    return wrap_message(kMsgClose, payload);
+    return out;
 }
 
 std::string PostgresEncoder::encode_close_portal(std::string_view portal_name) const
 {
-    if (has_embedded_null(portal_name)) {
+    std::string out;
+    if (!encode_close_portal_into(out, portal_name)) {
         return {};
     }
-    std::string payload(1, 'P');
-    write_c_string(payload, portal_name);
-    return wrap_message(kMsgClose, payload);
+    return out;
 }
 
 } // namespace galay::postgres::protocol

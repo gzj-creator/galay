@@ -746,18 +746,56 @@ private:
 
         DetectedProtocol protocol = DetectedProtocol::Unknown;
         galay::http::HttpRequestHeader upgrade_request;
-        co_await detect_protocol(conn, protocol, upgrade_request);
+        std::string upgrade_body;
+        co_await detect_protocol(conn, protocol, upgrade_request, upgrade_body);
 
         switch (protocol) {
         case DetectedProtocol::H2cPriorKnowledge:
         case DetectedProtocol::H2cUpgrade: {
             if (protocol == DetectedProtocol::H2cUpgrade) {
-                auto decoded = Http2Conn::decode_h2c_upgrade_settings_header(
-                    upgrade_request.header_pairs().get_value("HTTP2-Settings"));
-                if (!decoded.has_value() ||
-                    conn.apply_peer_settings(*decoded) != Http2ErrorCode::kNoError) {
-                    co_await close_conn_with_scope(conn, connection_scope);
-                    co_return;
+                conn.set_last_peer_stream_id(1);
+                auto upgrade_stream = conn.create_stream(1);
+                upgrade_stream->on_headers_received(upgrade_body.empty());
+                upgrade_stream->set_end_headers_received();
+
+                std::vector<Http2HeaderField> h2_headers;
+                h2_headers.emplace_back(
+                    ":method",
+                    galay::http::http_method_to_string(upgrade_request.method()));
+                h2_headers.emplace_back(":scheme", "http");
+                const auto& hp = upgrade_request.header_pairs();
+                std::string host_val = hp.get_value("Host");
+                if (!host_val.empty()) {
+                    h2_headers.emplace_back(":authority", std::move(host_val));
+                }
+                const std::string& raw_target = upgrade_request.raw_target();
+                h2_headers.emplace_back(
+                    ":path",
+                    raw_target.empty()
+                        ? (upgrade_request.uri().empty() ? std::string("/") : upgrade_request.uri())
+                        : raw_target);
+                hp.for_each_header([&](std::string_view key, std::string_view val) {
+                    std::string lower(key);
+                    std::transform(lower.begin(), lower.end(), lower.begin(), [](unsigned char c) {
+                        return static_cast<char>(std::tolower(c));
+                    });
+                    if (lower == "host" || lower == "connection" || lower == "upgrade" ||
+                        lower == "http2-settings" || lower == "keep-alive" ||
+                        lower == "proxy-connection" || lower == "transfer-encoding") {
+                        return;
+                    }
+                    h2_headers.emplace_back(std::move(lower), std::string(val));
+                });
+                upgrade_stream->set_decoded_headers(std::move(h2_headers));
+                upgrade_stream->consume_decoded_headers_as_request();
+                if (!upgrade_body.empty()) {
+                    upgrade_stream->on_data_received(true);
+                    upgrade_stream->append_request_data(std::move(upgrade_body));
+                }
+                upgrade_stream->mark_request_completed();
+                conn.init_stream_manager();
+                if (auto* mgr = conn.stream_manager()) {
+                    mgr->set_initial_upgrade_stream(std::move(upgrade_stream));
                 }
             }
             co_await run_http2_stream_manager(conn, connection_scope);
@@ -793,20 +831,42 @@ private:
      */
     Task<void> detect_protocol(Http2ConnImpl<AsyncTcpSocket>& conn,
                               DetectedProtocol& protocol,
-                              galay::http::HttpRequestHeader& upgrade_request) {
+                              galay::http::HttpRequestHeader& upgrade_request,
+                              std::string& upgrade_body) {
         protocol = DetectedProtocol::Unknown;
+        upgrade_body.clear();
         auto& rb = conn.ring_buffer();
 
-        co_await read_at_least(conn, kHttp2ConnectionPrefaceLength);
-        if (rb.readable() < kHttp2ConnectionPrefaceLength) {
+        char peek_buf[kHttp2ConnectionPrefaceLength]{};
+        bool preface_possible = true;
+        while (rb.readable() < kHttp2ConnectionPrefaceLength) {
+            const size_t avail = rb.readable();
+            if (avail > 0) {
+                peek_ring_buffer(rb, peek_buf, avail);
+                if (std::memcmp(peek_buf, kHttp2ConnectionPreface.data(), avail) != 0) {
+                    preface_possible = false;
+                    break;
+                }
+            }
+            auto write_iovecs = borrow_write_iovecs(rb);
+            auto result = co_await conn.socket().readv(write_iovecs.storage(), write_iovecs.size());
+            if (!result || result.value() == 0) {
+                co_return;
+            }
+            rb.produce(result.value());
+        }
+
+        if (rb.readable() == 0) {
             co_return;
         }
 
-        char peek_buf[kHttp2ConnectionPrefaceLength];
-        peek_ring_buffer(rb, peek_buf, kHttp2ConnectionPrefaceLength);
+        const size_t peek_len = std::min<size_t>(rb.readable(), kHttp2ConnectionPrefaceLength);
+        peek_ring_buffer(rb, peek_buf, peek_len);
 
         // ===== Prior Knowledge =====
-        if (std::memcmp(peek_buf, kHttp2ConnectionPreface.data(), kHttp2ConnectionPrefaceLength) == 0) {
+        if (preface_possible &&
+            peek_len == kHttp2ConnectionPrefaceLength &&
+            std::memcmp(peek_buf, kHttp2ConnectionPreface.data(), kHttp2ConnectionPrefaceLength) == 0) {
             HTTP_LOG_DEBUG("[h2] [prior-knowledge]", "detected");
             rb.consume(kHttp2ConnectionPrefaceLength);
 
@@ -861,6 +921,45 @@ private:
             if (has_upgrade && has_http2_settings) {
                 HTTP_LOG_DEBUG("[h1] [upgrade] [h2c]", "detected");
 
+                const auto settings_values = headers.get_values("HTTP2-Settings");
+                if (settings_values.size() != 1) {
+                    HTTP_LOG_ERROR("[upgrade] [invalid-settings-count]",
+                                   "count={}",
+                                   settings_values.size());
+                    co_return;
+                }
+                auto decoded = Http2Conn::decode_h2c_upgrade_settings_header(settings_values.front());
+                if (!decoded.has_value() ||
+                    conn.apply_peer_settings(*decoded) != Http2ErrorCode::kNoError) {
+                    HTTP_LOG_ERROR("[upgrade] [invalid-settings]", "h2c");
+                    co_return;
+                }
+
+                size_t upgrade_content_len = 0;
+                const std::string cl_val = headers.get_value("Content-Length");
+                if (!cl_val.empty()) {
+                    const auto [ptr, ec] = std::from_chars(
+                        cl_val.data(), cl_val.data() + cl_val.size(), upgrade_content_len);
+                    if (ec != std::errc{} || ptr != cl_val.data() + cl_val.size()) {
+                        co_return;
+                    }
+                }
+
+                const size_t body_start = header_end + 4;
+                while (header_data.size() - body_start < upgrade_content_len) {
+                    auto write_iovecs = borrow_write_iovecs(rb);
+                    auto result = co_await conn.socket().readv(
+                        write_iovecs.storage(), write_iovecs.size());
+                    if (!result || result.value() == 0) {
+                        co_return;
+                    }
+                    rb.produce(result.value());
+                    header_data.append(drain_ring_buffer(rb));
+                }
+                if (upgrade_content_len > 0) {
+                    upgrade_body.assign(header_data.data() + body_start, upgrade_content_len);
+                }
+
                 static constexpr char kUpgradeResp[] =
                     "HTTP/1.1 101 Switching Protocols\r\n"
                     "Connection: Upgrade\r\n"
@@ -872,21 +971,20 @@ private:
                 while (sent < kUpgradeRespLen) {
                     auto send_result = co_await conn.socket().send(
                         kUpgradeResp + sent, kUpgradeRespLen - sent);
-                    if (!send_result) {
-                        HTTP_LOG_ERROR("[upgrade] [send-fail]",
-                                       "error={}",
-                                       send_result.error().message());
+                    if (!send_result || send_result.value() == 0) {
+                        HTTP_LOG_ERROR("[upgrade] [send-fail]", "h2c");
                         co_return;
                     }
                     sent += send_result.value();
                 }
                 HTTP_LOG_DEBUG("[upgrade] [101-sent]", "h2c");
 
-                // HTTP 头后面可能已带部分 Connection Preface，写入 RingBuffer
-                if (header_data.size() > header_end + 4) {
-                    const size_t remaining = header_data.size() - header_end - 4;
+                // HTTP 请求与可选 body 后面可能已带部分 Connection Preface，写入 RingBuffer
+                const size_t preface_start = body_start + upgrade_content_len;
+                if (header_data.size() > preface_start) {
+                    const size_t remaining = header_data.size() - preface_start;
                     const size_t written = rb.try_write_batch(
-                        header_data.data() + header_end + 4, remaining);
+                        header_data.data() + preface_start, remaining);
                     if (written != remaining) {
                         HTTP_LOG_ERROR("[upgrade] [buffer-full]", "h2c preface");
                         co_return;
@@ -917,9 +1015,9 @@ private:
                 co_return;
             }
 
-            // 回退到 HTTP/1.1 链路时，需要把已经读出的首个请求头（和可能携带的 body）
-            // 回灌到 RingBuffer，交给标准 HttpReader 继续解析。
-            if (!header_data.empty() && !m_http1_fallback) {
+            // 回退到 HTTP/1.1 链路时，无论默认还是自定义 m_http1_fallback，
+            // 均把完整首个请求头和可能连带读出的 body 回灌到 RingBuffer。
+            if (!header_data.empty()) {
                 const size_t written =
                     rb.try_write_batch(header_data.data(), header_data.size());
                 if (written != header_data.size()) {

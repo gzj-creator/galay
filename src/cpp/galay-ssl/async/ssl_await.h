@@ -26,6 +26,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <expected>
+#include <memory>
 #include <optional>
 #include <type_traits>
 #include <utility>
@@ -66,6 +67,7 @@ struct SslMachineAction {
     std::optional<ResultT> result;                           ///< 操作结果（kComplete 时有效）
     std::optional<SslError> error;                           ///< 操作错误（kFail 时有效）
     SslMachineSignal signal = SslMachineSignal::kContinue;  ///< 当前信号
+    bool made_progress = false;                              ///< 是否在当前内联轮次中取得了有效解析/状态推进
 
     /**
      * @brief 创建继续信号的动作
@@ -74,6 +76,17 @@ struct SslMachineAction {
     static SslMachineAction continue_()
     {
         return {};
+    }
+
+    /**
+     * @brief 创建已取得有效推进的继续信号动作
+     * @return 带推进标记的 kContinue 动作
+     */
+    static SslMachineAction continue_progress()
+    {
+        SslMachineAction action;
+        action.made_progress = true;
+        return action;
     }
 
     /**
@@ -448,6 +461,7 @@ public:
      * @param socket SSL Socket 指针
      */
     explicit SslOperationDriver(SslSocket* socket);
+    ~SslOperationDriver() noexcept;
 
     /// @brief 禁用拷贝，驱动器持有单次 TLS/IO 进度状态
 private:
@@ -456,8 +470,8 @@ private:
 public:
 
     /// @brief 支持显式移动，用于转移尚未暴露等待上下文的驱动状态
-    SslOperationDriver(SslOperationDriver&&) noexcept = default;
-    SslOperationDriver& operator=(SslOperationDriver&&) noexcept = default;
+    SslOperationDriver(SslOperationDriver&& other) noexcept;
+    SslOperationDriver& operator=(SslOperationDriver&& other) noexcept;
 
     /**
      * @brief 启动握手操作
@@ -673,18 +687,21 @@ private:
 
     /**
      * @brief 准备读取缓冲区
-     * @param buffer 数据缓冲区引用
      * @return 操作成功时返回 true，否则返回 false
      */
-    bool prepare_read_buffer(std::vector<char>& buffer);
+    bool prepare_read_buffer();
     /**
-     * @brief 从待发送数据准备写入缓冲区
-     * @param buffer 数据缓冲区引用
+     * @brief 从 wbio 待发送密文中零拷贝准备写入缓冲区
      * @param pending 待处理字节数
      * @param error_code 错误码
      * @return 操作成功时返回 true，否则返回 false
      */
-    bool prepare_write_from_pending(std::vector<char>& buffer, size_t pending, SslErrorCode error_code);
+    bool prepare_write_from_pending(size_t pending, SslErrorCode error_code);
+    /**
+     * @brief 回收或托管读取临时缓冲
+     * @param completed_cleanly 底层读 IO 是否已完成
+     */
+    void release_read_buffer(bool completed_cleanly) noexcept;
     /**
      * @brief 准备接收发送块
      * @param pending 待处理字节数
@@ -779,7 +796,9 @@ private:
         bool wait_read_after_write = false;              ///< 写入后是否等待读取
         bool read_pending = false;                       ///< 是否有待处理的读取
     } m_shutdown;
+    std::unique_ptr<char[]> m_read_scratch;              ///< 按需借出的 16KB 读密文临时块
     OperationKind m_operation = OperationKind::kNone;    ///< 当前操作类型
+    bool m_read_in_flight = false;                       ///< 底层读 IO 是否尚未完成
 };
 
 /**
@@ -971,7 +990,11 @@ public:
 #else
     SequenceProgress prepare_for_submit(GHandle handle) override
     {
+        size_t total_continue_steps = 0;
         for (size_t zero_progress_steps = 0; zero_progress_steps < kInlineTransitionCap;) {
+            if (++total_continue_steps > kMaxContinueSteps) {
+                break;
+            }
             const SequenceProgress progress = pump();
             if (progress == SequenceProgress::kCompleted) {
                 return progress;
@@ -1045,6 +1068,7 @@ private:
     };
 
     static constexpr size_t kInlineTransitionCap = 64;
+    static constexpr size_t kMaxContinueSteps = 1u << 20;
 
     static SslError bridge_sequence_error(const IOError& error)
     {
@@ -1172,7 +1196,11 @@ private:
 
     SequenceProgress pump()
     {
+        size_t total_continue_steps = 0;
         for (size_t zero_progress_steps = 0; zero_progress_steps < kInlineTransitionCap;) {
+            if (++total_continue_steps > kMaxContinueSteps) {
+                break;
+            }
             if (m_result_set) {
                 return SequenceProgress::kCompleted;
             }
@@ -1200,11 +1228,12 @@ private:
             }
 
             auto action = m_machine.advance();
+            const bool action_progressed = action.made_progress;
             const SequenceProgress progress = start_action(std::move(action));
             if (progress == SequenceProgress::kCompleted) {
                 return progress;
             }
-            ++zero_progress_steps;
+            zero_progress_steps = action_progressed ? 0 : (zero_progress_steps + 1);
         }
 
         set_failure(SslError(SslErrorCode::kUnknown));
@@ -2007,10 +2036,10 @@ private:
             m_cursor = node.parse_rearm_recv_index;
             return SslMachineAction<result_type>::continue_();
         case ParseStatus::kContinue:
-            return SslMachineAction<result_type>::continue_();
+            return SslMachineAction<result_type>::continue_progress();
         case ParseStatus::kCompleted:
             ++m_cursor;
-            return SslMachineAction<result_type>::continue_();
+            return SslMachineAction<result_type>::continue_progress();
         }
         set_error(SslError(SslErrorCode::kUnknown));
         return emit_action_from_outcome();

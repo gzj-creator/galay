@@ -13,12 +13,15 @@
 
 #include "../protoc/rpc_error.h"
 
+#include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <expected>
 #include <optional>
 #include <string>
 #include <string_view>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace galay::rpc
 {
@@ -38,7 +41,8 @@ inline constexpr size_t kRpcMetadataMaxWireSize = 64 * 1024;  ///< 单次RPC met
  */
 class RpcMetadata {
 public:
-    using Storage = std::unordered_map<std::string, std::string>;
+    using Entry = std::pair<std::string, std::string>;
+    using Storage = std::vector<Entry>;
     using const_iterator = Storage::const_iterator;
 
     /**
@@ -80,22 +84,32 @@ public:
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Metadata value is too large"));
         }
-        std::string key_string(key);
-        if (!m_values.contains(key_string) && m_values.size() >= kRpcMetadataMaxEntries) {
+        auto existing = find_entry_mutable(key);
+        if (existing == m_values.end() && m_values.size() >= kRpcMetadataMaxEntries) {
             return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "Metadata entry limit exceeded"));
         }
         const size_t previous_size = encoded_value_size();
-        size_t next_size = previous_size;
-        if (auto it = m_values.find(key_string); it != m_values.end()) {
-            next_size -= encoded_entry_size(it->first, it->second);
+        size_t next_size = previous_size == 0
+            ? (sizeof(uint16_t) + sizeof(uint16_t))
+            : previous_size;
+        if (existing != m_values.end()) {
+            next_size -= encoded_entry_size(existing->first, existing->second);
         }
         next_size += encoded_entry_size(key, value);
         if (next_size > kRpcMetadataMaxWireSize) {
             return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "Metadata wire size limit exceeded"));
         }
-        m_values.insert_or_assign(std::move(key_string), std::string(value));
+        if (existing != m_values.end()) {
+            existing->second.assign(value.data(), value.size());
+        } else {
+            if (m_values.capacity() == 0) {
+                m_values.reserve(4);
+            }
+            m_values.emplace_back(std::string(key), std::string(value));
+        }
+        m_encoded_bytes = next_size;
         return {};
     }
 
@@ -109,7 +123,7 @@ public:
         if (!validate_key(key).has_value()) {
             return std::nullopt;
         }
-        auto it = m_values.find(std::string(key));
+        auto it = find_entry(key);
         if (it == m_values.end()) {
             return std::nullopt;
         }
@@ -125,18 +139,34 @@ public:
         if (!validate_key(key).has_value()) {
             return false;
         }
-        return m_values.erase(std::string(key)) != 0;
+        auto it = find_entry_mutable(key);
+        if (it == m_values.end()) {
+            return false;
+        }
+        const size_t removed_bytes = encoded_entry_size(it->first, it->second);
+        m_values.erase(it);
+        if (m_values.empty()) {
+            m_encoded_bytes = 0;
+        } else if (m_encoded_bytes >= removed_bytes) {
+            m_encoded_bytes -= removed_bytes;
+        }
+        return true;
     }
 
     /// @brief 清空所有元数据
     /// @return 无返回值
-    void clear() { m_values.clear(); }
+    void clear() {
+        m_values.clear();
+        m_encoded_bytes = 0;
+    }
     /// @brief 当前键值数量
     /// @return 对应的大小或数量
     size_t size() const { return m_values.size(); }
     /// @brief 是否为空
     /// @return 为空时返回 true，否则返回 false
     bool empty() const { return m_values.empty(); }
+    /// @brief 当前 wire 编码总字节数（空时返回 0）
+    size_t encoded_wire_size() const noexcept { return m_encoded_bytes; }
     /// @brief 只读迭代起点
     /// @return 只读范围的起始迭代器
     const_iterator begin() const { return m_values.begin(); }
@@ -149,18 +179,22 @@ private:
         return sizeof(uint16_t) + sizeof(uint16_t) + key.size() + value.size();
     }
 
-    size_t encoded_value_size() const {
-        if (m_values.empty()) {
-            return 0;
-        }
-        size_t size = sizeof(uint16_t) + sizeof(uint16_t);
-        for (const auto& [key, value] : m_values) {
-            size += encoded_entry_size(key, value);
-        }
-        return size;
+    const_iterator find_entry(std::string_view key) const {
+        return std::find_if(m_values.begin(), m_values.end(),
+                            [key](const Entry& item) { return item.first == key; });
     }
 
-    Storage m_values;  ///< 持有的元数据键值
+    Storage::iterator find_entry_mutable(std::string_view key) {
+        return std::find_if(m_values.begin(), m_values.end(),
+                            [key](const Entry& item) { return item.first == key; });
+    }
+
+    size_t encoded_value_size() const {
+        return m_encoded_bytes;
+    }
+
+    Storage m_values;  ///< 持有的元数据键值（扁平存储，零哈希节点分配）
+    size_t m_encoded_bytes = 0;  ///< 缓存的wire字节数
 };
 
 }  // namespace galay::rpc

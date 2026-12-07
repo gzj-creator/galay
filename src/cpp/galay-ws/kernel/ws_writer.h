@@ -283,11 +283,11 @@ public:
         ClaimedSlotLease() noexcept = default;
 
         ClaimedSlotLease(WsWriterImpl* writer,
-                         std::shared_ptr<galay::kernel::AsyncMutex> mutex_owner,
+                         galay::kernel::AsyncMutex* mutex,
                          bool owns_slot,
                          bool pending_prepared) noexcept
             : m_writer(writer)
-            , m_mutex_owner(std::move(mutex_owner))
+            , m_mutex(mutex)
             , m_owns_slot(owns_slot)
             , m_pending_prepared(pending_prepared) {}
 
@@ -296,7 +296,7 @@ public:
 
         ClaimedSlotLease(ClaimedSlotLease&& other) noexcept
             : m_writer(std::exchange(other.m_writer, nullptr))
-            , m_mutex_owner(std::move(other.m_mutex_owner))
+            , m_mutex(std::exchange(other.m_mutex, nullptr))
             , m_owns_slot(std::exchange(other.m_owns_slot, false))
             , m_pending_prepared(std::exchange(other.m_pending_prepared, false)) {}
 
@@ -304,7 +304,7 @@ public:
             if (this != &other) {
                 release();
                 m_writer = std::exchange(other.m_writer, nullptr);
-                m_mutex_owner = std::move(other.m_mutex_owner);
+                m_mutex = std::exchange(other.m_mutex, nullptr);
                 m_owns_slot = std::exchange(other.m_owns_slot, false);
                 m_pending_prepared = std::exchange(other.m_pending_prepared, false);
             }
@@ -318,11 +318,10 @@ public:
         bool owns_slot() const noexcept { return m_owns_slot; }
 
         void attach_locked(WsWriterImpl* writer,
-                           std::shared_ptr<galay::kernel::AsyncMutex> mutex_owner) noexcept {
+                           galay::kernel::AsyncMutex* mutex) noexcept {
             m_writer = writer;
-            m_mutex_owner = std::move(mutex_owner);
+            m_mutex = mutex;
             if (m_writer != nullptr) {
-                m_writer->m_slot_busy.store(true, std::memory_order_release);
                 m_owns_slot = true;
             }
         }
@@ -340,20 +339,17 @@ public:
                 m_writer->reset_pending_state();
                 m_pending_prepared = false;
             }
-            if (m_owns_slot && m_writer != nullptr) {
-                m_writer->m_slot_busy.store(false, std::memory_order_release);
-                m_owns_slot = false;
-            }
-            if (m_mutex_owner != nullptr) {
-                m_mutex_owner->unlock();
-                m_mutex_owner.reset();
+            m_owns_slot = false;
+            if (m_mutex != nullptr) {
+                m_mutex->unlock();
+                m_mutex = nullptr;
             }
             m_writer = nullptr;
         }
 
     private:
         WsWriterImpl* m_writer = nullptr;
-        std::shared_ptr<galay::kernel::AsyncMutex> m_mutex_owner;
+        galay::kernel::AsyncMutex* m_mutex = nullptr;
         bool m_owns_slot = false;
         bool m_pending_prepared = false;
     };
@@ -368,11 +364,20 @@ public:
         using ResultType = std::expected<bool, WsError>;
         using DirectSendAwaitable = decltype(
             detail::build_send_awaitable(std::declval<SocketType&>(), std::declval<WsWriterImpl&>()));
+        using DirectTimedSendAwaitable = decltype(
+            detail::build_send_awaitable(std::declval<SocketType&>(), std::declval<WsWriterImpl&>())
+                .timeout(std::chrono::milliseconds{}));
 
         class Awaiter {
         public:
             using TaskType = Task<ResultType>;
             using InnerTaskAwaiter = decltype(std::declval<TaskType>().operator co_await());
+
+            struct ImmediateErrorState {
+                WsError error;
+                explicit ImmediateErrorState(WsError err) noexcept
+                    : error(std::move(err)) {}
+            };
 
             struct DirectState {
                 ClaimedSlotLease lease;
@@ -411,25 +416,91 @@ public:
                 }
             };
 
+            struct DirectTimedState {
+                ClaimedSlotLease lease;
+                std::optional<DirectTimedSendAwaitable> inner;
+                bool inner_armed = false;
+                bool inner_completed = false;
+
+                DirectTimedState(WsWriterImpl* w,
+                                 ClaimedSlotLease claimed_lease,
+                                 std::chrono::milliseconds timeout_ms)
+                    : lease(std::move(claimed_lease))
+                    , inner(std::in_place,
+                            detail::build_send_awaitable(*w->m_socket, *w).timeout(timeout_ms)) {}
+
+                DirectTimedState(const DirectTimedState&) = delete;
+                DirectTimedState& operator=(const DirectTimedState&) = delete;
+
+                DirectTimedState(DirectTimedState&& other) noexcept
+                    : lease(std::move(other.lease))
+                    , inner(std::move(other.inner))
+                    , inner_armed(std::exchange(other.inner_armed, false))
+                    , inner_completed(std::exchange(other.inner_completed, false)) {}
+
+                ~DirectTimedState() noexcept {
+                    teardown();
+                }
+
+                void teardown() noexcept {
+                    if (inner.has_value()) {
+                        if (inner_armed && !inner_completed) {
+                            if (inner->m_using_inline_timer) {
+                                inner->m_inline_timer.cancel_on_owner();
+                            } else if (inner->m_timer) {
+                                inner->m_timer->cancel();
+                            }
+                            if constexpr (requires(DirectSendAwaitable& op) { op.on_completed(); }) {
+                                inner->m_inner.on_completed();
+                            }
+                            inner_completed = true;
+                        }
+                        inner.reset();
+                    }
+                    lease.release();
+                }
+            };
+
+            explicit Awaiter(std::in_place_type_t<ImmediateErrorState>, WsError err) noexcept
+                : m_state(std::in_place_type<ImmediateErrorState>, std::move(err)) {}
+
             explicit Awaiter(std::in_place_type_t<DirectState>,
                              WsWriterImpl* w,
                              ClaimedSlotLease claimed_lease) noexcept
                 : m_state(std::in_place_type<DirectState>, w, std::move(claimed_lease)) {}
 
+            explicit Awaiter(std::in_place_type_t<DirectTimedState>,
+                             WsWriterImpl* w,
+                             ClaimedSlotLease claimed_lease,
+                             std::chrono::milliseconds timeout_ms) noexcept
+                : m_state(std::in_place_type<DirectTimedState>,
+                          w,
+                          std::move(claimed_lease),
+                          timeout_ms) {}
+
             explicit Awaiter(TaskType task)
                 : m_state(std::in_place_type<InnerTaskAwaiter>, std::move(task).operator co_await()) {}
 
             bool await_ready() noexcept {
+                if (std::holds_alternative<ImmediateErrorState>(m_state)) {
+                    return true;
+                }
                 if (auto* direct = std::get_if<DirectState>(&m_state)) {
-                    return !direct->inner.has_value() || direct->inner->await_ready();
+                    return !direct->inner.has_value();
+                }
+                if (auto* timed = std::get_if<DirectTimedState>(&m_state)) {
+                    return !timed->inner.has_value();
                 }
                 return std::get<InnerTaskAwaiter>(m_state).await_ready();
             }
 
             template<typename Promise>
             std::coroutine_handle<> await_suspend(std::coroutine_handle<Promise> handle) {
+                if (std::holds_alternative<ImmediateErrorState>(m_state)) {
+                    return handle;
+                }
                 if (auto* direct = std::get_if<DirectState>(&m_state)) {
-                    if (!direct->inner.has_value()) {
+                    if (!direct->inner.has_value() || direct->inner->await_ready()) {
                         return handle;
                     }
                     direct->inner_armed = true;
@@ -446,10 +517,23 @@ public:
                         return direct->inner->await_suspend(handle);
                     }
                 }
+                if (auto* timed = std::get_if<DirectTimedState>(&m_state)) {
+                    if (!timed->inner.has_value() || timed->inner->await_ready()) {
+                        return handle;
+                    }
+                    timed->inner_armed = true;
+                    if (timed->inner->await_suspend(handle)) {
+                        return std::noop_coroutine();
+                    }
+                    return handle;
+                }
                 return std::get<InnerTaskAwaiter>(m_state).await_suspend(handle);
             }
 
             ResultType await_resume() {
+                if (auto* immediate_err = std::get_if<ImmediateErrorState>(&m_state)) {
+                    return std::unexpected(std::move(immediate_err->error));
+                }
                 if (auto* direct = std::get_if<DirectState>(&m_state)) {
                     direct->inner_completed = true;
                     ResultType send_res = true;
@@ -463,6 +547,19 @@ public:
                     direct->lease.release();
                     return send_res;
                 }
+                if (auto* timed = std::get_if<DirectTimedState>(&m_state)) {
+                    timed->inner_completed = true;
+                    ResultType send_res = true;
+                    if (timed->inner.has_value()) {
+                        send_res = timed->inner->await_resume();
+                    }
+                    if (send_res && *send_res) {
+                        timed->lease.mark_completed();
+                    }
+                    timed->inner.reset();
+                    timed->lease.release();
+                    return send_res;
+                }
                 auto task_result = std::get<InnerTaskAwaiter>(m_state).await_resume();
                 if (!task_result) {
                     return std::unexpected(WsError(
@@ -473,8 +570,11 @@ public:
             }
 
         private:
-            std::variant<DirectState, InnerTaskAwaiter> m_state;
+            std::variant<ImmediateErrorState, DirectState, DirectTimedState, InnerTaskAwaiter> m_state;
         };
+
+        explicit SendOperation(WsError immediate_error) noexcept
+            : m_immediate_error(std::move(immediate_error)) {}
 
         SendOperation(WsWriterImpl* writer,
                       ClaimedSlotLease lease,
@@ -490,7 +590,8 @@ public:
             : m_writer(std::exchange(other.m_writer, nullptr))
             , m_lease(std::move(other.m_lease))
             , m_deferred_frame(std::move(other.m_deferred_frame))
-            , m_timeout(other.m_timeout) {}
+            , m_timeout(other.m_timeout)
+            , m_immediate_error(std::move(other.m_immediate_error)) {}
 
         SendOperation& operator=(SendOperation&& other) noexcept {
             if (this != &other) {
@@ -499,6 +600,7 @@ public:
                 m_lease = std::move(other.m_lease);
                 m_deferred_frame = std::move(other.m_deferred_frame);
                 m_timeout = other.m_timeout;
+                m_immediate_error = std::move(other.m_immediate_error);
             }
             return *this;
         }
@@ -508,6 +610,9 @@ public:
         }
 
         bool await_ready() const noexcept {
+            if (m_immediate_error.has_value()) {
+                return true;
+            }
             return m_writer != nullptr &&
                    m_lease.owns_slot() &&
                    m_writer->get_remaining_bytes() == 0 &&
@@ -529,11 +634,20 @@ public:
 
     private:
         Awaiter build_awaiter() {
+            if (m_immediate_error.has_value()) {
+                WsError err = std::move(*m_immediate_error);
+                m_immediate_error.reset();
+                return Awaiter(std::in_place_type<typename Awaiter::ImmediateErrorState>,
+                               std::move(err));
+            }
             auto lease = std::move(m_lease);
-            if (!m_timeout.has_value() && !m_deferred_frame.has_value() &&
-                m_writer != nullptr && lease.owns_slot()) {
-                return Awaiter(std::in_place_type<typename Awaiter::DirectState>,
-                               m_writer, std::move(lease));
+            if (!m_deferred_frame.has_value() && m_writer != nullptr && lease.owns_slot()) {
+                if (!m_timeout.has_value()) {
+                    return Awaiter(std::in_place_type<typename Awaiter::DirectState>,
+                                   m_writer, std::move(lease));
+                }
+                return Awaiter(std::in_place_type<typename Awaiter::DirectTimedState>,
+                               m_writer, std::move(lease), *m_timeout);
             }
             return Awaiter(m_writer->execute_send(
                 std::move(lease), std::move(m_deferred_frame), m_timeout));
@@ -547,16 +661,48 @@ public:
         ClaimedSlotLease m_lease;
         std::optional<WsFrame> m_deferred_frame;
         std::optional<std::chrono::milliseconds> m_timeout;
+        std::optional<WsError> m_immediate_error;
     };
+
+    WsWriterImpl(const WsWriterSetting& setting, SocketType& socket)
+        : m_setting(setting)
+        , m_socket(&socket)
+        , m_owned_write_mutex(std::make_unique<galay::kernel::AsyncMutex>())
+        , m_write_mutex(m_owned_write_mutex.get())
+        , m_remaining_bytes(0)
+    {
+        m_writev_cursor.reserve(2);
+    }
+
+    WsWriterImpl(const WsWriterSetting& setting, SocketType& socket, std::nullptr_t)
+        : WsWriterImpl(setting, socket) {}
 
     WsWriterImpl(const WsWriterSetting& setting,
                  SocketType& socket,
-                 std::shared_ptr<galay::kernel::AsyncMutex> write_mutex = nullptr)
+                 galay::kernel::AsyncMutex* write_mutex)
         : m_setting(setting)
         , m_socket(&socket)
-        , m_write_mutex(write_mutex != nullptr
-                            ? std::move(write_mutex)
-                            : std::make_shared<galay::kernel::AsyncMutex>())
+        , m_owned_write_mutex(write_mutex == nullptr
+                                  ? std::make_unique<galay::kernel::AsyncMutex>()
+                                  : nullptr)
+        , m_write_mutex(write_mutex != nullptr ? write_mutex : m_owned_write_mutex.get())
+        , m_remaining_bytes(0)
+    {
+        m_writev_cursor.reserve(2);
+    }
+
+    WsWriterImpl(const WsWriterSetting& setting,
+                 SocketType& socket,
+                 std::shared_ptr<galay::kernel::AsyncMutex> write_mutex)
+        : m_setting(setting)
+        , m_socket(&socket)
+        , m_owned_write_mutex(write_mutex == nullptr
+                                  ? std::make_unique<galay::kernel::AsyncMutex>()
+                                  : nullptr)
+        , m_shared_write_mutex(std::move(write_mutex))
+        , m_write_mutex(m_shared_write_mutex != nullptr
+                            ? m_shared_write_mutex.get()
+                            : m_owned_write_mutex.get())
         , m_remaining_bytes(0)
     {
         m_writev_cursor.reserve(2);
@@ -660,15 +806,28 @@ private:
         size_t count = 0;
     };
 
-    bool try_claim_direct_slot(std::shared_ptr<galay::kernel::AsyncMutex>& claimed_mutex) noexcept {
+    static std::optional<WsError> validate_outbound_frame(WsOpcode opcode,
+                                                          bool fin,
+                                                          size_t payload_size) {
+        if (is_control_frame(opcode)) {
+            if (!fin) {
+                return WsError(kWsControlFrameFragmented);
+            }
+            if (payload_size > 125) {
+                return WsError(kWsControlFrameTooLarge);
+            }
+        }
+        return std::nullopt;
+    }
+
+    bool try_claim_direct_slot(galay::kernel::AsyncMutex*& claimed_mutex) noexcept {
         if (m_write_mutex == nullptr) {
             return false;
         }
-        if (!m_write_mutex->lock().await_ready()) {
+        if (!m_write_mutex->try_lock()) {
             return false;
         }
         claimed_mutex = m_write_mutex;
-        m_slot_busy.store(true, std::memory_order_release);
         return true;
     }
 
@@ -685,13 +844,16 @@ private:
     template<typename Payload>
     SendOperation begin_payload_send(WsOpcode opcode, Payload&& payload, bool fin) {
         m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
-        std::shared_ptr<galay::kernel::AsyncMutex> claimed_mutex;
+        if (auto invalid = validate_outbound_frame(opcode, fin, payload.size()); invalid.has_value()) {
+            return SendOperation(std::move(*invalid));
+        }
+        galay::kernel::AsyncMutex* claimed_mutex = nullptr;
         if (!try_claim_direct_slot(claimed_mutex)) {
             return SendOperation(this,
                                  ClaimedSlotLease{},
                                  make_payload_frame(opcode, std::forward<Payload>(payload), fin));
         }
-        ClaimedSlotLease lease(this, std::move(claimed_mutex), true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true);
         reset_pending_state();
         if constexpr (!is_tcp_socket_v<SocketType>) {
             prepare_ssl_message(opcode, std::forward<Payload>(payload), fin);
@@ -704,13 +866,18 @@ private:
     template<typename FrameArg>
     SendOperation begin_frame_send(FrameArg&& frame) {
         m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
-        std::shared_ptr<galay::kernel::AsyncMutex> claimed_mutex;
+        if (auto invalid = validate_outbound_frame(
+                frame.header.opcode, frame.header.fin, frame.payload.size());
+            invalid.has_value()) {
+            return SendOperation(std::move(*invalid));
+        }
+        galay::kernel::AsyncMutex* claimed_mutex = nullptr;
         if (!try_claim_direct_slot(claimed_mutex)) {
             return SendOperation(this,
                                  ClaimedSlotLease{},
                                  WsFrame(std::forward<FrameArg>(frame)));
         }
-        ClaimedSlotLease lease(this, std::move(claimed_mutex), true, true);
+        ClaimedSlotLease lease(this, claimed_mutex, true, true);
         reset_pending_state();
         prepare_send_frame(std::forward<FrameArg>(frame));
         return SendOperation(this, std::move(lease));
@@ -726,9 +893,10 @@ private:
         std::optional<std::chrono::milliseconds> timeout_ms)
     {
         if (m_write_mutex == nullptr) {
-            m_write_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+            m_owned_write_mutex = std::make_unique<galay::kernel::AsyncMutex>();
+            m_write_mutex = m_owned_write_mutex.get();
         }
-        auto mutex = m_write_mutex;
+        auto* mutex = m_write_mutex;
 
         std::optional<std::chrono::steady_clock::time_point> deadline;
         if (timeout_ms.has_value()) {
@@ -890,13 +1058,13 @@ private:
 
         m_setting = other.m_setting;
         m_socket = other.m_socket;
-        m_write_mutex = std::move(other.m_write_mutex);
+        m_owned_write_mutex = std::move(other.m_owned_write_mutex);
+        m_shared_write_mutex = std::move(other.m_shared_write_mutex);
+        m_write_mutex = std::exchange(other.m_write_mutex, nullptr);
         m_buffer = std::move(other.m_buffer);
         m_payload_buffer = std::move(other.m_payload_buffer);
         m_writev_cursor = std::move(other.m_writev_cursor);
         m_remaining_bytes = other.m_remaining_bytes;
-        m_slot_busy.store(other.m_slot_busy.exchange(false, std::memory_order_acq_rel),
-                          std::memory_order_release);
         m_operation_counters = other.m_operation_counters;
         m_fast_path_counters = other.m_fast_path_counters;
         for (size_t i = 0; i < sizeof(m_masking_key); ++i) {
@@ -1045,12 +1213,13 @@ public:
 private:
     WsWriterSetting m_setting;
     SocketType* m_socket;
-    std::shared_ptr<galay::kernel::AsyncMutex> m_write_mutex;
+    std::unique_ptr<galay::kernel::AsyncMutex> m_owned_write_mutex;
+    std::shared_ptr<galay::kernel::AsyncMutex> m_shared_write_mutex;
+    galay::kernel::AsyncMutex* m_write_mutex = nullptr;
     std::string m_buffer;
     std::string m_payload_buffer;
     IoVecCursor m_writev_cursor;
     size_t m_remaining_bytes;
-    std::atomic<bool> m_slot_busy{false};
     OperationCounters m_operation_counters;
     FastPathCounters m_fast_path_counters;
     uint8_t m_masking_key[4];

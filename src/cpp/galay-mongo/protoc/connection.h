@@ -142,13 +142,6 @@ private:
      */
     std::expected<void, MongoError> ensure_data(size_t n);
     /**
-     * @brief 精确接收 n 字节到指定缓冲区
-     * @param buffer 数据缓冲区
-     * @param n 数量
-     * @return 成功时返回空值，失败时返回 MongoError 错误
-     */
-    std::expected<void, MongoError> recv_exact(char* buffer, size_t n);
-    /**
      * @brief 从环形缓冲区拷贝可读数据
      * @param offset 起始偏移量
      * @param dst 接收输出数据的引用

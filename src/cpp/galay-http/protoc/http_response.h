@@ -137,6 +137,16 @@ public:
      * @return 响应头解析完成返回 true
      */
     bool is_header_parsed() const noexcept { return m_headerParsed; }
+    bool is_body_suppressed() const noexcept { return m_body_suppressed; }
+    bool is_close_delimited() const noexcept { return m_close_delimited; }
+    void complete_on_eof() noexcept
+    {
+        if (m_close_delimited) {
+            m_eof_completed = true;
+            m_contentLength = m_body.size();
+            m_bodyParsed = m_body.size();
+        }
+    }
 
     /**
      * @brief 重置解析状态
@@ -163,6 +173,9 @@ private:
     ChunkParser m_chunkParser;            ///< chunked body 增量解析状态
     bool m_headerParsed = false;          ///< header 是否已解析完成
     bool m_body_suppressed = false;
+    bool m_is_chunked = false;
+    bool m_close_delimited = false;
+    bool m_eof_completed = false;
 };
 
 }

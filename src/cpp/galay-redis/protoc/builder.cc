@@ -1,10 +1,28 @@
 #include "builder.h"
 
+#include <charconv>
+
 namespace galay::redis
 {
+    namespace
+    {
+        std::string_view format_int64_buf(char (&buf)[32], int64_t value) noexcept
+        {
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
+            return (ec == std::errc{}) ? std::string_view(buf, static_cast<size_t>(ptr - buf))
+                                       : std::string_view{"0"};
+        }
+
+        std::string_view format_double_buf(char (&buf)[64], double value) noexcept
+        {
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value, std::chars_format::general);
+            return (ec == std::errc{}) ? std::string_view(buf, static_cast<size_t>(ptr - buf))
+                                       : std::string_view{"0"};
+        }
+    } // namespace
+
     RedisCommandBuilder::RedisCommandBuilder(RedisCommandBuilder&& other) noexcept
         : m_encoded(std::move(other.m_encoded))
-        , m_storage(std::move(other.m_storage))
         , m_arg_slices(std::move(other.m_arg_slices))
         , m_commands(std::move(other.m_commands))
         , m_views_dirty(true)
@@ -18,7 +36,6 @@ namespace galay::redis
     {
         if (this != &other) {
             m_encoded = std::move(other.m_encoded);
-            m_storage = std::move(other.m_storage);
             m_arg_slices = std::move(other.m_arg_slices);
             m_commands = std::move(other.m_commands);
             m_arg_views.clear();
@@ -35,7 +52,6 @@ namespace galay::redis
     {
         RedisCommandBuilder cloned;
         cloned.m_encoded = m_encoded;
-        cloned.m_storage = m_storage;
         cloned.m_arg_slices = m_arg_slices;
         cloned.m_commands = m_commands;
         cloned.m_views_dirty = true;
@@ -45,8 +61,6 @@ namespace galay::redis
     void RedisCommandBuilder::clear() noexcept
     {
         m_encoded.clear();
-
-        m_storage.clear();
         m_arg_slices.clear();
         m_commands.clear();
         m_arg_views.clear();
@@ -56,12 +70,11 @@ namespace galay::redis
 
     void RedisCommandBuilder::reserve(size_t command_count, size_t arg_count, size_t storage_bytes)
     {
-        m_encoded.reserve(storage_bytes);
+        m_encoded.reserve(storage_bytes + command_count * 16 + arg_count * 8);
         m_commands.reserve(command_count);
         m_command_views.reserve(command_count);
         m_arg_slices.reserve(arg_count);
         m_arg_views.reserve(arg_count);
-        m_storage.reserve(storage_bytes);
     }
 
     RedisCommandBuilder& RedisCommandBuilder::append(std::string_view cmd)
@@ -69,17 +82,38 @@ namespace galay::redis
         return append(cmd, std::span<const std::string_view>());
     }
 
+    RedisCommandBuilder::Slice RedisCommandBuilder::append_bulk_and_slice(std::string_view value)
+    {
+        m_encoded.push_back('$');
+        protocol::RespEncoder::append_unsigned_decimal(m_encoded, value.size());
+        m_encoded.append("\r\n", 2);
+        const size_t offset = m_encoded.size();
+        if (!value.empty()) {
+            m_encoded.append(value.data(), value.size());
+        }
+        m_encoded.append("\r\n", 2);
+        return Slice{offset, value.size()};
+    }
+
     RedisCommandBuilder& RedisCommandBuilder::append(
         std::string_view cmd,
         std::span<const std::string_view> args)
     {
-        const auto command_slice = append_to_storage(cmd);
+        const size_t encoded_offset = m_encoded.size();
+        const size_t needed = m_encoder.estimate_command_bytes(cmd, args);
+        if (m_encoded.capacity() < encoded_offset + needed) {
+            m_encoded.reserve(std::max(m_encoded.capacity() * 2, encoded_offset + needed));
+        }
+
+        m_encoded.push_back('*');
+        protocol::RespEncoder::append_unsigned_decimal(m_encoded, 1 + args.size());
+        m_encoded.append("\r\n", 2);
+
+        const Slice command_slice = append_bulk_and_slice(cmd);
         const size_t arg_offset = m_arg_slices.size();
         for (const auto arg : args) {
-            m_arg_slices.push_back(append_to_storage(arg));
+            m_arg_slices.push_back(append_bulk_and_slice(arg));
         }
-        const size_t encoded_offset = m_encoded.size();
-        m_encoder.append_command_fast(m_encoded, cmd, args);
         const Slice encoded_slice{encoded_offset, m_encoded.size() - encoded_offset};
         m_commands.push_back(CommandMeta{command_slice, arg_offset, args.size(), encoded_slice});
         m_views_dirty = true;
@@ -129,7 +163,7 @@ namespace galay::redis
         RedisEncodedCommand out;
         out.encoded = std::move(m_encoded);
         out.expected_replies = replies;
-        m_encoded.clear();
+        clear();
         return out;
     }
 
@@ -138,24 +172,7 @@ namespace galay::redis
         return expected_replies == 0 ? 1 : expected_replies;
     }
 
-    RedisCommandBuilder::Slice RedisCommandBuilder::append_to_storage(std::string_view value)
-    {
-        const Slice slice{m_storage.size(), value.size()};
-        if (!value.empty()) {
-            m_storage.append(value.data(), value.size());
-        }
-        return slice;
-    }
-
-    std::string_view RedisCommandBuilder::to_view(Slice slice) const
-    {
-        if (slice.length == 0) {
-            return {};
-        }
-        return std::string_view(m_storage.data() + slice.offset, slice.length);
-    }
-
-    std::string_view RedisCommandBuilder::to_encoded_view(Slice slice) const
+    std::string_view RedisCommandBuilder::to_encoded_view(Slice slice) const noexcept
     {
         if (slice.length == 0) {
             return {};
@@ -171,7 +188,7 @@ namespace galay::redis
 
         m_arg_views.resize(m_arg_slices.size());
         for (size_t i = 0; i < m_arg_slices.size(); ++i) {
-            m_arg_views[i] = to_view(m_arg_slices[i]);
+            m_arg_views[i] = to_encoded_view(m_arg_slices[i]);
         }
 
         m_command_views.resize(m_commands.size());
@@ -182,7 +199,7 @@ namespace galay::redis
                 arg_ptr = m_arg_views.data() + meta.arg_offset;
             }
             m_command_views[i] = RedisCommandView{
-                .command = to_view(meta.command),
+                .command = to_encoded_view(meta.command),
                 .args = std::span<const std::string_view>(arg_ptr, meta.arg_count),
                 .encoded = to_encoded_view(meta.encoded)};
         }
@@ -212,11 +229,7 @@ namespace galay::redis
         std::initializer_list<std::string_view> args,
         size_t expected_replies) const
     {
-        RedisEncodedCommand result;
-        result.expected_replies = normalize_expected_replies(expected_replies);
-        result.encoded.reserve(m_encoder.estimate_command_bytes(cmd, args));
-        m_encoder.append_command_fast(result.encoded, cmd, args);
-        return result;
+        return command(cmd, std::span<const std::string_view>(args.begin(), args.size()), expected_replies);
     }
 
     RedisEncodedCommand RedisCommandBuilder::command(
@@ -244,7 +257,8 @@ namespace galay::redis
 
     RedisEncodedCommand RedisCommandBuilder::select(int32_t db_index) const
     {
-        return command("SELECT", {std::to_string(db_index)});
+        char buf[32];
+        return command("SELECT", std::array<std::string_view, 1>{format_int64_buf(buf, db_index)});
     }
 
     RedisEncodedCommand RedisCommandBuilder::ping() const
@@ -273,6 +287,11 @@ namespace galay::redis
         return command("SUBSCRIBE", channels, channels.empty() ? 1 : channels.size());
     }
 
+    RedisEncodedCommand RedisCommandBuilder::unsubscribe() const
+    {
+        return command("UNSUBSCRIBE", std::span<const std::string_view>(), 1);
+    }
+
     RedisEncodedCommand RedisCommandBuilder::unsubscribe(const std::string& channel) const
     {
         return command("UNSUBSCRIBE", std::array<std::string_view, 1>{channel});
@@ -293,6 +312,11 @@ namespace galay::redis
         return command("PSUBSCRIBE", patterns, patterns.empty() ? 1 : patterns.size());
     }
 
+    RedisEncodedCommand RedisCommandBuilder::punsubscribe() const
+    {
+        return command("PUNSUBSCRIBE", std::span<const std::string_view>(), 1);
+    }
+
     RedisEncodedCommand RedisCommandBuilder::punsubscribe(const std::string& pattern) const
     {
         return command("PUNSUBSCRIBE", std::array<std::string_view, 1>{pattern});
@@ -310,7 +334,9 @@ namespace galay::redis
 
     RedisEncodedCommand RedisCommandBuilder::replicaof(const std::string& host, int32_t port) const
     {
-        return command("REPLICAOF", {host, std::to_string(port)});
+        char port_buf[32];
+        return command("REPLICAOF",
+                       std::array<std::string_view, 2>{host, format_int64_buf(port_buf, port)});
     }
 
     RedisEncodedCommand RedisCommandBuilder::readonly() const
@@ -325,17 +351,17 @@ namespace galay::redis
 
     RedisEncodedCommand RedisCommandBuilder::cluster_info() const
     {
-        return command("CLUSTER", {"INFO"});
+        return command("CLUSTER", std::array<std::string_view, 1>{"INFO"});
     }
 
     RedisEncodedCommand RedisCommandBuilder::cluster_nodes() const
     {
-        return command("CLUSTER", {"NODES"});
+        return command("CLUSTER", std::array<std::string_view, 1>{"NODES"});
     }
 
     RedisEncodedCommand RedisCommandBuilder::cluster_slots() const
     {
-        return command("CLUSTER", {"SLOTS"});
+        return command("CLUSTER", std::array<std::string_view, 1>{"SLOTS"});
     }
 
     RedisEncodedCommand RedisCommandBuilder::get(const std::string& key) const
@@ -352,7 +378,9 @@ namespace galay::redis
                                                     int64_t seconds,
                                                     const std::string& value) const
     {
-        return command("SETEX", {key, std::to_string(seconds), value});
+        char sec_buf[32];
+        return command("SETEX",
+                       std::array<std::string_view, 3>{key, format_int64_buf(sec_buf, seconds), value});
     }
 
     RedisEncodedCommand RedisCommandBuilder::del(const std::string& key) const
@@ -426,7 +454,11 @@ namespace galay::redis
                                                      int64_t start,
                                                      int64_t stop) const
     {
-        return command("LRANGE", {key, std::to_string(start), std::to_string(stop)});
+        char start_buf[32];
+        char stop_buf[32];
+        return command("LRANGE",
+                       std::array<std::string_view, 3>{
+                           key, format_int64_buf(start_buf, start), format_int64_buf(stop_buf, stop)});
     }
 
     RedisEncodedCommand RedisCommandBuilder::sadd(const std::string& key, const std::string& member) const
@@ -453,7 +485,9 @@ namespace galay::redis
                                                    double score,
                                                    const std::string& member) const
     {
-        return command("ZADD", {key, std::to_string(score), member});
+        char score_buf[64];
+        return command("ZADD",
+                       std::array<std::string_view, 3>{key, format_double_buf(score_buf, score), member});
     }
 
     RedisEncodedCommand RedisCommandBuilder::zrem(const std::string& key, const std::string& member) const
@@ -465,7 +499,11 @@ namespace galay::redis
                                                      int64_t start,
                                                      int64_t stop) const
     {
-        return command("ZRANGE", {key, std::to_string(start), std::to_string(stop)});
+        char start_buf[32];
+        char stop_buf[32];
+        return command("ZRANGE",
+                       std::array<std::string_view, 3>{
+                           key, format_int64_buf(start_buf, start), format_int64_buf(stop_buf, stop)});
     }
 
     RedisEncodedCommand RedisCommandBuilder::zscore(const std::string& key,

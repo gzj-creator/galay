@@ -1,9 +1,14 @@
 #include "mysql_protocol.h"
-#include <cstring>
-#include <cstdio>
-#include <charconv>
+
+#if defined(__APPLE__) && defined(__MACH__)
+#include <galay/thirdparty/fast_float/include/fast_float/fast_float.h>
+#endif
+
 #include <algorithm>
+#include <charconv>
 #include <concepts>
+#include <cstdio>
+#include <cstring>
 #include <limits>
 
 namespace galay::mysql::protocol
@@ -88,6 +93,39 @@ void write_len_enc_string(std::string& buf, std::string_view str)
     buf.append(str.data(), str.size());
 }
 
+std::string wrap_mysql_payload(std::string_view payload,
+                               uint8_t sequence_id,
+                               size_t max_packet_size)
+{
+    if (payload.size() > max_packet_size) {
+        return {};
+    }
+
+    const size_t full_chunks = payload.size() / MYSQL_MAX_PACKET_SIZE;
+    const size_t rem = payload.size() % MYSQL_MAX_PACKET_SIZE;
+    const size_t total_headers = (full_chunks + 1) * MYSQL_PACKET_HEADER_SIZE;
+    if (payload.size() > std::numeric_limits<size_t>::max() - total_headers) {
+        return {};
+    }
+
+    std::string packet;
+    packet.reserve(total_headers + payload.size());
+    size_t offset = 0;
+    uint8_t seq = sequence_id;
+    for (size_t c = 0; c < full_chunks; ++c) {
+        write_uint24(packet, MYSQL_MAX_PACKET_SIZE);
+        packet.push_back(static_cast<char>(seq++));
+        packet.append(payload.data() + offset, MYSQL_MAX_PACKET_SIZE);
+        offset += MYSQL_MAX_PACKET_SIZE;
+    }
+    write_uint24(packet, static_cast<uint32_t>(rem));
+    packet.push_back(static_cast<char>(seq));
+    if (rem > 0) {
+        packet.append(payload.data() + offset, rem);
+    }
+    return packet;
+}
+
 std::expected<uint64_t, ParseError> read_len_enc_int(const char* data, size_t len, size_t& consumed)
 {
     if (len < 1) return std::unexpected(ParseError::kIncomplete);
@@ -97,7 +135,6 @@ std::expected<uint64_t, ParseError> read_len_enc_int(const char* data, size_t le
         consumed = 1;
         return first;
     } else if (first == 0xFB) {
-        // NULL indicator in result set rows
         consumed = 1;
         return static_cast<uint64_t>(0xFB);
     } else if (first == 0xFC) {
@@ -150,8 +187,8 @@ std::expected<std::string, ParseError> read_null_term_string(const char* data, s
     const char* end = static_cast<const char*>(memchr(data, '\0', len));
     if (!end) return std::unexpected(ParseError::kIncomplete);
 
-    size_t str_len = end - data;
-    consumed = str_len + 1; // 包含null终止符
+    size_t str_len = static_cast<size_t>(end - data);
+    consumed = str_len + 1;
     return std::string(data, str_len);
 }
 
@@ -176,13 +213,13 @@ MysqlParser::extract_packet(const char* data, size_t len, size_t& consumed)
     if (!header_result) return std::unexpected(header_result.error());
 
     auto& header = header_result.value();
-    size_t total = MYSQL_PACKET_HEADER_SIZE + header.length;
+    size_t total = MYSQL_PACKET_HEADER_SIZE + static_cast<size_t>(header.length);
     if (len < total) return std::unexpected(ParseError::kIncomplete);
 
     consumed = total;
     return PacketView{
         data + MYSQL_PACKET_HEADER_SIZE,
-        header.length,
+        static_cast<size_t>(header.length),
         header.sequence_id
     };
 }
@@ -195,69 +232,55 @@ MysqlParser::parse_handshake(const char* data, size_t len)
     HandshakeV10 hs;
     size_t pos = 0;
 
-    // protocol_version
     hs.protocol_version = static_cast<uint8_t>(data[pos++]);
     if (hs.protocol_version != 10) {
         return std::unexpected(ParseError::kInvalidFormat);
     }
 
-    // server_version (null-terminated)
     size_t consumed = 0;
     auto sv = read_null_term_string(data + pos, len - pos, consumed);
     if (!sv) return std::unexpected(sv.error());
     hs.server_version = std::move(sv.value());
     pos += consumed;
 
-    // connection_id (4 bytes)
     if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
     hs.connection_id = read_uint32(data + pos);
     pos += 4;
 
-    // auth_plugin_data_part_1 (8 bytes)
     if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
     hs.auth_plugin_data.assign(data + pos, 8);
     pos += 8;
 
-    // filler (1 byte, 0x00)
     if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
     pos += 1;
 
-    // capability_flags_lower (2 bytes)
     if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.capability_flags = read_uint16(data + pos);
     pos += 2;
 
     if (pos >= len) {
-        // 最小握手包到此结束
         return hs;
     }
 
-    // character_set (1 byte)
     hs.character_set = static_cast<uint8_t>(data[pos++]);
 
-    // status_flags (2 bytes)
     if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.status_flags = read_uint16(data + pos);
     pos += 2;
 
-    // capability_flags_upper (2 bytes)
     if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
     hs.capability_flags |= (static_cast<uint32_t>(read_uint16(data + pos)) << 16);
     pos += 2;
 
-    // auth_plugin_data_len or 0x00 (1 byte)
     if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
     uint8_t auth_plugin_data_len = static_cast<uint8_t>(data[pos++]);
 
-    // reserved (10 bytes, all 0x00)
     if (pos + 10 > len) return std::unexpected(ParseError::kIncomplete);
     pos += 10;
 
-    // auth_plugin_data_part_2 (if CLIENT_SECURE_CONNECTION)
     if (hs.capability_flags & CLIENT_SECURE_CONNECTION) {
-        size_t part2_len = std::max(13, static_cast<int>(auth_plugin_data_len) - 8);
+        size_t part2_len = static_cast<size_t>(std::max(13, static_cast<int>(auth_plugin_data_len) - 8));
         if (pos + part2_len > len) return std::unexpected(ParseError::kIncomplete);
-        // 追加到auth_plugin_data，去掉末尾的null
         size_t actual_len = part2_len;
         if (actual_len > 0 && data[pos + actual_len - 1] == '\0') {
             actual_len--;
@@ -266,7 +289,6 @@ MysqlParser::parse_handshake(const char* data, size_t len)
         pos += part2_len;
     }
 
-    // auth_plugin_name (if CLIENT_PLUGIN_AUTH)
     if (hs.capability_flags & CLIENT_PLUGIN_AUTH) {
         auto apn = read_null_term_string(data + pos, len - pos, consumed);
         if (apn) {
@@ -302,7 +324,7 @@ MysqlParser::parse_auth_switch_request(const char* data, size_t len)
     return request;
 }
 
-ResponseType MysqlParser::identify_response(uint8_t first_byte, uint32_t payload_len)
+ResponseType MysqlParser::identify_response(uint8_t first_byte, size_t payload_len)
 {
     if (first_byte == 0x00 && payload_len >= 7) {
         return ResponseType::OK;
@@ -313,8 +335,7 @@ ResponseType MysqlParser::identify_response(uint8_t first_byte, uint32_t payload
     } else if (first_byte == 0xFB) {
         return ResponseType::LOCAL_INFILE;
     }
-    // 否则是结果集的列数
-    return ResponseType::OK; // 将作为len_enc_int处理
+    return ResponseType::OK;
 }
 
 std::expected<OkPacket, ParseError>
@@ -323,22 +344,19 @@ MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
     if (len < 1) return std::unexpected(ParseError::kIncomplete);
 
     OkPacket ok;
-    size_t pos = 1; // 跳过0x00标识字节
+    size_t pos = 1;
     size_t consumed = 0;
 
-    // affected_rows (len_enc_int)
     auto ar = read_len_enc_int(data + pos, len - pos, consumed);
     if (!ar) return std::unexpected(ar.error());
     ok.affected_rows = ar.value();
     pos += consumed;
 
-    // last_insert_id (len_enc_int)
     auto li = read_len_enc_int(data + pos, len - pos, consumed);
     if (!li) return std::unexpected(li.error());
     ok.last_insert_id = li.value();
     pos += consumed;
 
-    // status_flags + warnings (if CLIENT_PROTOCOL_41)
     if (capabilities & CLIENT_PROTOCOL_41) {
         if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
         ok.status_flags = read_uint16(data + pos);
@@ -347,7 +365,6 @@ MysqlParser::parse_ok(const char* data, size_t len, uint32_t capabilities)
         pos += 2;
     }
 
-    // info (remaining bytes)
     if (pos < len) {
         ok.info.assign(data + pos, len - pos);
     }
@@ -361,21 +378,18 @@ MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
     if (len < 3) return std::unexpected(ParseError::kIncomplete);
 
     ErrPacket err;
-    size_t pos = 1; // 跳过0xFF标识字节
+    size_t pos = 1;
 
-    // error_code (2 bytes)
     err.error_code = read_uint16(data + pos);
     pos += 2;
 
-    // sql_state_marker + sql_state (if CLIENT_PROTOCOL_41)
     if (capabilities & CLIENT_PROTOCOL_41) {
         if (pos + 6 > len) return std::unexpected(ParseError::kIncomplete);
-        pos += 1; // '#' marker
+        pos += 1;
         err.sql_state.assign(data + pos, 5);
         pos += 5;
     }
 
-    // error_message (remaining bytes)
     if (pos < len) {
         err.error_message.assign(data + pos, len - pos);
     }
@@ -387,15 +401,20 @@ std::expected<EofPacket, ParseError>
 MysqlParser::parse_eof(const char* data, size_t len)
 {
     if (len < 1) return std::unexpected(ParseError::kIncomplete);
+    if (static_cast<uint8_t>(data[0]) != 0xFE) {
+        return std::unexpected(ParseError::kInvalidType);
+    }
 
     EofPacket eof;
-    size_t pos = 1; // 跳过0xFE标识字节
+    size_t pos = 1;
 
     if (pos + 4 <= len) {
         eof.warnings = read_uint16(data + pos);
         pos += 2;
         eof.status_flags = read_uint16(data + pos);
         pos += 2;
+    } else if (pos != len) {
+        return std::unexpected(ParseError::kIncomplete);
     }
 
     return eof;
@@ -408,45 +427,38 @@ MysqlParser::parse_column_definition(const char* data, size_t len)
     size_t pos = 0;
     size_t consumed = 0;
 
-    // catalog (len_enc_string)
     auto cat = read_len_enc_string(data + pos, len - pos, consumed);
     if (!cat) return std::unexpected(cat.error());
     col.catalog = std::move(cat.value());
     pos += consumed;
 
-    // schema
     auto sch = read_len_enc_string(data + pos, len - pos, consumed);
     if (!sch) return std::unexpected(sch.error());
     col.schema = std::move(sch.value());
     pos += consumed;
 
-    // table
     auto tbl = read_len_enc_string(data + pos, len - pos, consumed);
     if (!tbl) return std::unexpected(tbl.error());
     col.table = std::move(tbl.value());
     pos += consumed;
 
-    // org_table
     auto otbl = read_len_enc_string(data + pos, len - pos, consumed);
     if (!otbl) return std::unexpected(otbl.error());
     col.org_table = std::move(otbl.value());
     pos += consumed;
 
-    // name
     auto nm = read_len_enc_string(data + pos, len - pos, consumed);
     if (!nm) return std::unexpected(nm.error());
     col.name = std::move(nm.value());
     pos += consumed;
 
-    // org_name
     auto onm = read_len_enc_string(data + pos, len - pos, consumed);
     if (!onm) return std::unexpected(onm.error());
     col.org_name = std::move(onm.value());
     pos += consumed;
 
-    // fixed-length fields (0x0c length prefix)
     if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
-    pos += 1; // skip length of fixed-length fields (0x0c)
+    pos += 1;
 
     if (pos + 12 > len) return std::unexpected(ParseError::kIncomplete);
     col.character_set = read_uint16(data + pos); pos += 2;
@@ -454,7 +466,7 @@ MysqlParser::parse_column_definition(const char* data, size_t len)
     col.column_type = static_cast<uint8_t>(data[pos]); pos += 1;
     col.flags = read_uint16(data + pos); pos += 2;
     col.decimals = static_cast<uint8_t>(data[pos]); pos += 1;
-    pos += 2; // filler
+    pos += 2;
 
     return col;
 }
@@ -470,7 +482,6 @@ MysqlParser::parse_text_row(const char* data, size_t len, size_t column_count)
         if (pos >= len) return std::unexpected(ParseError::kIncomplete);
 
         if (static_cast<uint8_t>(data[pos]) == 0xFB) {
-            // NULL
             row.push_back(std::nullopt);
             pos += 1;
         } else {
@@ -486,63 +497,102 @@ MysqlParser::parse_text_row(const char* data, size_t len, size_t column_count)
     return row;
 }
 
-std::expected<std::vector<std::optional<std::string_view>>, ParseError>
-MysqlParser::parse_text_row_view(const char* data, size_t len, size_t column_count)
+ParseError MysqlParser::parse_text_row_view_into(
+    const char* data,
+    size_t len,
+    size_t column_count,
+    std::vector<std::optional<std::string_view>>& out)
 {
-    std::vector<std::optional<std::string_view>> row;
-    row.reserve(column_count);
+    out.clear();
+    if (out.capacity() < column_count) {
+        out.reserve(column_count);
+    }
     size_t pos = 0;
-
     for (size_t i = 0; i < column_count; ++i) {
-        if (pos >= len) return std::unexpected(ParseError::kIncomplete);
-
+        if (pos >= len) {
+            out.clear();
+            return ParseError::kIncomplete;
+        }
         if (static_cast<uint8_t>(data[pos]) == 0xFB) {
-            // NULL
-            row.push_back(std::nullopt);
+            out.emplace_back(std::nullopt);
             pos += 1;
         } else {
             size_t consumed = 0;
             auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
-            if (!val) return std::unexpected(val.error());
-            row.push_back(val.value());
+            if (!val) {
+                out.clear();
+                return val.error();
+            }
+            out.emplace_back(val.value());
             pos += consumed;
         }
     }
+    return ParseError::kSuccess;
+}
 
+std::expected<std::vector<std::optional<std::string_view>>, ParseError>
+MysqlParser::parse_text_row_view(const char* data, size_t len, size_t column_count)
+{
+    std::vector<std::optional<std::string_view>> row;
+    const ParseError err = parse_text_row_view_into(data, len, column_count, row);
+    if (err != ParseError::kSuccess) {
+        return std::unexpected(err);
+    }
     return row;
 }
 
-std::expected<std::vector<std::optional<std::string>>, ParseError>
-MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<MysqlField>& fields)
+namespace {
+
+struct ArenaCheckpoint
+{
+    size_t cells_size = 0;
+    size_t blocks_size = 0;
+    size_t last_block_size = 0;
+
+    static ArenaCheckpoint capture(const detail::MysqlResultArena& arena) noexcept
+    {
+        return ArenaCheckpoint{
+            arena.cells.size(),
+            arena.blocks.size(),
+            arena.blocks.empty() ? 0 : arena.blocks.back().size()
+        };
+    }
+
+    void rollback(detail::MysqlResultArena& arena) const noexcept
+    {
+        arena.cells.resize(cells_size);
+        while (arena.blocks.size() > blocks_size) {
+            arena.blocks.pop_back();
+        }
+        if (!arena.blocks.empty() && blocks_size > 0) {
+            arena.blocks.back().resize(last_block_size);
+        }
+    }
+};
+
+template <typename EmitNullFn, typename EmitBytesFn>
+ParseError decode_binary_row_cells(const char* data,
+                                   size_t len,
+                                   const std::vector<MysqlField>& fields,
+                                   EmitNullFn&& emit_null,
+                                   EmitBytesFn&& emit_bytes)
 {
     const size_t column_count = fields.size();
     const size_t null_bitmap_len = (column_count + 7 + 2) / 8;
     if (len < 1 + null_bitmap_len) {
-        return std::unexpected(ParseError::kIncomplete);
+        return ParseError::kIncomplete;
     }
     if (static_cast<uint8_t>(data[0]) != 0x00) {
-        return std::unexpected(ParseError::kInvalidFormat);
+        return ParseError::kInvalidFormat;
     }
 
     const auto* null_bitmap = reinterpret_cast<const uint8_t*>(data + 1);
     size_t pos = 1 + null_bitmap_len;
 
-    std::vector<std::optional<std::string>> row;
-    row.reserve(column_count);
-
-    auto format_float = [](auto value) -> std::string {
-        char buf[64];
-        auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-        if (ec == std::errc{}) {
-            return std::string(buf, static_cast<size_t>(ptr - buf));
-        }
-        return std::to_string(value);
-    };
-
     for (size_t i = 0; i < column_count; ++i) {
         const size_t bit_index = i + 2;
         if ((null_bitmap[bit_index >> 3] & (1u << (bit_index & 7))) != 0) {
-            row.push_back(std::nullopt);
+            emit_null();
             continue;
         }
 
@@ -551,133 +601,169 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
 
         switch (type) {
         case MysqlFieldType::NULL_TYPE:
-            row.push_back(std::nullopt);
+            emit_null();
             break;
 
         case MysqlFieldType::TINY: {
-            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 1 > len) return ParseError::kIncomplete;
             const uint8_t raw = static_cast<uint8_t>(data[pos++]);
+            char buf[16];
             if (is_unsigned) {
-                row.emplace_back(std::to_string(static_cast<unsigned int>(raw)));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<unsigned int>(raw));
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             } else {
-                row.emplace_back(std::to_string(static_cast<int>(static_cast<int8_t>(raw))));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<int>(static_cast<int8_t>(raw)));
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             }
             break;
         }
 
         case MysqlFieldType::SHORT:
         case MysqlFieldType::YEAR: {
-            if (pos + 2 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 2 > len) return ParseError::kIncomplete;
             const uint16_t raw = read_uint16(data + pos);
             pos += 2;
+            char buf[16];
             if (is_unsigned || type == MysqlFieldType::YEAR) {
-                row.emplace_back(std::to_string(raw));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), raw);
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             } else {
-                row.emplace_back(std::to_string(static_cast<int16_t>(raw)));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<int16_t>(raw));
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             }
             break;
         }
 
         case MysqlFieldType::LONG:
         case MysqlFieldType::INT24: {
-            if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 4 > len) return ParseError::kIncomplete;
             const uint32_t raw = read_uint32(data + pos);
             pos += 4;
+            char buf[24];
             if (is_unsigned) {
-                row.emplace_back(std::to_string(raw));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), raw);
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             } else {
-                row.emplace_back(std::to_string(static_cast<int32_t>(raw)));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<int32_t>(raw));
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             }
             break;
         }
 
         case MysqlFieldType::LONGLONG: {
-            if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 8 > len) return ParseError::kIncomplete;
             const uint64_t raw = read_uint64(data + pos);
             pos += 8;
+            char buf[32];
             if (is_unsigned) {
-                row.emplace_back(std::to_string(raw));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), raw);
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             } else {
-                row.emplace_back(std::to_string(static_cast<int64_t>(raw)));
+                auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<int64_t>(raw));
+                emit_bytes(buf, ec == std::errc{} ? static_cast<size_t>(ptr - buf) : 0);
             }
             break;
         }
 
         case MysqlFieldType::FLOAT: {
-            if (pos + 4 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 4 > len) return ParseError::kIncomplete;
             const uint32_t bits = read_uint32(data + pos);
             pos += 4;
             float val = 0.0f;
             std::memcpy(&val, &bits, sizeof(val));
-            row.emplace_back(format_float(val));
+            char buf[64];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+            if (ec == std::errc{}) {
+                emit_bytes(buf, static_cast<size_t>(ptr - buf));
+            } else {
+                const std::string s = std::to_string(val);
+                emit_bytes(s.data(), s.size());
+            }
             break;
         }
 
         case MysqlFieldType::DOUBLE: {
-            if (pos + 8 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 8 > len) return ParseError::kIncomplete;
             const uint64_t bits = read_uint64(data + pos);
             pos += 8;
             double val = 0.0;
             std::memcpy(&val, &bits, sizeof(val));
-            row.emplace_back(format_float(val));
+            char buf[64];
+            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+            if (ec == std::errc{}) {
+                emit_bytes(buf, static_cast<size_t>(ptr - buf));
+            } else {
+                const std::string s = std::to_string(val);
+                emit_bytes(s.data(), s.size());
+            }
             break;
         }
 
         case MysqlFieldType::DATE:
+        case MysqlFieldType::NEWDATE:
         case MysqlFieldType::DATETIME:
         case MysqlFieldType::TIMESTAMP: {
-            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 1 > len) return ParseError::kIncomplete;
             const uint8_t dlen = static_cast<uint8_t>(data[pos++]);
-            if (pos + dlen > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + dlen > len) return ParseError::kIncomplete;
+            const bool is_date_only = (type == MysqlFieldType::DATE || type == MysqlFieldType::NEWDATE);
             char buf[64];
             int n = 0;
             if (dlen == 0) {
                 n = std::snprintf(buf, sizeof(buf),
-                    type == MysqlFieldType::DATE ? "0000-00-00" : "0000-00-00 00:00:00");
-            } else if (dlen >= 4) {
+                    is_date_only ? "0000-00-00" : "0000-00-00 00:00:00");
+            } else if (dlen == 4) {
                 const uint16_t year = read_uint16(data + pos);
                 const uint8_t month = static_cast<uint8_t>(data[pos + 2]);
                 const uint8_t day = static_cast<uint8_t>(data[pos + 3]);
-                if (dlen >= 11) {
-                    const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
-                    const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
-                    const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
-                    const uint32_t micro = read_uint32(data + pos + 7);
-                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u.%06u",
-                                      year, month, day, hour, minute, second, micro);
-                } else if (dlen >= 7) {
-                    const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
-                    const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
-                    const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
-                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
-                                      year, month, day, hour, minute, second);
-                } else {
+                if (is_date_only) {
                     n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u", year, month, day);
+                } else {
+                    n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u 00:00:00", year, month, day);
                 }
+            } else if (dlen == 7) {
+                const uint16_t year = read_uint16(data + pos);
+                const uint8_t month = static_cast<uint8_t>(data[pos + 2]);
+                const uint8_t day = static_cast<uint8_t>(data[pos + 3]);
+                const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
+                const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
+                const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
+                n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u",
+                                  year, month, day, hour, minute, second);
+            } else if (dlen == 11) {
+                const uint16_t year = read_uint16(data + pos);
+                const uint8_t month = static_cast<uint8_t>(data[pos + 2]);
+                const uint8_t day = static_cast<uint8_t>(data[pos + 3]);
+                const uint8_t hour = static_cast<uint8_t>(data[pos + 4]);
+                const uint8_t minute = static_cast<uint8_t>(data[pos + 5]);
+                const uint8_t second = static_cast<uint8_t>(data[pos + 6]);
+                const uint32_t micro = read_uint32(data + pos + 7);
+                n = std::snprintf(buf, sizeof(buf), "%04u-%02u-%02u %02u:%02u:%02u.%06u",
+                                  year, month, day, hour, minute, second, micro);
             } else {
-                return std::unexpected(ParseError::kInvalidFormat);
+                return ParseError::kInvalidFormat;
             }
             pos += dlen;
-            row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
+            emit_bytes(buf, n > 0 ? static_cast<size_t>(n) : 0);
             break;
         }
 
         case MysqlFieldType::TIME: {
-            if (pos + 1 > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + 1 > len) return ParseError::kIncomplete;
             const uint8_t tlen = static_cast<uint8_t>(data[pos++]);
-            if (pos + tlen > len) return std::unexpected(ParseError::kIncomplete);
+            if (pos + tlen > len) return ParseError::kIncomplete;
             char buf[64];
             int n = 0;
             if (tlen == 0) {
                 n = std::snprintf(buf, sizeof(buf), "00:00:00");
-            } else if (tlen >= 8) {
+            } else if (tlen == 8 || tlen == 12) {
                 const bool negative = static_cast<uint8_t>(data[pos]) != 0;
                 const uint32_t days = read_uint32(data + pos + 1);
                 const uint8_t hour = static_cast<uint8_t>(data[pos + 5]);
                 const uint8_t minute = static_cast<uint8_t>(data[pos + 6]);
                 const uint8_t second = static_cast<uint8_t>(data[pos + 7]);
                 const uint64_t total_hours = static_cast<uint64_t>(days) * 24ULL + hour;
-                if (tlen >= 12) {
+                if (tlen == 12) {
                     const uint32_t micro = read_uint32(data + pos + 8);
                     n = std::snprintf(buf, sizeof(buf), "%s%02llu:%02u:%02u.%06u",
                                       negative ? "-" : "",
@@ -690,26 +776,103 @@ MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<My
                                       minute, second);
                 }
             } else {
-                return std::unexpected(ParseError::kInvalidFormat);
+                return ParseError::kInvalidFormat;
             }
             pos += tlen;
-            row.emplace_back(std::string(buf, n > 0 ? static_cast<size_t>(n) : 0));
+            emit_bytes(buf, n > 0 ? static_cast<size_t>(n) : 0);
             break;
         }
 
         default: {
             size_t consumed = 0;
             auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
-            if (!val) return std::unexpected(val.error());
-            const std::string_view view = val.value();
-            row.emplace_back(std::string(view.data(), view.size()));
+            if (!val) return val.error();
+            emit_bytes(val->data(), val->size());
             pos += consumed;
             break;
         }
         }
     }
 
+    if (pos != len) {
+        return ParseError::kInvalidFormat;
+    }
+    return ParseError::kSuccess;
+}
+
+} // namespace
+
+ParseError MysqlParser::parse_text_row_into_result(const char* data,
+                                                   size_t len,
+                                                   size_t column_count,
+                                                   MysqlResultSet& result)
+{
+    auto& arena = result.ensure_arena();
+    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
+    size_t pos = 0;
+
+    for (size_t i = 0; i < column_count; ++i) {
+        if (pos >= len) {
+            ckpt.rollback(arena);
+            return ParseError::kIncomplete;
+        }
+        if (static_cast<uint8_t>(data[pos]) == 0xFB) {
+            arena.append_null();
+            pos += 1;
+        } else {
+            size_t consumed = 0;
+            auto val = read_len_enc_string_view(data + pos, len - pos, consumed);
+            if (!val) {
+                ckpt.rollback(arena);
+                return val.error();
+            }
+            arena.append_bytes(val->data(), val->size());
+            pos += consumed;
+        }
+    }
+
+    result.commit_arena_row(row_offset, static_cast<uint32_t>(column_count));
+    return ParseError::kSuccess;
+}
+
+std::expected<std::vector<std::optional<std::string>>, ParseError>
+MysqlParser::parse_binary_row(const char* data, size_t len, const std::vector<MysqlField>& fields)
+{
+    std::vector<std::optional<std::string>> row;
+    row.reserve(fields.size());
+    const ParseError err = decode_binary_row_cells(
+        data,
+        len,
+        fields,
+        [&]() { row.emplace_back(std::nullopt); },
+        [&](const char* bytes, size_t n) { row.emplace_back(std::string(bytes, n)); });
+    if (err != ParseError::kSuccess) {
+        return std::unexpected(err);
+    }
     return row;
+}
+
+ParseError MysqlParser::parse_binary_row_into_result(const char* data,
+                                                     size_t len,
+                                                     const std::vector<MysqlField>& fields,
+                                                     MysqlResultSet& result)
+{
+    auto& arena = result.ensure_arena();
+    const ArenaCheckpoint ckpt = ArenaCheckpoint::capture(arena);
+    const uint32_t row_offset = static_cast<uint32_t>(arena.cells.size());
+    const ParseError err = decode_binary_row_cells(
+        data,
+        len,
+        fields,
+        [&]() { arena.append_null(); },
+        [&](const char* bytes, size_t n) { arena.append_bytes(bytes, n); });
+    if (err != ParseError::kSuccess) {
+        ckpt.rollback(arena);
+        return err;
+    }
+    result.commit_arena_row(row_offset, static_cast<uint32_t>(fields.size()));
+    return ParseError::kSuccess;
 }
 
 std::expected<StmtPrepareOkPacket, ParseError>
@@ -718,12 +881,12 @@ MysqlParser::parse_stmt_prepare_ok(const char* data, size_t len)
     if (len < 12) return std::unexpected(ParseError::kIncomplete);
 
     StmtPrepareOkPacket pkt;
-    size_t pos = 1; // 跳过0x00标识字节
+    size_t pos = 1;
 
     pkt.statement_id = read_uint32(data + pos); pos += 4;
     pkt.num_columns = read_uint16(data + pos); pos += 2;
     pkt.num_params = read_uint16(data + pos); pos += 2;
-    pos += 1; // filler
+    pos += 1;
     pkt.warning_count = read_uint16(data + pos); pos += 2;
 
     return pkt;
@@ -741,11 +904,324 @@ concept StmtExecuteParamSpan = requires(const ParamSpan& params, size_t i) {
     { *params[i] } -> std::convertible_to<std::string_view>;
 };
 
+bool parse_exact_u32(std::string_view sv, uint32_t& out) noexcept
+{
+    if (sv.empty()) return false;
+    auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), out);
+    return ec == std::errc{} && ptr == sv.data() + sv.size();
+}
+
+bool parse_microseconds_6(std::string_view sv, uint32_t& micro) noexcept
+{
+    if (sv.empty() || sv.size() > 6) return false;
+    uint32_t raw = 0;
+    if (!parse_exact_u32(sv, raw)) return false;
+    for (size_t k = sv.size(); k < 6; ++k) {
+        raw *= 10U;
+    }
+    micro = raw;
+    return true;
+}
+
+bool encode_binary_datetime_param(std::string_view sv, std::string& out)
+{
+    if (sv.size() < 10 || sv[4] != '-' || sv[7] != '-') {
+        return false;
+    }
+    uint32_t year = 0;
+    uint32_t month = 0;
+    uint32_t day = 0;
+    if (!parse_exact_u32(sv.substr(0, 4), year) || year > 9999U ||
+        !parse_exact_u32(sv.substr(5, 2), month) || month > 12U ||
+        !parse_exact_u32(sv.substr(8, 2), day) || day > 31U) {
+        return false;
+    }
+    if (sv.size() == 10) {
+        if (year == 0 && month == 0 && day == 0) {
+            out.push_back(0);
+            return true;
+        }
+        out.push_back(4);
+        write_uint16(out, static_cast<uint16_t>(year));
+        out.push_back(static_cast<char>(month));
+        out.push_back(static_cast<char>(day));
+        return true;
+    }
+    if (sv.size() < 19 || (sv[10] != ' ' && sv[10] != 'T') || sv[13] != ':' || sv[16] != ':') {
+        return false;
+    }
+    uint32_t hour = 0;
+    uint32_t minute = 0;
+    uint32_t second = 0;
+    if (!parse_exact_u32(sv.substr(11, 2), hour) || hour > 23U ||
+        !parse_exact_u32(sv.substr(14, 2), minute) || minute > 59U ||
+        !parse_exact_u32(sv.substr(17, 2), second) || second > 59U) {
+        return false;
+    }
+    if (sv.size() == 19) {
+        if (year == 0 && month == 0 && day == 0 && hour == 0 && minute == 0 && second == 0) {
+            out.push_back(0);
+            return true;
+        }
+        out.push_back(7);
+        write_uint16(out, static_cast<uint16_t>(year));
+        out.push_back(static_cast<char>(month));
+        out.push_back(static_cast<char>(day));
+        out.push_back(static_cast<char>(hour));
+        out.push_back(static_cast<char>(minute));
+        out.push_back(static_cast<char>(second));
+        return true;
+    }
+    if (sv[19] != '.') {
+        return false;
+    }
+    uint32_t micro = 0;
+    if (!parse_microseconds_6(sv.substr(20), micro)) {
+        return false;
+    }
+    out.push_back(11);
+    write_uint16(out, static_cast<uint16_t>(year));
+    out.push_back(static_cast<char>(month));
+    out.push_back(static_cast<char>(day));
+    out.push_back(static_cast<char>(hour));
+    out.push_back(static_cast<char>(minute));
+    out.push_back(static_cast<char>(second));
+    write_uint32(out, micro);
+    return true;
+}
+
+bool encode_binary_time_param(std::string_view sv, std::string& out)
+{
+    if (sv.empty()) return false;
+    uint8_t negative = 0;
+    if (sv.front() == '-') {
+        negative = 1;
+        sv.remove_prefix(1);
+    }
+    const size_t c1 = sv.find(':');
+    if (c1 == std::string_view::npos) return false;
+    const size_t c2 = sv.find(':', c1 + 1);
+    if (c2 == std::string_view::npos) return false;
+
+    uint32_t total_hours = 0;
+    uint32_t minute = 0;
+    if (!parse_exact_u32(sv.substr(0, c1), total_hours) ||
+        !parse_exact_u32(sv.substr(c1 + 1, c2 - c1 - 1), minute) || minute > 59U) {
+        return false;
+    }
+    std::string_view sec_part = sv.substr(c2 + 1);
+    uint32_t second = 0;
+    uint32_t micro = 0;
+    bool has_micro = false;
+    const size_t dot = sec_part.find('.');
+    if (dot == std::string_view::npos) {
+        if (!parse_exact_u32(sec_part, second) || second > 59U) return false;
+    } else {
+        has_micro = true;
+        if (!parse_exact_u32(sec_part.substr(0, dot), second) || second > 59U ||
+            !parse_microseconds_6(sec_part.substr(dot + 1), micro)) {
+            return false;
+        }
+    }
+
+    const uint32_t days = total_hours / 24U;
+    const uint8_t hour = static_cast<uint8_t>(total_hours % 24U);
+    if (days == 0 && hour == 0 && minute == 0 && second == 0 && micro == 0) {
+        out.push_back(0);
+        return true;
+    }
+    if (has_micro && micro != 0) {
+        out.push_back(12);
+        out.push_back(static_cast<char>(negative));
+        write_uint32(out, days);
+        out.push_back(static_cast<char>(hour));
+        out.push_back(static_cast<char>(minute));
+        out.push_back(static_cast<char>(second));
+        write_uint32(out, micro);
+    } else {
+        out.push_back(8);
+        out.push_back(static_cast<char>(negative));
+        write_uint32(out, days);
+        out.push_back(static_cast<char>(hour));
+        out.push_back(static_cast<char>(minute));
+        out.push_back(static_cast<char>(second));
+    }
+    return true;
+}
+
+bool encode_typed_stmt_param(MysqlFieldType declared_type,
+                             std::string_view sv,
+                             uint8_t& wire_type_out,
+                             uint8_t& unsigned_flag_out,
+                             std::string& payload)
+{
+    wire_type_out = static_cast<uint8_t>(declared_type);
+    unsigned_flag_out = 0x00;
+
+    switch (declared_type) {
+    case MysqlFieldType::NULL_TYPE:
+        return false;
+
+    case MysqlFieldType::TINY: {
+        if (sv.empty()) return false;
+        int64_t signed_val = 0;
+        auto [sptr, sec] = std::from_chars(sv.data(), sv.data() + sv.size(), signed_val);
+        if (sec == std::errc{} && sptr == sv.data() + sv.size()) {
+            if (signed_val >= -128 && signed_val <= 127) {
+                payload.push_back(static_cast<char>(static_cast<int8_t>(signed_val)));
+                return true;
+            }
+            if (signed_val >= 0 && signed_val <= 255) {
+                unsigned_flag_out = 0x80;
+                payload.push_back(static_cast<char>(static_cast<uint8_t>(signed_val)));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    case MysqlFieldType::SHORT: {
+        if (sv.empty()) return false;
+        int64_t signed_val = 0;
+        auto [sptr, sec] = std::from_chars(sv.data(), sv.data() + sv.size(), signed_val);
+        if (sec == std::errc{} && sptr == sv.data() + sv.size()) {
+            if (signed_val >= -32768 && signed_val <= 32767) {
+                write_uint16(payload, static_cast<uint16_t>(static_cast<int16_t>(signed_val)));
+                return true;
+            }
+            if (signed_val >= 0 && signed_val <= 65535) {
+                unsigned_flag_out = 0x80;
+                write_uint16(payload, static_cast<uint16_t>(signed_val));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    case MysqlFieldType::YEAR: {
+        uint32_t year_val = 0;
+        if (!parse_exact_u32(sv, year_val) || year_val > 65535U) {
+            return false;
+        }
+        unsigned_flag_out = 0x80;
+        write_uint16(payload, static_cast<uint16_t>(year_val));
+        return true;
+    }
+
+    case MysqlFieldType::LONG:
+    case MysqlFieldType::INT24: {
+        if (sv.empty()) return false;
+        wire_type_out = static_cast<uint8_t>(MysqlFieldType::LONG);
+        int64_t signed_val = 0;
+        auto [sptr, sec] = std::from_chars(sv.data(), sv.data() + sv.size(), signed_val);
+        if (sec == std::errc{} && sptr == sv.data() + sv.size()) {
+            if (signed_val >= std::numeric_limits<int32_t>::min() &&
+                signed_val <= std::numeric_limits<int32_t>::max()) {
+                write_uint32(payload, static_cast<uint32_t>(static_cast<int32_t>(signed_val)));
+                return true;
+            }
+            if (signed_val >= 0 && signed_val <= std::numeric_limits<uint32_t>::max()) {
+                unsigned_flag_out = 0x80;
+                write_uint32(payload, static_cast<uint32_t>(signed_val));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    case MysqlFieldType::LONGLONG: {
+        if (sv.empty()) return false;
+        int64_t signed_val = 0;
+        auto [sptr, sec] = std::from_chars(sv.data(), sv.data() + sv.size(), signed_val);
+        if (sec == std::errc{} && sptr == sv.data() + sv.size()) {
+            write_uint64(payload, static_cast<uint64_t>(signed_val));
+            return true;
+        }
+        if (sv.front() != '-') {
+            uint64_t unsigned_val = 0;
+            auto [uptr, uec] = std::from_chars(sv.data(), sv.data() + sv.size(), unsigned_val);
+            if (uec == std::errc{} && uptr == sv.data() + sv.size()) {
+                unsigned_flag_out = 0x80;
+                write_uint64(payload, unsigned_val);
+                return true;
+            }
+        }
+        return false;
+    }
+
+    case MysqlFieldType::FLOAT: {
+        if (sv.empty()) return false;
+        float val = 0.0f;
+#if defined(__APPLE__) && defined(__MACH__)
+        auto [ptr, ec] = fast_float::from_chars(sv.data(), sv.data() + sv.size(), val);
+#else
+        auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+#endif
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+            return false;
+        }
+        uint32_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        write_uint32(payload, bits);
+        return true;
+    }
+
+    case MysqlFieldType::DOUBLE: {
+        if (sv.empty()) return false;
+        double val = 0.0;
+#if defined(__APPLE__) && defined(__MACH__)
+        auto [ptr, ec] = fast_float::from_chars(sv.data(), sv.data() + sv.size(), val);
+#else
+        auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), val);
+#endif
+        if (ec != std::errc{} || ptr != sv.data() + sv.size()) {
+            return false;
+        }
+        uint64_t bits = 0;
+        std::memcpy(&bits, &val, sizeof(bits));
+        write_uint64(payload, bits);
+        return true;
+    }
+
+    case MysqlFieldType::DATE:
+    case MysqlFieldType::NEWDATE:
+    case MysqlFieldType::DATETIME:
+    case MysqlFieldType::TIMESTAMP:
+        if (declared_type == MysqlFieldType::NEWDATE) {
+            wire_type_out = static_cast<uint8_t>(MysqlFieldType::DATE);
+        }
+        return encode_binary_datetime_param(sv, payload);
+
+    case MysqlFieldType::TIME:
+        return encode_binary_time_param(sv, payload);
+
+    case MysqlFieldType::DECIMAL:
+    case MysqlFieldType::NEWDECIMAL:
+    case MysqlFieldType::VARCHAR:
+    case MysqlFieldType::BIT:
+    case MysqlFieldType::JSON:
+    case MysqlFieldType::ENUM:
+    case MysqlFieldType::SET:
+    case MysqlFieldType::TINY_BLOB:
+    case MysqlFieldType::MEDIUM_BLOB:
+    case MysqlFieldType::LONG_BLOB:
+    case MysqlFieldType::BLOB:
+    case MysqlFieldType::VAR_STRING:
+    case MysqlFieldType::STRING:
+    case MysqlFieldType::GEOMETRY:
+        write_len_enc_string(payload, sv);
+        return true;
+    }
+
+    return false;
+}
+
 template<StmtExecuteParamSpan ParamSpan>
 std::string encode_stmt_execute_impl(uint32_t stmt_id,
-                                  ParamSpan params,
-                                  std::span<const uint8_t> param_types,
-                                  uint8_t sequence_id)
+                                     ParamSpan params,
+                                     std::span<const uint8_t> param_types,
+                                     uint8_t sequence_id,
+                                     size_t max_packet_size)
 {
     auto len_enc_size = [](size_t n) -> size_t {
         if (n < 251) return 1;
@@ -754,7 +1230,7 @@ std::string encode_stmt_execute_impl(uint32_t stmt_id,
         return 9;
     };
 
-    size_t payload_reserve = 10; // cmd(1) + stmt_id(4) + flags(1) + iteration_count(4)
+    size_t payload_reserve = 10;
     if (!params.empty()) {
         const size_t null_bitmap_len = (params.size() + 7) / 8;
         payload_reserve += null_bitmap_len + 1 + params.size() * 2;
@@ -769,19 +1245,12 @@ std::string encode_stmt_execute_impl(uint32_t stmt_id,
     std::string payload;
     payload.reserve(payload_reserve);
     payload.push_back(static_cast<char>(CommandType::COM_STMT_EXECUTE));
-
-    // statement_id (4 bytes)
     write_uint32(payload, stmt_id);
-
-    // flags (1 byte) - CURSOR_TYPE_NO_CURSOR
     payload.push_back(0x00);
-
-    // iteration_count (4 bytes) - always 1
     write_uint32(payload, 1);
 
     if (!params.empty()) {
-        // NULL bitmap
-        size_t null_bitmap_len = (params.size() + 7) / 8;
+        const size_t null_bitmap_len = (params.size() + 7) / 8;
         const size_t null_bitmap_pos = payload.size();
         payload.append(null_bitmap_len, '\0');
         for (size_t i = 0; i < params.size(); ++i) {
@@ -790,68 +1259,100 @@ std::string encode_stmt_execute_impl(uint32_t stmt_id,
             }
         }
 
-        // new_params_bound_flag (1 byte)
         payload.push_back(0x01);
 
-        // parameter types (2 bytes each)
+        const size_t types_pos = payload.size();
+        payload.append(params.size() * 2, '\0');
+
         for (size_t i = 0; i < params.size(); ++i) {
-            if (i < param_types.size()) {
-                payload.push_back(static_cast<char>(param_types[i]));
-            } else {
-                payload.push_back(static_cast<char>(MysqlFieldType::VAR_STRING));
+            const MysqlFieldType declared = (i < param_types.size())
+                ? static_cast<MysqlFieldType>(param_types[i])
+                : MysqlFieldType::VAR_STRING;
+            if (!params[i].has_value()) {
+                const uint8_t null_type = (i < param_types.size())
+                    ? param_types[i]
+                    : static_cast<uint8_t>(MysqlFieldType::NULL_TYPE);
+                payload[types_pos + i * 2] = static_cast<char>(null_type);
+                payload[types_pos + i * 2 + 1] = 0x00;
+                continue;
             }
-            payload.push_back(0x00); // unsigned flag
-        }
-
-        // parameter values
-        for (const auto& param : params) {
-            if (param.has_value()) {
-                write_len_enc_string(payload, std::string_view(*param));
+            uint8_t wire_type = static_cast<uint8_t>(declared);
+            uint8_t unsigned_flag = 0x00;
+            if (!encode_typed_stmt_param(declared,
+                                         std::string_view(*params[i]),
+                                         wire_type,
+                                         unsigned_flag,
+                                         payload)) {
+                return {};
             }
+            payload[types_pos + i * 2] = static_cast<char>(wire_type);
+            payload[types_pos + i * 2 + 1] = static_cast<char>(unsigned_flag);
         }
     }
 
-    if (payload.size() > MYSQL_MAX_PACKET_SIZE) {
-        return {};
-    }
-
-    std::string packet;
-    packet.reserve(MYSQL_PACKET_HEADER_SIZE + payload.size());
-    write_uint24(packet, static_cast<uint32_t>(payload.size()));
-    packet.push_back(static_cast<char>(sequence_id));
-    packet.append(payload.data(), payload.size());
-    return packet;
+    return wrap_mysql_payload(payload, sequence_id, max_packet_size);
 }
 
 } // namespace
 
 std::string MysqlEncoder::wrap_packet(std::string_view payload, uint8_t sequence_id)
 {
-    if (payload.size() > MYSQL_MAX_PACKET_SIZE) {
-        return {};
-    }
+    return wrap_mysql_payload(payload, sequence_id, m_max_packet_size);
+}
 
-    std::string packet;
-    packet.reserve(MYSQL_PACKET_HEADER_SIZE + payload.size());
-    write_uint24(packet, static_cast<uint32_t>(payload.size()));
-    packet.push_back(static_cast<char>(sequence_id));
-    packet.append(payload.data(), payload.size());
-    return packet;
+std::string MysqlEncoder::encode_raw_packet(std::string_view payload, uint8_t sequence_id)
+{
+    return wrap_packet(payload, sequence_id);
 }
 
 std::string MysqlEncoder::encode_simple_command(CommandType cmd, std::string_view payload, uint8_t sequence_id)
 {
-    if (payload.size() > MYSQL_MAX_PACKET_SIZE - 1U) {
+    if (m_max_packet_size < 1U || payload.size() > m_max_packet_size - 1U) {
         return {};
     }
 
-    const uint32_t payload_len = 1U + static_cast<uint32_t>(payload.size());
+    const size_t total_len = 1U + payload.size();
+    if (total_len < MYSQL_MAX_PACKET_SIZE) {
+        std::string packet;
+        packet.reserve(MYSQL_PACKET_HEADER_SIZE + total_len);
+        write_uint24(packet, static_cast<uint32_t>(total_len));
+        packet.push_back(static_cast<char>(sequence_id));
+        packet.push_back(static_cast<char>(cmd));
+        packet.append(payload.data(), payload.size());
+        return packet;
+    }
+
+    const size_t full_chunks = total_len / MYSQL_MAX_PACKET_SIZE;
+    const size_t rem = total_len % MYSQL_MAX_PACKET_SIZE;
+    const size_t total_headers = (full_chunks + 1) * MYSQL_PACKET_HEADER_SIZE;
+    if (total_len > std::numeric_limits<size_t>::max() - total_headers) {
+        return {};
+    }
+
     std::string packet;
-    packet.reserve(MYSQL_PACKET_HEADER_SIZE + payload_len);
-    write_uint24(packet, payload_len);
-    packet.push_back(static_cast<char>(sequence_id));
+    packet.reserve(total_headers + total_len);
+
+    uint8_t seq = sequence_id;
+    // First full packet: 1-byte cmd + (0xFFFFFF - 1) bytes of payload
+    write_uint24(packet, MYSQL_MAX_PACKET_SIZE);
+    packet.push_back(static_cast<char>(seq++));
     packet.push_back(static_cast<char>(cmd));
-    packet.append(payload.data(), payload.size());
+    const size_t first_payload_chunk = MYSQL_MAX_PACKET_SIZE - 1U;
+    packet.append(payload.data(), first_payload_chunk);
+    size_t offset = first_payload_chunk;
+
+    for (size_t c = 1; c < full_chunks; ++c) {
+        write_uint24(packet, MYSQL_MAX_PACKET_SIZE);
+        packet.push_back(static_cast<char>(seq++));
+        packet.append(payload.data() + offset, MYSQL_MAX_PACKET_SIZE);
+        offset += MYSQL_MAX_PACKET_SIZE;
+    }
+
+    write_uint24(packet, static_cast<uint32_t>(rem));
+    packet.push_back(static_cast<char>(seq));
+    if (rem > 0) {
+        packet.append(payload.data() + offset, rem);
+    }
     return packet;
 }
 
@@ -871,26 +1372,39 @@ std::string MysqlEncoder::encode_ssl_request(uint32_t capabilities,
 
 std::string MysqlEncoder::encode_handshake_response(const HandshakeResponse41& resp, uint8_t sequence_id)
 {
+    if (resp.username.find('\0') != std::string::npos) {
+        return {};
+    }
+    if ((resp.capability_flags & CLIENT_CONNECT_WITH_DB) &&
+        resp.database.find('\0') != std::string::npos) {
+        return {};
+    }
+    if ((resp.capability_flags & CLIENT_PLUGIN_AUTH) &&
+        resp.auth_plugin_name.find('\0') != std::string::npos) {
+        return {};
+    }
+    if (!(resp.capability_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA)) {
+        if (resp.capability_flags & CLIENT_SECURE_CONNECTION) {
+            if (resp.auth_response.size() > 255U) {
+                return {};
+            }
+        } else if (resp.auth_response.find('\0') != std::string::npos) {
+            return {};
+        }
+    }
+
     std::string payload;
-    payload.reserve(128);
+    payload.reserve(128 + resp.username.size() + resp.auth_response.size() +
+                    resp.database.size() + resp.auth_plugin_name.size());
 
-    // capability_flags (4 bytes)
     write_uint32(payload, resp.capability_flags);
-
-    // max_packet_size (4 bytes)
     write_uint32(payload, resp.max_packet_size);
-
-    // character_set (1 byte)
     payload.push_back(static_cast<char>(resp.character_set));
-
-    // reserved (23 bytes, all 0x00)
     payload.append(23, '\0');
 
-    // username (null-terminated)
     payload.append(resp.username);
     payload.push_back('\0');
 
-    // auth_response
     if (resp.capability_flags & CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA) {
         write_len_enc_string(payload, resp.auth_response);
     } else if (resp.capability_flags & CLIENT_SECURE_CONNECTION) {
@@ -901,13 +1415,11 @@ std::string MysqlEncoder::encode_handshake_response(const HandshakeResponse41& r
         payload.push_back('\0');
     }
 
-    // database (if CLIENT_CONNECT_WITH_DB)
     if (resp.capability_flags & CLIENT_CONNECT_WITH_DB) {
         payload.append(resp.database);
         payload.push_back('\0');
     }
 
-    // auth_plugin_name (if CLIENT_PLUGIN_AUTH)
     if (resp.capability_flags & CLIENT_PLUGIN_AUTH) {
         payload.append(resp.auth_plugin_name);
         payload.push_back('\0');
@@ -927,24 +1439,25 @@ std::string MysqlEncoder::encode_stmt_prepare(std::string_view sql, uint8_t sequ
 }
 
 std::string MysqlEncoder::encode_stmt_execute(uint32_t stmt_id,
-                                             std::span<const std::optional<std::string>> params,
-                                             std::span<const uint8_t> param_types,
-                                             uint8_t sequence_id)
+                                              std::span<const std::optional<std::string>> params,
+                                              std::span<const uint8_t> param_types,
+                                              uint8_t sequence_id)
 {
-    return encode_stmt_execute_impl(stmt_id, params, param_types, sequence_id);
+    return encode_stmt_execute_impl(stmt_id, params, param_types, sequence_id, m_max_packet_size);
 }
 
 std::string MysqlEncoder::encode_stmt_execute(uint32_t stmt_id,
-                                             std::span<const std::optional<std::string_view>> params,
-                                             std::span<const uint8_t> param_types,
-                                             uint8_t sequence_id)
+                                              std::span<const std::optional<std::string_view>> params,
+                                              std::span<const uint8_t> param_types,
+                                              uint8_t sequence_id)
 {
-    return encode_stmt_execute_impl(stmt_id, params, param_types, sequence_id);
+    return encode_stmt_execute_impl(stmt_id, params, param_types, sequence_id, m_max_packet_size);
 }
 
 std::string MysqlEncoder::encode_stmt_close(uint32_t stmt_id, uint8_t sequence_id)
 {
     std::string payload;
+    payload.reserve(5);
     payload.push_back(static_cast<char>(CommandType::COM_STMT_CLOSE));
     write_uint32(payload, stmt_id);
     return wrap_packet(payload, sequence_id);

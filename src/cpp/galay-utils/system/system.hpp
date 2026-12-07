@@ -133,26 +133,37 @@ public:
         }
 
         struct stat st;
-        if (fstat(fd, &st) < 0) {
-            close(fd);
+        if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+            if (close(fd) != 0) {
+                // Read-only cleanup path; primary stat failure already returns nullopt.
+            }
             return std::nullopt;
         }
 
         if (st.st_size == 0) {
-            close(fd);
+            if (close(fd) != 0) {
+                // Empty file already confirmed; descriptor is no longer used.
+            }
             return std::string();
         }
 
-        void* data = mmap(nullptr, st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        const auto length = static_cast<size_t>(st.st_size);
+        void* data = mmap(nullptr, length, PROT_READ, MAP_PRIVATE, fd, 0);
         if (data == MAP_FAILED) {
-            close(fd);
+            if (close(fd) != 0) {
+                // Read-only cleanup path; primary mmap failure already returns nullopt.
+            }
             return std::nullopt;
         }
 
-        std::string result(static_cast<const char*>(data), st.st_size);
+        std::string result(static_cast<const char*>(data), length);
 
-        munmap(data, st.st_size);
-        close(fd);
+        if (munmap(data, length) != 0) {
+            // Read-only mapping copy already materialized into result.
+        }
+        if (close(fd) != 0) {
+            // Read-only descriptor cleanup after copy completion.
+        }
 
         return result;
 #endif
@@ -254,7 +265,9 @@ public:
                     result.push_back(name);
                 }
             }
-            closedir(dir);
+            if (closedir(dir) != 0) {
+                // Directory listing already collected from read-only handle.
+            }
         }
 #endif
 
@@ -264,37 +277,47 @@ public:
     // Network functions
 
     static std::string resolve_host_ipv4(const std::string& hostname) {
-        struct addrinfo hints{}, *result;
+        if (hostname.empty()) {
+            return "";
+        }
+        struct addrinfo hints{}, *result = nullptr;
         hints.ai_family = AF_INET;
         hints.ai_socktype = SOCK_STREAM;
 
-        if (getaddrinfo(hostname.c_str(), nullptr, &hints, &result) != 0) {
+        if (getaddrinfo(hostname.c_str(), nullptr, &hints, &result) != 0 || result == nullptr) {
             return "";
         }
 
-        char ip[INET_ADDRSTRLEN];
-        struct sockaddr_in* addr = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
-        inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip));
+        char ip[INET_ADDRSTRLEN]{};
+        const auto* addr = reinterpret_cast<const struct sockaddr_in*>(result->ai_addr);
+        const char* converted = (addr != nullptr)
+            ? inet_ntop(AF_INET, &addr->sin_addr, ip, sizeof(ip))
+            : nullptr;
 
         freeaddrinfo(result);
-        return std::string(ip);
+        return converted != nullptr ? std::string(ip) : std::string();
     }
 
     static std::string resolve_host_ipv6(const std::string& hostname) {
-        struct addrinfo hints{}, *result;
+        if (hostname.empty()) {
+            return "";
+        }
+        struct addrinfo hints{}, *result = nullptr;
         hints.ai_family = AF_INET6;
         hints.ai_socktype = SOCK_STREAM;
 
-        if (getaddrinfo(hostname.c_str(), nullptr, &hints, &result) != 0) {
+        if (getaddrinfo(hostname.c_str(), nullptr, &hints, &result) != 0 || result == nullptr) {
             return "";
         }
 
-        char ip[INET6_ADDRSTRLEN];
-        struct sockaddr_in6* addr = reinterpret_cast<struct sockaddr_in6*>(result->ai_addr);
-        inet_ntop(AF_INET6, &addr->sin6_addr, ip, sizeof(ip));
+        char ip[INET6_ADDRSTRLEN]{};
+        const auto* addr = reinterpret_cast<const struct sockaddr_in6*>(result->ai_addr);
+        const char* converted = (addr != nullptr)
+            ? inet_ntop(AF_INET6, &addr->sin6_addr, ip, sizeof(ip))
+            : nullptr;
 
         freeaddrinfo(result);
-        return std::string(ip);
+        return converted != nullptr ? std::string(ip) : std::string();
     }
 
     /// 地址类型枚举
@@ -333,14 +356,15 @@ public:
     // System info
 
     static std::string hostname() {
-        char buffer[256];
+        char buffer[256]{};
 #if defined(_WIN32)
         DWORD size = sizeof(buffer);
         if (GetComputerNameA(buffer, &size)) {
             return std::string(buffer);
         }
 #else
-        if (gethostname(buffer, sizeof(buffer)) == 0) {
+        if (gethostname(buffer, sizeof(buffer) - 1) == 0) {
+            buffer[sizeof(buffer) - 1] = '\0';
             return std::string(buffer);
         }
 #endif

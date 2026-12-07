@@ -11,8 +11,13 @@
 
 ## [Unreleased]
 
+## [v10.0.0] - 2026-12-07
+
 ### Changed
 
+- **全仓去异常化与错误收敛**：将 `galay-utils`（`Huffman`、`BloomFilter`、`LoadBalancer`、`Bytes`、`ThreadPool` 等）历史抛异常构造与方法全面迁移至 `std::expected` 契约，不保留向后兼容包装；全仓 C++ 生产代码实现零 `throw` 与零新增 `try`/`catch`。
+- **C++23 命名模块完善**：补齐 `galay-doc` 的 C++23 模块接口（`import galay.doc;`），同步 `mcpp.toml` 与全仓 20 个模块的 `module_prelude.hpp`；消除 `host.hpp`、`rpc_tls.h`、`galay-dpdk` 及 `serde` 交互中的 GCC 15 `-O3 -fmodules-ts` TU-local 暴露问题。
+- **核心热路径性能优化**：协程帧分配器尺寸分级扩展至 `4096B`（`+54.2%`）；`IOUringReactor` 改为连接级 `SqeHandleArena` 弱引用追踪与无 `0ns` 内核定时器的 SQ 批量提交；`galay-redis` 移除 `std::regex` 并加速 RESP3 浮点解析（`2.87x`）；`galay-mysql` 新增零分配行视图解析（`1.91x`）；`galay-postgres` 优化 `DataRow` 视图解析（`+16.5%`）；`galay-rpc` Unary 回环吞吐提升 `+14.0%`、`P99` 降低 `-20.5%`；`galay-mcp/v2` 协议吞吐提升 `+34.8%`；`serde` 子模块升级至 `v1.0.0`。
 - kernel epoll 后端改用 `epoll_pwait2` 以纳秒精度等待，删除 `GALAY_KERNEL_IO_POLL_TIMEOUT_MIN_MS` 的 1ms 下限；epoll 后端要求 glibc ≥ 2.35（配置期检查）与 Linux ≥ 5.11（调度器启动时以 ENOSYS 失败）。
 - kernel IO scheduler 的本地时间轮默认 tick 由 1ms 改为 1µs（`GALAY_KERNEL_TIMER_WHEEL_TICK_NS`）；事件循环按下一个到期槽位等待，空闲开销不变。`RuntimeBuilder::io_timer_tick(...)` 可按纳秒或微秒设置，tick 为 0 时 `Runtime::start()` 返回 `kInvalidConfig`。
 - kernel `TimerScheduler::start()` 改为接收可选配置并返回 `std::expected<void, TimerSchedulerError>`：进程内第一次启动的配置生效，不同配置返回 `kConfigConflict`，启动失败不持有使用权；`Runtime::start()` 以 `RuntimeErrorCode::kTimerSchedulerStartFailed` 返回失败，原因见 `RuntimeError::timer_error()`。
@@ -24,16 +29,19 @@
 
 ### Fixed
 
+- **内核与网络协议缺陷清零**：完善 `AsyncMutex`、`AsyncWaiter` 与 6 类通道在协程帧提前销毁时的无损消息归还及 `Runtime::stop()` 非 accept 挂起协程唤醒；修复 `galay-ssl` BIO 零拷贝与 EOF 收敛；修复 `galay-http` RFC 同名请求头折叠与 `USE_EPOLL` 静态文件校验；修复 `galay-ws` 大单帧流式读取、增量 UTF-8 校验及升级头 `heap-use-after-free`；修复 `galay-http2` `Upgrade: h2c` Stream 1 投递、`m_next_stream_id = 3` 推进、0-RTT Prior-Knowledge 及静态文件 LRU 迭代器失效；修复 `galay-mcp/v2` 慢 SSE 订阅者阻塞 `stop()` 死锁并补齐 Bearer 鉴权与 HTTPS 客户端验证；修复 `galay-rpc` `ActiveTaskGuard` 下溢与业务协程内自调用 `stop()` 死锁；修复 `galay-tracing` `BatchSpanProcessor::WorkerControl::wait_for` 纳秒转换有符号整数溢出 UB；修复 `galay-redis` URL RFC 3986 解码、集群 `refresh_slots` Singleflight 与从库 `READONLY` 路由；修复 `galay-mysql`/`galay-postgres` 跨调度器连接池重连归属与 `CLIENT_DEPRECATE_EOF` 握手；修复 `galay-etcd` PUT `Content-Length` 1 字节偏差与 401 自动刷新；修复 `galay-tcp` `pipe >= cwnd` SACK 快速重传阻塞与 `galay-dpdk` `net_ring` 多段散聚能力识别。
 - TCP 整窗超时后按窗口连续补发，独立配置最小 RTO；短暂 TX 背压、报文池耗尽和 ARP 待发队列满时有界重试。
 - TIME_WAIT 不再占用活跃连接额度；被动半开握手到期释放监听名额。
 
 ### Removed
 
+- 彻底移除 `galay-mcp/v1` 目录、构建目标及模块导出，全仓统一收敛至 `galay-mcp/v2`。
 - 删除未落地的协程接入方案、形态和验收文档；删除 65536 槽 UDP handler 表、冗余 RSS 配置项及 endpoint 连接调用中的端口/队列参数。
 - 删除 `dpdk-io` feature 和 `GALAY_DPDK_ENABLE_IO` 开关。独立协议按模块启用。
 
 ### Added
 
+- 新增 `galay-kernel` 非阻塞异步 DNS 基础设施（`async_resolve_host` / `resolve_host_sync`），在 `await_ready()` 零分配直通 IPv4/IPv6 字面量、`localhost` 及 256 槽无锁 TTL 缓存，仅缓存未命中时卸载至 `BlockingExecutor`，并全面接入全部异步与同步客户端。
 - kernel `TimerScheduler` 新增忙轮询模式（`TimerSchedulerConfig`，经 `RuntimeBuilder::timer_scheduler(...)` 传入）。绑核方式 `cpu_policy` 分为 `kBind`（指定核）、`kAuto`（自动选择，默认只选 isolcpus 中未被认领的核）、`kUnbound`（不绑核，macOS 可用）。可选 CPU 计数器时钟（x86 要求 invariant TSC）。Linux 虚拟机上回调型定时器 p99 约 2µs、忙等消费者 p99 约 3µs。
 - kernel `TimerSchedulerConfig::timer_slack_ns` 可调定时器线程的 timer slack（仅 Linux，默认保持内核 50µs）。
 - 新增默认关闭的 Linux `galay-dpdk` 模块，提供不依赖网卡和 DPDK 库的零拷贝 Ethernet II、IPv4、UDP、TCP 报文解析、构造及校验和处理。
@@ -46,6 +54,7 @@
 
 ### Docs
 
+- 将 CMake、Bazel、mcpp 版本统一升级至 `10.0.0`，同步 `README.md` 消费示例与 `serde` `v1.0.0` 依赖版本。
 - 在头文件记录 DPDK 接口的所有权、调用前提和错误返回，精简 TCP 实现中重复的注释。
 - 明确 DPDK 独立网络 I/O 的边界和未采用协程接入的原因，保留 Linux 原生 TCP 经 TAP/veth 的长流、并发与弱网验收记录。
 

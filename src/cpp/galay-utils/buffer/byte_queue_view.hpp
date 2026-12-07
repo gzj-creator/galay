@@ -196,7 +196,7 @@ private:
             clear();
             return;
         }
-        if (m_readOffset < kCompactOffsetThreshold && m_readOffset * 2 < m_storage.size()) {
+        if (m_readOffset < kCompactOffsetThreshold || m_readOffset * 2 < m_storage.size()) {
             return;
         }
 

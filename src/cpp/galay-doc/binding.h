@@ -106,7 +106,17 @@ constexpr bool scalar() {
     using U = std::remove_cvref_t<T>;
     if constexpr (reflect::is_optional_v<U>) return scalar<typename reflect::is_optional<U>::value_type>();
     else return std::same_as<U, std::string> || std::is_integral_v<U> ||
-        std::same_as<U, float> || std::same_as<U, double> || std::is_enum_v<U>;
+        std::same_as<U, float> || std::same_as<U, double> || std::is_enum_v<U> ||
+        std::same_as<U, common::date> || std::same_as<U, common::time> ||
+        std::same_as<U, common::local_date_time> || std::same_as<U, common::offset_date_time>;
+}
+
+template<class Descriptor>
+constexpr bool has_optional_wire_policy(const Descriptor& descriptor) noexcept {
+    if constexpr (requires { descriptor.wire_policy; }) {
+        return descriptor.wire_policy.optional;
+    }
+    return false;
 }
 
 template<class T>
@@ -120,6 +130,24 @@ ApiResult<T> decode_scalar(std::string_view text) {
         return T{std::move(*value)};
     } else if constexpr (std::same_as<T, std::string>) {
         return std::string(text);
+    } else if constexpr (std::same_as<T, common::date>) {
+        auto parsed = json::detail::parse_date_text(text);
+        if (!parsed) return std::unexpected(bad_request(std::move(parsed.error())));
+        return *parsed;
+    } else if constexpr (std::same_as<T, common::time>) {
+        auto parsed = json::detail::parse_time_prefix(text);
+        if (!parsed || parsed->second != text.size()) {
+            return std::unexpected(bad_request(parsed ? std::string("invalid JSON time") : std::move(parsed.error())));
+        }
+        return std::move(parsed->first);
+    } else if constexpr (std::same_as<T, common::local_date_time>) {
+        auto parsed = json::detail::parse_local_date_time_text(text);
+        if (!parsed) return std::unexpected(bad_request(std::move(parsed.error())));
+        return std::move(*parsed);
+    } else if constexpr (std::same_as<T, common::offset_date_time>) {
+        auto parsed = json::detail::parse_offset_date_time_text(text);
+        if (!parsed) return std::unexpected(bad_request(std::move(parsed.error())));
+        return std::move(*parsed);
     } else if constexpr (std::same_as<T, bool>) {
         if (text == "true") return true;
         if (text == "false") return false;
@@ -210,7 +238,9 @@ inline bool json_media_type(std::string_view type) {
 }
 
 inline Schema strict_body(Schema schema) {
-    if (schema.type == "object" && !schema.additional_properties) schema.allow_additional_properties = false;
+    if (schema.type == "object" && !schema.additional_properties && !schema.preserve_additional_properties) {
+        schema.allow_additional_properties = false;
+    }
     for (auto& [name, property] : schema.properties) property = strict_body(std::move(property));
     if (schema.items) schema.items = std::make_shared<Schema>(strict_body(*schema.items));
     if (schema.additional_properties) {
@@ -319,33 +349,44 @@ InputBinding<Input>& InputBinding<Input>::add(ParameterSource source, std::strin
                                 return;
                             }
                         }
-                        if (source == ParameterSource::path && reflect::is_optional_v<Value>) {
+                        const bool optional_param =
+                            reflect::is_optional_v<Value> || binding_detail::has_optional_wire_policy(descriptor);
+                        if (source == ParameterSource::path && optional_param) {
                             error_ = binding_detail::invalid("path parameters cannot be optional");
                             return;
                         }
+                        if constexpr (requires { descriptor.wire_policy; }) {
+                            if (descriptor.wire_policy.raw || descriptor.wire_policy.presence_object ||
+                                descriptor.wire_policy.object_only || descriptor.wire_policy.array_only) {
+                                error_ = binding_detail::invalid("textual parameters cannot use JSON container/raw wire_policy");
+                                return;
+                            }
+                        }
                         std::optional<ApiError> omitted_default_error;
-                        if constexpr (reflect::is_optional_v<Value> && std::is_default_constructible_v<Input>) {
-                            const Input default_probe{};
-                            if (auto checked = binding_detail::validate_member(
-                                    descriptor, descriptor.get(default_probe), true);
-                                !checked) {
-                                omitted_default_error = std::move(checked.error());
+                        if (optional_param) {
+                            if constexpr (std::is_default_constructible_v<Input>) {
+                                const Input default_probe{};
+                                if (auto checked = binding_detail::validate_member(
+                                        descriptor, descriptor.get(default_probe), true);
+                                    !checked) {
+                                    omitted_default_error = std::move(checked.error());
+                                }
                             }
                         }
                         members_.push_back(MemberBinding{
                             source, name, field_name,
-                            [descriptor, source, name, field_name]() -> ApiResult<Parameter> {
+                            [descriptor, source, name, field_name, optional_param]() -> ApiResult<Parameter> {
                                 auto schema = schema_for_field(descriptor, SchemaUse::input);
                                 if (!schema) return std::unexpected(std::move(schema.error()));
                                 // 文本参数没有 null token；optional 表示参数可以缺省，而不是可传 null。
                                 schema->nullable = false;
                                 return Parameter{source, name, field_name, schema->description,
-                                    source == ParameterSource::path || !reflect::is_optional_v<Value>, std::move(*schema)};
+                                    source == ParameterSource::path || !optional_param, std::move(*schema)};
                             },
-                            [descriptor, name, omitted_default_error = std::move(omitted_default_error)](
+                            [descriptor, name, optional_param, omitted_default_error = std::move(omitted_default_error)](
                                 Input& input, std::optional<std::string_view> text) -> ApiResult<void> {
                                 if (!text) {
-                                    if constexpr (reflect::is_optional_v<Value>) {
+                                    if (optional_param) {
                                         if (omitted_default_error) {
                                             return std::unexpected(*omitted_default_error);
                                         }
@@ -434,7 +475,7 @@ ApiResult<BindingPlan<Input>> InputBinding<Input>::prepare(http::HttpMethod meth
                 const Input default_probe{};
                 reflect::for_each_field(default_probe, [&](const auto& descriptor, const auto& object) {
                     using Value = std::remove_cvref_t<decltype(descriptor.get(object))>;
-                    if constexpr (reflect::is_optional_v<Value>) {
+                    if (reflect::is_optional_v<Value> || binding_detail::has_optional_wire_policy(descriptor)) {
                         const bool is_body_field = std::none_of(
                             members_.begin(), members_.end(), [&descriptor](const auto& member) {
                                 return member.field_name == descriptor.name;

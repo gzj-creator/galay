@@ -101,6 +101,11 @@ public:
      */
     void stop_accepts();
     /**
+     * @brief 停机 owner 入口：唤醒所有挂起的非 accept awaitable 并注入 kClosed。
+     * @return 无返回值
+     */
+    void stop_non_accepts();
+    /**
      * @brief 注册 connect 等待；1=立即完成，0=已登记，<0=错误
      * @param controller IO 控制器
      * @return int 操作结果

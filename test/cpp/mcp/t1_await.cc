@@ -1,24 +1,28 @@
 /**
- * @brief 锁定 McpClient 的 HTTP awaitable surface 与底层 HttpClient 保持一致。
+ * @brief 锁定 v2::McpHttpClient 的 HTTP awaitable surface 与底层 HttpClient 保持一致。
  */
 
-#include <galay/cpp/galay-mcp/v1/client/client.h>
+#include <galay/cpp/galay-mcp/v2/client/client.h>
 #include <galay/cpp/galay-http/client/http_client.h>
 
 #include <concepts>
+#include <expected>
 #include <string>
 #include <utility>
 
 using galay::http::HttpClient;
-using galay::mcp::McpClient;
+using galay::mcp::McpError;
+using galay::mcp::v2::McpHttpClient;
 
-static_assert(requires(McpClient& client, const std::string& url) {
-    {
-        client.connect(url)
-    } -> std::same_as<decltype(std::declval<HttpClient&>().connect(std::declval<const std::string&>()))>;
-    {
-        client.disconnect_async()
-    } -> std::same_as<decltype(std::declval<HttpClient&>().close())>;
+using RawConnectAwaitable = decltype(std::declval<HttpClient&>().connect(std::declval<const std::string&>()));
+using RawCloseAwaitable = decltype(std::declval<HttpClient&>().close());
+
+static_assert(std::same_as<McpHttpClient::ConnectAwaitable, RawConnectAwaitable>);
+static_assert(std::same_as<McpHttpClient::CloseAwaitable, RawCloseAwaitable>);
+
+static_assert(requires(McpHttpClient& client) {
+    { client.connect() } -> std::same_as<std::expected<RawConnectAwaitable, McpError>>;
+    { client.close() } -> std::same_as<std::expected<RawCloseAwaitable, McpError>>;
 });
 
 int main()

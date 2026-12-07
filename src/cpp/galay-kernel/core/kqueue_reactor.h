@@ -71,6 +71,8 @@ public:
     int add_accept(IOController* controller);
     /** @brief Complete and detach accepts when the owning scheduler stops. */
     void stop_accepts();
+    /** @brief Fail and wake all parked non-accept awaitables on scheduler stop. */
+    void stop_non_accepts();
     /**
      * @brief 注册 connect 等待；1=立即完成，0=已登记，<0=错误
      * @param controller IO 控制器
@@ -178,6 +180,15 @@ private:
         uint32_t generation = 1;
     };
 
+    struct PendingChange {
+        RegistrationEntry* entry = nullptr;
+        int fd = -1;
+        int16_t filter = 0;
+        uint16_t flags = 0;
+        uint32_t fflags = 0;
+        intptr_t data = 0;
+    };
+
     static constexpr size_t kFdChunkShift = 8;
     static constexpr size_t kFdChunkSize = size_t{1} << kFdChunkShift;
     static constexpr size_t kFdChunkMask = kFdChunkSize - 1;
@@ -209,7 +220,7 @@ private:
     int m_kqueue_fd = -1;  ///< kqueue 描述符
     int m_max_events = 0;  ///< 单次 poll 处理的最大事件数
     std::vector<struct kevent> m_events;  ///< kevent 复用缓冲区
-    std::vector<struct kevent> m_pending_changes;  ///< 待批量提交的 kevent 变更缓冲
+    std::vector<PendingChange> m_pending_changes;  ///< 待批量提交的延迟变更缓冲（保存稳定 RegistrationEntry*）
     std::vector<std::unique_ptr<std::array<RegistrationEntry, kFdChunkSize>>> m_fd_chunks;  ///< 按 fd 直接索引的稳定槽位表（O(1) 零泄漏）
     std::atomic<uint64_t>& m_last_error_code;  ///< 最近一次后端错误编码输出槽位
     bool m_accept_stopping = false;

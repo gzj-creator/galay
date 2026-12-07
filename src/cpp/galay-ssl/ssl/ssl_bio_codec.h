@@ -144,6 +144,7 @@ struct SslMemoryBioSession
             return {};
         }
         size_t written = 0;
+        ERR_clear_error();
         if (SSL_write_ex(raw, "", 0, &written) == 1) {
             return {};
         }

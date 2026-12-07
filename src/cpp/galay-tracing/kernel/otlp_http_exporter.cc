@@ -25,11 +25,12 @@
 
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
 #include "../../galay-http/client/http_client.h"
-#include "../../galay-kernel/async/async_waiter.h"
+#include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/core/runtime.h"
 
 #include <cerrno>
 #include <map>
+#include <new>
 #include <sys/socket.h>
 #endif
 
@@ -51,35 +52,127 @@ namespace {
     return true;
 }
 
+[[nodiscard]] constexpr bool is_utf8_cont(unsigned char b) noexcept {
+    return (b & 0xC0U) == 0x80U;
+}
+
 void append_json_string(std::string& out, std::string_view value) {
+    static constexpr char kHex[] = "0123456789abcdef";
+
     out.push_back('"');
-    for (const unsigned char ch : value) {
-        switch (ch) {
-        case '"':
-        case '\\':
-            out.push_back('\\');
-            out.push_back(static_cast<char>(ch));
-            break;
-        case '\n':
-            out.append("\\n");
-            break;
-        case '\r':
-            out.append("\\r");
-            break;
-        case '\t':
-            out.append("\\t");
-            break;
-        default:
-            if (ch < 0x20) {
-                constexpr char kHex[] = "0123456789abcdef";
-                out.append("\\u00");
-                out.push_back(kHex[ch >> 4]);
-                out.push_back(kHex[ch & 0x0f]);
-            } else {
+    const std::size_t n = value.size();
+    for (std::size_t i = 0; i < n;) {
+        const auto ch = static_cast<unsigned char>(value[i]);
+        if (ch < 0x80U) {
+            ++i;
+            switch (ch) {
+            case '"':
+            case '\\':
+                out.push_back('\\');
                 out.push_back(static_cast<char>(ch));
+                break;
+            case '\b':
+                out.append("\\b");
+                break;
+            case '\f':
+                out.append("\\f");
+                break;
+            case '\n':
+                out.append("\\n");
+                break;
+            case '\r':
+                out.append("\\r");
+                break;
+            case '\t':
+                out.append("\\t");
+                break;
+            default:
+                if (ch < 0x20U) {
+                    out.append("\\u00");
+                    out.push_back(kHex[ch >> 4U]);
+                    out.push_back(kHex[ch & 0x0FU]);
+                } else {
+                    out.push_back(static_cast<char>(ch));
+                }
+                break;
             }
-            break;
+            continue;
         }
+
+        if (ch >= 0xC2U && ch <= 0xDFU) {
+            if (i + 1 < n && is_utf8_cont(static_cast<unsigned char>(value[i + 1]))) {
+                out.append(value.data() + i, 2);
+                i += 2;
+                continue;
+            }
+            out.append("\\uFFFD");
+            ++i;
+            continue;
+        }
+
+        if (ch >= 0xE0U && ch <= 0xEFU) {
+            if (i + 2 < n) {
+                const auto b1 = static_cast<unsigned char>(value[i + 1]);
+                const auto b2 = static_cast<unsigned char>(value[i + 2]);
+                const bool valid_b1 = is_utf8_cont(b1) &&
+                    !(ch == 0xE0U && b1 < 0xA0U) &&
+                    !(ch == 0xEDU && b1 >= 0xA0U);
+                if (valid_b1 && is_utf8_cont(b2)) {
+                    out.append(value.data() + i, 3);
+                    i += 3;
+                    continue;
+                }
+                if (valid_b1) {
+                    out.append("\\uFFFD");
+                    i += 2;
+                    continue;
+                }
+            } else if (i + 1 < n) {
+                const auto b1 = static_cast<unsigned char>(value[i + 1]);
+                const bool valid_b1 = is_utf8_cont(b1) &&
+                    !(ch == 0xE0U && b1 < 0xA0U) &&
+                    !(ch == 0xEDU && b1 >= 0xA0U);
+                if (valid_b1) {
+                    out.append("\\uFFFD");
+                    i += 2;
+                    continue;
+                }
+            }
+            out.append("\\uFFFD");
+            ++i;
+            continue;
+        }
+
+        if (ch >= 0xF0U && ch <= 0xF4U) {
+            const bool has1 = (i + 1 < n);
+            const auto b1 = has1 ? static_cast<unsigned char>(value[i + 1]) : 0U;
+            const bool valid_b1 = has1 && is_utf8_cont(b1) &&
+                !(ch == 0xF0U && b1 < 0x90U) &&
+                !(ch == 0xF4U && b1 >= 0x90U);
+            if (valid_b1) {
+                const bool valid_b2 = (i + 2 < n) && is_utf8_cont(static_cast<unsigned char>(value[i + 2]));
+                if (valid_b2) {
+                    const bool valid_b3 = (i + 3 < n) && is_utf8_cont(static_cast<unsigned char>(value[i + 3]));
+                    if (valid_b3) {
+                        out.append(value.data() + i, 4);
+                        i += 4;
+                        continue;
+                    }
+                    out.append("\\uFFFD");
+                    i += 3;
+                    continue;
+                }
+                out.append("\\uFFFD");
+                i += 2;
+                continue;
+            }
+            out.append("\\uFFFD");
+            ++i;
+            continue;
+        }
+
+        out.append("\\uFFFD");
+        ++i;
     }
     out.push_back('"');
 }
@@ -297,11 +390,23 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
     }
 }
 
-[[nodiscard]] std::size_t estimate_otlp_json_body_size(
+[[nodiscard]] std::string make_otlp_json_prefix(const OtlpHttpExporterConfig& config) {
+    std::string prefix;
+    std::size_t approx = 96 + config.scope.name.size() + config.scope.version.size();
+    add_attribute_estimate(approx, config.resource_attributes);
+    prefix.reserve(approx);
+    prefix.append("{\"resourceSpans\":[{");
+    append_resource(prefix, config.resource_attributes);
+    prefix.append("\"scopeSpans\":[{");
+    append_scope(prefix, config.scope);
+    prefix.append(",\"spans\":[");
+    return prefix;
+}
+
+[[nodiscard]] std::size_t estimate_otlp_spans_size(
     std::span<const Span> spans,
-    const OtlpHttpExporterConfig& config) noexcept {
-    std::size_t size = 128 + config.scope.name.size() + config.scope.version.size();
-    add_attribute_estimate(size, config.resource_attributes);
+    std::size_t prefix_size) noexcept {
+    std::size_t size = prefix_size + 16;
     for (const auto& span : spans) {
         size += 160 + span.name().size();
         const auto& context = span.span_context();
@@ -327,14 +432,14 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
     return size;
 }
 
-[[nodiscard]] std::string build_otlp_json_body(std::span<const Span> spans, const OtlpHttpExporterConfig& config) {
+[[nodiscard]] std::string build_otlp_json_body(
+    std::span<const Span> spans,
+    std::string_view json_prefix,
+    std::size_t& capacity_hint) {
     std::string body;
-    body.reserve(estimate_otlp_json_body_size(spans, config));
-    body.append("{\"resourceSpans\":[{");
-    append_resource(body, config.resource_attributes);
-    body.append("\"scopeSpans\":[{");
-    append_scope(body, config.scope);
-    body.append(",\"spans\":[");
+    const std::size_t estimated = estimate_otlp_spans_size(spans, json_prefix.size());
+    body.reserve(std::max(capacity_hint, estimated));
+    body.append(json_prefix);
     for (std::size_t i = 0; i < spans.size(); ++i) {
         const auto& span = spans[i];
         const auto& context = span.span_context();
@@ -378,6 +483,9 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
         body.push_back('}');
     }
     body.append("]}]}]}");
+    if (body.size() > capacity_hint) {
+        capacity_hint = body.size();
+    }
     return body;
 }
 
@@ -464,12 +572,102 @@ template <typename Res>
     return std::nullopt;
 }
 
-[[nodiscard]] std::string endpoint_host_header(const galay::http::HttpUrl& url) {
-    const bool default_port = (!url.is_secure && url.port == 80) || (url.is_secure && url.port == 443);
-    if (default_port) {
-        return url.host;
+struct ParsedOtlpEndpoint {
+    std::string host;
+    std::string path;
+    std::string origin;
+    std::string host_header;
+    std::uint16_t port{80};
+    bool is_secure{false};
+};
+
+[[nodiscard]] std::optional<ParsedOtlpEndpoint> parse_otlp_endpoint(std::string_view url) {
+    const auto scheme_end = url.find("://");
+    if (scheme_end == std::string_view::npos || scheme_end == 0) {
+        return std::nullopt;
     }
-    return url.host + ":" + std::to_string(url.port);
+    const std::string_view scheme = url.substr(0, scheme_end);
+    const bool is_http = ascii_equals_ignore_case(scheme, "http");
+    const bool is_https = ascii_equals_ignore_case(scheme, "https");
+    if (!is_http && !is_https) {
+        return std::nullopt;
+    }
+
+    const std::size_t authority_begin = scheme_end + 3;
+    const std::size_t path_begin = url.find('/', authority_begin);
+    const std::string_view authority = path_begin == std::string_view::npos
+        ? url.substr(authority_begin)
+        : url.substr(authority_begin, path_begin - authority_begin);
+    if (authority.empty()) {
+        return std::nullopt;
+    }
+
+    ParsedOtlpEndpoint out;
+    out.is_secure = is_https;
+    out.port = is_https ? 443 : 80;
+
+    std::string_view host_for_header;
+    if (authority.front() == '[') {
+        const auto close_bracket = authority.find(']');
+        if (close_bracket == std::string_view::npos || close_bracket == 1) {
+            return std::nullopt;
+        }
+        out.host.assign(authority.substr(1, close_bracket - 1));
+        host_for_header = authority.substr(0, close_bracket + 1);
+        if (close_bracket + 1 < authority.size()) {
+            if (authority[close_bracket + 1] != ':') {
+                return std::nullopt;
+            }
+            const std::string_view port_text = authority.substr(close_bracket + 2);
+            if (port_text.empty()) {
+                return std::nullopt;
+            }
+            int port_val = 0;
+            auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_val);
+            if (ec != std::errc{} || ptr != port_text.data() + port_text.size() ||
+                port_val <= 0 || port_val > 65535) {
+                return std::nullopt;
+            }
+            out.port = static_cast<std::uint16_t>(port_val);
+        }
+    } else {
+        const auto colon = authority.rfind(':');
+        if (colon != std::string_view::npos && authority.find(':') == colon) {
+            const std::string_view host_part = authority.substr(0, colon);
+            const std::string_view port_text = authority.substr(colon + 1);
+            if (host_part.empty() || port_text.empty()) {
+                return std::nullopt;
+            }
+            int port_val = 0;
+            auto [ptr, ec] = std::from_chars(port_text.data(), port_text.data() + port_text.size(), port_val);
+            if (ec != std::errc{} || ptr != port_text.data() + port_text.size() ||
+                port_val <= 0 || port_val > 65535) {
+                return std::nullopt;
+            }
+            out.host.assign(host_part);
+            host_for_header = host_part;
+            out.port = static_cast<std::uint16_t>(port_val);
+        } else {
+            out.host.assign(authority);
+            host_for_header = authority;
+        }
+    }
+
+    if (out.host.empty()) {
+        return std::nullopt;
+    }
+
+    out.path = path_begin == std::string_view::npos
+        ? std::string("/")
+        : std::string(url.substr(path_begin));
+
+    const bool default_port = (!out.is_secure && out.port == 80) || (out.is_secure && out.port == 443);
+    out.host_header = default_port
+        ? std::string(host_for_header)
+        : std::string(host_for_header) + ":" + std::to_string(out.port);
+    out.origin = std::string(out.is_secure ? "https://" : "http://") +
+        std::string(host_for_header) + ":" + std::to_string(out.port);
+    return out;
 }
 
 class GalayHttpTransportState {
@@ -505,8 +703,13 @@ public:
         m_client.reset();
 #ifdef GALAY_SSL_FEATURE_ENABLED
         m_https_client.reset();
+        m_tls_ctx.reset();
+        m_tls_ctx_failed = false;
+        m_tls_ctx_error.clear();
 #endif
         m_connected_origin.clear();
+        m_cached_endpoint.clear();
+        m_cached_parsed.reset();
         if (m_runtime) {
             m_runtime->stop();
             m_runtime.reset();
@@ -582,9 +785,20 @@ private:
     }
 
     static galay::kernel::Task<std::expected<std::unique_ptr<galay::http::HttpClient>, std::string>>
-    connect_plain_client_with_timeout(const galay::http::HttpUrl& parsed,
-                                      std::chrono::milliseconds timeout) {
-        galay::async::AsyncTcpSocket sock(galay::kernel::IPType::IPV4);
+    connect_plain_client_with_timeout(const ParsedOtlpEndpoint& parsed,
+                                      TransportClock::time_point deadline) {
+        const auto resolve_budget = remaining_timeout_budget(deadline);
+        if (!resolve_budget.has_value()) {
+            co_return std::unexpected(timeout_error_message());
+        }
+        auto resolved = co_await galay::kernel::async_resolve_host(parsed.host, parsed.port)
+            .timeout(*resolve_budget);
+        if (!resolved) {
+            co_return std::unexpected(std::string(resolved.error().message()));
+        }
+
+        galay::async::AsyncTcpSocket sock(
+            resolved->is_ipv6() ? galay::kernel::IPType::IPV6 : galay::kernel::IPType::IPV4);
         if (sock.handle().fd < 0) {
             co_return std::unexpected(
                 std::string(galay::kernel::IOError(galay::kernel::kOpenFailed, errno).message()));
@@ -597,8 +811,12 @@ private:
             co_await close_tcp_socket_logged(sock, "plain-nodelay");
             co_return std::unexpected(std::string(nd.error().message()));
         }
-        galay::kernel::Host target(galay::kernel::IPType::IPV4, parsed.host, parsed.port);
-        auto conn_res = co_await sock.connect(target).timeout(timeout);
+        const auto conn_budget = remaining_timeout_budget(deadline);
+        if (!conn_budget.has_value()) {
+            co_await close_tcp_socket_logged(sock, "plain-deadline");
+            co_return std::unexpected(timeout_error_message());
+        }
+        auto conn_res = co_await sock.connect(*resolved).timeout(*conn_budget);
         if (!conn_res) {
             co_await close_tcp_socket_logged(sock, "plain-connect");
             co_return std::unexpected(std::string(conn_res.error().message()));
@@ -607,80 +825,52 @@ private:
     }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    static galay::kernel::Task<void> https_connect_watchdog(
-        galay::http::HttpsClient* client,
-        std::shared_ptr<galay::kernel::AsyncWaiter<void>> cancel_waiter,
-        std::shared_ptr<galay::kernel::AsyncWaiter<void>> done_waiter,
-        std::shared_ptr<std::atomic<bool>> timed_out,
-        std::chrono::milliseconds timeout) {
-        auto wait_res = co_await cancel_waiter->wait().timeout(timeout);
-        if (!wait_res.has_value() &&
-            galay::kernel::IOError::contains(wait_res.error().code(), galay::kernel::kTimeout)) {
-            timed_out->store(true, std::memory_order_release);
-            if (client != nullptr) {
-                if (auto sock = client->socket(); sock.has_value()) {
-                    const int fd = sock->get().handle().fd;
-                    if (fd >= 0) {
-                        int rc = 0;
-                        do {
-                            rc = ::shutdown(fd, SHUT_RDWR);
-                        } while (rc < 0 && errno == EINTR);
-                        if (rc < 0 && errno != ENOTCONN && errno != EBADF) {
-                            TRACING_LOG_DEBUG("[otlp_http]",
-                                              "https connect watchdog shutdown failed fd={} errno={}",
-                                              fd,
-                                              errno);
-                        }
-                    }
-                }
+    using PooledHttpsClient = galay::http::HttpClientImpl<galay::ssl::SslSocket>;
+
+    std::optional<std::string> ensure_tls_context() {
+        if (m_tls_ctx.has_value()) {
+            return std::nullopt;
+        }
+        if (m_tls_ctx_failed) {
+            return m_tls_ctx_error;
+        }
+        m_tls_ctx.emplace(galay::ssl::SslMethod::TLS_Client);
+        if (!m_tls_ctx->is_valid()) {
+            m_tls_ctx_failed = true;
+            m_tls_ctx_error = m_tls_ctx->error().message();
+            m_tls_ctx.reset();
+            return m_tls_ctx_error;
+        }
+        if (!m_config.tls_ca_path.empty()) {
+            if (auto r = m_tls_ctx->load_ca_certificate(m_config.tls_ca_path); !r) {
+                m_tls_ctx_failed = true;
+                m_tls_ctx_error = r.error().message();
+                m_tls_ctx.reset();
+                return m_tls_ctx_error;
+            }
+        } else if (m_config.tls_verify_peer) {
+            if (auto r = m_tls_ctx->use_default_ca(); !r) {
+                m_tls_ctx_failed = true;
+                m_tls_ctx_error = r.error().message();
+                m_tls_ctx.reset();
+                return m_tls_ctx_error;
             }
         }
-        if (!done_waiter->notify()) {
-            TRACING_LOG_DEBUG("[otlp_http]", "https connect watchdog done_waiter already notified");
+        m_tls_ctx->set_verify_mode(
+            m_config.tls_verify_peer ? galay::ssl::SslVerifyMode::Peer : galay::ssl::SslVerifyMode::None);
+        return std::nullopt;
+    }
+
+    static galay::kernel::Task<void>
+    close_ssl_socket_logged(galay::ssl::SslSocket& sock, std::string_view stage) {
+        auto close_res = co_await sock.close();
+        if (!close_res) {
+            TRACING_LOG_DEBUG("[otlp_http]",
+                              "close ssl socket on {} failed: {}",
+                              stage,
+                              close_res.error().message());
         }
         co_return;
-    }
-
-    galay::kernel::Task<std::optional<std::string>>
-    connect_https_client_with_timeout(galay::http::HttpsClient& fresh_client,
-                                      const std::string& endpoint,
-                                      std::chrono::milliseconds timeout) {
-        auto* scheduler = m_runtime ? m_runtime->get_io_scheduler(0) : nullptr;
-        auto cancel_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
-        auto done_waiter = std::make_shared<galay::kernel::AsyncWaiter<void>>();
-        auto timed_out = std::make_shared<std::atomic<bool>>(false);
-        const bool watchdog_scheduled = scheduler != nullptr &&
-            galay::kernel::schedule_task(
-                scheduler,
-                https_connect_watchdog(&fresh_client, cancel_waiter, done_waiter, timed_out, timeout));
-        auto connect_res = co_await fresh_client.connect(endpoint);
-        if (watchdog_scheduled) {
-            if (!cancel_waiter->notify()) {
-                TRACING_LOG_DEBUG("[otlp_http]",
-                                  "https connect watchdog already completed before cancel");
-            }
-            if (auto wd_done = co_await done_waiter->wait(); !wd_done) {
-                TRACING_LOG_DEBUG("[otlp_http]",
-                                  "https connect watchdog wait failed: {}",
-                                  wd_done.error().message());
-            }
-        }
-        if (timed_out->load(std::memory_order_acquire)) {
-            co_return std::string(
-                galay::kernel::IOError(galay::kernel::kTimeout, 0).message());
-        }
-        co_return unwrap_void_expected_error(connect_res);
-    }
-
-    static galay::kernel::Task<std::optional<std::string>>
-    handshake_https_client_with_timeout(galay::http::HttpsClient& fresh_client,
-                                        std::chrono::milliseconds timeout) {
-        auto sock_res = fresh_client.socket();
-        if (!sock_res.has_value()) {
-            co_return sock_res.error().message();
-        }
-        auto hs_res = co_await sock_res->get().handshake().timeout(timeout);
-        co_return unwrap_void_expected_error(hs_res);
     }
 #endif
 
@@ -690,7 +880,7 @@ private:
         }
 
         auto runtime_config = galay::kernel::RuntimeBuilder()
-            .io_scheduler_count(1)
+            .io_scheduler_count(m_config.io_scheduler_count)
             .parallel_scheduler_count(0)
             .build_config();
         m_runtime = std::make_unique<galay::kernel::Runtime>(runtime_config);
@@ -802,57 +992,75 @@ private:
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     galay::kernel::Task<std::optional<std::string>> ensure_https_client_connected(
-        const std::string& endpoint,
-        const std::string& origin,
+        const ParsedOtlpEndpoint& parsed,
         TransportClock::time_point deadline) {
-        const auto connect_budget = remaining_timeout_budget(deadline);
-        if (!connect_budget.has_value()) {
+        if (auto ctx_err = ensure_tls_context(); ctx_err.has_value()) {
+            co_return std::move(*ctx_err);
+        }
+        const auto resolve_budget = remaining_timeout_budget(deadline);
+        if (!resolve_budget.has_value()) {
             co_return timeout_error_message();
         }
-        auto builder = galay::http::HttpsClientBuilder().verify_peer(m_config.tls_verify_peer);
-        if (!m_config.tls_ca_path.empty()) {
-            builder.ca_path(m_config.tls_ca_path);
+        auto resolved = co_await galay::kernel::async_resolve_host(parsed.host, parsed.port)
+            .timeout(*resolve_budget);
+        if (!resolved) {
+            co_return std::string(resolved.error().message());
         }
-        auto fresh_client = std::make_unique<galay::http::HttpsClient>(builder.build());
-        auto connect_task = co_await connect_https_client_with_timeout(
-            *fresh_client, endpoint, *connect_budget);
-        if (!connect_task) {
-            co_return std::string(connect_task.error().message());
+
+        galay::ssl::SslSocket sock(
+            &*m_tls_ctx,
+            resolved->is_ipv6() ? galay::kernel::IPType::IPV6 : galay::kernel::IPType::IPV4);
+        if (!sock.is_valid()) {
+            co_return std::string(galay::kernel::IOError(galay::kernel::kOpenFailed, errno).message());
         }
-        if (connect_task.value().has_value()) {
-            co_await close_http_client_logged(*fresh_client, "https-connect-fail");
-            co_return std::move(*connect_task.value());
+        if (auto nb = sock.option().handle_non_block(); !nb) {
+            co_await close_ssl_socket_logged(sock, "https-nonblock");
+            co_return std::string(nb.error().message());
         }
+        if (auto nd = sock.option().handle_tcp_no_delay(); !nd) {
+            co_await close_ssl_socket_logged(sock, "https-nodelay");
+            co_return std::string(nd.error().message());
+        }
+        const auto sni_res = m_config.tls_verify_peer
+            ? sock.set_hostname(parsed.host)
+            : sock.engine()->set_sni_hostname(parsed.host);
+        if (!sni_res) {
+            co_await close_ssl_socket_logged(sock, "https-sni");
+            co_return sni_res.error().message();
+        }
+
+        const auto conn_budget = remaining_timeout_budget(deadline);
+        if (!conn_budget.has_value()) {
+            co_await close_ssl_socket_logged(sock, "https-connect-deadline");
+            co_return timeout_error_message();
+        }
+        auto conn_res = co_await sock.connect(*resolved).timeout(*conn_budget);
+        if (!conn_res) {
+            co_await close_ssl_socket_logged(sock, "https-connect");
+            co_return std::string(conn_res.error().message());
+        }
+
         const auto handshake_budget = remaining_timeout_budget(deadline);
         if (!handshake_budget.has_value()) {
-            co_await close_http_client_logged(*fresh_client, "https-handshake-deadline");
+            co_await close_ssl_socket_logged(sock, "https-handshake-deadline");
             co_return timeout_error_message();
         }
-        auto handshake_task = co_await handshake_https_client_with_timeout(
-            *fresh_client, *handshake_budget);
-        if (!handshake_task) {
-            co_await close_http_client_logged(*fresh_client, "https-handshake-task-fail");
-            co_return std::string(handshake_task.error().message());
+        auto hs_res = co_await sock.handshake().timeout(*handshake_budget);
+        if (!hs_res) {
+            co_await close_ssl_socket_logged(sock, "https-handshake");
+            co_return hs_res.error().message();
         }
-        if (handshake_task.value().has_value()) {
-            co_await close_http_client_logged(*fresh_client, "https-handshake-fail");
-            co_return std::move(*handshake_task.value());
-        }
-        m_https_client = std::move(fresh_client);
-        m_connected_origin = origin;
+
+        m_https_client = std::make_unique<PooledHttpsClient>(std::move(sock));
+        m_connected_origin = parsed.origin;
         co_return std::nullopt;
     }
 #endif
 
     galay::kernel::Task<std::optional<std::string>> ensure_plain_client_connected(
-        const galay::http::HttpUrl& parsed,
-        const std::string& origin,
+        const ParsedOtlpEndpoint& parsed,
         TransportClock::time_point deadline) {
-        const auto connect_budget = remaining_timeout_budget(deadline);
-        if (!connect_budget.has_value()) {
-            co_return timeout_error_message();
-        }
-        auto connect_task = co_await connect_plain_client_with_timeout(parsed, *connect_budget);
+        auto connect_task = co_await connect_plain_client_with_timeout(parsed, deadline);
         if (!connect_task) {
             co_return std::string(connect_task.error().message());
         }
@@ -860,7 +1068,7 @@ private:
             co_return std::move(connect_task.value().error());
         }
         m_client = std::move(*connect_task.value());
-        m_connected_origin = origin;
+        m_connected_origin = parsed.origin;
         co_return std::nullopt;
     }
 
@@ -876,13 +1084,17 @@ private:
 
     galay::kernel::Task<OtlpHttpResponse> send_on_runtime(OtlpHttpRequest request) {
         const auto deadline = compute_request_deadline(request.timeout);
-        const std::string endpoint(request.endpoint);
-        auto parsed = galay::http::HttpUrl::parse(endpoint);
-        if (!parsed.has_value()) {
-            co_return OtlpHttpResponse{.status_code = 0, .error = "invalid OTLP HTTP endpoint"};
+        if (request.endpoint != m_cached_endpoint || !m_cached_parsed.has_value()) {
+            auto parsed = parse_otlp_endpoint(request.endpoint);
+            if (!parsed.has_value()) {
+                co_return OtlpHttpResponse{.status_code = 0, .error = "invalid OTLP HTTP endpoint"};
+            }
+            m_cached_endpoint.assign(request.endpoint);
+            m_cached_parsed = std::move(*parsed);
         }
+        const ParsedOtlpEndpoint& parsed = *m_cached_parsed;
 #ifndef GALAY_SSL_FEATURE_ENABLED
-        if (parsed->is_secure) {
+        if (parsed.is_secure) {
             co_return OtlpHttpResponse{.status_code = 0, .error = "https OTLP endpoints require TLS support"};
         }
 #endif
@@ -897,7 +1109,7 @@ private:
             headers[header.name] = header.value;
         }
         if (!has_mapped_header(headers, "host")) {
-            headers["Host"] = endpoint_host_header(*parsed);
+            headers["Host"] = parsed.host_header;
         }
         if (!has_mapped_header(headers, "accept")) {
             headers["Accept"] = "application/json";
@@ -917,20 +1129,18 @@ private:
             }
         }
 
-        const std::string origin = std::string(parsed->is_secure ? "https://" : "http://") +
-            parsed->host + ":" + std::to_string(parsed->port);
-        if (!m_connected_origin.empty() && m_connected_origin != origin) {
+        if (!m_connected_origin.empty() && m_connected_origin != parsed.origin) {
             co_await close_persistent_client();
         }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-        if (parsed->is_secure) {
+        if (parsed.is_secure) {
             auto post_task = co_await post_with_persistent_retry(
                 m_https_client,
-                [this, &endpoint, &origin, deadline]() {
-                    return ensure_https_client_connected(endpoint, origin, deadline);
+                [this, &parsed, deadline]() {
+                    return ensure_https_client_connected(parsed, deadline);
                 },
-                parsed->path,
+                parsed.path,
                 request.body,
                 content_type,
                 headers,
@@ -949,10 +1159,10 @@ private:
 
         auto post_task = co_await post_with_persistent_retry(
             m_client,
-            [this, &parsed, &origin, deadline]() {
-                return ensure_plain_client_connected(*parsed, origin, deadline);
+            [this, &parsed, deadline]() {
+                return ensure_plain_client_connected(parsed, deadline);
             },
-            parsed->path,
+            parsed.path,
             request.body,
             content_type,
             headers,
@@ -973,9 +1183,14 @@ private:
     std::unique_ptr<galay::kernel::Runtime> m_runtime;
     std::unique_ptr<galay::http::HttpClient> m_client;
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    std::unique_ptr<galay::http::HttpsClient> m_https_client;
+    std::optional<galay::ssl::SslContext> m_tls_ctx;
+    std::unique_ptr<PooledHttpsClient> m_https_client;
+    std::string m_tls_ctx_error;
+    bool m_tls_ctx_failed{false};
 #endif
     std::string m_connected_origin;
+    std::string m_cached_endpoint;
+    std::optional<ParsedOtlpEndpoint> m_cached_parsed;
     bool m_stopped{false};
 };
 #endif
@@ -993,7 +1208,8 @@ OtlpHttpTransport make_galay_http_otlp_transport(GalayHttpOtlpTransportConfig co
 
 OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config)
     : m_config(std::move(config)),
-      m_headers(make_headers(m_config)) {
+      m_headers(make_headers(m_config)),
+      m_json_prefix(make_otlp_json_prefix(m_config)) {
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP)
     GalayHttpOtlpTransportConfig transport_config;
     transport_config.tls_ca_path = m_config.tls_ca_path;
@@ -1013,6 +1229,7 @@ OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config)
 OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config, OtlpHttpTransport transport)
     : m_config(std::move(config)),
       m_headers(make_headers(m_config)),
+      m_json_prefix(make_otlp_json_prefix(m_config)),
       m_transport(std::move(transport)) {
     if (!m_transport) {
         m_transport = make_unavailable_transport();
@@ -1029,18 +1246,28 @@ ExportResult OtlpHttpExporter::export_spans(std::span<const Span> spans) {
                       m_config.endpoint);
 
     OtlpHttpResponse response;
+#if defined(__cpp_exceptions)
     try {
         response = m_transport(OtlpHttpRequest{
             .method = "POST",
             .endpoint = m_config.endpoint,
             .timeout = m_config.timeout,
             .headers = m_headers,
-            .body = build_otlp_json_body(spans, m_config),
+            .body = build_otlp_json_body(spans, m_json_prefix, m_body_capacity_hint),
         });
     } catch (...) {
         TRACING_LOG_ERROR("[otlp_http_exporter]", "transport threw span_count={}", spans.size());
         return ExportResult::kFailure;
     }
+#else
+    response = m_transport(OtlpHttpRequest{
+        .method = "POST",
+        .endpoint = m_config.endpoint,
+        .timeout = m_config.timeout,
+        .headers = m_headers,
+        .body = build_otlp_json_body(spans, m_json_prefix, m_body_capacity_hint),
+    });
+#endif
 
     if (response.status_code >= 200 && response.status_code < 300) {
         TRACING_LOG_DEBUG("[otlp_http_exporter]", "export succeeded status={} body_size={}",

@@ -36,6 +36,9 @@ private:
     const RpcReaderSetting* m_setting = nullptr; ///< 读取配置
     RpcResponse* m_response = nullptr;           ///< 输出响应对象
     uint32_t m_expected_request_id = 0;          ///< 期望的请求 ID
+    RpcHeader m_oversized_header{};              ///< 超大帧暂存消息头
+    std::vector<char> m_oversized_body;          ///< 超大帧暂存消息体
+    bool m_reading_oversized = false;            ///< 是否处于超大帧直读阶段
 };
 
 } // namespace detail

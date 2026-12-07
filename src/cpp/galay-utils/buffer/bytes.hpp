@@ -2,11 +2,14 @@
  * @file bytes.hpp
  * @brief Move-only byte container with optional ownership
  * @author galay-utils
- * @version 1.0.0
+ * @version 2.0.0
  *
- * @details Provides a raw byte metadata descriptor and a small move-only
- *          container for owned byte buffers or non-owning views. The API is
- *          not thread-safe; callers must synchronize concurrent access.
+ * @details Provides a raw byte metadata descriptor and a move-only container
+ *          for owned byte buffers or non-owning views. Allocation failures are
+ *          reported explicitly via `std::expected<..., BytesError>` without
+ *          exceptions. Owned buffers maintain a physical trailing NUL byte at
+ *          `data[size]` on every allocation/mutation so `c_str() const` is a
+ *          pure, race-free read.
  */
 
 #ifndef GALAY_UTILS_CACHE_BYTES_HPP
@@ -17,102 +20,94 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <expected>
 #include <limits>
-#include <new>
 #include <string>
 #include <string_view>
 
 namespace galay::utils {
 
+/// 字节分配与扩容错误码
+enum class BytesError {
+    kAllocationFailed, ///< malloc/realloc 内存分配失败
+    kSizeOverflow,     ///< 请求长度或附加字节超出安全寻址上界
+};
+
+/**
+ * @brief 获取 BytesError 的静态描述字符串
+ */
+[[nodiscard]] inline constexpr const char* bytes_error_string(BytesError error) noexcept {
+    switch (error) {
+    case BytesError::kAllocationFailed:
+        return "byte buffer memory allocation failed";
+    case BytesError::kSizeOverflow:
+        return "byte buffer requested size overflow";
+    }
+    return "unknown bytes error";
+}
+
 /**
  * @brief Raw byte buffer metadata
- * @details Describes a byte pointer, readable size, and total capacity. This
- *          type does not own memory by itself; ownership belongs to the caller
- *          or to a container such as `Bytes`.
  */
 struct ByteMetaData {
-    /**
-     * @brief Construct empty metadata
-     */
     ByteMetaData() = default;
 
-    /**
-     * @brief Construct a non-owning view over a mutable string
-     * @param str Source string that must outlive this metadata view
-     */
     explicit ByteMetaData(std::string& str) noexcept
         : data(reinterpret_cast<uint8_t*>(str.data()))
         , size(str.size())
         , capacity(str.capacity()) {}
 
-    /**
-     * @brief Construct a non-owning view over a string view
-     * @param str Source view whose backing storage must outlive this metadata
-     */
     explicit ByteMetaData(std::string_view str) noexcept
         : data(reinterpret_cast<uint8_t*>(const_cast<char*>(str.data())))
         , size(str.size())
         , capacity(str.size()) {}
 
-    /**
-     * @brief Construct a non-owning view over a null-terminated C string
-     * @param str Source pointer; nullptr creates an empty metadata value
-     */
     explicit ByteMetaData(const char* str) noexcept
         : data(reinterpret_cast<uint8_t*>(const_cast<char*>(str))) {
         size = str == nullptr ? 0 : std::strlen(str);
         capacity = size;
     }
 
-    /**
-     * @brief Construct a non-owning view over a null-terminated byte string
-     * @param str Source pointer; nullptr creates an empty metadata value
-     */
     explicit ByteMetaData(const uint8_t* str) noexcept
         : ByteMetaData(reinterpret_cast<const char*>(str)) {}
 
-    /**
-     * @brief Construct a non-owning view over an explicit byte range
-     * @param str Source pointer; nullptr creates an empty metadata value
-     * @param length Readable byte count and capacity
-     */
     ByteMetaData(const char* str, size_t length) noexcept
         : data(reinterpret_cast<uint8_t*>(const_cast<char*>(str)))
         , size(str == nullptr ? 0 : length)
         , capacity(str == nullptr ? 0 : length) {}
 
-    /**
-     * @brief Construct a non-owning view over an explicit byte range
-     * @param str Source pointer; nullptr creates an empty metadata value
-     * @param length Readable byte count and capacity
-     */
     ByteMetaData(const uint8_t* str, size_t length) noexcept
         : ByteMetaData(reinterpret_cast<const char*>(str), length) {}
 
     uint8_t* data = nullptr; ///< Pointer to the first byte
     size_t size = 0;         ///< Number of readable bytes
-    size_t capacity = 0;     ///< Total available capacity in bytes
+    size_t capacity = 0;     ///< Visible logical capacity in bytes
 };
 
 /**
  * @brief Allocate raw byte metadata with the requested capacity
- * @param length Capacity to allocate
- * @param spare_bytes Extra allocated bytes not included in the visible capacity
- * @return Metadata with size 0 and capacity `length`; empty when length is 0
- * @throws std::bad_alloc when allocation fails
+ * @param length Visible logical capacity to allocate
+ * @param spare_bytes Extra physical bytes (e.g. 1 for trailing '\0')
+ * @return Metadata with size 0 and capacity `length`, or BytesError
  */
-inline ByteMetaData malloc_bytes(size_t length, size_t spare_bytes = 0) {
+[[nodiscard]] inline std::expected<ByteMetaData, BytesError>
+malloc_bytes(size_t length, size_t spare_bytes = 0) noexcept {
     ByteMetaData meta;
     if (length == 0) {
         return meta;
     }
 
     constexpr auto maximum = static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
-    if (spare_bytes <= maximum && length <= maximum - spare_bytes) {
-        meta.data = static_cast<uint8_t*>(std::malloc(length + spare_bytes));
+    if (spare_bytes > maximum || length > maximum - spare_bytes) {
+        return std::unexpected(BytesError::kSizeOverflow);
     }
+
+    meta.data = static_cast<uint8_t*>(std::malloc(length + spare_bytes));
     if (meta.data == nullptr) {
-        throw std::bad_alloc();
+        return std::unexpected(BytesError::kAllocationFailed);
+    }
+    if (spare_bytes > 0) {
+        meta.data[0] = '\0';
     }
     meta.size = 0;
     meta.capacity = length;
@@ -121,27 +116,29 @@ inline ByteMetaData malloc_bytes(size_t length, size_t spare_bytes = 0) {
 
 /**
  * @brief Deep-copy byte metadata into newly allocated storage
- * @param meta Source metadata; only `meta.size` readable bytes are copied
- * @return New metadata owning an independent allocation
- * @throws std::bad_alloc when allocation fails
  */
-inline ByteMetaData deep_copy_bytes(const ByteMetaData& meta) {
-    ByteMetaData copy = malloc_bytes(meta.capacity);
+[[nodiscard]] inline std::expected<ByteMetaData, BytesError>
+deep_copy_bytes(const ByteMetaData& meta, size_t spare_bytes = 0) noexcept {
+    auto allocated = malloc_bytes(meta.capacity, spare_bytes);
+    if (!allocated) {
+        return std::unexpected(allocated.error());
+    }
+    ByteMetaData copy = *allocated;
     copy.size = std::min(meta.size, copy.capacity);
     if (copy.data != nullptr && meta.data != nullptr && copy.size > 0) {
         std::memcpy(copy.data, meta.data, copy.size);
+    }
+    if (spare_bytes > 0 && copy.data != nullptr) {
+        copy.data[copy.size] = '\0';
     }
     return copy;
 }
 
 /**
  * @brief Reallocate raw byte metadata to a new capacity
- * @param meta Metadata to resize
- * @param length New capacity; 0 frees and resets the metadata
- * @throws std::bad_alloc when allocation fails
- * @return 无返回值
  */
-inline void realloc_bytes(ByteMetaData& meta, size_t length) {
+[[nodiscard]] inline std::expected<void, BytesError>
+realloc_bytes(ByteMetaData& meta, size_t length, size_t spare_bytes = 0) noexcept {
     if (length == 0) {
         if (meta.data != nullptr) {
             std::free(meta.data);
@@ -149,12 +146,17 @@ inline void realloc_bytes(ByteMetaData& meta, size_t length) {
         meta.data = nullptr;
         meta.size = 0;
         meta.capacity = 0;
-        return;
+        return {};
     }
 
-    void* resized = std::realloc(meta.data, length);
+    constexpr auto maximum = static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+    if (spare_bytes > maximum || length > maximum - spare_bytes) {
+        return std::unexpected(BytesError::kSizeOverflow);
+    }
+
+    void* resized = std::realloc(meta.data, length + spare_bytes);
     if (resized == nullptr) {
-        throw std::bad_alloc();
+        return std::unexpected(BytesError::kAllocationFailed);
     }
 
     meta.data = static_cast<uint8_t*>(resized);
@@ -162,12 +164,14 @@ inline void realloc_bytes(ByteMetaData& meta, size_t length) {
     if (meta.size > length) {
         meta.size = length;
     }
+    if (spare_bytes > 0) {
+        meta.data[meta.size] = '\0';
+    }
+    return {};
 }
 
 /**
  * @brief Clear logical byte length without freeing allocated storage
- * @param meta Metadata whose readable length should be reset to zero
- * @return 无返回值
  */
 inline void clear_bytes(ByteMetaData& meta) noexcept {
     meta.size = 0;
@@ -175,8 +179,6 @@ inline void clear_bytes(ByteMetaData& meta) noexcept {
 
 /**
  * @brief Free raw byte metadata storage and reset all fields
- * @param meta Metadata to release
- * @return 无返回值
  */
 inline void free_bytes(ByteMetaData& meta) noexcept {
     if (meta.data != nullptr) {
@@ -189,75 +191,15 @@ inline void free_bytes(ByteMetaData& meta) noexcept {
 
 /**
  * @brief Move-only byte sequence container with optional ownership
- * @details Owning constructors deep-copy source bytes. `from_string()` and
- *          `from_c_string()` create non-owning views, so the backing storage must
- *          outlive the returned `Bytes` object.
+ * @details Owning instances are created via `create()` / `with_capacity()` and
+ *          always allocate `capacity + 1` physical bytes (`>= size + 1`),
+ *          keeping `data[size] == '\0'` on creation and every mutation so
+ *          `c_str() const` never writes to memory.
  */
 class Bytes {
 public:
-    /**
-     * @brief Construct an empty byte container
-     */
     Bytes() = default;
 
-    /**
-     * @brief Deep-copy a string into owned storage
-     * @param str Source string
-     */
-    explicit Bytes(std::string& str)
-        : Bytes(str.data(), str.size()) {}
-
-    /**
-     * @brief Deep-copy a string into owned storage
-     * @param str Source string
-     */
-    explicit Bytes(std::string&& str)
-        : Bytes(str.data(), str.size()) {}
-
-    /**
-     * @brief Deep-copy a null-terminated C string into owned storage
-     * @param str Source pointer; nullptr creates an empty container
-     */
-    explicit Bytes(const char* str)
-        : Bytes(str, str == nullptr ? 0 : std::strlen(str)) {}
-
-    /**
-     * @brief Deep-copy a null-terminated byte string into owned storage
-     * @param str Source pointer; nullptr creates an empty container
-     */
-    explicit Bytes(const uint8_t* str)
-        : Bytes(reinterpret_cast<const char*>(str)) {}
-
-    /**
-     * @brief Deep-copy an explicit char range into owned storage
-     * @param str Source pointer
-     * @param length Number of bytes to copy
-     */
-    Bytes(const char* str, size_t length) {
-        assign_owned(reinterpret_cast<const uint8_t*>(str), length);
-    }
-
-    /**
-     * @brief Deep-copy an explicit byte range into owned storage
-     * @param str Source pointer
-     * @param length Number of bytes to copy
-     */
-    Bytes(const uint8_t* str, size_t length) {
-        assign_owned(str, length);
-    }
-
-    /**
-     * @brief Allocate owned storage with size 0
-     * @param capacity Number of bytes to allocate
-     */
-    explicit Bytes(size_t capacity)
-        : m_meta(malloc_bytes(capacity, 1))
-        , m_owned(capacity > 0) {}
-
-    /**
-     * @brief Move-construct by transferring ownership and metadata
-     * @param other Source object; left empty
-     */
     Bytes(Bytes&& other) noexcept
         : m_meta(other.m_meta)
         , m_owned(other.m_owned) {
@@ -266,11 +208,6 @@ public:
 
     Bytes(const Bytes&) = delete;
 
-    /**
-     * @brief Move-assign by releasing current owned storage and taking other
-     * @param other Source object; left empty
-     * @return This object
-     */
     Bytes& operator=(Bytes&& other) noexcept {
         if (this != &other) {
             clear();
@@ -283,25 +220,95 @@ public:
 
     Bytes& operator=(const Bytes&) = delete;
 
-    /**
-     * @brief Release owned storage if present
-     */
     ~Bytes() {
         clear();
     }
 
     /**
-     * @brief Deep-copy readable bytes into a new owned container
-     * @return Independent byte container; non-owning views become owned copies
+     * @brief Deep-copy an explicit byte range into owned storage
      */
-    [[nodiscard]] Bytes clone() const {
-        return Bytes(m_meta.data, m_meta.size);
+    [[nodiscard]] static std::expected<Bytes, BytesError>
+    create(const void* str, size_t length) noexcept {
+        Bytes out;
+        if (str == nullptr || length == 0) {
+            if (str == nullptr && length > 0) {
+                constexpr auto maximum =
+                    static_cast<size_t>(std::numeric_limits<std::ptrdiff_t>::max());
+                if (length > maximum - 1) {
+                    return std::unexpected(BytesError::kSizeOverflow);
+                }
+            }
+            return out;
+        }
+
+        auto allocated = malloc_bytes(length, 1);
+        if (!allocated) {
+            return std::unexpected(allocated.error());
+        }
+        out.m_meta = *allocated;
+        std::memcpy(out.m_meta.data, str, length);
+        out.m_meta.size = length;
+        out.m_meta.data[out.m_meta.size] = '\0';
+        out.m_owned = true;
+        return out;
+    }
+
+    /**
+     * @brief Deep-copy a string view into owned storage
+     */
+    [[nodiscard]] static std::expected<Bytes, BytesError>
+    create(std::string_view str) noexcept {
+        return create(str.data(), str.size());
+    }
+
+    /**
+     * @brief Deep-copy a null-terminated C string into owned storage
+     */
+    [[nodiscard]] static std::expected<Bytes, BytesError>
+    create(const char* str) noexcept {
+        if (str == nullptr) {
+            return Bytes{};
+        }
+        return create(str, std::strlen(str));
+    }
+
+    /**
+     * @brief Deep-copy a null-terminated byte string into owned storage
+     */
+    [[nodiscard]] static std::expected<Bytes, BytesError>
+    create(const uint8_t* str) noexcept {
+        return create(reinterpret_cast<const char*>(str));
+    }
+
+    /**
+     * @brief Allocate owned storage with size 0 and logical `capacity`
+     *        (physically allocates `capacity + 1` bytes and writes leading `'\0'`)
+     */
+    [[nodiscard]] static std::expected<Bytes, BytesError>
+    with_capacity(size_t capacity) noexcept {
+        Bytes out;
+        if (capacity == 0) {
+            return out;
+        }
+        auto allocated = malloc_bytes(capacity, 1);
+        if (!allocated) {
+            return std::unexpected(allocated.error());
+        }
+        out.m_meta = *allocated;
+        out.m_meta.data[0] = '\0';
+        out.m_owned = true;
+        return out;
+    }
+
+    /**
+     * @brief Deep-copy readable bytes into a new owned container
+     */
+    [[nodiscard]] std::expected<Bytes, BytesError> clone() const noexcept {
+        return create(m_meta.data, m_meta.size);
     }
 
     /**
      * @brief Create a non-owning view over a mutable string
-     * @param str Source string that must outlive the returned object
-     * @return Non-owning byte container
      */
     static Bytes from_string(std::string& str) noexcept {
         Bytes bytes;
@@ -312,8 +319,6 @@ public:
 
     /**
      * @brief Create a non-owning view over a string view
-     * @param str Source view whose backing storage must outlive the returned object
-     * @return Non-owning byte container
      */
     static Bytes from_string(std::string_view str) noexcept {
         Bytes bytes;
@@ -324,10 +329,6 @@ public:
 
     /**
      * @brief Create a non-owning view over an explicit char range
-     * @param str Source pointer that must outlive the returned object
-     * @param length Readable byte count
-     * @param capacity Total available capacity
-     * @return Non-owning byte container
      */
     static Bytes from_c_string(const char* str, size_t length, size_t capacity) noexcept {
         Bytes bytes;
@@ -340,68 +341,45 @@ public:
 
     /**
      * @brief Get the byte data pointer
-     * @return Pointer to readable bytes, or nullptr when empty
      */
     [[nodiscard]] const uint8_t* data() const noexcept {
         return m_meta.data;
     }
 
     /**
-     * @brief Get data as a C string when storage is owned; borrowed views are returned as-is without mutation
-     * @return Pointer to character data, or nullptr when no data exists
-     * @note Owned byte buffers keep a hidden spare byte for the terminator without changing size() or capacity().
-     *       Non-owning views never write to borrowed or read-only memory.
+     * @brief Get data as a C string without mutating underlying storage
+     * @details Owned byte buffers maintain `data[size] == '\0'` in their spare
+     *          byte on creation/mutation, so `c_str() const` is data-race free.
+     *          Non-owning views are returned as-is without writing to borrowed memory.
      */
     [[nodiscard]] const char* c_str() const noexcept {
         if (m_meta.data == nullptr) {
             return nullptr;
         }
-        if (m_owned) {
-            m_meta.data[m_meta.size] = '\0';
-        }
         return reinterpret_cast<const char*>(m_meta.data);
     }
 
-    /**
-     * @brief Get readable byte count
-     * @return Number of bytes
-     */
     [[nodiscard]] size_t size() const noexcept {
         return m_meta.size;
     }
 
-    /**
-     * @brief Get storage capacity
-     * @return Capacity in bytes
-     */
     [[nodiscard]] size_t capacity() const noexcept {
         return m_meta.capacity;
     }
 
-    /**
-     * @brief Check whether there are no readable bytes
-     * @return true when size is zero
-     */
     [[nodiscard]] bool empty() const noexcept {
         return m_meta.size == 0;
     }
 
-    /**
-     * @brief Release owned storage or detach from a non-owning view
-     * @return 无返回值
-     */
     void clear() noexcept {
         if (m_owned) {
             free_bytes(m_meta);
+            m_owned = false;
         } else {
             reset();
         }
     }
 
-    /**
-     * @brief Copy readable bytes into a string
-     * @return String containing current bytes
-     */
     [[nodiscard]] std::string to_string() const {
         if (m_meta.data == nullptr || m_meta.size == 0) {
             return {};
@@ -409,10 +387,6 @@ public:
         return std::string(reinterpret_cast<const char*>(m_meta.data), m_meta.size);
     }
 
-    /**
-     * @brief View readable bytes as a string view
-     * @return Non-owning view into current bytes
-     */
     [[nodiscard]] std::string_view to_string_view() const noexcept {
         if (m_meta.data == nullptr || m_meta.size == 0) {
             return {};
@@ -420,11 +394,6 @@ public:
         return std::string_view(reinterpret_cast<const char*>(m_meta.data), m_meta.size);
     }
 
-    /**
-     * @brief Compare byte contents
-     * @param other Other byte container
-     * @return true when sizes and bytes match
-     */
     [[nodiscard]] bool operator==(const Bytes& other) const noexcept {
         if (m_meta.size != other.m_meta.size) {
             return false;
@@ -441,29 +410,11 @@ public:
         return std::memcmp(m_meta.data, other.m_meta.data, m_meta.size) == 0;
     }
 
-    /**
-     * @brief Compare byte contents for inequality
-     * @param other Other byte container
-     * @return true when size or bytes differ
-     */
     [[nodiscard]] bool operator!=(const Bytes& other) const noexcept {
         return !(*this == other);
     }
 
 private:
-    void assign_owned(const uint8_t* data, size_t length) {
-        if (data == nullptr || length == 0) {
-            reset();
-            return;
-        }
-
-        m_meta = malloc_bytes(length, 1);
-        std::memcpy(m_meta.data, data, length);
-        m_meta.size = length;
-        m_meta.data[m_meta.size] = '\0';
-        m_owned = true;
-    }
-
     void reset() noexcept {
         m_meta.data = nullptr;
         m_meta.size = 0;
@@ -471,8 +422,8 @@ private:
         m_owned = false;
     }
 
-    ByteMetaData m_meta;  ///< Data pointer, readable size, and capacity
-    bool m_owned = false; ///< True when this object must free the data
+    ByteMetaData m_meta;
+    bool m_owned = false;
 };
 
 } // namespace galay::utils
