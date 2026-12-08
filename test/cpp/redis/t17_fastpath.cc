@@ -52,13 +52,15 @@ Task<void> run_borrowed_command_smoke(IOScheduler* scheduler, TestState* state)
     set_encoded.reserve(encoder.estimate_command_bytes("SET", set_args));
     encoder.append(set_encoded, "SET", set_args);
     RedisBorrowedCommand set_packet(set_encoded, 1);
-    auto set_result = co_await client.command_borrowed(set_packet).timeout(5s);
-    if (!set_result || !set_result.value() || set_result.value()->empty()) {
+    std::vector<RedisValue> replies;
+    replies.reserve(1);
+    auto set_result = co_await client.command(set_packet, replies).timeout(5s);
+    if (!set_result || *set_result != 1 || replies.empty()) {
         finish(*state, false, "borrowed SET failed");
         co_return;
     }
-    if (!(*set_result.value())[0].is_status() ||
-        (*set_result.value())[0].to_status() != "OK") {
+    if (!replies[0].is_status() ||
+        replies[0].to_status() != "OK") {
         finish(*state, false, "borrowed SET returned unexpected reply");
         co_return;
     }
@@ -68,13 +70,13 @@ Task<void> run_borrowed_command_smoke(IOScheduler* scheduler, TestState* state)
     get_encoded.reserve(encoder.estimate_command_bytes("GET", get_args));
     encoder.append(get_encoded, "GET", get_args);
     RedisBorrowedCommand get_packet(get_encoded, 1);
-    auto get_result = co_await client.command_borrowed(get_packet).timeout(5s);
-    if (!get_result || !get_result.value() || get_result.value()->empty()) {
+    auto get_result = co_await client.command(get_packet, replies).timeout(5s);
+    if (!get_result || *get_result != 1 || replies.empty()) {
         finish(*state, false, "borrowed GET failed");
         co_return;
     }
-    if (!(*get_result.value())[0].is_string() ||
-        (*get_result.value())[0].to_string() != value) {
+    if (!replies[0].is_string() ||
+        replies[0].to_string() != value) {
         finish(*state, false, "borrowed GET returned wrong value");
         co_return;
     }

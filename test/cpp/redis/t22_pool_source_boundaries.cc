@@ -143,10 +143,11 @@ int main()
     if (contains(client_header, "struct RedisExchangeMachine") ||
         contains(client_header, "struct RedisConnectMachine") ||
         contains(client_source, "RedisExchangeMachine<Strategy>::advance") ||
+        contains(client_source, "RedisExchangeMachine<Strategy, ResultT>::advance") ||
         contains(client_source, "RedisConnectMachine<Strategy>::advance") ||
         !contains(client_awaitable_header, "struct RedisExchangeMachine") ||
         !contains(client_awaitable_header, "struct RedisConnectMachine") ||
-        !contains(client_awaitable_inline, "RedisExchangeMachine<Strategy>::advance") ||
+        !contains(client_awaitable_inline, "RedisExchangeMachine<Strategy, ResultT>::advance") ||
         !contains(client_awaitable_inline, "RedisConnectMachine<Strategy>::advance")) {
         std::cerr << "redis client awaitable declarations/definitions must live in details/awaitable files\n";
         return 1;

@@ -15,6 +15,8 @@
     {
         using RedisExchangeResult =
             std::expected<std::optional<std::vector<RedisValue>>, RedisError>;
+        using RedisBufferExchangeResult =
+            std::expected<size_t, RedisError>;
 
         /**
          * @brief 连接级协议与订阅/事务脏状态追踪器
@@ -74,7 +76,8 @@
          * @brief Redis 命令交换共享状态
          * @details 保存单次命令发送/接收过程中所有中间状态和缓冲区
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
+        template<galay::utils::RingBufferBackendStrategy Strategy,
+                 typename ResultT = RedisExchangeResult>
         struct RedisExchangeSharedState
         {
             /**
@@ -91,25 +94,34 @@
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::string encoded_command,
                                      size_t expected_replies,
-                                     bool recv_only);
+                                     bool recv_only,
+                                     std::vector<RedisValue>* external_values = nullptr);
 
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::string_view encoded_command,
                                      size_t expected_replies,
-                                     bool recv_only);
+                                     bool recv_only,
+                                     std::vector<RedisValue>* external_values = nullptr);
 
             RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                     std::span<const RedisCommandView> commands);
+                                     std::span<const RedisCommandView> commands,
+                                     std::vector<RedisValue>* external_values = nullptr);
 
             [[nodiscard]] std::string_view active_encoded_view() const noexcept
             {
                 return encoded_cmd.empty() ? encoded_view : std::string_view(encoded_cmd);
             }
 
+            [[nodiscard]] std::vector<RedisValue>& target_values() noexcept
+            {
+                return external_values != nullptr ? *external_values : values;
+            }
+
             std::string encoded_cmd;                    ///< 已编码的命令字符串
-            std::vector<RedisValue> values;             ///< 解析得到的值
+            std::vector<RedisValue> values;             ///< 解析得到的值（无外部缓冲时使用）
+            std::vector<RedisValue>* external_values = nullptr; ///< 调用方复用的输出缓冲
             std::array<struct iovec, 2> read_iovecs{};  ///< 读取 iovec 数组
-            std::optional<RedisExchangeResult> result;  ///< 交换结果
+            std::optional<ResultT> result;              ///< 交换结果
             std::string_view encoded_view;              ///< 借用模式下的已编码命令视图
             RedisClient<Strategy>* client = nullptr;    ///< 关联的客户端
             ExchangePhaseTimerHook phase_timer_hook{};  ///< 配置超时阶段切换钩子
@@ -129,14 +141,15 @@
          * @brief Redis 命令交换状态机
          * @details 驱动命令发送和回复解析的异步状态机
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
+        template<galay::utils::RingBufferBackendStrategy Strategy,
+                 typename ResultT = RedisExchangeResult>
         struct RedisExchangeMachine
         {
-            using result_type = RedisExchangeResult;
+            using result_type = ResultT;
             static constexpr galay::kernel::SequenceOwnerDomain kSequenceOwnerDomain =
                 galay::kernel::SequenceOwnerDomain::ReadWrite;
 
-            explicit RedisExchangeMachine(RedisExchangeSharedState<Strategy> state);
+            explicit RedisExchangeMachine(RedisExchangeSharedState<Strategy, ResultT> state);
 
             galay::kernel::MachineAction<result_type> advance();
             void on_read(std::expected<size_t, IOError> result);
@@ -144,12 +157,12 @@
 
             [[nodiscard]] bool is_send_phase() const noexcept
             {
-                return m_state.phase == RedisExchangeSharedState<Strategy>::Phase::Send;
+                return m_state.phase == RedisExchangeSharedState<Strategy, ResultT>::Phase::Send;
             }
 
             [[nodiscard]] bool is_parse_phase() const noexcept
             {
-                return m_state.phase == RedisExchangeSharedState<Strategy>::Phase::Parse;
+                return m_state.phase == RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
             }
 
             void set_phase_timer_hook(ExchangePhaseTimerHook hook) noexcept
@@ -162,11 +175,13 @@
             std::expected<bool, RedisError> try_parse_replies();
             void apply_command_state_on_send() noexcept;
             void apply_command_state_on_complete() noexcept;
+            void complete_empty() noexcept;
+            void complete_values() noexcept;
             void set_error(RedisError error) noexcept;
             void set_send_error(const IOError& io_error) noexcept;
             void set_recv_error(const IOError& io_error) noexcept;
 
-            RedisExchangeSharedState<Strategy> m_state; ///< 内联状态
+            RedisExchangeSharedState<Strategy, ResultT> m_state; ///< 内联状态
         };
 
         /**
@@ -254,13 +269,14 @@
         /**
          * @brief 支持 AsyncRedisConfig 分阶段 send/recv 超时与零分配 InlineIoTimeoutTimer 的交换等待体
          */
-        template<galay::utils::RingBufferBackendStrategy Strategy>
+        template<galay::utils::RingBufferBackendStrategy Strategy,
+                 typename ResultT = RedisExchangeResult>
         class RedisExchangeOperation
         {
         public:
             using StateMachineOp =
-                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<Strategy>>;
-            using result_type = RedisExchangeResult;
+                galay::kernel::StateMachineAwaitable<RedisExchangeMachine<Strategy, ResultT>>;
+            using result_type = ResultT;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
             RedisExchangeOperation(StateMachineOp op,
@@ -277,7 +293,7 @@
             auto timeout(std::chrono::milliseconds t) &&
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy>>{
+                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy, ResultT>>{
                     std::move(*this), t};
             }
 
@@ -285,7 +301,7 @@
             auto timeout(std::chrono::milliseconds t) &
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy>>{
+                return galay::kernel::WithTimeout<RedisExchangeOperation<Strategy, ResultT>>{
                     *this, t};
             }
 
@@ -444,11 +460,15 @@
         };
     } // namespace detail
 
+    using RedisBufferResult = detail::RedisBufferExchangeResult;
     template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
-    using RedisExchangeOperationFor = detail::RedisExchangeOperation<Strategy>;
+    using RedisExchangeOperationFor = detail::RedisExchangeOperation<Strategy, detail::RedisExchangeResult>;
+    template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
+    using RedisBufferExchangeOperationFor = detail::RedisExchangeOperation<Strategy, detail::RedisBufferExchangeResult>;
     template<galay::utils::RingBufferBackendStrategy Strategy = galay::utils::RingBufferBackendStrategy::Vector>
     using RedisConnectOperationFor = detail::RedisConnectOperation<Strategy>;
     using RedisExchangeOperation = RedisExchangeOperationFor<>;
+    using RedisBufferExchangeOperation = RedisBufferExchangeOperationFor<>;
     using RedisConnectOperation = RedisConnectOperationFor<>;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -457,7 +477,8 @@
         using RedissCommandResult =
             std::expected<std::optional<std::vector<RedisValue>>, RedisError>;
 
-        struct RedissExchangeSharedState
+        template<typename ResultT = RedissCommandResult>
+        struct RedissExchangeSharedStateT
         {
             enum class Phase : uint8_t {
                 Invalid,
@@ -467,26 +488,34 @@
                 Done
             };
 
-            RedissExchangeSharedState(RedissClientImpl* impl,
-                                      std::string encoded_command,
-                                      size_t expected_replies,
-                                      bool recv_only);
+            RedissExchangeSharedStateT(RedissClientImpl* impl,
+                                       std::string encoded_command,
+                                       size_t expected_replies,
+                                       bool recv_only,
+                                       std::vector<RedisValue>* external_values = nullptr);
 
-            RedissExchangeSharedState(RedissClientImpl* impl,
-                                      std::string_view encoded_command,
-                                      size_t expected_replies,
-                                      bool recv_only);
+            RedissExchangeSharedStateT(RedissClientImpl* impl,
+                                       std::string_view encoded_command,
+                                       size_t expected_replies,
+                                       bool recv_only,
+                                       std::vector<RedisValue>* external_values = nullptr);
 
             [[nodiscard]] std::string_view active_encoded_view() const noexcept
             {
                 return encoded_cmd.empty() ? encoded_view : std::string_view(encoded_cmd);
             }
 
+            [[nodiscard]] std::vector<RedisValue>& target_values() noexcept
+            {
+                return external_values != nullptr ? *external_values : values;
+            }
+
             std::string encoded_cmd;
             std::string_view encoded_view;
             std::vector<RedisValue> values;
+            std::vector<RedisValue>* external_values = nullptr;
             std::array<struct iovec, 2> read_iovecs{};
-            std::optional<RedissCommandResult> result;
+            std::optional<ResultT> result;
             RedissClientImpl* impl = nullptr;
             char* read_buffer = nullptr;
             size_t expected_replies = 0;
@@ -502,11 +531,15 @@
             bool clears_watch = false;
         };
 
-        struct RedissExchangeMachine
-        {
-            using result_type = RedissCommandResult;
+        using RedissExchangeSharedState = RedissExchangeSharedStateT<RedissCommandResult>;
+        using RedissBufferExchangeSharedState = RedissExchangeSharedStateT<RedisBufferExchangeResult>;
 
-            explicit RedissExchangeMachine(RedissExchangeSharedState state);
+        template<typename ResultT = RedissCommandResult>
+        struct RedissExchangeMachineT
+        {
+            using result_type = ResultT;
+
+            explicit RedissExchangeMachineT(RedissExchangeSharedStateT<ResultT> state);
 
             galay::ssl::SslMachineAction<result_type> advance();
             void on_handshake(std::expected<void, galay::ssl::SslError> result);
@@ -519,12 +552,17 @@
             std::expected<bool, RedisError> try_parse_replies();
             void apply_command_state_on_send() noexcept;
             void apply_command_state_on_complete() noexcept;
+            void complete_empty() noexcept;
+            void complete_values() noexcept;
             void set_error(RedisError error) noexcept;
             void set_send_error(const galay::ssl::SslError& ssl_error) noexcept;
             void set_recv_error(const galay::ssl::SslError& ssl_error) noexcept;
 
-            RedissExchangeSharedState m_state;
+            RedissExchangeSharedStateT<ResultT> m_state;
         };
+
+        using RedissExchangeMachine = RedissExchangeMachineT<RedissCommandResult>;
+        using RedissBufferExchangeMachine = RedissExchangeMachineT<RedisBufferExchangeResult>;
 
         struct RedissConnectSharedState
         {
@@ -601,38 +639,39 @@
             bool m_ssl_active = false;
         };
 
-        class RedissExchangeOperation
+        template<typename ResultT = RedissCommandResult>
+        class RedissExchangeOperationT
         {
         public:
             using StateMachineOp =
-                galay::ssl::SslStateMachineAwaitable<RedissExchangeMachine>;
-            using result_type = RedissCommandResult;
+                galay::ssl::SslStateMachineAwaitable<RedissExchangeMachineT<ResultT>>;
+            using result_type = ResultT;
             static constexpr bool kSupportsPostSuspendTimeoutBind = true;
 
-            RedissExchangeOperation(StateMachineOp op,
-                                    RedissClientImpl* impl = nullptr,
-                                    std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
-                                    std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
-                                    bool has_send_payload = false) noexcept;
+            RedissExchangeOperationT(StateMachineOp op,
+                                     RedissClientImpl* impl = nullptr,
+                                     std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1),
+                                     std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1),
+                                     bool has_send_payload = false) noexcept;
 
-            RedissExchangeOperation(const RedissExchangeOperation&) = delete;
-            RedissExchangeOperation& operator=(const RedissExchangeOperation&) = delete;
-            RedissExchangeOperation(RedissExchangeOperation&& other) noexcept = default;
-            RedissExchangeOperation& operator=(RedissExchangeOperation&& other) noexcept = default;
-            ~RedissExchangeOperation();
+            RedissExchangeOperationT(const RedissExchangeOperationT&) = delete;
+            RedissExchangeOperationT& operator=(const RedissExchangeOperationT&) = delete;
+            RedissExchangeOperationT(RedissExchangeOperationT&& other) noexcept = default;
+            RedissExchangeOperationT& operator=(RedissExchangeOperationT&& other) noexcept = default;
+            ~RedissExchangeOperationT();
 
             [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
             auto timeout(std::chrono::milliseconds t) &&
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedissExchangeOperation>{std::move(*this), t};
+                return galay::kernel::WithTimeout<RedissExchangeOperationT<ResultT>>{std::move(*this), t};
             }
 
             [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
             auto timeout(std::chrono::milliseconds t) &
             {
                 m_use_config_timeout = false;
-                return galay::kernel::WithTimeout<RedissExchangeOperation>{*this, t};
+                return galay::kernel::WithTimeout<RedissExchangeOperationT<ResultT>>{*this, t};
             }
 
             bool await_ready() { return m_op.await_ready(); }
@@ -706,6 +745,9 @@
             bool m_use_config_timeout = false;
             bool m_using_config_inline_timer = false;
         };
+
+        using RedissExchangeOperation = RedissExchangeOperationT<RedissCommandResult>;
+        using RedissBufferExchangeOperation = RedissExchangeOperationT<RedisBufferExchangeResult>;
 
         class RedissConnectOperation : public galay::kernel::TimeoutTimerBinding,
                                        public galay::kernel::TimeoutMethods<RedissConnectOperation>

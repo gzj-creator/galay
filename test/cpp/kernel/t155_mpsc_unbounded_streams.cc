@@ -711,6 +711,47 @@ bool test_concurrent_producer_claims_respect_high_water()
     return !channel.try_recv().has_value();
 }
 
+bool test_cache_line_isolation_and_batch_drain()
+{
+    using Channel = galay::mpsc::UnboundedChannel<Message>;
+    Channel channel;
+    auto first = channel.make_producer_token();
+    auto second = channel.make_producer_token();
+    if (!first.valid() || !second.valid() ||
+        !galay::mpsc::UnboundedChannelTestAccess::cache_line_isolated(channel)) {
+        return false;
+    }
+
+    constexpr uint64_t kPerProducer = 2'048;
+    for (uint64_t seq = 0; seq < kPerProducer; ++seq) {
+        if (!channel.send(first, Message{.sequence = seq, .producer = 0, .sentinel = false}) ||
+            !channel.send(second, Message{.sequence = seq, .producer = 1, .sentinel = false})) {
+            return false;
+        }
+    }
+
+    std::array<uint64_t, 2> expected{0, 0};
+    std::vector<Message> batch;
+    batch.reserve(257);
+    uint64_t total = 0;
+    while (total < kPerProducer * 2) {
+        batch.clear();
+        const size_t drained = channel.drain_to(batch, 257);
+        if (drained == 0 || drained != batch.size()) {
+            return false;
+        }
+        for (const auto& msg : batch) {
+            if (msg.producer >= 2 || msg.sequence != expected[msg.producer]++) {
+                return false;
+            }
+            ++total;
+        }
+    }
+    return expected[0] == kPerProducer && expected[1] == kPerProducer &&
+        channel.empty() &&
+        galay::mpsc::UnboundedChannelTestAccess::recycled_block_count(channel) > 0;
+}
+
 } // namespace
 
 int main()
@@ -746,6 +787,8 @@ int main()
           "detached token reports invalid");
     check(test_concurrent_producer_claims_respect_high_water(),
           "concurrent producer claims respect high water");
+    check(test_cache_line_isolation_and_batch_drain(),
+          "cache line isolation and batch drain across blocks");
     if (!passed) {
         std::cerr << "MPSC unbounded stream test failed\n";
         writer.add_failed();

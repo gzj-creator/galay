@@ -839,19 +839,32 @@ bool test_nested_attr_pipeline_closed_rejection_and_reconnect()
         const std::string raw_ping = "*1\r\n$4\r\nPING\r\n";
         galay::redis::RedisBorrowedCommand borrowed_ping(raw_ping, 1);
 
+        std::vector<galay::redis::RedisValue> reusable_out;
+        reusable_out.reserve(4);
+        reusable_out.emplace_back();
+        const galay::redis::RedisValue* const initial_out_ptr = reusable_out.data();
+
         // Unconnected client must reject all exchange entry points with kConnectionClosed
         auto pre_cmd = co_await client.command(builder.ping());
-        auto pre_borrowed = co_await client.command_borrowed(borrowed_ping);
+        auto pre_borrowed = co_await client.command(borrowed_ping);
+        auto pre_borrowed_out = co_await client.command(borrowed_ping, reusable_out);
+        const bool cleared_on_pre_cmd = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
         auto pre_recv = co_await client.receive(1);
         builder.clear();
         builder.append("PING");
         auto pre_batch = co_await client.batch(builder.commands());
-        auto pre_batch_borrowed = co_await client.batch_borrowed(raw_ping, 1);
-        if (pre_cmd || pre_cmd.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+        auto pre_batch_borrowed = co_await client.batch(raw_ping, 1);
+        reusable_out.emplace_back();
+        auto pre_batch_borrowed_out = co_await client.batch(raw_ping, 1, reusable_out);
+        const bool cleared_on_pre_batch = reusable_out.empty() && reusable_out.data() == initial_out_ptr;
+        if (!cleared_on_pre_cmd || !cleared_on_pre_batch ||
+            pre_cmd || pre_cmd.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
             pre_borrowed || pre_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+            pre_borrowed_out || pre_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
             pre_recv || pre_recv.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
             pre_batch || pre_batch.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
-            pre_batch_borrowed || pre_batch_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
+            pre_batch_borrowed || pre_batch_borrowed.error().type() != galay::redis::RedisErrorType::kConnectionClosed ||
+            pre_batch_borrowed_out || pre_batch_borrowed_out.error().type() != galay::redis::RedisErrorType::kConnectionClosed) {
             co_return false;
         }
 
@@ -883,22 +896,25 @@ bool test_nested_attr_pipeline_closed_rejection_and_reconnect()
             co_return false;
         }
 
-        // Reconnect after taint (Conn 2) and then reconnect while already connected (Conn 3)
+        // Reconnect after taint (Conn 2) and then reconnect while already connected (Conn 3),
+        // verifying zero-reallocation buffer reuse across command(..., out) and batch(..., out).
         auto conn2 = co_await client.connect("127.0.0.1", port);
         if (!conn2) {
             co_return false;
         }
-        auto ping2 = co_await client.command(builder.ping());
-        if (!ping2 || !ping2->has_value() || ping2->value()[0].to_status() != "PONG") {
+        auto ping2 = co_await client.command(borrowed_ping, reusable_out);
+        if (!ping2 || *ping2 != 1 || reusable_out.size() != 1 ||
+            reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG") {
             co_return false;
         }
         auto conn3 = co_await client.connect("127.0.0.1", port);
         if (!conn3) {
             co_return false;
         }
-        auto ping3 = co_await client.command(builder.ping());
+        auto ping3 = co_await client.batch(raw_ping, 1, reusable_out);
         auto closed = co_await client.close();
-        if (!ping3 || !ping3->has_value() || ping3->value()[0].to_status() != "PONG" ||
+        if (!ping3 || *ping3 != 1 || reusable_out.size() != 1 ||
+            reusable_out.data() != initial_out_ptr || reusable_out[0].to_status() != "PONG" ||
             (!closed && !client.is_closed())) {
             co_return false;
         }

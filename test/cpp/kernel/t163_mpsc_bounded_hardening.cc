@@ -94,6 +94,90 @@ struct BoundedChannelTestAccess
     {
         return channel.m_sendWaiterCount.load(std::memory_order_seq_cst);
     }
+
+    template <BoundedValue T>
+    static size_t producer_ring_released(const BoundedChannel<T>& channel,
+                                         size_t index) noexcept
+    {
+        return channel.m_producerRings[index]->released.load(
+            std::memory_order_acquire);
+    }
+
+    template <BoundedValue T>
+    static size_t producer_ring_consumer_head(const BoundedChannel<T>& channel,
+                                              size_t index) noexcept
+    {
+        return channel.m_producerRings[index]->consumerHead.load(
+            std::memory_order_acquire);
+    }
+
+    template <BoundedValue T>
+    static size_t producer_ring_release_step(const BoundedChannel<T>& channel,
+                                             size_t index) noexcept
+    {
+        return channel.m_producerRings[index]->releaseStep;
+    }
+
+    template <BoundedValue T>
+    static bool producer_ring_cache_isolated(const BoundedChannel<T>& channel,
+                                             size_t index) noexcept
+    {
+        const auto& ring = *channel.m_producerRings[index];
+        const auto head_addr =
+            reinterpret_cast<uintptr_t>(&ring.consumerHead);
+        const auto released_addr =
+            reinterpret_cast<uintptr_t>(&ring.released);
+        const uintptr_t diff = head_addr < released_addr
+            ? (released_addr - head_addr)
+            : (head_addr - released_addr);
+        return diff >= ::galay::utils::kCacheLineSize;
+    }
+
+    template <BoundedValue T>
+    static bool channel_consumer_cache_isolated(const BoundedChannel<T>& channel) noexcept
+    {
+        const auto closed_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_producerRingsClosed);
+        const auto active_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_activeConsumerRing);
+        const auto quota_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_consumerQuotaUsed);
+        const uintptr_t diff_active = closed_addr < active_addr
+            ? (active_addr - closed_addr)
+            : (closed_addr - active_addr);
+        const uintptr_t diff_quota = closed_addr < quota_addr
+            ? (quota_addr - closed_addr)
+            : (closed_addr - quota_addr);
+        return diff_active >= ::galay::utils::kCacheLineSize &&
+            diff_quota >= ::galay::utils::kCacheLineSize;
+    }
+
+    template <BoundedValue T>
+    static bool producer_ring_physical_power_of_two(const BoundedChannel<T>& channel,
+                                                    size_t index) noexcept
+    {
+        const auto& ring = *channel.m_producerRings[index];
+        return std::has_single_bit(ring.slots.size()) &&
+            ring.slots.size() >= ring.capacity &&
+            ring.mask == ring.slots.size() - 1 &&
+            ring.slotData == ring.slots.data();
+    }
+
+    template <BoundedValue T>
+    static bool sharded_skips_send_waiter_probe(BoundedChannel<T>& channel) noexcept
+    {
+        channel.m_useAsymmetricBarrier.store(false, std::memory_order_release);
+        channel.m_sendWaiterCount.store(1, std::memory_order_seq_cst);
+        const bool notify = channel.should_notify_send_waiters();
+        channel.m_sendWaiterCount.store(0, std::memory_order_seq_cst);
+        return !notify;
+    }
+
+    template <BoundedValue T>
+    static bool is_closed_and_drained(const BoundedChannel<T>& channel) noexcept
+    {
+        return channel.is_closed_and_drained();
+    }
 };
 
 } // namespace galay::mpsc
@@ -373,6 +457,143 @@ bool run_tail_close_bit_boundary()
             kPositionMask;
 }
 
+bool run_producer_ring_release_batching()
+{
+    using Channel = galay::mpsc::BoundedChannel<int>;
+    Channel channel(256, 2);
+    auto first = channel.make_producer_token();
+    auto second = channel.make_producer_token();
+    if (!first.valid() || !second.valid()) {
+        return false;
+    }
+    if (!galay::mpsc::BoundedChannelTestAccess::producer_ring_cache_isolated(channel, 0) ||
+        !galay::mpsc::BoundedChannelTestAccess::channel_consumer_cache_isolated(channel) ||
+        !galay::mpsc::BoundedChannelTestAccess::sharded_skips_send_waiter_probe(channel)) {
+        return false;
+    }
+    const size_t release_step =
+        galay::mpsc::BoundedChannelTestAccess::producer_ring_release_step(channel, 0);
+    if (release_step != 16) {
+        return false;
+    }
+
+    for (int i = 0; i < 40; ++i) {
+        if (!channel.try_send(first, i)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 5; ++i) {
+        auto v = channel.try_recv();
+        if (!v.has_value() || *v != i) {
+            return false;
+        }
+    }
+    // Mid-batch: consumerHead advanced to 5, size() is exact (35), released still deferred at 0.
+    if (galay::mpsc::BoundedChannelTestAccess::producer_ring_consumer_head(channel, 0) != 5 ||
+        galay::mpsc::BoundedChannelTestAccess::producer_ring_released(channel, 0) != 0 ||
+        channel.size() != 35) {
+        return false;
+    }
+
+    for (int i = 5; i < 16; ++i) {
+        auto v = channel.try_recv();
+        if (!v.has_value() || *v != i) {
+            return false;
+        }
+    }
+    if (galay::mpsc::BoundedChannelTestAccess::producer_ring_released(channel, 0) != 16 ||
+        channel.size() != 24) {
+        return false;
+    }
+
+    channel.close();
+    if (galay::mpsc::BoundedChannelTestAccess::is_closed_and_drained(channel)) {
+        return false;
+    }
+
+    for (int i = 16; i < 40; ++i) {
+        auto v = channel.try_recv();
+        if (!v.has_value() || *v != i) {
+            return false;
+        }
+    }
+    return galay::mpsc::BoundedChannelTestAccess::producer_ring_released(channel, 0) == 40 &&
+        channel.empty() &&
+        galay::mpsc::BoundedChannelTestAccess::is_closed_and_drained(channel);
+}
+
+bool run_non_power_of_two_shard_wraparound()
+{
+    using Channel = galay::mpsc::BoundedChannel<TrackedValue>;
+    // capacity=16 split across 3 producers -> logical shard capacities 6, 5, 5 (physical 8, 8, 8).
+    Channel channel(16, 3);
+    std::array<Channel::ProducerToken, 3> tokens{
+        channel.make_producer_token(),
+        channel.make_producer_token(),
+        channel.make_producer_token()};
+    for (size_t i = 0; i < 3; ++i) {
+        if (!tokens[i].valid() ||
+            !galay::mpsc::BoundedChannelTestAccess::producer_ring_physical_power_of_two(
+                channel, i)) {
+            return false;
+        }
+    }
+
+    constexpr std::array<size_t, 3> kExpectedCapacities{6, 5, 5};
+    std::array<int, 3> next_send{0, 1000, 2000};
+    std::array<int, 3> next_recv{0, 1000, 2000};
+    std::vector<TrackedValue> batch;
+    batch.reserve(16);
+
+    for (size_t cycle = 0; cycle < 12; ++cycle) {
+        for (size_t producer = 0; producer < 3; ++producer) {
+            for (size_t slot = 0; slot < kExpectedCapacities[producer]; ++slot) {
+                TrackedValue v(next_send[producer]++);
+                if (!channel.try_send(tokens[producer], std::move(v))) {
+                    return false;
+                }
+            }
+            TrackedValue overflow(99999);
+            if (channel.try_send(tokens[producer], std::move(overflow)) ||
+                overflow.value != 99999) {
+                return false;
+            }
+        }
+        if (channel.size() != 16 || !channel.full()) {
+            return false;
+        }
+
+        if ((cycle & 1U) == 0) {
+            for (size_t count = 0; count < 16; ++count) {
+                auto item = channel.try_recv();
+                if (!item.has_value()) {
+                    return false;
+                }
+                const size_t producer = static_cast<size_t>(item->value / 1000);
+                if (producer >= 3 || item->value != next_recv[producer]++) {
+                    return false;
+                }
+            }
+        } else {
+            batch.clear();
+            const size_t drained = channel.drain_to(batch, 16);
+            if (drained != 16 || batch.size() != 16) {
+                return false;
+            }
+            for (const auto& item : batch) {
+                const size_t producer = static_cast<size_t>(item.value / 1000);
+                if (producer >= 3 || item.value != next_recv[producer]++) {
+                    return false;
+                }
+            }
+        }
+        if (!channel.empty() || channel.try_recv().has_value()) {
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -399,6 +620,14 @@ int main()
     }
     if (!run_tail_close_bit_boundary()) {
         std::cerr << "[T163] MPSC bounded tail exhaustion hardening failed\n";
+        return 1;
+    }
+    if (!run_producer_ring_release_batching()) {
+        std::cerr << "[T163] MPSC bounded producer ring release batching failed\n";
+        return 1;
+    }
+    if (!run_non_power_of_two_shard_wraparound()) {
+        std::cerr << "[T163] MPSC bounded non-power-of-two shard wraparound failed\n";
         return 1;
     }
     return 0;

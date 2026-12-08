@@ -21,6 +21,7 @@
 #include "../../core/wait_registration.h"
 #include "../../core/waker.h"
 #include "../detail/channel_cpu_pause.h"
+#include "../detail/channel_waiter.h"
 #include "../../../galay-utils/common/defn.hpp"
 
 #include <algorithm>
@@ -494,9 +495,11 @@ private:
     struct alignas(::galay::utils::kCacheLineSize) StreamSharedState
     {
         std::atomic<uint64_t> published{0};
-        std::atomic<Block*> recycledBlocks{nullptr};
-        ProducerStream* readyNext = nullptr;
+        alignas(::galay::utils::kCacheLineSize)
+            std::atomic<Block*> recycledBlocks{nullptr};
         std::atomic<bool> active{false};
+        alignas(::galay::utils::kCacheLineSize)
+            ProducerStream* readyNext = nullptr;
     };
 
     struct alignas(::galay::utils::kCacheLineSize) ProducerControl
@@ -1017,14 +1020,17 @@ public:
      */
     [[nodiscard]] std::optional<T> try_recv() noexcept
     {
-        if (auto cached = try_pop_prefetched_value(); cached.has_value()) {
-            return cached;
+        if (m_singleRecvPrefetchLimit != 0) [[unlikely]] {
+            if (auto cached = try_pop_prefetched_value(); cached.has_value()) {
+                return cached;
+            }
+            auto value = try_pop_next_value();
+            if (value.has_value()) {
+                try_prefetch_single_recv_values();
+            }
+            return value;
         }
-        auto value = try_pop_next_value();
-        if (value.has_value()) {
-            try_prefetch_single_recv_values();
-        }
-        return value;
+        return try_pop_next_value();
     }
 
     /**
@@ -1039,13 +1045,23 @@ public:
     {
         const size_t spare = destination.capacity() - destination.size();
         const size_t limit = std::min(maxCount, spare);
+        if (limit == 0) {
+            return 0;
+        }
         const size_t initialSize = destination.size();
-        while (destination.size() - initialSize < limit) {
-            auto value = try_recv();
-            if (!value.has_value()) {
-                break;
+        if (m_singleRecvPrefetchLimit != 0) [[unlikely]] {
+            while (destination.size() - initialSize < limit) {
+                auto cached = try_pop_prefetched_value();
+                if (!cached.has_value()) {
+                    break;
+                }
+                destination.push_back(std::move(*cached));
             }
-            destination.push_back(std::move(*value));
+        }
+        const size_t remaining = limit - (destination.size() - initialSize);
+        if (remaining != 0) {
+            [[maybe_unused]] const size_t drained =
+                drain_next_values_to(destination, remaining);
         }
         return destination.size() - initialSize;
     }
@@ -1169,6 +1185,7 @@ public:
                 std::memory_order_seq_cst)) {
             return false;
         }
+        synchronize_close_barrier();
 
         while (m_producerRegistrations.load(std::memory_order_seq_cst) != 0) {
             std::this_thread::yield();
@@ -1489,6 +1506,38 @@ private:
         }
     }
 
+    static constexpr uint8_t kWaiterPathUsed = 0x01;
+    static constexpr uint8_t kWaiterBarrierDone = 0x02;
+
+    void register_waiter_path() noexcept
+    {
+        if ((m_waiterPathUsed.load(std::memory_order_acquire) &
+             kWaiterBarrierDone) != 0) [[likely]] {
+            return;
+        }
+        m_waiterPathUsed.fetch_or(kWaiterPathUsed, std::memory_order_seq_cst);
+        if (m_useAsymmetricBarrier.load(std::memory_order_acquire)) {
+            if (!channel_detail::channel_asymmetric_heavy_barrier()) {
+                m_useAsymmetricBarrier.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+        } else {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        m_waiterPathUsed.fetch_or(kWaiterBarrierDone,
+                                  std::memory_order_release);
+    }
+
+    void synchronize_close_barrier() noexcept
+    {
+        if (m_useAsymmetricBarrier.load(std::memory_order_acquire)) {
+            if (!channel_detail::channel_asymmetric_heavy_barrier()) {
+                m_useAsymmetricBarrier.store(false, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+            }
+        }
+    }
+
     [[nodiscard]] TaskState* publish_stream(ProducerStream& stream,
                                            size_t count) noexcept
     {
@@ -1502,6 +1551,13 @@ private:
         // 全部元素构造和 block 链接，不会观察到部分批次。
         stream.shared.published.store(producer.localPublished,
                                       std::memory_order_release);
+        if (m_useAsymmetricBarrier.load(std::memory_order_relaxed)) {
+            channel_detail::channel_asymmetric_light_barrier();
+            if ((m_waiterPathUsed.load(std::memory_order_relaxed) &
+                 kWaiterPathUsed) == 0) [[likely]] {
+                return nullptr;
+            }
+        }
         // 消息数据和 stream membership 都先于 SC 通知状态可见，使 waiter arming
         // 能区分仍在构造的发送与已经可消费的数据。
         stream.control.gate.store(
@@ -1514,14 +1570,27 @@ private:
      * @brief 在当前 producer stream 上取得发送许可。
      * @param stream 流对象
      * @return close 线性化前取得许可返回 true；否则恢复 open 并返回 false。
-     * @note 同一 stream 只能由一个 producer 串行调用。producer 先以 seq_cst
-     *       store 宣告 Sending，再读取 close state；close 以相反顺序发布 cutoff
-     *       并读取 gate。该非对称握手共享同一全序，保证双方不可能同时漏看，且
+     * @note 同一 stream 只能由一个 producer 串行调用。producer 先宣告 Sending
+     *       再读取 close state；close 以相反顺序发布 cutoff（Linux 下配合进程级
+     *       重屏障）并读取 gate。该非对称握手保证双方不可能同时漏看，且
      *       steady-state send 不执行 RMW。
      */
     [[nodiscard]] bool begin_send(ProducerStream& stream) noexcept
     {
         if (m_closeState.load(std::memory_order_relaxed) != CloseState::kOpen) {
+            return false;
+        }
+
+        if (m_useAsymmetricBarrier.load(std::memory_order_relaxed)) {
+            stream.control.gate.store(ProducerGate::kSending,
+                                      std::memory_order_release);
+            channel_detail::channel_asymmetric_light_barrier();
+            if (m_closeState.load(std::memory_order_acquire) ==
+                CloseState::kOpen) [[likely]] {
+                return true;
+            }
+            stream.control.gate.store(ProducerGate::kOpen,
+                                      std::memory_order_release);
             return false;
         }
 
@@ -1713,6 +1782,25 @@ private:
 
     std::optional<T> try_pop_next_value() noexcept
     {
+        if (m_readyHead != nullptr && m_consumerQuotaUsed != 0) [[likely]] {
+            ProducerStream& stream = *m_readyHead;
+            ConsumerCursor& consumer = stream.consumer;
+            if (consumer.localConsumed != consumer.observedPublished &&
+                consumer.index < kBlockCapacity) [[likely]] {
+                Slot& slot = consumer.block->slots[consumer.index];
+                T value = std::move(*slot.value());
+                std::destroy_at(slot.value());
+                ++consumer.index;
+                ++consumer.localConsumed;
+                consumer.consumed.store(consumer.localConsumed,
+                                        std::memory_order_relaxed);
+                ++m_consumerQuotaUsed;
+                if (m_consumerQuotaUsed >= kConsumerQuota) [[unlikely]] {
+                    rotate_ready_head();
+                }
+                return value;
+            }
+        }
         // Mid-quota calls skip the ready stack; before reporting empty, take in
         // streams activated since the last append and scan once more.
         bool appended = m_readyHead == nullptr || m_consumerQuotaUsed == 0;
@@ -1740,6 +1828,103 @@ private:
             append_ready_streams();
             appended = true;
         }
+    }
+
+    static size_t drain_stream_to(ProducerStream& stream,
+                                  std::vector<T>& destination,
+                                  size_t maxItems) noexcept
+    {
+        ConsumerCursor& consumer = stream.consumer;
+        if (consumer.localConsumed == consumer.observedPublished) {
+            consumer.observedPublished =
+                stream.shared.published.load(std::memory_order_acquire);
+            if (consumer.localConsumed == consumer.observedPublished) {
+                consumer.consumed.store(consumer.localConsumed,
+                                        std::memory_order_relaxed);
+                return 0;
+            }
+        }
+
+        const uint64_t available64 =
+            consumer.observedPublished - consumer.localConsumed;
+        const size_t budget = available64 < maxItems
+            ? static_cast<size_t>(available64)
+            : maxItems;
+        size_t taken = 0;
+        while (taken < budget) {
+            if (consumer.index == kBlockCapacity) {
+                Block* next =
+                    consumer.block->next.load(std::memory_order_acquire);
+                if (next == nullptr) {
+                    break;
+                }
+                Block* retired = consumer.block;
+                consumer.block = next;
+                consumer.index = 0;
+                recycle_block(stream, retired);
+            }
+            const size_t chunk =
+                std::min(budget - taken, kBlockCapacity - consumer.index);
+            Slot* const slots =
+                consumer.block->slots.data() + consumer.index;
+            for (size_t i = 0; i < chunk; ++i) {
+                destination.push_back(std::move(*slots[i].value()));
+                std::destroy_at(slots[i].value());
+            }
+            consumer.index += chunk;
+            taken += chunk;
+        }
+        consumer.localConsumed += taken;
+        consumer.consumed.store(consumer.localConsumed,
+                                std::memory_order_relaxed);
+        return taken;
+    }
+
+    size_t drain_next_values_to(std::vector<T>& destination,
+                                size_t maxItems) noexcept
+    {
+        bool appended = m_readyHead == nullptr || m_consumerQuotaUsed == 0;
+        if (appended) {
+            append_ready_streams();
+        }
+        size_t totalDrained = 0;
+        while (totalDrained < maxItems) {
+            size_t emptyScanned = 0;
+            while (totalDrained < maxItems &&
+                   m_readyHead != nullptr &&
+                   emptyScanned < m_activeStreamCount) {
+                ProducerStream* current = m_readyHead;
+                const size_t quotaRemaining =
+                    kConsumerQuota - m_consumerQuotaUsed;
+                const size_t stepLimit =
+                    std::min(maxItems - totalDrained, quotaRemaining);
+                const size_t taken =
+                    drain_stream_to(*current, destination, stepLimit);
+                if (taken != 0) {
+                    emptyScanned = 0;
+                    totalDrained += taken;
+                    m_consumerQuotaUsed += taken;
+                    if (m_consumerQuotaUsed >= kConsumerQuota) {
+                        rotate_ready_head();
+                        if (!appended) {
+                            append_ready_streams();
+                            appended = true;
+                        }
+                    }
+                    continue;
+                }
+                rotate_ready_head();
+                ++emptyScanned;
+            }
+            if (totalDrained >= maxItems ||
+                appended ||
+                m_readyStack.load(std::memory_order_seq_cst) == nullptr) {
+                break;
+            }
+            append_ready_streams();
+            appended = true;
+        }
+        return totalDrained;
     }
 
     size_t prefetched_count() const noexcept
@@ -1880,6 +2065,7 @@ private:
 
     bool begin_waiter_registration() noexcept
     {
+        register_waiter_path();
         WaiterPhase expected = WaiterPhase::kIdle;
         if (!m_waiterPhase.compare_exchange_strong(
                 expected,
@@ -2016,19 +2202,23 @@ private:
         std::atomic<size_t> m_producerRegistrations{0};
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<WaiterPhase> m_waiterPhase{WaiterPhase::kIdle};
-    alignas(::galay::utils::kCacheLineSize)
-        std::atomic<size_t> m_prefetchedVisible{0};
-    std::vector<T> m_singleRecvPrefetch;
     TimeoutTimer::ptr m_waiterTimer;
     WaitRegistration m_waiterRegistration;
-    ProducerStream* m_readyHead = nullptr;
-    ProducerStream* m_readyTail = nullptr;
-    const uint64_t m_generation;
+    alignas(::galay::utils::kCacheLineSize)
+        const uint64_t m_generation;
     const size_t m_defaultBatchSize;
     const size_t m_singleRecvPrefetchLimit;
+    std::atomic<bool> m_useAsymmetricBarrier{
+        channel_detail::channel_asymmetric_barrier_supported()};
+    std::atomic<uint8_t> m_waiterPathUsed{0};
+    alignas(::galay::utils::kCacheLineSize)
+        ProducerStream* m_readyHead = nullptr;
+    ProducerStream* m_readyTail = nullptr;
     size_t m_consumerQuotaUsed = 0;
     size_t m_prefetchIndex = 0;
     size_t m_activeStreamCount = 0;
+    std::vector<T> m_singleRecvPrefetch;
+    std::atomic<size_t> m_prefetchedVisible{0};
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<CloseState> m_closeState{CloseState::kOpen};
 };

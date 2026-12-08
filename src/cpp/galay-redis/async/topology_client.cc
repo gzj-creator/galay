@@ -808,7 +808,7 @@ namespace galay::redis
                     sentinel->connected = true;
                 }
 
-                auto master_reply = co_await sentinel_client->command_borrowed(master_query_borrowed);
+                auto master_reply = co_await sentinel_client->command(master_query_borrowed);
                 if (!master_reply) {
                     if (!sentinel_client->is_connected() || is_retryable_topology_error(master_reply.error())) {
                         sentinel->connected = false;
@@ -874,7 +874,7 @@ namespace galay::redis
                 auto lock_res = co_await selected->io_mutex.lock();
                 if (lock_res) {
                     AsyncMutexUnlockGuard sentinel_guard(&selected->io_mutex);
-                    auto replicas_reply = co_await selected_client->command_borrowed(replicas_query_borrowed);
+                    auto replicas_reply = co_await selected_client->command(replicas_query_borrowed);
                     if (replicas_reply && replicas_reply.value().has_value()) {
                         replicas_values = std::move(replicas_reply.value().value());
                     }
@@ -931,7 +931,7 @@ namespace galay::redis
                 node->connected = true;
             }
 
-            auto exec_result = co_await client->command_borrowed(borrowed_cmd);
+            auto exec_result = co_await client->command(borrowed_cmd);
             if (!exec_result) {
                 if (!client->is_connected() || is_retryable_topology_error(exec_result.error())) {
                     node->connected = false;
@@ -947,11 +947,11 @@ namespace galay::redis
             auto values = std::move(exec_result.value().value());
             if (is_replica_read && !node->readonly_enabled && is_moved_error_reply(values.front())) {
                 const auto& ro_borrowed = readonly_borrowed_command();
-                auto ro_res = co_await client->command_borrowed(ro_borrowed);
+                auto ro_res = co_await client->command(ro_borrowed);
                 if (ro_res && ro_res.value().has_value() && !ro_res.value()->empty() &&
                     !ro_res.value()->front().is_error()) {
                     node->readonly_enabled = true;
-                    auto retry_res = co_await client->command_borrowed(borrowed_cmd);
+                    auto retry_res = co_await client->command(borrowed_cmd);
                     if (!retry_res) {
                         if (!client->is_connected() || is_retryable_topology_error(retry_res.error())) {
                             node->connected = false;
@@ -1130,7 +1130,7 @@ namespace galay::redis
                     seed->connected = true;
                 }
 
-                auto slots_result = co_await seed_client->command_borrowed(slots_borrowed);
+                auto slots_result = co_await seed_client->command(slots_borrowed);
                 if (!slots_result) {
                     if (!seed_client->is_connected() || is_retryable_topology_error(slots_result.error())) {
                         seed->connected = false;
@@ -1189,7 +1189,7 @@ namespace galay::redis
 
             if (require_readonly && !node->readonly_enabled) {
                 const auto& ro_borrowed = readonly_borrowed_command();
-                auto ro_res = co_await client->command_borrowed(ro_borrowed);
+                auto ro_res = co_await client->command(ro_borrowed);
                 if (!ro_res) {
                     if (!client->is_connected() || is_retryable_topology_error(ro_res.error())) {
                         node->connected = false;
@@ -1208,7 +1208,7 @@ namespace galay::redis
                 node->readonly_enabled = true;
             }
 
-            auto exec_result = co_await client->command_borrowed(borrowed_cmd);
+            auto exec_result = co_await client->command(borrowed_cmd);
             if (!exec_result) {
                 if (!client->is_connected() || is_retryable_topology_error(exec_result.error())) {
                     node->connected = false;

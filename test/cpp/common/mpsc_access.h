@@ -140,6 +140,38 @@ struct UnboundedChannelTestAccess {
     static void cancel_waiter_registration(UnboundedChannel<T>& channel) {
         channel.cancel_waiter_registration();
     }
+
+    template <typename T>
+    static bool cache_line_isolated(const UnboundedChannel<T>& channel) noexcept {
+        const auto abs_diff = [](uintptr_t a, uintptr_t b) noexcept {
+            return a < b ? (b - a) : (a - b);
+        };
+        const auto gen_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_generation);
+        const auto quota_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_consumerQuotaUsed);
+        const auto ready_head_addr =
+            reinterpret_cast<uintptr_t>(&channel.m_readyHead);
+        if (abs_diff(gen_addr, quota_addr) < ::galay::utils::kCacheLineSize ||
+            abs_diff(gen_addr, ready_head_addr) < ::galay::utils::kCacheLineSize) {
+            return false;
+        }
+        auto* stream = channel.m_streamHead.load(std::memory_order_acquire);
+        while (stream != nullptr) {
+            const auto pub_addr =
+                reinterpret_cast<uintptr_t>(&stream->shared.published);
+            const auto next_addr =
+                reinterpret_cast<uintptr_t>(&stream->shared.readyNext);
+            const auto recycled_addr =
+                reinterpret_cast<uintptr_t>(&stream->shared.recycledBlocks);
+            if (abs_diff(pub_addr, next_addr) < ::galay::utils::kCacheLineSize ||
+                abs_diff(pub_addr, recycled_addr) < ::galay::utils::kCacheLineSize) {
+                return false;
+            }
+            stream = stream->next;
+        }
+        return true;
+    }
 };
 
 }  // namespace galay::mpsc

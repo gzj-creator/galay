@@ -87,6 +87,7 @@ struct BenchmarkOptions {
     int port = galay::redis::example::kDefaultRedisPort;
     int clients = 10;
     int operations = 100;
+    int io_threads = 0;
     std::string mode = "normal";
     int batch_size = 100;
     int timeout_ms = -1;
@@ -141,7 +142,7 @@ void print_usage(const char* program)
     std::cout << "Usage: " << program
               << " [-h host] [-p port] [-c clients] [-n operations] "
                  "[-m normal|normal-batch|pipeline] [-b batch_size] "
-                 "[--timeout-ms -1|N] [--buffer-size bytes] "
+                 "[--io-threads 0|N] [--timeout-ms -1|N] [--buffer-size bytes] "
                  "[--track-alloc] [-q]"
               << std::endl;
 }
@@ -218,6 +219,13 @@ bool parse_args(int argc, char* argv[], BenchmarkOptions& options, bool& show_he
             }
             continue;
         }
+        if (arg == "--io-threads") {
+            if (!parse_int(value, options.io_threads) || options.io_threads < 0) {
+                std::cerr << "Invalid io-threads: " << value << std::endl;
+                return false;
+            }
+            continue;
+        }
         std::cerr << "Unknown argument: " << arg << std::endl;
         return false;
     }
@@ -280,10 +288,13 @@ PrebuiltBenchmarkInputs build_inputs(std::string_view prefix, int client_id, int
     return inputs;
 }
 
-template <typename T>
-void count_single_result(const T& result, std::int64_t& success, std::int64_t& error, std::int64_t& timeout)
+void count_single_buffer_result(const RedisBufferResult& result,
+                                const std::vector<RedisValue>& replies,
+                                std::int64_t& success,
+                                std::int64_t& error,
+                                std::int64_t& timeout)
 {
-    if (result && result.value()) {
+    if (result && *result == 1 && !replies.empty()) {
         ++success;
         return;
     }
@@ -300,15 +311,13 @@ void count_single_result(const T& result, std::int64_t& success, std::int64_t& e
     ++error;
 }
 
-template <typename T>
-void count_batch_result(
-    const T& result,
-    std::int64_t count,
-    std::int64_t& success,
-    std::int64_t& error,
-    std::int64_t& timeout)
+void count_batch_buffer_result(const RedisBufferResult& result,
+                               std::int64_t count,
+                               std::int64_t& success,
+                               std::int64_t& error,
+                               std::int64_t& timeout)
 {
-    if (result && result.value()) {
+    if (result && *result == static_cast<size_t>(count)) {
         success += count;
         return;
     }
@@ -325,12 +334,19 @@ void count_batch_result(
     error += count;
 }
 
-Task<void> benchmark_normal(IOScheduler* scheduler, const BenchmarkOptions* options, int client_id)
+Task<void> benchmark_normal(IOScheduler* scheduler,
+                            const BenchmarkOptions* options,
+                            const PrebuiltBenchmarkInputs* inputs,
+                            int client_id)
 {
     auto client = RedisClientBuilder().scheduler(scheduler).buffer_size(options->buffer_size).build();
     protocol::RespEncoder encoder;
     std::string set_encoded;
     std::string get_encoded;
+    set_encoded.reserve(128);
+    get_encoded.reserve(96);
+    std::vector<RedisValue> replies;
+    replies.reserve(1);
     std::int64_t local_success = 0;
     std::int64_t local_error = 0;
     std::int64_t local_timeout = 0;
@@ -351,50 +367,47 @@ Task<void> benchmark_normal(IOScheduler* scheduler, const BenchmarkOptions* opti
         co_return;
     }
 
-    auto inputs = build_inputs("bench:normal", client_id, options->operations);
     auto encode_set = [&](std::string_view key, std::string_view value) -> RedisBorrowedCommand {
         const std::array<std::string_view, 2> args{key, value};
         set_encoded.clear();
-        set_encoded.reserve(encoder.estimate_command_bytes("SET", args));
         encoder.append_command_fast(set_encoded, "SET", args);
         return RedisBorrowedCommand(set_encoded, 1);
     };
     auto encode_get = [&](std::string_view key) -> RedisBorrowedCommand {
         const std::array<std::string_view, 1> args{key};
         get_encoded.clear();
-        get_encoded.reserve(encoder.estimate_command_bytes("GET", args));
         encoder.append_command_fast(get_encoded, "GET", args);
         return RedisBorrowedCommand(get_encoded, 1);
     };
 
     const auto start = std::chrono::high_resolution_clock::now();
     for (int i = 0; i < options->operations; ++i) {
-        const auto& key = inputs.keys[static_cast<size_t>(i)];
-        const auto& value = inputs.values[static_cast<size_t>(i)];
+        const auto& key = inputs->keys[static_cast<size_t>(i)];
+        const auto& value = inputs->values[static_cast<size_t>(i)];
 
         const auto set_begin = std::chrono::high_resolution_clock::now();
         RedisBorrowedCommand set_packet = encode_set(key, value);
-        std::expected<std::optional<std::vector<RedisValue>>, RedisError> set_result;
+        RedisBufferResult set_result;
         if (options->timeout_ms >= 0) {
-            set_result = co_await client.command_borrowed(set_packet).timeout(request_timeout);
+            set_result = co_await client.command(set_packet, replies).timeout(request_timeout);
         } else {
-            set_result = co_await client.command_borrowed(set_packet);
+            set_result = co_await client.command(set_packet, replies);
         }
         const auto set_end = std::chrono::high_resolution_clock::now();
         local_latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(set_end - set_begin).count());
-        count_single_result(set_result, local_success, local_error, local_timeout);
+        count_single_buffer_result(set_result, replies, local_success, local_error, local_timeout);
 
         const auto get_begin = std::chrono::high_resolution_clock::now();
         RedisBorrowedCommand get_packet = encode_get(key);
-        std::expected<std::optional<std::vector<RedisValue>>, RedisError> get_result;
+        RedisBufferResult get_result;
         if (options->timeout_ms >= 0) {
-            get_result = co_await client.command_borrowed(get_packet).timeout(request_timeout);
+            get_result = co_await client.command(get_packet, replies).timeout(request_timeout);
         } else {
-            get_result = co_await client.command_borrowed(get_packet);
+            get_result = co_await client.command(get_packet, replies);
         }
         const auto get_end = std::chrono::high_resolution_clock::now();
         local_latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(get_end - get_begin).count());
-        count_single_result(get_result, local_success, local_error, local_timeout);
+        count_single_buffer_result(get_result, replies, local_success, local_error, local_timeout);
     }
     const auto end = std::chrono::high_resolution_clock::now();
 
@@ -411,12 +424,17 @@ Task<void> benchmark_normal(IOScheduler* scheduler, const BenchmarkOptions* opti
     mark_client_completed();
 }
 
-Task<void> benchmark_pipeline(IOScheduler* scheduler, const BenchmarkOptions* options, int client_id)
+Task<void> benchmark_pipeline(IOScheduler* scheduler,
+                              const BenchmarkOptions* options,
+                              const PrebuiltBenchmarkInputs* inputs,
+                              int client_id)
 {
     auto client = RedisClientBuilder().scheduler(scheduler).buffer_size(options->buffer_size).build();
     std::int64_t local_success = 0;
     std::int64_t local_error = 0;
     std::int64_t local_timeout = 0;
+    std::vector<RedisValue> replies;
+    replies.reserve(static_cast<size_t>(options->batch_size));
     std::vector<std::int64_t> local_latencies;
     const size_t latency_reserve = static_cast<size_t>((options->operations + options->batch_size - 1) / options->batch_size);
     local_latencies.reserve(latency_reserve);
@@ -435,8 +453,6 @@ Task<void> benchmark_pipeline(IOScheduler* scheduler, const BenchmarkOptions* op
         co_return;
     }
 
-    auto inputs = build_inputs("bench:pipeline", client_id, options->operations);
-
     const auto start = std::chrono::high_resolution_clock::now();
     int offset = 0;
     RedisCommandBuilder builder;
@@ -447,25 +463,25 @@ Task<void> benchmark_pipeline(IOScheduler* scheduler, const BenchmarkOptions* op
 
     while (offset < options->operations) {
         const int current_batch = std::min(options->batch_size, options->operations - offset);
-        std::expected<std::optional<std::vector<RedisValue>>, RedisError> pipeline_result;
+        RedisBufferResult pipeline_result;
         const auto call_begin = std::chrono::high_resolution_clock::now();
 
         builder.clear();
         for (int i = 0; i < current_batch; ++i) {
             const auto index = static_cast<size_t>(offset + i);
-            const auto& key = inputs.keys[index];
-            const auto& value = inputs.values[index];
+            const auto& key = inputs->keys[index];
+            const auto& value = inputs->values[index];
             builder.append("SET", std::array<std::string_view, 2>{key, value});
         }
         if (options->timeout_ms >= 0) {
-            pipeline_result = co_await client.batch_borrowed(builder.encoded(), builder.size()).timeout(request_timeout);
+            pipeline_result = co_await client.batch(builder.encoded(), builder.size(), replies).timeout(request_timeout);
         } else {
-            pipeline_result = co_await client.batch_borrowed(builder.encoded(), builder.size());
+            pipeline_result = co_await client.batch(builder.encoded(), builder.size(), replies);
         }
         const auto call_end = std::chrono::high_resolution_clock::now();
         local_latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(call_end - call_begin).count());
 
-        count_batch_result(
+        count_batch_buffer_result(
             pipeline_result,
             static_cast<std::int64_t>(current_batch),
             local_success,
@@ -488,12 +504,17 @@ Task<void> benchmark_pipeline(IOScheduler* scheduler, const BenchmarkOptions* op
     mark_client_completed();
 }
 
-Task<void> benchmark_normal_batch(IOScheduler* scheduler, const BenchmarkOptions* options, int client_id)
+Task<void> benchmark_normal_batch(IOScheduler* scheduler,
+                                  const BenchmarkOptions* options,
+                                  const PrebuiltBenchmarkInputs* inputs,
+                                  int client_id)
 {
     auto client = RedisClientBuilder().scheduler(scheduler).buffer_size(options->buffer_size).build();
     std::int64_t local_success = 0;
     std::int64_t local_error = 0;
     std::int64_t local_timeout = 0;
+    std::vector<RedisValue> replies;
+    replies.reserve(static_cast<size_t>(options->batch_size) * 2U);
     std::vector<std::int64_t> local_latencies;
     const size_t latency_reserve = static_cast<size_t>((options->operations + options->batch_size - 1) / options->batch_size);
     local_latencies.reserve(latency_reserve);
@@ -522,26 +543,26 @@ Task<void> benchmark_normal_batch(IOScheduler* scheduler, const BenchmarkOptions
 
     while (offset < options->operations) {
         const int current_batch = std::min(options->batch_size, options->operations - offset);
-        std::expected<std::optional<std::vector<RedisValue>>, RedisError> batch_result;
+        RedisBufferResult batch_result;
         const auto call_begin = std::chrono::high_resolution_clock::now();
 
         builder.clear();
         for (int i = 0; i < current_batch; ++i) {
-            const int op_index = offset + i;
-            const std::string key = "bench:normal-batch:" + std::to_string(client_id) + ":" + std::to_string(op_index);
-            const std::string value = "value_" + std::to_string(op_index);
+            const auto index = static_cast<size_t>(offset + i);
+            const auto& key = inputs->keys[index];
+            const auto& value = inputs->values[index];
             builder.append("SET", std::array<std::string_view, 2>{key, value});
             builder.append("GET", std::array<std::string_view, 1>{key});
         }
         if (options->timeout_ms >= 0) {
-            batch_result = co_await client.batch(builder.commands()).timeout(request_timeout);
+            batch_result = co_await client.batch(builder.commands(), replies).timeout(request_timeout);
         } else {
-            batch_result = co_await client.batch(builder.commands());
+            batch_result = co_await client.batch(builder.commands(), replies);
         }
         const auto call_end = std::chrono::high_resolution_clock::now();
         local_latencies.push_back(std::chrono::duration_cast<std::chrono::microseconds>(call_end - call_begin).count());
 
-        count_batch_result(
+        count_batch_buffer_result(
             batch_result,
             static_cast<std::int64_t>(current_batch) * 2,
             local_success,
@@ -588,12 +609,35 @@ int main(int argc, char* argv[])
     g_client_results.clear();
     g_client_results.resize(static_cast<size_t>(options.clients));
 
+    const size_t configured_io_threads = options.io_threads > 0
+        ? static_cast<size_t>(options.io_threads)
+        : GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
+
+    const std::string_view key_prefix = options.mode == "pipeline"
+        ? std::string_view("bench:pipeline")
+        : (options.mode == "normal-batch"
+               ? std::string_view("bench:normal-batch")
+               : std::string_view("bench:normal"));
+    std::vector<PrebuiltBenchmarkInputs> prebuilt_inputs;
+    prebuilt_inputs.reserve(static_cast<size_t>(options.clients));
+    for (int i = 0; i < options.clients; ++i) {
+        prebuilt_inputs.push_back(build_inputs(key_prefix, i, options.operations));
+    }
+
+    Runtime runtime = RuntimeBuilder()
+        .io_scheduler_count(configured_io_threads)
+        .parallel_scheduler_count(0)
+        .build();
+    runtime.start();
+
     std::cout << "==================================================" << std::endl;
     std::cout << "Redis Client Benchmark (B1)" << std::endl;
     std::cout << "==================================================" << std::endl;
     std::cout << "Host: " << options.host << ":" << options.port << std::endl;
     std::cout << "Clients: " << options.clients << std::endl;
     std::cout << "Operations per client: " << options.operations << std::endl;
+    std::cout << "IO threads: " << runtime.get_io_scheduler_count()
+              << (options.io_threads == 0 ? " (auto)" : "") << std::endl;
     std::cout << "Mode: " << options.mode << std::endl;
     if (options.mode == "pipeline" || options.mode == "normal-batch") {
         std::cout << "Batch size: " << options.batch_size << std::endl;
@@ -607,9 +651,6 @@ int main(int argc, char* argv[])
             : static_cast<std::int64_t>(options.clients) * options.operations * 2;
     std::cout << "Planned operations: " << planned_ops << std::endl;
     std::cout << "==================================================" << std::endl;
-
-    Runtime runtime;
-    runtime.start();
 
     if (options.track_alloc) {
         g_alloc_calls.store(0, std::memory_order_relaxed);
@@ -625,12 +666,13 @@ int main(int argc, char* argv[])
             runtime.stop();
             return 1;
         }
+        const auto* inputs = &prebuilt_inputs[static_cast<size_t>(i)];
         if (options.mode == "pipeline") {
-            schedule_task(scheduler, benchmark_pipeline(scheduler, &options, i));
+            schedule_task(scheduler, benchmark_pipeline(scheduler, &options, inputs, i));
         } else if (options.mode == "normal-batch") {
-            schedule_task(scheduler, benchmark_normal_batch(scheduler, &options, i));
+            schedule_task(scheduler, benchmark_normal_batch(scheduler, &options, inputs, i));
         } else {
-            schedule_task(scheduler, benchmark_normal(scheduler, &options, i));
+            schedule_task(scheduler, benchmark_normal(scheduler, &options, inputs, i));
         }
     }
 

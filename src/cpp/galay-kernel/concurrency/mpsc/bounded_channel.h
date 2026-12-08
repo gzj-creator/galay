@@ -492,7 +492,8 @@ template <BoundedValue T>
 class BoundedChannel
 {
 private:
-    static constexpr size_t kConsumerQuota = 64;
+    static constexpr size_t kConsumerQuota = 128;
+    static constexpr size_t kProducerReleaseBatch = 64;
 
     struct ProducerSlot
     {
@@ -514,29 +515,47 @@ private:
     {
         explicit ProducerRing(size_t ringCapacity)
             : capacity(ringCapacity)
-            , mask(std::has_single_bit(ringCapacity)
-                  ? ringCapacity - 1
-                  : 0)
-            , slots(ringCapacity)
+            , releaseStep(compute_release_step(ringCapacity))
+            , slots(physical_slot_capacity(ringCapacity))
+            , mask(slots.size() - 1)
+            , slotData(slots.data())
         {
+        }
+
+        static size_t physical_slot_capacity(size_t ringCapacity) noexcept
+        {
+            return std::bit_ceil(ringCapacity < 2 ? size_t{2} : ringCapacity);
+        }
+
+        static constexpr size_t compute_release_step(size_t ringCapacity) noexcept
+        {
+            if (ringCapacity <= 32) {
+                return 1;
+            }
+            const size_t eighth = ringCapacity / 8;
+            return eighth < kProducerReleaseBatch ? eighth : kProducerReleaseBatch;
         }
 
         size_t slot_index(size_t position) const noexcept
         {
-            return mask != 0 ? position & mask : position % capacity;
+            return position & mask;
         }
 
         const size_t capacity;
-        const size_t mask;
+        const size_t releaseStep;
         std::vector<ProducerSlot> slots;
+        const size_t mask;
+        ProducerSlot* const slotData;
 
         alignas(::galay::utils::kCacheLineSize) size_t producerTail = 0;
         size_t cachedReleased = 0;
         std::atomic<size_t> published{0};
 
-        alignas(::galay::utils::kCacheLineSize) size_t consumerHead = 0;
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> consumerHead{0};
         size_t cachedPublished = 0;
-        std::atomic<size_t> released{0};
+        size_t lastReleased = 0;
+
+        alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> released{0};
     };
 
 public:
@@ -634,6 +653,7 @@ public:
             m_producerRings.push_back(std::make_unique<ProducerRing>(
                 baseCapacity + (producer < remainder ? 1 : 0)));
         }
+        m_activeConsumerRing = m_producerRings[0].get();
     }
 
     /**
@@ -645,12 +665,13 @@ public:
     {
         if (uses_producer_rings()) {
             for (const auto& ring : m_producerRings) {
-                size_t position = ring->consumerHead;
+                size_t position =
+                    ring->consumerHead.load(std::memory_order_relaxed);
                 const size_t published =
                     ring->published.load(std::memory_order_relaxed);
                 while (position != published) {
                     std::destroy_at(
-                        ring->slots[ring->slot_index(position)].value());
+                        ring->slotData[position & ring->mask].value());
                     ++position;
                 }
             }
@@ -825,12 +846,7 @@ public:
             ++drained;
         }
         if (uses_producer_rings()) {
-            while (drained < limit &&
-                   producer_ring_dequeue_to([&destination](T&& value) {
-                       destination.push_back(std::move(value));
-                   })) {
-                ++drained;
-            }
+            drained += producer_ring_drain_to(destination, limit - drained);
             return drained;
         }
         size_t position = m_head.load(std::memory_order_relaxed);
@@ -893,11 +909,8 @@ public:
                })) {
         }
         if (uses_producer_rings()) {
-            while (values.size() < count &&
-                   producer_ring_dequeue_to([&values](T&& value) {
-                       values.push_back(std::move(value));
-                   })) {
-            }
+            [[maybe_unused]] const size_t drained =
+                producer_ring_drain_to(values, count - values.size());
             if (values.empty()) {
                 return std::nullopt;
             }
@@ -988,11 +1001,12 @@ public:
         if (uses_producer_rings()) {
             size_t count = requeued;
             for (const auto& ring : m_producerRings) {
-                const size_t released =
-                    ring->released.load(std::memory_order_acquire);
+                const size_t consumed =
+                    ring->consumerHead.load(std::memory_order_acquire);
                 const size_t published =
                     ring->published.load(std::memory_order_acquire);
-                const size_t pending = published - released;
+                const size_t pending =
+                    published >= consumed ? published - consumed : 0;
                 if (count >= m_capacity || pending >= m_capacity - count) {
                     return m_capacity;
                 }
@@ -1102,6 +1116,9 @@ private:
 
     [[nodiscard]] bool should_notify_send_waiters() const noexcept
     {
+        if (uses_producer_rings()) {
+            return false;
+        }
         if (m_useAsymmetricBarrier.load(std::memory_order_relaxed)) {
             channel_detail::channel_asymmetric_light_barrier();
             if ((m_sendWaiterPathUsed.load(std::memory_order_relaxed) &
@@ -1275,7 +1292,7 @@ private:
             }
         }
 
-        ProducerSlot& slot = ring.slots[ring.slot_index(position)];
+        ProducerSlot& slot = ring.slotData[position & ring.mask];
         [[maybe_unused]] T* const stored =
             std::construct_at(slot.raw_storage(), std::move(value));
         ring.producerTail = position + 1;
@@ -1374,11 +1391,11 @@ private:
                 return false;
             }
             for (const auto& ring : m_producerRings) {
-                const size_t released =
-                    ring->released.load(std::memory_order_acquire);
+                const size_t consumed =
+                    ring->consumerHead.load(std::memory_order_acquire);
                 const size_t published =
                     ring->published.load(std::memory_order_acquire);
-                if (released != published) {
+                if (consumed != published) {
                     return false;
                 }
             }
@@ -1412,44 +1429,147 @@ private:
         return true;
     }
 
+    static void commit_producer_ring_release(ProducerRing& ring,
+                                             size_t head) noexcept
+    {
+        if (head != ring.lastReleased) {
+            ring.lastReleased = head;
+            ring.released.store(head, std::memory_order_release);
+        }
+    }
+
+    void advance_consumer_ring() noexcept
+    {
+        const size_t producerCount = m_producerRings.size();
+        const size_t nextIndex =
+            m_consumerRingIndex + 1 == producerCount ? 0 : m_consumerRingIndex + 1;
+        m_consumerRingIndex = nextIndex;
+        m_activeConsumerRing = m_producerRings[nextIndex].get();
+        m_consumerQuotaUsed = 0;
+    }
+
     template <typename Consume>
     bool producer_ring_dequeue_to(Consume&& consume) noexcept
     {
+        ProducerRing* const activeRing = m_activeConsumerRing;
+        if (activeRing == nullptr) [[unlikely]] {
+            return false;
+        }
+        const size_t fastPos =
+            activeRing->consumerHead.load(std::memory_order_relaxed);
+        if (fastPos != activeRing->cachedPublished) [[likely]] {
+            ProducerSlot& slot = activeRing->slotData[fastPos & activeRing->mask];
+            consume(std::move(*slot.value()));
+            std::destroy_at(slot.value());
+            const size_t nextHead = fastPos + 1;
+            activeRing->consumerHead.store(nextHead, std::memory_order_relaxed);
+            const size_t quotaUsed = m_consumerQuotaUsed + 1;
+            const bool rotateRing = (quotaUsed == kConsumerQuota);
+            m_consumerQuotaUsed = quotaUsed;
+            if (nextHead - activeRing->lastReleased >= activeRing->releaseStep ||
+                nextHead == activeRing->cachedPublished ||
+                rotateRing) {
+                activeRing->lastReleased = nextHead;
+                activeRing->released.store(nextHead, std::memory_order_release);
+            }
+            if (rotateRing) [[unlikely]] {
+                advance_consumer_ring();
+            }
+            return true;
+        }
+        return producer_ring_dequeue_slow(std::forward<Consume>(consume));
+    }
+
+    template <typename Consume>
+    bool producer_ring_dequeue_slow(Consume&& consume) noexcept
+    {
         const size_t producerCount = m_producerRings.size();
         for (size_t scanned = 0; scanned < producerCount; ++scanned) {
-            ProducerRing& ring =
-                *m_producerRings[m_consumerRingIndex];
-
-            const size_t position = ring.consumerHead;
+            ProducerRing& ring = *m_activeConsumerRing;
+            const size_t position =
+                ring.consumerHead.load(std::memory_order_relaxed);
             if (position == ring.cachedPublished) {
+                commit_producer_ring_release(ring, position);
                 ring.cachedPublished =
                     ring.published.load(std::memory_order_acquire);
                 if (position == ring.cachedPublished) {
-                    m_consumerRingIndex =
-                        m_consumerRingIndex + 1 == producerCount
-                        ? 0
-                        : m_consumerRingIndex + 1;
-                    m_consumerQuotaUsed = 0;
+                    advance_consumer_ring();
                     continue;
                 }
             }
 
-            ProducerSlot& slot = ring.slots[ring.slot_index(position)];
+            ProducerSlot& slot = ring.slotData[position & ring.mask];
             consume(std::move(*slot.value()));
             std::destroy_at(slot.value());
-            ring.consumerHead = position + 1;
-            ring.released.store(position + 1, std::memory_order_release);
+            const size_t nextHead = position + 1;
+            ring.consumerHead.store(nextHead, std::memory_order_relaxed);
             ++m_consumerQuotaUsed;
-            if (m_consumerQuotaUsed == kConsumerQuota) {
-                m_consumerRingIndex =
-                    m_consumerRingIndex + 1 == producerCount
-                    ? 0
-                    : m_consumerRingIndex + 1;
-                m_consumerQuotaUsed = 0;
+            const bool rotateRing = (m_consumerQuotaUsed == kConsumerQuota);
+            if (nextHead - ring.lastReleased >= ring.releaseStep ||
+                nextHead == ring.cachedPublished ||
+                rotateRing) {
+                ring.lastReleased = nextHead;
+                ring.released.store(nextHead, std::memory_order_release);
+            }
+            if (rotateRing) {
+                advance_consumer_ring();
             }
             return true;
         }
         return false;
+    }
+
+    size_t producer_ring_drain_to(std::vector<T>& destination,
+                                  size_t maxItems) noexcept
+    {
+        if (maxItems == 0 || m_activeConsumerRing == nullptr) {
+            return 0;
+        }
+        const size_t producerCount = m_producerRings.size();
+        size_t totalDrained = 0;
+        size_t emptyScanned = 0;
+        while (totalDrained < maxItems && emptyScanned < producerCount) {
+            ProducerRing& ring = *m_activeConsumerRing;
+            const size_t position =
+                ring.consumerHead.load(std::memory_order_relaxed);
+            if (position == ring.cachedPublished) {
+                commit_producer_ring_release(ring, position);
+                ring.cachedPublished =
+                    ring.published.load(std::memory_order_acquire);
+                if (position == ring.cachedPublished) {
+                    advance_consumer_ring();
+                    ++emptyScanned;
+                    continue;
+                }
+            }
+            emptyScanned = 0;
+            const size_t available = ring.cachedPublished - position;
+            const size_t quotaRemaining = kConsumerQuota - m_consumerQuotaUsed;
+            const size_t budget =
+                std::min({maxItems - totalDrained, available, quotaRemaining});
+            const size_t mask = ring.mask;
+            ProducerSlot* const slotData = ring.slotData;
+            for (size_t i = 0; i < budget; ++i) {
+                ProducerSlot& slot = slotData[(position + i) & mask];
+                destination.push_back(std::move(*slot.value()));
+                std::destroy_at(slot.value());
+            }
+            const size_t nextHead = position + budget;
+            ring.consumerHead.store(nextHead, std::memory_order_relaxed);
+            m_consumerQuotaUsed += budget;
+            const bool rotateRing = (m_consumerQuotaUsed >= kConsumerQuota);
+            if (nextHead - ring.lastReleased >= ring.releaseStep ||
+                nextHead == ring.cachedPublished ||
+                rotateRing) {
+                ring.lastReleased = nextHead;
+                ring.released.store(nextHead, std::memory_order_release);
+            }
+            if (rotateRing) {
+                advance_consumer_ring();
+            }
+            totalDrained += budget;
+        }
+        return totalDrained;
     }
 
     bounded_detail::WaiterProgress try_complete_send_waiter(
@@ -1898,10 +2018,13 @@ private:
         std::atomic<size_t> m_nextProducer{0};
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<bool> m_producerRingsClosed{false};
+    alignas(::galay::utils::kCacheLineSize)
+        ProducerRing* m_activeConsumerRing = nullptr;
     size_t m_consumerRingIndex = 0;
     size_t m_consumerQuotaUsed = 0;
     channel_detail::ChannelRequeueList<T> m_requeued;
-    WaiterQueue m_recvWaiters;
+    alignas(::galay::utils::kCacheLineSize)
+        WaiterQueue m_recvWaiters;
     WaiterQueue m_sendWaiters;
 };
 

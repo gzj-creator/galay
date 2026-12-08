@@ -307,19 +307,37 @@ namespace galay::redis
         // ======================== 命令执行 ========================
 
         RedisExchangeOperationFor<Strategy> command(RedisEncodedCommand command_packet);
+        RedisBufferExchangeOperationFor<Strategy> command(RedisEncodedCommand command_packet,
+                                                          std::vector<RedisValue>& out);
 
-        RedisExchangeOperationFor<Strategy> command_borrowed(const RedisBorrowedCommand& packet);
-        RedisExchangeOperationFor<Strategy> command_borrowed(RedisBorrowedCommand&& packet) = delete;
+        RedisExchangeOperationFor<Strategy> command(const RedisBorrowedCommand& packet);
+        RedisExchangeOperationFor<Strategy> command(RedisBorrowedCommand&& packet) = delete;
+        RedisBufferExchangeOperationFor<Strategy> command(const RedisBorrowedCommand& packet,
+                                                          std::vector<RedisValue>& out);
+        RedisBufferExchangeOperationFor<Strategy> command(RedisBorrowedCommand&& packet,
+                                                          std::vector<RedisValue>& out) = delete;
 
         RedisExchangeOperationFor<Strategy> receive(size_t expected_replies = 1);
+        RedisBufferExchangeOperationFor<Strategy> receive(size_t expected_replies,
+                                                          std::vector<RedisValue>& out);
 
         // ======================== Pipeline批量操作 ========================
 
         RedisExchangeOperationFor<Strategy> batch(std::span<const RedisCommandView> commands);
+        RedisBufferExchangeOperationFor<Strategy> batch(std::span<const RedisCommandView> commands,
+                                                        std::vector<RedisValue>& out);
 
-        RedisExchangeOperationFor<Strategy> batch_borrowed(const std::string& encoded, size_t expected_replies);
-        RedisExchangeOperationFor<Strategy> batch_borrowed(std::string&& encoded, size_t expected_replies) = delete;
+        RedisExchangeOperationFor<Strategy> batch(const std::string& encoded, size_t expected_replies);
+        RedisExchangeOperationFor<Strategy> batch(std::string&& encoded, size_t expected_replies) = delete;
+        RedisBufferExchangeOperationFor<Strategy> batch(const std::string& encoded,
+                                                        size_t expected_replies,
+                                                        std::vector<RedisValue>& out);
+        RedisBufferExchangeOperationFor<Strategy> batch(std::string&& encoded,
+                                                        size_t expected_replies,
+                                                        std::vector<RedisValue>& out) = delete;
+
         RedisExchangeOperationFor<Strategy> make_error_exchange(RedisError error);
+        RedisBufferExchangeOperationFor<Strategy> make_error_buffer_exchange(RedisError error);
 
         // ======================== 连接与状态管理 ========================
 
@@ -451,15 +469,33 @@ namespace galay::redis
                                               RedisConnectOptions options = {});
 
         detail::RedissExchangeOperation command(RedisEncodedCommand command_packet);
-        detail::RedissExchangeOperation command_borrowed(const RedisBorrowedCommand& packet);
-        detail::RedissExchangeOperation command_borrowed(RedisBorrowedCommand&& packet) = delete;
+        detail::RedissBufferExchangeOperation command(RedisEncodedCommand command_packet,
+                                                      std::vector<RedisValue>& out);
+        detail::RedissExchangeOperation command(const RedisBorrowedCommand& packet);
+        detail::RedissExchangeOperation command(RedisBorrowedCommand&& packet) = delete;
+        detail::RedissBufferExchangeOperation command(const RedisBorrowedCommand& packet,
+                                                      std::vector<RedisValue>& out);
+        detail::RedissBufferExchangeOperation command(RedisBorrowedCommand&& packet,
+                                                      std::vector<RedisValue>& out) = delete;
 
         detail::RedissExchangeOperation receive(size_t expected_replies = 1);
+        detail::RedissBufferExchangeOperation receive(size_t expected_replies,
+                                                      std::vector<RedisValue>& out);
 
         detail::RedissExchangeOperation batch(std::span<const RedisCommandView> commands);
-        detail::RedissExchangeOperation batch_borrowed(const std::string& encoded, size_t expected_replies);
-        detail::RedissExchangeOperation batch_borrowed(std::string&& encoded, size_t expected_replies) = delete;
+        detail::RedissBufferExchangeOperation batch(std::span<const RedisCommandView> commands,
+                                                    std::vector<RedisValue>& out);
+        detail::RedissExchangeOperation batch(const std::string& encoded, size_t expected_replies);
+        detail::RedissExchangeOperation batch(std::string&& encoded, size_t expected_replies) = delete;
+        detail::RedissBufferExchangeOperation batch(const std::string& encoded,
+                                                    size_t expected_replies,
+                                                    std::vector<RedisValue>& out);
+        detail::RedissBufferExchangeOperation batch(std::string&& encoded,
+                                                    size_t expected_replies,
+                                                    std::vector<RedisValue>& out) = delete;
+
         detail::RedissExchangeOperation make_error_exchange(RedisError error);
+        detail::RedissBufferExchangeOperation make_error_buffer_exchange(RedisError error);
         void set_push_handler(std::function<void(RedisValue)> handler);
         [[nodiscard]] bool is_connected() const;
 

@@ -52,24 +52,26 @@ Task<void> run_borrowed_batch_smoke(IOScheduler* scheduler, TestState* state)
     builder.append("GET", std::array<std::string_view, 1>{key1});
     builder.append("GET", std::array<std::string_view, 1>{key2});
 
-    auto result = co_await client.batch_borrowed(builder.encoded(), builder.size()).timeout(5s);
-    if (!result || !result.value() || result.value()->size() != 4) {
+    std::vector<RedisValue> replies;
+    replies.reserve(4);
+    auto result = co_await client.batch(builder.encoded(), builder.size(), replies).timeout(5s);
+    if (!result || *result != 4 || replies.size() != 4) {
         finish(*state, false, "borrowed pipeline failed");
         co_return;
     }
-    if (!(*result.value())[0].is_status() || (*result.value())[0].to_status() != "OK") {
+    if (!replies[0].is_status() || replies[0].to_status() != "OK") {
         finish(*state, false, "borrowed pipeline SET #1 mismatch");
         co_return;
     }
-    if (!(*result.value())[1].is_status() || (*result.value())[1].to_status() != "OK") {
+    if (!replies[1].is_status() || replies[1].to_status() != "OK") {
         finish(*state, false, "borrowed pipeline SET #2 mismatch");
         co_return;
     }
-    if (!(*result.value())[2].is_string() || (*result.value())[2].to_string() != value1) {
+    if (!replies[2].is_string() || replies[2].to_string() != value1) {
         finish(*state, false, "borrowed pipeline GET #1 mismatch");
         co_return;
     }
-    if (!(*result.value())[3].is_string() || (*result.value())[3].to_string() != value2) {
+    if (!replies[3].is_string() || replies[3].to_string() != value2) {
         finish(*state, false, "borrowed pipeline GET #2 mismatch");
         co_return;
     }

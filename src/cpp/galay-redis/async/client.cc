@@ -159,6 +159,42 @@ namespace galay::redis
             bool clears_watch = false;
         };
 
+        [[nodiscard]] bool parse_resp_unsigned_crlf(std::string_view encoded,
+                                                    size_t& pos,
+                                                    size_t& value_out) noexcept
+        {
+            const size_t n = encoded.size();
+            if (pos >= n) {
+                return false;
+            }
+            const char first = encoded[pos];
+            if (first < '0' || first > '9') {
+                return false;
+            }
+            constexpr size_t kMaxBeforeMul = std::numeric_limits<size_t>::max() / 10;
+            constexpr size_t kMaxDigit = std::numeric_limits<size_t>::max() % 10;
+            size_t val = static_cast<size_t>(first - '0');
+            size_t p = pos + 1;
+            while (p < n) {
+                const char ch = encoded[p];
+                if (ch < '0' || ch > '9') {
+                    break;
+                }
+                const size_t digit = static_cast<size_t>(ch - '0');
+                if (val > kMaxBeforeMul || (val == kMaxBeforeMul && digit > kMaxDigit)) {
+                    return false;
+                }
+                val = val * 10 + digit;
+                ++p;
+            }
+            if (p + 1 >= n || encoded[p] != '\r' || encoded[p + 1] != '\n') {
+                return false;
+            }
+            pos = p + 2;
+            value_out = val;
+            return true;
+        }
+
         EncodedCommandInspection inspect_encoded_commands(
             std::string_view encoded,
             size_t fallback_expected_replies,
@@ -182,21 +218,12 @@ namespace galay::redis
                     out.expected_replies = fallback_expected_replies;
                     return out;
                 }
-                const size_t crlf = encoded.find("\r\n", pos + 1);
-                if (crlf == std::string_view::npos) {
-                    out.expected_replies = fallback_expected_replies;
-                    return out;
-                }
+                ++pos;
                 size_t argc = 0;
-                const auto [ptr, ec] = std::from_chars(
-                    encoded.data() + pos + 1,
-                    encoded.data() + crlf,
-                    argc);
-                if (ec != std::errc{} || ptr != encoded.data() + crlf || argc == 0) {
+                if (!parse_resp_unsigned_crlf(encoded, pos, argc) || argc == 0) {
                     out.expected_replies = fallback_expected_replies;
                     return out;
                 }
-                pos = crlf + 2;
 
                 std::string_view cmd_name;
                 for (size_t i = 0; i < argc; ++i) {
@@ -204,21 +231,12 @@ namespace galay::redis
                         out.expected_replies = fallback_expected_replies;
                         return out;
                     }
-                    const size_t len_crlf = encoded.find("\r\n", pos + 1);
-                    if (len_crlf == std::string_view::npos) {
-                        out.expected_replies = fallback_expected_replies;
-                        return out;
-                    }
+                    ++pos;
                     size_t bulk_len = 0;
-                    const auto [lptr, lec] = std::from_chars(
-                        encoded.data() + pos + 1,
-                        encoded.data() + len_crlf,
-                        bulk_len);
-                    if (lec != std::errc{} || lptr != encoded.data() + len_crlf) {
+                    if (!parse_resp_unsigned_crlf(encoded, pos, bulk_len)) {
                         out.expected_replies = fallback_expected_replies;
                         return out;
                     }
-                    pos = len_crlf + 2;
                     if (encoded.size() - pos < bulk_len + 2 ||
                         encoded[pos + bulk_len] != '\r' ||
                         encoded[pos + bulk_len + 1] != '\n') {
@@ -232,72 +250,109 @@ namespace galay::redis
                 }
 
                 ++commands_parsed;
-                if (ascii_iequals_cmd(cmd_name, "SUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    const size_t targets = argc > 1 ? (argc - 1) : 1;
-                    computed_replies += targets;
-                    projected_channels += (argc > 1 ? (argc - 1) : 0);
-                } else if (ascii_iequals_cmd(cmd_name, "UNSUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    if (argc == 1) {
-                        computed_replies += std::max<size_t>(1, projected_channels);
-                        projected_channels = 0;
-                    } else {
-                        computed_replies += (argc - 1);
-                        projected_channels = projected_channels > (argc - 1)
-                            ? (projected_channels - (argc - 1))
-                            : 0;
-                    }
-                } else if (ascii_iequals_cmd(cmd_name, "PSUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    const size_t targets = argc > 1 ? (argc - 1) : 1;
-                    computed_replies += targets;
-                    projected_patterns += (argc > 1 ? (argc - 1) : 0);
-                } else if (ascii_iequals_cmd(cmd_name, "PUNSUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    if (argc == 1) {
-                        computed_replies += std::max<size_t>(1, projected_patterns);
-                        projected_patterns = 0;
-                    } else {
-                        computed_replies += (argc - 1);
-                        projected_patterns = projected_patterns > (argc - 1)
-                            ? (projected_patterns - (argc - 1))
-                            : 0;
-                    }
-                } else if (ascii_iequals_cmd(cmd_name, "SSUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    const size_t targets = argc > 1 ? (argc - 1) : 1;
-                    computed_replies += targets;
-                    projected_shards += (argc > 1 ? (argc - 1) : 0);
-                } else if (ascii_iequals_cmd(cmd_name, "SUNSUBSCRIBE")) {
-                    out.has_pubsub_command = true;
-                    if (argc == 1) {
-                        computed_replies += std::max<size_t>(1, projected_shards);
-                        projected_shards = 0;
-                    } else {
-                        computed_replies += (argc - 1);
-                        projected_shards = projected_shards > (argc - 1)
-                            ? (projected_shards - (argc - 1))
-                            : 0;
-                    }
-                } else {
+                switch (cmd_name.size()) {
+                case 4:
                     computed_replies += 1;
-                    if (ascii_iequals_cmd(cmd_name, "MULTI")) {
-                        out.sets_transaction = true;
-                        out.clears_transaction = false;
-                    } else if (ascii_iequals_cmd(cmd_name, "EXEC") ||
-                               ascii_iequals_cmd(cmd_name, "DISCARD")) {
+                    if (ascii_iequals_cmd(cmd_name, "EXEC")) {
                         out.clears_transaction = true;
                         out.sets_transaction = false;
                         out.clears_watch = true;
                         out.sets_watch = false;
+                    }
+                    break;
+                case 5:
+                    computed_replies += 1;
+                    if (ascii_iequals_cmd(cmd_name, "MULTI")) {
+                        out.sets_transaction = true;
+                        out.clears_transaction = false;
                     } else if (ascii_iequals_cmd(cmd_name, "WATCH")) {
                         out.sets_watch = true;
                         out.clears_watch = false;
+                    }
+                    break;
+                case 7:
+                    computed_replies += 1;
+                    if (ascii_iequals_cmd(cmd_name, "DISCARD")) {
+                        out.clears_transaction = true;
+                        out.sets_transaction = false;
+                        out.clears_watch = true;
+                        out.sets_watch = false;
                     } else if (ascii_iequals_cmd(cmd_name, "UNWATCH")) {
                         out.clears_watch = true;
                         out.sets_watch = false;
                     }
+                    break;
+                case 9:
+                    if (ascii_iequals_cmd(cmd_name, "SUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        const size_t targets = argc > 1 ? (argc - 1) : 1;
+                        computed_replies += targets;
+                        projected_channels += (argc > 1 ? (argc - 1) : 0);
+                    } else {
+                        computed_replies += 1;
+                    }
+                    break;
+                case 10:
+                    if (ascii_iequals_cmd(cmd_name, "PSUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        const size_t targets = argc > 1 ? (argc - 1) : 1;
+                        computed_replies += targets;
+                        projected_patterns += (argc > 1 ? (argc - 1) : 0);
+                    } else if (ascii_iequals_cmd(cmd_name, "SSUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        const size_t targets = argc > 1 ? (argc - 1) : 1;
+                        computed_replies += targets;
+                        projected_shards += (argc > 1 ? (argc - 1) : 0);
+                    } else {
+                        computed_replies += 1;
+                    }
+                    break;
+                case 11:
+                    if (ascii_iequals_cmd(cmd_name, "UNSUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        if (argc == 1) {
+                            computed_replies += std::max<size_t>(1, projected_channels);
+                            projected_channels = 0;
+                        } else {
+                            computed_replies += (argc - 1);
+                            projected_channels = projected_channels > (argc - 1)
+                                ? (projected_channels - (argc - 1))
+                                : 0;
+                        }
+                    } else {
+                        computed_replies += 1;
+                    }
+                    break;
+                case 12:
+                    if (ascii_iequals_cmd(cmd_name, "PUNSUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        if (argc == 1) {
+                            computed_replies += std::max<size_t>(1, projected_patterns);
+                            projected_patterns = 0;
+                        } else {
+                            computed_replies += (argc - 1);
+                            projected_patterns = projected_patterns > (argc - 1)
+                                ? (projected_patterns - (argc - 1))
+                                : 0;
+                        }
+                    } else if (ascii_iequals_cmd(cmd_name, "SUNSUBSCRIBE")) {
+                        out.has_pubsub_command = true;
+                        if (argc == 1) {
+                            computed_replies += std::max<size_t>(1, projected_shards);
+                            projected_shards = 0;
+                        } else {
+                            computed_replies += (argc - 1);
+                            projected_shards = projected_shards > (argc - 1)
+                                ? (projected_shards - (argc - 1))
+                                : 0;
+                        }
+                    } else {
+                        computed_replies += 1;
+                    }
+                    break;
+                default:
+                    computed_replies += 1;
+                    break;
                 }
             }
 
@@ -537,8 +592,8 @@ namespace galay::redis
         }
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(
-                          detail::RedisExchangeSharedState<Strategy>(
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
                               *this, std::move(command_packet.encoded), command_packet.expected_replies, false)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
@@ -546,7 +601,27 @@ namespace galay::redis
     }
 
     template<RingBufferBackendStrategy Strategy>
-    RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::command_borrowed(const RedisBorrowedCommand& packet)
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::command(
+        RedisEncodedCommand command_packet,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        if (!is_connected()) {
+            return make_error_buffer_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
+                              *this, std::move(command_packet.encoded), command_packet.expected_replies, false, &out)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(
+            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::command(const RedisBorrowedCommand& packet)
     {
         if (!is_connected()) {
             return make_error_exchange(
@@ -554,11 +629,31 @@ namespace galay::redis
         }
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(
-                          detail::RedisExchangeSharedState<Strategy>(
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
                               *this, packet.encoded(), packet.expected_replies(), false)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
+            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::command(
+        const RedisBorrowedCommand& packet,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        if (!is_connected()) {
+            return make_error_buffer_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
+                              *this, packet.encoded(), packet.expected_replies(), false, &out)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
     }
 
@@ -571,11 +666,31 @@ namespace galay::redis
         }
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(
-                          detail::RedisExchangeSharedState<Strategy>(
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
                               *this, std::string(), expected_replies, true)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
+            std::move(sm), std::chrono::milliseconds(-1), m_config.recv_timeout);
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::receive(
+        size_t expected_replies,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        if (!is_connected()) {
+            return make_error_buffer_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
+                              *this, std::string(), expected_replies, true, &out)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(
             std::move(sm), std::chrono::milliseconds(-1), m_config.recv_timeout);
     }
 
@@ -588,16 +703,36 @@ namespace galay::redis
         }
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(
-                          detail::RedisExchangeSharedState<Strategy>(*this, commands)))
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(*this, commands)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
     }
 
     template<RingBufferBackendStrategy Strategy>
-    RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::batch_borrowed(const std::string& encoded,
-                                                                              size_t expected_replies)
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::batch(
+        std::span<const RedisCommandView> commands,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        if (!is_connected()) {
+            return make_error_buffer_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
+                              *this, commands, &out)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(
+            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::batch(const std::string& encoded,
+                                                                     size_t expected_replies)
     {
         if (!is_connected()) {
             return make_error_exchange(
@@ -605,8 +740,8 @@ namespace galay::redis
         }
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(
-                          detail::RedisExchangeSharedState<Strategy>(
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
                               *this, std::string_view(encoded), expected_replies, false)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
@@ -614,16 +749,52 @@ namespace galay::redis
     }
 
     template<RingBufferBackendStrategy Strategy>
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::batch(
+        const std::string& encoded,
+        size_t expected_replies,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        if (!is_connected()) {
+            return make_error_buffer_exchange(
+                RedisError(RedisErrorType::kConnectionClosed, "Redis client is not connected"));
+        }
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
+                          detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
+                              *this, std::string_view(encoded), expected_replies, false, &out)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(
+            std::move(sm), m_config.send_timeout, m_config.recv_timeout);
+    }
+
+    template<RingBufferBackendStrategy Strategy>
     RedisExchangeOperationFor<Strategy> RedisClient<Strategy>::make_error_exchange(RedisError error)
     {
-        detail::RedisExchangeSharedState<Strategy> state(*this, std::string(), 0, false);
+        detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult> state(
+            *this, std::string(), 0, false);
         state.result = std::unexpected(std::move(error));
-        state.phase = detail::RedisExchangeSharedState<Strategy>::Phase::Done;
+        state.phase = detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>::Phase::Done;
         auto sm = galay::kernel::AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(
                       m_socket.controller(),
-                      detail::RedisExchangeMachine<Strategy>(std::move(state)))
+                      detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(std::move(state)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(std::move(sm));
+    }
+
+    template<RingBufferBackendStrategy Strategy>
+    RedisBufferExchangeOperationFor<Strategy> RedisClient<Strategy>::make_error_buffer_exchange(RedisError error)
+    {
+        detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult> state(
+            *this, std::string(), 0, false);
+        state.result = std::unexpected(std::move(error));
+        state.phase = detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>::Phase::Done;
+        auto sm = galay::kernel::AwaitableBuilder<detail::RedisBufferExchangeResult>::from_state_machine(
+                      m_socket.controller(),
+                      detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(std::move(state)))
+                      .build();
+        return RedisBufferExchangeOperationFor<Strategy>(std::move(sm));
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -756,25 +927,34 @@ namespace galay::redis
         return RedisConnectOperationFor<Strategy>(std::move(cold_params));
     }
 
-    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Mmap>;
-    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Mmap>;
-    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Mmap>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Mmap, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Mmap, detail::RedisExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Mmap, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Mmap, detail::RedisBufferExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Mmap, detail::RedisBufferExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Mmap, detail::RedisBufferExchangeResult>;
     template struct detail::RedisConnectSharedState<RingBufferBackendStrategy::Mmap>;
     template struct detail::RedisConnectMachine<RingBufferBackendStrategy::Mmap>;
     template class detail::RedisConnectOperation<RingBufferBackendStrategy::Mmap>;
     template class RedisClient<RingBufferBackendStrategy::Mmap>;
 
-    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Vector>;
-    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Vector>;
-    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Vector>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Vector, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Vector, detail::RedisExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Vector, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Vector, detail::RedisBufferExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Vector, detail::RedisBufferExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Vector, detail::RedisBufferExchangeResult>;
     template struct detail::RedisConnectSharedState<RingBufferBackendStrategy::Vector>;
     template struct detail::RedisConnectMachine<RingBufferBackendStrategy::Vector>;
     template class detail::RedisConnectOperation<RingBufferBackendStrategy::Vector>;
     template class RedisClient<RingBufferBackendStrategy::Vector>;
 
-    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Auto>;
-    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Auto>;
-    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Auto>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Auto, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Auto, detail::RedisExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Auto, detail::RedisExchangeResult>;
+    template struct detail::RedisExchangeSharedState<RingBufferBackendStrategy::Auto, detail::RedisBufferExchangeResult>;
+    template struct detail::RedisExchangeMachine<RingBufferBackendStrategy::Auto, detail::RedisBufferExchangeResult>;
+    template class detail::RedisExchangeOperation<RingBufferBackendStrategy::Auto, detail::RedisBufferExchangeResult>;
     template struct detail::RedisConnectSharedState<RingBufferBackendStrategy::Auto>;
     template struct detail::RedisConnectMachine<RingBufferBackendStrategy::Auto>;
     template class detail::RedisConnectOperation<RingBufferBackendStrategy::Auto>;
@@ -916,11 +1096,15 @@ namespace galay::redis
             bool is_closed = true;
         };
 
-        RedissExchangeSharedState::RedissExchangeSharedState(RedissClientImpl* impl_in,
-                                                             std::string encoded_command_in,
-                                                             size_t expected_replies_in,
-                                                             bool recv_only_in)
+        template<typename ResultT>
+        RedissExchangeSharedStateT<ResultT>::RedissExchangeSharedStateT(
+            RedissClientImpl* impl_in,
+            std::string encoded_command_in,
+            size_t expected_replies_in,
+            bool recv_only_in,
+            std::vector<RedisValue>* external_values_in)
             : encoded_cmd(std::move(encoded_command_in))
+            , external_values(external_values_in)
             , impl(impl_in)
             , expected_replies(expected_replies_in)
             , recv_only(recv_only_in)
@@ -937,23 +1121,38 @@ namespace galay::redis
                 sets_watch = info.sets_watch;
                 clears_watch = info.clears_watch;
             }
-            values.reserve(std::min<size_t>(expected_replies, 64));
+            if (external_values != nullptr) {
+                external_values->clear();
+                if (external_values->capacity() < expected_replies) {
+                    external_values->reserve(expected_replies);
+                }
+            } else {
+                values.reserve(std::min<size_t>(expected_replies, 256));
+            }
             if (impl == nullptr) {
                 result = std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null"));
                 phase = Phase::Invalid;
                 return;
             }
             if (expected_replies == 0 && (recv_only || encoded_cmd.empty())) {
-                result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+                if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                    result = size_t{0};
+                } else {
+                    result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+                }
                 phase = Phase::Done;
             }
         }
 
-        RedissExchangeSharedState::RedissExchangeSharedState(RedissClientImpl* impl_in,
-                                                             std::string_view encoded_command_in,
-                                                             size_t expected_replies_in,
-                                                             bool recv_only_in)
+        template<typename ResultT>
+        RedissExchangeSharedStateT<ResultT>::RedissExchangeSharedStateT(
+            RedissClientImpl* impl_in,
+            std::string_view encoded_command_in,
+            size_t expected_replies_in,
+            bool recv_only_in,
+            std::vector<RedisValue>* external_values_in)
             : encoded_view(recv_only_in ? std::string_view{} : encoded_command_in)
+            , external_values(external_values_in)
             , impl(impl_in)
             , expected_replies(expected_replies_in)
             , recv_only(recv_only_in)
@@ -968,24 +1167,37 @@ namespace galay::redis
                 sets_watch = info.sets_watch;
                 clears_watch = info.clears_watch;
             }
-            values.reserve(std::min<size_t>(expected_replies, 64));
+            if (external_values != nullptr) {
+                external_values->clear();
+                if (external_values->capacity() < expected_replies) {
+                    external_values->reserve(expected_replies);
+                }
+            } else {
+                values.reserve(std::min<size_t>(expected_replies, 256));
+            }
             if (impl == nullptr) {
                 result = std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null"));
                 phase = Phase::Invalid;
                 return;
             }
             if (expected_replies == 0 && (recv_only || encoded_view.empty())) {
-                result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+                if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                    result = size_t{0};
+                } else {
+                    result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+                }
                 phase = Phase::Done;
             }
         }
 
-        RedissExchangeMachine::RedissExchangeMachine(RedissExchangeSharedState state)
+        template<typename ResultT>
+        RedissExchangeMachineT<ResultT>::RedissExchangeMachineT(RedissExchangeSharedStateT<ResultT> state)
             : m_state(std::move(state))
         {
         }
 
-        void RedissExchangeMachine::apply_command_state_on_send() noexcept
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::apply_command_state_on_send() noexcept
         {
             if (m_state.impl == nullptr) {
                 return;
@@ -998,7 +1210,8 @@ namespace galay::redis
             }
         }
 
-        void RedissExchangeMachine::apply_command_state_on_complete() noexcept
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::apply_command_state_on_complete() noexcept
         {
             if (m_state.impl == nullptr) {
                 return;
@@ -1011,17 +1224,41 @@ namespace galay::redis
             }
         }
 
-        void RedissExchangeMachine::set_error(RedisError error) noexcept
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::complete_empty() noexcept
+        {
+            if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                m_state.result = size_t{0};
+            } else {
+                m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+            }
+            m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Done;
+        }
+
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::complete_values() noexcept
+        {
+            if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                m_state.result = m_state.target_values().size();
+            } else {
+                m_state.result = std::optional<std::vector<RedisValue>>(std::move(m_state.values));
+            }
+            m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Done;
+        }
+
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::set_error(RedisError error) noexcept
         {
             if (m_state.impl != nullptr && invalidates_redis_connection(error)) {
                 m_state.impl->is_closed = true;
                 m_state.impl->reset_protocol_state();
             }
             m_state.result = std::unexpected(std::move(error));
-            m_state.phase = RedissExchangeSharedState::Phase::Invalid;
+            m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Invalid;
         }
 
-        void RedissExchangeMachine::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::set_send_error(const galay::ssl::SslError& ssl_error) noexcept
         {
             if (m_state.impl != nullptr) {
                 m_state.impl->is_closed = true;
@@ -1030,7 +1267,8 @@ namespace galay::redis
             set_error(RedisError(ssl_error));
         }
 
-        void RedissExchangeMachine::set_recv_error(const galay::ssl::SslError& ssl_error) noexcept
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::set_recv_error(const galay::ssl::SslError& ssl_error) noexcept
         {
             if (m_state.impl != nullptr) {
                 m_state.impl->is_closed = true;
@@ -1039,7 +1277,8 @@ namespace galay::redis
             set_error(RedisError(ssl_error));
         }
 
-        bool RedissExchangeMachine::prepare_read_window()
+        template<typename ResultT>
+        bool RedissExchangeMachineT<ResultT>::prepare_read_window()
         {
             if (!::galay::redis::detail::prepare_read_window(
                     m_state.impl->ring_buffer, m_state.read_iovecs,
@@ -1052,14 +1291,15 @@ namespace galay::redis
             return true;
         }
 
-        std::expected<bool, RedisError> RedissExchangeMachine::try_parse_replies()
+        template<typename ResultT>
+        std::expected<bool, RedisError> RedissExchangeMachineT<ResultT>::try_parse_replies()
         {
             bool parse_error = false;
             const bool done = parse_replies_from_ring_buffer(
                 m_state.impl->ring_buffer,
                 m_state.impl->parser,
                 m_state.expected_replies,
-                m_state.values,
+                m_state.target_values(),
                 parse_error,
                 m_state.recv_only,
                 m_state.expect_pubsub_reply,
@@ -1071,8 +1311,9 @@ namespace galay::redis
             return done;
         }
 
-        galay::ssl::SslMachineAction<RedissExchangeMachine::result_type>
-        RedissExchangeMachine::advance()
+        template<typename ResultT>
+        galay::ssl::SslMachineAction<typename RedissExchangeMachineT<ResultT>::result_type>
+        RedissExchangeMachineT<ResultT>::advance()
         {
             using Action = galay::ssl::SslMachineAction<result_type>;
             if (m_state.result.has_value()) {
@@ -1081,41 +1322,39 @@ namespace galay::redis
 
             const std::string_view encoded_view = m_state.active_encoded_view();
             switch (m_state.phase) {
-            case RedissExchangeSharedState::Phase::Invalid:
+            case RedissExchangeSharedStateT<ResultT>::Phase::Invalid:
                 set_error(RedisError(RedisErrorType::kInternal, "Rediss exchange machine in invalid state"));
                 return Action::complete(std::move(*m_state.result));
-            case RedissExchangeSharedState::Phase::Start:
+            case RedissExchangeSharedStateT<ResultT>::Phase::Start:
                 if (m_state.impl == nullptr || m_state.impl->is_closed) {
                     set_error(RedisError(RedisErrorType::kConnectionClosed,
                                          "Rediss client is not connected"));
                     return Action::complete(std::move(*m_state.result));
                 }
                 if (m_state.expected_replies == 0 && (m_state.recv_only || encoded_view.empty())) {
-                    m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                    m_state.phase = RedissExchangeSharedState::Phase::Done;
+                    complete_empty();
                     return Action::continue_();
                 }
                 if (!m_state.recv_only && !encoded_view.empty()) {
                     apply_command_state_on_send();
-                    m_state.phase = RedissExchangeSharedState::Phase::Send;
+                    m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Send;
                 } else {
-                    m_state.phase = RedissExchangeSharedState::Phase::Parse;
+                    m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
                 }
                 return Action::continue_();
-            case RedissExchangeSharedState::Phase::Send:
+            case RedissExchangeSharedStateT<ResultT>::Phase::Send:
                 if (m_state.sent >= encoded_view.size()) {
                     if (m_state.expected_replies == 0) {
                         apply_command_state_on_complete();
-                        m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                        m_state.phase = RedissExchangeSharedState::Phase::Done;
+                        complete_empty();
                         return Action::continue_();
                     }
-                    m_state.phase = RedissExchangeSharedState::Phase::Parse;
+                    m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
                     return Action::continue_();
                 }
                 return Action::send(encoded_view.data() + m_state.sent,
                                     encoded_view.size() - m_state.sent);
-            case RedissExchangeSharedState::Phase::Parse: {
+            case RedissExchangeSharedStateT<ResultT>::Phase::Parse: {
                 auto parsed = try_parse_replies();
                 if (!parsed.has_value()) {
                     set_error(std::move(parsed.error()));
@@ -1123,8 +1362,7 @@ namespace galay::redis
                 }
                 if (parsed.value()) {
                     apply_command_state_on_complete();
-                    m_state.result = std::optional<std::vector<RedisValue>>(std::move(m_state.values));
-                    m_state.phase = RedissExchangeSharedState::Phase::Done;
+                    complete_values();
                     return Action::continue_();
                 }
                 if (!prepare_read_window()) {
@@ -1132,7 +1370,7 @@ namespace galay::redis
                 }
                 return Action::recv(m_state.read_buffer, m_state.read_length);
             }
-            case RedissExchangeSharedState::Phase::Done:
+            case RedissExchangeSharedStateT<ResultT>::Phase::Done:
                 return Action::complete(std::move(*m_state.result));
             }
 
@@ -1140,9 +1378,11 @@ namespace galay::redis
             return Action::complete(std::move(*m_state.result));
         }
 
-        void RedissExchangeMachine::on_handshake(std::expected<void, galay::ssl::SslError>) {}
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::on_handshake(std::expected<void, galay::ssl::SslError>) {}
 
-        void RedissExchangeMachine::on_recv(std::expected<size_t, galay::ssl::SslError> result)
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::on_recv(std::expected<size_t, galay::ssl::SslError> result)
         {
             if (m_state.result.has_value()) {
                 return;
@@ -1156,10 +1396,11 @@ namespace galay::redis
                 return;
             }
             m_state.impl->ring_buffer.produce(result.value());
-            m_state.phase = RedissExchangeSharedState::Phase::Parse;
+            m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
         }
 
-        void RedissExchangeMachine::on_send(std::expected<size_t, galay::ssl::SslError> result)
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::on_send(std::expected<size_t, galay::ssl::SslError> result)
         {
             if (m_state.result.has_value()) {
                 return;
@@ -1176,10 +1417,9 @@ namespace galay::redis
             if (m_state.sent >= m_state.active_encoded_view().size()) {
                 if (m_state.expected_replies == 0) {
                     apply_command_state_on_complete();
-                    m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                    m_state.phase = RedissExchangeSharedState::Phase::Done;
+                    complete_empty();
                 } else {
-                    m_state.phase = RedissExchangeSharedState::Phase::Parse;
+                    m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
                     if (m_state.impl != nullptr) {
                         m_state.impl->active_phase_timer_hook.notify_enter_recv();
                     }
@@ -1187,7 +1427,8 @@ namespace galay::redis
             }
         }
 
-        void RedissExchangeMachine::on_shutdown(std::expected<void, galay::ssl::SslError>) {}
+        template<typename ResultT>
+        void RedissExchangeMachineT<ResultT>::on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
         RedissConnectSharedState::RedissConnectSharedState(RedissClientImpl* impl_in,
                                                            galay::kernel::Host resolved_host,
@@ -1517,13 +1758,15 @@ namespace galay::redis
             }
         }
 
-        // ==================== RedissExchangeOperation ====================
+        // ==================== RedissExchangeOperationT ====================
 
-        RedissExchangeOperation::RedissExchangeOperation(StateMachineOp op,
-                                                         RedissClientImpl* impl,
-                                                         std::chrono::milliseconds send_timeout,
-                                                         std::chrono::milliseconds recv_timeout,
-                                                         bool has_send_payload) noexcept
+        template<typename ResultT>
+        RedissExchangeOperationT<ResultT>::RedissExchangeOperationT(
+            StateMachineOp op,
+            RedissClientImpl* impl,
+            std::chrono::milliseconds send_timeout,
+            std::chrono::milliseconds recv_timeout,
+            bool has_send_payload) noexcept
             : m_op(std::move(op))
             , m_impl(impl)
             , m_send_timeout(send_timeout)
@@ -1534,26 +1777,30 @@ namespace galay::redis
         {
         }
 
-        RedissExchangeOperation::~RedissExchangeOperation()
+        template<typename ResultT>
+        RedissExchangeOperationT<ResultT>::~RedissExchangeOperationT()
         {
             detach_impl_hook();
         }
 
-        void RedissExchangeOperation::detach_impl_hook() noexcept
+        template<typename ResultT>
+        void RedissExchangeOperationT<ResultT>::detach_impl_hook() noexcept
         {
             if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == this) {
                 m_impl->active_phase_timer_hook = {};
             }
         }
 
-        void RedissExchangeOperation::on_enter_recv_trampoline(void* ctx) noexcept
+        template<typename ResultT>
+        void RedissExchangeOperationT<ResultT>::on_enter_recv_trampoline(void* ctx) noexcept
         {
             if (ctx != nullptr) {
-                static_cast<RedissExchangeOperation*>(ctx)->on_enter_recv_phase();
+                static_cast<RedissExchangeOperationT<ResultT>*>(ctx)->on_enter_recv_phase();
             }
         }
 
-        bool RedissExchangeOperation::arm_phase_timeout_on_owner(std::chrono::milliseconds duration)
+        template<typename ResultT>
+        bool RedissExchangeOperationT<ResultT>::arm_phase_timeout_on_owner(std::chrono::milliseconds duration)
         {
             const auto effective = duration > std::chrono::milliseconds(0)
                 ? duration
@@ -1572,7 +1819,8 @@ namespace galay::redis
             return true;
         }
 
-        void RedissExchangeOperation::on_enter_recv_phase() noexcept
+        template<typename ResultT>
+        void RedissExchangeOperationT<ResultT>::on_enter_recv_phase() noexcept
         {
             if (!m_use_config_timeout ||
                 m_config_scheduler == nullptr ||
@@ -1604,7 +1852,8 @@ namespace galay::redis
             }
         }
 
-        bool RedissExchangeOperation::arm_initial_config_timeout(
+        template<typename ResultT>
+        bool RedissExchangeOperationT<ResultT>::arm_initial_config_timeout(
             galay::kernel::Scheduler* scheduler,
             galay::kernel::TaskState* waiter_state,
             galay::kernel::Waker fallback_waker)
@@ -1662,7 +1911,9 @@ namespace galay::redis
             return m_config_fallback_timer->arm_waker();
         }
 
-        RedissExchangeOperation::result_type RedissExchangeOperation::await_resume()
+        template<typename ResultT>
+        typename RedissExchangeOperationT<ResultT>::result_type
+        RedissExchangeOperationT<ResultT>::await_resume()
         {
             detach_impl_hook();
             if (m_using_config_inline_timer) {
@@ -2004,48 +2255,51 @@ namespace galay::redis
             galay::kernel::TimeoutTimerBinding::cancel_bound_timeout_timer();
         }
 
-        RedissExchangeOperation make_ready_exchange_operation(galay::kernel::IOController* controller,
-                                                              galay::ssl::SslSocket* socket,
-                                                              RedissCommandResult result)
+        template<typename ResultT>
+        RedissExchangeOperationT<ResultT> make_ready_exchange_operation(
+            galay::kernel::IOController* controller,
+            galay::ssl::SslSocket* socket,
+            ResultT result)
         {
-            RedissExchangeSharedState state(nullptr, std::string(), 0, false);
+            RedissExchangeSharedStateT<ResultT> state(nullptr, std::string(), 0, false);
             state.result = std::move(result);
-            state.phase = RedissExchangeSharedState::Phase::Done;
-            auto sm = galay::ssl::SslAwaitableBuilder<RedissCommandResult>::from_state_machine(
-                          controller, socket, RedissExchangeMachine(std::move(state)))
+            state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Done;
+            auto sm = galay::ssl::SslAwaitableBuilder<ResultT>::from_state_machine(
+                          controller, socket, RedissExchangeMachineT<ResultT>(std::move(state)))
                           .build();
-            return RedissExchangeOperation(std::move(sm));
+            return RedissExchangeOperationT<ResultT>(std::move(sm));
         }
 
-        template<typename MakeStateFn>
-        RedissExchangeOperation build_rediss_exchange_from_state(RedissClientImpl* impl,
-                                                                 MakeStateFn&& make_state,
-                                                                 bool recv_only)
+        template<typename ResultT = RedissCommandResult, typename MakeStateFn>
+        RedissExchangeOperationT<ResultT> build_rediss_exchange_from_state(
+            RedissClientImpl* impl,
+            MakeStateFn&& make_state,
+            bool recv_only)
         {
             if (!impl) {
-                return make_ready_exchange_operation(
+                return make_ready_exchange_operation<ResultT>(
                     nullptr, nullptr,
                     std::unexpected(RedisError(RedisErrorType::kInternal, "Rediss client impl is null")));
             }
             auto* sock = impl->socket.has_value() ? &impl->socket_ref() : nullptr;
             if (impl->boot_error.has_value()) {
-                return make_ready_exchange_operation(
+                return make_ready_exchange_operation<ResultT>(
                     impl->ready_controller(), sock, std::unexpected(*impl->boot_error));
             }
             if (impl->is_closed) {
-                return make_ready_exchange_operation(
+                return make_ready_exchange_operation<ResultT>(
                     impl->ready_controller(), sock,
                     std::unexpected(RedisError(RedisErrorType::kConnectionClosed,
                                                "Rediss client is not connected")));
             }
-            RedissExchangeSharedState state = make_state();
+            RedissExchangeSharedStateT<ResultT> state = make_state();
             const bool has_send_payload = !recv_only && !state.active_encoded_view().empty();
-            auto sm = galay::ssl::SslAwaitableBuilder<RedissCommandResult>::from_state_machine(
+            auto sm = galay::ssl::SslAwaitableBuilder<ResultT>::from_state_machine(
                           impl->socket_ref().controller(),
                           &impl->socket_ref(),
-                          RedissExchangeMachine(std::move(state)))
+                          RedissExchangeMachineT<ResultT>(std::move(state)))
                           .build();
-            return RedissExchangeOperation(
+            return RedissExchangeOperationT<ResultT>(
                 std::move(sm),
                 impl,
                 recv_only ? std::chrono::milliseconds(-1) : impl->config.send_timeout,
@@ -2187,7 +2441,7 @@ namespace galay::redis
 
     detail::RedissExchangeOperation RedissClient::command(RedisEncodedCommand command_packet)
     {
-        return detail::build_rediss_exchange_from_state(
+        return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(),
              pkt = std::move(command_packet.encoded),
@@ -2197,9 +2451,25 @@ namespace galay::redis
             false);
     }
 
-    detail::RedissExchangeOperation RedissClient::command_borrowed(const RedisBorrowedCommand& packet)
+    detail::RedissBufferExchangeOperation RedissClient::command(
+        RedisEncodedCommand command_packet,
+        std::vector<RedisValue>& out)
     {
-        return detail::build_rediss_exchange_from_state(
+        out.clear();
+        return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
+            m_impl.get(),
+            [impl = m_impl.get(),
+             pkt = std::move(command_packet.encoded),
+             replies = command_packet.expected_replies,
+             out_ptr = &out]() mutable {
+                return detail::RedissBufferExchangeSharedState(impl, std::move(pkt), replies, false, out_ptr);
+            },
+            false);
+    }
+
+    detail::RedissExchangeOperation RedissClient::command(const RedisBorrowedCommand& packet)
+    {
+        return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(),
              encoded = packet.encoded(),
@@ -2209,9 +2479,25 @@ namespace galay::redis
             false);
     }
 
+    detail::RedissBufferExchangeOperation RedissClient::command(
+        const RedisBorrowedCommand& packet,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
+            m_impl.get(),
+            [impl = m_impl.get(),
+             encoded = packet.encoded(),
+             replies = packet.expected_replies(),
+             out_ptr = &out]() {
+                return detail::RedissBufferExchangeSharedState(impl, encoded, replies, false, out_ptr);
+            },
+            false);
+    }
+
     detail::RedissExchangeOperation RedissClient::receive(size_t expected_replies)
     {
-        return detail::build_rediss_exchange_from_state(
+        return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(), expected_replies]() {
                 return detail::RedissExchangeSharedState(impl, std::string(), expected_replies, true);
@@ -2219,9 +2505,23 @@ namespace galay::redis
             true);
     }
 
+    detail::RedissBufferExchangeOperation RedissClient::receive(
+        size_t expected_replies,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
+            m_impl.get(),
+            [impl = m_impl.get(), expected_replies, out_ptr = &out]() {
+                return detail::RedissBufferExchangeSharedState(
+                    impl, std::string(), expected_replies, true, out_ptr);
+            },
+            true);
+    }
+
     detail::RedissExchangeOperation RedissClient::batch(std::span<const RedisCommandView> commands)
     {
-        return detail::build_rediss_exchange_from_state(
+        return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(), commands]() {
                 return detail::RedissExchangeSharedState(
@@ -2230,10 +2530,24 @@ namespace galay::redis
             false);
     }
 
-    detail::RedissExchangeOperation RedissClient::batch_borrowed(const std::string& encoded,
-                                                                 size_t expected_replies)
+    detail::RedissBufferExchangeOperation RedissClient::batch(
+        std::span<const RedisCommandView> commands,
+        std::vector<RedisValue>& out)
     {
-        return detail::build_rediss_exchange_from_state(
+        out.clear();
+        return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
+            m_impl.get(),
+            [impl = m_impl.get(), commands, out_ptr = &out]() {
+                return detail::RedissBufferExchangeSharedState(
+                    impl, detail::encode_pipeline_buffer(commands), commands.size(), false, out_ptr);
+            },
+            false);
+    }
+
+    detail::RedissExchangeOperation RedissClient::batch(const std::string& encoded,
+                                                        size_t expected_replies)
+    {
+        return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(), view = std::string_view(encoded), expected_replies]() {
                 return detail::RedissExchangeSharedState(impl, view, expected_replies, false);
@@ -2241,13 +2555,42 @@ namespace galay::redis
             false);
     }
 
+    detail::RedissBufferExchangeOperation RedissClient::batch(
+        const std::string& encoded,
+        size_t expected_replies,
+        std::vector<RedisValue>& out)
+    {
+        out.clear();
+        return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
+            m_impl.get(),
+            [impl = m_impl.get(), view = std::string_view(encoded), expected_replies, out_ptr = &out]() {
+                return detail::RedissBufferExchangeSharedState(impl, view, expected_replies, false, out_ptr);
+            },
+            false);
+    }
+
     detail::RedissExchangeOperation RedissClient::make_error_exchange(RedisError error)
     {
-        return detail::make_ready_exchange_operation(
+        return detail::make_ready_exchange_operation<detail::RedissCommandResult>(
             m_impl ? m_impl->ready_controller() : nullptr,
             (m_impl && m_impl->socket.has_value()) ? &m_impl->socket_ref() : nullptr,
             std::unexpected(std::move(error)));
     }
+
+    detail::RedissBufferExchangeOperation RedissClient::make_error_buffer_exchange(RedisError error)
+    {
+        return detail::make_ready_exchange_operation<detail::RedisBufferExchangeResult>(
+            m_impl ? m_impl->ready_controller() : nullptr,
+            (m_impl && m_impl->socket.has_value()) ? &m_impl->socket_ref() : nullptr,
+            std::unexpected(std::move(error)));
+    }
+
+    template struct detail::RedissExchangeSharedStateT<detail::RedissCommandResult>;
+    template struct detail::RedissExchangeMachineT<detail::RedissCommandResult>;
+    template class detail::RedissExchangeOperationT<detail::RedissCommandResult>;
+    template struct detail::RedissExchangeSharedStateT<detail::RedisBufferExchangeResult>;
+    template struct detail::RedissExchangeMachineT<detail::RedisBufferExchangeResult>;
+    template class detail::RedissExchangeOperationT<detail::RedisBufferExchangeResult>;
 
     void RedissClient::set_push_handler(std::function<void(RedisValue)> handler)
     {

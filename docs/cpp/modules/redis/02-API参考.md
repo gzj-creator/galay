@@ -192,9 +192,11 @@
 ### 类型别名与配置结构
 
 - `class RedisBorrowedCommand`
-- `using RedisExchangeOperation = detail::RedisExchangeOperation`
-- `using RedisConnectOperation = detail::RedisConnectOperation`
+- `using RedisExchangeOperation = RedisExchangeOperationFor<>`
+- `using RedisBufferExchangeOperation = RedisBufferExchangeOperationFor<>`
+- `using RedisConnectOperation = RedisConnectOperationFor<>`
 - `using RedisResult = std::expected<std::vector<RedisValue>, RedisError>`
+- `using RedisBufferResult = std::expected<size_t, RedisError>`
 - `using RedisVoidResult = std::expected<void, RedisError>`
 - `struct RedisConnectOptions`
 
@@ -215,7 +217,7 @@
 - 构造：`RedisBorrowedCommand(const std::string& encoded, size_t expected_replies = 1)`
 - 访问器：`encoded()`、`expected_replies()`
 - 编译期约束：`std::string&&` 与 `std::string_view` 构造被显式禁用
-- 生命周期约束：`RedisBorrowedCommand` 只借用底层 `std::string`；源字符串必须覆盖整个 `co_await client.command_borrowed(...)`。`batch_borrowed(const std::string&, ...)` 也遵循同样的借用规则
+- 生命周期约束：`RedisBorrowedCommand` 只借用底层 `std::string`；源字符串必须覆盖整个 `co_await client.command(...)`。`batch(const std::string&, ...)` 也遵循同样的借用规则
 - 角色定位：plain TCP 路径的内部 borrowed fast path 包装，不是替代常规 `RedisCommandBuilder` owning API 的通用表面
 
 ### `RedisClientBuilder`
@@ -239,11 +241,16 @@
 |---|---|---|
 | `connect(url)` | `std::expected<void, RedisError>` | 支持 `redis://user:password@host:port/db_index` |
 | `connect(ip, port, options)` | `std::expected<void, RedisError>` | async 主连接入口 |
-| `command(RedisEncodedCommand)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 单命令发送 |
-| `command_borrowed(const RedisBorrowedCommand&)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | plain 内部零拷贝快路径；调用方持有的编码字节必须覆盖整个 `co_await` |
+| `command(RedisEncodedCommand)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 单命令发送（接管编码缓冲区所有权） |
+| `command(RedisEncodedCommand, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 单命令发送并写入调用方复用的 `out` 缓冲区 |
+| `command(const RedisBorrowedCommand&)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 零拷贝借用快路径；调用方持有的编码字节必须覆盖整个 `co_await` |
+| `command(const RedisBorrowedCommand&, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 零拷贝借用发送 + 复用 `out` 输出缓冲（稳态零堆分配） |
 | `receive(expected_replies = 1)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | Pub/Sub 或手动收包 |
+| `receive(expected_replies, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 手动收包并写入调用方复用的 `out` 缓冲区 |
 | `batch(std::span<const RedisCommandView>)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 批量发送 |
-| `batch_borrowed(const std::string&, size_t expected_replies)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | plain 内部预编码 pipeline 快路径；`std::string&&` / `std::string_view` 重载已删除 |
+| `batch(std::span<const RedisCommandView>, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 批量发送并写入调用方复用的 `out` 缓冲区 |
+| `batch(const std::string&, size_t expected_replies)` | `std::expected<std::optional<std::vector<RedisValue>>, RedisError>` | 预编码 pipeline 借用快路径；`std::string&&` / `std::string_view` 重载已禁用 |
+| `batch(const std::string&, size_t expected_replies, std::vector<RedisValue>& out)` | `std::expected<size_t, RedisError>` | 预编码 pipeline 借用发送 + 复用 `out` 输出缓冲（稳态零堆分配） |
 | `close()` | `galay::kernel::CloseAwaitable` | 关闭连接 |
 | `is_closed()` | `bool` | 查询连接状态 |
 
@@ -272,14 +279,12 @@
 - 需要注意：`SELECT` 阶段收到 Redis 错误回复时，当前实现映射到 `INVALID_ERROR`；这是源码现状，文档按源码为准
 - 若在 `Invalid` 状态下恢复结果，当前实现返回 `INTERNAL_ERROR`
 
-#### `RedisExchangeOperation`
+#### `RedisExchangeOperation` / `RedisBufferExchangeOperation`
 
-- 来源：`RedisClient::command(...)`、`RedisClient::command_borrowed(...)`、`RedisClient::receive(...)`、`RedisClient::batch(...)`、`RedisClient::batch_borrowed(...)`
-- 公开别名：`galay::kernel::StateMachineAwaitable<detail::RedisExchangeMachine>`
-- 构建方式：`AwaitableBuilder<detail::RedisExchangeResult>::from_state_machine(...).build()`
-- `await_resume()` 返回 `std::expected<std::optional<std::vector<RedisValue>>, RedisError>`
-- 当前成功完成路径会返回已就绪的 reply `vector<RedisValue>`；当 `expected_replies == 0` 时返回空 `vector`
-- `command_borrowed(...)` / `batch_borrowed(...)` 与 owning 路径共用同一状态机，只是发送阶段直接借用调用方持有的 RESP 编码字节
+- 来源：`RedisClient::command(...)`、`RedisClient::receive(...)`、`RedisClient::batch(...)` 各重载
+- `RedisExchangeOperation` `await_resume()` 返回 `std::expected<std::optional<std::vector<RedisValue>>, RedisError>`；带 `std::vector<RedisValue>& out` 尾参的重载返回 `RedisBufferExchangeOperation`，`await_resume()` 返回 `std::expected<size_t, RedisError>`（写入 `out` 的回复条数，启动时 `out.clear()` 保留 `capacity`）
+- 当前成功完成路径会返回已就绪的 reply `vector<RedisValue>`（或填充 `out`）；当 `expected_replies == 0` 时返回空 `vector`（或 `0`）
+- `command(const RedisBorrowedCommand&, ...)` / `batch(const std::string&, size_t, ...)` 与 owning 路径共用同一状态机，只是发送阶段直接借用调用方持有的 RESP 编码字节
 - borrowed 路径不会接管底层字节所有权，因此传入的 `std::string` 必须在整个 `co_await` 完成前保持存活
 - I/O 超时与底层 I/O 错误会先经过 `IOError`，再按 `map_io_error_to_redis_error(...)` 转换成 Redis 侧错误类型
 - 连接关闭、RESP 解析失败、缓冲区窗口不足会分别落到 `CONNECTION_CLOSED`、`PARSE_ERROR`、`BUFFER_OVERFLOW_ERROR`
@@ -289,7 +294,7 @@
 
 - 公开头文件里已经不再暴露 `RedisClientAwaitable`、`RedisPipelineAwaitable`、`RedisConnectAwaitable`
 - 旧的 `ProtocolSendAwaitable` / `ProtocolRecvAwaitable` 嵌套类型也不再是公共 surface
-- 当前公开 awaitable 表面统一收敛为 `RedisConnectOperation` / `RedisExchangeOperation`
+- 当前公开 awaitable 表面统一收敛为 `RedisConnectOperation` / `RedisExchangeOperation` / `RedisBufferExchangeOperation`
 - `detail::RedisConnectMachine`、`detail::RedisExchangeMachine` 仍出现在头文件里，是因为 `StateMachineAwaitable` 别名需要这些 machine 类型；它们应按实现细节理解
 
 ## `RedisConnectionPool`
@@ -463,6 +468,7 @@ TLS 单连接路径当前返回的 operation 类型是：
 
 - `detail::RedissConnectOperation`
 - `detail::RedissExchangeOperation`
+- `detail::RedissBufferExchangeOperation`
 
 其中：
 

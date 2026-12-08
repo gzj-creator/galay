@@ -7,12 +7,15 @@
  * @details 仅由 async/client.cc 在辅助解析函数定义之后包含。
  */
 
-    template<RingBufferBackendStrategy Strategy>
-    detail::RedisExchangeSharedState<Strategy>::RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                                                         std::string encoded_command_in,
-                                                                         size_t expected_replies_in,
-                                                                         bool recv_only_in)
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeSharedState<Strategy, ResultT>::RedisExchangeSharedState(
+        RedisClient<Strategy>& client,
+        std::string encoded_command_in,
+        size_t expected_replies_in,
+        bool recv_only_in,
+        std::vector<RedisValue>* external_values_in)
         : encoded_cmd(std::move(encoded_command_in))
+        , external_values(external_values_in)
         , client(&client)
         , expected_replies(expected_replies_in)
         , recv_only(recv_only_in)
@@ -29,19 +32,33 @@
             sets_watch = info.sets_watch;
             clears_watch = info.clears_watch;
         }
-        values.reserve(std::min<size_t>(expected_replies, 64));
+        if (external_values != nullptr) {
+            external_values->clear();
+            if (external_values->capacity() < expected_replies) {
+                external_values->reserve(expected_replies);
+            }
+        } else {
+            values.reserve(std::min<size_t>(expected_replies, 256));
+        }
         if (expected_replies == 0 && (recv_only || encoded_cmd.empty())) {
-            result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-            phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+            if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                result = size_t{0};
+            } else {
+                result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+            }
+            phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Done;
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    detail::RedisExchangeSharedState<Strategy>::RedisExchangeSharedState(RedisClient<Strategy>& client,
-                                                                         std::string_view encoded_command_in,
-                                                                         size_t expected_replies_in,
-                                                                         bool recv_only_in)
-        : encoded_view(recv_only_in ? std::string_view{} : encoded_command_in)
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeSharedState<Strategy, ResultT>::RedisExchangeSharedState(
+        RedisClient<Strategy>& client,
+        std::string_view encoded_command_in,
+        size_t expected_replies_in,
+        bool recv_only_in,
+        std::vector<RedisValue>* external_values_in)
+        : external_values(external_values_in)
+        , encoded_view(recv_only_in ? std::string_view{} : encoded_command_in)
         , client(&client)
         , expected_replies(expected_replies_in)
         , recv_only(recv_only_in)
@@ -56,23 +73,43 @@
             sets_watch = info.sets_watch;
             clears_watch = info.clears_watch;
         }
-        values.reserve(std::min<size_t>(expected_replies, 64));
+        if (external_values != nullptr) {
+            external_values->clear();
+            if (external_values->capacity() < expected_replies) {
+                external_values->reserve(expected_replies);
+            }
+        } else {
+            values.reserve(std::min<size_t>(expected_replies, 256));
+        }
         if (expected_replies == 0 && (recv_only || encoded_view.empty())) {
-            result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-            phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+            if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                result = size_t{0};
+            } else {
+                result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+            }
+            phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Done;
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    detail::RedisExchangeSharedState<Strategy>::RedisExchangeSharedState(
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeSharedState<Strategy, ResultT>::RedisExchangeSharedState(
         RedisClient<Strategy>& client,
-        std::span<const RedisCommandView> commands)
-        : client(&client)
+        std::span<const RedisCommandView> commands,
+        std::vector<RedisValue>* external_values_in)
+        : external_values(external_values_in)
+        , client(&client)
         , expected_replies(commands.size())
     {
+        if (external_values != nullptr) {
+            external_values->clear();
+        }
         if (expected_replies == 0) {
-            result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-            phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+            if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+                result = size_t{0};
+            } else {
+                result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+            }
+            phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Done;
             return;
         }
 
@@ -101,18 +138,24 @@
         clears_transaction = info.clears_transaction;
         sets_watch = info.sets_watch;
         clears_watch = info.clears_watch;
-        values.reserve(std::min<size_t>(expected_replies, 64));
+        if (external_values != nullptr) {
+            if (external_values->capacity() < expected_replies) {
+                external_values->reserve(expected_replies);
+            }
+        } else {
+            values.reserve(std::min<size_t>(expected_replies, 256));
+        }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    detail::RedisExchangeMachine<Strategy>::RedisExchangeMachine(
-        RedisExchangeSharedState<Strategy> state)
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeMachine<Strategy, ResultT>::RedisExchangeMachine(
+        RedisExchangeSharedState<Strategy, ResultT> state)
         : m_state(std::move(state))
     {
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::apply_command_state_on_send() noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::apply_command_state_on_send() noexcept
     {
         if (m_state.client == nullptr) {
             return;
@@ -126,8 +169,8 @@
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::apply_command_state_on_complete() noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::apply_command_state_on_complete() noexcept
     {
         if (m_state.client == nullptr) {
             return;
@@ -141,18 +184,41 @@
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::set_error(RedisError error) noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::complete_empty() noexcept
+    {
+        if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+            m_state.result = size_t{0};
+        } else {
+            m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
+        }
+        m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Done;
+    }
+
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::complete_values() noexcept
+    {
+        if constexpr (std::is_same_v<ResultT, RedisBufferExchangeResult>) {
+            m_state.result = m_state.target_values().size();
+        } else {
+            auto values = std::move(m_state.values);
+            m_state.result = std::optional<std::vector<RedisValue>>(std::move(values));
+        }
+        m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Done;
+    }
+
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::set_error(RedisError error) noexcept
     {
         if (m_state.client != nullptr && detail::invalidates_redis_connection(error)) {
             m_state.client->set_closed(true);
         }
         m_state.result = std::unexpected(std::move(error));
-        m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Invalid;
+        m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Invalid;
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::set_send_error(const IOError& io_error) noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::set_send_error(const IOError& io_error) noexcept
     {
         if (m_state.client != nullptr && detail::invalidates_redis_connection(io_error)) {
             m_state.client->set_closed(true);
@@ -162,8 +228,8 @@
             RedisErrorType::kSend));
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::set_recv_error(const IOError& io_error) noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::set_recv_error(const IOError& io_error) noexcept
     {
         if (m_state.client != nullptr && detail::invalidates_redis_connection(io_error)) {
             m_state.client->set_closed(true);
@@ -173,8 +239,8 @@
             RedisErrorType::kRecv));
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    bool detail::RedisExchangeMachine<Strategy>::prepare_read_window()
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    bool detail::RedisExchangeMachine<Strategy, ResultT>::prepare_read_window()
     {
         m_state.read_iov_count = m_state.client->ring_buffer().get_write_iovecs(
             m_state.read_iovecs.data(),
@@ -188,15 +254,15 @@
         return true;
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    std::expected<bool, RedisError> detail::RedisExchangeMachine<Strategy>::try_parse_replies()
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    std::expected<bool, RedisError> detail::RedisExchangeMachine<Strategy, ResultT>::try_parse_replies()
     {
         bool parse_error = false;
         const bool done = detail::parse_replies_from_ring_buffer(
             m_state.client->ring_buffer(),
             m_state.client->parser(),
             m_state.expected_replies,
-            m_state.values,
+            m_state.target_values(),
             parse_error,
             m_state.recv_only,
             m_state.expect_pubsub_reply,
@@ -210,9 +276,9 @@
         return done;
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    galay::kernel::MachineAction<typename detail::RedisExchangeMachine<Strategy>::result_type>
-    detail::RedisExchangeMachine<Strategy>::advance()
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    galay::kernel::MachineAction<typename detail::RedisExchangeMachine<Strategy, ResultT>::result_type>
+    detail::RedisExchangeMachine<Strategy, ResultT>::advance()
     {
         if (m_state.result.has_value()) {
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
@@ -220,12 +286,12 @@
 
         const std::string_view encoded_view = m_state.active_encoded_view();
         switch (m_state.phase) {
-        case RedisExchangeSharedState<Strategy>::Phase::Invalid:
+        case RedisExchangeSharedState<Strategy, ResultT>::Phase::Invalid:
             set_error(RedisError(
                 RedisErrorType::kInternal,
                 "Redis exchange machine in invalid state"));
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
-        case RedisExchangeSharedState<Strategy>::Phase::Start:
+        case RedisExchangeSharedState<Strategy, ResultT>::Phase::Start:
             if (m_state.client == nullptr || !m_state.client->is_connected()) {
                 set_error(RedisError(
                     RedisErrorType::kConnectionClosed,
@@ -233,32 +299,30 @@
                 return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
             }
             if (m_state.expected_replies == 0 && (m_state.recv_only || encoded_view.empty())) {
-                m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+                complete_empty();
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             if (!m_state.recv_only && !encoded_view.empty()) {
                 apply_command_state_on_send();
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Send;
+                m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Send;
             } else {
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+                m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
             }
             return galay::kernel::MachineAction<result_type>::continue_();
-        case RedisExchangeSharedState<Strategy>::Phase::Send:
+        case RedisExchangeSharedState<Strategy, ResultT>::Phase::Send:
             if (m_state.sent >= encoded_view.size()) {
                 if (m_state.expected_replies == 0) {
                     apply_command_state_on_complete();
-                    m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                    m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+                    complete_empty();
                     return galay::kernel::MachineAction<result_type>::continue_();
                 }
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+                m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             return galay::kernel::MachineAction<result_type>::wait_write(
                 encoded_view.data() + m_state.sent,
                 encoded_view.size() - m_state.sent);
-        case RedisExchangeSharedState<Strategy>::Phase::Parse: {
+        case RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse: {
             auto parsed = try_parse_replies();
             if (!parsed.has_value()) {
                 set_error(std::move(parsed.error()));
@@ -266,9 +330,7 @@
             }
             if (parsed.value()) {
                 apply_command_state_on_complete();
-                auto values = std::move(m_state.values);
-                m_state.result = std::optional<std::vector<RedisValue>>(std::move(values));
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+                complete_values();
                 return galay::kernel::MachineAction<result_type>::continue_();
             }
             if (!prepare_read_window()) {
@@ -278,7 +340,7 @@
                 m_state.read_iovecs.data(),
                 m_state.read_iov_count);
         }
-        case RedisExchangeSharedState<Strategy>::Phase::Done:
+        case RedisExchangeSharedState<Strategy, ResultT>::Phase::Done:
             return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
         }
 
@@ -288,8 +350,8 @@
         return galay::kernel::MachineAction<result_type>::complete(std::move(*m_state.result));
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::on_read(std::expected<size_t, IOError> result)
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::on_read(std::expected<size_t, IOError> result)
     {
         if (m_state.result.has_value()) {
             return;
@@ -306,11 +368,11 @@
         }
 
         m_state.client->ring_buffer().produce(result.value());
-        m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+        m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeMachine<Strategy>::on_write(std::expected<size_t, IOError> result)
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeMachine<Strategy, ResultT>::on_write(std::expected<size_t, IOError> result)
     {
         if (m_state.result.has_value()) {
             return;
@@ -330,10 +392,9 @@
         if (m_state.sent >= m_state.active_encoded_view().size()) {
             if (m_state.expected_replies == 0) {
                 apply_command_state_on_complete();
-                m_state.result = std::optional<std::vector<RedisValue>>(std::vector<RedisValue>{});
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Done;
+                complete_empty();
             } else {
-                m_state.phase = RedisExchangeSharedState<Strategy>::Phase::Parse;
+                m_state.phase = RedisExchangeSharedState<Strategy, ResultT>::Phase::Parse;
                 m_state.phase_timer_hook.notify_enter_recv();
             }
         }
@@ -642,8 +703,8 @@
 
     // ==================== RedisExchangeOperation ====================
 
-    template<RingBufferBackendStrategy Strategy>
-    detail::RedisExchangeOperation<Strategy>::RedisExchangeOperation(
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeOperation<Strategy, ResultT>::RedisExchangeOperation(
         StateMachineOp op,
         std::chrono::milliseconds send_timeout,
         std::chrono::milliseconds recv_timeout) noexcept
@@ -655,16 +716,16 @@
     {
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeOperation<Strategy>::on_enter_recv_trampoline(void* ctx) noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeOperation<Strategy, ResultT>::on_enter_recv_trampoline(void* ctx) noexcept
     {
         if (ctx != nullptr) {
-            static_cast<RedisExchangeOperation<Strategy>*>(ctx)->on_enter_recv_phase();
+            static_cast<RedisExchangeOperation<Strategy, ResultT>*>(ctx)->on_enter_recv_phase();
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    bool detail::RedisExchangeOperation<Strategy>::arm_phase_timeout_on_owner(
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    bool detail::RedisExchangeOperation<Strategy, ResultT>::arm_phase_timeout_on_owner(
         std::chrono::milliseconds duration)
     {
         const auto effective = duration > std::chrono::milliseconds(0)
@@ -684,8 +745,8 @@
         return true;
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeOperation<Strategy>::on_enter_recv_phase() noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeOperation<Strategy, ResultT>::on_enter_recv_phase() noexcept
     {
         if (!m_use_config_timeout ||
             m_config_scheduler == nullptr ||
@@ -717,8 +778,8 @@
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    bool detail::RedisExchangeOperation<Strategy>::arm_initial_config_timeout(
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    bool detail::RedisExchangeOperation<Strategy, ResultT>::arm_initial_config_timeout(
         galay::kernel::Scheduler* scheduler,
         galay::kernel::TaskState* waiter_state,
         galay::kernel::Waker fallback_waker)
@@ -792,8 +853,8 @@
         return m_config_fallback_timer->arm_waker();
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    void detail::RedisExchangeOperation<Strategy>::cancel_config_timer() noexcept
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    void detail::RedisExchangeOperation<Strategy, ResultT>::cancel_config_timer() noexcept
     {
         m_op.machine().set_phase_timer_hook({});
         if (m_using_config_inline_timer) {
@@ -807,9 +868,9 @@
         }
     }
 
-    template<RingBufferBackendStrategy Strategy>
-    typename detail::RedisExchangeOperation<Strategy>::result_type
-    detail::RedisExchangeOperation<Strategy>::await_resume()
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    typename detail::RedisExchangeOperation<Strategy, ResultT>::result_type
+    detail::RedisExchangeOperation<Strategy, ResultT>::await_resume()
     {
         m_op.machine().set_phase_timer_hook({});
         if (m_using_config_inline_timer) {
