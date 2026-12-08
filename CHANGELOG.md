@@ -11,6 +11,22 @@
 
 ## [Unreleased]
 
+## [v10.1.0] - 2026-12-08
+
+### Added
+
+- `galay-redis`：`RedisClient` 与 `RedissClient` 新增接收可复用输出缓冲 `std::vector<RedisValue>& out` 的 `command(...)` / `batch(...)` 零分配重载（返回 `std::expected<size_t, RedisError>`）；`b1_async_client_throughput` 新增 `--io-threads` 参数以支持单核压测配置。
+
+### Changed
+
+- `galay-kernel`：消除 `mpsc::BoundedChannel` 与 `mpsc::UnboundedChannel` 的跨核缓存行伪共享；有界分片物理槽位按 2 的幂向上对齐以消除非 2 幂分片的 64 位整数除法，支持延迟批量提交 `released` 与分片整块 `drain_to`；无界通道在 Linux 下引入进程级非对称内存屏障（消除稳态发送每条消息 2 次 `seq_cst` 原子写）及按 `Block` 切片搬运的批量 `drain_to`。
+- `galay-redis`：将借用式命令与批量发送接口统一并入 `command(...)` / `batch(...)` 重载集，并优化 `inspect_encoded_commands` 编码头部扫描。
+- 将 CMake、Bazel、mcpp 版本统一升级至 `10.1.0`，同步 `README.md` 消费示例。
+
+### Removed
+
+- `galay-redis`：移除 `command_borrowed` 与 `batch_borrowed` 后缀命名，统一使用 `command` / `batch` 重载。
+
 ## [v10.0.0] - 2026-12-07
 
 ### Changed
