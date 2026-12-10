@@ -17,21 +17,26 @@
 #include "../common/iovec_utils.h"
 #include "../protoc/http_chunk.h"
 #include "../protoc/http_error.h"
+#include "../protoc/http_fast.h"
 #include "../protoc/parse_utils.h"
 #include "../protoc/http_request.h"
 #include "../protoc/http_response.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-utils/buffer/bytes.hpp"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/task.h"
+#include <charconv>
 #include <chrono>
+#include <concepts>
 #include <coroutine>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -913,6 +918,438 @@ struct HttpChunkReadState {
     bool m_is_last = false;                             ///< 是否为最后一个 chunk
 };
 
+template<typename Visitor>
+concept HttpRequestViewVisitor =
+    std::invocable<Visitor&, const HttpRequestView&> &&
+    (std::is_void_v<std::invoke_result_t<Visitor&, const HttpRequestView&>> ||
+     std::convertible_to<std::invoke_result_t<Visitor&, const HttpRequestView&>, bool>);
+
+template<typename Visitor>
+concept HttpChunkViewVisitor =
+    std::invocable<Visitor&, const HttpChunkView&> &&
+    (std::is_void_v<std::invoke_result_t<Visitor&, const HttpChunkView&>> ||
+     std::convertible_to<std::invoke_result_t<Visitor&, const HttpChunkView&>, bool>);
+
+inline bool is_valid_http_chunk_trailer_tchar(unsigned char c) noexcept {
+    if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')) {
+        return true;
+    }
+    switch (c) {
+    case '!': case '#': case '$': case '%': case '&': case '\'':
+    case '*': case '+': case '-': case '.': case '^': case '_':
+    case '`': case '|': case '~':
+        return true;
+    default:
+        return false;
+    }
+}
+
+inline bool is_valid_http_chunk_trailer_line(std::string_view line) noexcept {
+    const size_t colon = line.find(':');
+    if (colon == std::string_view::npos || colon == 0 || colon > 256) {
+        return false;
+    }
+    for (size_t i = 0; i < colon; ++i) {
+        if (!is_valid_http_chunk_trailer_tchar(static_cast<unsigned char>(line[i]))) {
+            return false;
+        }
+    }
+    for (size_t i = colon + 1; i < line.size(); ++i) {
+        const auto ch = static_cast<unsigned char>(line[i]);
+        if (ch == '\0' || ch == '\r' || ch == '\n') {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool try_parse_one_chunk_contiguous(const char* data,
+                                           size_t len,
+                                           size_t max_body_size,
+                                           size_t accumulated_body_bytes,
+                                           HttpChunkView& out_view,
+                                           size_t& out_consumed,
+                                           HttpErrorCode& out_err) noexcept {
+    constexpr size_t kMaxChunkLineLen = 1024;
+    constexpr size_t kMaxTrailerLines = 64;
+
+    out_consumed = 0;
+    out_err = kIncomplete;
+    if (len == 0) {
+        return false;
+    }
+
+    size_t line_end = std::string_view::npos;
+    for (size_t i = 0; i < len; ++i) {
+        if (data[i] == '\r') {
+            if (i + 1 >= len) {
+                return false;
+            }
+            if (data[i + 1] != '\n') {
+                out_err = kInvalidChunkFormat;
+                return false;
+            }
+            line_end = i;
+            break;
+        }
+        if (data[i] == '\n') {
+            out_err = kInvalidChunkFormat;
+            return false;
+        }
+        if (i >= kMaxChunkLineLen) {
+            out_err = kInvalidChunkLength;
+            return false;
+        }
+    }
+    if (line_end == std::string_view::npos) {
+        return false;
+    }
+
+    std::string_view size_line(data, line_end);
+    const size_t semi = size_line.find(';');
+    if (semi != std::string_view::npos) {
+        size_line = size_line.substr(0, semi);
+    }
+    while (!size_line.empty() && (size_line.back() == ' ' || size_line.back() == '\t')) {
+        size_line.remove_suffix(1);
+    }
+    if (size_line.empty()) {
+        out_err = kChunkSizeConvertError;
+        return false;
+    }
+
+    size_t chunk_size = 0;
+    const auto [ptr, ec] = std::from_chars(
+        size_line.data(), size_line.data() + size_line.size(), chunk_size, 16);
+    if (ec == std::errc::result_out_of_range) {
+        out_err = kInvalidChunkLength;
+        return false;
+    }
+    if (ec != std::errc{} || ptr != size_line.data() + size_line.size()) {
+        out_err = kChunkSizeConvertError;
+        return false;
+    }
+
+    size_t pos = line_end + 2;
+    if (chunk_size == 0) {
+        size_t trailer_lines = 0;
+        while (true) {
+            size_t tr_end = std::string_view::npos;
+            for (size_t i = pos; i < len; ++i) {
+                if (data[i] == '\r') {
+                    if (i + 1 >= len) {
+                        return false;
+                    }
+                    if (data[i + 1] != '\n') {
+                        out_err = kInvalidChunkFormat;
+                        return false;
+                    }
+                    tr_end = i;
+                    break;
+                }
+                if (data[i] == '\n') {
+                    out_err = kInvalidChunkFormat;
+                    return false;
+                }
+                if (i - pos >= kMaxChunkLineLen) {
+                    out_err = kInvalidChunkLength;
+                    return false;
+                }
+            }
+            if (tr_end == std::string_view::npos) {
+                return false;
+            }
+            const std::string_view tr_line(data + pos, tr_end - pos);
+            pos = tr_end + 2;
+            if (tr_line.empty()) {
+                out_view = HttpChunkView{{}, true};
+                out_consumed = pos;
+                out_err = kNoError;
+                return true;
+            }
+            if (++trailer_lines > kMaxTrailerLines || !is_valid_http_chunk_trailer_line(tr_line)) {
+                out_err = kInvalidChunkFormat;
+                return false;
+            }
+        }
+    }
+
+    if (max_body_size != 0 &&
+        (accumulated_body_bytes > max_body_size ||
+         chunk_size > max_body_size - accumulated_body_bytes)) {
+        out_err = kRequestEntityTooLarge;
+        return false;
+    }
+    if (chunk_size > len - pos || (len - pos - chunk_size) < 2) {
+        out_err = kIncomplete;
+        return false;
+    }
+    if (data[pos + chunk_size] != '\r' || data[pos + chunk_size + 1] != '\n') {
+        out_err = kInvalidChunkFormat;
+        return false;
+    }
+
+    out_view = HttpChunkView{std::string_view(data + pos, chunk_size), false};
+    out_consumed = pos + chunk_size + 2;
+    out_err = kNoError;
+    return true;
+}
+
+struct HttpBatchRingReadBase {
+    using RingBufferType = RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
+
+    HttpBatchRingReadBase(RingBufferType& ring_buffer, const HttpReaderSetting& setting) noexcept
+        : m_ring_buffer(&ring_buffer)
+        , m_setting(&setting) {}
+
+    void drain_ring_to_accum() {
+        std::array<struct iovec, 2> iov{};
+        const size_t n = m_ring_buffer->get_read_iovecs(iov.data(), iov.size());
+        if (n == 0) {
+            return;
+        }
+        size_t total = 0;
+        for (size_t i = 0; i < n; ++i) {
+            total += iov[i].iov_len;
+        }
+        m_accum_scratch.reserve(m_accum_scratch.size() + total);
+        for (size_t i = 0; i < n; ++i) {
+            if (iov[i].iov_len > 0) {
+                m_accum_scratch.append(static_cast<const char*>(iov[i].iov_base), iov[i].iov_len);
+            }
+        }
+        m_ring_buffer->consume(total);
+    }
+
+    template <typename StepFn>
+    bool scan_batch_frames(StepFn&& step_fn, size_t& out_delivered) {
+        if (!m_accum_scratch.empty()) {
+            drain_ring_to_accum();
+            galay::utils::RingScanOutcome<HttpError> outcome{};
+            const size_t cursor = galay::utils::detail::scan_contiguous_slice<HttpError>(
+                m_accum_scratch.data(),
+                m_accum_scratch.size(),
+                true,
+                step_fn,
+                outcome);
+            if (outcome.error.has_value()) {
+                m_http_error = std::move(*outcome.error);
+                return true;
+            }
+            if (outcome.delivered > 0) {
+                const size_t leftover = m_accum_scratch.size() - cursor;
+                if (leftover == 0) {
+                    m_accum_scratch.clear();
+                } else if (leftover <= m_ring_buffer->writable()) {
+                    (void)m_ring_buffer->try_write_batch(
+                        m_accum_scratch.data() + cursor, leftover);
+                    m_accum_scratch.clear();
+                } else {
+                    m_accum_scratch.erase(0, cursor);
+                }
+                out_delivered = outcome.delivered;
+                return true;
+            }
+            return false;
+        }
+
+        auto scan = galay::utils::scan_ring_buffer_frames<HttpError>(
+            *m_ring_buffer, m_linear_scratch, step_fn);
+        if (scan.error.has_value()) {
+            m_http_error = std::move(*scan.error);
+            return true;
+        }
+        if (scan.delivered > 0) {
+            out_delivered = scan.delivered;
+            return true;
+        }
+
+        if (m_ring_buffer->writable() == 0) {
+            drain_ring_to_accum();
+        }
+        return false;
+    }
+
+    bool prepare_recv_window() {
+        m_write_iovecs = borrow_write_iovecs(*m_ring_buffer);
+        if (m_write_iovecs.empty()) {
+            m_http_error = HttpError(kRecvError, "RingBuffer is full");
+            return false;
+        }
+        return true;
+    }
+
+    bool prepare_recv_window(char*& buffer, size_t& length) {
+        if (!prepare_recv_window()) {
+            buffer = nullptr;
+            length = 0;
+            return false;
+        }
+        if (!IoVecWindow::bind_first_non_empty(m_write_iovecs, buffer, length)) {
+            m_http_error = HttpError(kRecvError, "RingBuffer is full");
+            return false;
+        }
+        return true;
+    }
+
+    const struct iovec* recv_iovecs_data() const { return m_write_iovecs.data(); }
+    size_t recv_iovecs_count() const { return m_write_iovecs.size(); }
+
+    void set_recv_error(const IOError& io_error) {
+        if (IOError::contains(io_error.code(), kTimeout)) {
+            m_http_error = HttpError(kRecvTimeOut, io_error.message());
+            return;
+        }
+        if (IOError::contains(io_error.code(), kDisconnectError)) {
+            m_http_error = HttpError(kConnectionClose);
+            return;
+        }
+        m_http_error = HttpError(kRecvError, io_error.message());
+    }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    void set_ssl_recv_error(const galay::ssl::SslError& error) {
+        m_http_error = HttpError(error);
+    }
+#endif
+
+    void on_peer_closed() { m_http_error = HttpError(kConnectionClose); }
+    void on_bytes_received(size_t recv_bytes) { m_ring_buffer->produce(recv_bytes); }
+
+    RingBufferType* m_ring_buffer;
+    const HttpReaderSetting* m_setting;
+    std::string m_linear_scratch;
+    std::string m_accum_scratch;
+    BorrowedIovecs<2> m_write_iovecs;
+    std::optional<HttpError> m_http_error;
+};
+
+template<typename Visitor>
+struct HttpRequestsReadState : HttpBatchRingReadBase {
+    using ResultType = std::expected<size_t, HttpError>;
+
+    HttpRequestsReadState(
+        RingBufferType& ring_buffer,
+        const HttpReaderSetting& setting,
+        Visitor&& visitor)
+        : HttpBatchRingReadBase(ring_buffer, setting)
+        , m_visitor(std::forward<Visitor>(visitor)) {}
+
+    HttpRequestLimits build_limits() const noexcept {
+        return HttpRequestLimits{
+            .max_header_size = m_setting->get_max_header_size(),
+            .max_body_size = m_setting->get_max_body_size(),
+            .max_header_count = m_setting->get_max_header_count(),
+            .max_header_line_size = m_setting->get_max_header_line_size(),
+            .max_uri_size = m_setting->get_max_uri_size(),
+        };
+    }
+
+    bool parse_from_ring_buffer() {
+        const HttpRequestLimits limits = build_limits();
+        return scan_batch_frames(
+            [this, &limits](const char* data, size_t len, bool is_contiguous_all)
+                -> galay::utils::RingScanStep<HttpError> {
+                m_view.reset();
+                m_uri_scratch.clear();
+                m_chunk_scratch.clear();
+                bool hdr_ok = false;
+                auto [err, consumed] = parse_http1_request_fast(
+                    data,
+                    len,
+                    limits,
+                    m_view,
+                    m_uri_scratch,
+                    m_chunk_scratch,
+                    hdr_ok);
+                if (err == kNoError) {
+                    return galay::utils::RingScanStep<HttpError>::advance(
+                        consumed, galay::utils::invoke_batch_visitor(m_visitor, m_view));
+                }
+                if (err == kIncomplete) {
+                    if (is_contiguous_all && !hdr_ok && limits.max_header_size > 0 &&
+                        len > limits.max_header_size) {
+                        return galay::utils::RingScanStep<HttpError>::fail(
+                            HttpError(kHeaderTooLong));
+                    }
+                    return galay::utils::RingScanStep<HttpError>::need_more();
+                }
+                return galay::utils::RingScanStep<HttpError>::fail(HttpError(err));
+            },
+            m_delivered);
+    }
+
+    ResultType take_result() {
+        if (m_http_error.has_value()) {
+            return std::unexpected(std::move(*m_http_error));
+        }
+        return m_delivered;
+    }
+
+    std::decay_t<Visitor> m_visitor;
+    HttpRequestView m_view;
+    std::string m_uri_scratch;
+    std::string m_chunk_scratch;
+    size_t m_delivered = 0;
+};
+
+template<typename Visitor>
+struct HttpChunksReadState : HttpBatchRingReadBase {
+    using ResultType = std::expected<bool, HttpError>;
+
+    HttpChunksReadState(
+        RingBufferType& ring_buffer,
+        const HttpReaderSetting& setting,
+        Visitor&& visitor)
+        : HttpBatchRingReadBase(ring_buffer, setting)
+        , m_visitor(std::forward<Visitor>(visitor)) {}
+
+    bool parse_from_ring_buffer() {
+        const size_t max_body = m_setting->get_max_body_size();
+        size_t delivered = 0;
+        return scan_batch_frames(
+            [this, max_body](const char* data, size_t len)
+                -> galay::utils::RingScanStep<HttpError> {
+                HttpChunkView view{};
+                size_t consumed = 0;
+                HttpErrorCode err = kIncomplete;
+                if (try_parse_one_chunk_contiguous(
+                        data,
+                        len,
+                        max_body,
+                        m_accumulated_body_bytes,
+                        view,
+                        consumed,
+                        err)) {
+                    m_accumulated_body_bytes += view.data.size();
+                    const bool keep_going =
+                        galay::utils::invoke_batch_visitor(m_visitor, view);
+                    if (view.is_last) {
+                        m_is_last = true;
+                        return galay::utils::RingScanStep<HttpError>::advance(consumed, false);
+                    }
+                    return galay::utils::RingScanStep<HttpError>::advance(consumed, keep_going);
+                }
+                if (err == kIncomplete) {
+                    return galay::utils::RingScanStep<HttpError>::need_more();
+                }
+                return galay::utils::RingScanStep<HttpError>::fail(HttpError(err));
+            },
+            delivered);
+    }
+
+    ResultType take_result() {
+        if (m_http_error.has_value()) {
+            return std::unexpected(std::move(*m_http_error));
+        }
+        return m_is_last;
+    }
+
+    std::decay_t<Visitor> m_visitor;
+    size_t m_accumulated_body_bytes = 0;
+    bool m_is_last = false;
+};
+
 /**
  * @brief 构建异步读取操作
  * @tparam SocketType Socket 类型
@@ -1067,6 +1504,20 @@ public:
     }
 
     /**
+     * @brief 批量零拷贝接收当前缓冲内所有完整 HTTP/1.1 请求（适用于 Pipeline 高吞吐场景）
+     * @param visitor 同步回调 void(const HttpRequestView&) 或 bool(const HttpRequestView&)
+     * @return co_await 结果为 std::expected<size_t, HttpError>，表示本次交付的完整请求数
+     */
+    template<typename Visitor>
+        requires detail::HttpRequestViewVisitor<std::decay_t<Visitor>>
+    ReadOperation<detail::HttpRequestsReadState<std::decay_t<Visitor>>> get_requests(Visitor&& visitor) {
+        using State = detail::HttpRequestsReadState<std::decay_t<Visitor>>;
+        return ReadOperation<State>(
+            *this,
+            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor)));
+    }
+
+    /**
      * @brief 异步读取一个完整的 HTTP 响应
      * @param response 待填充的 HTTP 响应对象
      * @return 可 co_await 的异步操作；co_await 结果为
@@ -1116,6 +1567,20 @@ public:
         return ReadOperation<detail::HttpChunkReadState>(
             *this,
             detail::HttpChunkReadState(*m_ring_buffer, m_setting, chunk_data, &parser, true));
+    }
+
+    /**
+     * @brief 批量零拷贝接收当前缓冲内所有完整 HTTP chunk
+     * @param visitor 同步回调 void(const HttpChunkView&) 或 bool(const HttpChunkView&)
+     * @return co_await 结果为 std::expected<bool, HttpError>，true 表示已读到终止 0 chunk
+     */
+    template<typename Visitor>
+        requires detail::HttpChunkViewVisitor<std::decay_t<Visitor>>
+    ReadOperation<detail::HttpChunksReadState<std::decay_t<Visitor>>> get_chunks(Visitor&& visitor) {
+        using State = detail::HttpChunksReadState<std::decay_t<Visitor>>;
+        return ReadOperation<State>(
+            *this,
+            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor)));
     }
 
 private:

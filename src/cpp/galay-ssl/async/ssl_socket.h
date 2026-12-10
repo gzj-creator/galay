@@ -23,6 +23,9 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include <expected>
 #include <memory>
+#include <span>
+#include <string_view>
+#include <sys/uio.h>
 #include <vector>
 
 namespace galay::ssl
@@ -232,6 +235,25 @@ public:
     SslRecvAwaitable recv(char* buffer, size_t length);
 
     /**
+     * @brief 异步接收数据到连续缓冲区视图
+     */
+    SslRecvAwaitable recv(std::span<char> buffer) {
+        return recv(buffer.data(), buffer.size());
+    }
+
+    /**
+     * @brief 异步定长完整接收数据（零额外子协程分配）
+     */
+    SslExactRecvAwaitable read_exact(char* buffer, size_t length);
+
+    /**
+     * @brief 异步完整填满指定缓冲区视图
+     */
+    SslExactRecvAwaitable read_exact(std::span<char> buffer) {
+        return read_exact(buffer.data(), buffer.size());
+    }
+
+    /**
      * @brief 异步发送数据
      *
      * @param buffer 发送数据指针
@@ -241,6 +263,37 @@ public:
      * @note 必须在握手完成后调用
      */
     SslSendAwaitable send(const char* buffer, size_t length);
+
+    /**
+     * @brief 异步发送单段只读字节视图
+     */
+    SslSendAwaitable send(std::string_view data) {
+        return send(data.data(), data.size());
+    }
+
+    /**
+     * @brief 异步完整写出指定长度数据（与 AsyncTcpSocket::write_all 对齐）
+     */
+    SslSendAwaitable write_all(const char* buffer, size_t length) {
+        return send(buffer, length);
+    }
+
+    /**
+     * @brief 异步完整写出单段只读字节视图
+     */
+    SslSendAwaitable write_all(std::string_view data) {
+        return send(data.data(), data.size());
+    }
+
+    /**
+     * @brief 异步批量完整写出多段只读字节视图（零堆分配 + 小段自动合并进单条 TLS Record）
+     */
+    SslBatchViewsSendAwaitable write_all(std::span<const std::string_view> chunks);
+
+    /**
+     * @brief 异步批量完整写出多段 `iovec` 视图（零堆分配 + 小段自动合并进单条 TLS Record）
+     */
+    SslWritevAllAwaitable writev_all(std::span<const struct iovec> iovecs);
 
     /**
      * @brief 异步关闭 SSL 连接
@@ -341,6 +394,7 @@ private:
 
 static_assert(galay::async::AsyncByteStream<SslSocket>);
 static_assert(galay::async::HandleBackedAsyncByteStream<SslSocket>);
+static_assert(galay::async::AsyncBatchByteStream<SslSocket>);
 
 } // namespace galay::ssl
 

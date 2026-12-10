@@ -57,9 +57,152 @@
 #include <cstddef>
 #include <expected>
 #include <memory>
+#include <optional>
+#include <span>
+#include <string_view>
 
 namespace galay::async
 {
+
+/**
+ * @brief UDP 批量发送数据报描述符（保持报文边界）
+ */
+struct UdpSendPacket {
+    std::string_view payload;  ///< 待发送单条报文负载视图
+    galay::kernel::Host to{};  ///< 目标对端地址
+};
+
+/**
+ * @brief UDP 批量接收数据报描述符（保持报文边界）
+ */
+struct UdpRecvPacket {
+    std::span<char> buffer;      ///< 单条报文接收缓冲区视图
+    size_t bytes = 0;            ///< 实际接收字节数（完成后回填；0 表示合法空数据报）
+    galay::kernel::Host from{};  ///< 来源对端地址（完成后回填）
+};
+
+namespace detail {
+
+class UdpSendBatchInner : public galay::kernel::SendToAwaitable {
+public:
+    UdpSendBatchInner(galay::kernel::IOController* controller,
+                      std::span<const UdpSendPacket> packets) noexcept;
+
+    UdpSendBatchInner(const UdpSendBatchInner&) = delete;
+    UdpSendBatchInner& operator=(const UdpSendBatchInner&) = delete;
+    UdpSendBatchInner(UdpSendBatchInner&&) noexcept = default;
+    UdpSendBatchInner& operator=(UdpSendBatchInner&&) noexcept = default;
+
+    bool await_ready();
+
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle) {
+        if (!prepare_before_suspend(
+                handle.promise().task_ref_view().belong_scheduler())) {
+            return false;
+        }
+        return galay::kernel::SendToAwaitable::await_suspend(handle);
+    }
+
+    std::expected<size_t, galay::kernel::IOError> await_resume();
+
+    void mark_timeout() noexcept {
+        m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kTimeout, 0));
+    }
+
+#ifdef USE_IOURING
+    bool handle_complete(struct io_uring_cqe* cqe, GHandle handle) override;
+#else
+    bool handle_complete(GHandle handle) override;
+#endif
+
+private:
+    bool prepare_before_suspend(galay::kernel::Scheduler* scheduler) noexcept;
+    bool drain_nonblocking(int fd) noexcept;
+    void bind_current_packet() noexcept;
+
+    std::span<const UdpSendPacket> m_packets{};
+    size_t m_index = 0;
+    bool m_param_invalid = false;
+};
+
+} // namespace detail
+
+/**
+ * @brief UDP 批量接收可等待对象（单次唤醒排空多条数据报，支持 `.timeout(...)`）
+ */
+class UdpRecvBatchAwaitable
+    : public galay::kernel::ForwardingAwaitable<UdpRecvBatchAwaitable>
+    , public galay::kernel::TimeoutSupport<UdpRecvBatchAwaitable> {
+    using Base = galay::kernel::ForwardingAwaitable<UdpRecvBatchAwaitable>;
+public:
+    friend class galay::kernel::ForwardingAwaitable<UdpRecvBatchAwaitable>;
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+    UdpRecvBatchAwaitable(galay::kernel::IOController* controller,
+                          std::span<UdpRecvPacket> packets) noexcept;
+
+    UdpRecvBatchAwaitable(const UdpRecvBatchAwaitable&) = delete;
+    UdpRecvBatchAwaitable& operator=(const UdpRecvBatchAwaitable&) = delete;
+    UdpRecvBatchAwaitable(UdpRecvBatchAwaitable&&) noexcept = default;
+    UdpRecvBatchAwaitable& operator=(UdpRecvBatchAwaitable&&) noexcept = default;
+
+    bool await_ready();
+
+    template <typename Promise>
+    bool await_suspend(std::coroutine_handle<Promise> handle) {
+        if (m_packets.empty()) {
+            return suspend_empty(
+                handle.promise().task_ref_view().belong_scheduler());
+        }
+        return m_inner.await_suspend(handle);
+    }
+
+    std::expected<size_t, galay::kernel::IOError> await_resume();
+
+    void mark_timeout() noexcept {
+        m_immediate_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kTimeout, 0));
+        m_inner.m_result = std::unexpected(
+            galay::kernel::IOError(galay::kernel::kTimeout, 0));
+    }
+
+    using Base::bind_timeout_timer;
+    using Base::bind_inline_timeout_timer;
+    using Base::cancel_bound_timeout_timer;
+
+private:
+    bool suspend_empty(galay::kernel::Scheduler* scheduler) noexcept;
+
+    galay::kernel::RecvFromAwaitable m_inner;
+    std::span<UdpRecvPacket> m_packets{};
+    std::optional<std::expected<size_t, galay::kernel::IOError>> m_immediate_result{};
+};
+
+/**
+ * @brief UDP 批量发送可等待对象（Linux `sendmmsg` 批量直发 + `EAGAIN` 自动续发，支持 `.timeout(...)`）
+ */
+class UdpSendBatchAwaitable
+    : public galay::kernel::ForwardingAwaitable<UdpSendBatchAwaitable, detail::UdpSendBatchInner>
+    , public galay::kernel::TimeoutSupport<UdpSendBatchAwaitable> {
+    using Base = galay::kernel::ForwardingAwaitable<UdpSendBatchAwaitable, detail::UdpSendBatchInner>;
+public:
+    static constexpr bool kSupportsPostSuspendTimeoutBind = true;
+
+    UdpSendBatchAwaitable(galay::kernel::IOController* controller,
+                          std::span<const UdpSendPacket> packets) noexcept
+        : Base(detail::UdpSendBatchInner(controller, packets)) {}
+
+    UdpSendBatchAwaitable(const UdpSendBatchAwaitable&) = delete;
+    UdpSendBatchAwaitable& operator=(const UdpSendBatchAwaitable&) = delete;
+    UdpSendBatchAwaitable(UdpSendBatchAwaitable&&) noexcept = default;
+    UdpSendBatchAwaitable& operator=(UdpSendBatchAwaitable&&) noexcept = default;
+
+    using Base::bind_timeout_timer;
+    using Base::bind_inline_timeout_timer;
+    using Base::cancel_bound_timeout_timer;
+};
 /**
  * @brief 异步UDP Socket类
  *
@@ -206,6 +349,25 @@ public:
         galay::kernel::Host* from);
 
     /**
+     * @brief 异步接收单条数据报到缓冲区视图
+     * @param buffer 接收缓冲区视图；生命周期须持续到 co_await 完成
+     * @param from 可选对端地址输出参数
+     * @return RecvFromAwaitable 可等待对象
+     */
+    galay::kernel::RecvFromAwaitable recvfrom(
+        std::span<char> buffer,
+        galay::kernel::Host* from = nullptr) {
+        return recvfrom(buffer.data(), buffer.size(), from);
+    }
+
+    /**
+     * @brief 异步批量接收多条数据报（保持每条 UDP 报文边界与对端地址）
+     * @param packets 接收描述符数组视图；成功时返回实际收到的数据报条数（空批返回 0，非空批 >= 1）
+     * @return UdpRecvBatchAwaitable 可等待对象（支持 `.timeout(...)`）
+     */
+    UdpRecvBatchAwaitable recv_batch(std::span<UdpRecvPacket> packets);
+
+    /**
      * @brief 异步发送数据报
      *
      * @param buffer 发送数据指针
@@ -231,6 +393,25 @@ public:
         const char* buffer,
         size_t length,
         const galay::kernel::Host& to);
+
+    /**
+     * @brief 异步发送单条只读字节视图数据报
+     * @param data 待发送报文负载视图；生命周期须持续到 co_await 完成
+     * @param to 目标地址
+     * @return SendToAwaitable 可等待对象
+     */
+    galay::kernel::SendToAwaitable sendto(
+        std::string_view data,
+        const galay::kernel::Host& to) {
+        return sendto(data.data(), data.size(), to);
+    }
+
+    /**
+     * @brief 异步批量发送多条数据报（保持每条 UDP 报文边界，写缓冲满时自动续传直至整批完成）
+     * @param packets 待发送报文描述符数组视图；成功时返回 `packets.size()`
+     * @return UdpSendBatchAwaitable 可等待对象（支持 `.timeout(...)`）
+     */
+    UdpSendBatchAwaitable send_batch(std::span<const UdpSendPacket> packets);
 
     /**
      * @brief 异步关闭socket

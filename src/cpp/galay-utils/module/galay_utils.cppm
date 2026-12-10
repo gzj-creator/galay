@@ -24,6 +24,7 @@ export extern "C++" {
 #include "../buffer/bytes.hpp"
 #include "../buffer/byte_queue_view.hpp"
 #include "../buffer/ring_buffer.hpp"
+#include "../buffer/ring_buffer_scanner.hpp"
 #include "../buffer/type_ring_buffer.hpp"
 #include "../thread/thread.hpp"
 #include "../resilience/circuit_breaker.hpp"

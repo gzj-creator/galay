@@ -12,8 +12,13 @@
 #include "../common/defn.hpp"
 #include "../common/host.hpp"
 #include "../common/log_macro.h"
+#include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace galay::async
@@ -195,6 +200,428 @@ std::expected<void, IOError> AsyncUdpSocket::bind(const Host& host)
 RecvFromAwaitable AsyncUdpSocket::recvfrom(char* buffer, size_t length, Host* from)
 {
     return RecvFromAwaitable(m_controller.get(), buffer, length, from);
+}
+
+namespace {
+
+#ifdef MSG_NOSIGNAL
+constexpr int kUdpSendNoSignalFlag = MSG_NOSIGNAL;
+#else
+constexpr int kUdpSendNoSignalFlag = 0;
+#endif
+
+size_t drain_nonblocking_udp_recv(int fd, std::span<UdpRecvPacket> packets) noexcept
+{
+    if (fd < 0 || packets.empty()) {
+        return 0;
+    }
+
+    size_t received = 0;
+#if defined(__linux__)
+    static constexpr size_t kChunkCap = 64;
+    std::array<struct mmsghdr, kChunkCap> msgs{};
+    std::array<struct iovec, kChunkCap> iovecs{};
+    std::array<sockaddr_storage, kChunkCap> addrs{};
+
+    while (received < packets.size()) {
+        const size_t chunk = std::min(kChunkCap, packets.size() - received);
+        for (size_t i = 0; i < chunk; ++i) {
+            auto& pkt = packets[received + i];
+            iovecs[i].iov_base = pkt.buffer.data();
+            iovecs[i].iov_len = pkt.buffer.size();
+            std::memset(&addrs[i], 0, sizeof(addrs[i]));
+            std::memset(&msgs[i], 0, sizeof(msgs[i]));
+            msgs[i].msg_hdr.msg_name = &addrs[i];
+            msgs[i].msg_hdr.msg_namelen = sizeof(addrs[i]);
+            msgs[i].msg_hdr.msg_iov = &iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        int rc = 0;
+        do {
+            rc = ::recvmmsg(fd,
+                            msgs.data(),
+                            static_cast<unsigned int>(chunk),
+                            MSG_DONTWAIT,
+                            nullptr);
+        } while (rc < 0 && errno == EINTR);
+
+        if (rc <= 0) {
+            break;
+        }
+
+        const size_t batch_got = static_cast<size_t>(rc);
+        for (size_t i = 0; i < batch_got; ++i) {
+            auto& pkt = packets[received + i];
+            pkt.bytes = static_cast<size_t>(msgs[i].msg_len);
+            pkt.from = Host::from_sock_addr(addrs[i]);
+        }
+        received += batch_got;
+        if (batch_got < chunk) {
+            break;
+        }
+    }
+#else
+    while (received < packets.size()) {
+        auto& pkt = packets[received];
+        sockaddr_storage addr{};
+        socklen_t addr_len = sizeof(addr);
+        ssize_t n = 0;
+        do {
+            n = ::recvfrom(fd,
+                           pkt.buffer.data(),
+                           pkt.buffer.size(),
+                           MSG_DONTWAIT,
+                           reinterpret_cast<sockaddr*>(&addr),
+                           &addr_len);
+        } while (n < 0 && errno == EINTR);
+
+        if (n < 0) {
+            break;
+        }
+        pkt.bytes = static_cast<size_t>(n);
+        pkt.from = Host::from_sock_addr(addr);
+        ++received;
+    }
+#endif
+    return received;
+}
+
+} // namespace
+
+UdpRecvBatchAwaitable::UdpRecvBatchAwaitable(IOController* controller,
+                                             std::span<UdpRecvPacket> packets) noexcept
+    : m_inner(controller,
+              packets.empty() ? nullptr : packets[0].buffer.data(),
+              packets.empty() ? 0 : packets[0].buffer.size(),
+              packets.empty() ? nullptr : &packets[0].from)
+    , m_packets(packets)
+{
+}
+
+bool UdpRecvBatchAwaitable::await_ready()
+{
+    auto* controller = m_inner.m_controller;
+    if (controller == nullptr ||
+        controller->m_handle == GHandle::invalid() ||
+        controller->m_sequence_owner[IOController::READ] != nullptr ||
+        controller->m_awaitable[IOController::READ] != nullptr) {
+        return false;
+    }
+    auto* scheduler = galay::kernel::detail::current_scheduler();
+    auto* task_state = galay::kernel::detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
+        return false;
+    }
+    if (m_packets.empty()) {
+        m_immediate_result = size_t{0};
+        return true;
+    }
+#ifdef USE_IOURING
+    if (m_inner.await_ready()) {
+        return true;
+    }
+    if (!controller->m_recvfrom_multishot_armed && m_packets.size() > 1) {
+        const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
+        if (got > 0) {
+            m_immediate_result = got;
+            return true;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            m_immediate_result = std::unexpected(
+                IOError(kRecvFailed, static_cast<uint32_t>(errno)));
+            return true;
+        }
+    }
+    return false;
+#else
+    if (m_packets.size() > 1) {
+        const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
+        if (got > 0) {
+            m_immediate_result = got;
+            return true;
+        }
+        if (errno != EAGAIN && errno != EWOULDBLOCK) {
+            m_immediate_result = std::unexpected(
+                IOError(kRecvFailed, static_cast<uint32_t>(errno)));
+            return true;
+        }
+        m_inner.m_optimistic_tried = true;
+        return false;
+    }
+    return m_inner.await_ready();
+#endif
+}
+
+bool UdpRecvBatchAwaitable::suspend_empty(Scheduler* scheduler) noexcept
+{
+    if (m_inner.m_controller == nullptr ||
+        m_inner.m_controller->m_handle == GHandle::invalid()) {
+        m_immediate_result = std::unexpected(IOError(kClosed, 0));
+        m_inner.cancel_bound_timeout_timer();
+        return false;
+    }
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        m_immediate_result = std::unexpected(IOError(kNotRunningOnIOScheduler, 0));
+        m_inner.cancel_bound_timeout_timer();
+        return false;
+    }
+    m_immediate_result = size_t{0};
+    m_inner.cancel_bound_timeout_timer();
+    return false;
+}
+
+std::expected<size_t, IOError> UdpRecvBatchAwaitable::await_resume()
+{
+    if (m_immediate_result.has_value()) {
+        return *m_immediate_result;
+    }
+
+    auto first_res = m_inner.await_resume();
+    if (!first_res.has_value()) {
+        return first_res;
+    }
+
+    m_packets[0].bytes = *first_res;
+    size_t count = 1;
+    auto* controller = m_inner.m_controller;
+    if (count >= m_packets.size() ||
+        controller == nullptr ||
+        controller->m_handle == GHandle::invalid()) {
+        return count;
+    }
+
+#ifdef USE_IOURING
+    while (count < m_packets.size() && controller->has_ready_recv_from_data()) {
+        std::expected<size_t, IOError> next_res{};
+        if (!controller->try_consume_ready_recv_from(m_packets[count].buffer.data(),
+                                                     m_packets[count].buffer.size(),
+                                                     &m_packets[count].from,
+                                                     next_res)) {
+            break;
+        }
+        if (!next_res.has_value()) {
+            break;
+        }
+        m_packets[count].bytes = *next_res;
+        ++count;
+    }
+    if (count < m_packets.size() && !controller->m_recvfrom_multishot_armed) {
+        count += drain_nonblocking_udp_recv(
+            controller->m_handle.fd, m_packets.subspan(count));
+    }
+#else
+    count += drain_nonblocking_udp_recv(
+        controller->m_handle.fd, m_packets.subspan(count));
+#endif
+
+    return count;
+}
+
+namespace detail {
+
+UdpSendBatchInner::UdpSendBatchInner(IOController* controller,
+                                     std::span<const UdpSendPacket> packets) noexcept
+    : SendToAwaitable(controller,
+                      packets.empty() ? nullptr : packets[0].payload.data(),
+                      packets.empty() ? 0 : packets[0].payload.size(),
+                      packets.empty() ? Host{} : packets[0].to)
+    , m_packets(packets)
+{
+    for (const auto& pkt : m_packets) {
+        if (!pkt.to.valid()) {
+            m_param_invalid = true;
+            break;
+        }
+    }
+}
+
+void UdpSendBatchInner::bind_current_packet() noexcept
+{
+    if (m_index < m_packets.size()) {
+        m_buffer = m_packets[m_index].payload.data();
+        m_length = m_packets[m_index].payload.size();
+        m_to = m_packets[m_index].to;
+    }
+}
+
+bool UdpSendBatchInner::drain_nonblocking(int fd) noexcept
+{
+    if (m_param_invalid) {
+        m_result = std::unexpected(IOError(kParamInvalid, 0));
+        return true;
+    }
+    if (m_index >= m_packets.size()) {
+        m_result = m_packets.size();
+        return true;
+    }
+
+#if defined(__linux__)
+    static constexpr size_t kChunkCap = 64;
+    std::array<struct mmsghdr, kChunkCap> msgs{};
+    std::array<struct iovec, kChunkCap> iovecs{};
+
+    while (m_index < m_packets.size()) {
+        const size_t chunk = std::min(kChunkCap, m_packets.size() - m_index);
+        for (size_t i = 0; i < chunk; ++i) {
+            const auto& pkt = m_packets[m_index + i];
+            iovecs[i].iov_base = const_cast<char*>(pkt.payload.data());
+            iovecs[i].iov_len = pkt.payload.size();
+            std::memset(&msgs[i], 0, sizeof(msgs[i]));
+            msgs[i].msg_hdr.msg_name = const_cast<sockaddr*>(pkt.to.sock_addr());
+            msgs[i].msg_hdr.msg_namelen = pkt.to.addr_len();
+            msgs[i].msg_hdr.msg_iov = &iovecs[i];
+            msgs[i].msg_hdr.msg_iovlen = 1;
+        }
+
+        int rc = 0;
+        do {
+            rc = ::sendmmsg(fd,
+                            msgs.data(),
+                            static_cast<unsigned int>(chunk),
+                            MSG_DONTWAIT | kUdpSendNoSignalFlag);
+        } while (rc < 0 && errno == EINTR);
+
+        if (rc > 0) {
+            m_index += static_cast<size_t>(rc);
+            if (static_cast<size_t>(rc) < chunk) {
+                bind_current_packet();
+                return false;
+            }
+            continue;
+        }
+        if (rc == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {
+            bind_current_packet();
+            return false;
+        }
+        m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
+        return true;
+    }
+#else
+    while (m_index < m_packets.size()) {
+        const auto& pkt = m_packets[m_index];
+        ssize_t n = 0;
+        do {
+            n = ::sendto(fd,
+                         pkt.payload.data(),
+                         pkt.payload.size(),
+                         MSG_DONTWAIT | kUdpSendNoSignalFlag,
+                         pkt.to.sock_addr(),
+                         pkt.to.addr_len());
+        } while (n < 0 && errno == EINTR);
+
+        if (n >= 0) {
+            ++m_index;
+            continue;
+        }
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            bind_current_packet();
+            return false;
+        }
+        m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
+        return true;
+    }
+#endif
+
+    m_result = m_packets.size();
+    return true;
+}
+
+bool UdpSendBatchInner::await_ready()
+{
+    if (m_controller == nullptr ||
+        m_controller->m_handle == GHandle::invalid() ||
+        m_controller->m_sequence_owner[IOController::WRITE] != nullptr ||
+        m_controller->m_awaitable[IOController::WRITE] != nullptr) {
+        return false;
+    }
+    auto* scheduler = galay::kernel::detail::current_scheduler();
+    auto* task_state = galay::kernel::detail::current_task_state();
+    if (scheduler == nullptr ||
+        scheduler->type() != kIOScheduler ||
+        task_state == nullptr ||
+        task_state->m_scheduler != scheduler) {
+        return false;
+    }
+    if (drain_nonblocking(m_controller->m_handle.fd)) {
+        return true;
+    }
+    m_optimistic_tried = true;
+    return false;
+}
+
+bool UdpSendBatchInner::prepare_before_suspend(Scheduler* scheduler) noexcept
+{
+    if (m_controller == nullptr || m_controller->m_handle == GHandle::invalid()) {
+        m_result = std::unexpected(IOError(kClosed, 0));
+        cancel_bound_timeout_timer();
+        return false;
+    }
+    if (scheduler == nullptr || scheduler->type() != kIOScheduler) {
+        m_result = std::unexpected(IOError(kNotRunningOnIOScheduler, 0));
+        cancel_bound_timeout_timer();
+        return false;
+    }
+    if (m_param_invalid) {
+        m_result = std::unexpected(IOError(kParamInvalid, 0));
+        cancel_bound_timeout_timer();
+        return false;
+    }
+    if (m_packets.empty()) {
+        m_result = size_t{0};
+        cancel_bound_timeout_timer();
+        return false;
+    }
+    if (!m_optimistic_tried &&
+        m_controller->m_sequence_owner[IOController::WRITE] == nullptr &&
+        m_controller->m_awaitable[IOController::WRITE] == nullptr) {
+        if (drain_nonblocking(m_controller->m_handle.fd)) {
+            cancel_bound_timeout_timer();
+            return false;
+        }
+        m_optimistic_tried = true;
+    }
+    bind_current_packet();
+    return true;
+}
+
+#ifdef USE_IOURING
+bool UdpSendBatchInner::handle_complete(struct io_uring_cqe* cqe, GHandle handle)
+{
+    if (!SendToIOContext::handle_complete(cqe, handle)) {
+        return false;
+    }
+    if (!m_result.has_value()) {
+        return true;
+    }
+    ++m_index;
+    return drain_nonblocking(handle.fd);
+}
+#else
+bool UdpSendBatchInner::handle_complete(GHandle handle)
+{
+    return drain_nonblocking(handle.fd);
+}
+#endif
+
+std::expected<size_t, IOError> UdpSendBatchInner::await_resume()
+{
+    return SendToAwaitable::await_resume();
+}
+
+} // namespace detail
+
+UdpRecvBatchAwaitable AsyncUdpSocket::recv_batch(std::span<UdpRecvPacket> packets)
+{
+    return UdpRecvBatchAwaitable(m_controller.get(), packets);
+}
+
+UdpSendBatchAwaitable AsyncUdpSocket::send_batch(std::span<const UdpSendPacket> packets)
+{
+    return UdpSendBatchAwaitable(m_controller.get(), packets);
 }
 
 /**

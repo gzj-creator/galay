@@ -50,7 +50,7 @@ Task<void> handle_https_request(HttpConnImpl<galay::ssl::SslSocket> conn) {
             }
         }
 
-        auto send_result = co_await writer.send_view(kPlainTextOkResponse);
+        auto send_result = co_await writer.send(kPlainTextOkResponse);
         if (!send_result) {
             co_return;
         }

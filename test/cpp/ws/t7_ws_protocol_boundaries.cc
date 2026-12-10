@@ -75,7 +75,8 @@ std::string encode_masked_frame(WsOpcode opcode, std::string payload, bool fin =
     return encoded;
 }
 
-void write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring, std::string_view bytes)
+template<typename RingT>
+void write_all(RingT& ring, std::string_view bytes)
 {
     const size_t written = ring.try_write_batch(bytes.data(), bytes.size());
     check(written == bytes.size(), "ring buffer write truncated");
@@ -162,7 +163,7 @@ void test_fragmented_text_validates_whole_utf8()
     setting.max_message_size = 1024;
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         std::string buffered;
         buffered += encode_masked_frame(WsOpcode::Text, std::string("\xC3", 1), false);
         buffered += encode_masked_frame(WsOpcode::Continuation, std::string("\xA9", 1), true);
@@ -182,7 +183,7 @@ void test_fragmented_text_validates_whole_utf8()
     }
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         std::string buffered;
         buffered += encode_masked_frame(WsOpcode::Text, std::string("\xC3", 1), false);
         buffered += encode_masked_frame(WsOpcode::Continuation, std::string("(", 1), true);
@@ -204,7 +205,7 @@ void test_fragmented_text_validates_whole_utf8()
 void test_echo_zero_copy_honors_reader_limits()
 {
     AsyncTcpSocket socket;
-    auto ring = RingBuffer(1024);
+    auto ring = WsRingBuffer(1024);
     write_all(ring, encode_masked_frame(WsOpcode::Text, "12345"));
     WsConn conn(std::move(socket), std::move(ring), true);
 
@@ -862,7 +863,7 @@ void test_echo_zero_copy_wrapped_header_and_gates()
         const std::string encoded = encode_masked_frame(WsOpcode::Text, payload, true);
         check(encoded.size() == 8 + 126, "126-byte masked frame must have 8-byte header");
 
-        RingBuffer ring(200);
+        WsRingBuffer ring(200);
         const std::string pad(200 - 7, 'P');
         write_all(ring, pad);
         ring.consume(pad.size() - 10);
@@ -897,7 +898,7 @@ void test_echo_zero_copy_wrapped_header_and_gates()
     // 2. Client connection (is_server == false) must NEVER emit unmasked server echo frames via zero-copy.
     {
         AsyncTcpSocket socket;
-        RingBuffer ring(512);
+        WsRingBuffer ring(512);
         write_all(ring, encode_unmasked_frame(WsOpcode::Text, "client-side-echo", true));
         WsConn client_conn(std::move(socket), std::move(ring), false);
         std::string message;
@@ -918,7 +919,7 @@ void test_echo_zero_copy_wrapped_header_and_gates()
     // 3. Mid-fragmentation FIN=1 non-continuation data frame must fail with kWsProtocolError (not zero-copy echoed).
     {
         AsyncTcpSocket socket;
-        RingBuffer ring(512);
+        WsRingBuffer ring(512);
         write_all(ring, encode_masked_frame(WsOpcode::Text, "frag-start", false));
         write_all(ring, encode_masked_frame(WsOpcode::Ping, "p", true));
         write_all(ring, encode_masked_frame(WsOpcode::Text, "illegal-fin1", true));
@@ -947,7 +948,7 @@ void test_echo_zero_copy_wrapped_header_and_gates()
     // 4. Non-zero-copy consume echo must move (not deep-copy) assembled payload into writer.
     {
         AsyncTcpSocket socket;
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         write_all(ring, encode_masked_frame(WsOpcode::Text, std::string(160, 'M'), false));
         write_all(ring, encode_masked_frame(WsOpcode::Continuation, std::string(160, 'N'), true));
         WsConn conn(std::move(socket), std::move(ring), true);
@@ -970,7 +971,7 @@ void test_echo_interleaved_ping_during_fragmentation()
     // 1. echo_loop_consume preserves fragmentation across interleaved Ping
     {
         AsyncTcpSocket socket;
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         write_all(ring, encode_masked_frame(WsOpcode::Text, "frag-A-", false));
         write_all(ring, encode_masked_frame(WsOpcode::Ping, "ping-mid", true));
         write_all(ring, encode_masked_frame(WsOpcode::Continuation, "frag-B", true));
@@ -1008,7 +1009,7 @@ void test_echo_interleaved_ping_during_fragmentation()
     // 2. Consecutive echo_once operations share conn->m_fragment_progress across Ping fallback
     {
         AsyncTcpSocket socket;
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         write_all(ring, encode_masked_frame(WsOpcode::Text, "once-1-", false));
         write_all(ring, encode_masked_frame(WsOpcode::Ping, "p", true));
         write_all(ring, encode_masked_frame(WsOpcode::Continuation, "once-2", true));
@@ -1049,7 +1050,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
 
     // 1. WsFrameReadState: valid 100-byte frame delivered across 2 reads (66 + 40 bytes) must succeed
     {
-        RingBuffer ring(256);
+        WsRingBuffer ring(256);
         WsFrame frame;
         galay::websocket::detail::WsFrameReadState state(ring, limit_setting, frame, true);
 
@@ -1073,7 +1074,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
 
     // 2. WsMessageReadState: valid 100-byte frame across 2 reads succeeds; 101-byte partial frame fails
     {
-        RingBuffer ring(256);
+        WsRingBuffer ring(256);
         std::string msg;
         WsOpcode op = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
@@ -1095,7 +1096,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
     }
     {
         const std::string over_wire = encode_masked_frame(WsOpcode::Binary, std::string(101, 'X'), true);
-        RingBuffer ring(256);
+        WsRingBuffer ring(256);
         std::string msg;
         WsOpcode op = WsOpcode::Close;
         galay::websocket::detail::WsMessageReadState state(
@@ -1136,7 +1137,7 @@ void test_multi_read_frame_limits_and_standalone_reader_lifetime()
                 }
                 co_return false;
             }
-            RingBuffer ring(1024);
+            WsRingBuffer ring(1024);
             std::string message;
             WsOpcode opcode = WsOpcode::Close;
             using ReadOp = decltype(std::declval<WsReader&>().get_message(message, opcode));

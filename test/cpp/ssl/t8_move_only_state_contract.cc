@@ -67,7 +67,10 @@ static_assert(std::is_nothrow_move_assignable_v<AwaitableT>,
               "SslStateMachineAwaitable must move-assign before suspension");
 
 static_assert(!std::is_copy_constructible_v<SslRecvAwaitable>);
+static_assert(!std::is_copy_constructible_v<SslExactRecvAwaitable>);
 static_assert(!std::is_copy_constructible_v<SslSendAwaitable>);
+static_assert(!std::is_copy_constructible_v<SslBatchViewsSendAwaitable>);
+static_assert(!std::is_copy_constructible_v<SslWritevAllAwaitable>);
 static_assert(!std::is_copy_constructible_v<SslHandshakeAwaitable>);
 static_assert(!std::is_copy_constructible_v<SslShutdownAwaitable>);
 

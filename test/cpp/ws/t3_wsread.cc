@@ -25,14 +25,14 @@ std::string encode_masked_frame(WsOpcode opcode, std::string payload, bool fin =
     return encoded;
 }
 
-void write_all(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring, std::string_view bytes) {
+void write_all(WsRingBuffer& ring, std::string_view bytes) {
     const size_t written = ring.try_write_batch(bytes.data(), bytes.size());
     if (written != bytes.size()) {
         throw std::runtime_error("ring buffer write truncated");
     }
 }
 
-bool expect_success(galay::websocket::detail::WsMessageReadState& state, const char* label) {
+bool expect_success(galay::websocket::detail::WsMessageReadState<>& state, const char* label) {
     const bool completed = state.parse_from_buffer();
     if (!completed) {
         std::cerr << "[T60] " << label << ": parse did not complete\n";
@@ -50,7 +50,7 @@ bool expect_success(galay::websocket::detail::WsMessageReadState& state, const c
     return true;
 }
 
-bool expect_error(galay::websocket::detail::WsMessageReadState& state, WsErrorCode code, const char* label) {
+bool expect_error(galay::websocket::detail::WsMessageReadState<>& state, WsErrorCode code, const char* label) {
     const bool completed = state.parse_from_buffer();
     if (!completed) {
         std::cerr << "[T60] " << label << ": parse did not complete\n";
@@ -85,7 +85,7 @@ int main() {
     setting.max_message_size = 1 << 20;
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         const std::string payload = "hello websocket";
         write_all(ring, encode_masked_frame(WsOpcode::Text, payload));
 
@@ -102,7 +102,7 @@ int main() {
     }
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         const std::string payload("\x01\x02\x03\x04", 4);
         write_all(ring, encode_masked_frame(WsOpcode::Binary, payload));
 
@@ -119,7 +119,7 @@ int main() {
     }
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         std::string buffered;
         buffered += encode_masked_frame(WsOpcode::Text, "frag-", false);
         buffered += encode_masked_frame(WsOpcode::Continuation, "done", true);
@@ -138,7 +138,7 @@ int main() {
     }
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         std::string buffered;
         buffered += encode_masked_frame(WsOpcode::Text, "part-", false);
         const auto trailing = encode_masked_frame(WsOpcode::Continuation, "tail", true);
@@ -171,7 +171,7 @@ int main() {
     }
 
     {
-        RingBuffer ring(1024);
+        WsRingBuffer ring(1024);
         const std::string invalid_utf8("\xFF\xFF", 2);
         const auto encoded = encode_masked_frame(WsOpcode::Text, invalid_utf8);
         write_all(ring, encoded);

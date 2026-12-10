@@ -58,6 +58,9 @@
 #if __has_include("../../galay-http/protoc/http_error.h")
 #include "../../galay-http/protoc/http_error.h"
 #endif
+#if __has_include("../../galay-http/protoc/http_fast.h")
+#include "../../galay-http/protoc/http_fast.h"
+#endif
 #if __has_include("../../galay-http/protoc/http_header.h")
 #include "../../galay-http/protoc/http_header.h"
 #endif
@@ -78,6 +81,9 @@
 #endif
 #if __has_include("../../galay-http/protoc/route_params.h")
 #include "../../galay-http/protoc/route_params.h"
+#endif
+#if __has_include("../../galay-http/server/http_policy.h")
+#include "../../galay-http/server/http_policy.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
@@ -256,6 +262,9 @@
 #if __has_include("../../galay-utils/buffer/ring_buffer.hpp")
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #endif
+#if __has_include("../../galay-utils/buffer/ring_buffer_scanner.hpp")
+#include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
+#endif
 #if __has_include("../../galay-utils/common/cache_line.hpp")
 #include "../../galay-utils/common/cache_line.hpp"
 #endif
@@ -362,6 +371,9 @@
 #endif
 #ifdef BLOCK_SIZE
 #undef BLOCK_SIZE
+#endif
+#if __has_include(<limits.h>)
+#include <limits.h>
 #endif
 #if __has_include(<limits>)
 #include <limits>

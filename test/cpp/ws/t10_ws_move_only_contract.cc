@@ -57,25 +57,27 @@ void test_builder_clone_owns_independent_frame()
 
 } // namespace
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsFrameReadState>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsFrameReadState>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsFrameReadState>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsFrameReadState>);
+static_assert(!std::is_copy_constructible_v<ws_detail::WsFrameReadState<>>);
+static_assert(!std::is_copy_assignable_v<ws_detail::WsFrameReadState<>>);
+static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsFrameReadState<>>);
+static_assert(kMoveAssignableOrStableAddress<ws_detail::WsFrameReadState<>>);
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsMessageReadState>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsMessageReadState>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsMessageReadState>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsMessageReadState>);
+static_assert(!std::is_copy_constructible_v<ws_detail::WsMessageReadState<>>);
+static_assert(!std::is_copy_assignable_v<ws_detail::WsMessageReadState<>>);
+static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsMessageReadState<>>);
+static_assert(kMoveAssignableOrStableAddress<ws_detail::WsMessageReadState<>>);
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState>>);
+static_assert(!std::is_copy_constructible_v<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(!std::is_copy_assignable_v<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(kMoveAssignableOrStableAddress<ws_detail::WsRingBufferTcpReadMachine<ws_detail::WsFrameReadState<>>>);
 
 static_assert(!std::is_copy_constructible_v<WsReaderImpl<AsyncTcpSocket>>);
 static_assert(!std::is_copy_assignable_v<WsReaderImpl<AsyncTcpSocket>>);
 static_assert(std::is_nothrow_move_constructible_v<WsReaderImpl<AsyncTcpSocket>>);
 static_assert(std::is_nothrow_move_assignable_v<WsReaderImpl<AsyncTcpSocket>>);
+static_assert(!std::is_copy_constructible_v<WsReaderImpl<AsyncTcpSocket, RingBufferBackendStrategy::Mmap>>);
+static_assert(std::is_nothrow_move_constructible_v<WsReaderImpl<AsyncTcpSocket, RingBufferBackendStrategy::Mmap>>);
 
 static_assert(!std::is_copy_constructible_v<ws_detail::WsTcpWritevMachine<AsyncTcpSocket>>);
 static_assert(!std::is_copy_assignable_v<ws_detail::WsTcpWritevMachine<AsyncTcpSocket>>);
@@ -125,6 +127,7 @@ static_assert(BuilderClone<WsFrameBuilder>);
 
 static_assert(std::is_copy_constructible_v<WsFrame>);
 static_assert(std::is_copy_assignable_v<WsFrame>);
+static_assert(std::is_trivially_copyable_v<WsFrameView>);
 static_assert(std::is_copy_constructible_v<WsReaderSetting>);
 static_assert(std::is_copy_assignable_v<WsReaderSetting>);
 static_assert(std::is_copy_constructible_v<WsWriterSetting>);
@@ -148,10 +151,10 @@ static_assert(!std::is_copy_assignable_v<WsReaderImpl<galay::ssl::SslSocket>>);
 static_assert(std::is_nothrow_move_constructible_v<WsReaderImpl<galay::ssl::SslSocket>>);
 static_assert(std::is_nothrow_move_assignable_v<WsReaderImpl<galay::ssl::SslSocket>>);
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState>>);
+static_assert(!std::is_copy_constructible_v<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(!std::is_copy_assignable_v<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState<>>>);
+static_assert(kMoveAssignableOrStableAddress<ws_detail::WsRingBufferSslReadMachine<ws_detail::WsFrameReadState<>>>);
 
 static_assert(!std::is_copy_constructible_v<ws_detail::WsSslSendMachine<galay::ssl::SslSocket>>);
 static_assert(!std::is_copy_assignable_v<ws_detail::WsSslSendMachine<galay::ssl::SslSocket>>);

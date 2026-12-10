@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 
 namespace galay::websocket
@@ -145,6 +146,20 @@ struct WsFrame
                header.opcode == WsOpcode::Binary ||
                header.opcode == WsOpcode::Continuation;
     }
+};
+
+/**
+ * @brief 零拷贝帧视图
+ * @details 由批量视图读取接口（WsReader::get_frames）交付给回调的帧。
+ *          payload 通常直接指向 RingBuffer 内部已原地解掩码的字节；当该帧横跨
+ *          RingBuffer 回绕边界或大于缓冲容量时，指向 reader 内部复用的 scratch。
+ *          无论哪种来源，payload 都只在本次回调执行期间有效，回调返回后不得保存。
+ */
+struct WsFrameView
+{
+    WsOpcode opcode = WsOpcode::Text;  ///< 帧操作码
+    bool fin = true;                   ///< FIN 位：是否为该消息的最后一帧
+    std::string_view payload;          ///< 已解掩码的 payload 视图（仅本次回调内有效）
 };
 
 /**

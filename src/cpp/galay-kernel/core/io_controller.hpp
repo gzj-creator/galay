@@ -1068,6 +1068,15 @@ struct IOController {
     }
 
     /**
+     * @brief 检查队列队首是否已有可无阻塞消费的正常 UDP 数据报
+     */
+    bool has_ready_recv_from_data() const noexcept
+    {
+        return !m_ready_recvfrom.empty() &&
+               m_ready_recvfrom.front().kind != ReadyRecvDatagram::Kind::Error;
+    }
+
+    /**
      * @brief 归还所有尚未交付的 UDP provided buffers
      * @return 无返回值
      */

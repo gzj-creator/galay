@@ -29,7 +29,7 @@
 #include <optional>
 
 namespace galay::websocket {
-    template<typename SocketType>
+    template<typename SocketType, ::galay::utils::RingBufferBackendStrategy Strategy>
     class WsConnImpl;
 }
 

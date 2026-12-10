@@ -18,7 +18,8 @@
 #include "../protoc/ws_frame.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-utils/buffer/bytes.hpp"
-#include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
+#include "ws_ring_buffer.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include <expected>
 #include <limits>
@@ -144,6 +145,51 @@ inline bool ws_read_iovec_bytes(const struct iovec* iovecs,
 
 inline void ws_apply_mask_in_place(char* data, size_t len, const uint8_t masking_key[4]) noexcept {
     WsFrameParser::apply_mask_bytes(data, len, masking_key);
+}
+
+inline void ws_apply_mask32_inline(char* data, size_t len, uint32_t mask32) noexcept {
+    auto* ptr = reinterpret_cast<uint8_t*>(data);
+    size_t i = 0;
+    if (len >= 8) {
+        uint64_t mask64 = 0;
+        std::memcpy(&mask64, &mask32, 4);
+        std::memcpy(reinterpret_cast<char*>(&mask64) + 4, &mask32, 4);
+        for (; i + 32 <= len; i += 32) {
+            uint64_t c0, c1, c2, c3;
+            std::memcpy(&c0, ptr + i, 8);
+            std::memcpy(&c1, ptr + i + 8, 8);
+            std::memcpy(&c2, ptr + i + 16, 8);
+            std::memcpy(&c3, ptr + i + 24, 8);
+            c0 ^= mask64;
+            c1 ^= mask64;
+            c2 ^= mask64;
+            c3 ^= mask64;
+            std::memcpy(ptr + i, &c0, 8);
+            std::memcpy(ptr + i + 8, &c1, 8);
+            std::memcpy(ptr + i + 16, &c2, 8);
+            std::memcpy(ptr + i + 24, &c3, 8);
+        }
+        for (; i + 8 <= len; i += 8) {
+            uint64_t c0;
+            std::memcpy(&c0, ptr + i, 8);
+            c0 ^= mask64;
+            std::memcpy(ptr + i, &c0, 8);
+        }
+    }
+    if (i + 4 <= len) {
+        uint32_t c0;
+        std::memcpy(&c0, ptr + i, 4);
+        c0 ^= mask32;
+        std::memcpy(ptr + i, &c0, 4);
+        i += 4;
+    }
+    if (i < len) {
+        uint8_t mk[4];
+        std::memcpy(mk, &mask32, 4);
+        for (size_t r = 0; i < len; ++i, ++r) {
+            ptr[i] ^= mk[r];
+        }
+    }
 }
 
 inline bool ws_is_valid_utf8_span(const char* data, size_t len) noexcept {
@@ -533,10 +579,10 @@ public:
 };
 #endif
 
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsRingBufferReadBase {
     using ResultType = std::expected<bool, WsError>;
-    using RingBufferType =
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>;
+    using RingBufferType = WsRingBufferOf<Strategy>;
 
     WsRingBufferReadBase(RingBufferType& ring_buffer,
                          const WsReaderSetting& setting,
@@ -678,13 +724,23 @@ inline size_t drain_ws_ring_payload_into_string(RingBufferType& ring_buffer,
     return take;
 }
 
-struct WsFrameReadState : WsRingBufferReadBase {
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
+    using Base = WsRingBufferReadBase<Strategy>;
+    using typename Base::RingBufferType;
+    using Base::m_ring_buffer;
+    using Base::m_setting;
+    using Base::m_is_server;
+    using Base::m_ws_error;
+    using Base::prepare_window_impl;
+    using Base::prepare_window_span_impl;
+
     WsFrameReadState(RingBufferType& ring_buffer,
                      const WsReaderSetting& setting,
                      WsFrame& frame,
                      bool is_server,
                      std::shared_ptr<WsFragmentProgress> fragment_progress = nullptr)
-        : WsRingBufferReadBase(ring_buffer, setting, is_server)
+        : Base(ring_buffer, setting, is_server)
         , m_frame(&frame)
         , m_fragment_progress(std::move(fragment_progress)) {}
 
@@ -923,7 +979,26 @@ struct WsFrameReadState : WsRingBufferReadBase {
     bool m_streaming_utf8_check = false;
 };
 
-struct WsMessageReadState : WsRingBufferReadBase {
+template<RingBufferBackendStrategy Strategy>
+WsFrameReadState(WsRingBufferOf<Strategy>&,
+                 const WsReaderSetting&,
+                 WsFrame&,
+                 bool,
+                 std::shared_ptr<WsFragmentProgress> = nullptr) -> WsFrameReadState<Strategy>;
+
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
+    using Base = WsRingBufferReadBase<Strategy>;
+    using typename Base::RingBufferType;
+    using Base::m_ring_buffer;
+    using Base::m_setting;
+    using Base::m_is_server;
+    using Base::m_write_iovecs;
+    using Base::m_recv_staged;
+    using Base::m_ws_error;
+    using Base::prepare_window_impl;
+    using Base::prepare_window_span_impl;
+
     WsMessageReadState(RingBufferType& ring_buffer,
                        const WsReaderSetting& setting,
                        std::string& message,
@@ -936,7 +1011,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
                        std::string* control_message = nullptr,
                        WsOpcode* control_opcode = nullptr,
                        bool* is_control_frame_out = nullptr)
-        : WsRingBufferReadBase(ring_buffer, setting, is_server)
+        : Base(ring_buffer, setting, is_server)
         , m_message(&message)
         , m_opcode(&opcode)
         , m_use_mask(use_mask)
@@ -965,7 +1040,7 @@ struct WsMessageReadState : WsRingBufferReadBase {
     WsMessageReadState& operator=(const WsMessageReadState&) = delete;
 
     WsMessageReadState(WsMessageReadState&& other) noexcept
-        : WsRingBufferReadBase(std::move(static_cast<WsRingBufferReadBase&>(other)))
+        : Base(std::move(static_cast<Base&>(other)))
         , m_message(other.m_message)
         , m_opcode(other.m_opcode)
         , m_use_mask(other.m_use_mask)
@@ -989,8 +1064,8 @@ struct WsMessageReadState : WsRingBufferReadBase {
             return *this;
         }
         stash_fragment_progress_if_needed();
-        static_cast<WsRingBufferReadBase&>(*this) =
-            std::move(static_cast<WsRingBufferReadBase&>(other));
+        static_cast<Base&>(*this) =
+            std::move(static_cast<Base&>(other));
         m_message = other.m_message;
         m_opcode = other.m_opcode;
         m_use_mask = other.m_use_mask;
@@ -1507,6 +1582,352 @@ struct WsMessageReadState : WsRingBufferReadBase {
     WsStreamingFrameProgress m_streaming_frame{};
 };
 
+template<RingBufferBackendStrategy Strategy>
+WsMessageReadState(WsRingBufferOf<Strategy>&,
+                   const WsReaderSetting&,
+                   std::string&,
+                   WsOpcode&,
+                   bool,
+                   bool,
+                   ControlFrameCallback,
+                   bool = true,
+                   std::shared_ptr<WsFragmentProgress> = nullptr,
+                   std::string* = nullptr,
+                   WsOpcode* = nullptr,
+                   bool* = nullptr) -> WsMessageReadState<Strategy>;
+
+/**
+ * @brief 批量帧视图读取状态机
+ * @details 在一次唤醒后的同步循环中，把 RingBuffer 内所有完整帧以 WsFrameView
+ *          零拷贝交付给 visitor，并逐帧 consume。WsRingBuffer 使用 mmap 双映射后端，
+ *          读窗口跨回绕边界仍是单段连续内存，因此每帧都是「头长度 + payload 长度」
+ *          的直接切片，既不需要拆两段，也不需要拼接。
+ *          仅两种降级情况会发生一次拷贝：
+ *          - 帧大于 RingBuffer 容量：消费帧头后分多次读入复用的 scratch 再交付；
+ *          - mmap 创建失败降级到 vector 后端且该帧横跨回绕边界。
+ *          接口不做 UTF-8 校验与分片重组：交付的是原始帧及其 FIN 位，消息语义由业务决定。
+ *
+ * @tparam Visitor 帧回调类型，签名 void(const WsFrameView&) 或 bool(const WsFrameView&)
+ */
+template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
+    using Base = WsRingBufferReadBase<Strategy>;
+    using typename Base::RingBufferType;
+    using Base::m_ring_buffer;
+    using Base::m_setting;
+    using Base::m_is_server;
+    using Base::m_ws_error;
+    using Base::prepare_window_impl;
+    using Base::prepare_window_span_impl;
+    using ResultType = std::expected<size_t, WsError>;
+    using VisitorResult = std::invoke_result_t<Visitor&, WsFrameView>;
+
+    static_assert(std::is_void_v<VisitorResult> || std::is_same_v<VisitorResult, bool>,
+                  "WsReader::get_frames visitor must return void or bool");
+
+    WsFramesReadState(RingBufferType& ring_buffer,
+                      const WsReaderSetting& setting,
+                      bool is_server,
+                      Visitor visitor)
+        : Base(ring_buffer, setting, is_server)
+        , m_visitor(std::move(visitor)) {}
+
+    WsFramesReadState(const WsFramesReadState&) = delete;
+    WsFramesReadState& operator=(const WsFramesReadState&) = delete;
+    WsFramesReadState(WsFramesReadState&&) noexcept = default;
+    WsFramesReadState& operator=(WsFramesReadState&&) noexcept = default;
+
+    ResultType take_result() {
+        if (m_ws_error.has_value()) {
+            WsError err = std::move(*m_ws_error);
+            m_ws_error.reset();
+            return std::unexpected(std::move(err));
+        }
+        return m_delivered;
+    }
+
+    bool prepare_recv_window() {
+        if (!prepare_window_impl()) {
+            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
+            return false;
+        }
+        return true;
+    }
+
+    bool prepare_recv_window(char*& buffer, size_t& length) {
+        if (!prepare_window_span_impl(buffer, length)) {
+            set_parse_error(WsError(kWsConnectionError, "Ring buffer has no space for writing"));
+            return false;
+        }
+        return true;
+    }
+
+    void set_recv_error(const IOError& io_error) { m_ws_error = WsError(io_error); }
+
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    void set_ssl_recv_error(const galay::ssl::SslError& error) { m_ws_error = WsError(error); }
+#endif
+
+    void on_peer_closed() { m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer"); }
+
+    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
+
+    bool parse_from_buffer() {
+        while (true) {
+            if (m_streaming_frame.active) {
+                // 超大帧：分多次读入 scratch，凑满整个 payload 后一次性交付
+                const size_t drained = drain_ws_ring_payload_into_string(
+                    *m_ring_buffer,
+                    m_scratch,
+                    m_streaming_frame.remaining_payload,
+                    m_streaming_frame.header.mask,
+                    m_streaming_frame.header.masking_key,
+                    m_streaming_frame.mask_offset);
+                m_streaming_frame.remaining_payload -= drained;
+                if (m_streaming_frame.remaining_payload > 0) {
+                    return false;
+                }
+                const WsFrameHeader header = m_streaming_frame.header;
+                m_streaming_frame.reset();
+                if (deliver_frame(header.opcode, header.fin, m_scratch.data(), m_scratch.size(), 0)) {
+                    return true;
+                }
+                continue;
+            }
+
+            auto read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+            if (read_iovecs.empty()) {
+                return m_delivered > 0;
+            }
+
+            // 快速路径：单次借窗后直接在首段连续内存上做寄存器级内联头解析 + 内联解掩码 + 批量单次 consume
+            char* const seg_base = static_cast<char*>(read_iovecs[0].iov_base);
+            const size_t seg_len = read_iovecs[0].iov_len;
+            size_t cursor = 0;
+            while (seg_len - cursor >= 2) {
+                const auto* p = reinterpret_cast<const uint8_t*>(seg_base + cursor);
+                const size_t avail = seg_len - cursor;
+                const uint8_t b1 = p[0];
+                const uint8_t b2 = p[1];
+
+                if ((b1 & 0x70U) != 0) {
+                    break;
+                }
+                const uint8_t op_val = b1 & 0x0FU;
+                if (((0x0707U >> op_val) & 1U) == 0) {
+                    break;
+                }
+                const bool fin = (b1 & 0x80U) != 0;
+                if ((op_val & 0x08U) != 0 && !fin) {
+                    break;
+                }
+                const bool masked = (b2 & 0x80U) != 0;
+                if (masked != m_is_server) {
+                    break;
+                }
+
+                uint64_t payload_len = b2 & 0x7FU;
+                size_t hdr_len = 2;
+                if (payload_len == 126) {
+                    if (avail < 4) {
+                        break;
+                    }
+                    const uint16_t ext16 = (static_cast<uint16_t>(p[2]) << 8) | p[3];
+                    if (ext16 < 126) {
+                        break;
+                    }
+                    payload_len = ext16;
+                    hdr_len = 4;
+                } else if (payload_len == 127) {
+                    if (avail < 10 || (p[2] & 0x80U) != 0) {
+                        break;
+                    }
+                    uint64_t ext64 = 0;
+                    for (size_t k = 0; k < 8; ++k) {
+                        ext64 = (ext64 << 8) | p[2 + k];
+                    }
+                    if (ext64 <= 0xFFFFU) {
+                        break;
+                    }
+                    payload_len = ext64;
+                    hdr_len = 10;
+                }
+
+                if ((op_val & 0x08U) != 0 && payload_len > 125) {
+                    break;
+                }
+
+                uint32_t mask32 = 0;
+                if (masked) {
+                    if (avail < hdr_len + 4) {
+                        break;
+                    }
+                    std::memcpy(&mask32, p + hdr_len, 4);
+                    hdr_len += 4;
+                }
+
+                if (payload_len > m_setting.max_frame_size || payload_len > avail - hdr_len) {
+                    break;
+                }
+
+                char* const payload_ptr = seg_base + cursor + hdr_len;
+                const size_t plen = static_cast<size_t>(payload_len);
+                if (masked && plen > 0) {
+                    ws_apply_mask32_inline(payload_ptr, plen, mask32);
+                }
+
+                WsFrameView view;
+                view.opcode = static_cast<WsOpcode>(op_val);
+                view.fin = fin;
+                view.payload = std::string_view(payload_ptr, plen);
+                cursor += hdr_len + plen;
+                ++m_delivered;
+
+                if (!galay::utils::invoke_batch_visitor(m_visitor, view)) {
+                    m_ring_buffer->consume(cursor);
+                    return true;
+                }
+            }
+
+            if (cursor > 0) {
+                m_ring_buffer->consume(cursor);
+                if (cursor == seg_len) {
+                    if (read_iovecs.size() == 1) {
+                        return true;
+                    }
+                    continue;
+                }
+                read_iovecs = borrow_read_iovecs(*m_ring_buffer);
+                if (read_iovecs.empty()) {
+                    return true;
+                }
+            }
+
+            // 慢速路径：处理半包等待、错误诊断、超大帧流式分块或 Vector 降级后端的跨边界单帧
+            const size_t readable =
+                ws_iovec_total_length(read_iovecs.data(), read_iovecs.size());
+            if (readable == 0) {
+                return m_delivered > 0;
+            }
+
+            WsFrameHeader header{};
+            size_t header_bytes = 0;
+            auto header_result = WsFrameParser::parse_header_from_io_vec(
+                read_iovecs.data(), read_iovecs.size(), header, header_bytes, m_is_server);
+            if (!header_result.has_value()) {
+                if (header_result.error().code() == kWsIncomplete || m_delivered > 0) {
+                    return m_delivered > 0;
+                }
+                set_parse_error(std::move(header_result.error()));
+                return true;
+            }
+
+            if (header.payload_length > m_setting.max_frame_size) {
+                if (m_delivered > 0) {
+                    return true;
+                }
+                set_parse_error(WsError(kWsMessageTooLarge, "Frame payload too large"));
+                return true;
+            }
+
+            const size_t payload_length = static_cast<size_t>(header.payload_length);
+            const size_t capacity = m_ring_buffer->capacity();
+            if (payload_length > capacity || header_bytes > capacity - payload_length) {
+                if (m_delivered > 0) {
+                    return true;
+                }
+                m_scratch.clear();
+                m_scratch.reserve(payload_length);
+                m_ring_buffer->consume(header_bytes);
+                m_streaming_frame.active = true;
+                m_streaming_frame.header = header;
+                m_streaming_frame.remaining_payload = payload_length;
+                m_streaming_frame.mask_offset = 0;
+                continue;
+            }
+
+            const size_t frame_length = header_bytes + payload_length;
+            if (frame_length > readable) {
+                return m_delivered > 0;
+            }
+
+            char* payload_data = resolve_payload(
+                read_iovecs.data(), read_iovecs.size(), header_bytes, payload_length);
+            if (payload_data == nullptr) {
+                set_parse_error(WsError(kWsConnectionError, "Ring buffer read window too fragmented"));
+                return true;
+            }
+            if (header.mask && payload_length > 0) {
+                uint32_t mask32 = 0;
+                std::memcpy(&mask32, header.masking_key, 4);
+                ws_apply_mask32_inline(payload_data, payload_length, mask32);
+            }
+            if (deliver_frame(header.opcode, header.fin, payload_data, payload_length, frame_length)) {
+                return true;
+            }
+        }
+    }
+
+private:
+    char* resolve_payload(const struct iovec* iovecs,
+                          size_t iovec_count,
+                          size_t header_bytes,
+                          size_t payload_length) {
+        if (payload_length == 0) {
+            return m_scratch.data();
+        }
+        if (iovec_count == 1) {
+            return static_cast<char*>(iovecs[0].iov_base) + header_bytes;
+        }
+
+        const size_t first_length = iovecs[0].iov_len;
+        if (header_bytes + payload_length <= first_length) {
+            return static_cast<char*>(iovecs[0].iov_base) + header_bytes;
+        }
+        if (header_bytes >= first_length) {
+            return static_cast<char*>(iovecs[1].iov_base) + (header_bytes - first_length);
+        }
+
+        bool copied = false;
+        m_scratch.resize_and_overwrite(
+            payload_length, [&](char* buffer, size_t size) noexcept {
+                copied = ws_read_iovec_bytes(
+                    iovecs, iovec_count, header_bytes, buffer, payload_length);
+                return size;
+            });
+        if (!copied) {
+            return nullptr;
+        }
+        return m_scratch.data();
+    }
+
+    bool deliver_frame(WsOpcode opcode,
+                       bool fin,
+                       const char* data,
+                       size_t length,
+                       size_t frame_length) {
+        WsFrameView view;
+        view.opcode = opcode;
+        view.fin = fin;
+        view.payload = std::string_view(data, length);
+        const bool keep_going = galay::utils::invoke_batch_visitor(m_visitor, view);
+        m_ring_buffer->consume(frame_length);
+        ++m_delivered;
+        return !keep_going;
+    }
+
+    Visitor m_visitor;
+    std::string m_scratch;
+    size_t m_delivered = 0;
+    WsStreamingFrameProgress m_streaming_frame{};
+};
+
+template<typename Visitor, RingBufferBackendStrategy Strategy>
+WsFramesReadState(WsRingBufferOf<Strategy>&,
+                  const WsReaderSetting&,
+                  bool,
+                  Visitor) -> WsFramesReadState<Visitor, Strategy>;
+
 template<typename SocketType, typename StateT>
 auto build_read_operation(SocketType& socket, StateT state) {
     using ResultType = typename StateT::ResultType;
@@ -1536,9 +1957,12 @@ auto build_read_operation(SocketType& socket, StateT state) {
  * @details 从 Socket 异步读取 WebSocket 帧和消息，
  *          支持快速路径优化、UTF-8 校验、掩码解掩和分片消息重组。
  */
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsReaderImpl {
 public:
+    using RingBufferType = WsRingBufferOf<Strategy>;
+
     struct OperationCounters {
         size_t frame_awaitables_started = 0;    ///< 帧读取操作启动次数
         size_t message_awaitables_started = 0;  ///< 消息读取操作启动次数
@@ -1552,7 +1976,7 @@ public:
      * @param is_server 是否为服务器端
      * @param use_mask 是否使用掩码
      */
-    WsReaderImpl(RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
+    WsReaderImpl(RingBufferType& ring_buffer,
                  const WsReaderSetting& setting,
                  SocketType& socket,
                  bool is_server = true,
@@ -1581,7 +2005,7 @@ public:
         ++m_operation_counters.frame_awaitables_started;
         return detail::build_read_operation(
             *m_socket,
-            detail::WsFrameReadState(
+            detail::WsFrameReadState<Strategy>(
                 *m_ring_buffer, m_setting, frame, m_is_server, ensure_fragment_progress()));
     }
 
@@ -1595,7 +2019,7 @@ public:
         ++m_operation_counters.message_awaitables_started;
         return detail::build_read_operation(
             *m_socket,
-            detail::WsMessageReadState(
+            detail::WsMessageReadState<Strategy>(
                 *m_ring_buffer,
                 m_setting,
                 message,
@@ -1618,7 +2042,7 @@ public:
         ++m_operation_counters.message_awaitables_started;
         return detail::build_read_operation(
             *m_socket,
-            detail::WsMessageReadState(
+            detail::WsMessageReadState<Strategy>(
                 *m_ring_buffer,
                 m_setting,
                 message,
@@ -1631,6 +2055,27 @@ public:
                 &control_message,
                 &control_opcode,
                 &is_control_frame_out));
+    }
+
+    /**
+     * @brief 批量零拷贝读取当前 RingBuffer 内所有完整帧
+     * @param visitor 帧回调，签名 void(const WsFrameView&) 或 bool(const WsFrameView&)；
+     *                返回 false 时在消费完当前帧后提前结束本轮同步循环，剩余字节留在缓冲区
+     * @return 可 co_await 的异步操作，结果为本轮交付的帧数或错误，支持 .timeout(...)
+     * @note 视图仅在回调执行期间有效。WsRingBuffer 是 mmap 双映射后端，回绕不影响连续性，
+     *       常态路径全部零拷贝；仅当帧大于缓冲容量（分多次读入 scratch）或 mmap 降级为
+     *       vector 且帧横跨边界时发生一次拷贝。本接口不做 UTF-8 校验与分片重组。
+     */
+    template<typename Visitor>
+    auto get_frames(Visitor&& visitor) {
+        ++m_operation_counters.frame_awaitables_started;
+        return detail::build_read_operation(
+            *m_socket,
+            detail::WsFramesReadState<std::decay_t<Visitor>, Strategy>(
+                *m_ring_buffer,
+                m_setting,
+                m_is_server,
+                std::forward<Visitor>(visitor)));
     }
 
     void reset_fragment_progress() noexcept {
@@ -1651,7 +2096,7 @@ private:
         return m_fragment_progress;
     }
 
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
+    RingBufferType* m_ring_buffer;
     WsReaderSetting m_setting;
     SocketType* m_socket;
     bool m_is_server;
@@ -1659,6 +2104,15 @@ private:
     OperationCounters m_operation_counters;
     std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;
 };
+
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+WsReaderImpl(WsRingBufferOf<Strategy>&,
+             const WsReaderSetting&,
+             SocketType&,
+             bool = true,
+             bool = false,
+             std::shared_ptr<detail::WsFragmentProgress> = nullptr)
+    -> WsReaderImpl<SocketType, Strategy>;
 
 using WsReader = WsReaderImpl<AsyncTcpSocket>;
 

@@ -259,6 +259,9 @@
 #if __has_include("../../galay-utils/buffer/ring_buffer.hpp")
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #endif
+#if __has_include("../../galay-utils/buffer/ring_buffer_scanner.hpp")
+#include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
+#endif
 #if __has_include("../../galay-utils/common/cache_line.hpp")
 #include "../../galay-utils/common/cache_line.hpp"
 #endif
@@ -359,6 +362,9 @@
 #endif
 #ifdef BLOCK_SIZE
 #undef BLOCK_SIZE
+#endif
+#if __has_include(<limits.h>)
+#include <limits.h>
 #endif
 #if __has_include(<limits>)
 #include <limits>

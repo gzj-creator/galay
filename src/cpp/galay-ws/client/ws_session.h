@@ -19,15 +19,18 @@
 #include "../../galay-http/protoc/http_response.h"
 #include "../../galay-http/builder/http_builder.h"
 #include "../../galay-utils/buffer/bytes.hpp"
-#include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "../kernel/ws_ring_buffer.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/io_handlers.hpp"
 #include "../../galay-utils/encoding/base64.hpp"
-#include <memory>
-#include <string>
-#include <optional>
+#include <concepts>
 #include <coroutine>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -45,19 +48,25 @@ using ::galay::utils::Bytes;
 using ::galay::utils::RingBuffer;
 using namespace galay::http;
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsSessionImpl;
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsSessionUpgraderImpl;
 
 namespace detail {
-template<typename SocketType, bool IsSsl = is_ssl_socket_v<SocketType>>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector,
+         bool IsSsl = is_ssl_socket_v<SocketType>>
 class WsSessionUpgradeOperation;
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSessionTcpUpgradeFlow;
 #ifdef GALAY_SSL_FEATURE_ENABLED
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSessionSslUpgradeState;
 #endif
 }
@@ -66,11 +75,11 @@ struct WsSessionSslUpgradeState;
  * @brief WebSocket Session 升级器
  * @details 管理升级过程中的临时变量和状态
  */
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 class WsSessionUpgraderImpl
 {
 public:
-    WsSessionUpgraderImpl(WsSessionImpl<SocketType>* session)
+    WsSessionUpgraderImpl(WsSessionImpl<SocketType, Strategy>* session)
         : m_session(session)
     {
     }
@@ -87,18 +96,18 @@ public:
      * @return 可以 co_await 的 operation 对象
      */
     auto operator()() {
-        return detail::WsSessionUpgradeOperation<SocketType>(this);
+        return detail::WsSessionUpgradeOperation<SocketType, Strategy>(this);
     }
 
-    friend class detail::WsSessionUpgradeOperation<SocketType, false>;
-    friend struct detail::WsSessionTcpUpgradeFlow<SocketType>;
+    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, false>;
+    friend struct detail::WsSessionTcpUpgradeFlow<SocketType, Strategy>;
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    friend class detail::WsSessionUpgradeOperation<SocketType, true>;
-    friend struct detail::WsSessionSslUpgradeState<SocketType>;
+    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, true>;
+    friend struct detail::WsSessionSslUpgradeState<SocketType, Strategy>;
 #endif
 
 private:
-    WsSessionImpl<SocketType>* m_session;
+    WsSessionImpl<SocketType, Strategy>* m_session;
 };
 
 namespace detail {
@@ -415,9 +424,9 @@ inline bool parse_session_upgrade_buffer(SessionT& session,
     return true;
 }
 
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 struct WsSessionTcpUpgradeFlow : WsSessionUpgradeFlowBase {
-    explicit WsSessionTcpUpgradeFlow(WsSessionUpgraderImpl<SocketType>* upgrader)
+    explicit WsSessionTcpUpgradeFlow(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
         : WsSessionUpgradeFlowBase(*upgrader->m_session)
         , m_upgrader(upgrader) {}
 
@@ -470,28 +479,28 @@ struct WsSessionTcpUpgradeFlow : WsSessionUpgradeFlowBase {
         return ParseStatus::kCompleted;
     }
 
-    WsSessionUpgraderImpl<SocketType>* m_upgrader;
+    WsSessionUpgraderImpl<SocketType, Strategy>* m_upgrader;
 };
 
-template<typename SocketType>
-class WsSessionUpgradeOperation<SocketType, false>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+class WsSessionUpgradeOperation<SocketType, Strategy, false>
     : public WsSessionUpgradeAwaitableBase<
-          WsSessionUpgradeOperation<SocketType, false>,
+          WsSessionUpgradeOperation<SocketType, Strategy, false>,
           galay::kernel::StateMachineAwaitable<
               galay::kernel::detail::LinearMachine<
                   std::expected<bool, WsError>,
                   4,
-                  WsSessionTcpUpgradeFlow<SocketType>>>>
+                  WsSessionTcpUpgradeFlow<SocketType, Strategy>>>>
 {
-    using FlowType = WsSessionTcpUpgradeFlow<SocketType>;
+    using FlowType = WsSessionTcpUpgradeFlow<SocketType, Strategy>;
     using InnerOp = galay::kernel::StateMachineAwaitable<
         galay::kernel::detail::LinearMachine<std::expected<bool, WsError>, 4, FlowType>>;
-    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, false>, InnerOp>;
+    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, Strategy, false>, InnerOp>;
 
 public:
     using typename Base::ResultType;
 
-    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType>* upgrader)
+    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
         : Base(upgrader->m_session->m_socket.controller(), upgrader->m_session->m_upgraded)
     {
         if (this->m_ready) {
@@ -531,9 +540,9 @@ private:
 };
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
-    explicit WsSessionSslUpgradeState(WsSessionUpgraderImpl<SocketType>* upgrader)
+    explicit WsSessionSslUpgradeState(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
         : WsSessionUpgradeFlowBase(*upgrader->m_session)
         , m_upgrader(upgrader)
     {
@@ -601,17 +610,19 @@ struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
         m_error = WsError(kWsProtocolError, std::move(message));
     }
 
-    WsSessionUpgraderImpl<SocketType>* m_upgrader;
+    WsSessionUpgraderImpl<SocketType, Strategy>* m_upgrader;
     size_t m_send_offset = 0;
     std::optional<ResultType> m_result;
     std::optional<WsError> m_error;
 };
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSessionSslUpgradeMachine {
     using result_type = std::expected<bool, WsError>;
 
-    explicit WsSessionSslUpgradeMachine(std::shared_ptr<WsSessionSslUpgradeState<SocketType>> state)
+    explicit WsSessionSslUpgradeMachine(
+        std::shared_ptr<WsSessionSslUpgradeState<SocketType, Strategy>> state)
         : m_state(std::move(state)) {}
 
     galay::ssl::SslMachineAction<result_type> advance() {
@@ -660,34 +671,34 @@ struct WsSessionSslUpgradeMachine {
 
     void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
 
-    std::shared_ptr<WsSessionSslUpgradeState<SocketType>> m_state;
+    std::shared_ptr<WsSessionSslUpgradeState<SocketType, Strategy>> m_state;
 };
 
-template<typename SocketType>
-class WsSessionUpgradeOperation<SocketType, true>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+class WsSessionUpgradeOperation<SocketType, Strategy, true>
     : public WsSessionUpgradeAwaitableBase<
-          WsSessionUpgradeOperation<SocketType, true>,
-          galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType>>>
+          WsSessionUpgradeOperation<SocketType, Strategy, true>,
+          galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType, Strategy>>>
 {
-    using InnerOp = galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType>>;
-    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, true>, InnerOp>;
+    using InnerOp = galay::ssl::SslStateMachineAwaitable<WsSessionSslUpgradeMachine<SocketType, Strategy>>;
+    using Base = WsSessionUpgradeAwaitableBase<WsSessionUpgradeOperation<SocketType, Strategy, true>, InnerOp>;
 
 public:
     using typename Base::ResultType;
 
-    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType>* upgrader)
+    explicit WsSessionUpgradeOperation(WsSessionUpgraderImpl<SocketType, Strategy>* upgrader)
         : Base(upgrader->m_session->m_socket.controller(), upgrader->m_session->m_upgraded)
     {
         if (this->m_ready) {
             return;
         }
 
-        auto state = std::make_shared<WsSessionSslUpgradeState<SocketType>>(upgrader);
+        auto state = std::make_shared<WsSessionSslUpgradeState<SocketType, Strategy>>(upgrader);
         this->m_inner_operation = std::make_unique<InnerOp>(
             galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                 upgrader->m_session->m_socket.controller(),
                 &upgrader->m_session->m_socket,
-                WsSessionSslUpgradeMachine<SocketType>(std::move(state)))
+                WsSessionSslUpgradeMachine<SocketType, Strategy>(std::move(state)))
                 .build());
     }
 };
@@ -699,10 +710,11 @@ public:
  * @brief WebSocket会话模板类
  * @details 持有 socket、ring_buffer、reader 和 writer，负责WebSocket升级和通信
  */
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 class WsSessionImpl
 {
 public:
+    using RingBufferType = WsRingBufferOf<Strategy>;
     WsSessionImpl(SocketType& socket,
                   WsUrl url,
                   const WsWriterSetting& writer_setting,
@@ -726,7 +738,7 @@ public:
     WsSessionImpl(WsSessionImpl&&) = delete;
     WsSessionImpl& operator=(WsSessionImpl&&) = delete;
 
-    WsReaderImpl<SocketType>& get_reader() {
+    WsReaderImpl<SocketType, Strategy>& get_reader() {
         return m_reader;
     }
 
@@ -738,8 +750,8 @@ public:
      * @brief 执行WebSocket升级握手
      * @return 升级器对象
      */
-    WsSessionUpgraderImpl<SocketType> upgrade() {
-        return WsSessionUpgraderImpl<SocketType>(this);
+    WsSessionUpgraderImpl<SocketType, Strategy> upgrade() {
+        return WsSessionUpgraderImpl<SocketType, Strategy>(this);
     }
 
     bool is_upgraded() const {
@@ -756,6 +768,12 @@ public:
         return m_writer.send_text(std::move(text), fin);
     }
 
+    // 便捷方法：发送文本消息（借用视图）
+    template<std::same_as<std::string_view> View>
+    auto send_text(View text, bool fin = true) {
+        return m_writer.send_text(text, fin);
+    }
+
     // 便捷方法：发送二进制消息
     auto send_binary(const std::string& data, bool fin = true) {
         return m_writer.send_binary(data, fin);
@@ -766,8 +784,19 @@ public:
         return m_writer.send_binary(std::move(data), fin);
     }
 
+    // 便捷方法：发送二进制消息（借用视图）
+    template<std::same_as<std::string_view> View>
+    auto send_binary(View data, bool fin = true) {
+        return m_writer.send_binary(data, fin);
+    }
+
     // 便捷方法：发送Ping
     auto send_ping(const std::string& data = "") {
+        return m_writer.send_ping(data);
+    }
+
+    template<std::same_as<std::string_view> View>
+    auto send_ping(View data) {
         return m_writer.send_ping(data);
     }
 
@@ -776,9 +805,41 @@ public:
         return m_writer.send_pong(data);
     }
 
+    template<std::same_as<std::string_view> View>
+    auto send_pong(View data) {
+        return m_writer.send_pong(data);
+    }
+
     // 便捷方法：发送Close
     auto send_close(WsCloseCode code = WsCloseCode::Normal, const std::string& reason = "") {
         return m_writer.send_close(code, reason);
+    }
+
+    template<std::same_as<std::string_view> View>
+    auto send_close(WsCloseCode code, View reason) {
+        return m_writer.send_close(code, reason);
+    }
+
+    // 便捷方法：发送单帧
+    auto send_frame(const WsFrame& frame) {
+        return m_writer.send_frame(frame);
+    }
+
+    auto send_frame(WsFrame&& frame) {
+        return m_writer.send_frame(std::move(frame));
+    }
+
+    auto send_frame(WsFrameView frame) {
+        return m_writer.send_frame(frame);
+    }
+
+    // 便捷方法：批量发送多帧
+    auto send_frames(std::span<const WsFrameView> frames) {
+        return m_writer.send_frames(frames);
+    }
+
+    auto send_frames(std::span<const WsFrame> frames) {
+        return m_writer.send_frames(frames);
     }
 
     // 便捷方法：接收消息
@@ -793,7 +854,7 @@ public:
         const WsHeartbeatConfig& heartbeat)
     {
         WsWriterImpl<SocketType> control_writer(m_writer_setting, m_socket, &m_write_mutex);
-        auto res = co_await WsConnImpl<SocketType>::read_ws_message_with_heartbeat(
+        auto res = co_await WsConnImpl<SocketType, Strategy>::read_ws_message_with_heartbeat(
             m_reader, control_writer, message, opcode, heartbeat);
         if (!res) {
             co_return std::unexpected(WsError(kWsConnectionError, "WebSocket heartbeat task failed"));
@@ -806,27 +867,33 @@ public:
         return m_reader.get_frame(frame);
     }
 
+    // 便捷方法：批量零拷贝接收当前缓冲内所有完整帧
+    template<typename Visitor>
+    auto get_frames(Visitor&& visitor) {
+        return m_reader.get_frames(std::forward<Visitor>(visitor));
+    }
+
     friend struct detail::WsSessionUpgradeFlowBase;
-    friend class detail::WsSessionUpgradeOperation<SocketType, false>;
-    friend struct detail::WsSessionTcpUpgradeFlow<SocketType>;
-    friend bool detail::parse_session_upgrade_buffer<WsSessionImpl<SocketType>>(
-        WsSessionImpl<SocketType>&,
+    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, false>;
+    friend struct detail::WsSessionTcpUpgradeFlow<SocketType, Strategy>;
+    friend bool detail::parse_session_upgrade_buffer<WsSessionImpl<SocketType, Strategy>>(
+        WsSessionImpl<SocketType, Strategy>&,
         HttpResponse&,
         const std::string&,
         std::optional<WsError>&);
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    friend class detail::WsSessionUpgradeOperation<SocketType, true>;
-    friend struct detail::WsSessionSslUpgradeState<SocketType>;
+    friend class detail::WsSessionUpgradeOperation<SocketType, Strategy, true>;
+    friend struct detail::WsSessionSslUpgradeState<SocketType, Strategy>;
 #endif
-    friend class WsSessionUpgraderImpl<SocketType>;
+    friend class WsSessionUpgraderImpl<SocketType, Strategy>;
 
 private:
     SocketType& m_socket;
     WsUrl m_url;
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
+    RingBufferType m_ring_buffer;
     galay::kernel::AsyncMutex m_write_mutex;
     WsWriterSetting m_writer_setting;
-    WsReaderImpl<SocketType> m_reader;
+    WsReaderImpl<SocketType, Strategy> m_reader;
     WsWriterImpl<SocketType> m_writer;
     bool m_upgraded;
 };

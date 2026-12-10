@@ -62,7 +62,7 @@ void test_large_single_frame_streaming_over_small_ring_buffer()
 
     // 1. WsFrameReadState (get_frame)
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8192);
+        WsRingBuffer ring(8192);
         WsReaderSetting setting;
         setting.max_frame_size = 1024 * 1024;
         WsFrame out_frame;
@@ -85,7 +85,7 @@ void test_large_single_frame_streaming_over_small_ring_buffer()
 
     // 2. WsMessageReadState (get_message)
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8192);
+        WsRingBuffer ring(8192);
         WsReaderSetting setting;
         setting.max_frame_size = 1024 * 1024;
         setting.max_message_size = 1024 * 1024;
@@ -115,7 +115,7 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
 {
     // WS-BUG-2: Invalid UTF-8 in FIN=0 first fragment must fail immediately before reading FIN=1
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8192);
+        WsRingBuffer ring(8192);
         WsReaderSetting setting;
         std::string out_msg;
         WsOpcode out_op = WsOpcode::Continuation;
@@ -133,7 +133,7 @@ void test_incremental_utf8_close_codes_and_outbound_control_validation()
 
     // Valid 4-byte UTF-8 emoji (F0 9F 9A 80) split across two fragments must succeed
     {
-        RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(8192);
+        WsRingBuffer ring(8192);
         WsReaderSetting setting;
         std::string out_msg;
         WsOpcode out_op = WsOpcode::Continuation;

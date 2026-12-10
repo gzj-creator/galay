@@ -54,6 +54,9 @@
 /// 环形缓冲区
 #include "buffer/ring_buffer.hpp"
 
+/// 环形缓冲区批量零拷贝帧扫描器
+#include "buffer/ring_buffer_scanner.hpp"
+
 /// 单生产者单消费者 typed 环形缓冲区
 #include "buffer/type_ring_buffer.hpp"
 

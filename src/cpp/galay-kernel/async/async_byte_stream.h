@@ -16,6 +16,9 @@
 #include <concepts>
 #include <cstddef>
 #include <expected>
+#include <span>
+#include <string_view>
+#include <sys/uio.h>
 #include <type_traits>
 #include <utility>
 
@@ -72,6 +75,31 @@ concept HandleBackedAsyncByteStream =
     AsyncByteStream<Stream> &&
     requires(const Stream& stream) {
         { stream.handle() } -> std::same_as<GHandle>;
+    };
+
+/**
+ * @brief 支持零拷贝视图与批量完整读写的异步字节流概念
+ * @details 同时约束 `AsyncTcpSocket` 与 `SslSocket`，供上层协议无差别复用单段视图与多段批量写出能力。
+ */
+template<typename Stream>
+concept AsyncBatchByteStream =
+    AsyncByteStream<Stream> &&
+    requires(Stream& stream,
+             char* raw_read,
+             const char* raw_write,
+             size_t len,
+             std::span<char> read_span,
+             std::string_view write_view,
+             std::span<const std::string_view> write_views,
+             std::span<const struct iovec> write_iovs) {
+        { stream.recv(read_span) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.read_exact(raw_read, len) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.read_exact(read_span) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.send(write_view) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.write_all(raw_write, len) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.write_all(write_view) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.write_all(write_views) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
+        { stream.writev_all(write_iovs) } -> byte_stream_detail::ByteStreamAwaitable<size_t>;
     };
 
 } // namespace galay::async

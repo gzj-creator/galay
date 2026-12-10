@@ -89,7 +89,7 @@ bool exercise_builder_clone_move(size_t iteration)
 bool exercise_reader_writer_move(size_t iteration)
 {
     AsyncTcpSocket socket;
-    RingBuffer ring(4096);
+    WsRingBuffer ring(4096);
 
     WsReaderSetting reader_setting;
     WsReaderImpl<AsyncTcpSocket> reader(ring, reader_setting, socket, true, false);
@@ -110,7 +110,7 @@ bool exercise_reader_writer_move(size_t iteration)
 bool exercise_session_and_upgrader_state(size_t)
 {
     AsyncTcpSocket socket;
-    RingBuffer ring(4096);
+    WsRingBuffer ring(4096);
     WsUrl url = make_local_url();
     WsReaderSetting reader_setting;
     WsWriterSetting writer_setting = WsWriterSetting::by_client();

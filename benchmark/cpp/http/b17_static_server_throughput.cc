@@ -56,7 +56,7 @@ static bool read_file(std::string& out) {
 Task<void> handle_static_request(HttpConn conn) {
     auto reader = conn.get_reader();
     auto writer = conn.get_writer();
-    // Stable buffers that outlive each co_await send_view (send_view holds a raw pointer).
+    // Stable buffers that outlive each co_await send(std::string_view) (holds a raw pointer).
     std::string body;
     std::string response;
     static const std::string not_found =
@@ -71,7 +71,7 @@ Task<void> handle_static_request(HttpConn conn) {
         }
 
         if (!read_file(body)) {
-            auto r = co_await writer.send_view(not_found);
+            auto r = co_await writer.send(std::string_view(not_found));
             if (!r) co_return;
             continue;
         }
@@ -84,7 +84,7 @@ Task<void> handle_static_request(HttpConn conn) {
         response.append("\r\nConnection: keep-alive\r\n\r\n");
         response.append(body);
 
-        auto result = co_await writer.send_view(response);
+        auto result = co_await writer.send(std::string_view(response));
         if (!result) co_return;
     }
     co_return;

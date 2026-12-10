@@ -193,9 +193,24 @@ SslRecvAwaitable SslSocket::recv(char* buffer, size_t length)
     return SslRecvAwaitable(m_controller.get(), this, buffer, length);
 }
 
+SslExactRecvAwaitable SslSocket::read_exact(char* buffer, size_t length)
+{
+    return SslExactRecvAwaitable(m_controller.get(), this, buffer, length);
+}
+
 SslSendAwaitable SslSocket::send(const char* buffer, size_t length)
 {
     return SslSendAwaitable(m_controller.get(), this, buffer, length);
+}
+
+SslBatchViewsSendAwaitable SslSocket::write_all(std::span<const std::string_view> chunks)
+{
+    return SslBatchViewsSendAwaitable(m_controller.get(), this, chunks);
+}
+
+SslWritevAllAwaitable SslSocket::writev_all(std::span<const struct iovec> iovecs)
+{
+    return SslWritevAllAwaitable(m_controller.get(), this, iovecs);
 }
 
 SslShutdownAwaitable SslSocket::shutdown()

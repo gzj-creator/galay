@@ -13,6 +13,7 @@
 #define GALAY_WS_WRITER_H
 
 #include "writer_cfg.h"
+#include "ws_ring_buffer.h"
 #include "../../galay-http/common/iovec_utils.h"
 #include "../protoc/ws_frame.h"
 #include "../protoc/ws_error.h"
@@ -21,17 +22,23 @@
 #include "../../galay-kernel/core/task.h"
 #include "../../galay-kernel/async/async_mutex.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <concepts>
 #include <cstdint>
+#include <cstring>
 #include <expected>
+#include <limits.h>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <sys/uio.h>
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -74,11 +81,23 @@ inline constexpr bool is_ws_writer_ssl_socket_v = is_ws_writer_ssl_socket<T>::va
 
 namespace detail {
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsEchoMachine;
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsSslEchoMachine;
+
+#if defined(IOV_MAX)
+inline constexpr size_t kWsMaxWritevIovecs = static_cast<size_t>(IOV_MAX);
+#elif defined(UIO_MAXIOV)
+inline constexpr size_t kWsMaxWritevIovecs = static_cast<size_t>(UIO_MAXIOV);
+#else
+inline constexpr size_t kWsMaxWritevIovecs = 1024;
+#endif
+
+inline constexpr size_t kWsBatchZeroCopyPayloadThreshold = 512;
 
 template<typename SocketType>
 struct WsTcpWritevMachine {
@@ -112,7 +131,9 @@ public:
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        return MachineAction<result_type>::wait_writev(iov_data, iov_count);
+        return MachineAction<result_type>::wait_writev(
+            iov_data,
+            std::min<size_t>(iov_count, kWsMaxWritevIovecs));
     }
 
     void on_read(std::expected<size_t, IOError>) {}
@@ -177,6 +198,26 @@ public:
             return galay::ssl::SslMachineAction<result_type>::complete(true);
         }
 
+        const auto* iov_data = m_writer->get_iovecs_data();
+        const size_t iov_count = m_writer->get_iovecs_count();
+        if (iov_data != nullptr && iov_count > 0) {
+            m_using_writev_cursor = true;
+            const auto sel = galay::ssl::detail::select_ssl_coalesced_chunk(
+                std::span<const struct iovec>(iov_data, iov_count),
+                std::span<char>(m_coalesce));
+            if (sel.invalid_segment) {
+                m_result = std::unexpected(WsError(kWsSendError, "Invalid SSL writev segment"));
+                return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
+            }
+            if (sel.chunk.empty()) {
+                m_result = true;
+                return galay::ssl::SslMachineAction<result_type>::complete(true);
+            }
+            return galay::ssl::SslMachineAction<result_type>::send(
+                sel.chunk.data(), sel.chunk.size());
+        }
+
+        m_using_writev_cursor = false;
         return galay::ssl::SslMachineAction<result_type>::send(
             m_writer->buffer_data() + m_writer->sent_bytes(),
             m_writer->get_remaining_bytes());
@@ -199,7 +240,11 @@ public:
             return;
         }
 
-        m_writer->update_remaining(result.value());
+        if (m_using_writev_cursor) {
+            m_writer->update_remaining_writev(result.value());
+        } else {
+            m_writer->update_remaining(result.value());
+        }
         if (m_writer->get_remaining_bytes() == 0) {
             m_result = true;
         }
@@ -208,6 +253,8 @@ public:
 private:
     WsWriterImpl<SocketType>* m_writer;
     std::optional<result_type> m_result;
+    bool m_using_writev_cursor = false;
+    std::array<char, galay::ssl::detail::kSslBatchCoalesceCap> m_coalesce{};
 };
 #endif
 
@@ -354,6 +401,12 @@ public:
         bool m_pending_prepared = false;
     };
 
+    using DeferredSendPayload = std::variant<std::monostate,
+                                             WsFrame,
+                                             WsFrameView,
+                                             std::span<const WsFrameView>,
+                                             std::span<const WsFrame>>;
+
     /**
      * @brief 构造函数
      * @param setting 写入器配置
@@ -362,6 +415,7 @@ public:
     class SendOperation {
     public:
         using ResultType = std::expected<bool, WsError>;
+        using DeferredPayload = DeferredSendPayload;
         using DirectSendAwaitable = decltype(
             detail::build_send_awaitable(std::declval<SocketType&>(), std::declval<WsWriterImpl&>()));
         using DirectTimedSendAwaitable = decltype(
@@ -384,6 +438,8 @@ public:
                 std::optional<DirectSendAwaitable> inner;
                 bool inner_armed = false;
                 bool inner_completed = false;
+
+                DirectState() noexcept = default;
 
                 DirectState(WsWriterImpl* w, ClaimedSlotLease claimed_lease)
                     : lease(std::move(claimed_lease))
@@ -463,6 +519,9 @@ public:
 
             explicit Awaiter(std::in_place_type_t<ImmediateErrorState>, WsError err) noexcept
                 : m_state(std::in_place_type<ImmediateErrorState>, std::move(err)) {}
+
+            explicit Awaiter(std::in_place_type_t<DirectState>) noexcept
+                : m_state(std::in_place_type<DirectState>) {}
 
             explicit Awaiter(std::in_place_type_t<DirectState>,
                              WsWriterImpl* w,
@@ -576,12 +635,15 @@ public:
         explicit SendOperation(WsError immediate_error) noexcept
             : m_immediate_error(std::move(immediate_error)) {}
 
+        explicit SendOperation(bool immediate_done) noexcept
+            : m_immediate_done(immediate_done) {}
+
         SendOperation(WsWriterImpl* writer,
                       ClaimedSlotLease lease,
-                      std::optional<WsFrame> deferred_frame = std::nullopt) noexcept
+                      DeferredPayload deferred = std::monostate{}) noexcept
             : m_writer(writer)
             , m_lease(std::move(lease))
-            , m_deferred_frame(std::move(deferred_frame)) {}
+            , m_deferred(std::move(deferred)) {}
 
         SendOperation(const SendOperation&) = delete;
         SendOperation& operator=(const SendOperation&) = delete;
@@ -589,18 +651,23 @@ public:
         SendOperation(SendOperation&& other) noexcept
             : m_writer(std::exchange(other.m_writer, nullptr))
             , m_lease(std::move(other.m_lease))
-            , m_deferred_frame(std::move(other.m_deferred_frame))
+            , m_deferred(std::move(other.m_deferred))
             , m_timeout(other.m_timeout)
-            , m_immediate_error(std::move(other.m_immediate_error)) {}
+            , m_immediate_error(std::move(other.m_immediate_error))
+            , m_immediate_done(std::exchange(other.m_immediate_done, false)) {
+            other.m_deferred = std::monostate{};
+        }
 
         SendOperation& operator=(SendOperation&& other) noexcept {
             if (this != &other) {
                 release_unawaited_slot();
                 m_writer = std::exchange(other.m_writer, nullptr);
                 m_lease = std::move(other.m_lease);
-                m_deferred_frame = std::move(other.m_deferred_frame);
+                m_deferred = std::move(other.m_deferred);
+                other.m_deferred = std::monostate{};
                 m_timeout = other.m_timeout;
                 m_immediate_error = std::move(other.m_immediate_error);
+                m_immediate_done = std::exchange(other.m_immediate_done, false);
             }
             return *this;
         }
@@ -610,13 +677,13 @@ public:
         }
 
         bool await_ready() const noexcept {
-            if (m_immediate_error.has_value()) {
+            if (m_immediate_error.has_value() || m_immediate_done) {
                 return true;
             }
             return m_writer != nullptr &&
                    m_lease.owns_slot() &&
                    m_writer->get_remaining_bytes() == 0 &&
-                   !m_deferred_frame.has_value();
+                   std::holds_alternative<std::monostate>(m_deferred);
         }
 
         SendOperation& timeout(std::chrono::milliseconds timeout_ms) & noexcept {
@@ -640,8 +707,13 @@ public:
                 return Awaiter(std::in_place_type<typename Awaiter::ImmediateErrorState>,
                                std::move(err));
             }
+            if (m_immediate_done) {
+                return Awaiter(std::in_place_type<typename Awaiter::DirectState>);
+            }
             auto lease = std::move(m_lease);
-            if (!m_deferred_frame.has_value() && m_writer != nullptr && lease.owns_slot()) {
+            if (std::holds_alternative<std::monostate>(m_deferred) &&
+                m_writer != nullptr &&
+                lease.owns_slot()) {
                 if (!m_timeout.has_value()) {
                     return Awaiter(std::in_place_type<typename Awaiter::DirectState>,
                                    m_writer, std::move(lease));
@@ -649,8 +721,10 @@ public:
                 return Awaiter(std::in_place_type<typename Awaiter::DirectTimedState>,
                                m_writer, std::move(lease), *m_timeout);
             }
+            DeferredPayload deferred = std::move(m_deferred);
+            m_deferred = std::monostate{};
             return Awaiter(m_writer->execute_send(
-                std::move(lease), std::move(m_deferred_frame), m_timeout));
+                std::move(lease), std::move(deferred), m_timeout));
         }
 
         void release_unawaited_slot() noexcept {
@@ -659,9 +733,10 @@ public:
 
         WsWriterImpl* m_writer = nullptr;
         ClaimedSlotLease m_lease;
-        std::optional<WsFrame> m_deferred_frame;
+        DeferredPayload m_deferred;
         std::optional<std::chrono::milliseconds> m_timeout;
         std::optional<WsError> m_immediate_error;
+        bool m_immediate_done = false;
     };
 
     WsWriterImpl(const WsWriterSetting& setting, SocketType& socket)
@@ -749,6 +824,14 @@ public:
         return begin_payload_send(WsOpcode::Text, std::move(text), fin);
     }
 
+    /**
+     * @brief 发送借用视图文本帧（零拷贝 writev，调用方需保证视图底层存储在 co_await 完成前有效）
+     */
+    template<std::same_as<std::string_view> View>
+    SendOperation send_text(View text, bool fin = true) {
+        return begin_frame_view_send(WsFrameView{WsOpcode::Text, fin, text});
+    }
+
     SendOperation send_binary(const std::string& data, bool fin = true) {
         return begin_payload_send(WsOpcode::Binary, data, fin);
     }
@@ -757,16 +840,51 @@ public:
         return begin_payload_send(WsOpcode::Binary, std::move(data), fin);
     }
 
+    /**
+     * @brief 发送借用视图二进制帧（零拷贝 writev，调用方需保证视图底层存储在 co_await 完成前有效）
+     */
+    template<std::same_as<std::string_view> View>
+    SendOperation send_binary(View data, bool fin = true) {
+        return begin_frame_view_send(WsFrameView{WsOpcode::Binary, fin, data});
+    }
+
     SendOperation send_ping(const std::string& data = "") {
         return begin_frame_send(WsFrameParser::create_ping_frame(data));
+    }
+
+    template<std::same_as<std::string_view> View>
+    SendOperation send_ping(View data) {
+        return begin_frame_view_send(WsFrameView{WsOpcode::Ping, true, data});
     }
 
     SendOperation send_pong(const std::string& data = "") {
         return begin_frame_send(WsFrameParser::create_pong_frame(data));
     }
 
+    template<std::same_as<std::string_view> View>
+    SendOperation send_pong(View data) {
+        return begin_frame_view_send(WsFrameView{WsOpcode::Pong, true, data});
+    }
+
     SendOperation send_close(WsCloseCode code = WsCloseCode::Normal, const std::string& reason = "") {
         return begin_frame_send(WsFrameParser::create_close_frame(code, reason));
+    }
+
+    template<std::same_as<std::string_view> View>
+    SendOperation send_close(WsCloseCode code, View reason) {
+        if (2 + reason.size() > 125) {
+            m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
+            return SendOperation(WsError(kWsControlFrameTooLarge));
+        }
+        std::string payload;
+        payload.resize(2 + reason.size());
+        const uint16_t raw_code = static_cast<uint16_t>(code);
+        payload[0] = static_cast<char>((raw_code >> 8) & 0xFFU);
+        payload[1] = static_cast<char>(raw_code & 0xFFU);
+        if (!reason.empty()) {
+            std::memcpy(payload.data() + 2, reason.data(), reason.size());
+        }
+        return begin_payload_send(WsOpcode::Close, std::move(payload), true);
     }
 
     SendOperation send_frame(const WsFrame& frame) {
@@ -775,6 +893,29 @@ public:
 
     SendOperation send_frame(WsFrame&& frame) {
         return begin_frame_send(std::move(frame));
+    }
+
+    /**
+     * @brief 发送借用视图帧（调用方需保证 frame.payload 底层存储在 co_await 完成前有效）
+     */
+    SendOperation send_frame(WsFrameView frame) {
+        return begin_frame_view_send(frame);
+    }
+
+    /**
+     * @brief 批量发送零拷贝帧视图（单次锁抢占 + TCP writev 聚合/零拷贝写出，或 SSL 单缓冲一次写出）
+     * @note 调用方需保证 frames span 及各 payload 底层存储在 co_await 完成前保持有效
+     */
+    SendOperation send_frames(std::span<const WsFrameView> frames) {
+        return begin_frames_batch_send(frames);
+    }
+
+    /**
+     * @brief 批量发送帧数组（单次锁抢占 + TCP writev 聚合/零拷贝写出，或 SSL 单缓冲一次写出）
+     * @note 调用方需保证 frames span 在 co_await 完成前保持有效
+     */
+    SendOperation send_frames(std::span<const WsFrame> frames) {
+        return begin_frames_batch_send(frames);
     }
 
     void prepare_ssl_message(WsOpcode opcode, std::string_view payload, bool fin = true) {
@@ -790,21 +931,18 @@ public:
     }
 
 private:
-    enum class PendingWritevBuffer : uint8_t {
-        kHeader,
-        kPayload,
-    };
-
-    struct PendingWritevSegment {
-        size_t offset = 0;
-        size_t length = 0;
-        PendingWritevBuffer buffer = PendingWritevBuffer::kHeader;
-    };
-
-    struct PendingWritevSnapshot {
-        std::array<PendingWritevSegment, 2> segments{};
-        size_t count = 0;
-    };
+    static WsOpcode batch_item_opcode(const WsFrameView& frame) noexcept { return frame.opcode; }
+    static WsOpcode batch_item_opcode(const WsFrame& frame) noexcept { return frame.header.opcode; }
+    static bool batch_item_fin(const WsFrameView& frame) noexcept { return frame.fin; }
+    static bool batch_item_fin(const WsFrame& frame) noexcept { return frame.header.fin; }
+    static bool batch_item_rsv1(const WsFrameView&) noexcept { return false; }
+    static bool batch_item_rsv1(const WsFrame& frame) noexcept { return frame.header.rsv1; }
+    static bool batch_item_rsv2(const WsFrameView&) noexcept { return false; }
+    static bool batch_item_rsv2(const WsFrame& frame) noexcept { return frame.header.rsv2; }
+    static bool batch_item_rsv3(const WsFrameView&) noexcept { return false; }
+    static bool batch_item_rsv3(const WsFrame& frame) noexcept { return frame.header.rsv3; }
+    static std::string_view batch_item_payload(const WsFrameView& frame) noexcept { return frame.payload; }
+    static std::string_view batch_item_payload(const WsFrame& frame) noexcept { return frame.payload; }
 
     static std::optional<WsError> validate_outbound_frame(WsOpcode opcode,
                                                           bool fin,
@@ -883,13 +1021,55 @@ private:
         return SendOperation(this, std::move(lease));
     }
 
+    SendOperation begin_frame_view_send(WsFrameView frame) {
+        m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
+        if (auto invalid = validate_outbound_frame(
+                frame.opcode, frame.fin, frame.payload.size());
+            invalid.has_value()) {
+            return SendOperation(std::move(*invalid));
+        }
+        galay::kernel::AsyncMutex* claimed_mutex = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex)) {
+            return SendOperation(this, ClaimedSlotLease{}, frame);
+        }
+        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        reset_pending_state();
+        prepare_send_frame_view(frame);
+        return SendOperation(this, std::move(lease));
+    }
+
+    template<typename FrameItem>
+    SendOperation begin_frames_batch_send(std::span<const FrameItem> frames) {
+        m_operation_counters.send_awaitables_started.fetch_add(1, std::memory_order_relaxed);
+        for (const auto& item : frames) {
+            if (auto invalid = validate_outbound_frame(
+                    batch_item_opcode(item),
+                    batch_item_fin(item),
+                    batch_item_payload(item).size());
+                invalid.has_value()) {
+                return SendOperation(std::move(*invalid));
+            }
+        }
+        if (frames.empty()) {
+            return SendOperation(true);
+        }
+        galay::kernel::AsyncMutex* claimed_mutex = nullptr;
+        if (!try_claim_direct_slot(claimed_mutex)) {
+            return SendOperation(this, ClaimedSlotLease{}, frames);
+        }
+        ClaimedSlotLease lease(this, claimed_mutex, true, true);
+        reset_pending_state();
+        prepare_send_frames_batch(frames);
+        return SendOperation(this, std::move(lease));
+    }
+
     auto make_send_awaitable() {
         return detail::build_send_awaitable(*m_socket, *this);
     }
 
     Task<std::expected<bool, WsError>> execute_send(
         ClaimedSlotLease lease,
-        std::optional<WsFrame> deferred_frame,
+        DeferredSendPayload deferred,
         std::optional<std::chrono::milliseconds> timeout_ms)
     {
         if (m_write_mutex == nullptr) {
@@ -922,10 +1102,18 @@ private:
             lease.attach_locked(this, mutex);
         }
 
-        if (deferred_frame.has_value()) {
+        if (!std::holds_alternative<std::monostate>(deferred)) {
             lease.mark_pending_prepared();
             reset_pending_state();
-            prepare_send_frame(std::move(*deferred_frame));
+            if (auto* owned_frame = std::get_if<WsFrame>(&deferred)) {
+                prepare_send_frame(std::move(*owned_frame));
+            } else if (auto* view_frame = std::get_if<WsFrameView>(&deferred)) {
+                prepare_send_frame_view(*view_frame);
+            } else if (auto* view_batch = std::get_if<std::span<const WsFrameView>>(&deferred)) {
+                prepare_send_frames_batch(*view_batch);
+            } else if (auto* frame_batch = std::get_if<std::span<const WsFrame>>(&deferred)) {
+                prepare_send_frames_batch(*frame_batch);
+            }
         }
 
         using SendAwaitableT = decltype(make_send_awaitable());
@@ -982,79 +1170,11 @@ private:
         co_return send_res;
     }
 
-    static bool capture_pending_segment(const struct iovec& segment,
-                                      const std::string& buffer,
-                                      PendingWritevBuffer buffer_kind,
-                                      PendingWritevSnapshot& snapshot) noexcept {
-        if (buffer.empty() || segment.iov_base == nullptr || segment.iov_len == 0) {
-            return false;
-        }
-
-        const auto begin = reinterpret_cast<std::uintptr_t>(buffer.data());
-        const auto current = reinterpret_cast<std::uintptr_t>(segment.iov_base);
-        const auto end = begin + buffer.size();
-        if (current < begin || current >= end) {
-            return false;
-        }
-
-        const size_t offset = static_cast<size_t>(current - begin);
-        if (segment.iov_len > buffer.size() - offset ||
-            snapshot.count >= snapshot.segments.size()) {
-            return false;
-        }
-
-        snapshot.segments[snapshot.count++] = PendingWritevSegment{
-            .offset = offset,
-            .length = segment.iov_len,
-            .buffer = buffer_kind,
-        };
-        return true;
-    }
-
-    static PendingWritevSnapshot snapshot_pending_writev(const WsWriterImpl& writer) noexcept {
-        PendingWritevSnapshot snapshot;
-        const struct iovec* iovecs = writer.m_writev_cursor.data();
-        const size_t iovec_count = writer.m_writev_cursor.count();
-        for (size_t i = 0; i < iovec_count && snapshot.count < snapshot.segments.size(); ++i) {
-            if (capture_pending_segment(
-                    iovecs[i],
-                    writer.m_buffer,
-                    PendingWritevBuffer::kHeader,
-                    snapshot)) {
-                continue;
-            }
-            const bool captured_payload = capture_pending_segment(
-                iovecs[i],
-                writer.m_payload_buffer,
-                PendingWritevBuffer::kPayload,
-                snapshot);
-            if (!captured_payload) {
-                return snapshot;
-            }
-        }
-        return snapshot;
-    }
-
-    void restore_pending_writev(const PendingWritevSnapshot& snapshot) noexcept {
-        if (snapshot.count == 0) {
-            return;
-        }
-
-        m_writev_cursor.clear();
-        for (size_t i = 0; i < snapshot.count; ++i) {
-            const auto& segment = snapshot.segments[i];
-            std::string& buffer =
-                segment.buffer == PendingWritevBuffer::kHeader ? m_buffer : m_payload_buffer;
-            m_writev_cursor.append({
-                buffer.data() + segment.offset,
-                segment.length,
-            });
-        }
-        m_remaining_bytes = m_writev_cursor.remaining_bytes();
-    }
-
     void move_from(WsWriterImpl&& other) noexcept {
-        const PendingWritevSnapshot pending_writev = snapshot_pending_writev(other);
+        const auto old_hdr_begin = reinterpret_cast<std::uintptr_t>(other.m_buffer.data());
+        const size_t old_hdr_size = other.m_buffer.size();
+        const auto old_pay_begin = reinterpret_cast<std::uintptr_t>(other.m_payload_buffer.data());
+        const size_t old_pay_size = other.m_payload_buffer.size();
 
         m_setting = other.m_setting;
         m_socket = other.m_socket;
@@ -1071,7 +1191,28 @@ private:
             m_masking_key[i] = other.m_masking_key[i];
         }
 
-        restore_pending_writev(pending_writev);
+        struct iovec* iovs = m_writev_cursor.data();
+        const size_t iov_count = m_writev_cursor.count();
+        for (size_t i = 0; i < iov_count; ++i) {
+            if (iovs[i].iov_base == nullptr || iovs[i].iov_len == 0) {
+                continue;
+            }
+            const auto current = reinterpret_cast<std::uintptr_t>(iovs[i].iov_base);
+            if (old_hdr_size > 0 &&
+                current >= old_hdr_begin &&
+                current < old_hdr_begin + old_hdr_size) {
+                const size_t offset = static_cast<size_t>(current - old_hdr_begin);
+                iovs[i].iov_base = m_buffer.data() + offset;
+            } else if (old_pay_size > 0 &&
+                       current >= old_pay_begin &&
+                       current < old_pay_begin + old_pay_size) {
+                const size_t offset = static_cast<size_t>(current - old_pay_begin);
+                iovs[i].iov_base = m_payload_buffer.data() + offset;
+            }
+        }
+        m_remaining_bytes = is_tcp_socket_v<SocketType>
+            ? m_writev_cursor.remaining_bytes()
+            : other.m_remaining_bytes;
         other.reset_pending_state();
     }
 
@@ -1132,6 +1273,139 @@ private:
             WsFrameParser::encode_into(m_buffer, frame, m_setting.use_mask);
             m_remaining_bytes = m_buffer.size();
         }
+    }
+
+    void prepare_send_frame_view(WsFrameView frame) {
+        m_payload_buffer.clear();
+        m_writev_cursor.clear();
+        const bool fast_kind = can_use_common_tcp_fast_path(frame.opcode, frame.fin);
+        if (!m_setting.use_mask) {
+            m_buffer.clear();
+            const uint64_t payload_len = static_cast<uint64_t>(frame.payload.size());
+            m_buffer.reserve(ws_frame_header_length(payload_len, false));
+            append_ws_frame_header(
+                m_buffer, frame.opcode, frame.fin, false, false, false, payload_len, false, m_masking_key);
+            m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
+            if (!frame.payload.empty()) {
+                m_writev_cursor.append({const_cast<char*>(frame.payload.data()), frame.payload.size()});
+            }
+        } else {
+            WsFrameParser::encode_message_into(
+                m_buffer, frame.opcode, frame.payload, frame.fin, true);
+            if (!m_buffer.empty()) {
+                m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
+            }
+        }
+        m_remaining_bytes = m_writev_cursor.remaining_bytes();
+        if (fast_kind) {
+            ++m_fast_path_counters.hits;
+        } else {
+            ++m_fast_path_counters.fallbacks;
+        }
+    }
+
+    template<typename FrameItem>
+    void prepare_send_frames_batch(std::span<const FrameItem> frames) {
+        m_payload_buffer.clear();
+        m_buffer.clear();
+        m_writev_cursor.clear();
+        if (frames.empty()) {
+            m_remaining_bytes = 0;
+            return;
+        }
+        if constexpr (std::is_same_v<FrameItem, WsFrameView>) {
+            if (frames.size() == 1) {
+                prepare_send_frame_view(frames[0]);
+                return;
+            }
+        }
+
+        if (m_setting.use_mask) {
+            size_t total_bytes = 0;
+            for (const auto& item : frames) {
+                const auto payload = batch_item_payload(item);
+                total_bytes += ws_frame_header_length(payload.size(), true) + payload.size();
+            }
+            m_buffer.reserve(total_bytes);
+            for (const auto& item : frames) {
+                const auto payload = batch_item_payload(item);
+                uint8_t mask_key[4] = {0, 0, 0, 0};
+                append_ws_frame_header(
+                    m_buffer,
+                    batch_item_opcode(item),
+                    batch_item_fin(item),
+                    batch_item_rsv1(item),
+                    batch_item_rsv2(item),
+                    batch_item_rsv3(item),
+                    payload.size(),
+                    true,
+                    mask_key);
+                if (!payload.empty()) {
+                    const size_t offset = m_buffer.size();
+                    m_buffer.append(payload.data(), payload.size());
+                    WsFrameParser::apply_mask_bytes(
+                        m_buffer.data() + offset, payload.size(), mask_key);
+                }
+                if (can_use_common_tcp_fast_path(batch_item_opcode(item), batch_item_fin(item)) &&
+                    !batch_item_rsv1(item) && !batch_item_rsv2(item) && !batch_item_rsv3(item)) {
+                    ++m_fast_path_counters.hits;
+                } else {
+                    ++m_fast_path_counters.fallbacks;
+                }
+            }
+            if (!m_buffer.empty()) {
+                m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
+            }
+            m_remaining_bytes = m_writev_cursor.remaining_bytes();
+            return;
+        }
+
+        size_t buffer_bytes = 0;
+        size_t zero_copy_count = 0;
+        for (const auto& item : frames) {
+            const auto payload = batch_item_payload(item);
+            buffer_bytes += ws_frame_header_length(payload.size(), false);
+            if (payload.size() > detail::kWsBatchZeroCopyPayloadThreshold) {
+                ++zero_copy_count;
+            } else {
+                buffer_bytes += payload.size();
+            }
+        }
+
+        m_buffer.reserve(buffer_bytes);
+        m_writev_cursor.reserve(1 + zero_copy_count * 2);
+        size_t run_offset = 0;
+        for (const auto& item : frames) {
+            const auto opcode = batch_item_opcode(item);
+            const bool fin = batch_item_fin(item);
+            const bool rsv1 = batch_item_rsv1(item);
+            const bool rsv2 = batch_item_rsv2(item);
+            const bool rsv3 = batch_item_rsv3(item);
+            const auto payload = batch_item_payload(item);
+            append_ws_frame_header(
+                m_buffer, opcode, fin, rsv1, rsv2, rsv3, payload.size(), false, m_masking_key);
+            if (payload.size() > detail::kWsBatchZeroCopyPayloadThreshold) {
+                const size_t run_len = m_buffer.size() - run_offset;
+                if (run_len > 0) {
+                    m_writev_cursor.append({const_cast<char*>(m_buffer.data()) + run_offset, run_len});
+                }
+                m_writev_cursor.append({const_cast<char*>(payload.data()), payload.size()});
+                run_offset = m_buffer.size();
+            } else if (!payload.empty()) {
+                m_buffer.append(payload.data(), payload.size());
+            }
+
+            if (can_use_common_tcp_fast_path(opcode, fin) && !rsv1 && !rsv2 && !rsv3) {
+                ++m_fast_path_counters.hits;
+            } else {
+                ++m_fast_path_counters.fallbacks;
+            }
+        }
+        if (m_buffer.size() > run_offset) {
+            m_writev_cursor.append(
+                {const_cast<char*>(m_buffer.data()) + run_offset, m_buffer.size() - run_offset});
+        }
+        m_remaining_bytes = m_writev_cursor.remaining_bytes();
     }
 
     template<typename FrameArg>
@@ -1224,8 +1498,10 @@ private:
     FastPathCounters m_fast_path_counters;
     uint8_t m_masking_key[4];
 
-    friend struct detail::WsEchoMachine<SocketType>;
-    friend struct detail::WsSslEchoMachine<SocketType>;
+    template<typename S, RingBufferBackendStrategy Strategy>
+    friend struct detail::WsEchoMachine;
+    template<typename S, RingBufferBackendStrategy Strategy>
+    friend struct detail::WsSslEchoMachine;
 };
 
 using WsWriter = WsWriterImpl<AsyncTcpSocket>;

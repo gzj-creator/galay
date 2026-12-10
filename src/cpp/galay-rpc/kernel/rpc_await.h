@@ -16,10 +16,15 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
+#include <algorithm>
 #include <array>
 #include <expected>
+#include <limits.h>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -31,6 +36,16 @@ using ::galay::utils::RingBufferBackendStrategy;
 using ::galay::utils::RingBuffer;
 
 namespace detail {
+
+#if defined(IOV_MAX)
+inline constexpr size_t kRpcMaxWritevIovecs = static_cast<size_t>(IOV_MAX);
+#elif defined(UIO_MAXIOV)
+inline constexpr size_t kRpcMaxWritevIovecs = static_cast<size_t>(UIO_MAXIOV);
+#else
+inline constexpr size_t kRpcMaxWritevIovecs = 1024;
+#endif
+
+inline constexpr size_t kRpcBatchZeroCopyPayloadThreshold = 512;
 
 /**
  * @brief 准备环形缓冲区的读取窗口
@@ -216,7 +231,7 @@ public:
     /// @return 满足所检查条件时返回 true，否则返回 false
     bool is_complete() const
     {
-        return m_error.has_value() || m_iovec_head >= m_iovec_count;
+        return m_error.has_value() || m_iovec_head >= active_iovec_total();
     }
 
     /// @brief 准备写入iovec（默认无额外准备）
@@ -228,10 +243,17 @@ public:
 
     /// @brief 获取写入iovec数组指针
     /// @return struct iovec* 指针
-    const struct iovec* write_iovecs_data() const { return m_iovecs.data() + m_iovec_head; }
+    const struct iovec* write_iovecs_data() const
+    {
+        return active_iovecs_ptr() + m_iovec_head;
+    }
     /// @brief 获取写入iovec数量
     /// @return 对应的大小或数量
-    size_t write_iovecs_count() const { return m_iovec_count - m_iovec_head; }
+    size_t write_iovecs_count() const
+    {
+        const size_t total = active_iovec_total();
+        return m_iovec_head >= total ? 0 : (total - m_iovec_head);
+    }
 
     /// @brief 处理已写入的字节数
     /// @param bytes_written 已写入字节数
@@ -239,14 +261,16 @@ public:
     void on_bytes_written(size_t bytes_written)
     {
         size_t consumed = bytes_written;
-        while (m_iovec_head < m_iovec_count && consumed >= m_iovecs[m_iovec_head].iov_len) {
-            consumed -= m_iovecs[m_iovec_head].iov_len;
+        struct iovec* iovs = active_iovecs_mutable_ptr();
+        const size_t total = active_iovec_total();
+        while (m_iovec_head < total && consumed >= iovs[m_iovec_head].iov_len) {
+            consumed -= iovs[m_iovec_head].iov_len;
             ++m_iovec_head;
         }
-        if (m_iovec_head < m_iovec_count && consumed > 0) {
-            auto* base = static_cast<char*>(m_iovecs[m_iovec_head].iov_base);
-            m_iovecs[m_iovec_head].iov_base = base + consumed;
-            m_iovecs[m_iovec_head].iov_len -= consumed;
+        if (m_iovec_head < total && consumed > 0) {
+            auto* base = static_cast<char*>(iovs[m_iovec_head].iov_base);
+            iovs[m_iovec_head].iov_base = base + consumed;
+            iovs[m_iovec_head].iov_len -= consumed;
         }
     }
 
@@ -276,19 +300,48 @@ public:
     }
 
 protected:
-    /// @brief 清空内联 iovec 数组
+    /// @brief 清空写入 iovec
     void clear_iovecs() noexcept
     {
         m_iovec_head = 0;
         m_iovec_count = 0;
+        m_overflow_iovecs.clear();
+        m_using_overflow = false;
     }
 
-    /// @brief 追加一个写入 iovec（最多 kMaxInlineIovecs 段）
-    void push_iovec(void* base, size_t len) noexcept
+    /// @brief 预留写入 iovec 容量（超过内联上限时自动提升为堆数组）
+    void reserve_iovecs(size_t capacity)
     {
-        if (m_iovec_count < kMaxInlineIovecs) {
-            m_iovecs[m_iovec_count++] = iovec{base, len};
+        if (capacity <= kMaxInlineIovecs && !m_using_overflow) {
+            return;
         }
+        if (!m_using_overflow) {
+            m_overflow_iovecs.reserve(std::max(capacity, m_iovec_count));
+            for (size_t i = m_iovec_head; i < m_iovec_count; ++i) {
+                m_overflow_iovecs.push_back(m_iovecs[i]);
+            }
+            m_iovec_head = 0;
+            m_iovec_count = 0;
+            m_using_overflow = true;
+        } else {
+            m_overflow_iovecs.reserve(capacity);
+        }
+    }
+
+    /// @brief 追加一个写入 iovec（<= 8 段栈上内联，> 8 段自动溢出）
+    void push_iovec(void* base, size_t len)
+    {
+        if (len == 0) {
+            return;
+        }
+        if (!m_using_overflow) {
+            if (m_iovec_count < kMaxInlineIovecs) {
+                m_iovecs[m_iovec_count++] = iovec{base, len};
+                return;
+            }
+            reserve_iovecs(kMaxInlineIovecs * 2);
+        }
+        m_overflow_iovecs.push_back(iovec{base, len});
     }
 
     /// @brief 设置写入错误
@@ -300,9 +353,26 @@ protected:
     }
 
 private:
+    size_t active_iovec_total() const noexcept
+    {
+        return m_using_overflow ? m_overflow_iovecs.size() : m_iovec_count;
+    }
+
+    const struct iovec* active_iovecs_ptr() const noexcept
+    {
+        return m_using_overflow ? m_overflow_iovecs.data() : m_iovecs.data();
+    }
+
+    struct iovec* active_iovecs_mutable_ptr() noexcept
+    {
+        return m_using_overflow ? m_overflow_iovecs.data() : m_iovecs.data();
+    }
+
     std::array<struct iovec, kMaxInlineIovecs> m_iovecs{};  ///< 内联写入iovec数组（0堆分配）
+    std::vector<struct iovec> m_overflow_iovecs;            ///< 大批次溢出iovec数组
     size_t m_iovec_head = 0;                                ///< 当前未写完的首段索引
-    size_t m_iovec_count = 0;                               ///< 有效iovec总数
+    size_t m_iovec_count = 0;                               ///< 有效内联iovec总数
+    bool m_using_overflow = false;                          ///< 是否启用溢出存储
     std::optional<RpcError> m_error;                        ///< 可选的错误信息
 };
 
@@ -335,6 +405,31 @@ public:
 
 private:
     std::vector<char> m_data;  ///< 持有的数据缓冲区
+};
+
+/**
+ * @brief 字符串持有写入状态（移动持有 std::string，0 拷贝）
+ */
+class RpcStringWriteState : public RpcWriteStateBase<>
+{
+public:
+    explicit RpcStringWriteState(std::string&& data)
+        : m_data(std::move(data))
+    {
+        if (!m_data.empty()) {
+            push_iovec(m_data.data(), m_data.size());
+        }
+    }
+
+private:
+    RpcStringWriteState(const RpcStringWriteState&) = delete;
+    RpcStringWriteState& operator=(const RpcStringWriteState&) = delete;
+public:
+    RpcStringWriteState(RpcStringWriteState&&) = delete;
+    RpcStringWriteState& operator=(RpcStringWriteState&&) = delete;
+
+private:
+    std::string m_data;
 };
 
 /**
@@ -456,7 +551,7 @@ struct RpcWritevMachine
 
         return MachineAction<result_type>::wait_writev(
             m_state->write_iovecs_data(),
-            m_state->write_iovecs_count());
+            std::min<size_t>(m_state->write_iovecs_count(), kRpcMaxWritevIovecs));
     }
 
     /// @brief 读取完成回调（写入状态机中无操作）

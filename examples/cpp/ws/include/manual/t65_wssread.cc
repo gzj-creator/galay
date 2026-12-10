@@ -15,7 +15,7 @@ int main() {
     using galay::utils::RingBuffer;
     using namespace galay::websocket;
 
-    RingBuffer ring(1024);
+    WsRingBuffer ring(1024);
     WsReaderSetting setting;
 
     galay::ssl::SslSocket ssl_socket(nullptr);

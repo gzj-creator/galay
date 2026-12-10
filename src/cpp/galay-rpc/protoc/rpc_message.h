@@ -31,9 +31,11 @@
 #include "rpc_base.h"
 #include "rpc_error.h"
 #include "../kernel/rpc_metadata.h"
+#include <array>
 #include <cstring>
 #include <expected>
 #include <limits>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -71,6 +73,50 @@ struct RpcPayloadView {
     /// @brief 判断payload是否为空
     /// @return 为空时返回 true，否则返回 false
     bool empty() const { return size() == 0; }
+};
+
+/**
+ * @brief RPC 请求 metadata 零拷贝条目视图
+ */
+struct RpcMetadataEntryView {
+    std::string_view key;
+    std::string_view value;
+};
+
+/**
+ * @brief RPC 请求零拷贝视图（仅在同步回调生命周期内有效）
+ */
+struct RpcRequestView {
+    uint32_t request_id = 0;
+    RpcCallMode call_mode = RpcCallMode::UNARY;
+    bool end_of_stream = true;
+    std::string_view service_name;
+    std::string_view method_name;
+    std::string_view payload;
+    std::span<const RpcMetadataEntryView> metadata;
+
+    std::string_view find_metadata(std::string_view key,
+                                   std::string_view default_value = {}) const noexcept {
+        for (const auto& entry : metadata) {
+            if (entry.key == key) {
+                return entry.value;
+            }
+        }
+        return default_value;
+    }
+};
+
+/**
+ * @brief RPC 响应零拷贝视图（仅在同步回调生命周期内有效）
+ */
+struct RpcResponseView {
+    uint32_t request_id = 0;
+    RpcCallMode call_mode = RpcCallMode::UNARY;
+    bool end_of_stream = true;
+    RpcErrorCode error_code = RpcErrorCode::kOk;
+    std::string_view payload;
+
+    bool is_ok() const noexcept { return error_code == RpcErrorCode::kOk; }
 };
 
 /**

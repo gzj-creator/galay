@@ -17,7 +17,7 @@
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
 namespace galay::websocket {
-    template<typename SocketType>
+    template<typename SocketType, ::galay::utils::RingBufferBackendStrategy Strategy>
     class WsConnImpl;  // 前向声明
 }
 
@@ -152,7 +152,7 @@ public:
     friend class HttpRouter;
 
     // 允许WsConnImpl访问私有成员（用于从HttpConnImpl构造）
-    template<typename S>
+    template<typename S, ::galay::utils::RingBufferBackendStrategy Strategy>
     friend class galay::websocket::WsConnImpl;
 
     // 允许Http2ConnImpl访问私有成员（用于h2c升级）

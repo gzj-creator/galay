@@ -4117,6 +4117,126 @@ struct ExactStreamMachine {
     }
 };
 
+template <typename SegmentT>
+constexpr const char* write_segment_data(const SegmentT& seg) noexcept {
+    if constexpr (std::is_same_v<SegmentT, struct iovec>) {
+        return static_cast<const char*>(seg.iov_base);
+    } else {
+        return seg.data();
+    }
+}
+
+template <typename SegmentT>
+constexpr size_t write_segment_size(const SegmentT& seg) noexcept {
+    if constexpr (std::is_same_v<SegmentT, struct iovec>) {
+        return seg.iov_len;
+    } else {
+        return seg.size();
+    }
+}
+
+/**
+ * @brief 一次 await 内完成多段连续切片（`struct iovec` 或 `std::string_view`）的完整写出。
+ *
+ * 不修改调用方传入的切片数组；在固定大小 64 段内联窗口上维护偏移游标，
+ * 自动处理部分写入续传以及超过 `IOV_MAX` 的分段窗口推进，零堆分配、零子协程分配。
+ */
+template <typename SegmentT>
+struct ExactSegmentsWriteMachine {
+    using result_type = std::expected<size_t, IOError>;
+    static constexpr SequenceOwnerDomain kSequenceOwnerDomain = SequenceOwnerDomain::Write;
+    static constexpr size_t kWindowCap = 64;
+
+    std::span<const SegmentT> segments{};
+    size_t seg_index = 0;
+    size_t head_offset = 0;
+    size_t total_written = 0;
+    std::optional<IOError> error{};
+    std::array<struct iovec, kWindowCap> window{};
+
+    MachineAction<result_type> advance() {
+        if (error.has_value()) {
+            return MachineAction<result_type>::fail(*error);
+        }
+        while (seg_index < segments.size()) {
+            const size_t seg_len = write_segment_size(segments[seg_index]);
+            const char* seg_ptr = write_segment_data(segments[seg_index]);
+            if (seg_ptr == nullptr && seg_len != 0) {
+                return MachineAction<result_type>::fail(IOError(kParamInvalid, 0));
+            }
+            if (head_offset < seg_len) {
+                break;
+            }
+            ++seg_index;
+            head_offset = 0;
+        }
+        if (seg_index >= segments.size()) {
+            return MachineAction<result_type>::complete(total_written);
+        }
+
+        size_t count = 0;
+        window[count++] = iovec{
+            const_cast<char*>(write_segment_data(segments[seg_index]) + head_offset),
+            write_segment_size(segments[seg_index]) - head_offset,
+        };
+        for (size_t idx = seg_index + 1; idx < segments.size() && count < kWindowCap; ++idx) {
+            const size_t seg_len = write_segment_size(segments[idx]);
+            if (seg_len == 0) {
+                continue;
+            }
+            const char* seg_ptr = write_segment_data(segments[idx]);
+            if (seg_ptr == nullptr) {
+                return MachineAction<result_type>::fail(IOError(kParamInvalid, 0));
+            }
+            window[count++] = iovec{const_cast<char*>(seg_ptr), seg_len};
+        }
+
+        if (count == 1) {
+            return MachineAction<result_type>::wait_write(
+                static_cast<const char*>(window[0].iov_base), window[0].iov_len);
+        }
+        return MachineAction<result_type>::wait_writev(window.data(), count);
+    }
+
+    void on_read(std::expected<size_t, IOError> result) {
+        (void)result;
+        error = IOError(kNotReady, 0);
+    }
+
+    void on_write(std::expected<size_t, IOError> result) {
+        if (!result) {
+            error = result.error();
+            return;
+        }
+        if (result.value() == 0) {
+            error = IOError(kDisconnectError, 0);
+            return;
+        }
+        size_t remaining = result.value();
+        total_written += remaining;
+        while (remaining > 0 && seg_index < segments.size()) {
+            const size_t seg_len = write_segment_size(segments[seg_index]);
+            if (seg_len <= head_offset) {
+                ++seg_index;
+                head_offset = 0;
+                continue;
+            }
+            const size_t avail = seg_len - head_offset;
+            if (remaining < avail) {
+                head_offset += remaining;
+                remaining = 0;
+            } else {
+                remaining -= avail;
+                ++seg_index;
+                head_offset = 0;
+            }
+        }
+    }
+};
+
+using ExactWritevMachine = ExactSegmentsWriteMachine<struct iovec>;
+using ExactViewsWriteMachine = ExactSegmentsWriteMachine<std::string_view>;
+
 }  // namespace detail
 
 

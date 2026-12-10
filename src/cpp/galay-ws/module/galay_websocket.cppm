@@ -14,6 +14,7 @@ export extern "C++" {
 #include "../client/ws_client.h"
 #include "../kernel/ws_conn.h"
 #include "../kernel/ws_reader.h"
+#include "../kernel/ws_ring_buffer.h"
 #include "../kernel/reader_cfg.h"
 #include "../client/ws_session.h"
 #include "../server/ws_upgrade.h"

@@ -88,6 +88,21 @@ static_assert(!std::is_copy_constructible_v<galay::rpc::detail::StreamFrameWrite
 static_assert(!std::is_copy_assignable_v<galay::rpc::detail::StreamFrameWriteState>);
 static_assert(!std::is_move_constructible_v<galay::rpc::detail::StreamFrameWriteState>);
 static_assert(!std::is_move_assignable_v<galay::rpc::detail::StreamFrameWriteState>);
+static_assert(!std::is_copy_constructible_v<galay::rpc::detail::RpcBatchRequestsWriteState>);
+static_assert(!std::is_move_constructible_v<galay::rpc::detail::RpcBatchRequestsWriteState>);
+static_assert(!std::is_copy_constructible_v<galay::rpc::detail::RpcBatchResponsesWriteState>);
+static_assert(!std::is_move_constructible_v<galay::rpc::detail::RpcBatchResponsesWriteState>);
+static_assert(!std::is_copy_constructible_v<SendRpcExactWriteAwaitable<AsyncTcpSocket::ExactWriteAwaitable>>);
+static_assert(std::is_nothrow_move_constructible_v<SendRpcExactWriteAwaitable<AsyncTcpSocket::ExactWriteAwaitable>>);
+static_assert(!std::is_copy_constructible_v<SendRpcExactWriteAwaitable<AsyncTcpSocket::ExactViewsWriteAwaitable>>);
+static_assert(std::is_nothrow_move_constructible_v<SendRpcExactWriteAwaitable<AsyncTcpSocket::ExactViewsWriteAwaitable>>);
+static_assert(!std::is_copy_constructible_v<galay::rpc::detail::StreamBatchWriteState>);
+static_assert(!std::is_move_constructible_v<galay::rpc::detail::StreamBatchWriteState>);
+
+static_assert(std::is_trivially_copyable_v<RpcMetadataEntryView>);
+static_assert(std::is_trivially_copyable_v<RpcRequestView>);
+static_assert(std::is_trivially_copyable_v<RpcResponseView>);
+static_assert(std::is_trivially_copyable_v<StreamMessageView>);
 
 static_assert(std::is_copy_constructible_v<RpcHeader>);
 static_assert(std::is_copy_assignable_v<RpcHeader>);

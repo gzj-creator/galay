@@ -136,6 +136,44 @@ inline void shutdown_raw_fd(int fd, const char* stage) noexcept {
 template<bool IsWrite, AsyncByteStream Stream, typename BytePtr>
 inline Task<std::expected<void, RpcError>>
 transfer_exact(Stream& stream, BytePtr buf, size_t len, std::optional<RpcClock::time_point> deadline) {
+    if (len == 0) {
+        co_return std::expected<void, RpcError>{};
+    }
+
+    if constexpr ((IsWrite && requires { stream.write_all(buf, len); }) ||
+                  (!IsWrite && requires { stream.read_exact(buf, len); })) {
+        auto make_exact_op = [&]() {
+            if constexpr (IsWrite) {
+                return stream.write_all(buf, len);
+            } else {
+                return stream.read_exact(buf, len);
+            }
+        };
+        using ExactResult = decltype(make_exact_op().await_resume());
+        std::optional<ExactResult> exact_res;
+        if (deadline.has_value()) {
+            const auto rem = remaining_timeout_ms(deadline);
+            if (rem->count() <= 0) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kDeadlineExceeded, "TLS RPC call deadline exceeded"));
+            }
+            if constexpr (requires { make_exact_op().timeout(*rem); }) {
+                exact_res.emplace(co_await make_exact_op().timeout(*rem));
+            }
+        }
+        if (!exact_res.has_value()) {
+            exact_res.emplace(co_await make_exact_op());
+        }
+        if (!exact_res->has_value()) {
+            const auto fallback = IsWrite ? RpcErrorCode::kInternalError : RpcErrorCode::kConnectionClosed;
+            const auto code = (deadline.has_value() && is_stream_timeout_error(exact_res->error()))
+                ? RpcErrorCode::kDeadlineExceeded
+                : fallback;
+            co_return std::unexpected(RpcError(code, exact_res->error().message()));
+        }
+        co_return std::expected<void, RpcError>{};
+    }
+
     auto make_op = [&](size_t offset) {
         if constexpr (IsWrite) {
             return stream.send(buf + offset, len - offset);

@@ -17,7 +17,7 @@
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/core/task.h"
 #include "../../galay-utils/buffer/bytes.hpp"
-#include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "ws_ring_buffer.h"
 
 namespace galay::websocket
 {
@@ -27,7 +27,8 @@ using namespace galay::kernel;
 using ::galay::utils::Bytes;
 using ::galay::utils::RingBuffer;
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsConnImpl;
 
 namespace detail {
@@ -177,18 +178,18 @@ inline bool try_prepare_ws_echo_zero_copy(ConnT* conn,
     return true;
 }
 
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 struct WsEchoMachine {
     using result_type = std::expected<bool, WsError>;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::ReadWrite;
     using DirectSendState = WsEchoDirectSendState;
 
-    static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType>* conn, WsWriterSetting setting) {
+    static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType, Strategy>* conn, WsWriterSetting setting) {
         setting.use_mask = !conn->m_is_server;
         return setting;
     }
 
-    WsEchoMachine(WsConnImpl<SocketType>* conn,
+    WsEchoMachine(WsConnImpl<SocketType, Strategy>* conn,
                   const WsReaderSetting& reader_setting,
                   WsWriterSetting writer_setting,
                   std::string& message,
@@ -478,9 +479,9 @@ private:
         m_read_state.reset_for_next_message();
     }
 
-    WsConnImpl<SocketType>* m_conn;
+    WsConnImpl<SocketType, Strategy>* m_conn;
     WsReaderSetting m_reader_setting;
-    WsMessageReadState m_read_state;
+    WsMessageReadState<Strategy> m_read_state;
     WsWriterImpl<SocketType> m_writer;
     std::string* m_message;
     WsOpcode* m_opcode;
@@ -494,18 +495,18 @@ private:
 };
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 struct WsSslEchoMachine {
     using result_type = std::expected<bool, WsError>;
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::ReadWrite;
     using DirectSendState = WsEchoDirectSendState;
 
-    static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType>* conn, WsWriterSetting setting) {
+    static WsWriterSetting resolve_writer_setting(WsConnImpl<SocketType, Strategy>* conn, WsWriterSetting setting) {
         setting.use_mask = !conn->m_is_server;
         return setting;
     }
 
-    WsSslEchoMachine(WsConnImpl<SocketType>* conn,
+    WsSslEchoMachine(WsConnImpl<SocketType, Strategy>* conn,
                      const WsReaderSetting& reader_setting,
                      WsWriterSetting writer_setting,
                      std::string& message,
@@ -793,9 +794,9 @@ private:
         m_read_state.reset_for_next_message();
     }
 
-    WsConnImpl<SocketType>* m_conn;
+    WsConnImpl<SocketType, Strategy>* m_conn;
     WsReaderSetting m_reader_setting;
-    WsMessageReadState m_read_state;
+    WsMessageReadState<Strategy> m_read_state;
     WsWriterImpl<SocketType> m_writer;
     std::string* m_message_ptr;
     WsOpcode* m_opcode_ptr;
@@ -812,13 +813,14 @@ struct WsOwnedEchoStorage {
     WsOpcode m_opcode = WsOpcode::Close;
 };
 
-template<typename SocketType>
-struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType> {
-    explicit WsSslEchoLoopMachine(WsConnImpl<SocketType>* conn,
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType, Strategy> {
+    explicit WsSslEchoLoopMachine(WsConnImpl<SocketType, Strategy>* conn,
                                   const WsReaderSetting& reader_setting,
                                   WsWriterSetting writer_setting)
         : WsOwnedEchoStorage{}
-        , WsSslEchoMachine<SocketType>(
+        , WsSslEchoMachine<SocketType, Strategy>(
               conn, reader_setting, writer_setting, this->m_message, this->m_opcode, false, true) {}
 
     WsSslEchoLoopMachine(const WsSslEchoLoopMachine&) = delete;
@@ -826,7 +828,8 @@ struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType> {
 
     WsSslEchoLoopMachine(WsSslEchoLoopMachine&& other) noexcept
         : WsOwnedEchoStorage(std::move(static_cast<WsOwnedEchoStorage&>(other)))
-        , WsSslEchoMachine<SocketType>(std::move(static_cast<WsSslEchoMachine<SocketType>&>(other))) {
+        , WsSslEchoMachine<SocketType, Strategy>(
+              std::move(static_cast<WsSslEchoMachine<SocketType, Strategy>&>(other))) {
         this->rebind_storage(this->m_message, this->m_opcode);
     }
 
@@ -834,8 +837,8 @@ struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType> {
         if (this != &other) {
             static_cast<WsOwnedEchoStorage&>(*this) =
                 std::move(static_cast<WsOwnedEchoStorage&>(other));
-            static_cast<WsSslEchoMachine<SocketType>&>(*this) =
-                std::move(static_cast<WsSslEchoMachine<SocketType>&>(other));
+            static_cast<WsSslEchoMachine<SocketType, Strategy>&>(*this) =
+                std::move(static_cast<WsSslEchoMachine<SocketType, Strategy>&>(other));
             this->rebind_storage(this->m_message, this->m_opcode);
         }
         return *this;
@@ -850,10 +853,11 @@ struct WsSslEchoLoopMachine : WsOwnedEchoStorage, WsSslEchoMachine<SocketType> {
  * @tparam SocketType Socket类型（AsyncTcpSocket 或 SslSocket）
  * @details 封装WebSocket连接的底层资源，不持有reader/writer，通过接口构造返回
  */
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 class WsConnImpl
 {
 public:
+    using RingBufferType = WsRingBufferOf<Strategy>;
     /**
      * @brief 回显操作统计计数器
      */
@@ -873,9 +877,31 @@ public:
      * @return 接管原 HTTP 连接 socket 和缓冲区的 WebSocket 连接
      * @note 升级之后HttpConn不再可用
      */
-    static WsConnImpl<SocketType> from(galay::http::HttpConnImpl<SocketType>&& http_conn, bool is_server = true)
+    static WsConnImpl<SocketType, Strategy> from(
+        galay::http::HttpConnImpl<SocketType>&& http_conn,
+        bool is_server = true)
     {
-        return WsConnImpl<SocketType>(std::move(http_conn.m_socket), std::move(http_conn.m_ring_buffer), is_server);
+        if constexpr (Strategy == RingBufferBackendStrategy::Vector) {
+            return WsConnImpl<SocketType, Strategy>(
+                std::move(http_conn.m_socket),
+                std::move(http_conn.m_ring_buffer),
+                is_server);
+        } else {
+            const size_t capacity = std::max<size_t>(http_conn.m_ring_buffer.capacity(), 8192);
+            RingBufferType ws_ring_buffer(capacity);
+            if (http_conn.m_ring_buffer.readable() > 0) {
+                std::array<std::span<const std::byte>, 2> spans{};
+                const size_t span_count = http_conn.m_ring_buffer.read_spans(spans);
+                for (size_t i = 0; i < span_count; ++i) {
+                    const size_t written = ws_ring_buffer.try_write_batch(spans[i]);
+                    http_conn.m_ring_buffer.consume(written);
+                }
+            }
+            return WsConnImpl<SocketType, Strategy>(
+                std::move(http_conn.m_socket),
+                std::move(ws_ring_buffer),
+                is_server);
+        }
     }
 
     /**
@@ -884,7 +910,7 @@ public:
      * @param ring_buffer 环形缓冲区
      * @param is_server 是否按服务端规则处理帧
      */
-    WsConnImpl(SocketType&& socket, RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>&& ring_buffer, bool is_server = true)
+    WsConnImpl(SocketType&& socket, RingBufferType&& ring_buffer, bool is_server = true)
         : m_socket(std::move(socket))
         , m_ring_buffer(std::move(ring_buffer))
         , m_is_server(is_server)
@@ -933,19 +959,19 @@ public:
 
     /**
      * @brief 获取RingBuffer引用
-     * @return RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& 引用
+     * @return RingBufferType& 引用
      */
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
+    RingBufferType& ring_buffer() { return m_ring_buffer; }
 
     /**
      * @brief 获取WsReader
      * @param setting WsReaderSetting配置
-     * @return WsReaderImpl<SocketType> Reader对象
+     * @return WsReaderImpl<SocketType, Strategy> Reader对象
      */
-    WsReaderImpl<SocketType> get_reader(const WsReaderSetting& setting = WsReaderSetting()) {
+    WsReaderImpl<SocketType, Strategy> get_reader(const WsReaderSetting& setting = WsReaderSetting()) {
         // use_mask: 客户端需要mask，服务器不需要
         bool use_mask = !m_is_server;
-        return WsReaderImpl<SocketType>(
+        return WsReaderImpl<SocketType, Strategy>(
             m_ring_buffer, setting, m_socket, m_is_server, use_mask, ensure_fragment_progress());
     }
 
@@ -1000,7 +1026,7 @@ public:
             return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
                        &m_socket,
-                       detail::WsSslEchoLoopMachine<SocketType>(this, reader_setting, writer_setting))
+                       detail::WsSslEchoLoopMachine<SocketType, Strategy>(this, reader_setting, writer_setting))
                 .build();
 #else
             static_assert(!sizeof(SocketType), "SSL support is disabled");
@@ -1008,7 +1034,7 @@ public:
         } else {
             return AwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
-                       detail::WsEchoMachine<SocketType>(
+                       detail::WsEchoMachine<SocketType, Strategy>(
                            this,
                            reader_setting,
                            writer_setting,
@@ -1055,7 +1081,7 @@ public:
      * @brief 在已持有的 reader/writer 上执行带 Ping/Pong 心跳与超时断连的消息读取
      */
     static galay::kernel::Task<std::expected<bool, WsError>> read_ws_message_with_heartbeat(
-        WsReaderImpl<SocketType>& reader,
+        WsReaderImpl<SocketType, Strategy>& reader,
         WsWriterImpl<SocketType>& writer,
         std::string& message,
         WsOpcode& opcode,
@@ -1167,10 +1193,10 @@ public:
     // 允许WsServerImpl访问私有成员
     template<typename S>
     friend class WsServerImpl;
-    friend struct detail::WsEchoMachine<SocketType>;
-    friend struct detail::WsSslEchoMachine<SocketType>;
+    friend struct detail::WsEchoMachine<SocketType, Strategy>;
+    friend struct detail::WsSslEchoMachine<SocketType, Strategy>;
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    friend struct detail::WsSslEchoLoopMachine<SocketType>;
+    friend struct detail::WsSslEchoLoopMachine<SocketType, Strategy>;
 #endif
 
 private:
@@ -1186,7 +1212,7 @@ private:
             return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
                        &m_socket,
-                       detail::WsSslEchoMachine<SocketType>(
+                       detail::WsSslEchoMachine<SocketType, Strategy>(
                            this, reader_setting, writer_setting, message, opcode, preserve_message))
                 .build();
 #else
@@ -1195,7 +1221,7 @@ private:
         } else {
             return AwaitableBuilder<ResultType>::from_state_machine(
                        m_socket.controller(),
-                       detail::WsEchoMachine<SocketType>(
+                       detail::WsEchoMachine<SocketType, Strategy>(
                            this, reader_setting, writer_setting, message, opcode, preserve_message))
                 .build();
         }
@@ -1215,8 +1241,8 @@ private:
         return m_fragment_progress;
     }
 
-    friend bool detail::try_prepare_ws_echo_zero_copy<WsConnImpl<SocketType>>(
-        WsConnImpl<SocketType>*,
+    friend bool detail::try_prepare_ws_echo_zero_copy<WsConnImpl<SocketType, Strategy>>(
+        WsConnImpl<SocketType, Strategy>*,
         const WsReaderSetting&,
         bool,
         detail::WsEchoDirectSendState&,
@@ -1224,7 +1250,7 @@ private:
         WsOpcode&);
 
     SocketType m_socket;
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_ring_buffer;
+    RingBufferType m_ring_buffer;
     bool m_is_server;
     std::unique_ptr<galay::kernel::AsyncMutex> m_write_mutex;
     std::shared_ptr<detail::WsFragmentProgress> m_fragment_progress;

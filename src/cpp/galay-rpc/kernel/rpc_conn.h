@@ -18,13 +18,18 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/task.h"
 #include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "../../galay-utils/buffer/ring_buffer_scanner.hpp"
 #include <algorithm>
 #include <array>
+#include <concepts>
 #include <cstring>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
+#include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace galay::rpc
@@ -299,6 +304,191 @@ inline std::expected<size_t, RpcError> try_parse_response_message(std::span<cons
     response.error_code(static_cast<RpcErrorCode>(rpc_ntohs(error_code_net)));
     // 借用RingBuffer中的响应payload内存，按需再materialize。
     response.payload_view(payload_view);
+    return msg_len;
+}
+
+template<typename Visitor>
+concept RpcRequestViewVisitor =
+    std::invocable<Visitor&, const RpcRequestView&> &&
+    (std::is_void_v<std::invoke_result_t<Visitor&, const RpcRequestView&>> ||
+     std::convertible_to<std::invoke_result_t<Visitor&, const RpcRequestView&>, bool>);
+
+template<typename Visitor>
+concept RpcResponseViewVisitor =
+    std::invocable<Visitor&, const RpcResponseView&> &&
+    (std::is_void_v<std::invoke_result_t<Visitor&, const RpcResponseView&>> ||
+     std::convertible_to<std::invoke_result_t<Visitor&, const RpcResponseView&>, bool>);
+
+inline std::expected<size_t, RpcError> try_parse_request_view_contiguous(
+    const char* data,
+    size_t len,
+    size_t max_message_size,
+    RpcRequestView& out_view,
+    std::vector<RpcMetadataEntryView>& meta_scratch)
+{
+    if (len < RPC_HEADER_SIZE) {
+        return 0;
+    }
+
+    RpcHeader header;
+    if (!header.deserialize(data)) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Invalid message header"));
+    }
+    if (header.m_type != static_cast<uint8_t>(RpcMessageType::REQUEST)) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Not a request message"));
+    }
+    if ((header.m_reserved & static_cast<uint8_t>(~RPC_RESERVED_KNOWN_MASK)) != 0) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Unsupported request reserved bits"));
+    }
+
+    const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(header.m_body_length);
+    if (static_cast<size_t>(header.m_body_length) > max_message_size) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest, "Message too large"));
+    }
+    if (len < msg_len) {
+        return 0;
+    }
+
+    const char* body = data + RPC_HEADER_SIZE;
+    const size_t body_len = header.m_body_length;
+    if (body_len < 4) {
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request body"));
+    }
+
+    size_t offset = 0;
+    meta_scratch.clear();
+    if ((header.m_reserved & RPC_RESERVED_METADATA) != 0) {
+        uint16_t marker = 0;
+        std::memcpy(&marker, body, sizeof(marker));
+        marker = rpc_ntohs(marker);
+        if (marker != kRpcRequestMetadataMarker) {
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request metadata marker"));
+        }
+        offset += sizeof(uint16_t);
+        uint16_t metadata_count = 0;
+        std::memcpy(&metadata_count, body + offset, sizeof(metadata_count));
+        metadata_count = rpc_ntohs(metadata_count);
+        offset += sizeof(uint16_t);
+        if (metadata_count > kRpcMetadataMaxEntries) {
+            return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Too many metadata entries"));
+        }
+        meta_scratch.reserve(metadata_count);
+        size_t meta_wire_bytes = sizeof(uint16_t) + sizeof(uint16_t);
+        for (uint16_t i = 0; i < metadata_count; ++i) {
+            if (offset + 4 > body_len) {
+                return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Truncated request metadata"));
+            }
+            uint16_t key_len = 0;
+            uint16_t val_len = 0;
+            std::memcpy(&key_len, body + offset, 2);
+            std::memcpy(&val_len, body + offset + 2, 2);
+            key_len = rpc_ntohs(key_len);
+            val_len = rpc_ntohs(val_len);
+            offset += 4;
+            if (offset + key_len + val_len > body_len) {
+                return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Truncated request metadata value"));
+            }
+            const std::string_view key(body + offset, key_len);
+            offset += key_len;
+            const std::string_view val(body + offset, val_len);
+            offset += val_len;
+            if (!RpcMetadata::validate_key(key).has_value()) {
+                return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid metadata key"));
+            }
+            bool updated = false;
+            for (auto& existing : meta_scratch) {
+                if (existing.key == key) {
+                    meta_wire_bytes -= (4 + existing.key.size() + existing.value.size());
+                    existing.value = val;
+                    updated = true;
+                    break;
+                }
+            }
+            meta_wire_bytes += (4 + key.size() + val.size());
+            if (meta_wire_bytes > kRpcMetadataMaxWireSize) {
+                return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Metadata wire size exceeded"));
+            }
+            if (!updated) {
+                meta_scratch.push_back(RpcMetadataEntryView{key, val});
+            }
+        }
+    }
+
+    if (offset + 2 > body_len) {
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request service length"));
+    }
+    uint16_t service_len = 0;
+    std::memcpy(&service_len, body + offset, 2);
+    service_len = rpc_ntohs(service_len);
+    offset += 2;
+    if (offset + service_len + 2 > body_len) {
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request service/method"));
+    }
+    const std::string_view service_sv(body + offset, service_len);
+    offset += service_len;
+
+    uint16_t method_len = 0;
+    std::memcpy(&method_len, body + offset, 2);
+    method_len = rpc_ntohs(method_len);
+    offset += 2;
+    if (offset + method_len > body_len) {
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Invalid request method"));
+    }
+    const std::string_view method_sv(body + offset, method_len);
+    offset += method_len;
+
+    out_view.request_id = header.m_request_id;
+    out_view.call_mode = rpc_decode_call_mode(header.m_flags);
+    out_view.end_of_stream = rpc_is_end_stream(header.m_flags);
+    out_view.service_name = service_sv;
+    out_view.method_name = method_sv;
+    out_view.payload = (offset < body_len)
+        ? std::string_view(body + offset, body_len - offset)
+        : std::string_view{};
+    out_view.metadata = std::span<const RpcMetadataEntryView>(meta_scratch.data(), meta_scratch.size());
+    return msg_len;
+}
+
+inline std::expected<size_t, RpcError> try_parse_response_view_contiguous(
+    const char* data,
+    size_t len,
+    size_t max_message_size,
+    RpcResponseView& out_view)
+{
+    if (len < RPC_HEADER_SIZE) {
+        return 0;
+    }
+
+    RpcHeader header;
+    if (!header.deserialize(data)) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Invalid message header"));
+    }
+    if (header.m_type != static_cast<uint8_t>(RpcMessageType::RESPONSE)) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Not a response message"));
+    }
+    if (static_cast<size_t>(header.m_body_length) > max_message_size) {
+        return std::unexpected(RpcError(RpcErrorCode::kInvalidResponse, "Message too large"));
+    }
+
+    const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(header.m_body_length);
+    if (len < msg_len) {
+        return 0;
+    }
+    if (header.m_body_length < sizeof(uint16_t)) {
+        return std::unexpected(RpcError(RpcErrorCode::kDeserializationError, "Response body too short"));
+    }
+
+    uint16_t error_code_net = 0;
+    std::memcpy(&error_code_net, data + RPC_HEADER_SIZE, sizeof(error_code_net));
+    const size_t payload_len = header.m_body_length - sizeof(uint16_t);
+
+    out_view.request_id = header.m_request_id;
+    out_view.call_mode = rpc_decode_call_mode(header.m_flags);
+    out_view.end_of_stream = rpc_is_end_stream(header.m_flags);
+    out_view.error_code = static_cast<RpcErrorCode>(rpc_ntohs(error_code_net));
+    out_view.payload = payload_len > 0
+        ? std::string_view(data + RPC_HEADER_SIZE + sizeof(uint16_t), payload_len)
+        : std::string_view{};
     return msg_len;
 }
 
@@ -832,6 +1022,435 @@ private:
     uint16_t m_error_code = 0;                         ///< 网络字节序的错误码
 };
 
+template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+class RpcBatchMessagesReadBase
+    : public RpcRingBufferReadStateBase<std::expected<size_t, RpcError>, Strategy>
+{
+public:
+    using ResultType = std::expected<size_t, RpcError>;
+    using Base = RpcRingBufferReadStateBase<ResultType, Strategy>;
+
+    RpcBatchMessagesReadBase(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                             const RpcReaderSetting& setting)
+        : Base(ring_buffer)
+        , m_setting(&setting) {}
+
+    ResultType take_result() {
+        if (auto base_res = Base::take_result(); !base_res.has_value()) {
+            return std::unexpected(std::move(base_res.error()));
+        }
+        return m_delivered;
+    }
+
+protected:
+    template <typename SelfT>
+    bool try_begin_oversized_frame(SelfT& self) {
+        auto& rb = this->ring_buffer();
+        std::array<struct iovec, 2> iov{};
+        const size_t iov_count = rb.get_read_iovecs(iov);
+        const std::span<const struct iovec> rem_span(iov.data(), iov_count);
+        const size_t rem_readable = iovecs_readable_bytes(rem_span);
+        if (rem_readable >= RPC_HEADER_SIZE) {
+            char header_buf[RPC_HEADER_SIZE];
+            copy_from_iovecs(rem_span, 0, header_buf, RPC_HEADER_SIZE);
+            RpcHeader hdr;
+            if (hdr.deserialize(header_buf)) {
+                const size_t msg_len = RPC_HEADER_SIZE + static_cast<size_t>(hdr.m_body_length);
+                if (msg_len > rb.capacity() &&
+                    static_cast<size_t>(hdr.m_body_length) <= m_setting->max_message_size) {
+                    m_oversized_frame.resize(msg_len);
+                    const size_t buffered = std::min(rem_readable, msg_len);
+                    copy_from_iovecs(rem_span, 0, m_oversized_frame.data(), buffered);
+                    rb.consume(buffered);
+                    m_reading_oversized = true;
+                    this->set_direct_read_target(
+                        m_oversized_frame.data() + buffered, msg_len - buffered);
+                    if (buffered == msg_len) {
+                        return self.parse_from_ring_buffer();
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    const RpcReaderSetting* m_setting = nullptr;
+    std::string m_linear_scratch;
+    std::vector<char> m_oversized_frame;
+    size_t m_delivered = 0;
+    bool m_reading_oversized = false;
+};
+
+template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+class RpcRequestsReadState : public RpcBatchMessagesReadBase<Strategy>
+{
+    using Base = RpcBatchMessagesReadBase<Strategy>;
+public:
+    using typename Base::ResultType;
+
+    RpcRequestsReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                         const RpcReaderSetting& setting,
+                         Visitor&& visitor)
+        : Base(ring_buffer, setting)
+        , m_visitor(std::forward<Visitor>(visitor)) {}
+
+    bool parse_from_ring_buffer() {
+        auto& rb = this->ring_buffer();
+        if (this->m_reading_oversized) {
+            if (this->direct_read_remaining() > 0) {
+                return false;
+            }
+            this->m_reading_oversized = false;
+            RpcRequestView view{};
+            auto parsed = try_parse_request_view_contiguous(
+                this->m_oversized_frame.data(),
+                this->m_oversized_frame.size(),
+                this->m_setting->max_message_size,
+                view,
+                m_meta_scratch);
+            if (!parsed.has_value() || *parsed != this->m_oversized_frame.size()) {
+                this->set_read_error(parsed.has_value()
+                    ? RpcError(RpcErrorCode::kDeserializationError, "Incomplete oversized request")
+                    : parsed.error());
+                return true;
+            }
+            this->m_delivered = 1;
+            (void)galay::utils::invoke_batch_visitor(m_visitor, view);
+            this->m_oversized_frame.clear();
+            return true;
+        }
+
+        auto scan = galay::utils::scan_ring_buffer_frames<RpcError>(
+            rb,
+            this->m_linear_scratch,
+            [this](const char* data, size_t len) -> galay::utils::RingScanStep<RpcError> {
+                if (len < RPC_HEADER_SIZE) {
+                    return galay::utils::RingScanStep<RpcError>::need_more();
+                }
+                RpcRequestView view{};
+                auto parsed = try_parse_request_view_contiguous(
+                    data,
+                    len,
+                    this->m_setting->max_message_size,
+                    view,
+                    m_meta_scratch);
+                if (!parsed.has_value()) {
+                    return galay::utils::RingScanStep<RpcError>::fail(std::move(parsed.error()));
+                }
+                if (*parsed == 0) {
+                    return galay::utils::RingScanStep<RpcError>::need_more();
+                }
+                return galay::utils::RingScanStep<RpcError>::advance(
+                    *parsed, galay::utils::invoke_batch_visitor(m_visitor, view));
+            });
+
+        if (scan.error.has_value()) {
+            this->set_read_error(std::move(*scan.error));
+            return true;
+        }
+        if (scan.delivered > 0) {
+            this->m_delivered = scan.delivered;
+            return true;
+        }
+        return this->try_begin_oversized_frame(*this);
+    }
+
+private:
+    std::decay_t<Visitor> m_visitor;
+    std::vector<RpcMetadataEntryView> m_meta_scratch;
+};
+
+template<typename Visitor, RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+class RpcResponsesReadState : public RpcBatchMessagesReadBase<Strategy>
+{
+    using Base = RpcBatchMessagesReadBase<Strategy>;
+public:
+    using typename Base::ResultType;
+
+    RpcResponsesReadState(RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                          const RpcReaderSetting& setting,
+                          Visitor&& visitor)
+        : Base(ring_buffer, setting)
+        , m_visitor(std::forward<Visitor>(visitor)) {}
+
+    bool parse_from_ring_buffer() {
+        auto& rb = this->ring_buffer();
+        if (this->m_reading_oversized) {
+            if (this->direct_read_remaining() > 0) {
+                return false;
+            }
+            this->m_reading_oversized = false;
+            RpcResponseView view{};
+            auto parsed = try_parse_response_view_contiguous(
+                this->m_oversized_frame.data(),
+                this->m_oversized_frame.size(),
+                this->m_setting->max_message_size,
+                view);
+            if (!parsed.has_value() || *parsed != this->m_oversized_frame.size()) {
+                this->set_read_error(parsed.has_value()
+                    ? RpcError(RpcErrorCode::kDeserializationError, "Incomplete oversized response")
+                    : parsed.error());
+                return true;
+            }
+            this->m_delivered = 1;
+            (void)galay::utils::invoke_batch_visitor(m_visitor, view);
+            this->m_oversized_frame.clear();
+            return true;
+        }
+
+        auto scan = galay::utils::scan_ring_buffer_frames<RpcError>(
+            rb,
+            this->m_linear_scratch,
+            [this](const char* data, size_t len) -> galay::utils::RingScanStep<RpcError> {
+                if (len < RPC_HEADER_SIZE) {
+                    return galay::utils::RingScanStep<RpcError>::need_more();
+                }
+                RpcResponseView view{};
+                auto parsed = try_parse_response_view_contiguous(
+                    data,
+                    len,
+                    this->m_setting->max_message_size,
+                    view);
+                if (!parsed.has_value()) {
+                    return galay::utils::RingScanStep<RpcError>::fail(std::move(parsed.error()));
+                }
+                if (*parsed == 0) {
+                    return galay::utils::RingScanStep<RpcError>::need_more();
+                }
+                return galay::utils::RingScanStep<RpcError>::advance(
+                    *parsed, galay::utils::invoke_batch_visitor(m_visitor, view));
+            });
+
+        if (scan.error.has_value()) {
+            this->set_read_error(std::move(*scan.error));
+            return true;
+        }
+        if (scan.delivered > 0) {
+            this->m_delivered = scan.delivered;
+            return true;
+        }
+        return this->try_begin_oversized_frame(*this);
+    }
+
+private:
+    std::decay_t<Visitor> m_visitor;
+};
+
+class RpcBatchRequestsWriteState : public RpcWriteStateBase<RpcAwaitableResult>
+{
+public:
+    explicit RpcBatchRequestsWriteState(std::span<const RpcRequest> requests) {
+        build_batch(requests);
+    }
+
+private:
+    RpcBatchRequestsWriteState(const RpcBatchRequestsWriteState&) = delete;
+    RpcBatchRequestsWriteState& operator=(const RpcBatchRequestsWriteState&) = delete;
+public:
+    RpcBatchRequestsWriteState(RpcBatchRequestsWriteState&&) = delete;
+    RpcBatchRequestsWriteState& operator=(RpcBatchRequestsWriteState&&) = delete;
+
+private:
+    void build_batch(std::span<const RpcRequest> requests) {
+        if (requests.empty()) {
+            return;
+        }
+        size_t buffer_bytes = 0;
+        size_t zero_copy_segments = 0;
+        for (const auto& req : requests) {
+            auto valid = req.validate_for_write();
+            if (!valid.has_value()) {
+                set_write_error(valid.error());
+                return;
+            }
+            const size_t payload_sz = req.payload_size();
+            const size_t prefix_sz = RPC_HEADER_SIZE + req.serialized_body_size() - payload_sz;
+            buffer_bytes += prefix_sz;
+            if (payload_sz > kRpcBatchZeroCopyPayloadThreshold) {
+                const auto pv = req.payload_view();
+                zero_copy_segments += (pv.segment1_len > 0 ? 1 : 0) + (pv.segment2_len > 0 ? 1 : 0);
+            } else {
+                buffer_bytes += payload_sz;
+            }
+        }
+
+        m_buffer.resize(buffer_bytes);
+        reserve_iovecs(1 + zero_copy_segments * 2);
+        size_t write_pos = 0;
+        size_t run_start = 0;
+
+        for (const auto& req : requests) {
+            const auto pv = req.payload_view();
+            const size_t body_sz = req.serialized_body_size();
+
+            RpcHeader header;
+            header.m_type = static_cast<uint8_t>(RpcMessageType::REQUEST);
+            header.m_flags = rpc_encode_flags(req.call_mode(), req.end_of_stream());
+            if (!req.metadata().empty()) {
+                header.m_reserved = RPC_RESERVED_METADATA;
+            }
+            header.m_request_id = req.request_id();
+            header.m_body_length = static_cast<uint32_t>(body_sz);
+            header.serialize(m_buffer.data() + write_pos);
+            write_pos += RPC_HEADER_SIZE;
+
+            if (!req.metadata().empty()) {
+                uint16_t marker = rpc_htons(kRpcRequestMetadataMarker);
+                uint16_t count = rpc_htons(static_cast<uint16_t>(req.metadata().size()));
+                std::memcpy(m_buffer.data() + write_pos, &marker, 2);
+                std::memcpy(m_buffer.data() + write_pos + 2, &count, 2);
+                write_pos += 4;
+                for (const auto& [k, v] : req.metadata()) {
+                    uint16_t kl = rpc_htons(static_cast<uint16_t>(k.size()));
+                    uint16_t vl = rpc_htons(static_cast<uint16_t>(v.size()));
+                    std::memcpy(m_buffer.data() + write_pos, &kl, 2);
+                    std::memcpy(m_buffer.data() + write_pos + 2, &vl, 2);
+                    write_pos += 4;
+                    if (!k.empty()) {
+                        std::memcpy(m_buffer.data() + write_pos, k.data(), k.size());
+                        write_pos += k.size();
+                    }
+                    if (!v.empty()) {
+                        std::memcpy(m_buffer.data() + write_pos, v.data(), v.size());
+                        write_pos += v.size();
+                    }
+                }
+            }
+
+            const uint16_t svc_len = rpc_htons(static_cast<uint16_t>(req.service_name().size()));
+            std::memcpy(m_buffer.data() + write_pos, &svc_len, 2);
+            write_pos += 2;
+            if (!req.service_name().empty()) {
+                std::memcpy(m_buffer.data() + write_pos, req.service_name().data(), req.service_name().size());
+                write_pos += req.service_name().size();
+            }
+
+            const uint16_t mth_len = rpc_htons(static_cast<uint16_t>(req.method_name().size()));
+            std::memcpy(m_buffer.data() + write_pos, &mth_len, 2);
+            write_pos += 2;
+            if (!req.method_name().empty()) {
+                std::memcpy(m_buffer.data() + write_pos, req.method_name().data(), req.method_name().size());
+                write_pos += req.method_name().size();
+            }
+
+            const size_t payload_sz = pv.size();
+            if (payload_sz > kRpcBatchZeroCopyPayloadThreshold) {
+                if (write_pos > run_start) {
+                    push_iovec(m_buffer.data() + run_start, write_pos - run_start);
+                }
+                if (pv.segment1_len > 0) {
+                    push_iovec(const_cast<char*>(pv.segment1), pv.segment1_len);
+                }
+                if (pv.segment2_len > 0) {
+                    push_iovec(const_cast<char*>(pv.segment2), pv.segment2_len);
+                }
+                run_start = write_pos;
+            } else {
+                if (pv.segment1_len > 0) {
+                    std::memcpy(m_buffer.data() + write_pos, pv.segment1, pv.segment1_len);
+                    write_pos += pv.segment1_len;
+                }
+                if (pv.segment2_len > 0) {
+                    std::memcpy(m_buffer.data() + write_pos, pv.segment2, pv.segment2_len);
+                    write_pos += pv.segment2_len;
+                }
+            }
+        }
+        if (write_pos > run_start) {
+            push_iovec(m_buffer.data() + run_start, write_pos - run_start);
+        }
+    }
+
+    std::vector<char> m_buffer;
+};
+
+class RpcBatchResponsesWriteState : public RpcWriteStateBase<RpcAwaitableResult>
+{
+public:
+    explicit RpcBatchResponsesWriteState(std::span<const RpcResponse> responses) {
+        build_batch(responses);
+    }
+
+private:
+    RpcBatchResponsesWriteState(const RpcBatchResponsesWriteState&) = delete;
+    RpcBatchResponsesWriteState& operator=(const RpcBatchResponsesWriteState&) = delete;
+public:
+    RpcBatchResponsesWriteState(RpcBatchResponsesWriteState&&) = delete;
+    RpcBatchResponsesWriteState& operator=(RpcBatchResponsesWriteState&&) = delete;
+
+private:
+    void build_batch(std::span<const RpcResponse> responses) {
+        if (responses.empty()) {
+            return;
+        }
+        size_t buffer_bytes = 0;
+        size_t zero_copy_segments = 0;
+        for (const auto& resp : responses) {
+            auto valid = resp.validate_for_write();
+            if (!valid.has_value()) {
+                set_write_error(valid.error());
+                return;
+            }
+            const size_t payload_sz = resp.payload_size();
+            buffer_bytes += RPC_HEADER_SIZE + sizeof(uint16_t);
+            if (payload_sz > kRpcBatchZeroCopyPayloadThreshold) {
+                const auto pv = resp.payload_view();
+                zero_copy_segments += (pv.segment1_len > 0 ? 1 : 0) + (pv.segment2_len > 0 ? 1 : 0);
+            } else {
+                buffer_bytes += payload_sz;
+            }
+        }
+
+        m_buffer.resize(buffer_bytes);
+        reserve_iovecs(1 + zero_copy_segments * 2);
+        size_t write_pos = 0;
+        size_t run_start = 0;
+
+        for (const auto& resp : responses) {
+            const auto pv = resp.payload_view();
+            const size_t payload_sz = pv.size();
+            RpcHeader header;
+            header.m_type = static_cast<uint8_t>(RpcMessageType::RESPONSE);
+            header.m_flags = rpc_encode_flags(resp.call_mode(), resp.end_of_stream());
+            header.m_request_id = resp.request_id();
+            header.m_body_length = static_cast<uint32_t>(sizeof(uint16_t) + payload_sz);
+            header.serialize(m_buffer.data() + write_pos);
+            write_pos += RPC_HEADER_SIZE;
+
+            const uint16_t err_net = rpc_htons(static_cast<uint16_t>(resp.error_code()));
+            std::memcpy(m_buffer.data() + write_pos, &err_net, 2);
+            write_pos += 2;
+
+            if (payload_sz > kRpcBatchZeroCopyPayloadThreshold) {
+                if (write_pos > run_start) {
+                    push_iovec(m_buffer.data() + run_start, write_pos - run_start);
+                }
+                if (pv.segment1_len > 0) {
+                    push_iovec(const_cast<char*>(pv.segment1), pv.segment1_len);
+                }
+                if (pv.segment2_len > 0) {
+                    push_iovec(const_cast<char*>(pv.segment2), pv.segment2_len);
+                }
+                run_start = write_pos;
+            } else {
+                if (pv.segment1_len > 0) {
+                    std::memcpy(m_buffer.data() + write_pos, pv.segment1, pv.segment1_len);
+                    write_pos += pv.segment1_len;
+                }
+                if (pv.segment2_len > 0) {
+                    std::memcpy(m_buffer.data() + write_pos, pv.segment2, pv.segment2_len);
+                    write_pos += pv.segment2_len;
+                }
+            }
+        }
+        if (write_pos > run_start) {
+            push_iovec(m_buffer.data() + run_start, write_pos - run_start);
+        }
+    }
+
+    std::vector<char> m_buffer;
+};
+
 }  // namespace detail
 
 /**
@@ -1144,6 +1763,134 @@ private:
 };
 
 /**
+ * @brief 通用环形缓冲状态机读取等待体（零堆分配值内联）
+ */
+template<typename ReadStateT>
+class RpcRingReadStateAwaitable
+    : public ForwardingAwaitable<RpcRingReadStateAwaitable<ReadStateT>>
+    , public TimeoutSupport<RpcRingReadStateAwaitable<ReadStateT>>
+{
+public:
+    friend class ForwardingAwaitable<RpcRingReadStateAwaitable<ReadStateT>>;
+    using Result = typename ReadStateT::ResultType;
+
+    template<typename... Args>
+    explicit RpcRingReadStateAwaitable(IOController* controller, Args&&... args)
+        : m_inner(
+            AwaitableBuilder<Result>::from_state_machine(
+                controller,
+                detail::RpcRingBufferReadMachine<ReadStateT>(std::forward<Args>(args)...))
+                .build()) {}
+
+    RpcRingReadStateAwaitable(RpcRingReadStateAwaitable&&) noexcept = default;
+    RpcRingReadStateAwaitable& operator=(RpcRingReadStateAwaitable&&) noexcept = default;
+    RpcRingReadStateAwaitable(const RpcRingReadStateAwaitable&) = delete;
+    RpcRingReadStateAwaitable& operator=(const RpcRingReadStateAwaitable&) = delete;
+
+private:
+    using InnerAwaitable = StateMachineAwaitable<detail::RpcRingBufferReadMachine<ReadStateT>>;
+    InnerAwaitable m_inner;
+};
+
+template<typename SocketType,
+         typename Visitor,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+using GetRpcRequestsAwaitable =
+    RpcRingReadStateAwaitable<detail::RpcRequestsReadState<Visitor, Strategy>>;
+
+template<typename SocketType,
+         typename Visitor,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+using GetRpcResponsesAwaitable =
+    RpcRingReadStateAwaitable<detail::RpcResponsesReadState<Visitor, Strategy>>;
+
+/**
+ * @brief 零堆分配底层完整写等待体适配器（直接包裹 Socket::write_all / writev_all）
+ */
+template<typename InnerAwaitableT>
+class SendRpcExactWriteAwaitable
+    : public ForwardingAwaitable<SendRpcExactWriteAwaitable<InnerAwaitableT>>
+    , public TimeoutSupport<SendRpcExactWriteAwaitable<InnerAwaitableT>>
+{
+    using Base = ForwardingAwaitable<SendRpcExactWriteAwaitable<InnerAwaitableT>>;
+public:
+    friend class ForwardingAwaitable<SendRpcExactWriteAwaitable<InnerAwaitableT>>;
+    static constexpr bool kSupportsPostSuspendTimeoutBind =
+        requires { requires InnerAwaitableT::kSupportsPostSuspendTimeoutBind; };
+
+    explicit SendRpcExactWriteAwaitable(InnerAwaitableT&& inner) noexcept(
+        std::is_nothrow_move_constructible_v<InnerAwaitableT>)
+        : m_inner(std::move(inner)) {}
+
+    SendRpcExactWriteAwaitable(SendRpcExactWriteAwaitable&&) noexcept = default;
+    SendRpcExactWriteAwaitable& operator=(SendRpcExactWriteAwaitable&&) noexcept = default;
+    SendRpcExactWriteAwaitable(const SendRpcExactWriteAwaitable&) = delete;
+    SendRpcExactWriteAwaitable& operator=(const SendRpcExactWriteAwaitable&) = delete;
+
+    void mark_timeout() noexcept {
+        m_timed_out = true;
+        if constexpr (requires(InnerAwaitableT& inner) { inner.mark_timeout(); }) {
+            m_inner.mark_timeout();
+        }
+    }
+
+    detail::RpcAwaitableResult await_resume() {
+        if (m_timed_out) {
+            (void)m_inner.await_resume();
+            return std::unexpected(
+                RpcError::from(IOError(kTimeout, 0), RpcErrorCode::kInternalError));
+        }
+        auto res = m_inner.await_resume();
+        if (!res.has_value()) {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(res.error())>, IOError>) {
+                return std::unexpected(
+                    RpcError::from(res.error(), RpcErrorCode::kInternalError));
+            } else {
+                return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError, res.error().message()));
+            }
+        }
+        return true;
+    }
+
+    using Base::bind_timeout_timer;
+    using Base::bind_inline_timeout_timer;
+    using Base::cancel_bound_timeout_timer;
+
+private:
+    InnerAwaitableT m_inner;
+    bool m_timed_out = false;
+};
+
+template<typename SocketType, typename WriteStateT>
+class SendRpcWriteStateAwaitable
+    : public ForwardingAwaitable<SendRpcWriteStateAwaitable<SocketType, WriteStateT>>
+    , public TimeoutSupport<SendRpcWriteStateAwaitable<SocketType, WriteStateT>>
+{
+public:
+    friend class ForwardingAwaitable<SendRpcWriteStateAwaitable<SocketType, WriteStateT>>;
+    using Result = detail::RpcAwaitableResult;
+
+    SendRpcWriteStateAwaitable(std::shared_ptr<WriteStateT> state, SocketType& socket)
+        : m_state(std::move(state))
+        , m_inner(
+            AwaitableBuilder<Result>::from_state_machine(
+                socket.controller(),
+                detail::RpcWritevMachine<WriteStateT>(m_state))
+                .build()) {}
+
+    SendRpcWriteStateAwaitable(SendRpcWriteStateAwaitable&&) noexcept = default;
+    SendRpcWriteStateAwaitable& operator=(SendRpcWriteStateAwaitable&&) noexcept = default;
+    SendRpcWriteStateAwaitable(const SendRpcWriteStateAwaitable&) = delete;
+    SendRpcWriteStateAwaitable& operator=(const SendRpcWriteStateAwaitable&) = delete;
+
+private:
+    using InnerAwaitable = StateMachineAwaitable<detail::RpcWritevMachine<WriteStateT>>;
+    std::shared_ptr<WriteStateT> m_state;
+    InnerAwaitable m_inner;
+};
+
+/**
  * @brief RPC读取器模板类
  *
  * @details 提供从连接中读取RPC请求、响应、消息头和消息体的接口。
@@ -1199,6 +1946,26 @@ public:
      */
     GetRpcResponseAwaitable<SocketType, Strategy> get_response(RpcResponse& response) {
         return GetRpcResponseAwaitable<SocketType, Strategy>(m_ring_buffer, m_setting, response, m_socket);
+    }
+
+    /**
+     * @brief 批量零拷贝接收当前缓冲内所有完整 RPC 请求
+     */
+    template<typename Visitor>
+        requires detail::RpcRequestViewVisitor<std::decay_t<Visitor>>
+    GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>, Strategy> get_requests(Visitor&& visitor) {
+        return GetRpcRequestsAwaitable<SocketType, std::decay_t<Visitor>, Strategy>(
+            m_socket.controller(), m_ring_buffer, m_setting, std::forward<Visitor>(visitor));
+    }
+
+    /**
+     * @brief 批量零拷贝接收当前缓冲内所有完整 RPC 响应
+     */
+    template<typename Visitor>
+        requires detail::RpcResponseViewVisitor<std::decay_t<Visitor>>
+    GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>, Strategy> get_responses(Visitor&& visitor) {
+        return GetRpcResponsesAwaitable<SocketType, std::decay_t<Visitor>, Strategy>(
+            m_socket.controller(), m_ring_buffer, m_setting, std::forward<Visitor>(visitor));
     }
 
     /**
@@ -1272,6 +2039,15 @@ public:
     }
 
     /**
+     * @brief 批量发送 RPC 请求（单次 writev 聚合/零拷贝写出）
+     * @note 调用方需保证 requests span 及关联借用 payload 在 co_await 完成前保持有效
+     */
+    auto send_requests(std::span<const RpcRequest> requests) {
+        return SendRpcWriteStateAwaitable<SocketType, detail::RpcBatchRequestsWriteState>(
+            std::make_shared<detail::RpcBatchRequestsWriteState>(requests), m_socket);
+    }
+
+    /**
      * @brief 发送RPC响应
      * @param response 响应对象
      * @return 等待体
@@ -1281,14 +2057,55 @@ public:
     }
 
     /**
-     * @brief 发送原始数据（用于流式传输）
-     * @param data 输入数据
-     * @param len 数据字节数
-     * @return SendRawAwaitable 等待体，通过 co_await 执行并取得操作结果
+     * @brief 批量发送 RPC 响应（单次 writev 聚合/零拷贝写出）
+     * @note 调用方需保证 responses span 及关联借用 payload 在 co_await 完成前保持有效
+     */
+    auto send_responses(std::span<const RpcResponse> responses) {
+        return SendRpcWriteStateAwaitable<SocketType, detail::RpcBatchResponsesWriteState>(
+            std::make_shared<detail::RpcBatchResponsesWriteState>(responses), m_socket);
+    }
+
+    /**
+     * @brief 发送原始数据（拷贝持有）
      */
     SendRawAwaitable send_raw(const char* data, size_t len) {
         std::vector<char> buf(data, data + len);
         return SendRawAwaitable(std::move(buf), m_socket);
+    }
+
+    SendRawAwaitable send_raw(const std::string& data) {
+        return send_raw(data.data(), data.size());
+    }
+
+    /**
+     * @brief 发送原始数据（移动持有，0 拷贝）
+     */
+    SendRawAwaitable send_raw(std::vector<char>&& data) {
+        return SendRawAwaitable(std::move(data), m_socket);
+    }
+
+    auto send_raw(std::string&& data) {
+        return SendRpcWriteStateAwaitable<SocketType, detail::RpcStringWriteState>(
+            std::make_shared<detail::RpcStringWriteState>(std::move(data)), m_socket);
+    }
+
+    /**
+     * @brief 零拷贝、零堆分配借用发送单段原始字节视图
+     * @note 调用方需保证视图底层存储在 co_await 完成前有效
+     */
+    template<std::same_as<std::string_view> View>
+    auto send_raw(View data) {
+        auto inner = m_socket.write_all(data);
+        return SendRpcExactWriteAwaitable<decltype(inner)>(std::move(inner));
+    }
+
+    /**
+     * @brief 批量零拷贝、零堆分配借用发送多段原始字节视图
+     * @note 调用方需保证 buffers 及各段底层存储在 co_await 完成前有效
+     */
+    auto send_raw(std::span<const std::string_view> buffers) {
+        auto inner = m_socket.write_all(buffers);
+        return SendRpcExactWriteAwaitable<decltype(inner)>(std::move(inner));
     }
 
 private:

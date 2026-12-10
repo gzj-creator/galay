@@ -12,13 +12,23 @@
 #define GALAY_HTTP_CHUNK_H
 
 #include "http_error.h"
-#include <string>
-#include <vector>
-#include <sys/uio.h>
 #include <expected>
+#include <string>
+#include <string_view>
+#include <sys/uio.h>
+#include <vector>
 
 namespace galay::http
 {
+
+/**
+ * @brief 零拷贝 HTTP chunk 视图（仅在同步回调生命周期内有效）
+ */
+struct HttpChunkView
+{
+    std::string_view data; ///< 当前 chunk 的负载视图（终止 chunk 时为空）
+    bool is_last = false;  ///< 是否为终止 chunk（0\r\n...\r\n）
+};
 
 /**
  * @brief HTTP Chunk编码处理类

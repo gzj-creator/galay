@@ -42,6 +42,24 @@ struct SslRecvAwaitable
 };
 
 /**
+ * @brief SSL 定长完整接收可等待对象
+ * @details 在同一状态机 awaitable 内循环解密接收，直到填满 length 字节；co_await 返回 std::expected<size_t, SslError>
+ */
+struct SslExactRecvAwaitable
+    : public SslStateMachineAwaitable<detail::SslExactRecvMachine> {
+    using Base = SslStateMachineAwaitable<detail::SslExactRecvMachine>;
+
+    SslExactRecvAwaitable(IOController* controller, SslSocket* socket,
+                          char* buffer, size_t length)
+        : Base(controller, socket, detail::SslExactRecvMachine(buffer, length)) {}
+
+    using Base::await_ready;
+    using Base::await_resume;
+    using Base::await_suspend;
+    using Base::timeout;
+};
+
+/**
  * @brief SSL 异步发送可等待对象
  * @details 封装单次 SSL 发送操作的状态机，co_await 返回 std::expected<size_t, SslError>
  */
@@ -58,6 +76,42 @@ struct SslSendAwaitable : public SslStateMachineAwaitable<detail::SslSingleSendM
     SslSendAwaitable(IOController* controller, SslSocket* socket,
                      const char* buffer, size_t length)
         : Base(controller, socket, detail::SslSingleSendMachine(buffer, length)) {}
+
+    using Base::await_ready;
+    using Base::await_resume;
+    using Base::await_suspend;
+    using Base::timeout;
+};
+
+/**
+ * @brief SSL 多段视图批量发送可等待对象
+ * @details 零堆分配顺序加密发送（相邻小段自动合并为单条 TLS Record），co_await 返回总明文字节数
+ */
+struct SslBatchViewsSendAwaitable
+    : public SslStateMachineAwaitable<detail::SslSpanSendMachine> {
+    using Base = SslStateMachineAwaitable<detail::SslSpanSendMachine>;
+
+    SslBatchViewsSendAwaitable(IOController* controller, SslSocket* socket,
+                               std::span<const std::string_view> views)
+        : Base(controller, socket, detail::SslSpanSendMachine(views)) {}
+
+    using Base::await_ready;
+    using Base::await_resume;
+    using Base::await_suspend;
+    using Base::timeout;
+};
+
+/**
+ * @brief SSL 多段 `iovec` 批量发送可等待对象
+ * @details 零堆分配顺序加密发送（相邻小段自动合并为单条 TLS Record），co_await 返回总明文字节数
+ */
+struct SslWritevAllAwaitable
+    : public SslStateMachineAwaitable<detail::SslIovecSendMachine> {
+    using Base = SslStateMachineAwaitable<detail::SslIovecSendMachine>;
+
+    SslWritevAllAwaitable(IOController* controller, SslSocket* socket,
+                          std::span<const struct iovec> iovecs)
+        : Base(controller, socket, detail::SslIovecSendMachine(iovecs)) {}
 
     using Base::await_ready;
     using Base::await_resume;

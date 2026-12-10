@@ -22,9 +22,11 @@
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 #include "../../galay-kernel/core/awaitable.h"
 #include <expected>
+#include <concepts>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -740,13 +742,32 @@ public:
     }
 
     /**
-     * @brief 发送 chunked 编码数据块
-     * @param data 数据内容
-     * @param is_last 是否为最后一个 chunk
-     * @return 写入 awaitable
+     * @brief 发送 chunked 编码数据块（拷贝持有）
      */
     auto send_chunk(const std::string& data, bool is_last = false) {
         return m_writer.send_chunk(data, is_last);
+    }
+
+    /**
+     * @brief 发送 chunked 编码数据块（移动持有）
+     */
+    auto send_chunk(std::string&& data, bool is_last = false) {
+        return m_writer.send_chunk(std::move(data), is_last);
+    }
+
+    /**
+     * @brief 零拷贝借用发送 chunked 编码数据块
+     */
+    template<std::same_as<std::string_view> View>
+    auto send_chunk(View data, bool is_last = false) {
+        return m_writer.send_chunk(data, is_last);
+    }
+
+    /**
+     * @brief 批量发送 chunked 编码数据块
+     */
+    auto send_chunks(std::span<const std::string_view> chunks, bool finish = false) {
+        return m_writer.send_chunks(chunks, finish);
     }
 
     /**
@@ -757,6 +778,14 @@ public:
      */
     auto get_next_chunk(std::string& chunk_data, ChunkParser& parser) {
         return m_reader.get_next_chunk(chunk_data, parser);
+    }
+
+    /**
+     * @brief 批量零拷贝接收当前缓冲内所有完整 HTTP chunk
+     */
+    template<typename Visitor>
+    auto get_chunks(Visitor&& visitor) {
+        return m_reader.get_chunks(std::forward<Visitor>(visitor));
     }
 
 private:

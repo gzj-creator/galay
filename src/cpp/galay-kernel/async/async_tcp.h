@@ -57,6 +57,8 @@
 #include <cstddef>
 #include <expected>
 #include <memory>
+#include <span>
+#include <string_view>
 
 namespace galay::async
 {
@@ -83,6 +85,8 @@ class AsyncTcpSocket
 public:
     using ExactReadAwaitable = galay::kernel::StateMachineAwaitable<galay::kernel::detail::ExactStreamMachine<false>>;
     using ExactWriteAwaitable = galay::kernel::StateMachineAwaitable<galay::kernel::detail::ExactStreamMachine<true>>;
+    using ExactWritevAwaitable = galay::kernel::StateMachineAwaitable<galay::kernel::detail::ExactWritevMachine>;
+    using ExactViewsWriteAwaitable = galay::kernel::StateMachineAwaitable<galay::kernel::detail::ExactViewsWriteMachine>;
 
     /**
      * @brief 构造函数，创建Socket
@@ -294,6 +298,15 @@ public:
     }
 
     /**
+     * @brief 异步接收数据到连续缓冲区视图
+     * @param buffer 接收缓冲区视图；生命周期须持续到 co_await 完成
+     * @return RecvAwaitable 可等待对象
+     */
+    galay::kernel::RecvAwaitable recv(std::span<char> buffer) {
+        return recv(buffer.data(), buffer.size());
+    }
+
+    /**
      * @brief 异步读取指定长度的 TCP 流数据。
      *
      * 与 recv() 的单次系统调用语义不同，此操作会在同一个 awaitable
@@ -308,6 +321,15 @@ public:
         return ExactReadAwaitable(
             m_controller.get(),
             galay::kernel::detail::ExactStreamMachine<false>{.read_buffer = buffer, .length = length});
+    }
+
+    /**
+     * @brief 异步完整填满指定缓冲区视图
+     * @param buffer 输出缓冲区视图；必须持续到 co_await 完成
+     * @return ExactReadAwaitable 可等待对象
+     */
+    ExactReadAwaitable read_exact(std::span<char> buffer) {
+        return read_exact(buffer.data(), buffer.size());
     }
 
     /**
@@ -334,6 +356,15 @@ public:
     }
 
     /**
+     * @brief 异步单次发送只读字节视图
+     * @param data 待发送数据视图；生命周期须持续到 co_await 完成
+     * @return SendAwaitable 可等待对象
+     */
+    galay::kernel::SendAwaitable send(std::string_view data) {
+        return send(data.data(), data.size());
+    }
+
+    /**
      * @brief 异步完整写出指定长度的 TCP 流数据。
      *
      * 该操作在一个 awaitable 状态机内处理部分 send，直到 length 字节
@@ -347,6 +378,37 @@ public:
         return ExactWriteAwaitable(
             m_controller.get(),
             galay::kernel::detail::ExactStreamMachine<true>{.write_buffer = buffer, .length = length});
+    }
+
+    /**
+     * @brief 异步完整写出单段只读字节视图
+     * @param data 待写出视图；必须持续到 co_await 完成
+     * @return ExactWriteAwaitable 可等待对象
+     */
+    ExactWriteAwaitable write_all(std::string_view data) {
+        return write_all(data.data(), data.size());
+    }
+
+    /**
+     * @brief 异步完整写出多段只读字节视图（零堆分配内联滑窗 scatter-gather）
+     * @param chunks 视图切片数组；数组与底层字节在 co_await 完成前保持有效
+     * @return ExactViewsWriteAwaitable 可等待对象，成功返回总写出字节数
+     */
+    ExactViewsWriteAwaitable write_all(std::span<const std::string_view> chunks) {
+        return ExactViewsWriteAwaitable(
+            m_controller.get(),
+            galay::kernel::detail::ExactViewsWriteMachine{.segments = chunks});
+    }
+
+    /**
+     * @brief 异步完整写出 scatter-gather `iovec` 视图（不修改输入 `iovec`、自动处理部分写与超 `IOV_MAX` 分窗）
+     * @param iovecs `iovec` 视图；数组与底层字节在 co_await 完成前保持有效
+     * @return ExactWritevAwaitable 可等待对象，成功返回总写出字节数
+     */
+    ExactWritevAwaitable writev_all(std::span<const struct iovec> iovecs) {
+        return ExactWritevAwaitable(
+            m_controller.get(),
+            galay::kernel::detail::ExactWritevMachine{.segments = iovecs});
     }
 
     /**
@@ -548,6 +610,7 @@ private:
 
 static_assert(AsyncByteStream<AsyncTcpSocket>);
 static_assert(HandleBackedAsyncByteStream<AsyncTcpSocket>);
+static_assert(AsyncBatchByteStream<AsyncTcpSocket>);
 
 } // namespace galay::async
 

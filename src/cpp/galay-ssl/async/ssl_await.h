@@ -21,13 +21,18 @@
 #include "../common/error.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/timeout.hpp"
+#include <array>
 #include <concepts>
 #include <coroutine>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <expected>
 #include <memory>
 #include <optional>
+#include <span>
+#include <string_view>
+#include <sys/uio.h>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -1474,6 +1479,222 @@ public:
     size_t m_length = 0;                   ///< 数据长度
     std::optional<result_type> m_result;   ///< 发送结果
 };
+
+/**
+ * @brief 定长完整接收状态机
+ * @details 在单个 SslStateMachineAwaitable 内循环驱动 SSL 解密接收，直至填满 length 字节；
+ *          对端提前关闭时返回 SslErrorCode::kPeerClosed。
+ */
+struct SslExactRecvMachine {
+    using result_type = std::expected<size_t, SslError>;
+
+    SslExactRecvMachine(char* buffer, size_t length) noexcept
+        : m_buffer(buffer)
+        , m_length(length) {}
+
+private:
+    SslExactRecvMachine(const SslExactRecvMachine&) = delete;
+    SslExactRecvMachine& operator=(const SslExactRecvMachine&) = delete;
+public:
+    SslExactRecvMachine(SslExactRecvMachine&&) noexcept = default;
+    SslExactRecvMachine& operator=(SslExactRecvMachine&&) noexcept = default;
+
+    SslMachineAction<result_type> advance()
+    {
+        if (m_error.has_value()) {
+            return SslMachineAction<result_type>::complete(std::unexpected(std::move(*m_error)));
+        }
+        if (m_offset >= m_length) {
+            return SslMachineAction<result_type>::complete(m_offset);
+        }
+        return SslMachineAction<result_type>::recv(m_buffer + m_offset, m_length - m_offset);
+    }
+
+    void on_handshake(std::expected<void, SslError>) {}
+    void on_recv(std::expected<size_t, SslError> result)
+    {
+        if (!result.has_value()) {
+            m_error = std::move(result.error());
+            return;
+        }
+        if (*result == 0) {
+            m_error = SslError(SslErrorCode::kPeerClosed);
+            return;
+        }
+        m_offset += *result;
+    }
+    void on_send(std::expected<size_t, SslError>) {}
+    void on_shutdown(std::expected<void, SslError>) {}
+
+    char* m_buffer = nullptr;
+    size_t m_length = 0;
+    size_t m_offset = 0;
+    std::optional<SslError> m_error{};
+};
+
+inline constexpr size_t kSslBatchCoalesceCap = 16384;
+
+template <typename SegmentT>
+constexpr const char* ssl_segment_data(const SegmentT& seg) noexcept {
+    if constexpr (std::is_same_v<SegmentT, struct iovec>) {
+        return static_cast<const char*>(seg.iov_base);
+    } else {
+        return seg.data();
+    }
+}
+
+template <typename SegmentT>
+constexpr size_t ssl_segment_size(const SegmentT& seg) noexcept {
+    if constexpr (std::is_same_v<SegmentT, struct iovec>) {
+        return seg.iov_len;
+    } else {
+        return seg.size();
+    }
+}
+
+struct SslCoalescedChunk {
+    std::string_view chunk{};
+    size_t consumed_segments = 0;
+    bool invalid_segment = false;
+};
+
+/**
+ * @brief 从多段切片（`std::string_view` 或 `struct iovec`）中选择下一次 SSL 发送片段
+ * @details 单段或大段直接零拷贝返回原指针；相邻小段拷贝进栈上 `scratch` 合并为单条 TLS Record。
+ */
+template <typename SegmentT>
+inline SslCoalescedChunk select_ssl_coalesced_chunk(
+    std::span<const SegmentT> segments,
+    std::span<char> scratch) noexcept
+{
+    size_t first_idx = 0;
+    while (first_idx < segments.size()) {
+        const size_t len = ssl_segment_size(segments[first_idx]);
+        const char* ptr = ssl_segment_data(segments[first_idx]);
+        if (ptr == nullptr && len != 0) {
+            return SslCoalescedChunk{{}, 0, true};
+        }
+        if (len > 0) {
+            break;
+        }
+        ++first_idx;
+    }
+    if (first_idx >= segments.size()) {
+        return SslCoalescedChunk{{}, segments.size(), false};
+    }
+
+    const char* first_ptr = ssl_segment_data(segments[first_idx]);
+    const size_t first_len = ssl_segment_size(segments[first_idx]);
+
+    size_t next_idx = first_idx + 1;
+    while (next_idx < segments.size()) {
+        const size_t len = ssl_segment_size(segments[next_idx]);
+        const char* ptr = ssl_segment_data(segments[next_idx]);
+        if (ptr == nullptr && len != 0) {
+            return SslCoalescedChunk{{}, 0, true};
+        }
+        if (len > 0) {
+            break;
+        }
+        ++next_idx;
+    }
+
+    if (next_idx >= segments.size() ||
+        first_len + ssl_segment_size(segments[next_idx]) > scratch.size()) {
+        return SslCoalescedChunk{
+            std::string_view(first_ptr, first_len),
+            first_idx + 1,
+            false,
+        };
+    }
+
+    size_t filled = 0;
+    size_t idx = first_idx;
+    while (idx < segments.size()) {
+        const size_t len = ssl_segment_size(segments[idx]);
+        const char* ptr = ssl_segment_data(segments[idx]);
+        if (len == 0) {
+            ++idx;
+            continue;
+        }
+        if (ptr == nullptr || filled + len > scratch.size()) {
+            break;
+        }
+        std::memcpy(scratch.data() + filled, ptr, len);
+        filled += len;
+        ++idx;
+    }
+    return SslCoalescedChunk{
+        std::string_view(scratch.data(), filled),
+        idx,
+        false,
+    };
+}
+
+/**
+ * @brief 多段切片（`std::string_view` 或 `struct iovec`）批量 SSL 发送状态机
+ */
+template <typename SegmentT>
+struct SslSegmentsSendMachine {
+    using result_type = std::expected<size_t, SslError>;
+
+    explicit SslSegmentsSendMachine(std::span<const SegmentT> segments) noexcept
+        : m_segments(segments) {}
+
+private:
+    SslSegmentsSendMachine(const SslSegmentsSendMachine&) = delete;
+    SslSegmentsSendMachine& operator=(const SslSegmentsSendMachine&) = delete;
+public:
+    SslSegmentsSendMachine(SslSegmentsSendMachine&&) noexcept = default;
+    SslSegmentsSendMachine& operator=(SslSegmentsSendMachine&&) noexcept = default;
+
+    SslMachineAction<result_type> advance()
+    {
+        if (m_error.has_value()) {
+            return SslMachineAction<result_type>::complete(std::unexpected(std::move(*m_error)));
+        }
+        if (m_index >= m_segments.size()) {
+            return SslMachineAction<result_type>::complete(m_total_sent);
+        }
+
+        const auto sel = select_ssl_coalesced_chunk(
+            m_segments.subspan(m_index), std::span<char>(m_coalesce));
+        if (sel.invalid_segment) {
+            return SslMachineAction<result_type>::complete(
+                std::unexpected(SslError(SslErrorCode::kWriteFailed)));
+        }
+        if (sel.chunk.empty()) {
+            m_index = m_segments.size();
+            return SslMachineAction<result_type>::complete(m_total_sent);
+        }
+        m_pending_segments = sel.consumed_segments;
+        return SslMachineAction<result_type>::send(sel.chunk.data(), sel.chunk.size());
+    }
+
+    void on_handshake(std::expected<void, SslError>) {}
+    void on_recv(std::expected<size_t, SslError>) {}
+    void on_send(std::expected<size_t, SslError> result)
+    {
+        if (!result.has_value()) {
+            m_error = std::move(result.error());
+            return;
+        }
+        m_total_sent += *result;
+        m_index += m_pending_segments;
+        m_pending_segments = 0;
+    }
+    void on_shutdown(std::expected<void, SslError>) {}
+
+    std::span<const SegmentT> m_segments{};
+    size_t m_index = 0;
+    size_t m_pending_segments = 0;
+    size_t m_total_sent = 0;
+    std::optional<SslError> m_error{};
+    std::array<char, kSslBatchCoalesceCap> m_coalesce{};
+};
+
+using SslSpanSendMachine = SslSegmentsSendMachine<std::string_view>;
+using SslIovecSendMachine = SslSegmentsSendMachine<struct iovec>;
 
 /**
  * @brief 单步关闭状态机

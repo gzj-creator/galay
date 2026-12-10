@@ -23,7 +23,7 @@
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-utils/buffer/bytes.hpp"
-#include "../../galay-utils/buffer/ring_buffer.hpp"
+#include "../kernel/ws_ring_buffer.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/task.h"
 #include <arpa/inet.h>
@@ -57,7 +57,8 @@ using namespace galay::http;
 template<typename SocketType>
 class WsClientImpl;
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class WsUpgraderImpl;
 
 /**
@@ -86,14 +87,16 @@ private:
 
 namespace detail {
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 struct WsClientUpgradeState {
     using ResultType = std::expected<bool, WsError>;
+    using RingBufferType = WsRingBufferOf<Strategy>;
 
     WsClientUpgradeState(SocketType* socket,
-                         RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* ring_buffer,
+                         RingBufferType* ring_buffer,
                          WsUrl url,
-                         std::unique_ptr<WsConnImpl<SocketType>>* ws_conn_ptr)
+                         std::unique_ptr<WsConnImpl<SocketType, Strategy>>* ws_conn_ptr)
         : m_socket(socket)
         , m_ring_buffer(ring_buffer)
         , m_url(std::move(url))
@@ -239,7 +242,7 @@ public:
             return true;
         }
 
-        *m_ws_conn_ptr = std::make_unique<WsConnImpl<SocketType>>(
+        *m_ws_conn_ptr = std::make_unique<WsConnImpl<SocketType, Strategy>>(
             std::move(*m_socket),
             std::move(*m_ring_buffer),
             false);
@@ -322,9 +325,9 @@ private:
     }
 
     SocketType* m_socket = nullptr;
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer = nullptr;
+    RingBufferType* m_ring_buffer = nullptr;
     WsUrl m_url;
-    std::unique_ptr<WsConnImpl<SocketType>>* m_ws_conn_ptr = nullptr;
+    std::unique_ptr<WsConnImpl<SocketType, Strategy>>* m_ws_conn_ptr = nullptr;
     std::string m_ws_key;
     std::string m_send_buffer;
     size_t m_send_offset = 0;
@@ -477,12 +480,13 @@ public:
 };
 #endif
 
-template<typename SocketType>
+template<typename SocketType,
+         RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 auto build_ws_client_upgrade_operation(SocketType* socket,
-                                   RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* ring_buffer,
+                                   WsRingBufferOf<Strategy>* ring_buffer,
                                    const WsUrl& url,
-                                   std::unique_ptr<WsConnImpl<SocketType>>* ws_conn_ptr) {
-    using StateT = WsClientUpgradeState<SocketType>;
+                                   std::unique_ptr<WsConnImpl<SocketType, Strategy>>* ws_conn_ptr) {
+    using StateT = WsClientUpgradeState<SocketType, Strategy>;
     using ResultType = typename StateT::ResultType;
 
     auto state = std::make_shared<StateT>(socket, ring_buffer, url, ws_conn_ptr);
@@ -517,16 +521,18 @@ auto build_ws_client_upgrade_operation(SocketType* socket,
 
 } // namespace detail
 
-template<typename SocketType>
+template<typename SocketType, RingBufferBackendStrategy Strategy>
 class WsUpgraderImpl
 {
 public:
+    using RingBufferType = WsRingBufferOf<Strategy>;
+
     WsUpgraderImpl(SocketType* socket,
-                   RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* ring_buffer,
+                   RingBufferType* ring_buffer,
                    const WsUrl& url,
                    const WsReaderSetting& reader_setting,
                    const WsWriterSetting& writer_setting,
-                   std::unique_ptr<WsConnImpl<SocketType>>* ws_conn_ptr)
+                   std::unique_ptr<WsConnImpl<SocketType, Strategy>>* ws_conn_ptr)
         : m_socket(socket)
         , m_ring_buffer(ring_buffer)
         , m_url(url)
@@ -550,7 +556,7 @@ public:
                 "WsClient not connected. Call connect() first."));
         }
 
-        auto operation = detail::build_ws_client_upgrade_operation(
+        auto operation = detail::build_ws_client_upgrade_operation<SocketType, Strategy>(
             m_socket,
             m_ring_buffer,
             m_url,
@@ -560,11 +566,11 @@ public:
 
 private:
     SocketType* m_socket;
-    RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>* m_ring_buffer;
+    RingBufferType* m_ring_buffer;
     WsUrl m_url;
     WsReaderSetting m_reader_setting;
     WsWriterSetting m_writer_setting;
-    std::unique_ptr<WsConnImpl<SocketType>>* m_ws_conn_ptr;
+    std::unique_ptr<WsConnImpl<SocketType, Strategy>>* m_ws_conn_ptr;
 };
 
 template<typename SocketType>
@@ -646,14 +652,15 @@ public:
      * @return 成功返回 Session 指针；未连接返回 WsError
      * @details 客户端典型顺序是：`connect()` -> `get_session()` -> `session.upgrade()`
      */
-    std::expected<std::unique_ptr<WsSessionImpl<SocketType>>, WsError>
+    template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
+    std::expected<std::unique_ptr<WsSessionImpl<SocketType, Strategy>>, WsError>
     get_session(const WsWriterSetting& writer_setting,
                size_t ring_buffer_size = 8192,
                const WsReaderSetting& reader_setting = WsReaderSetting()) {
         if (!m_socket) {
             return std::unexpected(WsError(kWsConnectionError, "WsClient not connected. Call connect() first."));
         }
-        return std::make_unique<WsSessionImpl<SocketType>>(
+        return std::make_unique<WsSessionImpl<SocketType, Strategy>>(
             *m_socket, m_url, writer_setting, ring_buffer_size, reader_setting);
     }
 
