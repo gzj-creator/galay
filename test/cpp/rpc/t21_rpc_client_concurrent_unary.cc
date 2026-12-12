@@ -11,7 +11,6 @@
 #include <string>
 #include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 using namespace galay::kernel;
@@ -61,11 +60,6 @@ struct SharedState {
     std::atomic<int> slow_order{0};
     std::atomic<int> fast_order{0};
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(26000 + (::getpid() % 16000));
-}
 
 bool payload_equals(const RpcResponse& response, const std::string& expected)
 {
@@ -336,11 +330,9 @@ bool verify_peer_close_does_not_strand_callers(Runtime& runtime)
 
 int main()
 {
-    const uint16_t port = loopback_port();
-
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -368,7 +360,7 @@ int main()
     }
 
     SharedState state;
-    auto root = runtime.spawn_io(run_concurrent_client(port, &state));
+    auto root = runtime.spawn_io(run_concurrent_client(server.bound_port(), &state));
     if (!root.has_value()) {
         runtime.stop();
         server.stop();

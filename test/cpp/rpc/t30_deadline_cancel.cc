@@ -10,7 +10,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -45,11 +44,6 @@ struct TestState {
     bool ok = true;
     std::string error;
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(30000 + (::getpid() % 12000));
-}
 
 Task<void> cancel_soon(RpcCancellationSource* source);
 Task<void> close_soon(RpcClient* client, std::atomic<bool>* closed);
@@ -213,11 +207,9 @@ Task<void> close_soon(RpcClient* client, std::atomic<bool>* closed)
 
 int main()
 {
-    const uint16_t port = loopback_port();
-
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -245,7 +237,7 @@ int main()
     }
 
     TestState state;
-    auto root = runtime.spawn_io(run_deadline_cancel_client(port, &state));
+    auto root = runtime.spawn_io(run_deadline_cancel_client(server.bound_port(), &state));
     if (!root.has_value()) {
         runtime.stop();
         server.stop();

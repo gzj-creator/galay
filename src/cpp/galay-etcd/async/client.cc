@@ -203,9 +203,11 @@ bool dispatch_watch_lines(
     std::string& line_buffer,
     const std::function<void(EtcdWatchResponse)>& dispatch,
     EtcdError* error,
-    std::string* failing_raw_line = nullptr)
+    std::string* failing_raw_line = nullptr,
+    size_t* dispatched_count = nullptr)
 {
     size_t cursor = 0;
+    size_t local_dispatched = 0;
     while (cursor < line_buffer.size()) {
         const size_t line_end = line_buffer.find('\n', cursor);
         if (line_end == std::string::npos) {
@@ -227,12 +229,19 @@ bool dispatch_watch_lines(
             if (failing_raw_line != nullptr) {
                 failing_raw_line->assign(trimmed.data(), trimmed.size());
             }
+            if (dispatched_count != nullptr) {
+                *dispatched_count = local_dispatched;
+            }
             line_buffer.erase(0, cursor);
             return false;
         }
         dispatch(std::move(parsed.value()));
+        ++local_dispatched;
     }
 
+    if (dispatched_count != nullptr) {
+        *dispatched_count = local_dispatched;
+    }
     if (cursor > 0) {
         line_buffer.erase(0, cursor);
     }
@@ -494,24 +503,23 @@ struct AsyncEtcdClientPoolState
             }
             endpoint_queues.push_back(std::move(eq));
         }
+        cached_max_attempts = cluster_state.max_attempts();
+        sync_unhealthy_count_locked();
     }
 
-    [[nodiscard]] EndpointAsyncClientSlot* find_slot(const AsyncEtcdClient* client) noexcept
+    void sync_unhealthy_count_locked() noexcept
     {
-        for (auto& slot : slots) {
-            if (slot.client.get() == client) {
-                return &slot;
+        size_t cnt = 0;
+        for (const auto& snap : cluster_state.get_endpoint_snapshots()) {
+            if (snap.state == EtcdEndpointHealthState::Unhealthy) {
+                ++cnt;
             }
         }
-        return nullptr;
+        unhealthy_count.store(cnt, std::memory_order_release);
     }
 
-    void release(AsyncEtcdClient* client) noexcept
+    void release_slot(EndpointAsyncClientSlot* slot) noexcept
     {
-        if (client == nullptr) {
-            return;
-        }
-        EndpointAsyncClientSlot* slot = find_slot(client);
         if (slot == nullptr || slot->endpoint_index >= endpoint_queues.size()) {
             queue_failed.store(true, std::memory_order_release);
             return;
@@ -525,7 +533,9 @@ struct AsyncEtcdClientPoolState
     }
 
     [[nodiscard]] EndpointAsyncClientSlot* try_dequeue_preferred(
-        std::optional<size_t> excluded_endpoint)
+        std::optional<size_t> excluded_endpoint,
+        bool record_attempt = false,
+        bool is_retry = false)
     {
         if (endpoint_queues.empty()) {
             return nullptr;
@@ -533,17 +543,48 @@ struct AsyncEtcdClientPoolState
 
         const size_t n = endpoint_queues.size();
         size_t preferred = 0;
-        std::vector<uint8_t> unhealthy(n, 0);
+        uint64_t unhealthy_mask = 0;
+        std::vector<uint8_t> unhealthy_large;
+        bool any_unhealthy = false;
         {
             SpinFlagGuard lock(policy_lock);
             preferred = cluster_state.select_endpoint().value_or(0) % n;
-            const auto& snaps = cluster_state.get_endpoint_snapshots();
-            for (size_t i = 0; i < std::min(n, snaps.size()); ++i) {
-                if (snaps[i].state == EtcdEndpointHealthState::Unhealthy) {
-                    unhealthy[i] = 1;
+            if (unhealthy_count.load(std::memory_order_relaxed) != 0) {
+                const auto& snaps = cluster_state.get_endpoint_snapshots();
+                const size_t lim = std::min(n, snaps.size());
+                if (n <= 64) {
+                    for (size_t i = 0; i < lim; ++i) {
+                        if (snaps[i].state == EtcdEndpointHealthState::Unhealthy) {
+                            unhealthy_mask |= (uint64_t{1} << i);
+                            any_unhealthy = true;
+                        }
+                    }
+                } else {
+                    unhealthy_large.assign(n, 0);
+                    for (size_t i = 0; i < lim; ++i) {
+                        if (snaps[i].state == EtcdEndpointHealthState::Unhealthy) {
+                            unhealthy_large[i] = 1;
+                            any_unhealthy = true;
+                        }
+                    }
+                }
+            }
+            if (record_attempt) {
+                if (is_retry) {
+                    cluster_state.record_retry();
+                } else {
+                    cluster_state.record_request();
                 }
             }
         }
+
+        auto is_ep_unhealthy = [&](size_t idx) noexcept -> bool {
+            if (!any_unhealthy) {
+                return false;
+            }
+            return n <= 64 ? ((unhealthy_mask & (uint64_t{1} << idx)) != 0)
+                           : (unhealthy_large[idx] != 0);
+        };
 
         auto try_ep = [&](size_t ep_idx) -> EndpointAsyncClientSlot* {
             EndpointAsyncClientSlot* slot = nullptr;
@@ -556,7 +597,7 @@ struct AsyncEtcdClientPoolState
 
         for (size_t offset = 0; offset < n; ++offset) {
             const size_t idx = (preferred + offset) % n;
-            if (unhealthy[idx] != 0) {
+            if (is_ep_unhealthy(idx)) {
                 continue;
             }
             if (excluded_endpoint.has_value() && idx == *excluded_endpoint) {
@@ -569,29 +610,31 @@ struct AsyncEtcdClientPoolState
 
         if (excluded_endpoint.has_value() &&
             *excluded_endpoint < n &&
-            unhealthy[*excluded_endpoint] == 0) {
+            !is_ep_unhealthy(*excluded_endpoint)) {
             if (auto* s = try_ep(*excluded_endpoint); s != nullptr) {
                 return s;
             }
         }
 
-        for (size_t offset = 0; offset < n; ++offset) {
-            const size_t idx = (preferred + offset) % n;
-            if (unhealthy[idx] == 0) {
-                continue;
+        if (any_unhealthy) {
+            for (size_t offset = 0; offset < n; ++offset) {
+                const size_t idx = (preferred + offset) % n;
+                if (!is_ep_unhealthy(idx)) {
+                    continue;
+                }
+                if (excluded_endpoint.has_value() && idx == *excluded_endpoint) {
+                    continue;
+                }
+                if (auto* s = try_ep(idx); s != nullptr) {
+                    return s;
+                }
             }
-            if (excluded_endpoint.has_value() && idx == *excluded_endpoint) {
-                continue;
-            }
-            if (auto* s = try_ep(idx); s != nullptr) {
-                return s;
-            }
-        }
-        if (excluded_endpoint.has_value() &&
-            *excluded_endpoint < n &&
-            unhealthy[*excluded_endpoint] != 0) {
-            if (auto* s = try_ep(*excluded_endpoint); s != nullptr) {
-                return s;
+            if (excluded_endpoint.has_value() &&
+                *excluded_endpoint < n &&
+                is_ep_unhealthy(*excluded_endpoint)) {
+                if (auto* s = try_ep(*excluded_endpoint); s != nullptr) {
+                    return s;
+                }
             }
         }
 
@@ -614,7 +657,9 @@ struct AsyncEtcdClientPoolState
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<size_t> borrowed_count{0};
     alignas(::galay::utils::kCacheLineSize)
-        std::atomic<bool> queue_failed{false};
+        std::atomic<size_t> unhealthy_count{0};
+    std::atomic<bool> queue_failed{false};
+    size_t cached_max_attempts = 1;
     mutable std::atomic_flag policy_lock = ATOMIC_FLAG_INIT;
     EtcdClusterState cluster_state;
     std::optional<EtcdError> init_error;
@@ -627,14 +672,16 @@ struct AsyncEtcdClientPoolState
 
 AsyncEtcdClientLease::AsyncEtcdClientLease(
     std::shared_ptr<details::AsyncEtcdClientPoolState> state,
-    AsyncEtcdClient* client) noexcept
+    details::EndpointAsyncClientSlot* slot) noexcept
     : m_state(std::move(state))
-    , m_client(client)
+    , m_slot(slot)
+    , m_client(slot != nullptr ? slot->client.get() : nullptr)
 {
 }
 
 AsyncEtcdClientLease::AsyncEtcdClientLease(AsyncEtcdClientLease&& other) noexcept
     : m_state(std::move(other.m_state))
+    , m_slot(std::exchange(other.m_slot, nullptr))
     , m_client(std::exchange(other.m_client, nullptr))
 {
 }
@@ -644,6 +691,7 @@ AsyncEtcdClientLease& AsyncEtcdClientLease::operator=(AsyncEtcdClientLease&& oth
     if (this != &other) {
         release();
         m_state = std::move(other.m_state);
+        m_slot = std::exchange(other.m_slot, nullptr);
         m_client = std::exchange(other.m_client, nullptr);
     }
     return *this;
@@ -676,10 +724,11 @@ AsyncEtcdClientLease::operator bool() const noexcept
 
 void AsyncEtcdClientLease::release() noexcept
 {
-    AsyncEtcdClient* const client = std::exchange(m_client, nullptr);
+    m_client = nullptr;
+    details::EndpointAsyncClientSlot* const slot = std::exchange(m_slot, nullptr);
     auto state = std::move(m_state);
-    if (state != nullptr && client != nullptr) {
-        state->release(client);
+    if (state != nullptr && slot != nullptr) {
+        state->release_slot(slot);
     }
 }
 
@@ -706,13 +755,17 @@ bool AsyncEtcdClusterClient::is_endpoint_unhealthy_error(const EtcdError& error)
     }
 }
 
+bool AsyncEtcdClusterClient::has_unhealthy_endpoints() const noexcept
+{
+    return m_state != nullptr && m_state->unhealthy_count.load(std::memory_order_acquire) != 0;
+}
+
 size_t AsyncEtcdClusterClient::max_retry_attempts() const noexcept
 {
     if (m_state == nullptr) {
         return 1;
     }
-    SpinFlagGuard lock(m_state->policy_lock);
-    return m_state->cluster_state.max_attempts();
+    return std::max<size_t>(1, m_state->cached_max_attempts);
 }
 
 std::chrono::milliseconds AsyncEtcdClusterClient::retry_backoff_for_attempt(
@@ -727,7 +780,8 @@ std::chrono::milliseconds AsyncEtcdClusterClient::retry_backoff_for_attempt(
 
 galay::kernel::Task<void> AsyncEtcdClusterClient::probe_due_endpoints()
 {
-    if (m_state == nullptr || m_state->init_error.has_value()) {
+    if (m_state == nullptr || m_state->init_error.has_value() ||
+        m_state->unhealthy_count.load(std::memory_order_acquire) == 0) {
         co_return;
     }
 
@@ -742,7 +796,7 @@ galay::kernel::Task<void> AsyncEtcdClusterClient::probe_due_endpoints()
         if (slot == nullptr) {
             continue;
         }
-        AsyncEtcdClientLease probe_lease(m_state, slot->client.get());
+        AsyncEtcdClientLease probe_lease(m_state, slot);
         if (probe_lease->connected()) {
             // 强制关闭池内可能残留的陈旧连接，确保探测执行真实 TCP 建连验证。
             [[maybe_unused]] auto close_res = co_await probe_lease->close();
@@ -754,6 +808,7 @@ galay::kernel::Task<void> AsyncEtcdClusterClient::probe_due_endpoints()
         } else {
             m_state->cluster_state.mark_probe_failure(ep_idx, connected.error());
         }
+        m_state->sync_unhealthy_count_locked();
     }
     co_return;
 }
@@ -775,22 +830,14 @@ AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::acquire_for_attempt(
             EtcdError(EtcdErrorType::kInternal, "async client pool queue failed"));
     }
 
-    auto* slot = m_state->try_dequeue_preferred(excluded_endpoint);
+    auto* slot = m_state->try_dequeue_preferred(excluded_endpoint, true, is_retry);
     if (slot == nullptr) {
         return std::unexpected(
             EtcdError(EtcdErrorType::kPoolExhausted, "no idle AsyncEtcdClient"));
     }
 
     out_endpoint_index = slot->endpoint_index;
-    {
-        SpinFlagGuard lock(m_state->policy_lock);
-        if (is_retry) {
-            m_state->cluster_state.record_retry();
-        } else {
-            m_state->cluster_state.record_request();
-        }
-    }
-    return AsyncEtcdClientLease(m_state, slot->client.get());
+    return AsyncEtcdClientLease(m_state, slot);
 }
 
 void AsyncEtcdClusterClient::record_attempt_success(size_t endpoint_index)
@@ -800,6 +847,9 @@ void AsyncEtcdClusterClient::record_attempt_success(size_t endpoint_index)
     }
     SpinFlagGuard lock(m_state->policy_lock);
     m_state->cluster_state.mark_success(endpoint_index);
+    if (m_state->unhealthy_count.load(std::memory_order_relaxed) != 0) {
+        m_state->sync_unhealthy_count_locked();
+    }
 }
 
 EtcdRetryDecision AsyncEtcdClusterClient::record_attempt_failure(
@@ -813,6 +863,9 @@ EtcdRetryDecision AsyncEtcdClusterClient::record_attempt_failure(
     }
     SpinFlagGuard lock(m_state->policy_lock);
     m_state->cluster_state.mark_failure(endpoint_index, error, endpoint_unhealthy);
+    if (endpoint_unhealthy) {
+        m_state->sync_unhealthy_count_locked();
+    }
     return m_state->cluster_state.classify_retry(error, attempt);
 }
 
@@ -835,13 +888,15 @@ AsyncEtcdClientAcquireResult AsyncEtcdClusterClient::try_acquire()
         return std::unexpected(
             EtcdError(EtcdErrorType::kPoolExhausted, "no idle AsyncEtcdClient"));
     }
-    return AsyncEtcdClientLease(m_state, slot->client.get());
+    return AsyncEtcdClientLease(m_state, slot);
 }
 
 galay::kernel::Task<AsyncEtcdClientAcquireResult>
 AsyncEtcdClusterClient::acquire_connected()
 {
-    (void)co_await probe_due_endpoints();
+    if (has_unhealthy_endpoints()) {
+        (void)co_await probe_due_endpoints();
+    }
     const size_t attempts = max_retry_attempts();
     std::optional<size_t> excluded_endpoint = std::nullopt;
     EtcdError last_error(EtcdErrorType::kConnection, "async connect failed");
@@ -891,8 +946,8 @@ galay::kernel::Task<EtcdBoolResult> AsyncEtcdClusterClient::put(
     std::optional<int64_t> lease_id)
 {
     return with_client([k = std::move(key), v = std::move(value), lease_id](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdBoolResult> {
-        co_return co_await client.put(k, v, lease_id);
+                           AsyncEtcdClient& client) {
+        return client.put(k, v, lease_id);
     });
 }
 
@@ -902,8 +957,8 @@ galay::kernel::Task<EtcdGetResult> AsyncEtcdClusterClient::get(
     std::optional<int64_t> limit)
 {
     return with_client([k = std::move(key), prefix, limit](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdGetResult> {
-        co_return co_await client.get(k, prefix, limit);
+                           AsyncEtcdClient& client) {
+        return client.get(k, prefix, limit);
     });
 }
 
@@ -919,41 +974,37 @@ galay::kernel::Task<EtcdDeleteResult> AsyncEtcdClusterClient::del(
     bool prefix)
 {
     return with_client([k = std::move(key), prefix](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdDeleteResult> {
-        co_return co_await client.del(k, prefix);
+                           AsyncEtcdClient& client) {
+        return client.del(k, prefix);
     });
 }
 
 galay::kernel::Task<EtcdLeaseGrantResult> AsyncEtcdClusterClient::grant_lease(int64_t ttl_seconds)
 {
-    return with_client([ttl_seconds](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdLeaseGrantResult> {
-        co_return co_await client.grant_lease(ttl_seconds);
+    return with_client([ttl_seconds](AsyncEtcdClient& client) {
+        return client.grant_lease(ttl_seconds);
     });
 }
 
 galay::kernel::Task<EtcdLeaseGrantResult> AsyncEtcdClusterClient::keep_alive_once(int64_t lease_id)
 {
-    return with_client([lease_id](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdLeaseGrantResult> {
-        co_return co_await client.keep_alive_once(lease_id);
+    return with_client([lease_id](AsyncEtcdClient& client) {
+        return client.keep_alive_once(lease_id);
     });
 }
 
 galay::kernel::Task<EtcdBoolResult> AsyncEtcdClusterClient::revoke_lease(int64_t lease_id)
 {
-    return with_client([lease_id](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdBoolResult> {
-        co_return co_await client.revoke_lease(lease_id);
+    return with_client([lease_id](AsyncEtcdClient& client) {
+        return client.revoke_lease(lease_id);
     });
 }
 
 galay::kernel::Task<EtcdPipelineResult> AsyncEtcdClusterClient::pipeline(
     std::vector<PipelineOp> operations)
 {
-    return with_client([ops = std::move(operations)](
-                           AsyncEtcdClient& client) -> galay::kernel::Task<EtcdPipelineResult> {
-        co_return co_await client.pipeline(std::span<const PipelineOp>(ops.data(), ops.size()));
+    return with_client([ops = std::move(operations)](AsyncEtcdClient& client) {
+        return client.pipeline(std::span<const PipelineOp>(ops.data(), ops.size()));
     });
 }
 
@@ -2404,13 +2455,17 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                             line_buffer.append(decoded);
                             EtcdError dispatch_error(EtcdErrorType::kSuccess);
                             failing_line.clear();
+                            size_t dispatched_lines = 0;
                             if (!dispatch_watch_lines(
-                                    line_buffer, tracked_on_event, &dispatch_error, &failing_line)) {
+                                    line_buffer, tracked_on_event, &dispatch_error, &failing_line,
+                                    &dispatched_lines)) {
                                 body_error = true;
                                 handle_dispatch_failure(dispatch_error, failing_line);
                                 return false;
                             }
-                            refreshed_auth_for_cycle = false;
+                            if (dispatched_lines > 0) {
+                                refreshed_auth_for_cycle = false;
+                            }
                         }
                         return !chunked_decoder.complete() && !unrecoverable_cancel;
                     }
@@ -2429,13 +2484,17 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                         line_buffer.append(to_append.data(), to_append.size());
                         EtcdError dispatch_error(EtcdErrorType::kSuccess);
                         failing_line.clear();
+                        size_t dispatched_lines = 0;
                         if (!dispatch_watch_lines(
-                                line_buffer, tracked_on_event, &dispatch_error, &failing_line)) {
+                                line_buffer, tracked_on_event, &dispatch_error, &failing_line,
+                                &dispatched_lines)) {
                             body_error = true;
                             handle_dispatch_failure(dispatch_error, failing_line);
                             return false;
                         }
-                        refreshed_auth_for_cycle = false;
+                        if (dispatched_lines > 0) {
+                            refreshed_auth_for_cycle = false;
+                        }
                     }
                     if (unrecoverable_cancel) {
                         return false;

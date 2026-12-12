@@ -901,10 +901,13 @@ public:
             return std::vector<T>{};
         }
 
+        const size_t initial_cap = std::min<size_t>({count, m_capacity, size_t{64}});
         std::vector<T> values;
-        values.reserve(count);
         while (values.size() < count &&
-               m_requeued.try_pop_to([&values](T&& value) noexcept {
+               m_requeued.try_pop_to([&values, initial_cap](T&& value) {
+                   if (values.empty()) {
+                       values.reserve(initial_cap);
+                   }
                    values.push_back(std::move(value));
                })) {
         }
@@ -924,6 +927,9 @@ public:
                 slot.sequence.load(std::memory_order_acquire);
             if (sequence != position + 1) {
                 break;
+            }
+            if (values.empty()) {
+                values.reserve(initial_cap);
             }
             values.push_back(std::move(*slot.value()));
             std::destroy_at(slot.value());

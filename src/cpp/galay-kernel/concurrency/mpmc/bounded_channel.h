@@ -568,17 +568,20 @@ public:
             return std::vector<T>{};
         }
 
+        auto first = try_recv();
+        if (!first.has_value()) {
+            return std::nullopt;
+        }
+
         std::vector<T> values;
-        values.reserve(count);
+        values.reserve(std::min<size_t>({count, m_capacity, size_t{64}}));
+        values.push_back(std::move(*first));
         while (values.size() < count) {
             auto value = try_recv();
             if (!value.has_value()) {
                 break;
             }
             values.push_back(std::move(*value));
-        }
-        if (values.empty()) {
-            return std::nullopt;
         }
         return values;
     }

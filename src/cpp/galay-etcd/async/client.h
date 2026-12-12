@@ -62,6 +62,7 @@ class KeepAliveAwaitable;
 class RevokeLeaseAwaitable;
 class PipelineAwaitable;
 struct AsyncEtcdClientPoolState;
+struct EndpointAsyncClientSlot;
 struct EtcdWatchDrainState;
 struct EtcdWatchWorkerState;
 struct EtcdWatchRegistry;
@@ -97,8 +98,21 @@ private:
     std::shared_ptr<EtcdWatchDrainState> m_direct_drain;
 };
 
+template <typename OpType>
+struct AsyncEtcdIsTask : std::false_type
+{
+};
+
+template <typename T>
+struct AsyncEtcdIsTask<galay::kernel::Task<T>> : std::true_type
+{
+};
+
 template <typename TaskType>
-struct AsyncEtcdTaskValue;
+struct AsyncEtcdTaskValue
+{
+    using type = std::remove_cvref_t<decltype(std::declval<TaskType&>().await_resume())>;
+};
 
 template <typename T>
 struct AsyncEtcdTaskValue<galay::kernel::Task<T>>
@@ -383,9 +397,10 @@ private:
 
     AsyncEtcdClientLease(
         std::shared_ptr<details::AsyncEtcdClientPoolState> state,
-        AsyncEtcdClient* client) noexcept;
+        details::EndpointAsyncClientSlot* slot) noexcept;
 
     std::shared_ptr<details::AsyncEtcdClientPoolState> m_state;
+    details::EndpointAsyncClientSlot* m_slot = nullptr;
     AsyncEtcdClient* m_client = nullptr;
 };
 
@@ -443,6 +458,7 @@ public:
 
 private:
     [[nodiscard]] static bool is_endpoint_unhealthy_error(const EtcdError& error) noexcept;
+    [[nodiscard]] bool has_unhealthy_endpoints() const noexcept;
     [[nodiscard]] size_t max_retry_attempts() const noexcept;
     [[nodiscard]] std::chrono::milliseconds retry_backoff_for_attempt(size_t attempt) const noexcept;
     galay::kernel::Task<void> probe_due_endpoints();
@@ -569,11 +585,15 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
     std::expected<details::AsyncEtcdOperationValue<Fn>, EtcdError>>
 {
     using ValueType = details::AsyncEtcdOperationValue<Fn>;
+    using ResultType = details::AsyncEtcdOperationResult<Fn>;
+    using InvokeResult = std::remove_cvref_t<std::invoke_result_t<Fn&, AsyncEtcdClient&>>;
     const size_t attempts = max_retry_attempts();
     std::optional<size_t> excluded_endpoint = std::nullopt;
     EtcdError last_error(EtcdErrorType::kConnection, "async cluster operation failed");
 
-    (void)co_await probe_due_endpoints();
+    if (has_unhealthy_endpoints()) {
+        (void)co_await probe_due_endpoints();
+    }
 
     for (size_t attempt = 0; attempt < attempts; ++attempt) {
         size_t endpoint_index = 0;
@@ -605,14 +625,20 @@ auto AsyncEtcdClusterClient::with_client(Fn fn) -> galay::kernel::Task<
             }
         }
 
-        auto operation_task_result = co_await std::invoke(fn, *lease);
-        if (!operation_task_result.has_value()) {
-            co_return std::unexpected(EtcdError(
-                EtcdErrorType::kInternal,
-                std::string(operation_task_result.error().message())));
+        std::optional<ResultType> op_value_holder;
+        if constexpr (details::AsyncEtcdIsTask<InvokeResult>::value) {
+            auto operation_task_result = co_await std::invoke(fn, *lease);
+            if (!operation_task_result.has_value()) {
+                co_return std::unexpected(EtcdError(
+                    EtcdErrorType::kInternal,
+                    std::string(operation_task_result.error().message())));
+            }
+            op_value_holder.emplace(std::move(operation_task_result.value()));
+        } else {
+            op_value_holder.emplace(co_await std::invoke(fn, *lease));
         }
 
-        auto& op_value = operation_task_result.value();
+        auto& op_value = *op_value_holder;
         if (op_value.has_value()) {
             record_attempt_success(endpoint_index);
             if constexpr (std::is_void_v<ValueType>) {

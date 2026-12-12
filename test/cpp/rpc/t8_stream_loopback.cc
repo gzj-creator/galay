@@ -16,7 +16,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -77,15 +76,10 @@ public:
 };
 
 struct StreamResult {
-    bool done = false;
+    std::atomic<bool> done{false};
     bool ok = true;
     std::string error;
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(23000 + (::getpid() % 20000));
-}
 
 void fail(StreamResult& state, std::string message)
 {
@@ -261,11 +255,9 @@ Task<void> run_stream_client(uint16_t port, StreamResult* state)
 
 int main()
 {
-    const uint16_t port = loopback_port();
-
     auto server = RpcStreamServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -293,7 +285,7 @@ int main()
     }
 
     StreamResult state;
-    if (!schedule_task(runtime.get_next_io_scheduler(), run_stream_client(port, &state))) {
+    if (!schedule_task(runtime.get_next_io_scheduler(), run_stream_client(server.bound_port(), &state))) {
         runtime.stop();
         server.stop();
         std::cerr << "failed to schedule stream client\n";
@@ -317,10 +309,9 @@ int main()
     }
 
     // Verify unified single-port RpcServer serves BOTH unary and streaming RPC on one port.
-    const uint16_t unified_port = static_cast<uint16_t>(port + 1);
     auto unified_server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(unified_port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -346,7 +337,7 @@ int main()
     }
 
     StreamResult unified_state;
-    auto run_unified = [unified_port, &unified_state]() -> Task<void> {
+    auto run_unified = [unified_port = unified_server.bound_port(), &unified_state]() -> Task<void> {
         RpcClient unary_client;
         if (!co_await connect_client(unary_client, unified_port)) {
             fail(unified_state, "unified unary client connect failed");

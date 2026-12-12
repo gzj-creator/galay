@@ -722,7 +722,6 @@ public:
     ~RpcChannelImpl() {
         release_unprocessed_call_cleanups();
         m_state.clear_all_silent();
-        destroy_pending_slabs();
     }
 
     RpcChannelImpl(const RpcChannelImpl&) = delete;
@@ -1207,6 +1206,7 @@ private:
         };
         std::atomic<uint8_t> refs{0};
         PendingNode* next_free = nullptr;
+        uint8_t shard_idx = 0;
         bool constructed = false;
 
         PendingNode() noexcept : uninit(0) {}
@@ -1239,10 +1239,20 @@ private:
     };
 
     static constexpr size_t kPendingSlabChunkSize = 64;
+    static constexpr size_t kPendingPoolShardCount = 8;
 
-    struct PendingSlabChunk {
-        std::array<PendingNode, kPendingSlabChunkSize> nodes{};
+    struct alignas(64) PendingPoolShard {
+        mutable std::atomic_flag lock = ATOMIC_FLAG_INIT;
+        PendingNode* free_head = nullptr;
+        std::vector<std::unique_ptr<PendingNode[]>> slabs;
     };
+
+    static size_t current_pending_pool_shard() noexcept {
+        static std::atomic<size_t> s_next_shard{0};
+        thread_local const size_t tl_shard =
+            s_next_shard.fetch_add(1, std::memory_order_relaxed) & (kPendingPoolShardCount - 1);
+        return tl_shard;
+    }
 
     struct OutboundCall {
         SmallWireFrame wire_frame;
@@ -1275,20 +1285,24 @@ private:
     };
 
     PendingNode* acquire_pending_node(uint32_t request_id) {
+        const size_t shard_idx = current_pending_pool_shard();
+        PendingPoolShard& shard = m_pending_pool_shards[shard_idx];
         PendingNode* node = nullptr;
         {
-            CleanupSpinGuard lock(m_pool_lock);
-            if (m_free_pending_head == nullptr) {
-                auto chunk = std::make_unique<PendingSlabChunk>();
-                for (size_t i = 0; i < kPendingSlabChunkSize; ++i) {
-                    PendingNode* item = &chunk->nodes[kPendingSlabChunkSize - 1 - i];
-                    item->next_free = m_free_pending_head;
-                    m_free_pending_head = item;
+            CleanupSpinGuard shard_lock(shard.lock);
+            if (shard.free_head == nullptr) {
+                const size_t count = shard.slabs.empty()
+                    ? kPendingSlabChunkSize / kPendingPoolShardCount : kPendingSlabChunkSize;
+                auto& chunk = shard.slabs.emplace_back(std::make_unique<PendingNode[]>(count));
+                for (size_t index = count; index > 0; --index) {
+                    PendingNode* item = &chunk[index - 1];
+                    item->shard_idx = static_cast<uint8_t>(shard_idx);
+                    item->next_free = shard.free_head;
+                    shard.free_head = item;
                 }
-                m_pending_slabs.push_back(std::move(chunk));
             }
-            node = m_free_pending_head;
-            m_free_pending_head = node->next_free;
+            node = shard.free_head;
+            shard.free_head = node->next_free;
             node->next_free = nullptr;
         }
         node->construct_call(request_id);
@@ -1304,9 +1318,11 @@ private:
             return;
         }
         node->destroy_call();
-        CleanupSpinGuard lock(m_pool_lock);
-        node->next_free = m_free_pending_head;
-        m_free_pending_head = node;
+        PendingPoolShard& shard =
+            m_pending_pool_shards[node->shard_idx & (kPendingPoolShardCount - 1)];
+        CleanupSpinGuard shard_lock(shard.lock);
+        node->next_free = shard.free_head;
+        shard.free_head = node;
     }
 
     static PendingNode* node_from_call(RpcChannelPendingCall* call_ptr) noexcept {
@@ -1317,12 +1333,6 @@ private:
         if (ctx != nullptr && call_ptr != nullptr) {
             static_cast<RpcChannelImpl*>(ctx)->release_pending_node(node_from_call(call_ptr));
         }
-    }
-
-    void destroy_pending_slabs() noexcept {
-        CleanupSpinGuard lock(m_pool_lock);
-        m_free_pending_head = nullptr;
-        m_pending_slabs.clear();
     }
 
     uint32_t next_nonzero_id() noexcept {
@@ -1869,6 +1879,83 @@ private:
         co_return std::optional<RpcError>{};
     }
 
+    static constexpr bool kSocketSupportsWritev = requires(SocketType& sock, std::span<const struct iovec> iovs) {
+        sock.writev(iovs);
+    };
+
+    Task<std::optional<RpcError>> send_iovecs_with_timeout(std::vector<struct iovec>& iovs) {
+        if (iovs.empty()) {
+            co_return std::optional<RpcError>{};
+        }
+        if constexpr (kSocketSupportsWritev) {
+            struct SendingFlagGuard {
+                bool& flag;
+                explicit SendingFlagGuard(bool& f) noexcept : flag(f) { flag = true; }
+                ~SendingFlagGuard() { flag = false; }
+            } sending_guard{m_writer_sending_now};
+
+            static constexpr size_t kMaxWritevBatch = 256;
+            size_t idx = 0;
+            while (idx < iovs.size()) {
+                if (iovs[idx].iov_len == 0) {
+                    ++idx;
+                    continue;
+                }
+                const size_t chunk_cnt = std::min<size_t>(iovs.size() - idx, kMaxWritevBatch);
+                const std::span<const struct iovec> span(iovs.data() + idx, chunk_cnt);
+                std::expected<size_t, IOError> wr;
+                if (m_writer_setting.write_timeout_ms > 0) {
+                    if constexpr (requires {
+                        m_socket->writev(span).timeout(std::chrono::milliseconds(1));
+                    }) {
+                        wr = co_await m_socket->writev(span)
+                            .timeout(std::chrono::milliseconds(m_writer_setting.write_timeout_ms));
+                    } else {
+                        wr = co_await m_socket->writev(span);
+                    }
+                } else {
+                    wr = co_await m_socket->writev(span);
+                }
+                if (!wr.has_value()) {
+                    if (IOError::contains(wr.error().code(), kTimeout)) {
+                        co_return RpcError(RpcErrorCode::kDeadlineExceeded, "RPC channel write timeout");
+                    }
+                    co_return RpcError::from(wr.error(), RpcErrorCode::kInternalError);
+                }
+                if (wr.value() == 0) {
+                    co_return RpcError::from(IOError(kSendFailed, 0), RpcErrorCode::kInternalError);
+                }
+                size_t rem = wr.value();
+                while (idx < iovs.size() && rem > 0) {
+                    if (rem >= iovs[idx].iov_len) {
+                        rem -= iovs[idx].iov_len;
+                        ++idx;
+                    } else {
+                        iovs[idx].iov_base = static_cast<char*>(iovs[idx].iov_base) + rem;
+                        iovs[idx].iov_len -= rem;
+                        rem = 0;
+                    }
+                }
+            }
+            co_return std::optional<RpcError>{};
+        } else {
+            for (const auto& iov : iovs) {
+                if (iov.iov_len == 0) {
+                    continue;
+                }
+                auto sr = co_await send_buffer_with_timeout(
+                    static_cast<const char*>(iov.iov_base), iov.iov_len);
+                if (!sr.has_value()) {
+                    co_return RpcError(RpcErrorCode::kInternalError, sr.error().message());
+                }
+                if (sr->has_value()) {
+                    co_return std::move(*sr);
+                }
+            }
+            co_return std::optional<RpcError>{};
+        }
+    }
+
     Task<void> writer_loop() {
         LoopGuard guard(*this);
         static constexpr size_t kMaxWriteBatch = 64;
@@ -1876,6 +1963,16 @@ private:
         batch.reserve(kMaxWriteBatch);
         std::vector<char> write_buf;
         write_buf.reserve(4096);
+
+        struct WriteSegmentDesc {
+            const char* external_ptr = nullptr;
+            size_t buf_offset = 0;
+            size_t len = 0;
+        };
+        std::vector<WriteSegmentDesc> segment_descs;
+        segment_descs.reserve(kMaxWriteBatch * 2 + 1);
+        std::vector<struct iovec> write_iovecs;
+        write_iovecs.reserve(kMaxWriteBatch * 2 + 1);
 
         struct InFlightWrite {
             uint32_t id = 0;
@@ -1903,8 +2000,38 @@ private:
             drain_pending_cleanups_on_owner();
 
             write_buf.clear();
+            segment_descs.clear();
+            write_iovecs.clear();
             in_flight_writes.clear();
             rejects.clear();
+
+            size_t run_start = 0;
+            auto flush_coalesced_run = [&]() {
+                if (write_buf.size() > run_start) {
+                    segment_descs.push_back(WriteSegmentDesc{
+                        nullptr,
+                        run_start,
+                        write_buf.size() - run_start
+                    });
+                    run_start = write_buf.size();
+                }
+            };
+            auto append_outbound_frame = [&](const SmallWireFrame& frame) {
+                if constexpr (kSocketSupportsWritev) {
+                    if (frame.size() > detail::kRpcBatchZeroCopyPayloadThreshold) {
+                        flush_coalesced_run();
+                        segment_descs.push_back(WriteSegmentDesc{
+                            frame.data(),
+                            0,
+                            frame.size()
+                        });
+                        return;
+                    }
+                }
+                const size_t base = write_buf.size();
+                write_buf.resize(base + frame.size());
+                std::memcpy(write_buf.data() + base, frame.data(), frame.size());
+            };
 
             if (!m_direct_remainder.empty()) {
                 write_buf.insert(
@@ -1954,6 +2081,8 @@ private:
                     }
                 }
                 write_buf.clear();
+                segment_descs.clear();
+                run_start = 0;
             } else {
                 for (size_t i = 0; i < batch.size(); ++i) {
                     auto& outbound = batch[i];
@@ -1995,12 +2124,7 @@ private:
                         if (!m_state.contains_pending(outbound.request_id)) {
                             continue;
                         }
-                        const size_t base = write_buf.size();
-                        write_buf.resize(base + outbound.wire_frame.size());
-                        std::memcpy(
-                            write_buf.data() + base,
-                            outbound.wire_frame.data(),
-                            outbound.wire_frame.size());
+                        append_outbound_frame(outbound.wire_frame);
                         in_flight_writes.push_back(InFlightWrite{outbound.request_id, false});
                         continue;
                     }
@@ -2032,14 +2156,10 @@ private:
                         continue;
                     }
 
-                    const size_t base = write_buf.size();
-                    write_buf.resize(base + outbound.wire_frame.size());
-                    std::memcpy(
-                        write_buf.data() + base,
-                        outbound.wire_frame.data(),
-                        outbound.wire_frame.size());
+                    append_outbound_frame(outbound.wire_frame);
                     in_flight_writes.push_back(InFlightWrite{outbound.request_id, false});
                 }
+                flush_coalesced_run();
             }
 
             m_pending_count.store(m_state.pending_count(), std::memory_order_release);
@@ -2070,8 +2190,25 @@ private:
                 }
             }
 
-            if (!write_buf.empty()) {
-                auto send_res = co_await send_buffer_with_timeout(write_buf.data(), write_buf.size());
+            if (!segment_descs.empty()) {
+                for (const auto& desc : segment_descs) {
+                    if (desc.len == 0) {
+                        continue;
+                    }
+                    const char* ptr = desc.external_ptr != nullptr
+                        ? desc.external_ptr
+                        : (write_buf.data() + desc.buf_offset);
+                    write_iovecs.push_back(
+                        ::iovec{const_cast<char*>(ptr), desc.len});
+                }
+            }
+
+            if (!write_iovecs.empty()) {
+                auto send_res = (write_iovecs.size() == 1)
+                    ? co_await send_buffer_with_timeout(
+                          static_cast<const char*>(write_iovecs[0].iov_base),
+                          write_iovecs[0].iov_len)
+                    : co_await send_iovecs_with_timeout(write_iovecs);
                 std::optional<RpcError> send_error = send_res.has_value()
                     ? std::move(*send_res)
                     : std::optional<RpcError>(
@@ -2700,9 +2837,7 @@ private:
         RpcChannelImpl& m_channel;
     };
 
-    mutable std::atomic_flag m_pool_lock = ATOMIC_FLAG_INIT;   ///< PendingNode slab池自旋锁
-    std::vector<std::unique_ptr<PendingSlabChunk>> m_pending_slabs;  ///< 持久化的pending节点块
-    PendingNode* m_free_pending_head = nullptr;                ///< 空闲pending节点链表头
+    std::array<PendingPoolShard, kPendingPoolShardCount> m_pending_pool_shards{};  ///< 分片PendingNode空闲链表
     mutable std::atomic_flag m_cleanup_lock = ATOMIC_FLAG_INIT; ///< 跨线程取消节点聚合锁
     std::vector<PendingNode*> m_pending_call_cleanups;         ///< 待摘除的跨线程取消请求节点
     std::vector<uint32_t> m_pending_hb_cleanups;               ///< 待摘除的跨线程取消心跳ID

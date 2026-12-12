@@ -37,6 +37,8 @@ public:
 
     /// @brief 仅借用 bytes；调用者须保证字节在所有借用视图和子切片使用期间有效。
     static TcpPayload borrow(std::span<const std::byte> bytes) noexcept;
+    /// @brief 借用多段散列载荷切片视图；若被拷贝（如测试捕获 Sink）会自动实体化为连续拥有载荷。
+    static TcpPayload borrow_spans(std::span<const std::span<const std::byte>> spans) noexcept;
     /** @brief 接管 owner 的一个既有引用，不调用 retain。
      *  @param bytes 借用 owner 管理的缓冲区。
      *  @param owner 非空时必须提供有效的 retain 和 release；为空时只借用。
@@ -48,6 +50,8 @@ public:
                             uint32_t truesize = 0) noexcept;
     /// @brief 复制字节到独立的共享缓冲区；空输入返回空载荷。
     static TcpPayload copy(std::span<const std::byte> bytes);
+    /// @brief 将多段散列字节单次复制到独立的连续共享缓冲区。
+    static TcpPayload copy_spans(std::span<const std::span<const std::byte>> spans, size_t total_size);
     /// @brief 接管已有字节向量的所有权构造共享载荷，避免二次分配与拷贝；空输入返回空载荷。
     static TcpPayload from_vector(std::vector<std::byte>&& bytes);
 
@@ -55,12 +59,16 @@ public:
     TcpPayload slice(size_t offset, size_t count = std::dynamic_extent) const noexcept;
     /// @brief 借用字节视图；仅保存此 span 不会延长缓冲区的生命周期。
     std::span<const std::byte> bytes() const noexcept { return m_bytes; }
+    /// @brief 判断当前是否为多段散列借用视图。
+    bool is_scattered() const noexcept { return !m_scatter_spans.empty(); }
+    /// @brief 返回多段散列切片视图（仅当 is_scattered() 为 true 时非空）。
+    std::span<const std::span<const std::byte>> scatter_spans() const noexcept { return m_scatter_spans; }
     /// @brief 返回视图的有效载荷字节数。
-    size_t size() const noexcept { return m_bytes.size(); }
+    size_t size() const noexcept { return m_scatter_spans.empty() ? m_bytes.size() : m_scatter_size; }
     /// @brief 返回底层物理缓冲区估算占用（用于接收窗口防小包耗尽内存池记账）。
     uint32_t truesize() const noexcept { return m_truesize; }
     /// @brief 判断视图是否没有字节，与是否持有所有者引用无关。
-    bool empty() const noexcept { return m_bytes.empty(); }
+    bool empty() const noexcept { return size() == 0; }
     /// @brief 判断此载荷是否持有底层缓冲区引用。
     bool owns_bytes() const noexcept { return m_owner != nullptr; }
     /// @brief 判断底层缓冲区是否由指定的 retain 回调类型托管（用于零拷贝适配器识别）。
@@ -70,6 +78,8 @@ public:
 
 private:
     std::span<const std::byte> m_bytes{};
+    std::span<const std::span<const std::byte>> m_scatter_spans{};
+    size_t m_scatter_size = 0;
     void* m_owner = nullptr;
     Ref m_retain = nullptr;
     Ref m_release = nullptr;

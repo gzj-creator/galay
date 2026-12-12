@@ -69,6 +69,8 @@
 - `db_index`
 - `version`
 - `connect_timeout_ms`
+- `send_timeout_ms` / `recv_timeout_ms`
+- `tcp_no_delay`
 - `bind_address`
 - `reuse_address`
 - `unix_socket_path`
@@ -78,7 +80,7 @@
 - 这套配置服务于源码树中的同步 `RedisSession`
 - 配置以显式字段表达，不再使用类型擦除的连接选项包
 - `RedisSession::connect()` 会使用构造时保存的 `host`、`port`、`username`、`password`、`db_index`、`version` 和 `connect_timeout_ms`
-- 当前底层同步连接只支持 host / port / timeout
+- `connect_timeout_ms` 默认为 5000 毫秒，同时作为默认收发超时；设为 `0` 时不设连接和默认收发超时。`send_timeout_ms` 和 `recv_timeout_ms` 只在大于 `0` 时覆盖各自方向的超时。
 - `bind_address`、`reuse_address`、`unix_socket_path` 是预留字段，当前不会启用绑定本地地址或 Unix 域套接字传输
 
 ## `RedisError`
@@ -440,6 +442,7 @@
 #### 拓扑方法现在返回 `Task<RedisCommandResult>`
 
 - 来源：`RedisMasterSlaveClient::execute(...)`、`RedisMasterSlaveClient::refresh_from_sentinel()`、`RedisClusterClient::execute(...)`、`RedisClusterClient::refresh_slots()`
+- 两类客户端的 `execute` 都接受 `std::string_view` 命令名和 `std::vector<std::string>`、`std::span<const std::string_view>` 或 `std::initializer_list<std::string_view>` 参数。调用时即编码命令，返回的任务不再借用这些参数。
 - 返回类型：`galay::kernel::Task<RedisCommandResult>`
 - `RedisCommandResult` 仍然是 `std::expected<std::vector<RedisValue>, RedisError>`
 - 调用方式直接写成 `auto result = co_await cluster.refresh_slots();`
@@ -547,7 +550,8 @@ TLS 单连接路径当前返回的 operation 类型是：
 
 - `Connection()`
 - `~Connection()`
-- `connect(const std::string& host, int port, uint32_t timeout_ms = 5000)`
+- `connect(const std::string& host, int port, uint32_t timeout_ms = 5000, bool tcp_no_delay = true)`
+- `set_io_timeouts(uint32_t send_timeout_ms, uint32_t recv_timeout_ms)`：`0` 表示保留该方向已有的超时。
 - `disconnect()`
 - `is_connected() const`
 - `send(const std::string& data)`
@@ -556,7 +560,7 @@ TLS 单连接路径当前返回的 operation 类型是：
 
 返回类型：
 
-- `connect()` / `send()`：`std::expected<void, RedisError>`
+- `connect()` / `set_io_timeouts()` / `send()`：`std::expected<void, RedisError>`
 - `receive_reply()` / `execute()`：`std::expected<RedisReply, RedisError>`
 
 这是同步 `RedisSession` 使用的底层 TCP + RESP 封装。

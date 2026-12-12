@@ -13,7 +13,8 @@
         std::string encoded_command_in,
         size_t expected_replies_in,
         bool recv_only_in,
-        std::vector<RedisValue>* external_values_in)
+        std::vector<RedisValue>* external_values_in,
+        uint8_t state_flags_in)
         : encoded_cmd(std::move(encoded_command_in))
         , external_values(external_values_in)
         , client(&client)
@@ -23,14 +24,22 @@
         if (recv_only) {
             encoded_cmd.clear();
         } else if (!encoded_cmd.empty() && expected_replies > 0) {
-            const auto info = detail::inspect_encoded_commands(
-                encoded_cmd, expected_replies, client.state_tracker());
-            expected_replies = info.expected_replies;
-            expect_pubsub_reply = info.has_pubsub_command;
-            sets_transaction = info.sets_transaction;
-            clears_transaction = info.clears_transaction;
-            sets_watch = info.sets_watch;
-            clears_watch = info.clears_watch;
+            if ((state_flags_in & kRedisCmdFlagKnown) != 0 &&
+                (state_flags_in & kRedisCmdFlagHasPubSub) == 0) {
+                sets_transaction = (state_flags_in & kRedisCmdFlagSetsTx) != 0;
+                clears_transaction = (state_flags_in & kRedisCmdFlagClearsTx) != 0;
+                sets_watch = (state_flags_in & kRedisCmdFlagSetsWatch) != 0;
+                clears_watch = (state_flags_in & kRedisCmdFlagClearsWatch) != 0;
+            } else {
+                const auto info = detail::inspect_encoded_commands(
+                    encoded_cmd, expected_replies, client.state_tracker());
+                expected_replies = info.expected_replies;
+                expect_pubsub_reply = info.has_pubsub_command;
+                sets_transaction = info.sets_transaction;
+                clears_transaction = info.clears_transaction;
+                sets_watch = info.sets_watch;
+                clears_watch = info.clears_watch;
+            }
         }
         if (external_values != nullptr) {
             external_values->clear();
@@ -56,7 +65,8 @@
         std::string_view encoded_command_in,
         size_t expected_replies_in,
         bool recv_only_in,
-        std::vector<RedisValue>* external_values_in)
+        std::vector<RedisValue>* external_values_in,
+        uint8_t state_flags_in)
         : external_values(external_values_in)
         , encoded_view(recv_only_in ? std::string_view{} : encoded_command_in)
         , client(&client)
@@ -64,14 +74,22 @@
         , recv_only(recv_only_in)
     {
         if (!recv_only && !encoded_view.empty() && expected_replies > 0) {
-            const auto info = detail::inspect_encoded_commands(
-                encoded_view, expected_replies, client.state_tracker());
-            expected_replies = info.expected_replies;
-            expect_pubsub_reply = info.has_pubsub_command;
-            sets_transaction = info.sets_transaction;
-            clears_transaction = info.clears_transaction;
-            sets_watch = info.sets_watch;
-            clears_watch = info.clears_watch;
+            if ((state_flags_in & kRedisCmdFlagKnown) != 0 &&
+                (state_flags_in & kRedisCmdFlagHasPubSub) == 0) {
+                sets_transaction = (state_flags_in & kRedisCmdFlagSetsTx) != 0;
+                clears_transaction = (state_flags_in & kRedisCmdFlagClearsTx) != 0;
+                sets_watch = (state_flags_in & kRedisCmdFlagSetsWatch) != 0;
+                clears_watch = (state_flags_in & kRedisCmdFlagClearsWatch) != 0;
+            } else {
+                const auto info = detail::inspect_encoded_commands(
+                    encoded_view, expected_replies, client.state_tracker());
+                expected_replies = info.expected_replies;
+                expect_pubsub_reply = info.has_pubsub_command;
+                sets_transaction = info.sets_transaction;
+                clears_transaction = info.clears_transaction;
+                sets_watch = info.sets_watch;
+                clears_watch = info.clears_watch;
+            }
         }
         if (external_values != nullptr) {
             external_values->clear();
@@ -121,8 +139,15 @@
                                  : detail::estimate_resp_command_bytes(cmd_view.command, cmd_view.args);
         }
 
+        uint8_t batch_flags = kRedisCmdFlagKnown;
+        bool all_commands_named = true;
         encoded_cmd.reserve(encoded_bytes);
         for (const auto& cmd_view : commands) {
+            if (!cmd_view.command.empty()) {
+                batch_flags = detail::advance_redis_command_state_flags(batch_flags, cmd_view.command);
+            } else {
+                all_commands_named = false;
+            }
             if (!cmd_view.encoded.empty()) {
                 encoded_cmd.append(cmd_view.encoded.data(), cmd_view.encoded.size());
             } else {
@@ -130,14 +155,21 @@
             }
         }
 
-        const auto info = detail::inspect_encoded_commands(
-            encoded_cmd, expected_replies, client.state_tracker());
-        expected_replies = info.expected_replies;
-        expect_pubsub_reply = info.has_pubsub_command;
-        sets_transaction = info.sets_transaction;
-        clears_transaction = info.clears_transaction;
-        sets_watch = info.sets_watch;
-        clears_watch = info.clears_watch;
+        if (all_commands_named && (batch_flags & kRedisCmdFlagHasPubSub) == 0) {
+            sets_transaction = (batch_flags & kRedisCmdFlagSetsTx) != 0;
+            clears_transaction = (batch_flags & kRedisCmdFlagClearsTx) != 0;
+            sets_watch = (batch_flags & kRedisCmdFlagSetsWatch) != 0;
+            clears_watch = (batch_flags & kRedisCmdFlagClearsWatch) != 0;
+        } else {
+            const auto info = detail::inspect_encoded_commands(
+                encoded_cmd, expected_replies, client.state_tracker());
+            expected_replies = info.expected_replies;
+            expect_pubsub_reply = info.has_pubsub_command;
+            sets_transaction = info.sets_transaction;
+            clears_transaction = info.clears_transaction;
+            sets_watch = info.sets_watch;
+            clears_watch = info.clears_watch;
+        }
         if (external_values != nullptr) {
             if (external_values->capacity() < expected_replies) {
                 external_values->reserve(expected_replies);
@@ -574,7 +606,6 @@
         if (prepare_next_command()) {
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
-            m_state.client->set_closed(false);
             m_state.client->set_connected(true);
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
             m_state.result = RedisVoidResult{};
@@ -650,7 +681,6 @@
         if (prepare_next_command()) {
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Send;
         } else {
-            m_state.client->set_closed(false);
             m_state.client->set_connected(true);
             m_state.phase = RedisConnectSharedState<Strategy>::Phase::Done;
             m_state.result = RedisVoidResult{};

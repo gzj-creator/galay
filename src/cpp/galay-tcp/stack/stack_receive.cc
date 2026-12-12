@@ -51,7 +51,8 @@ void TcpStack::established(Control& connection) {
     event(connection, TcpEventType::kConnected);
 }
 
-void TcpStack::receive_new_connection(const TcpSegment& segment) {
+void TcpStack::receive_new_connection(const TcpSegment& segment,
+                                      std::optional<uint32_t> tw_prev_send_next) {
     if (segment.flags.ack) {
         if (try_accept_syn_cookie(segment)) {
             return;
@@ -82,6 +83,9 @@ void TcpStack::receive_new_connection(const TcpSegment& segment) {
     auto* connection = add_connection(segment.flow);
     if (!connection) {
         return;
+    }
+    if (tw_prev_send_next && !seq_before(*tw_prev_send_next, connection->send_next)) {
+        connection->send_unacknowledged = connection->send_next = *tw_prev_send_next + 65536u + 1u;
     }
     ++listener->half_open;
     connection->passive = true;
@@ -177,8 +181,8 @@ void TcpStack::input(TcpSegment segment) {
         return;
     }
     if (connection.state == TcpState::kTimeWait) {
-        // RFC 6191：在 TIME_WAIT 收到指向已监听端口且合法递增的新 SYN 时安全回收并建连。
-        if (segment.flags.syn && !segment.flags.ack && !segment.flags.rst &&
+        // RFC 6191：在 TIME_WAIT 收到指向已监听端口且合法递增的纯新 SYN 时安全回收并建连。
+        if (segment.flags.syn && !segment.flags.ack && !segment.flags.rst && !segment.flags.fin &&
             find_listener(segment.flow.local_port) != nullptr) {
             const bool ts_ok = !connection.timestamps || !segment.timestamp ||
                                !seq_before(segment.timestamp->first, connection.timestamp_recent);
@@ -186,8 +190,9 @@ void TcpStack::input(TcpSegment segment) {
                                 (connection.timestamps && segment.timestamp &&
                                  seq_before(connection.timestamp_recent, segment.timestamp->first));
             if (ts_ok && seq_ok) {
+                const uint32_t prev_send_next = connection.send_next;
                 remove(connection);
-                receive_new_connection(segment);
+                receive_new_connection(segment, prev_send_next);
                 return;
             }
         }
@@ -297,7 +302,9 @@ void TcpStack::input(TcpSegment segment) {
         }
     }
     schedule_tx_work(connection);
-    if (!m_in_rx_burst) {
+    if (m_in_rx_burst) {
+        mark_rx_dirty(connection);
+    } else {
         refresh_timer(connection);
     }
 }

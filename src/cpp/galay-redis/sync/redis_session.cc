@@ -3,25 +3,10 @@
 #include "../base/redis_url.h"
 
 #include <array>
-#include <charconv>
 #include <utility>
 
 namespace galay::redis
 {
-    namespace
-    {
-        template<typename IntT>
-        std::string format_int_arg(IntT value)
-        {
-            char buf[32];
-            auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), value);
-            if (ec != std::errc{}) {
-                return {};
-            }
-            return std::string(buf, static_cast<size_t>(ptr - buf));
-        }
-    } // namespace
-
     RedisSession::RedisSession(RedisSessionConfig config)
         : m_config(std::move(config))
         , m_connection(std::make_unique<protocol::Connection>())
@@ -213,14 +198,39 @@ namespace galay::redis
         return m_connection != nullptr && m_connection->is_connected();
     }
 
+    std::expected<RedisValue, RedisError> RedisSession::execute_prepared_send_buffer()
+    {
+        auto res = redis_command(m_send_buffer);
+        static constexpr size_t kMaxRetainedSendBufferCapacity = 64 * 1024;
+        if (m_send_buffer.capacity() > kMaxRetainedSendBufferCapacity) {
+            std::string().swap(m_send_buffer);
+        } else {
+            m_send_buffer.clear();
+        }
+        return res;
+    }
+
+    std::expected<RedisValue, RedisError> RedisSession::execute_command_views(
+        std::string_view cmd,
+        std::span<const std::string_view> args)
+    {
+        m_send_buffer.clear();
+        const size_t needed = m_encoder.estimate_command_bytes(cmd, args);
+        if (m_send_buffer.capacity() < needed) {
+            m_send_buffer.reserve(needed);
+        }
+        m_encoder.append_command_fast(m_send_buffer, cmd, args);
+        return execute_prepared_send_buffer();
+    }
+
     std::expected<RedisValue, RedisError> RedisSession::select_db(int32_t db_index)
     {
-        return redis_command(m_encoder.encode_command({"SELECT", format_int_arg(db_index)}));
+        return execute_command_args("SELECT", db_index);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::flush_db()
     {
-        return redis_command(m_encoder.encode_command({"FLUSHDB"}));
+        return execute_command_views("FLUSHDB");
     }
 
     std::expected<RedisValue, RedisError> RedisSession::switch_version(int version)
@@ -228,117 +238,131 @@ namespace galay::redis
         if (version != 2 && version != 3) {
             return std::unexpected(RedisError(RedisErrorType::kVersionInvalid, "Unsupported RESP version"));
         }
-        return redis_command(m_encoder.encode_command({"HELLO", format_int_arg(version)}));
+        return execute_command_args("HELLO", version);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::exist(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"EXISTS", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("EXISTS", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::get(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"GET", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("GET", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::set(const std::string& key, const std::string& value)
     {
-        return redis_command(m_encoder.encode_command({"SET", key, value}));
+        const std::array<std::string_view, 2> args{key, value};
+        return execute_command_views("SET", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::del(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"DEL", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("DEL", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::set_ex(const std::string& key, int64_t seconds, const std::string& value)
     {
-        return redis_command(m_encoder.encode_command({"SETEX", key, format_int_arg(seconds), value}));
+        return execute_command_args("SETEX", key, seconds, value);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::pset_ex(const std::string& key, int64_t milliseconds, const std::string& value)
     {
-        return redis_command(m_encoder.encode_command({"PSETEX", key, format_int_arg(milliseconds), value}));
+        return execute_command_args("PSETEX", key, milliseconds, value);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::incr(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"INCR", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("INCR", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::incr_by(std::string key, int64_t value)
     {
-        return redis_command(m_encoder.encode_command({"INCRBY", key, format_int_arg(value)}));
+        return execute_command_args("INCRBY", key, value);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::decr(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"DECR", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("DECR", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::hget(const std::string& key, const std::string& field)
     {
-        return redis_command(m_encoder.encode_command({"HGET", key, field}));
+        const std::array<std::string_view, 2> args{key, field};
+        return execute_command_views("HGET", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::hset(const std::string& key, const std::string& field, const std::string& value)
     {
-        return redis_command(m_encoder.encode_command({"HSET", key, field, value}));
+        const std::array<std::string_view, 3> args{key, field, value};
+        return execute_command_views("HSET", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::hget_all(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"HGETALL", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("HGETALL", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::hincr_by(const std::string& key, std::string field, int64_t value)
     {
-        return redis_command(m_encoder.encode_command({"HINCRBY", key, field, format_int_arg(value)}));
+        return execute_command_args("HINCRBY", key, field, value);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::l_len(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"LLEN", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("LLEN", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::lrange(const std::string& key, int64_t start, int64_t end)
     {
-        return redis_command(m_encoder.encode_command({"LRANGE", key, format_int_arg(start), format_int_arg(end)}));
+        return execute_command_args("LRANGE", key, start, end);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::lrem(const std::string& key, const std::string& value, int64_t count)
     {
-        return redis_command(m_encoder.encode_command({"LREM", key, format_int_arg(count), value}));
+        return execute_command_args("LREM", key, count, value);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::smembers(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"SMEMBERS", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("SMEMBERS", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::smove(const std::string& source, const std::string& destination, const std::string& member)
     {
-        return redis_command(m_encoder.encode_command({"SMOVE", source, destination, member}));
+        const std::array<std::string_view, 3> args{source, destination, member};
+        return execute_command_views("SMOVE", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::scard(const std::string& key)
     {
-        return redis_command(m_encoder.encode_command({"SCARD", key}));
+        const std::array<std::string_view, 1> args{key};
+        return execute_command_views("SCARD", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::zrange(const std::string& key, uint32_t beg, uint32_t end)
     {
-        return redis_command(m_encoder.encode_command({"ZRANGE", key, format_int_arg(beg), format_int_arg(end)}));
+        return execute_command_args("ZRANGE", key, beg, end);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::zscore(const std::string& key, const std::string& member)
     {
-        return redis_command(m_encoder.encode_command({"ZSCORE", key, member}));
+        const std::array<std::string_view, 2> args{key, member};
+        return execute_command_views("ZSCORE", args);
     }
 
     std::expected<RedisValue, RedisError> RedisSession::redis_command(const std::string& encoded_cmd)
     {
-        REDIS_LOG_INFO("[client]", "[redisCommand]");
+        REDIS_LOG_TRACE("[client]", "[redisCommand]");
 
         if (!m_connection || !m_connection->is_connected()) {
             REDIS_LOG_ERROR("[client]", "[redisCommand failed, not connected]");

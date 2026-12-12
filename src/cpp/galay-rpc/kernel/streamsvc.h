@@ -169,7 +169,7 @@ public:
      * @note 注册表使用固定内联存储，调用过程不执行堆分配；仅可在start()之前调用
      */
     std::expected<void, RpcError> register_service(RpcService& service) {
-        if (m_running.load(std::memory_order_acquire)) {
+        if (is_running()) {
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Cannot register RPC stream service after server start"));
         }
@@ -199,7 +199,7 @@ public:
      * @note 返回成功时监听socket已经完成bind/listen；该函数不阻塞等待accept循环结束
      */
     std::expected<void, RpcError> start() {
-        if (m_running.load(std::memory_order_acquire)) {
+        if (is_running()) {
             return {};
         }
         RPC_LOG_INFO("[stream-server] [start]",
@@ -282,11 +282,16 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        auto address = listener.local_addr();
+        if (!address) {
+            m_runtime.stop();
+            return std::unexpected(RpcError::from(address.error()));
+        }
         {
             FdSpinGuard lock(m_fd_lock);
             m_listener_fd = listener.handle().fd;
             m_client_fds.clear();
-            m_running.store(true, std::memory_order_release);
+            m_bound_port.store(address->port(), std::memory_order_release);
         }
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
@@ -309,7 +314,7 @@ public:
         bool should_stop = false;
         {
             FdSpinGuard lock(m_fd_lock);
-            should_stop = m_running.exchange(false, std::memory_order_acq_rel);
+            should_stop = m_bound_port.exchange(0, std::memory_order_acq_rel) != 0;
             if (should_stop) {
                 shutdown_tracked_fds_locked();
             }
@@ -335,7 +340,7 @@ public:
         if (should_stop) {
             RPC_LOG_INFO("[stream-server] [stop]", "port={}", m_config.port);
         }
-        if (!m_running.load(std::memory_order_acquire)) {
+        if (!is_running()) {
             drain_active_tasks();
             m_runtime.stop();
         }
@@ -344,7 +349,11 @@ public:
     /// @brief 检查是否运行中
     /// @return 正在运行时返回 true，否则返回 false
     bool is_running() const {
-        return m_running.load(std::memory_order_acquire);
+        return bound_port() != 0;
+    }
+
+    [[nodiscard]] uint16_t bound_port() const noexcept {
+        return m_bound_port.load(std::memory_order_acquire);
     }
 
     /// @brief 获取Runtime
@@ -395,7 +404,7 @@ private:
                 return;
             }
             FdSpinGuard lock(server.m_fd_lock);
-            if (!server.m_running.load(std::memory_order_acquire)) {
+            if (!server.is_running()) {
                 return;
             }
             for (size_t i = 0; i < server.m_client_fds.size(); ++i) {
@@ -511,11 +520,11 @@ private:
 
     Task<void> accept_loop(AsyncTcpSocket listener, bool pre_counted = false) {
         ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
-        while (m_running.load(std::memory_order_acquire)) {
+        while (is_running()) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
             if (!accept_result) {
-                if (!m_running.load(std::memory_order_acquire)) {
+                if (!is_running()) {
                     break;
                 }
                 const uint32_t sys_err = static_cast<uint32_t>(accept_result.error().code() >> 32);
@@ -532,7 +541,7 @@ private:
                 }
                 continue;
             }
-            if (!m_running.load(std::memory_order_acquire)) {
+            if (!is_running()) {
                 AsyncTcpSocket rejected(accept_result.value());
                 auto close_result = co_await rejected.close();
                 if (!close_result) {
@@ -614,7 +623,7 @@ private:
         RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring_buffer(m_config.ring_buffer_size == 0 ? 128 * 1024 : m_config.ring_buffer_size);
         StreamReader reader(ring_buffer, socket, m_config.stream_limits);
 
-        while (m_running.load(std::memory_order_acquire)) {
+        while (is_running()) {
             StreamMessage init_frame;
             auto recv_result = co_await reader.get_message(init_frame);
             if (!recv_result.has_value()) {
@@ -762,7 +771,7 @@ private:
     int m_listener_fd = -1;                 ///< 监听套接字fd，用于stop()主动唤醒accept
     std::vector<int> m_client_fds;          ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最近一次错误码（原子无锁）
-    std::atomic<bool> m_running{false};     ///< 运行标志
+    std::atomic<uint16_t> m_bound_port{0};
     std::atomic<size_t> m_active_tasks{0};  ///< 活跃服务端协程数
     Runtime m_runtime;                      ///< 运行时（最后声明，确保先销毁挂起协程再销毁成员）
 };

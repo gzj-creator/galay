@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
@@ -206,6 +207,33 @@ bool send_all_fd(int fd, std::string_view data)
         sent += static_cast<size_t>(n);
     }
     return true;
+}
+
+void test_shutdown_during_waiter_publication()
+{
+    using State = galay::mysql::detail::MysqlPoolSharedState;
+    using Waiter = galay::mysql::detail::MysqlPoolWaiter;
+    using Phase = galay::utils::detail::PoolWaiterPhase;
+    std::shared_ptr<State> state;
+    std::barrier rendezvous(2);
+    constexpr size_t rounds = 256;
+    std::jthread closer([&] {
+        for (size_t round = 0; round < rounds; ++round) {
+            rendezvous.arrive_and_wait();
+            state->shutdown();
+            rendezvous.arrive_and_wait();
+        }
+    });
+    for (size_t round = 0; round < rounds; ++round) {
+        state = std::make_shared<State>(nullptr, MysqlConnectionPoolConfig{});
+        auto waiter = std::make_shared<Waiter>(state, Waker{});
+        rendezvous.arrive_and_wait();
+        const bool queued = state->enqueue_waiter(waiter);
+        rendezvous.arrive_and_wait();
+        require_true(!queued || waiter->phase.load() == Phase::kAssigned,
+                     "shutdown missed an accepted waiter");
+        require_true(waiter.use_count() == 1, "closed pool retained a waiter");
+    }
 }
 
 void test_protocol_and_value_regressions()
@@ -745,11 +773,47 @@ void test_p1_sync_init_db_and_batch_rejections(MockMysqlRegressionServer& server
     client.close();
 }
 
+void test_p2_prehandshake_err_and_lenenc_null_sentinel()
+{
+    // P2-42: Pre-handshake ERR_Packet without '#' sql_state marker must preserve full error_message
+    const std::string pre_hs_err = std::string("\xFF\x10\x04", 3) + "Too many connections";
+    protocol::MysqlParser parser;
+    auto err_pkt = parser.parse_err(pre_hs_err.data(), pre_hs_err.size(), protocol::CLIENT_PROTOCOL_41);
+    require_true(err_pkt.has_value() &&
+                     err_pkt->error_code == 1040 &&
+                     err_pkt->sql_state.empty() &&
+                     err_pkt->error_message == "Too many connections",
+                 "P2-42: pre-handshake ERR packet without '#' truncated error_message");
+
+    // Post-handshake 4.1 ERR_Packet WITH '#' still extracts 5-char sql_state
+    const std::string post_hs_err = std::string("\xFF\x15\x04#28000Access denied", 22);
+    auto err_41 = parser.parse_err(post_hs_err.data(), post_hs_err.size(), protocol::CLIENT_PROTOCOL_41);
+    require_true(err_41.has_value() &&
+                     err_41->error_code == 1045 &&
+                     err_41->sql_state == "28000" &&
+                     err_41->error_message == "Access denied",
+                 "P2-42: protocol 4.1 ERR packet with '#' failed to parse sql_state");
+
+    // P2-43: read_len_enc_int must reject 0xFB (NULL sentinel) as kInvalidFormat, while 251 (0xFC 0xFB 0x00) succeeds
+    size_t consumed = 0;
+    const char null_byte = '\xFB';
+    auto bad_null = protocol::read_len_enc_int(&null_byte, 1, consumed);
+    require_true(!bad_null.has_value() && bad_null.error() == protocol::ParseError::kInvalidFormat,
+                 "P2-43: read_len_enc_int accepted 0xFB NULL sentinel as integer 251");
+
+    const char enc_251[3] = {'\xFC', '\xFB', '\x00'};
+    auto good_251 = protocol::read_len_enc_int(enc_251, sizeof(enc_251), consumed);
+    require_true(good_251.has_value() && *good_251 == 251 && consumed == 3,
+                 "P2-43: 3-byte lenenc integer 251 failed to decode");
+}
+
 } // namespace
 
 int main()
 {
+    test_shutdown_during_waiter_publication();
     test_protocol_and_value_regressions();
+    test_p2_prehandshake_err_and_lenenc_null_sentinel();
 
     MockMysqlRegressionServer server;
     test_sync_client_regressions(server.port());

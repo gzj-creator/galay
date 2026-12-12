@@ -281,13 +281,14 @@ struct RecvBufferPool {
         }
     }
 
-    void shutdown() noexcept {
+    void shutdown(std::atomic<uint64_t>& last_error_code) noexcept {
         active.store(false, std::memory_order_release);
         remote_head.store(kRemoteClosed, std::memory_order_release);
         pending_advance = 0;
         if (buf_ring != nullptr) {
             const int free_ret = io_uring_free_buf_ring(ring, buf_ring, ring_entries, buffer_group);
             if (free_ret < 0) {
+                detail::store_backend_error(last_error_code, kNotReady, static_cast<uint32_t>(-free_ret));
                 GALAY_KERNEL_LOG_WARN("[uring] [buf_ring]",
                                       "io_uring_free_buf_ring failed ret={}", free_ret);
             }
@@ -713,17 +714,17 @@ std::expected<void, IOError> IOUringReactor::start()
 
 void IOUringReactor::teardown_ring() noexcept {
     if (m_recvfrom_buffer_pool) {
-        recv_buffer_pool(m_recvfrom_buffer_pool)->shutdown();
-        m_recvfrom_buffer_pool.reset();
+        recv_buffer_pool(m_recvfrom_buffer_pool)->shutdown(m_last_error_code);
     }
     if (m_recv_buffer_pool) {
-        recv_buffer_pool(m_recv_buffer_pool)->shutdown();
-        m_recv_buffer_pool.reset();
+        recv_buffer_pool(m_recv_buffer_pool)->shutdown(m_last_error_code);
     }
     if (m_ring_initialized) {
         io_uring_queue_exit(&m_ring);
         m_ring_initialized = false;
     }
+    m_recvfrom_buffer_pool.reset();
+    m_recv_buffer_pool.reset();
     // No CQE can be delivered after queue_exit(), so break all arena self-cycles
     // across both persistent and in-flight one-shot SqeRequestHandles in O(1) each.
     for (auto& entry : m_accept_registrations) {
@@ -1032,9 +1033,25 @@ void IOUringReactor::stop_non_accepts() {
     for (auto& waker : wakers) {
         waker.wake_up();
     }
-    if (m_ring_initialized && io_uring_sq_ready(&m_ring) > 0) {
+    if (!m_ring_initialized) {
+        return;
+    }
+    if (io_uring_sq_ready(&m_ring) > 0) {
         // Flush any pending close/cancel SQEs on the SINGLE_ISSUER owner thread before loop exit.
-        (void)submit_ring();
+        const int submitted = submit_ring();
+        if (submitted < 0) {
+            detail::store_backend_error(m_last_error_code, kNotReady, static_cast<uint32_t>(-submitted));
+        }
+    }
+    if (m_recvfrom_buffer_pool) {
+        recv_buffer_pool(m_recvfrom_buffer_pool)->shutdown(m_last_error_code);
+    }
+    if (m_recv_buffer_pool) {
+        recv_buffer_pool(m_recv_buffer_pool)->shutdown(m_last_error_code);
+    }
+    const int unregistered = io_uring_unregister_ring_fd(&m_ring);
+    if (unregistered < 0 && (unregistered != -EINVAL || m_ring.enter_ring_fd != m_ring.ring_fd)) {
+        detail::store_backend_error(m_last_error_code, kNotReady, static_cast<uint32_t>(-unregistered));
     }
 }
 

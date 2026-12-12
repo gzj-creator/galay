@@ -124,6 +124,22 @@ int main() {
             }
         });
         CHECK(content_ok && verified == payload.size());
+        const std::array<std::span<const std::byte>, 3> parts{
+            std::span{payload}.first(701), std::span<const std::byte>{}, std::span{payload}.subspan(701)};
+        for (const auto declared : {size_t{0}, payload.size() - 1, payload.size() + 1}) {
+            auto invalid = bundle->local_ctx.allocate_chain(54, parts, declared);
+            CHECK(!invalid && invalid.error().code() == dpdk::DpdkErrorCode::kParamInvalid);
+        }
+        auto scattered = bundle->local_ctx.allocate_chain(54, parts, payload.size());
+        CHECK(scattered && scattered->packet_length() == 54 + payload.size());
+        size_t offset = 0;
+        scattered->for_each_segment([&](std::span<const std::byte> segment) {
+            if (offset >= 54) {
+                content_ok &= std::ranges::equal(segment, std::span{payload}.subspan(offset - 54, segment.size()));
+            }
+            offset += segment.size();
+        });
+        CHECK(content_ok && offset == 54 + payload.size());
     }
     CHECK(bundle->rx_pool.available() == 255 && bundle->tx_hdr_pool.available() == 127);
 

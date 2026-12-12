@@ -1374,6 +1374,194 @@ bool test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap()
     return true;
 }
 
+bool test_p2_watch_split_auth_error_no_infinite_reauth_loop()
+{
+    // P2-45: A chunked watch response carrying a split "unauthenticated" JSON line across two chunks
+    // must refresh auth token AT MOST ONCE per cycle (total /auth/authenticate calls <= 2: initial + 1 refresh)
+    // and emit a terminal canceled error response instead of looping forever!
+    int listen_fd = -1;
+    uint16_t port = 0;
+    if (!create_loopback_listener(listen_fd, port)) {
+        return false;
+    }
+
+    std::atomic<bool> stop_srv{false};
+    std::atomic<int> auth_hits{0};
+    std::atomic<int> watch_hits{0};
+    std::thread srv([&] {
+        while (!stop_srv.load(std::memory_order_acquire)) {
+            pollfd pfd{listen_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 20) <= 0) continue;
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd < 0) break;
+            auto req = read_http_request_message(cfd, 500);
+            if (req.has_value() && req->find("/auth/authenticate") != std::string::npos) {
+                const int n = auth_hits.fetch_add(1, std::memory_order_acq_rel) + 1;
+                (void)send_all_bytes(
+                    cfd, build_http_json_response(200, "OK", R"({"token":"tok-)" + std::to_string(n) + R"("})"));
+            } else if (req.has_value() && req->find("/watch") != std::string::npos) {
+                watch_hits.fetch_add(1, std::memory_order_acq_rel);
+                const std::string hdr =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                const std::string part1 = R"({"error":{"grpc_code":16,"message":"etcdserver: )";
+                const std::string part2 = "invalid auth token\"}}\n";
+                (void)send_all_bytes(cfd, hdr + encode_chunk(part1));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                (void)send_all_bytes(cfd, encode_chunk(part2) + "0\r\n\r\n");
+            }
+            ::close(cfd);
+        }
+    });
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    bool ok = false;
+    if (rt.start()) {
+        auto* sched = rt.get_io_scheduler(0);
+        auto coro = [&]() -> galay::kernel::Task<bool> {
+            EtcdCredentialConfig creds;
+            creds.username = "root";
+            creds.password = "bad-server-token";
+            auto cli = AsyncEtcdClientBuilder()
+                .scheduler(sched)
+                .endpoint("http://127.0.0.1:" + std::to_string(port))
+                .request_timeout(std::chrono::milliseconds(500))
+                .credentials(std::move(creds))
+                .build();
+            auto c = co_await cli.connect();
+            if (!c.has_value() || !*c) co_return false;
+
+            galay::kernel::AsyncWaiter<bool> terminal_cancel;
+            auto w = cli.watch("/p2/auth_split", [&](EtcdWatchResponse resp) {
+                if (resp.canceled) {
+                    (void)terminal_cancel.notify(true);
+                }
+            });
+            if (!w.has_value() || !*w) co_return false;
+
+            auto canceled = co_await terminal_cancel.wait().timeout(std::chrono::seconds(2));
+            (void)co_await cli.close();
+            co_return canceled.has_value() && *canceled &&
+                      auth_hits.load(std::memory_order_acquire) == 2 &&
+                      watch_hits.load(std::memory_order_acquire) == 2;
+        };
+        if (auto j = rt.spawn_io(coro()); j.has_value()) {
+            auto r = j->join();
+            ok = r.has_value() && *r;
+        }
+        rt.stop();
+    }
+
+    stop_srv.store(true, std::memory_order_release);
+    (void)::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    srv.join();
+    return ok;
+}
+
+bool test_perf_cluster_o1_lease_and_direct_awaitable_with_client()
+{
+    int listen_fd = -1;
+    uint16_t port = 0;
+    if (!create_loopback_listener(listen_fd, port)) {
+        return false;
+    }
+    std::atomic<bool> stop_srv{false};
+    const std::string k_b64 = internal::encode_base64("perf_k");
+    const std::string v_b64 = internal::encode_base64("perf_v");
+
+    std::thread srv([&] {
+        while (!stop_srv.load(std::memory_order_acquire)) {
+            pollfd pfd{listen_fd, POLLIN, 0};
+            if (::poll(&pfd, 1, 20) <= 0) {
+                continue;
+            }
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd < 0) {
+                continue;
+            }
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                auto req = read_http_request_message(cfd, 200);
+                if (!req.has_value()) {
+                    break;
+                }
+                if (req->find("/kv/put") != std::string::npos) {
+                    (void)send_all_bytes(cfd, build_http_json_response(200, "OK", R"({"header":{"revision":"1"}})", true));
+                } else {
+                    const std::string body =
+                        R"({"kvs":[{"key":")" + k_b64 + R"(","value":")" + v_b64 + R"(","version":"1"}],"count":"1"})";
+                    (void)send_all_bytes(cfd, build_http_json_response(200, "OK", body, true));
+                }
+            }
+            ::close(cfd);
+        }
+    });
+
+    galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    bool ok = false;
+    if (rt.start()) {
+        auto* sched = rt.get_io_scheduler(0);
+        auto coro = [&]() -> galay::kernel::Task<bool> {
+            EtcdProductionConfig prod;
+            prod.endpoints = {"http://127.0.0.1:" + std::to_string(port)};
+            prod.connections_per_endpoint = 2;
+            auto cluster = AsyncEtcdClusterClientBuilder()
+                .scheduler(sched)
+                .production_config(std::move(prod))
+                .request_timeout(std::chrono::milliseconds(1000))
+                .build();
+
+            // 1) Verify O(1) slot lease acquire/move/release restores idle_count accurately
+            if (cluster.idle_count() != 2) {
+                co_return false;
+            }
+            {
+                auto l1 = cluster.try_acquire();
+                auto l2 = cluster.try_acquire();
+                if (!l1.has_value() || !l2.has_value() || cluster.idle_count() != 0) {
+                    co_return false;
+                }
+                AsyncEtcdClientLease moved_lease = std::move(*l1);
+                moved_lease.release();
+                if (cluster.idle_count() != 1) {
+                    co_return false;
+                }
+            }
+            if (cluster.idle_count() != 2) {
+                co_return false;
+            }
+
+            // 2) Verify direct awaitable with_client + Task-returning with_client both work cleanly
+            auto p = co_await cluster.put("perf_k", "perf_v");
+            auto g = co_await cluster.get("perf_k");
+            auto custom = co_await cluster.with_client(
+                [](AsyncEtcdClient& cli) -> galay::kernel::Task<EtcdGetResult> {
+                    co_return co_await cli.get("perf_k");
+                });
+            co_return p.has_value() && p->has_value() && p->value() &&
+                      g.has_value() && g->has_value() && (*g)->size() == 1 &&
+                      (**g)[0].value == "perf_v" &&
+                      custom.has_value() && custom->has_value() && (*custom)->size() == 1 &&
+                      cluster.idle_count() == 2;
+        };
+        if (auto j = rt.spawn_io(coro()); j.has_value()) {
+            auto r = j->join();
+            ok = r.has_value() && *r;
+        }
+        rt.stop();
+    }
+    stop_srv.store(true, std::memory_order_release);
+    (void)::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    srv.join();
+    return ok;
+}
+
 } // namespace
 
 int main()
@@ -1402,6 +1590,14 @@ int main()
     }
     if (!test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap()) {
         std::cerr << "test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap failed\n";
+        return 1;
+    }
+    if (!test_p2_watch_split_auth_error_no_infinite_reauth_loop()) {
+        std::cerr << "test_p2_watch_split_auth_error_no_infinite_reauth_loop failed\n";
+        return 1;
+    }
+    if (!test_perf_cluster_o1_lease_and_direct_awaitable_with_client()) {
+        std::cerr << "test_perf_cluster_o1_lease_and_direct_awaitable_with_client failed\n";
         return 1;
     }
     std::cout << "t22_bugfix_regressions passed\n";

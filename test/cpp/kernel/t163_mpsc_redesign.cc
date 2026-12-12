@@ -474,6 +474,24 @@ bool test_unlimited_batch_limit_does_not_terminate()
     return result.has_value() && result->size() == 1 && result->front() == 42;
 }
 
+bool test_batch_reserves_published_values()
+{
+    struct Message {
+        size_t moves = 0;
+        Message() = default;
+        Message(Message&& other) noexcept : moves(other.moves + 1) {}
+        Message& operator=(Message&&) noexcept = default;
+    };
+    galay::mpsc::UnboundedChannel<Message> channel;
+    if (!channel.send_batch(std::vector<Message>(1024))) return false;
+    auto batch = channel.try_recv_batch();
+    if (!batch || batch->size() != 1024) return false;
+    for (const auto& message : *batch) {
+        if (message.moves != 2) return false;
+    }
+    return true;
+}
+
 bool test_preallocated_batch_awaitable()
 {
     using Channel = galay::mpsc::UnboundedChannel<uint64_t>;
@@ -634,6 +652,7 @@ int main()
           "empty batch honors validity and close");
     check(test_unlimited_batch_limit_does_not_terminate(),
           "unlimited batch limit does not terminate");
+    check(test_batch_reserves_published_values(), "batch moves each published value directly to its destination");
     check(test_preallocated_batch_awaitable(), "preallocated batch awaitable");
     check(test_cumulative_counters_cross32_bit_boundary(),
           "cumulative counters cross 32-bit boundary");

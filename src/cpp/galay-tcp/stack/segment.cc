@@ -245,9 +245,16 @@ size_t encode_options(const TcpSegment& segment, std::span<std::byte, 40> out) n
 
 } // namespace
 
-TcpPayload::TcpPayload(const TcpPayload& other) noexcept
-    : m_bytes(other.m_bytes), m_owner(other.m_owner), m_retain(other.m_retain),
-      m_release(other.m_release), m_truesize(other.m_truesize) {
+TcpPayload::TcpPayload(const TcpPayload& other) noexcept {
+    if (!other.m_scatter_spans.empty()) {
+        *this = copy_spans(other.m_scatter_spans, other.m_scatter_size);
+        return;
+    }
+    m_bytes = other.m_bytes;
+    m_owner = other.m_owner;
+    m_retain = other.m_retain;
+    m_release = other.m_release;
+    m_truesize = other.m_truesize;
     if (m_owner) {
         m_retain(m_owner);
     }
@@ -261,8 +268,12 @@ TcpPayload& TcpPayload::operator=(const TcpPayload& other) noexcept {
 }
 
 TcpPayload::TcpPayload(TcpPayload&& other) noexcept
-    : m_bytes(std::exchange(other.m_bytes, {})), m_owner(std::exchange(other.m_owner, nullptr)),
-      m_retain(other.m_retain), m_release(other.m_release), m_truesize(std::exchange(other.m_truesize, 0)) {}
+    : m_bytes(std::exchange(other.m_bytes, {})),
+      m_scatter_spans(std::exchange(other.m_scatter_spans, {})),
+      m_scatter_size(std::exchange(other.m_scatter_size, 0)),
+      m_owner(std::exchange(other.m_owner, nullptr)),
+      m_retain(other.m_retain), m_release(other.m_release),
+      m_truesize(std::exchange(other.m_truesize, 0)) {}
 
 TcpPayload& TcpPayload::operator=(TcpPayload&& other) noexcept {
     if (this != &other) {
@@ -270,6 +281,8 @@ TcpPayload& TcpPayload::operator=(TcpPayload&& other) noexcept {
             m_release(m_owner);
         }
         m_bytes = std::exchange(other.m_bytes, {});
+        m_scatter_spans = std::exchange(other.m_scatter_spans, {});
+        m_scatter_size = std::exchange(other.m_scatter_size, 0);
         m_owner = std::exchange(other.m_owner, nullptr);
         m_retain = other.m_retain;
         m_release = other.m_release;
@@ -286,6 +299,18 @@ TcpPayload::~TcpPayload() {
 
 TcpPayload TcpPayload::borrow(std::span<const std::byte> bytes) noexcept {
     return adopt(bytes, nullptr, nullptr, nullptr, static_cast<uint32_t>(bytes.size()));
+}
+
+TcpPayload TcpPayload::borrow_spans(std::span<const std::span<const std::byte>> spans) noexcept {
+    TcpPayload result;
+    for (const auto part : spans) {
+        result.m_scatter_size += part.size();
+    }
+    if (result.m_scatter_size != 0) {
+        result.m_scatter_spans = spans;
+        result.m_truesize = static_cast<uint32_t>(result.m_scatter_size);
+    }
+    return result;
 }
 
 TcpPayload TcpPayload::adopt(std::span<const std::byte> bytes, void* owner, Ref retain, Ref release,
@@ -314,6 +339,47 @@ TcpPayload TcpPayload::copy(std::span<const std::byte> bytes) {
     return adopt_owned_bytes(new OwnedBytes{{bytes.begin(), bytes.end()}});
 }
 
+TcpPayload TcpPayload::copy_spans(std::span<const std::span<const std::byte>> spans, size_t total_size) {
+    if (total_size == 0 || spans.empty()) {
+        return {};
+    }
+    if (spans.size() == 1) {
+        return copy(spans.front().first(std::min(total_size, spans.front().size())));
+    }
+    if (total_size <= kSmallPayloadCapacity) {
+        if (SmallBytesBlock* block = acquire_small_block()) {
+            size_t written = 0;
+            for (const auto sp : spans) {
+                const size_t take = std::min(sp.size(), total_size - written);
+                if (take > 0) {
+                    std::memcpy(block->data.data() + written, sp.data(), take);
+                    written += take;
+                }
+                if (written == total_size) {
+                    break;
+                }
+            }
+            return TcpPayload::adopt(std::span<const std::byte>{block->data.data(), written},
+                                     block, &retain_small_block, &release_small_block,
+                                     static_cast<uint32_t>(written));
+        }
+    }
+    std::vector<std::byte> combined(total_size);
+    size_t written = 0;
+    for (const auto sp : spans) {
+        const size_t take = std::min(sp.size(), total_size - written);
+        if (take > 0) {
+            std::memcpy(combined.data() + written, sp.data(), take);
+            written += take;
+        }
+        if (written == total_size) {
+            break;
+        }
+    }
+    combined.resize(written);
+    return adopt_owned_bytes(new OwnedBytes{std::move(combined)});
+}
+
 TcpPayload TcpPayload::from_vector(std::vector<std::byte>&& bytes) {
     if (bytes.empty()) {
         return {};
@@ -323,7 +389,7 @@ TcpPayload TcpPayload::from_vector(std::vector<std::byte>&& bytes) {
 
 TcpPayload TcpPayload::slice(size_t offset, size_t count) const noexcept {
     TcpPayload result{*this};
-    result.m_bytes = m_bytes.subspan(offset, count);
+    result.m_bytes = result.m_bytes.subspan(offset, count);
     if (!m_owner || m_truesize <= m_bytes.size()) {
         result.m_truesize = static_cast<uint32_t>(result.m_bytes.size());
     }
@@ -363,8 +429,18 @@ std::expected<size_t, net::ParseError> encode_segment_header(std::span<std::byte
     if (header_out.size() < prefix) {
         return std::unexpected(net::ParseError{net::ParseErrorCode::kTruncated, static_cast<uint32_t>(header_out.size())});
     }
-    const uint32_t payload_sum =
-        mode == TcpChecksumMode::kSoftware ? net::internet_checksum_sum(segment.payload.bytes()) : 0;
+    uint32_t payload_sum = 0;
+    if (mode == TcpChecksumMode::kSoftware) {
+        if (segment.payload.is_scattered()) {
+            net::ChecksumAccumulator acc;
+            for (const auto sp : segment.payload.scatter_spans()) {
+                acc.add(sp);
+            }
+            payload_sum = acc.sum();
+        } else {
+            payload_sum = net::internet_checksum_sum(segment.payload.bytes());
+        }
+    }
     const TcpSpec spec{
         .source_port = segment.flow.local_port,
         .destination_port = segment.flow.remote_port,
@@ -383,12 +459,23 @@ std::expected<size_t, net::ParseError> encode_segment(std::span<std::byte> out, 
     std::array<std::byte, 40> options{};
     const auto option_size = encode_options(segment, options);
     const auto prefix = TcpView::kMinHeaderLength + option_size;
-    if (out.size() < prefix || out.size() - prefix != segment.payload.size()) {
+    const size_t payload_len = segment.payload.size();
+    if (out.size() < prefix || out.size() - prefix != payload_len) {
         return std::unexpected(net::ParseError{net::ParseErrorCode::kBadTotalLength, static_cast<uint32_t>(out.size())});
     }
-    const auto bytes = segment.payload.bytes();
-    if (!bytes.empty()) {
-        std::memcpy(out.data() + prefix, bytes.data(), bytes.size());
+    if (segment.payload.is_scattered()) {
+        size_t written = 0;
+        for (const auto sp : segment.payload.scatter_spans()) {
+            if (!sp.empty()) {
+                std::memcpy(out.data() + prefix + written, sp.data(), sp.size());
+                written += sp.size();
+            }
+        }
+    } else {
+        const auto bytes = segment.payload.bytes();
+        if (!bytes.empty()) {
+            std::memcpy(out.data() + prefix, bytes.data(), bytes.size());
+        }
     }
     const TcpSpec spec{
         .source_port = segment.flow.local_port,
@@ -401,8 +488,10 @@ std::expected<size_t, net::ParseError> encode_segment(std::span<std::byte> out, 
     };
     const auto mode = (skip_checksum && segment.gso_mss >= 536) ? TcpChecksumMode::kHardwareTso
                     : (skip_checksum ? TcpChecksumMode::kHardwareChecksum : TcpChecksumMode::kSoftware);
-    const uint32_t payload_sum = mode == TcpChecksumMode::kSoftware ? net::internet_checksum_sum(bytes) : 0;
-    const auto written = write_tcp_header(out.first(prefix), spec, bytes.size(), payload_sum,
+    const std::span<const std::byte> written_payload{out.data() + prefix, payload_len};
+    const uint32_t payload_sum =
+        mode == TcpChecksumMode::kSoftware ? net::internet_checksum_sum(written_payload) : 0;
+    const auto written = write_tcp_header(out.first(prefix), spec, payload_len, payload_sum,
                                           segment.flow.local_address, segment.flow.remote_address, mode);
     if (!written) {
         return std::unexpected(written.error());

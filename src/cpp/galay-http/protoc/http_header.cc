@@ -1638,34 +1638,19 @@ namespace galay::http
 
     void HttpRequestHeader::append_to(std::string& out) const
     {
-        // 构建 URI（带参数）
-        std::string uri_str;
-        uri_str.reserve(m_uri.size() + (m_argList.empty() ? 0 : 32));
-        if (!m_argList.empty())
-        {
-            append_encoded_path_with_args(uri_str, m_uri);
-            uri_str.push_back('?');
-            size_t idx = 0;
-            for (const auto& [k, v] : m_argList)
-            {
-                if (idx++ > 0) {
-                    uri_str.push_back('&');
-                }
-                append_encoded_query_component(uri_str, k);
-                uri_str.push_back('=');
-                append_encoded_query_component(uri_str, v);
-            }
-        }
-        else
-        {
-            append_sanitized_client_target(uri_str, m_uri);
-        }
-
         const std::string_view method_str = http_method_to_string_view(this->m_method);
         const std::string_view version_str = http_version_to_string_view(this->m_version);
         const size_t headers_size = m_headerPairs.estimated_serialized_size();
 
-        const size_t estimated_size = method_str.size() + 1 + uri_str.size() + 1 +
+        size_t uri_estimate = m_uri.size();
+        if (!m_argList.empty()) {
+            uri_estimate += 1;
+            for (const auto& [k, v] : m_argList) {
+                uri_estimate += k.size() + v.size() + 2;
+            }
+        }
+
+        const size_t estimated_size = method_str.size() + 1 + uri_estimate + 1 +
                                       version_str.size() + 2 + headers_size + 2;
         if (out.capacity() - out.size() < estimated_size) {
             out.reserve(out.size() + estimated_size);
@@ -1673,7 +1658,25 @@ namespace galay::http
 
         out.append(method_str.data(), method_str.size());
         out.push_back(' ');
-        out.append(uri_str);
+        if (!m_argList.empty())
+        {
+            append_encoded_path_with_args(out, m_uri);
+            out.push_back('?');
+            size_t idx = 0;
+            for (const auto& [k, v] : m_argList)
+            {
+                if (idx++ > 0) {
+                    out.push_back('&');
+                }
+                append_encoded_query_component(out, k);
+                out.push_back('=');
+                append_encoded_query_component(out, v);
+            }
+        }
+        else
+        {
+            append_sanitized_client_target(out, m_uri);
+        }
         out.push_back(' ');
         out.append(version_str.data(), version_str.size());
         out.append("\r\n", 2);

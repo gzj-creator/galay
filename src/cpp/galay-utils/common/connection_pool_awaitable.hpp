@@ -672,13 +672,11 @@ public:
 
     void shutdown() noexcept
     {
-        m_closed.store(true, std::memory_order_release);
-
-        std::shared_ptr<Waiter> waiter;
-        while (m_waiters.try_dequeue(waiter)) {
-            m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
-            (void)try_fail_waiter(waiter); // Waiter may have cancelled concurrently
+        {
+            AtomicFlagSpinGuard guard(m_slots_lock);
+            m_closed.store(true, std::memory_order_release);
         }
+        while (fail_one_waiter()) {}
 
         Client* client = nullptr;
         while (m_idle_clients.try_dequeue(client)) {
@@ -853,6 +851,7 @@ public:
 
     bool enqueue_waiter(std::shared_ptr<Waiter> waiter)
     {
+        AtomicFlagSpinGuard guard(m_slots_lock);
         if (waiter == nullptr || is_closed()) {
             return false;
         }

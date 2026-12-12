@@ -13,6 +13,7 @@
 
 #include "http_error.h"
 #include <expected>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/uio.h>
@@ -141,6 +142,11 @@ public:
      */
     std::expected<std::pair<bool, size_t>, HttpError>
     parse(const std::vector<iovec>& iovecs,
+          std::string& chunk_data,
+          size_t max_body_size = 0);
+
+    std::expected<std::pair<bool, size_t>, HttpError>
+    parse(std::span<const iovec> iovecs,
           std::string& chunk_data,
           size_t max_body_size = 0);
 

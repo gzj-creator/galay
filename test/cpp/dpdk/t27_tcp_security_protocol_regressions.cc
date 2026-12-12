@@ -399,12 +399,17 @@ int test_ring_bound_sack_piggyback_sws_tw_reuse_sim_open() {
         .flags = {.ack = true},
         .payload = tcp::TcpPayload::borrow(ooo_bytes),
     });
-    const std::array<std::byte, 32> reply_bytes{std::byte{2}};
-    CHECK(server->send(link.server_id, reply_bytes) == reply_bytes.size());
+    const std::array<std::byte, 536> reply_bytes{std::byte{2}};
+    const auto reply = tcp::TcpPayload::copy(reply_bytes);
+    CHECK(server->send(link.server_id, reply) == reply_bytes.size());
     server->drain(link.from_server);
     CHECK(link.from_server.segments.size() == 2);
     CHECK(link.from_server.segments[0].payload.empty() && link.from_server.segments[0].sack_count == 1);
     CHECK(link.from_server.segments[1].payload.size() == reply_bytes.size());
+    const auto& data_segment = link.from_server.segments[1];
+    CHECK(data_segment.sack_count == 0);
+    CHECK(20 + tcp::segment_header_length(data_segment) + data_segment.payload.size() == srv_cfg.mtu);
+    CHECK(data_segment.payload.owner() == reply.owner());
 
     // 3) B14: Receiver Silly Window Syndrome avoidance on 1-byte consume after zero window.
     auto sws_cfg = fixture::tcp_config();
@@ -634,6 +639,216 @@ int test_p1_unemitted_syn_rejects_premature_isn_ack() {
     return 0;
 }
 
+int test_p2_time_wait_passive_reopen_and_rx_burst_fin_timer() {
+    auto cfg = fixture::tcp_config();
+    cfg.timestamps = false;
+    cfg.time_wait_ms = 500;
+    auto srv = tcp::TcpStack::create(cfg, 100);
+    CHECK(srv && srv->listen({.port = fixture::kServerPort}));
+
+    const tcp::TcpFlow flow{fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, fixture::kClientPort};
+    fixture::Sink sink;
+
+    // 1) Establish connection 1 and drive server into TIME_WAIT via begin_rx_burst/finish_rx_burst!
+    srv->input(tcp::TcpSegment{.flow = flow, .sequence = 1000, .window = 32768, .flags = {.syn = true}});
+    srv->drain(sink);
+    CHECK(sink.segments.size() == 1 && sink.segments[0].flags.syn && sink.segments[0].flags.ack);
+    const uint32_t isn1 = sink.segments[0].sequence;
+    sink = {};
+
+    srv->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 1001, .acknowledgement = isn1 + 1, .window = 32768, .flags = {.ack = true}});
+    srv->drain(sink);
+    CHECK(sink.events.size() == 1 && sink.events[0].type == tcp::TcpEventType::kConnected);
+    const auto cid1 = sink.events[0].connection;
+    sink = {};
+
+    // Server initiates close (FIN_WAIT_1 -> FIN_WAIT_2)
+    CHECK(srv->shutdown_write(cid1));
+    srv->drain(sink);
+    CHECK(sink.segments.size() == 1 && sink.segments[0].flags.fin);
+    const uint32_t old_send_next = sink.segments[0].sequence + 1;
+    sink = {};
+
+    srv->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 1001, .acknowledgement = old_send_next, .window = 32768, .flags = {.ack = true}});
+    srv->drain(sink);
+    sink = {};
+
+    // P2-52: Peer sends pure FIN inside an RX burst -> finish_rx_burst MUST refresh TIME_WAIT timer!
+    srv->begin_rx_burst();
+    srv->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 1001, .acknowledgement = old_send_next, .window = 32768, .flags = {.fin = true, .ack = true}});
+    srv->finish_rx_burst();
+    srv->drain(sink);
+    auto info_tw = srv->connection_info(cid1);
+    CHECK(info_tw && info_tw->state == tcp::TcpState::kTimeWait);
+    sink = {};
+
+    // P2-51a: SYN+FIN in TIME_WAIT must be rejected (connection remains in TIME_WAIT)
+    srv->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 5000, .window = 32768, .flags = {.fin = true, .syn = true}});
+    srv->drain(sink);
+    CHECK(srv->connection_info(cid1) && srv->connection_info(cid1)->state == tcp::TcpState::kTimeWait);
+    sink = {};
+
+    // P2-51b: Valid pure SYN in TIME_WAIT at identical m_now=100 must advance new ISN past old_send_next + 65536!
+    srv->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 5000, .window = 32768, .flags = {.syn = true}});
+    srv->drain(sink);
+    CHECK(sink.segments.size() == 1 && sink.segments[0].flags.syn && sink.segments[0].flags.ack);
+    const uint32_t isn2 = sink.segments[0].sequence;
+    CHECK(static_cast<int32_t>(isn2 - old_send_next) > 65536);
+
+    // P2-52 verification on a second connection: verify TIME_WAIT reaps after advance(100 + time_wait_ms)!
+    auto srv2 = tcp::TcpStack::create(cfg, 100);
+    CHECK(srv2 && srv2->listen({.port = fixture::kServerPort}));
+    sink = {};
+    srv2->input(tcp::TcpSegment{.flow = flow, .sequence = 1000, .window = 32768, .flags = {.syn = true}});
+    srv2->drain(sink);
+    const uint32_t s2_isn = sink.segments[0].sequence;
+    sink = {};
+    srv2->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 1001, .acknowledgement = s2_isn + 1, .window = 32768, .flags = {.ack = true}});
+    srv2->drain(sink);
+    const auto s2_cid = sink.events[0].connection;
+    sink = {};
+    CHECK(srv2->shutdown_write(s2_cid));
+    srv2->drain(sink);
+    sink = {};
+    srv2->begin_rx_burst();
+    srv2->input(tcp::TcpSegment{
+        .flow = flow, .sequence = 1001, .acknowledgement = s2_isn + 2, .window = 32768, .flags = {.fin = true, .ack = true}});
+    srv2->finish_rx_burst();
+    srv2->drain(sink);
+    CHECK(srv2->connection_count() == 1);
+    srv2->advance(100 + cfg.time_wait_ms + 1);
+    srv2->drain(sink);
+    CHECK(srv2->connection_count() == 0);
+    return 0;
+}
+
+int test_scattered_payload_slice_and_send() {
+    std::array<std::byte, 7> data{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4},
+                                  std::byte{5}, std::byte{6}, std::byte{7}};
+    const auto expected = data;
+    const std::array<std::span<const std::byte>, 2> parts{
+        std::span{data}.first(3), std::span{data}.subspan(3)};
+    const auto single = tcp::TcpPayload::borrow_spans(std::span{parts}.first(1));
+    const auto saved = single;
+    CHECK(saved.owns_bytes());
+    const auto payload = tcp::TcpPayload::borrow_spans(parts);
+    CHECK(payload.size() == data.size());
+    CHECK(std::ranges::equal(payload.slice(0).bytes(), data));
+    CHECK(std::ranges::equal(payload.slice(2, 3).bytes(), std::span{data}.subspan(2, 3)));
+    CHECK(payload.slice(data.size()).empty());
+    auto server = tcp::TcpStack::create(fixture::tcp_config());
+    auto client = tcp::TcpStack::create(fixture::tcp_config(fixture::kClientIp));
+    CHECK(server && client);
+    fixture::Connection link{*client, *server};
+    CHECK(link.open());
+    CHECK(client->send(link.client_id, payload) == expected.size());
+    data.fill(std::byte{});
+    CHECK(std::ranges::equal(saved.bytes(), std::span{expected}.first(3)));
+    CHECK(client->drain_segments(1, link.from_client) == 1);
+    CHECK(std::ranges::equal(link.from_client.segments.front().payload.bytes(), expected));
+    return 0;
+}
+
+int test_perf_tso_scatter_gather_and_backpressure_commit() {
+    auto cli_cfg = fixture::tcp_config(fixture::kClientIp);
+    auto srv_cfg = fixture::tcp_config();
+    cli_cfg.mtu = 1500;
+    srv_cfg.mtu = 1500;
+    cli_cfg.max_tso_size = 16384;
+    auto cli = tcp::TcpStack::create(cli_cfg, 100);
+    auto srv = tcp::TcpStack::create(srv_cfg, 100);
+    CHECK(cli && srv);
+
+    fixture::Connection conn{*cli, *srv};
+    CHECK(conn.open());
+
+    // Queue 5 variable-sized chunks (including odd lengths to exercise ChecksumAccumulator odd alignment!)
+    // totaling 5000 bytes (> 1448 MSS -> TSO super-segment).
+    const std::array<size_t, 5> chunk_sizes{701, 1203, 997, 1501, 598};
+    std::vector<std::byte> expected;
+    expected.reserve(5000);
+    for (size_t idx = 0; idx < chunk_sizes.size(); ++idx) {
+        std::vector<std::byte> chunk(chunk_sizes[idx], static_cast<std::byte>(0x21 + idx));
+        expected.insert(expected.end(), chunk.begin(), chunk.end());
+        auto sent = cli->send(conn.client_id, chunk);
+        CHECK(sent && *sent == chunk.size());
+    }
+
+    // 1) Non-copying sink checks that outbound TSO segment uses scattered view without heap coalescing,
+    // and first returns false to exercise backpressure retry!
+    struct ZeroCopyInspectSink {
+        bool reject_first = true;
+        bool saw_scattered = false;
+        size_t scattered_span_count = 0;
+        std::vector<std::byte> wire_encoded;
+
+        bool on_segment(const tcp::TcpSegment& seg) {
+            if (reject_first) {
+                reject_first = false;
+                return false;
+            }
+            saw_scattered = seg.payload.is_scattered();
+            scattered_span_count = seg.payload.scatter_spans().size();
+            const size_t hdr_len = tcp::segment_header_length(seg);
+            wire_encoded.resize(hdr_len + seg.payload.size());
+            auto enc = tcp::encode_segment(wire_encoded, seg, false);
+            return enc.has_value();
+        }
+        void on_event(tcp::TcpEvent) {}
+    } zc_sink;
+
+    // Backpressure attempt: returns 0 emitted and preserves pending intact
+    CHECK(cli->drain_segments(4, zc_sink) == 0);
+    // Second drain succeeds with 5-span scattered TSO view and valid software checksum!
+    CHECK(cli->drain_segments(4, zc_sink) == 1);
+    CHECK(zc_sink.saw_scattered && zc_sink.scattered_span_count == 5);
+
+    auto parsed_wire = tcp::parse_tcp(zc_sink.wire_encoded, fixture::kClientIp, fixture::kServerIp, true);
+    CHECK(parsed_wire.has_value());
+    CHECK(parsed_wire->payload().size() == expected.size());
+    CHECK(std::memcmp(parsed_wire->payload().data(), expected.data(), expected.size()) == 0);
+
+    // 2) Deliver the 5000-byte segment to peer stack via fixture Sink (exercising copy-materialization of borrow_spans)
+    // and verify cumulative ACK clears sliced flight cleanly!
+    auto srv_check = tcp::TcpStack::create(srv_cfg, 100);
+    auto cli_check = tcp::TcpStack::create(cli_cfg, 100);
+    CHECK(srv_check && cli_check);
+    fixture::Connection conn2{*cli_check, *srv_check};
+    CHECK(conn2.open());
+    for (size_t idx = 0; idx < chunk_sizes.size(); ++idx) {
+        std::vector<std::byte> chunk(chunk_sizes[idx], static_cast<std::byte>(0x21 + idx));
+        CHECK(cli_check->send(conn2.client_id, chunk).value_or(0) == chunk.size());
+    }
+    // Fixture Sink copies TcpSegment -> exercises TcpPayload copy-materialization of borrow_spans!
+    cli_check->drain(conn2.from_client);
+    CHECK(conn2.from_client.segments.size() == 1);
+    CHECK(!conn2.from_client.segments[0].payload.is_scattered());
+    CHECK(conn2.from_client.segments[0].payload.size() == expected.size());
+    fixture::transfer(conn2.from_client, *srv_check);
+    srv_check->drain(conn2.from_server);
+
+    std::vector<std::byte> delivered;
+    for (const auto& ev : conn2.from_server.events) {
+        if (ev.type == tcp::TcpEventType::kData) {
+            const auto b = ev.data.bytes();
+            delivered.insert(delivered.end(), b.begin(), b.end());
+        }
+    }
+    CHECK(delivered == expected);
+    srv_check->advance(105); // trigger 4ms delayed ACK timer for single TSO super-segment
+    srv_check->drain(conn2.from_server);
+    fixture::transfer(conn2.from_server, *cli_check);
+    cli_check->drain(conn2.from_client);
+    CHECK(cli_check->connection_info(conn2.client_id)->send_buffered == 0);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -644,5 +859,8 @@ int main() {
            test_ooo_large_external_buffer_detach() ||
            test_partial_retransmit_split_and_zwp_cumulative_reopen() ||
            test_ring_bound_sack_piggyback_sws_tw_reuse_sim_open() ||
-           test_p1_unemitted_syn_rejects_premature_isn_ack();
+           test_p1_unemitted_syn_rejects_premature_isn_ack() ||
+           test_p2_time_wait_passive_reopen_and_rx_burst_fin_timer() ||
+           test_scattered_payload_slice_and_send() ||
+           test_perf_tso_scatter_gather_and_backpressure_commit();
 }

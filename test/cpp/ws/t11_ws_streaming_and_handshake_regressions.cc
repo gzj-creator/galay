@@ -533,6 +533,20 @@ void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrad
         }
         check(done && resumed_frame.payload == big_text, "resumed streaming frame payload mismatch");
     }
+
+    // 5. PERF-H13: WsFrameParser::encode_message_into(std::string&&) single-pass / capacity-reuse correctness
+    {
+        std::string payload(1024, 'W');
+        std::string out;
+        WsFrameParser::encode_message_into(out, WsOpcode::Binary, std::move(payload), true, false);
+        check(out.size() == 4 + 1024, "PERF-H13 unmasked 1024B frame size mismatch");
+        WsFrame parsed;
+        std::vector<iovec> iovs{{out.data(), out.size()}};
+        const auto parsed_res = WsFrameParser::from_io_vec(iovs, parsed, false);
+        check(parsed_res.has_value() && parsed.payload.size() == 1024 &&
+                  parsed.payload == std::string(1024, 'W'),
+              "PERF-H13 encoded rvalue frame round-trip failed");
+    }
 }
 
 } // namespace

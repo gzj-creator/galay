@@ -1,5 +1,6 @@
 #include <galay/cpp/galay-redis/async/client.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
+#include "integration_config.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -40,16 +41,7 @@ std::optional<bool> parse_bool_env(const char* value)
     return std::nullopt;
 }
 
-bool integration_enabled()
-{
-    const char* value = std::getenv("GALAY_IT_ENABLE");
-    if (value == nullptr) return false;
-    std::string text(value);
-    return text == "1" || text == "true" || text == "TRUE" || text == "yes" ||
-           text == "YES" || text == "on" || text == "ON";
-}
-
-Task<void> run_rediss_smoke(IOScheduler* scheduler, TestState* state)
+Task<void> run_rediss_smoke(IOScheduler* scheduler, TestState* state, const char* url)
 {
     RedissClientConfig tls_config;
     if (const char* ca_path = std::getenv("GALAY_REDIS_TLS_CA")) {
@@ -66,12 +58,6 @@ Task<void> run_rediss_smoke(IOScheduler* scheduler, TestState* state)
                       .scheduler(scheduler)
                       .tls_config(tls_config)
                       .build();
-
-    const char* url = std::getenv("GALAY_REDIS_TLS_URL");
-    if (url == nullptr || std::string(url).empty()) {
-        finish(*state, true, "SKIP: GALAY_REDIS_TLS_URL not set");
-        co_return;
-    }
 
     RedisCommandBuilder builder;
 
@@ -104,16 +90,20 @@ Task<void> run_rediss_smoke(IOScheduler* scheduler, TestState* state)
 
 int main()
 {
-    if (!integration_enabled()) {
-        std::cout << "[SKIP] set GALAY_IT_ENABLE=1 to run TLS Redis integration test\n";
-        return 0;
+    if (const int status = redis_test::require_integration_enabled_or_skip("redis.t12.tls")) {
+        return status;
+    }
+    const char* url = std::getenv("GALAY_REDIS_TLS_URL");
+    if (!url || !*url) {
+        std::cout << "[SKIP] GALAY_REDIS_TLS_URL not set\n";
+        return redis_test::kRedisTestSkippedExitCode;
     }
 
     Runtime runtime = RuntimeBuilder()
         .io_scheduler_count(1)
         .parallel_scheduler_count(1)
         .build();
-    runtime.start();
+    if (!runtime.start()) return 1;
 
     auto* scheduler = runtime.get_next_io_scheduler();
     if (!scheduler) {
@@ -123,10 +113,14 @@ int main()
     }
 
     TestState state;
-    schedule_task(scheduler, run_rediss_smoke(scheduler, &state));
+    if (!schedule_task(scheduler, run_rediss_smoke(scheduler, &state, url))) {
+        runtime.stop();
+        return 1;
+    }
 
     std::unique_lock<std::mutex> lock(state.mutex);
     const bool done = state.cv.wait_for(lock, 10s, [&state]() { return state.done; });
+    lock.unlock();
     runtime.stop();
 
     if (!done) {

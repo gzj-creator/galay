@@ -23,6 +23,100 @@
 namespace galay::redis
 {
     /**
+     * @brief Redis 命令连接状态位掩码（用于跳过发送侧整包 RESP 反解析）
+     */
+    enum RedisCommandStateFlags : uint8_t
+    {
+        kRedisCmdFlagKnown       = 1u << 0,
+        kRedisCmdFlagHasPubSub   = 1u << 1,
+        kRedisCmdFlagSetsTx      = 1u << 2,
+        kRedisCmdFlagClearsTx    = 1u << 3,
+        kRedisCmdFlagSetsWatch   = 1u << 4,
+        kRedisCmdFlagClearsWatch = 1u << 5,
+    };
+
+    namespace detail
+    {
+        constexpr char ascii_upper_cmd_char(char ch) noexcept
+        {
+            return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - ('a' - 'A')) : ch;
+        }
+
+        constexpr bool ascii_iequals_cmd_fast(std::string_view lhs, std::string_view rhs) noexcept
+        {
+            if (lhs.size() != rhs.size()) {
+                return false;
+            }
+            for (size_t i = 0; i < lhs.size(); ++i) {
+                if (ascii_upper_cmd_char(lhs[i]) != rhs[i]) {
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        constexpr uint8_t advance_redis_command_state_flags(
+            uint8_t prev_flags,
+            std::string_view cmd_name) noexcept
+        {
+            uint8_t flags = static_cast<uint8_t>(prev_flags | kRedisCmdFlagKnown);
+            switch (cmd_name.size()) {
+            case 4:
+                if (ascii_iequals_cmd_fast(cmd_name, "EXEC")) {
+                    flags = static_cast<uint8_t>(
+                        (flags | kRedisCmdFlagClearsTx | kRedisCmdFlagClearsWatch) &
+                        ~(kRedisCmdFlagSetsTx | kRedisCmdFlagSetsWatch));
+                }
+                break;
+            case 5:
+                if (ascii_iequals_cmd_fast(cmd_name, "MULTI")) {
+                    flags = static_cast<uint8_t>(
+                        (flags | kRedisCmdFlagSetsTx) & ~kRedisCmdFlagClearsTx);
+                } else if (ascii_iequals_cmd_fast(cmd_name, "WATCH")) {
+                    flags = static_cast<uint8_t>(
+                        (flags | kRedisCmdFlagSetsWatch) & ~kRedisCmdFlagClearsWatch);
+                }
+                break;
+            case 7:
+                if (ascii_iequals_cmd_fast(cmd_name, "DISCARD")) {
+                    flags = static_cast<uint8_t>(
+                        (flags | kRedisCmdFlagClearsTx | kRedisCmdFlagClearsWatch) &
+                        ~(kRedisCmdFlagSetsTx | kRedisCmdFlagSetsWatch));
+                } else if (ascii_iequals_cmd_fast(cmd_name, "UNWATCH")) {
+                    flags = static_cast<uint8_t>(
+                        (flags | kRedisCmdFlagClearsWatch) & ~kRedisCmdFlagSetsWatch);
+                }
+                break;
+            case 9:
+                if (ascii_iequals_cmd_fast(cmd_name, "SUBSCRIBE")) {
+                    flags = static_cast<uint8_t>(flags | kRedisCmdFlagHasPubSub);
+                }
+                break;
+            case 10:
+                if (ascii_iequals_cmd_fast(cmd_name, "PSUBSCRIBE") ||
+                    ascii_iequals_cmd_fast(cmd_name, "SSUBSCRIBE")) {
+                    flags = static_cast<uint8_t>(flags | kRedisCmdFlagHasPubSub);
+                }
+                break;
+            case 11:
+                if (ascii_iequals_cmd_fast(cmd_name, "UNSUBSCRIBE")) {
+                    flags = static_cast<uint8_t>(flags | kRedisCmdFlagHasPubSub);
+                }
+                break;
+            case 12:
+                if (ascii_iequals_cmd_fast(cmd_name, "PUNSUBSCRIBE") ||
+                    ascii_iequals_cmd_fast(cmd_name, "SUNSUBSCRIBE")) {
+                    flags = static_cast<uint8_t>(flags | kRedisCmdFlagHasPubSub);
+                }
+                break;
+            default:
+                break;
+            }
+            return flags;
+        }
+    } // namespace detail
+
+    /**
      * @brief Redis 命令视图结构
      */
     struct RedisCommandView
@@ -38,9 +132,12 @@ namespace galay::redis
     struct RedisEncodedCommand
     {
         RedisEncodedCommand() = default;
-        RedisEncodedCommand(std::string encoded_data, size_t replies = 1)
+        RedisEncodedCommand(std::string encoded_data,
+                            size_t replies = 1,
+                            uint8_t flags = 0)
             : encoded(std::move(encoded_data))
             , expected_replies(replies)
+            , state_flags(flags)
         {
         }
 
@@ -54,11 +151,12 @@ namespace galay::redis
 
         [[nodiscard]] RedisEncodedCommand clone() const
         {
-            return RedisEncodedCommand(encoded, expected_replies);
+            return RedisEncodedCommand(encoded, expected_replies, state_flags);
         }
 
         std::string encoded;         ///< 已编码的 RESP 命令字符串
         size_t expected_replies = 1; ///< 期望的回复数量
+        uint8_t state_flags = 0;     ///< 构建期预计算的命令状态特征位
     };
 
     /**
@@ -229,6 +327,7 @@ namespace galay::redis
         mutable std::vector<std::string_view> m_arg_views;
         mutable std::vector<RedisCommandView> m_command_views;
         mutable bool m_views_dirty = true;
+        uint8_t m_state_flags = kRedisCmdFlagKnown;
         protocol::RespEncoder m_encoder;
     };
 

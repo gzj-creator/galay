@@ -134,9 +134,7 @@ struct MongoConfig
         config.host = host;
         config.port = port;
         config.database = database;
-        if (config.auth_database.empty()) {
-            config.auth_database = database;
-        }
+        config.auth_database = database;
         return config;
     }
 };

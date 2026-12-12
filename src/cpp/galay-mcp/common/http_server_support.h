@@ -25,6 +25,7 @@
 #include <list>
 #include <netinet/in.h>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
@@ -694,38 +695,76 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
                                                 HttpConnectionTracker* tracker = nullptr,
                                                 const HttpConnectionLease* lease = nullptr)
 {
-    const std::string content_length = std::to_string(response_json.size());
+    char status_digits[16]{};
+    const auto status_conv = std::to_chars(
+        status_digits, status_digits + sizeof(status_digits), status_code);
+    const std::string_view status_sv(
+        status_digits,
+        status_conv.ec == std::errc{} ? static_cast<std::size_t>(status_conv.ptr - status_digits) : 0);
+
+    char cl_digits[32]{};
+    const auto cl_conv = std::to_chars(
+        cl_digits, cl_digits + sizeof(cl_digits), response_json.size());
+    const std::string_view content_length_sv(
+        cl_digits,
+        cl_conv.ec == std::errc{} ? static_cast<std::size_t>(cl_conv.ptr - cl_digits) : 0);
+
     const std::string_view reason = http::http_status_code_to_string_view(
         static_cast<http::HttpStatusCode>(status_code));
     const std::string_view reason_text = reason.empty() ? std::string_view("Error") : reason;
     const bool omit_content_type = (status_code == 202 || status_code == 204) && response_json.empty();
 
-    std::string wire;
-    wire.reserve(server_name.size() + server_version.size() + content_length.size() +
-                 response_json.size() + session_id.size() + 128);
-    wire += "HTTP/1.1 ";
-    wire += std::to_string(status_code);
-    wire.push_back(' ');
-    wire.append(reason_text.data(), reason_text.size());
-    wire += "\r\nServer: ";
-    wire.append(server_name.data(), server_name.size());
-    wire.push_back('/');
-    wire.append(server_version.data(), server_version.size());
-    if (!session_id.empty()) {
-        wire += "\r\nMcp-Session-Id: ";
-        wire.append(session_id.data(), session_id.size());
+    const std::size_t header_estimate =
+        server_name.size() + server_version.size() + content_length_sv.size() +
+        reason_text.size() + session_id.size() + 128;
+
+    std::array<char, 512> stack_header{};
+    std::string overflow_header;
+    std::string_view header_view;
+
+    auto format_headers = [&](auto&& append_fn) {
+        append_fn("HTTP/1.1 ");
+        append_fn(status_sv);
+        append_fn(" ");
+        append_fn(reason_text);
+        append_fn("\r\nServer: ");
+        append_fn(server_name);
+        append_fn("/");
+        append_fn(server_version);
+        if (!session_id.empty()) {
+            append_fn("\r\nMcp-Session-Id: ");
+            append_fn(session_id);
+        }
+        if (!omit_content_type) {
+            append_fn("\r\nContent-Type: application/json");
+        }
+        append_fn("\r\nConnection: ");
+        append_fn(keep_alive ? std::string_view("keep-alive") : std::string_view("close"));
+        append_fn("\r\nContent-Length: ");
+        append_fn(content_length_sv);
+        append_fn("\r\n\r\n");
+    };
+
+    if (header_estimate <= stack_header.size()) {
+        std::size_t pos = 0;
+        format_headers([&](std::string_view part) noexcept {
+            if (!part.empty()) {
+                std::memcpy(stack_header.data() + pos, part.data(), part.size());
+                pos += part.size();
+            }
+        });
+        header_view = std::string_view(stack_header.data(), pos);
+    } else {
+        overflow_header.reserve(header_estimate);
+        format_headers([&](std::string_view part) {
+            overflow_header.append(part.data(), part.size());
+        });
+        header_view = overflow_header;
     }
-    if (!omit_content_type) {
-        wire += "\r\nContent-Type: application/json";
-    }
-    wire += "\r\nConnection: ";
-    wire += keep_alive ? "keep-alive" : "close";
-    wire += "\r\nContent-Length: ";
-    wire += content_length;
-    wire += "\r\n\r\n";
-    if (!response_json.empty()) {
-        wire.append(response_json.data(), response_json.size());
-    }
+
+    std::array<std::string_view, 2> segments{header_view, response_json};
+    const std::size_t segment_count = response_json.empty() ? 1 : 2;
+    const std::span<const std::string_view> wire_views(segments.data(), segment_count);
 
     auto erase_tracked_connection = [&]() noexcept {
         if (tracker == nullptr) {
@@ -740,7 +779,7 @@ inline galay::kernel::Task<void> send_http_json(http::HttpConn& conn,
 
     auto writer = conn.get_writer();
     while (true) {
-        auto sent = co_await writer.send(std::move(wire));
+        auto sent = co_await writer.send(wire_views);
         if (!sent) {
             MCP_LOG_DEBUG("[http_server]", "response send failed error={}",
                           sent.error().message());

@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <utility>
 #include <variant>
+#include <vector>
 
 namespace galay::http::plugin {
 
@@ -141,7 +142,9 @@ public:
      * @param config 黑名单行为配置；配置归插件实例私有，统计状态按 SocketType 全局共享。
      */
     explicit BlackList(BlackListConfig config = BlackListConfig{})
-        : m_config(std::move(config)) {}
+        : m_config(std::move(config)) {
+        init_excluded_keys();
+    }
 
     /**
      * @brief 使用默认固定间隔策略创建黑名单插件实例。
@@ -151,7 +154,9 @@ public:
      *          其余字段使用 BlackListConfig 默认值。
      */
     explicit BlackList(std::size_t connection_count_limit)
-        : m_config(make_limit_config(connection_count_limit)) {}
+        : m_config(make_limit_config(connection_count_limit)) {
+        init_excluded_keys();
+    }
 
 
     /**
@@ -185,10 +190,13 @@ public:
         const galay::kernel::Host& host) override {
         (void)runtime;
 
-        if (m_config.exclude_ips.contains(host.ip())) {
+        if (!m_config.exclude_ips.empty() && is_excluded_host(host)) {
             co_return true;
         }
 
+        const bool include_port =
+            m_config.client_key_mode == BlackListConfig::ClientKeyMode::IpAndPort;
+        const auto host_key = ConnInfoStorage::HostKey::from_host(host, include_port);
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
             HTTP_LOG_ERROR("[blacklist] [lock-fail]",
@@ -209,10 +217,10 @@ public:
             co_return false;
         }
 
-        const bool include_port =
-            m_config.client_key_mode == BlackListConfig::ClientKeyMode::IpAndPort;
-        m_storage.set_max_entries(m_config.max_tracked_entries);
-        ConnInfo& conn_info = m_storage.get_or_create_conn_info(host, include_port);
+        if (m_storage.max_entries() != m_config.max_tracked_entries) {
+            m_storage.set_max_entries(m_config.max_tracked_entries);
+        }
+        ConnInfo& conn_info = m_storage.get_or_create_conn_info(host_key);
         const auto now = std::chrono::steady_clock::now();
         const bool allowed = std::visit(
             [&](const auto& policy) {
@@ -246,6 +254,31 @@ public:
     }
 
 private:
+    void init_excluded_keys() {
+        m_excluded_keys.clear();
+        m_has_unparsed_exclude_ip = false;
+        m_excluded_keys.reserve(m_config.exclude_ips.size());
+        for (const auto& ip : m_config.exclude_ips) {
+            if (auto parsed = ConnInfoStorage::HostKey::try_parse_ip(ip); parsed.has_value()) {
+                m_excluded_keys.push_back(*parsed);
+            } else {
+                m_has_unparsed_exclude_ip = true;
+            }
+        }
+    }
+
+    bool is_excluded_host(const galay::kernel::Host& host) const {
+        if (!m_excluded_keys.empty()) {
+            auto ip_key = ConnInfoStorage::HostKey::from_host(host, false);
+            ip_key.scope_id = 0;
+            for (const auto& key : m_excluded_keys) {
+                if (key == ip_key) {
+                    return true;
+                }
+            }
+        }
+        return m_has_unparsed_exclude_ip && m_config.exclude_ips.contains(host.ip());
+    }
     using TimePoint = std::chrono::steady_clock::time_point;
 
     static BlackListConfig make_limit_config(std::size_t connection_count_limit) {
@@ -394,15 +427,11 @@ private:
     }
 
     BlackListConfig m_config;
-    static ConnInfoStorage m_storage;
-    static galay::kernel::AsyncMutex m_mutex;
+    std::vector<ConnInfoStorage::HostKey> m_excluded_keys;
+    bool m_has_unparsed_exclude_ip = false;
+    inline static ConnInfoStorage m_storage;
+    inline static galay::kernel::AsyncMutex m_mutex;
 };
-
-template<typename SocketType>
-ConnInfoStorage BlackList<SocketType>::m_storage = {};
-
-template<typename SocketType>
-galay::kernel::AsyncMutex BlackList<SocketType>::m_mutex;
 
 } // namespace galay::http::plugin
 

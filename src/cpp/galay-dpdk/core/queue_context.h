@@ -54,6 +54,10 @@ public:
     /// @brief 从 TX 头池分配头部 mbuf 并从数据池批量分配多段载荷链，适用于 TSO 等大段发送。
     std::expected<Mbuf, DpdkError> allocate_chain(size_t header_length,
                                                   std::span<const std::byte> payload) noexcept;
+    /// @brief 从 TX 头池分配头部 mbuf 并将多段散列载荷切片单次直接拷入数据池 mbuf 链（零中间缓冲）。
+    std::expected<Mbuf, DpdkError> allocate_chain(size_t header_length,
+                                                  std::span<const std::span<const std::byte>> payload_spans,
+                                                  size_t total_payload_length) noexcept;
     /// @brief 从 TX 头池分配头部 mbuf 并通过 indirect mbuf 零拷贝挂载已有 direct mbuf 的切片载荷。
     std::expected<Mbuf, DpdkError> attach_payload_chain(size_t header_length,
                                                         rte_mbuf* source_mbuf,

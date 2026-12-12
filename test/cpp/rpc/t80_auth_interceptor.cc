@@ -10,7 +10,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -31,11 +30,6 @@ public:
         co_return;
     }
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(43000 + (::getpid() % 3000));
-}
 
 struct State {
     std::atomic<bool> done{false};
@@ -101,10 +95,9 @@ Task<void> run_client(uint16_t port, State* state)
 
 int main()
 {
-    const uint16_t port = loopback_port();
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .interceptor([](const RpcRequest& request) -> std::expected<void, RpcError> {
@@ -138,7 +131,7 @@ int main()
         return 1;
     }
     State state;
-    auto scheduled = runtime.spawn_io(run_client(port, &state));
+    auto scheduled = runtime.spawn_io(run_client(server.bound_port(), &state));
     if (!scheduled.has_value()) {
         runtime.stop();
         server.stop();

@@ -1101,6 +1101,65 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
     return true;
 }
 
+bool test_p2_uri_percent_decode_auth_db_and_double_conversion_bounds()
+{
+    // P2-49: URI percent-decoding for user/pass/db/query + default auth_database = /database + MongoConfig::create
+    {
+        auto u = parse_mongo_uri(
+            "mongodb://u%40ser:p%3Ass%2Fw@[::1]:27017/my%2Ddb?appName=my%20app");
+        if (!u.has_value() ||
+            u->username != "u@ser" ||
+            u->password != "p:ss/w" ||
+            u->database != "my-db" ||
+            u->auth_database != "my-db" ||
+            u->app_name != "my app") {
+            return fail_check("P2-49: percent-decoded URI credentials/database/auth_database mismatch");
+        }
+
+        auto u_explicit = parse_mongo_uri(
+            "mongodb://u%40ser:p%3Ass@127.0.0.1:27017/appdb?authSource=admin");
+        if (!u_explicit.has_value() ||
+            u_explicit->database != "appdb" ||
+            u_explicit->auth_database != "admin") {
+            return fail_check("P2-49: explicit authSource=admin failed to override path database");
+        }
+
+        if (parse_mongo_uri("mongodb://bad%2Guser:pass@127.0.0.1:27017/db").has_value() ||
+            parse_mongo_uri("mongodb://user:pass%2@127.0.0.1:27017/db").has_value() ||
+            parse_mongo_uri("mongodb://raw@user:pass@127.0.0.1:27017/db").has_value()) {
+            return fail_check("P2-49: malformed percent-encoding or unescaped '@' in credentials was not rejected");
+        }
+
+        const auto created = MongoConfig::create("127.0.0.1", 27017, "orders");
+        if (created.database != "orders" || created.auth_database != "orders") {
+            return fail_check("P2-49: MongoConfig::create did not align auth_database with database");
+        }
+    }
+
+    // P2-50: MongoValue::to_int32 / to_int64 guard NaN/Inf and out-of-range doubles/int64s without UB
+    {
+        if (MongoValue(std::numeric_limits<double>::infinity()).to_int32(-7) != -7 ||
+            MongoValue(-std::numeric_limits<double>::infinity()).to_int32(-7) != -7 ||
+            MongoValue(std::numeric_limits<double>::quiet_NaN()).to_int32(-7) != -7 ||
+            MongoValue(3e9).to_int32(-7) != -7 ||
+            MongoValue(-3e9).to_int32(-7) != -7 ||
+            MongoValue(int64_t{5000000000LL}).to_int32(-7) != -7 ||
+            MongoValue(42.75).to_int32(-7) != 42) {
+            return fail_check("P2-50: MongoValue::to_int32 range/NaN/Inf guard failed");
+        }
+        if (MongoValue(std::numeric_limits<double>::infinity()).to_int64(-9) != -9 ||
+            MongoValue(std::numeric_limits<double>::quiet_NaN()).to_int64(-9) != -9 ||
+            MongoValue(9223372036854775808.0).to_int64(-9) != -9 ||
+            MongoValue(-1e30).to_int64(-9) != -9 ||
+            MongoValue(-9223372036854775808.0).to_int64(-9) != std::numeric_limits<int64_t>::min() ||
+            MongoValue(12345.5).to_int64(-9) != 12345) {
+            return fail_check("P2-50: MongoValue::to_int64 range/NaN/Inf guard failed");
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1112,6 +1171,7 @@ int main()
     if (!test_crc32c_hw_sw_equivalence()) return 5;
     if (!test_async_mutex_pool_timeouts_and_off_scheduler_close()) return 6;
     if (!test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()) return 7;
+    if (!test_p2_uri_percent_decode_auth_db_and_double_conversion_bounds()) return 8;
 
     std::cout << "T17-MongoBugfixRegressions PASS\n";
     return 0;

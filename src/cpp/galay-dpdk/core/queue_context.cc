@@ -134,8 +134,8 @@ private:
     alignas(64) size_t m_dequeue_pos = 0;
     std::atomic<size_t> m_dequeue_pos_hint{0};
     std::atomic_flag m_draining = ATOMIC_FLAG_INIT;
-    std::atomic<uint64_t> m_owner_and_inflight{0};
-    std::array<Slot, kCapacity> m_slots{};
+    alignas(64) std::atomic<uint64_t> m_owner_and_inflight{0};
+    alignas(64) std::array<Slot, kCapacity> m_slots{};
 };
 
 namespace {
@@ -296,14 +296,34 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_header(size_t headroom, si
 
 std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length,
                                                             std::span<const std::byte> payload) noexcept {
+    if (payload.empty()) {
+        return allocate_chain(header_length, std::span<const std::span<const std::byte>>{}, 0);
+    }
+    return allocate_chain(header_length, std::span<const std::span<const std::byte>>{&payload, 1}, payload.size());
+}
+
+std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(
+    size_t header_length,
+    std::span<const std::span<const std::byte>> payload_spans,
+    size_t total_payload_length) noexcept {
     if (!m_rx_pool || !m_tx_pool) {
+        return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+    }
+    size_t remaining = total_payload_length;
+    for (const auto part : payload_spans) {
+        if (part.size() > remaining) {
+            return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
+        }
+        remaining -= part.size();
+    }
+    if (remaining != 0) {
         return std::unexpected(DpdkError{DpdkErrorCode::kParamInvalid, EINVAL});
     }
     auto head = allocate_header(0, header_length);
     if (!head) {
         return std::unexpected(head.error());
     }
-    if (payload.empty()) {
+    if (total_payload_length == 0) {
         return head;
     }
     const uint16_t data_room = rte_pktmbuf_data_room_size(m_rx_pool);
@@ -313,9 +333,9 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
     }
     const size_t chunk_max = std::min<size_t>(1920, usable_room);
-    const size_t total_segments = (payload.size() + chunk_max - 1) / chunk_max;
+    const size_t total_segments = (total_payload_length + chunk_max - 1) / chunk_max;
     if (total_segments >= std::numeric_limits<uint16_t>::max() ||
-        payload.size() > std::numeric_limits<uint32_t>::max() - header_length) {
+        total_payload_length > std::numeric_limits<uint32_t>::max() - header_length) {
         return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, EOVERFLOW});
     }
 
@@ -323,6 +343,8 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length
     rte_mbuf* tail_raw = head_raw;
     std::array<rte_mbuf*, kMaxBurst> batch{};
     size_t offset = 0;
+    size_t span_idx = 0;
+    size_t span_off = 0;
     size_t remaining_segments = total_segments;
     while (remaining_segments > 0) {
         const size_t batch_count = std::min<size_t>(remaining_segments, kMaxBurst);
@@ -332,14 +354,30 @@ std::expected<Mbuf, DpdkError> QueueContext::allocate_chain(size_t header_length
         }
         for (size_t index = 0; index < batch_count; ++index) {
             rte_mbuf* seg = batch[index];
-            const size_t chunk = std::min(chunk_max, payload.size() - offset);
+            const size_t chunk = std::min(chunk_max, total_payload_length - offset);
             seg->port = m_port_id;
             char* dst = rte_pktmbuf_append(seg, static_cast<uint16_t>(chunk));
             if (!dst) {
                 Mempool::free_bulk(std::span{batch}.subspan(index, batch_count - index));
                 return std::unexpected(DpdkError{DpdkErrorCode::kMbufBounds, ENOSPC});
             }
-            std::memcpy(dst, payload.data() + offset, chunk);
+            size_t copied = 0;
+            while (copied < chunk && span_idx < payload_spans.size()) {
+                const auto cur = payload_spans[span_idx];
+                if (span_off >= cur.size()) {
+                    ++span_idx;
+                    span_off = 0;
+                    continue;
+                }
+                const size_t take = std::min(chunk - copied, cur.size() - span_off);
+                std::memcpy(dst + copied, cur.data() + span_off, take);
+                copied += take;
+                span_off += take;
+                if (span_off == cur.size()) {
+                    ++span_idx;
+                    span_off = 0;
+                }
+            }
             tail_raw->next = seg;
             tail_raw = seg;
             ++head_raw->nb_segs;

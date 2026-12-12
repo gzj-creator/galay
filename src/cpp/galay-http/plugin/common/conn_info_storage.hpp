@@ -3,6 +3,7 @@
 
 #include "../../../galay-kernel/common/host.hpp"
 
+#include <arpa/inet.h>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -12,6 +13,7 @@
 #include <list>
 #include <netinet/in.h>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <utility>
 
@@ -36,7 +38,7 @@ struct ConnInfo {
  *          聚合的插件可传 include_port=false，忽略 TCP 临时源端口。
  */
 class ConnInfoStorage {
-private:
+public:
     struct HostKey {
         sa_family_t family = AF_UNSPEC;
         in_port_t port = 0;
@@ -60,9 +62,28 @@ private:
             return key;
         }
 
+        static std::optional<HostKey> try_parse_ip(const std::string& ip_text) noexcept {
+            in_addr addr4{};
+            if (::inet_pton(AF_INET, ip_text.c_str(), &addr4) == 1) {
+                HostKey key;
+                key.family = AF_INET;
+                std::memcpy(key.address.data(), &addr4, sizeof(addr4));
+                return key;
+            }
+            in6_addr addr6{};
+            if (::inet_pton(AF_INET6, ip_text.c_str(), &addr6) == 1) {
+                HostKey key;
+                key.family = AF_INET6;
+                std::memcpy(key.address.data(), &addr6, sizeof(addr6));
+                return key;
+            }
+            return std::nullopt;
+        }
+
         bool operator==(const HostKey& other) const noexcept = default;
     };
 
+private:
     struct HostKeyHash {
         std::size_t operator()(const HostKey& key) const noexcept {
             std::size_t hash = 1469598103934665603ull;
@@ -140,7 +161,10 @@ public:
      * @note 返回的引用在对应元素删除或 clear 后失效。
      */
     ConnInfo& get_or_create_conn_info(const kernel::Host& host, bool include_port = true) {
-        const HostKey key = HostKey::from_host(host, include_port);
+        return get_or_create_conn_info(HostKey::from_host(host, include_port));
+    }
+
+    ConnInfo& get_or_create_conn_info(const HostKey& key) {
         auto iter = m_conn_info.find(key);
         if (iter != m_conn_info.end()) {
             touch_entry(iter->second);

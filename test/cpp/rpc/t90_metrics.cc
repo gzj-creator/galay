@@ -9,7 +9,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -29,8 +28,6 @@ struct State {
     bool ok = true;
     std::string error;
 };
-
-uint16_t port() { return static_cast<uint16_t>(44000 + (::getpid() % 2000)); }
 
 Task<void> run(uint16_t p, State* state)
 {
@@ -71,8 +68,7 @@ Task<void> run(uint16_t p, State* state)
 
 int main()
 {
-    const auto p = port();
-    auto server = RpcServerBuilder().host("127.0.0.1").port(p).io_scheduler_count(1).parallel_scheduler_count(0).build();
+    auto server = RpcServerBuilder().host("127.0.0.1").port(0).io_scheduler_count(1).parallel_scheduler_count(0).build();
     MetricsService service;
     auto registered = server.register_service(service);
     if (!registered.has_value()) {
@@ -96,7 +92,7 @@ int main()
         return 1;
     }
     State state;
-    auto scheduled = runtime.spawn_io(run(p, &state));
+    auto scheduled = runtime.spawn_io(run(server.bound_port(), &state));
     if (!scheduled.has_value()) {
         runtime.stop();
         server.stop();

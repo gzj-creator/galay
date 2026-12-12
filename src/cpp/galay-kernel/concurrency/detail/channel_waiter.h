@@ -596,7 +596,7 @@ public:
 private:
     alignas(::galay::utils::kCacheLineSize)
         std::atomic<ChannelWaiterNodeBase*> m_producerHead;
-    std::atomic<size_t> m_sizeApprox{0};
+    alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_sizeApprox{0};
     alignas(::galay::utils::kCacheLineSize) ChannelWaiterNodeBase* m_consumerTail;
     ChannelWaiterNodeBase m_stub;
 };

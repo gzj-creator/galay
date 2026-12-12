@@ -473,44 +473,65 @@ namespace galay::redis
                     size_t offset = 0;
                     while (values.size() < expected_replies && offset < chunk_len) {
                         protocol::RedisReply reply;
-                        const auto parse_result = parser.parse_incremental(
-                            chunk_data + offset,
-                            chunk_len - offset,
-                            &reply);
-                        if (parse_result.state == protocol::IncrementalParseState::kComplete) {
-                            offset += parse_result.consumed;
-                            if (reply.is_attribute()) {
-                                continue;
-                            }
-                            if (state_tracker != nullptr) {
-                                update_subscription_tracker(*state_tracker, reply);
-                            }
-                            if (!allow_push && reply.is_push()) {
-                                if (expect_pubsub_reply && is_pubsub_control_reply(reply)) {
-                                    values.emplace_back(std::move(reply));
-                                    continue;
+                        bool got_complete_reply = false;
+                        if (!parser.has_pending_state()) {
+                            const auto fast_result = parser.parse_fast(
+                                chunk_data + offset,
+                                chunk_len - offset,
+                                &reply);
+                            if (fast_result.has_value()) {
+                                offset += fast_result.value();
+                                got_complete_reply = true;
+                            } else if (fast_result.error() != protocol::ParseError::kIncomplete) {
+                                parser.reset();
+                                total_consumed += offset;
+                                if (total_consumed > 0) {
+                                    ring_buffer.consume(total_consumed);
                                 }
-                                if (on_push != nullptr && *on_push) {
-                                    (*on_push)(RedisValue(std::move(reply)));
-                                }
-                                continue;
+                                parse_error = true;
+                                return true;
                             }
-                            values.emplace_back(std::move(reply));
+                        }
+
+                        if (!got_complete_reply) {
+                            const auto parse_result = parser.parse_incremental(
+                                chunk_data + offset,
+                                chunk_len - offset,
+                                &reply);
+                            if (parse_result.state == protocol::IncrementalParseState::kComplete) {
+                                offset += parse_result.consumed;
+                                got_complete_reply = true;
+                            } else if (parse_result.state == protocol::IncrementalParseState::kIncomplete) {
+                                offset = chunk_len;
+                                need_more = true;
+                                break;
+                            } else {
+                                total_consumed += offset;
+                                if (total_consumed > 0) {
+                                    ring_buffer.consume(total_consumed);
+                                }
+                                parse_error = true;
+                                return true;
+                            }
+                        }
+
+                        if (reply.is_attribute()) {
                             continue;
                         }
-
-                        if (parse_result.state == protocol::IncrementalParseState::kIncomplete) {
-                            offset = chunk_len;
-                            need_more = true;
-                            break;
+                        if (state_tracker != nullptr) {
+                            update_subscription_tracker(*state_tracker, reply);
                         }
-
-                        total_consumed += offset;
-                        if (total_consumed > 0) {
-                            ring_buffer.consume(total_consumed);
+                        if (!allow_push && reply.is_push()) {
+                            if (expect_pubsub_reply && is_pubsub_control_reply(reply)) {
+                                values.emplace_back(std::move(reply));
+                                continue;
+                            }
+                            if (on_push != nullptr && *on_push) {
+                                (*on_push)(RedisValue(std::move(reply)));
+                            }
+                            continue;
                         }
-                        parse_error = true;
-                        return true;
+                        values.emplace_back(std::move(reply));
                     }
                     total_consumed += offset;
                 }
@@ -551,13 +572,10 @@ namespace galay::redis
         , m_scheduler(other.m_scheduler)
         , m_socket_ip_type(other.m_socket_ip_type)
         , m_socket_used(other.m_socket_used)
-        , m_is_connected(other.m_is_connected)
-        , m_is_closed(other.m_is_closed)
+        , m_state(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_relaxed))
         , m_parser(std::move(other.m_parser))
     {
         other.m_socket_used = true;
-        other.m_is_connected = false;
-        other.m_is_closed = true;
     }
 
     template<RingBufferBackendStrategy Strategy>
@@ -566,8 +584,8 @@ namespace galay::redis
         if (this != &other) {
             m_socket_ip_type = other.m_socket_ip_type;
             m_socket_used = other.m_socket_used;
-            m_is_connected = other.m_is_connected;
-            m_is_closed = other.m_is_closed;
+            m_state.store(other.m_state.exchange(ConnectionState::kClosed, std::memory_order_relaxed),
+                          std::memory_order_relaxed);
             m_socket = std::move(other.m_socket);
             m_scheduler = other.m_scheduler;
             m_parser = std::move(other.m_parser);
@@ -577,8 +595,6 @@ namespace galay::redis
             m_push_handler = std::move(other.m_push_handler);
             m_state_tracker = std::move(other.m_state_tracker);
             other.m_socket_used = true;
-            other.m_is_connected = false;
-            other.m_is_closed = true;
         }
         return *this;
     }
@@ -594,7 +610,12 @@ namespace galay::redis
                       m_socket.controller(),
                       detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
                           detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
-                              *this, std::move(command_packet.encoded), command_packet.expected_replies, false)))
+                              *this,
+                              std::move(command_packet.encoded),
+                              command_packet.expected_replies,
+                              false,
+                              nullptr,
+                              command_packet.state_flags)))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
@@ -614,7 +635,12 @@ namespace galay::redis
                       m_socket.controller(),
                       detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
                           detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
-                              *this, std::move(command_packet.encoded), command_packet.expected_replies, false, &out)))
+                              *this,
+                              std::move(command_packet.encoded),
+                              command_packet.expected_replies,
+                              false,
+                              &out,
+                              command_packet.state_flags)))
                       .build();
         return RedisBufferExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
@@ -631,7 +657,12 @@ namespace galay::redis
                       m_socket.controller(),
                       detail::RedisExchangeMachine<Strategy, detail::RedisExchangeResult>(
                           detail::RedisExchangeSharedState<Strategy, detail::RedisExchangeResult>(
-                              *this, packet.encoded(), packet.expected_replies(), false)))
+                              *this,
+                              packet.encoded(),
+                              packet.expected_replies(),
+                              false,
+                              nullptr,
+                              packet.state_flags())))
                       .build();
         return RedisExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
@@ -651,7 +682,12 @@ namespace galay::redis
                       m_socket.controller(),
                       detail::RedisExchangeMachine<Strategy, detail::RedisBufferExchangeResult>(
                           detail::RedisExchangeSharedState<Strategy, detail::RedisBufferExchangeResult>(
-                              *this, packet.encoded(), packet.expected_replies(), false, &out)))
+                              *this,
+                              packet.encoded(),
+                              packet.expected_replies(),
+                              false,
+                              &out,
+                              packet.state_flags())))
                       .build();
         return RedisBufferExchangeOperationFor<Strategy>(
             std::move(sm), m_config.send_timeout, m_config.recv_timeout);
@@ -805,9 +841,9 @@ namespace galay::redis
                                                      RedisConnectOptions options)
     {
         const IPType ip_type = resolved_host.is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        const bool need_recreate = m_is_closed || m_is_connected || m_socket_used ||
+        const bool need_recreate = m_state.load(std::memory_order_relaxed) != ConnectionState::kIdle || m_socket_used ||
                                    m_socket.handle().fd < 0 || m_socket_ip_type != ip_type;
-        m_is_connected = false;
+        set_connected(false);
         if (need_recreate) {
             if (const int old_fd = m_socket.handle().fd; old_fd >= 0) {
                 if (::shutdown(old_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
@@ -818,7 +854,6 @@ namespace galay::redis
             m_socket_ip_type = ip_type;
         }
         m_socket_used = true;
-        m_is_closed = false;
         m_parser.reset();
         m_ring_buffer.clear();
         m_parse_buffer.clear();
@@ -834,12 +869,12 @@ namespace galay::redis
             options.db_index,
             options.version);
         if (m_socket.handle().fd < 0) {
-            m_is_closed = true;
+            set_closed(true);
             state.result = std::unexpected(
                 RedisError(RedisErrorType::kConnection, "Failed to create TCP socket"));
             state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
         } else if (auto opts = detail::configure_client_socket_options(m_socket, m_config.tcp_no_delay); !opts) {
-            m_is_closed = true;
+            set_closed(true);
             state.result = std::unexpected(std::move(opts.error()));
             state.phase = detail::RedisConnectSharedState<Strategy>::Phase::Invalid;
         }
@@ -907,13 +942,12 @@ namespace galay::redis
         }
 
         // Cold DNS miss: reset client protocol state and resolve asynchronously on BlockingExecutor.
-        if (m_is_connected || m_socket_used) {
+        if (is_connected() || m_socket_used) {
             if (const int old_fd = m_socket.handle().fd; old_fd >= 0) {
                 (void)::shutdown(old_fd, SHUT_RDWR); // Best-effort shutdown before reconnect.
             }
         }
-        m_is_connected = false;
-        m_is_closed = false;
+        set_connected(false);
         m_parser.reset();
         m_ring_buffer.clear();
         m_parse_buffer.clear();
@@ -963,9 +997,9 @@ namespace galay::redis
 #ifdef GALAY_SSL_FEATURE_ENABLED
     namespace detail
     {
-        std::string encode_pipeline_buffer(std::span<const RedisCommandView> commands)
+        std::pair<std::string, uint8_t> encode_pipeline_buffer(std::span<const RedisCommandView> commands)
         {
-            protocol::RespEncoder encoder;
+            static thread_local protocol::RespEncoder encoder;
             std::string encoded;
             size_t encoded_bytes = 0;
             for (const auto& cmd_view : commands) {
@@ -973,15 +1007,22 @@ namespace galay::redis
                                      ? cmd_view.encoded.size()
                                      : estimate_resp_command_bytes(cmd_view.command, cmd_view.args);
             }
+            uint8_t batch_flags = kRedisCmdFlagKnown;
+            bool all_commands_named = !commands.empty();
             encoded.reserve(encoded_bytes);
             for (const auto& cmd_view : commands) {
+                if (!cmd_view.command.empty()) {
+                    batch_flags = advance_redis_command_state_flags(batch_flags, cmd_view.command);
+                } else {
+                    all_commands_named = false;
+                }
                 if (!cmd_view.encoded.empty()) {
                     encoded.append(cmd_view.encoded.data(), cmd_view.encoded.size());
                 } else {
                     encoder.append_command_fast(encoded, cmd_view.command, cmd_view.args);
                 }
             }
-            return encoded;
+            return {std::move(encoded), all_commands_named ? batch_flags : uint8_t{0}};
         }
 
         bool prepare_read_window(galay::utils::RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
@@ -1098,7 +1139,7 @@ namespace galay::redis
             ExchangePhaseTimerHook active_phase_timer_hook{};
             protocol::RespParser parser;
             bool active_exchange_in_send = false;
-            bool is_closed = true;
+            std::atomic<bool> is_closed{true};
         };
 
         template<typename ResultT>
@@ -1107,7 +1148,8 @@ namespace galay::redis
             std::string encoded_command_in,
             size_t expected_replies_in,
             bool recv_only_in,
-            std::vector<RedisValue>* external_values_in)
+            std::vector<RedisValue>* external_values_in,
+            uint8_t state_flags_in)
             : encoded_cmd(std::move(encoded_command_in))
             , external_values(external_values_in)
             , impl(impl_in)
@@ -1117,14 +1159,22 @@ namespace galay::redis
             if (recv_only) {
                 encoded_cmd.clear();
             } else if (impl != nullptr && !encoded_cmd.empty() && expected_replies > 0) {
-                const auto info = inspect_encoded_commands(
-                    encoded_cmd, expected_replies, impl->state_tracker);
-                expected_replies = info.expected_replies;
-                expect_pubsub_reply = info.has_pubsub_command;
-                sets_transaction = info.sets_transaction;
-                clears_transaction = info.clears_transaction;
-                sets_watch = info.sets_watch;
-                clears_watch = info.clears_watch;
+                if ((state_flags_in & kRedisCmdFlagKnown) != 0 &&
+                    (state_flags_in & kRedisCmdFlagHasPubSub) == 0) {
+                    sets_transaction = (state_flags_in & kRedisCmdFlagSetsTx) != 0;
+                    clears_transaction = (state_flags_in & kRedisCmdFlagClearsTx) != 0;
+                    sets_watch = (state_flags_in & kRedisCmdFlagSetsWatch) != 0;
+                    clears_watch = (state_flags_in & kRedisCmdFlagClearsWatch) != 0;
+                } else {
+                    const auto info = inspect_encoded_commands(
+                        encoded_cmd, expected_replies, impl->state_tracker);
+                    expected_replies = info.expected_replies;
+                    expect_pubsub_reply = info.has_pubsub_command;
+                    sets_transaction = info.sets_transaction;
+                    clears_transaction = info.clears_transaction;
+                    sets_watch = info.sets_watch;
+                    clears_watch = info.clears_watch;
+                }
             }
             if (external_values != nullptr) {
                 external_values->clear();
@@ -1155,7 +1205,8 @@ namespace galay::redis
             std::string_view encoded_command_in,
             size_t expected_replies_in,
             bool recv_only_in,
-            std::vector<RedisValue>* external_values_in)
+            std::vector<RedisValue>* external_values_in,
+            uint8_t state_flags_in)
             : encoded_view(recv_only_in ? std::string_view{} : encoded_command_in)
             , external_values(external_values_in)
             , impl(impl_in)
@@ -1163,14 +1214,22 @@ namespace galay::redis
             , recv_only(recv_only_in)
         {
             if (!recv_only && impl != nullptr && !encoded_view.empty() && expected_replies > 0) {
-                const auto info = inspect_encoded_commands(
-                    encoded_view, expected_replies, impl->state_tracker);
-                expected_replies = info.expected_replies;
-                expect_pubsub_reply = info.has_pubsub_command;
-                sets_transaction = info.sets_transaction;
-                clears_transaction = info.clears_transaction;
-                sets_watch = info.sets_watch;
-                clears_watch = info.clears_watch;
+                if ((state_flags_in & kRedisCmdFlagKnown) != 0 &&
+                    (state_flags_in & kRedisCmdFlagHasPubSub) == 0) {
+                    sets_transaction = (state_flags_in & kRedisCmdFlagSetsTx) != 0;
+                    clears_transaction = (state_flags_in & kRedisCmdFlagClearsTx) != 0;
+                    sets_watch = (state_flags_in & kRedisCmdFlagSetsWatch) != 0;
+                    clears_watch = (state_flags_in & kRedisCmdFlagClearsWatch) != 0;
+                } else {
+                    const auto info = inspect_encoded_commands(
+                        encoded_view, expected_replies, impl->state_tracker);
+                    expected_replies = info.expected_replies;
+                    expect_pubsub_reply = info.has_pubsub_command;
+                    sets_transaction = info.sets_transaction;
+                    clears_transaction = info.clears_transaction;
+                    sets_watch = info.sets_watch;
+                    clears_watch = info.clears_watch;
+                }
             }
             if (external_values != nullptr) {
                 external_values->clear();
@@ -2547,8 +2606,9 @@ namespace galay::redis
             m_impl.get(),
             [impl = m_impl.get(),
              pkt = std::move(command_packet.encoded),
-             replies = command_packet.expected_replies]() mutable {
-                return detail::RedissExchangeSharedState(impl, std::move(pkt), replies, false);
+             replies = command_packet.expected_replies,
+             flags = command_packet.state_flags]() mutable {
+                return detail::RedissExchangeSharedState(impl, std::move(pkt), replies, false, nullptr, flags);
             },
             false);
     }
@@ -2563,8 +2623,9 @@ namespace galay::redis
             [impl = m_impl.get(),
              pkt = std::move(command_packet.encoded),
              replies = command_packet.expected_replies,
+             flags = command_packet.state_flags,
              out_ptr = &out]() mutable {
-                return detail::RedissBufferExchangeSharedState(impl, std::move(pkt), replies, false, out_ptr);
+                return detail::RedissBufferExchangeSharedState(impl, std::move(pkt), replies, false, out_ptr, flags);
             },
             false);
     }
@@ -2575,8 +2636,9 @@ namespace galay::redis
             m_impl.get(),
             [impl = m_impl.get(),
              encoded = packet.encoded(),
-             replies = packet.expected_replies()]() {
-                return detail::RedissExchangeSharedState(impl, encoded, replies, false);
+             replies = packet.expected_replies(),
+             flags = packet.state_flags()]() {
+                return detail::RedissExchangeSharedState(impl, encoded, replies, false, nullptr, flags);
             },
             false);
     }
@@ -2591,8 +2653,9 @@ namespace galay::redis
             [impl = m_impl.get(),
              encoded = packet.encoded(),
              replies = packet.expected_replies(),
+             flags = packet.state_flags(),
              out_ptr = &out]() {
-                return detail::RedissBufferExchangeSharedState(impl, encoded, replies, false, out_ptr);
+                return detail::RedissBufferExchangeSharedState(impl, encoded, replies, false, out_ptr, flags);
             },
             false);
     }
@@ -2626,8 +2689,9 @@ namespace galay::redis
         return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(), commands]() {
+                auto [encoded, flags] = detail::encode_pipeline_buffer(commands);
                 return detail::RedissExchangeSharedState(
-                    impl, detail::encode_pipeline_buffer(commands), commands.size(), false);
+                    impl, std::move(encoded), commands.size(), false, nullptr, flags);
             },
             false);
     }
@@ -2640,8 +2704,9 @@ namespace galay::redis
         return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
             m_impl.get(),
             [impl = m_impl.get(), commands, out_ptr = &out]() {
+                auto [encoded, flags] = detail::encode_pipeline_buffer(commands);
                 return detail::RedissBufferExchangeSharedState(
-                    impl, detail::encode_pipeline_buffer(commands), commands.size(), false, out_ptr);
+                    impl, std::move(encoded), commands.size(), false, out_ptr, flags);
             },
             false);
     }

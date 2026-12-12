@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <expected>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -446,9 +447,17 @@ namespace galay::redis
         ~RedisSession();
 
     private:
+        template<typename... Args>
+        std::expected<RedisValue, RedisError> execute_command_args(std::string_view cmd, const Args&... args);
+        std::expected<RedisValue, RedisError> execute_command_views(
+            std::string_view cmd,
+            std::span<const std::string_view> args = {});
+        std::expected<RedisValue, RedisError> execute_prepared_send_buffer();
+
         RedisSessionConfig m_config;                            ///< 连接配置
         std::unique_ptr<protocol::Connection> m_connection;     ///< 底层 TCP 连接
         protocol::RespEncoder m_encoder;                        ///< RESP 编码器
+        std::string m_send_buffer;                              ///< 复用的同步命令编码缓冲
     };
 
 }

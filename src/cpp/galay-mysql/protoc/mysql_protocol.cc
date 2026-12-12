@@ -135,8 +135,7 @@ std::expected<uint64_t, ParseError> read_len_enc_int(const char* data, size_t le
         consumed = 1;
         return first;
     } else if (first == 0xFB) {
-        consumed = 1;
-        return static_cast<uint64_t>(0xFB);
+        return std::unexpected(ParseError::kInvalidFormat);
     } else if (first == 0xFC) {
         if (len < 3) return std::unexpected(ParseError::kIncomplete);
         consumed = 3;
@@ -383,7 +382,7 @@ MysqlParser::parse_err(const char* data, size_t len, uint32_t capabilities)
     err.error_code = read_uint16(data + pos);
     pos += 2;
 
-    if (capabilities & CLIENT_PROTOCOL_41) {
+    if ((capabilities & CLIENT_PROTOCOL_41) != 0 && pos < len && data[pos] == '#') {
         if (pos + 6 > len) return std::unexpected(ParseError::kIncomplete);
         pos += 1;
         err.sql_state.assign(data + pos, 5);

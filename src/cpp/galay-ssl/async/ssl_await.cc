@@ -14,7 +14,7 @@ namespace {
 constexpr size_t kCipherBufSize = 16384;
 
 struct CipherReadPool {
-    static constexpr size_t kMaxCached = 16;
+    static constexpr size_t kMaxCached = 128;
     std::unique_ptr<char[]> slots[kMaxCached]{};
     size_t count = 0;
 
@@ -38,6 +38,11 @@ struct CipherReadPool {
 };
 
 thread_local CipherReadPool t_cipher_read_pool;
+#ifndef USE_IOURING
+// epoll/kqueue 后端在可读就绪回调（handle_complete -> on_read）同一单线程栈帧内同步读取并喂给 rbio，
+// 空闲挂起期间内核不持有缓冲区指针，因此每 IO 线程共享单个 16KB 密文接收缓冲即可实现连接空闲 0 字节驻留。
+alignas(64) thread_local char t_ready_cipher_read_scratch[kCipherBufSize];
+#endif
 
 bool flush_pending_post_handshake_control(SslEngine& engine)
 {
@@ -340,6 +345,12 @@ void SslOperationDriver::start_shutdown()
 
 bool SslOperationDriver::prepare_read_buffer()
 {
+#ifndef USE_IOURING
+    m_recv_context.m_buffer = t_ready_cipher_read_scratch;
+    m_recv_context.m_length = kCipherBufSize;
+    m_read_in_flight = false;
+    return true;
+#else
     if (!m_read_scratch) {
         m_read_scratch = t_cipher_read_pool.acquire();
         if (!m_read_scratch) {
@@ -353,6 +364,7 @@ bool SslOperationDriver::prepare_read_buffer()
     m_recv_context.m_length = kCipherBufSize;
     m_read_in_flight = true;
     return true;
+#endif
 }
 
 void SslOperationDriver::mark_send_timed_out() noexcept

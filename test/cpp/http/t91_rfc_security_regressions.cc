@@ -950,6 +950,60 @@ void test_p2_http_router_url_and_response_status_regressions()
                   resp.find("console.log('ok');") != std::string::npos,
               "P2-16: double-slash GET //static//app.js must resolve mounted file");
     }
+
+    // 4. PERF-H09 & PERF-09: HttpRequestsReadState incremental chunked cursor across straddling ring buffer
+    //    + HttpRequestHeader::append_to direct query streaming
+    {
+        galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(512);
+        const std::string pad(480, 'p');
+        check(rb.try_write_batch(pad) == pad.size(), "PERF-H09 pad write failed");
+        rb.consume(pad.size()); // 32 bytes before wraparound!
+
+        const std::string wire =
+            "POST /upload?a=1%202&b=3 HTTP/1.1\r\n"
+            "Host: example.com\r\n"
+            "Transfer-Encoding: chunked\r\n\r\n"
+            "5\r\nhello\r\n"
+            "6\r\n-world\r\n"
+            "0\r\n\r\n";
+
+        HttpReaderSetting setting;
+        std::string got_body;
+        std::string got_path;
+        std::string got_a;
+        galay::http::detail::HttpRequestsReadState state(
+            rb,
+            setting,
+            [&](const HttpRequestView& view) {
+                got_path.assign(view.path());
+                got_a.assign(view.query_param("a"));
+                got_body.assign(view.body());
+            });
+
+        // Feed in small increments straddling the wrap boundary (20B header prefix -> rest of header+chunk1 -> chunk2+end)
+        check(rb.try_write_batch(wire.data(), 20) == 20, "PERF-H09 write1 failed");
+        check(!state.parse_from_ring_buffer(), "PERF-H09 20B must stay incomplete");
+        check(rb.try_write_batch(wire.data() + 20, 72) == 72, "PERF-H09 write2 failed");
+        check(!state.parse_from_ring_buffer(), "PERF-H09 partial chunked body must stay incomplete");
+        check(state.m_cursor.header_parsed, "PERF-H09 cursor must persist parsed header across incomplete reads");
+        const size_t rest = wire.size() - 92;
+        check(rb.try_write_batch(wire.data() + 92, rest) == rest, "PERF-H09 write3 failed");
+        check(state.parse_from_ring_buffer(), "PERF-H09 full chunked request must complete");
+        const auto res = state.take_result();
+        check(res.has_value() && *res == 1 && got_path == "/upload" &&
+                  got_a == "1 2" && got_body == "hello-world",
+              "PERF-H09 incremental cursor body/query mismatch");
+
+        HttpRequestHeader req_hdr;
+        req_hdr.method() = HttpMethod::GET;
+        req_hdr.version() = HttpVersion::HttpVersion_1_1;
+        req_hdr.uri() = "/search";
+        req_hdr.args()["q"] = "c++ 23";
+        (void)req_hdr.header_pairs().add_header_pair("Host", "example.com");
+        const std::string serialized = req_hdr.to_string();
+        check(serialized.find("GET /search?q=c%2B%2B%2023 HTTP/1.1\r\n") == 0,
+              "PERF-09 HttpRequestHeader::append_to query encoding mismatch");
+    }
 }
 
 } // namespace

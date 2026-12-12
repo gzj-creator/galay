@@ -2255,13 +2255,7 @@ private:
     }
 
     const H2StaticRoute* find_static_route(std::string_view path) const {
-        const auto& routes = conn().runtime_config().static_routes;
-        for (const auto& route : routes) {
-            if (route.path == path) {
-                return &route;
-            }
-        }
-        return nullptr;
+        return conn().runtime_config().find_static_route(path);
     }
 
     const H2StaticRoute* find_static_route(const Http2Request& request) const {

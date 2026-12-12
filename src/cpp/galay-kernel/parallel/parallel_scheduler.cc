@@ -115,7 +115,8 @@ void ParallelScheduler::worker_loop()
         }
 
         const uint32_t observed_seq = m_wake_seq.load(std::memory_order_acquire);
-        m_sleeping.store(true, std::memory_order_seq_cst);
+        m_sleeping.store(true, std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (!m_running.load(std::memory_order_acquire) || !m_resumeQueue.empty()) {
             m_sleeping.store(false, std::memory_order_relaxed);
             continue;
@@ -132,9 +133,9 @@ void ParallelScheduler::worker_loop()
             continue;
         }
 
-        // seq_cst 保证等待时的读取在全序上晚于上方的 m_sleeping.store(true, seq_cst)，
-        // 与 notify_worker() 的 fetch_add(seq_cst) + m_sleeping.load(seq_cst) 构成完整 Dekker 握手。
-        m_wake_seq.wait(observed_seq, std::memory_order_seq_cst);
+        // 双边 seq_cst fence 保证 m_sleeping=true 对生产者可见或新入队任务对上方复查可见；
+        // 活跃态 m_sleeping==false 时生产者零 RMW 跳过 m_wake_seq.fetch_add。
+        m_wake_seq.wait(observed_seq, std::memory_order_acquire);
         m_sleeping.store(false, std::memory_order_relaxed);
     }
 

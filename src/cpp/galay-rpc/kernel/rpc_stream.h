@@ -736,22 +736,55 @@ public:
      * @param type 消息类型
      */
     StreamFrameWriteState(uint32_t stream_id, RpcMessageType type)
+        : m_kind(Kind::kControl)
     {
         RpcHeader header;
         header.m_type = static_cast<uint8_t>(type);
         header.m_request_id = stream_id;
         header.m_body_length = 0;
         header.serialize(m_header.data());
-
-        push_iovec(m_header.data(), RPC_HEADER_SIZE);
     }
 
 private:
     StreamFrameWriteState(const StreamFrameWriteState&) = delete;
     StreamFrameWriteState& operator=(const StreamFrameWriteState&) = delete;
 public:
-    StreamFrameWriteState(StreamFrameWriteState&&) = delete;
-    StreamFrameWriteState& operator=(StreamFrameWriteState&&) = delete;
+    StreamFrameWriteState(StreamFrameWriteState&& other) noexcept
+        : RpcWriteStateBase<RpcAwaitableResult>(std::move(other))
+        , m_header(other.m_header)
+        , m_owned_payload(std::move(other.m_owned_payload))
+        , m_owned_string(std::move(other.m_owned_string))
+        , m_borrowed_view(other.m_borrowed_view)
+        , m_service(std::move(other.m_service))
+        , m_method(std::move(other.m_method))
+        , m_service_len(other.m_service_len)
+        , m_method_len(other.m_method_len)
+        , m_kind(other.m_kind)
+        , m_iovecs_bound(false)
+    {
+        this->clear_iovecs();
+        other.m_iovecs_bound = false;
+    }
+
+    StreamFrameWriteState& operator=(StreamFrameWriteState&& other) noexcept
+    {
+        if (this != &other) {
+            RpcWriteStateBase<RpcAwaitableResult>::operator=(std::move(other));
+            m_header = other.m_header;
+            m_owned_payload = std::move(other.m_owned_payload);
+            m_owned_string = std::move(other.m_owned_string);
+            m_borrowed_view = other.m_borrowed_view;
+            m_service = std::move(other.m_service);
+            m_method = std::move(other.m_method);
+            m_service_len = other.m_service_len;
+            m_method_len = other.m_method_len;
+            m_kind = other.m_kind;
+            this->clear_iovecs();
+            m_iovecs_bound = false;
+            other.m_iovecs_bound = false;
+        }
+        return *this;
+    }
 
     /**
      * @brief 构造数据帧写入状态（拷贝模式）
@@ -760,11 +793,17 @@ public:
      * @param len 数据长度
      */
     StreamFrameWriteState(uint32_t stream_id, const char* data, size_t len)
+        : m_kind(Kind::kOwnedVector)
     {
+        if (len > RPC_MAX_BODY_SIZE) {
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
+                                   "RPC stream data body too large"));
+            return;
+        }
         if (len > 0) {
             m_owned_payload.assign(data, data + len);
         }
-        build_data_frame(stream_id, payload_view());
+        init_data_header(stream_id, len);
     }
 
     /**
@@ -772,8 +811,14 @@ public:
      */
     StreamFrameWriteState(uint32_t stream_id, std::vector<char>&& owned_data)
         : m_owned_payload(std::move(owned_data))
+        , m_kind(Kind::kOwnedVector)
     {
-        build_data_frame(stream_id, payload_view());
+        if (m_owned_payload.size() > RPC_MAX_BODY_SIZE) {
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
+                                   "RPC stream data body too large"));
+            return;
+        }
+        init_data_header(stream_id, m_owned_payload.size());
     }
 
     /**
@@ -781,11 +826,14 @@ public:
      */
     StreamFrameWriteState(uint32_t stream_id, std::string&& owned_str)
         : m_owned_string(std::move(owned_str))
+        , m_kind(Kind::kOwnedString)
     {
-        const RpcPayloadView view = m_owned_string.empty()
-            ? RpcPayloadView{}
-            : RpcPayloadView{m_owned_string.data(), m_owned_string.size(), nullptr, 0};
-        build_data_frame(stream_id, view);
+        if (m_owned_string.size() > RPC_MAX_BODY_SIZE) {
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
+                                   "RPC stream data body too large"));
+            return;
+        }
+        init_data_header(stream_id, m_owned_string.size());
     }
 
     /**
@@ -794,8 +842,15 @@ public:
      * @param payload_view payload视图
      */
     StreamFrameWriteState(uint32_t stream_id, const RpcPayloadView& payload_view)
+        : m_borrowed_view(payload_view)
+        , m_kind(Kind::kBorrowedView)
     {
-        build_data_frame(stream_id, payload_view);
+        if (payload_view.size() > RPC_MAX_BODY_SIZE) {
+            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
+                                   "RPC stream data body too large"));
+            return;
+        }
+        init_data_header(stream_id, payload_view.size());
     }
 
     /**
@@ -809,6 +864,7 @@ public:
                           std::string_view method)
         : m_service(service)
         , m_method(method)
+        , m_kind(Kind::kInit)
     {
         if (m_service.size() > std::numeric_limits<uint16_t>::max()) {
             set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
@@ -835,60 +891,81 @@ public:
 
         m_service_len = rpc_htons(static_cast<uint16_t>(m_service.size()));
         m_method_len = rpc_htons(static_cast<uint16_t>(m_method.size()));
-        push_iovec(m_header.data(), RPC_HEADER_SIZE);
-        push_iovec(&m_service_len, sizeof(m_service_len));
-        if (!m_service.empty()) {
-            push_iovec(const_cast<char*>(m_service.data()), m_service.size());
+    }
+
+    bool prepare_write_iovecs()
+    {
+        if (has_write_error()) {
+            return false;
         }
-        push_iovec(&m_method_len, sizeof(m_method_len));
-        if (!m_method.empty()) {
-            push_iovec(const_cast<char*>(m_method.data()), m_method.size());
+        if (!m_iovecs_bound) {
+            m_iovecs_bound = true;
+            clear_iovecs();
+            push_iovec(m_header.data(), RPC_HEADER_SIZE);
+            switch (m_kind) {
+            case Kind::kControl:
+                break;
+            case Kind::kOwnedVector:
+                if (!m_owned_payload.empty()) {
+                    push_iovec(m_owned_payload.data(), m_owned_payload.size());
+                }
+                break;
+            case Kind::kOwnedString:
+                if (!m_owned_string.empty()) {
+                    push_iovec(m_owned_string.data(), m_owned_string.size());
+                }
+                break;
+            case Kind::kBorrowedView:
+                if (m_borrowed_view.segment1_len > 0) {
+                    push_iovec(const_cast<char*>(m_borrowed_view.segment1), m_borrowed_view.segment1_len);
+                }
+                if (m_borrowed_view.segment2_len > 0) {
+                    push_iovec(const_cast<char*>(m_borrowed_view.segment2), m_borrowed_view.segment2_len);
+                }
+                break;
+            case Kind::kInit:
+                push_iovec(&m_service_len, sizeof(m_service_len));
+                if (!m_service.empty()) {
+                    push_iovec(m_service.data(), m_service.size());
+                }
+                push_iovec(&m_method_len, sizeof(m_method_len));
+                if (!m_method.empty()) {
+                    push_iovec(m_method.data(), m_method.size());
+                }
+                break;
+            }
         }
+        return true;
     }
 
 private:
-    RpcPayloadView payload_view() const
-    {
-        if (m_owned_payload.empty()) {
-            return RpcPayloadView{};
-        }
-        return RpcPayloadView{
-            m_owned_payload.data(),
-            m_owned_payload.size(),
-            nullptr,
-            0
-        };
-    }
+    enum class Kind : uint8_t {
+        kControl,
+        kOwnedVector,
+        kOwnedString,
+        kBorrowedView,
+        kInit,
+    };
 
-    void build_data_frame(uint32_t stream_id, const RpcPayloadView& payload_view)
+    void init_data_header(uint32_t stream_id, size_t body_len) noexcept
     {
-        if (payload_view.size() > RPC_MAX_BODY_SIZE) {
-            set_write_error(RpcError(RpcErrorCode::kInvalidRequest,
-                                   "RPC stream data body too large"));
-            return;
-        }
-
         RpcHeader header;
         header.m_type = static_cast<uint8_t>(RpcMessageType::STREAM_DATA);
         header.m_request_id = stream_id;
-        header.m_body_length = static_cast<uint32_t>(payload_view.size());
+        header.m_body_length = static_cast<uint32_t>(body_len);
         header.serialize(m_header.data());
-        push_iovec(m_header.data(), RPC_HEADER_SIZE);
-        if (payload_view.segment1_len > 0) {
-            push_iovec(const_cast<char*>(payload_view.segment1), payload_view.segment1_len);
-        }
-        if (payload_view.segment2_len > 0) {
-            push_iovec(const_cast<char*>(payload_view.segment2), payload_view.segment2_len);
-        }
     }
 
     std::array<char, RPC_HEADER_SIZE> m_header{};    ///< 序列化后的头部缓冲区
     std::vector<char> m_owned_payload;                ///< 持有的payload数据
     std::string m_owned_string;                       ///< 持有的string payload数据
+    RpcPayloadView m_borrowed_view{};                 ///< 借用的payload视图
     std::string m_service;                            ///< 服务名（用于STREAM_INIT）
     std::string m_method;                             ///< 方法名（用于STREAM_INIT）
     uint16_t m_service_len = 0;                       ///< 网络字节序的服务名长度
     uint16_t m_method_len = 0;                        ///< 网络字节序的方法名长度
+    Kind m_kind = Kind::kControl;
+    bool m_iovecs_bound = false;
 };
 
 template<typename Visitor>
@@ -965,7 +1042,7 @@ public:
             [this, &saw_invalid_control_body, &invalid_control_body_len](const char* data, size_t len)
                 -> galay::utils::RingScanStep<RpcError> {
                 if (len < RPC_HEADER_SIZE) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    return galay::utils::RingScanStep<RpcError>::need_more(RPC_HEADER_SIZE);
                 }
                 RpcHeader hdr;
                 if (!hdr.deserialize(data)) {
@@ -991,7 +1068,7 @@ public:
                 }
                 const size_t msg_len = RPC_HEADER_SIZE + body_len;
                 if (len < msg_len) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    return galay::utils::RingScanStep<RpcError>::need_more(msg_len);
                 }
 
                 StreamMessageView view{
@@ -1097,8 +1174,8 @@ private:
     StreamBatchWriteState(const StreamBatchWriteState&) = delete;
     StreamBatchWriteState& operator=(const StreamBatchWriteState&) = delete;
 public:
-    StreamBatchWriteState(StreamBatchWriteState&&) = delete;
-    StreamBatchWriteState& operator=(StreamBatchWriteState&&) = delete;
+    StreamBatchWriteState(StreamBatchWriteState&&) noexcept = default;
+    StreamBatchWriteState& operator=(StreamBatchWriteState&&) noexcept = default;
 
 private:
     void build_from_string_views(uint32_t stream_id, std::span<const std::string_view> payloads) {
@@ -1225,12 +1302,12 @@ public:
     friend class ForwardingAwaitable<SendStreamDataAwaitable<SocketType>>;
     using Result = detail::RpcAwaitableResult;
 
-    SendStreamDataAwaitable(SocketType& socket, std::shared_ptr<detail::StreamFrameWriteState> state)
-        : m_state(std::move(state))
-        , m_inner(
+    template<typename... Args>
+    explicit SendStreamDataAwaitable(SocketType& socket, Args&&... args)
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcWritevMachine<detail::StreamFrameWriteState>(m_state))
+                detail::RpcWritevMachine<detail::StreamFrameWriteState>(std::forward<Args>(args)...))
                 .build())
     {}
 
@@ -1243,9 +1320,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcWritevMachine<detail::StreamFrameWriteState>>;
 
-    std::shared_ptr<detail::StreamFrameWriteState> m_state;
-
-private:
     InnerAwaitable m_inner;
 };
 
@@ -1395,9 +1469,7 @@ public:
      * @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
     SendStreamDataAwaitable<SocketType> send_data(const char* data, size_t len) {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, data, len));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, data, len);
     }
 
     SendStreamDataAwaitable<SocketType> send_data(const std::string& data) {
@@ -1405,15 +1477,11 @@ public:
     }
 
     SendStreamDataAwaitable<SocketType> send_data(std::string&& data) {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, std::move(data)));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, std::move(data));
     }
 
     SendStreamDataAwaitable<SocketType> send_data(std::vector<char>&& data) {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, std::move(data)));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, std::move(data));
     }
 
     /**
@@ -1433,9 +1501,7 @@ public:
      * @note 调用方需保证 payload 所指向内存在本次 `co_await` 完成前保持有效。
      */
     SendStreamDataAwaitable<SocketType> send_data(const RpcPayloadView& payload_view) {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, payload_view));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, payload_view);
     }
 
     /**
@@ -1443,15 +1509,11 @@ public:
      * @note 调用方需保证 payloads 及各段底层存储在 co_await 完成前保持有效
      */
     SendStreamBatchAwaitable<SocketType> send_data(std::span<const std::string_view> payloads) {
-        return SendStreamBatchAwaitable<SocketType>(
-            std::make_shared<detail::StreamBatchWriteState>(m_stream_id, payloads),
-            *m_socket);
+        return SendStreamBatchAwaitable<SocketType>(*m_socket, m_stream_id, payloads);
     }
 
     SendStreamBatchAwaitable<SocketType> send_data(std::span<const RpcPayloadView> payloads) {
-        return SendStreamBatchAwaitable<SocketType>(
-            std::make_shared<detail::StreamBatchWriteState>(m_stream_id, payloads),
-            *m_socket);
+        return SendStreamBatchAwaitable<SocketType>(*m_socket, m_stream_id, payloads);
     }
 
     /**
@@ -1461,9 +1523,7 @@ public:
      * @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
     SendStreamDataAwaitable<SocketType> send_init(const std::string& service, const std::string& method) {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, service, method));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, service, method);
     }
 
     /**
@@ -1471,9 +1531,7 @@ public:
      * @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
     SendStreamDataAwaitable<SocketType> send_init_ack() {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, RpcMessageType::STREAM_INIT_ACK));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, RpcMessageType::STREAM_INIT_ACK);
     }
 
     /**
@@ -1481,9 +1539,7 @@ public:
      * @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
     SendStreamDataAwaitable<SocketType> send_end() {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, RpcMessageType::STREAM_END));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, RpcMessageType::STREAM_END);
     }
 
     /**
@@ -1491,9 +1547,7 @@ public:
      * @return SendStreamDataAwaitable<SocketType> 等待体，通过 co_await 执行并取得操作结果
      */
     SendStreamDataAwaitable<SocketType> send_cancel() {
-        return SendStreamDataAwaitable<SocketType>(
-            *m_socket,
-            std::make_shared<detail::StreamFrameWriteState>(m_stream_id, RpcMessageType::STREAM_CANCEL));
+        return SendStreamDataAwaitable<SocketType>(*m_socket, m_stream_id, RpcMessageType::STREAM_CANCEL);
     }
 
 private:

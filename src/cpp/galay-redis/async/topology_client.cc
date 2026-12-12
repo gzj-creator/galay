@@ -28,7 +28,7 @@ namespace galay::redis
 
         const RedisBorrowedCommand& readonly_borrowed_command()
         {
-            static const RedisBorrowedCommand kBorrowed(readonly_wire_command(), 1);
+            static const RedisBorrowedCommand kBorrowed(readonly_wire_command(), 1, kRedisCmdFlagKnown);
             return kBorrowed;
         }
 
@@ -177,29 +177,57 @@ namespace galay::redis
 
         bool is_readonly_redis_command(std::string_view cmd) noexcept
         {
-            static constexpr std::array<std::string_view, 56> kReadonlyCommands = {
-                "GET", "MGET", "STRLEN", "GETRANGE", "SUBSTR", "GETBIT", "BITCOUNT", "BITPOS",
-                "EXISTS", "TYPE", "TTL", "PTTL", "EXPIRETIME", "PEXPIRETIME", "DUMP",
-                "HGET", "HMGET", "HGETALL", "HEXISTS", "HLEN", "HKEYS", "HVALS", "HSTRLEN", "HRANDFIELD", "HSCAN",
-                "LLEN", "LINDEX", "LRANGE", "LPOS",
-                "SCARD", "SISMEMBER", "SMISMEMBER", "SMEMBERS", "SRANDMEMBER", "SDIFF", "SINTER", "SUNION", "SSCAN",
-                "ZCARD", "ZCOUNT", "ZLEXCOUNT", "ZSCORE", "ZMSCORE", "ZRANK", "ZREVRANK",
-                "ZRANGE", "ZREVRANGE", "ZRANGEBYSCORE", "ZREVRANGEBYSCORE", "ZRANGEBYLEX", "ZREVRANGEBYLEX",
-                "ZRANDMEMBER", "ZSCAN",
-                "PFCOUNT", "XLEN", "XRANGE",
-            };
-            for (const auto candidate : kReadonlyCommands) {
-                if (ascii_iequals(cmd, candidate)) {
-                    return true;
-                }
+            switch (cmd.size()) {
+            case 3:
+                return ascii_iequals(cmd, "GET") || ascii_iequals(cmd, "TTL");
+            case 4:
+                return ascii_iequals(cmd, "MGET") || ascii_iequals(cmd, "TYPE") ||
+                       ascii_iequals(cmd, "PTTL") || ascii_iequals(cmd, "DUMP") ||
+                       ascii_iequals(cmd, "HGET") || ascii_iequals(cmd, "HLEN") ||
+                       ascii_iequals(cmd, "LLEN") || ascii_iequals(cmd, "LPOS") ||
+                       ascii_iequals(cmd, "XLEN") || ascii_iequals(cmd, "SCAN");
+            case 5:
+                return ascii_iequals(cmd, "HMGET") || ascii_iequals(cmd, "HKEYS") ||
+                       ascii_iequals(cmd, "HVALS") || ascii_iequals(cmd, "HSCAN") ||
+                       ascii_iequals(cmd, "SCARD") || ascii_iequals(cmd, "SDIFF") ||
+                       ascii_iequals(cmd, "SSCAN") || ascii_iequals(cmd, "ZCARD") ||
+                       ascii_iequals(cmd, "ZRANK") || ascii_iequals(cmd, "ZSCAN") ||
+                       ascii_iequals(cmd, "XINFO");
+            case 6:
+                return ascii_iequals(cmd, "STRLEN") || ascii_iequals(cmd, "SUBSTR") ||
+                       ascii_iequals(cmd, "GETBIT") || ascii_iequals(cmd, "BITPOS") ||
+                       ascii_iequals(cmd, "EXISTS") || ascii_iequals(cmd, "LINDEX") ||
+                       ascii_iequals(cmd, "LRANGE") || ascii_iequals(cmd, "SINTER") ||
+                       ascii_iequals(cmd, "SUNION") || ascii_iequals(cmd, "ZCOUNT") ||
+                       ascii_iequals(cmd, "ZSCORE") || ascii_iequals(cmd, "ZRANGE") ||
+                       ascii_iequals(cmd, "XRANGE") || ascii_iequals(cmd, "GEOPOS");
+            case 7:
+                return ascii_iequals(cmd, "HGETALL") || ascii_iequals(cmd, "HEXISTS") ||
+                       ascii_iequals(cmd, "HSTRLEN") || ascii_iequals(cmd, "ZMSCORE") ||
+                       ascii_iequals(cmd, "PFCOUNT") || ascii_iequals(cmd, "GEODIST") ||
+                       ascii_iequals(cmd, "GEOHASH");
+            case 8:
+                return ascii_iequals(cmd, "GETRANGE") || ascii_iequals(cmd, "BITCOUNT") ||
+                       ascii_iequals(cmd, "SMEMBERS") || ascii_iequals(cmd, "ZREVRANK");
+            case 9:
+                return ascii_iequals(cmd, "SISMEMBER") || ascii_iequals(cmd, "ZLEXCOUNT") ||
+                       ascii_iequals(cmd, "ZREVRANGE") || ascii_iequals(cmd, "XREVRANGE") ||
+                       ascii_iequals(cmd, "GEOSEARCH");
+            case 10:
+                return ascii_iequals(cmd, "EXPIRETIME") || ascii_iequals(cmd, "HRANDFIELD") ||
+                       ascii_iequals(cmd, "SMISMEMBER");
+            case 11:
+                return ascii_iequals(cmd, "PEXPIRETIME") || ascii_iequals(cmd, "SRANDMEMBER") ||
+                       ascii_iequals(cmd, "ZRANGEBYLEX") || ascii_iequals(cmd, "ZRANDMEMBER");
+            case 13:
+                return ascii_iequals(cmd, "ZRANGEBYSCORE");
+            case 14:
+                return ascii_iequals(cmd, "ZREVRANGEBYLEX");
+            case 16:
+                return ascii_iequals(cmd, "ZREVRANGEBYSCORE");
+            default:
+                return false;
             }
-            return ascii_iequals(cmd, "XREVRANGE") ||
-                   ascii_iequals(cmd, "XINFO") ||
-                   ascii_iequals(cmd, "GEOPOS") ||
-                   ascii_iequals(cmd, "GEODIST") ||
-                   ascii_iequals(cmd, "GEOHASH") ||
-                   ascii_iequals(cmd, "GEOSEARCH") ||
-                   ascii_iequals(cmd, "SCAN");
         }
 
         template <typename ValueLike>
@@ -297,6 +325,14 @@ namespace galay::redis
         RedisEncodedCommand encode_command(std::string_view cmd,
                                            const std::vector<std::string>& args,
                                            size_t expected_replies = 1)
+        {
+            RedisCommandBuilder builder;
+            return builder.command(cmd, args, expected_replies);
+        }
+
+        RedisEncodedCommand encode_command_views(std::string_view cmd,
+                                                 std::span<const std::string_view> args,
+                                                 size_t expected_replies = 1)
         {
             RedisCommandBuilder builder;
             return builder.command(cmd, args, expected_replies);
@@ -473,8 +509,7 @@ namespace galay::redis
                 for (size_t i = 0; i < total; ++i) {
                     const size_t idx = (base + i) % total;
                     const auto& handle = replicas[idx];
-                    if (handle && handle->client &&
-                        (handle->connected.load(std::memory_order_acquire) || handle->client->is_connected())) {
+                    if (handle && handle->client && handle->client->is_connected()) {
                         return handle->client.get();
                     }
                 }
@@ -624,21 +659,9 @@ namespace galay::redis
             const RedisNodeAddress& master,
             MakeClientFn&& make_client)
         {
-            std::shared_ptr<ClientT> reusable_client;
-            if (const auto snap = state.load_snapshot();
-                snap && snap->master_node && snap->master_node->client &&
-                !snap->master_node->connected.load(std::memory_order_acquire) &&
-                !snap->master_node->client->is_connected()) {
-                reusable_client = snap->master_node->client;
-            }
-            if (!reusable_client) {
-                reusable_client = make_client();
-            }
-
             auto handle = std::make_shared<detail::MasterSlaveNodeHandle<ClientT>>();
             handle->address = master;
-            handle->client = std::move(reusable_client);
-            handle->connected.store(false, std::memory_order_relaxed);
+            handle->client = make_client();
             ClientT* raw_client = handle->client.get();
 
             detail::TopologyWriterLock::Guard guard(state.writer_lock);
@@ -662,7 +685,6 @@ namespace galay::redis
             auto handle = std::make_shared<detail::MasterSlaveNodeHandle<ClientT>>();
             handle->address = address;
             handle->client = make_client();
-            handle->connected.store(false, std::memory_order_relaxed);
             ClientT* raw_client = handle->client.get();
 
             detail::TopologyWriterLock::Guard guard(state.writer_lock);
@@ -735,7 +757,6 @@ namespace galay::redis
             node->address.slot_end = 0;
             node->client = std::move(candidate_client);
             node->node_index = next->routes.size();
-            node->connected.store(false, std::memory_order_relaxed);
             next->routes.push_back(detail::ClusterNodeRoute<ClientT>{
                 .node = node,
                 .slot_start = 16383,
@@ -770,7 +791,6 @@ namespace galay::redis
             auto cluster_node = std::make_shared<detail::ClusterTopologyNode<ClientT>>();
             cluster_node->address = address;
             cluster_node->client = make_client();
-            cluster_node->connected.store(false, std::memory_order_relaxed);
             ClientT* raw_client = cluster_node->client.get();
 
             detail::TopologyWriterLock::Guard guard(state.writer_lock);
@@ -1030,23 +1050,16 @@ namespace galay::redis
                 }
                 AsyncMutexUnlockGuard sentinel_guard(&sentinel->io_mutex);
 
-                if (sentinel_client->is_connected()) {
-                    sentinel->connected.store(true, std::memory_order_release);
-                } else {
-                    sentinel->connected.store(false, std::memory_order_release);
+                if (!sentinel_client->is_connected()) {
                     auto connect_result = co_await connect_to_address(sentinel_client.get(), sentinel->address);
                     if (!connect_result) {
                         last_error = connect_result.error();
                         continue;
                     }
-                    sentinel->connected.store(true, std::memory_order_release);
                 }
 
                 auto master_reply = co_await sentinel_client->command(master_query_borrowed);
                 if (!master_reply) {
-                    if (!sentinel_client->is_connected() || is_retryable_topology_error(master_reply.error())) {
-                        sentinel->connected.store(false, std::memory_order_release);
-                    }
                     last_error = master_reply.error();
                     continue;
                 }
@@ -1080,7 +1093,6 @@ namespace galay::redis
                 candidate_master = std::make_shared<detail::MasterSlaveNodeHandle<ClientT>>();
                 candidate_master->address = latest_master;
                 candidate_master->client = make_client();
-                candidate_master->connected.store(false, std::memory_order_relaxed);
             }
 
             std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>> old_master;
@@ -1108,8 +1120,11 @@ namespace galay::redis
 
             if (old_master && old_master->client) {
                 auto old_lock = co_await old_master->io_mutex.lock();
-                AsyncMutexUnlockGuard old_guard(old_lock ? &old_master->io_mutex : nullptr);
-                old_master->connected.store(false, std::memory_order_release);
+                if (!old_lock) {
+                    co_return std::unexpected(RedisError(
+                        RedisErrorType::kInternal, std::string(old_lock.error().message())));
+                }
+                AsyncMutexUnlockGuard old_guard(&old_master->io_mutex);
                 auto closed = co_await old_master->client->close();
                 if (!closed) {
                     REDIS_LOG_DEBUG("[sentinel]", "Closing stale master failed: {}", closed.error().message());
@@ -1137,23 +1152,83 @@ namespace galay::redis
             if (replicas_values.has_value()) {
                 std::vector<RedisNodeAddress> parsed_replicas;
                 if (parse_sentinel_replicas_reply(*replicas_values, latest_master, &parsed_replicas)) {
+                    std::vector<std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>>> prev_replicas;
+                    if (const auto snap = state.load_snapshot(); snap) {
+                        prev_replicas = snap->replicas;
+                    }
+                    std::vector<bool> prev_reused(prev_replicas.size(), false);
                     std::vector<std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>>> next_replicas;
                     next_replicas.reserve(parsed_replicas.size());
-                    for (const auto& addr : parsed_replicas) {
+                    for (auto addr : parsed_replicas) {
+                        addr.host = strip_ipv6_brackets(addr.host);
+                        std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>> reused;
+                        for (size_t idx = 0; idx < prev_replicas.size(); ++idx) {
+                            if (!prev_reused[idx] && prev_replicas[idx] &&
+                                strip_ipv6_brackets(prev_replicas[idx]->address.host) == addr.host &&
+                                prev_replicas[idx]->address.port == addr.port) {
+                                prev_reused[idx] = true;
+                                reused = prev_replicas[idx];
+                                break;
+                            }
+                        }
+                        if (reused) {
+                            next_replicas.push_back(std::move(reused));
+                            continue;
+                        }
                         auto handle = std::make_shared<detail::MasterSlaveNodeHandle<ClientT>>();
                         handle->address = addr;
                         handle->client = make_client();
                         auto connect_res = co_await connect_to_address(handle->client.get(), addr);
-                        handle->connected.store(connect_res.has_value(), std::memory_order_release);
+                        if (!connect_res) {
+                            REDIS_LOG_DEBUG("[sentinel]", "Replica connect failed: {}", connect_res.error().message());
+                        }
                         next_replicas.push_back(std::move(handle));
                     }
-                    detail::TopologyWriterLock::Guard guard(state.writer_lock);
-                    const auto cur = state.load_snapshot();
-                    auto* next = cur
-                        ? new detail::MasterSlaveTopologySnapshot<ClientT>(*cur)
-                        : new detail::MasterSlaveTopologySnapshot<ClientT>();
-                    next->replicas = std::move(next_replicas);
-                    state.snapshot.publish(next);
+
+                    std::vector<std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>>> retired_replicas;
+                    {
+                        detail::TopologyWriterLock::Guard guard(state.writer_lock);
+                        const auto cur = state.load_snapshot();
+                        if (cur) {
+                            for (const auto& old_rep : cur->replicas) {
+                                if (!old_rep) {
+                                    continue;
+                                }
+                                bool still_present = false;
+                                for (const auto& next_rep : next_replicas) {
+                                    if (next_rep.get() == old_rep.get()) {
+                                        still_present = true;
+                                        break;
+                                    }
+                                }
+                                if (!still_present) {
+                                    retired_replicas.push_back(old_rep);
+                                }
+                            }
+                        }
+                        auto* next = cur
+                            ? new detail::MasterSlaveTopologySnapshot<ClientT>(*cur)
+                            : new detail::MasterSlaveTopologySnapshot<ClientT>();
+                        next->replicas = std::move(next_replicas);
+                        state.snapshot.publish(next);
+                    }
+
+                    for (const auto& retired : retired_replicas) {
+                        if (retired && retired->client) {
+                            auto rep_lock = co_await retired->io_mutex.lock();
+                            if (!rep_lock) {
+                                co_return std::unexpected(RedisError(
+                                    RedisErrorType::kInternal, std::string(rep_lock.error().message())));
+                            }
+                            AsyncMutexUnlockGuard rep_guard(&retired->io_mutex);
+                            retired->readonly_enabled = false;
+                            auto closed = co_await retired->client->close();
+                            if (!closed) {
+                                REDIS_LOG_DEBUG("[sentinel]", "Closing retired replica failed: {}",
+                                                closed.error().message());
+                            }
+                        }
+                    }
                 }
             }
 
@@ -1178,23 +1253,18 @@ namespace galay::redis
             }
             AsyncMutexUnlockGuard io_guard(&node->io_mutex);
 
-            if (client->is_connected()) {
-                node->connected.store(true, std::memory_order_release);
-            } else {
-                node->connected.store(false, std::memory_order_release);
-                node->readonly_enabled.store(false, std::memory_order_release);
+            if (!client->is_connected()) {
+                node->readonly_enabled = false;
                 auto connect_result = co_await connect_to_address(client.get(), node->address);
                 if (!connect_result) {
                     co_return std::unexpected(connect_result.error());
                 }
-                node->connected.store(true, std::memory_order_release);
             }
 
             auto exec_result = co_await client->command(borrowed_cmd);
             if (!exec_result) {
                 if (!client->is_connected() || is_retryable_topology_error(exec_result.error())) {
-                    node->connected.store(false, std::memory_order_release);
-                    node->readonly_enabled.store(false, std::memory_order_release);
+                    node->readonly_enabled = false;
                 }
                 co_return std::unexpected(exec_result.error());
             }
@@ -1205,18 +1275,17 @@ namespace galay::redis
 
             auto values = std::move(exec_result.value().value());
             if (is_replica_read &&
-                !node->readonly_enabled.load(std::memory_order_acquire) &&
+                !node->readonly_enabled &&
                 is_moved_error_reply(values.front())) {
                 const auto& ro_borrowed = readonly_borrowed_command();
                 auto ro_res = co_await client->command(ro_borrowed);
                 if (ro_res && ro_res.value().has_value() && !ro_res.value()->empty() &&
                     !ro_res.value()->front().is_error()) {
-                    node->readonly_enabled.store(true, std::memory_order_release);
+                    node->readonly_enabled = true;
                     auto retry_res = co_await client->command(borrowed_cmd);
                     if (!retry_res) {
                         if (!client->is_connected() || is_retryable_topology_error(retry_res.error())) {
-                            node->connected.store(false, std::memory_order_release);
-                            node->readonly_enabled.store(false, std::memory_order_release);
+                            node->readonly_enabled = false;
                         }
                         co_return std::unexpected(retry_res.error());
                     }
@@ -1235,66 +1304,64 @@ namespace galay::redis
         Task<RedisCommandResult> run_master_slave_command(
             detail::MasterSlaveTopologyState<ClientT>& state,
             bool prefer_read,
-            std::string cmd,
-            std::vector<std::string> args,
+            RedisEncodedCommand encoded_cmd,
             size_t max_attempts,
             RedisReadPolicy read_policy,
             EnsureMasterNodeFn ensure_master_node,
             RefreshSentinelFn refresh_sentinel_fn)
         {
+            using NodeHandleT = detail::MasterSlaveNodeHandle<ClientT>;
+            static constexpr size_t kInlineReplicas = 8;
+
             RedisCommandResult final_result = std::unexpected(
                 RedisError(RedisErrorType::kConnection, "Command execution not started"));
 
             max_attempts = std::max<size_t>(1, max_attempts);
-            const RedisEncodedCommand encoded_cmd = encode_command(cmd, args);
-            const RedisBorrowedCommand borrowed_cmd(encoded_cmd.encoded, encoded_cmd.expected_replies);
+            const RedisBorrowedCommand borrowed_cmd(encoded_cmd);
 
             for (size_t attempt = 0; attempt < max_attempts; ++attempt) {
-                std::vector<std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>>> replicas_copy;
-                std::shared_ptr<detail::MasterSlaveNodeHandle<ClientT>> snap_master_node;
+                std::array<std::shared_ptr<NodeHandleT>, kInlineReplicas> inline_replicas{};
+                std::vector<std::shared_ptr<NodeHandleT>> heap_replicas;
+                std::span<std::shared_ptr<NodeHandleT>> candidates;
+                std::shared_ptr<NodeHandleT> snap_master_node;
                 bool has_sentinels = false;
                 {
                     const auto snap = state.load_snapshot();
                     if (snap) {
                         has_sentinels = !snap->sentinels.empty();
-                        replicas_copy = snap->replicas;
                         snap_master_node = snap->master_node;
+                        if (prefer_read && read_policy != RedisReadPolicy::MasterOnly &&
+                            !snap->replicas.empty()) {
+                            const auto& reps = snap->replicas;
+                            const size_t total_reps = reps.size();
+                            const size_t start_idx = total_reps > 1
+                                ? (state.read_cursor.fetch_add(1, std::memory_order_relaxed) % total_reps)
+                                : 0;
+                            if (total_reps > kInlineReplicas) {
+                                heap_replicas.resize(total_reps);
+                                candidates = heap_replicas;
+                            } else {
+                                candidates = std::span(inline_replicas).first(total_reps);
+                            }
+                            size_t front = 0;
+                            size_t back = total_reps;
+                            for (size_t offset = 0; offset < total_reps; ++offset) {
+                                const auto& replica = reps[(start_idx + offset) % total_reps];
+                                if (read_policy == RedisReadPolicy::PreferReplica &&
+                                    (!replica || !replica->client || !replica->client->is_connected())) {
+                                    candidates[--back] = replica;
+                                } else {
+                                    candidates[front++] = replica;
+                                }
+                            }
+                            std::ranges::reverse(candidates.subspan(back));
+                        }
                     }
                 }
 
                 if (prefer_read && read_policy != RedisReadPolicy::MasterOnly) {
-                    if (!replicas_copy.empty()) {
-                        const size_t total_reps = replicas_copy.size();
-                        const size_t start_idx = total_reps > 1
-                            ? (state.read_cursor.fetch_add(1, std::memory_order_relaxed) % total_reps)
-                            : 0;
-                        std::vector<size_t> candidate_order;
-                        candidate_order.reserve(total_reps);
-                        if (read_policy == RedisReadPolicy::PreferReplica) {
-                            for (size_t i = 0; i < total_reps; ++i) {
-                                const size_t idx = (start_idx + i) % total_reps;
-                                const auto& rep = replicas_copy[idx];
-                                if (rep && rep->client &&
-                                    (rep->connected.load(std::memory_order_acquire) ||
-                                     rep->client->is_connected())) {
-                                    candidate_order.push_back(idx);
-                                }
-                            }
-                            for (size_t i = 0; i < total_reps; ++i) {
-                                const size_t idx = (start_idx + i) % total_reps;
-                                if (std::find(candidate_order.begin(), candidate_order.end(), idx) ==
-                                    candidate_order.end()) {
-                                    candidate_order.push_back(idx);
-                                }
-                            }
-                        } else {
-                            for (size_t i = 0; i < total_reps; ++i) {
-                                candidate_order.push_back((start_idx + i) % total_reps);
-                            }
-                        }
-
-                        for (const size_t rep_idx : candidate_order) {
-                            const auto& rep_node = replicas_copy[rep_idx];
+                    if (!candidates.empty()) {
+                        for (const auto& rep_node : candidates) {
                             if (!rep_node || !rep_node->client) {
                                 continue;
                             }
@@ -1391,24 +1458,19 @@ namespace galay::redis
                 }
                 AsyncMutexUnlockGuard seed_guard(&seed->io_mutex);
 
-                if (seed_client->is_connected()) {
-                    seed->connected.store(true, std::memory_order_release);
-                } else {
-                    seed->connected.store(false, std::memory_order_release);
-                    seed->readonly_enabled.store(false, std::memory_order_release);
+                if (!seed_client->is_connected()) {
+                    seed->readonly_enabled = false;
                     auto connect_result = co_await connect_to_address(seed_client.get(), seed->address);
                     if (!connect_result) {
                         last_error = connect_result.error();
                         continue;
                     }
-                    seed->connected.store(true, std::memory_order_release);
                 }
 
                 auto slots_result = co_await seed_client->command(slots_borrowed);
                 if (!slots_result) {
                     if (!seed_client->is_connected() || is_retryable_topology_error(slots_result.error())) {
-                        seed->connected.store(false, std::memory_order_release);
-                        seed->readonly_enabled.store(false, std::memory_order_release);
+                        seed->readonly_enabled = false;
                     }
                     last_error = slots_result.error();
                     continue;
@@ -1449,25 +1511,20 @@ namespace galay::redis
             }
             AsyncMutexUnlockGuard io_guard(&node->io_mutex);
 
-            if (client->is_connected()) {
-                node->connected.store(true, std::memory_order_release);
-            } else {
-                node->connected.store(false, std::memory_order_release);
-                node->readonly_enabled.store(false, std::memory_order_release);
+            if (!client->is_connected()) {
+                node->readonly_enabled = false;
                 auto connect_result = co_await connect_to_address(client.get(), node->address);
                 if (!connect_result) {
                     co_return std::unexpected(connect_result.error());
                 }
-                node->connected.store(true, std::memory_order_release);
             }
 
-            if (require_readonly && !node->readonly_enabled.load(std::memory_order_acquire)) {
+            if (require_readonly && !node->readonly_enabled) {
                 const auto& ro_borrowed = readonly_borrowed_command();
                 auto ro_res = co_await client->command(ro_borrowed);
                 if (!ro_res) {
                     if (!client->is_connected() || is_retryable_topology_error(ro_res.error())) {
-                        node->connected.store(false, std::memory_order_release);
-                        node->readonly_enabled.store(false, std::memory_order_release);
+                        node->readonly_enabled = false;
                     }
                     co_return std::unexpected(ro_res.error());
                 }
@@ -1479,14 +1536,13 @@ namespace galay::redis
                     co_return std::unexpected(
                         RedisError(RedisErrorType::kCommand, ro_res.value()->front().to_error()));
                 }
-                node->readonly_enabled.store(true, std::memory_order_release);
+                node->readonly_enabled = true;
             }
 
             auto exec_result = co_await client->command(borrowed_cmd);
             if (!exec_result) {
                 if (!client->is_connected() || is_retryable_topology_error(exec_result.error())) {
-                    node->connected.store(false, std::memory_order_release);
-                    node->readonly_enabled.store(false, std::memory_order_release);
+                    node->readonly_enabled = false;
                 }
                 co_return std::unexpected(exec_result.error());
             }
@@ -1505,10 +1561,9 @@ namespace galay::redis
                   typename RefreshSlotsFn>
         Task<RedisCommandResult> run_cluster_command(
             detail::ClusterTopologyState<ClientT>& state,
-            std::string routing_key,
-            std::string cmd,
-            std::vector<std::string> args,
-            bool force_key_routing,
+            RedisEncodedCommand encoded_cmd,
+            bool readonly_cmd,
+            uint16_t target_slot,
             bool allow_auto_refresh,
             size_t max_attempts,
             RedisReadPolicy read_policy,
@@ -1530,16 +1585,35 @@ namespace galay::redis
             }
 
             max_attempts = std::max<size_t>(1, max_attempts);
-            const RedisEncodedCommand encoded_cmd = encode_command(cmd, args);
-            const RedisBorrowedCommand borrowed_cmd(encoded_cmd.encoded, encoded_cmd.expected_replies);
-            const bool readonly_cmd = is_readonly_redis_command(cmd);
-            const uint16_t target_slot = (force_key_routing && !routing_key.empty())
-                ? compute_key_slot(routing_key)
-                : (!args.empty() ? compute_key_slot(args.front()) : uint16_t{0});
+            const RedisBorrowedCommand borrowed_cmd(encoded_cmd);
 
             using ClusterNodeT = detail::ClusterTopologyNode<ClientT>;
-            std::optional<RedisCommandBuilder> asking_builder;
-            std::vector<const ClusterNodeT*> failed_replicas;
+            static constexpr size_t kInlineReplicas = 8;
+            std::string asking_wire;
+            std::array<const ClusterNodeT*, kInlineReplicas> inline_failed_replicas{};
+            size_t inline_failed_count = 0;
+            std::vector<const ClusterNodeT*> heap_failed_replicas;
+            auto is_failed_replica = [&](const ClusterNodeT* ptr) noexcept {
+                for (size_t i = 0; i < inline_failed_count; ++i) {
+                    if (inline_failed_replicas[i] == ptr) {
+                        return true;
+                    }
+                }
+                return std::find(heap_failed_replicas.begin(), heap_failed_replicas.end(), ptr) !=
+                       heap_failed_replicas.end();
+            };
+            auto record_failed_replica = [&](const ClusterNodeT* ptr) {
+                if (inline_failed_count < kInlineReplicas) {
+                    inline_failed_replicas[inline_failed_count++] = ptr;
+                } else {
+                    heap_failed_replicas.push_back(ptr);
+                }
+            };
+            auto clear_failed_replicas = [&]() noexcept {
+                inline_failed_count = 0;
+                heap_failed_replicas.clear();
+            };
+
             std::optional<RedirectInfoT> pending_ask_redirect;
             RedisError last_error(RedisErrorType::kCommand, "Exceeded redirect retry limit");
 
@@ -1550,7 +1624,9 @@ namespace galay::redis
                     pending_ask_redirect.reset();
                 } else {
                     std::shared_ptr<ClusterNodeT> master_target;
-                    std::vector<std::shared_ptr<ClusterNodeT>> candidate_replicas;
+                    std::array<std::shared_ptr<ClusterNodeT>, kInlineReplicas> inline_candidates{};
+                    std::vector<std::shared_ptr<ClusterNodeT>> heap_candidates;
+                    size_t candidate_count = 0;
                     bool had_configured_replicas = false;
                     if (const auto snap = state.load_snapshot(); snap) {
                         const auto* route = select_cluster_route_by_slot(state, *snap, target_slot);
@@ -1563,19 +1639,39 @@ namespace galay::redis
                                 const size_t start_pos = rep_count > 1
                                     ? (state.read_cursor.fetch_add(1, std::memory_order_relaxed) % rep_count)
                                     : 0;
-                                candidate_replicas.reserve(rep_count);
+                                if (rep_count > kInlineReplicas) {
+                                    heap_candidates.reserve(rep_count);
+                                }
+                                auto contains_candidate = [&](const std::shared_ptr<ClusterNodeT>& node) noexcept {
+                                    if (!heap_candidates.empty()) {
+                                        return std::find(heap_candidates.begin(), heap_candidates.end(), node) !=
+                                               heap_candidates.end();
+                                    }
+                                    for (size_t k = 0; k < candidate_count; ++k) {
+                                        if (inline_candidates[k] == node) {
+                                            return true;
+                                        }
+                                    }
+                                    return false;
+                                };
+                                auto push_candidate = [&](const std::shared_ptr<ClusterNodeT>& node) {
+                                    if (rep_count <= kInlineReplicas) {
+                                        inline_candidates[candidate_count++] = node;
+                                    } else {
+                                        heap_candidates.push_back(node);
+                                        ++candidate_count;
+                                    }
+                                };
 
                                 if (read_policy == RedisReadPolicy::PreferReplica) {
                                     for (size_t i = 0; i < rep_count; ++i) {
                                         const size_t node_idx = replica_indices[(start_pos + i) % rep_count];
                                         if (node_idx < snap->routes.size() && snap->routes[node_idx].node) {
                                             const auto& rep = snap->routes[node_idx].node;
-                                            if (std::find(failed_replicas.begin(),
-                                                          failed_replicas.end(),
-                                                          rep.get()) == failed_replicas.end() &&
-                                                (rep->connected.load(std::memory_order_acquire) ||
-                                                 (rep->client && rep->client->is_connected()))) {
-                                                candidate_replicas.push_back(rep);
+                                            if (!is_failed_replica(rep.get()) &&
+                                                rep->client && rep->client->is_connected() &&
+                                                !contains_candidate(rep)) {
+                                                push_candidate(rep);
                                             }
                                         }
                                     }
@@ -1584,13 +1680,8 @@ namespace galay::redis
                                     const size_t node_idx = replica_indices[(start_pos + i) % rep_count];
                                     if (node_idx < snap->routes.size() && snap->routes[node_idx].node) {
                                         const auto& rep = snap->routes[node_idx].node;
-                                        if (std::find(failed_replicas.begin(),
-                                                      failed_replicas.end(),
-                                                      rep.get()) == failed_replicas.end() &&
-                                            std::find(candidate_replicas.begin(),
-                                                      candidate_replicas.end(),
-                                                      rep) == candidate_replicas.end()) {
-                                            candidate_replicas.push_back(rep);
+                                        if (!is_failed_replica(rep.get()) && !contains_candidate(rep)) {
+                                            push_candidate(rep);
                                         }
                                     }
                                 }
@@ -1601,14 +1692,18 @@ namespace galay::redis
                     std::optional<RedisCommandResult> attempt_result;
 
                     if (readonly_cmd && read_policy != RedisReadPolicy::MasterOnly && master_target) {
-                        for (const auto& rep_node : candidate_replicas) {
+                        auto* candidates_ptr = heap_candidates.empty()
+                            ? inline_candidates.data()
+                            : heap_candidates.data();
+                        for (size_t i = 0; i < candidate_count; ++i) {
+                            const auto& rep_node = candidates_ptr[i];
                             auto rep_res = unwrap_redis_command_task(
                                 co_await execute_on_cluster_node(rep_node, borrowed_cmd, true));
                             if (rep_res.has_value()) {
                                 attempt_result.emplace(std::move(rep_res));
                                 break;
                             }
-                            failed_replicas.push_back(rep_node.get());
+                            record_failed_replica(rep_node.get());
                             last_error = rep_res.error();
                         }
 
@@ -1619,7 +1714,7 @@ namespace galay::redis
                             }
                             if (allow_auto_refresh && (attempt + 1) < max_attempts &&
                                 unwrap_redis_command_task(co_await refresh_slots_fn()).has_value()) {
-                                failed_replicas.clear();
+                                clear_failed_replicas();
                                 continue;
                             }
                             co_return std::unexpected(std::move(last_error));
@@ -1676,17 +1771,13 @@ namespace galay::redis
                                 RedisError(RedisErrorType::kInternal, std::string(lock_res.error().message())));
                         }
                         AsyncMutexUnlockGuard redirect_guard(&redirect_node->io_mutex);
-                        if (redirect_client->is_connected()) {
-                            redirect_node->connected.store(true, std::memory_order_release);
-                        } else {
-                            redirect_node->connected.store(false, std::memory_order_release);
-                            redirect_node->readonly_enabled.store(false, std::memory_order_release);
+                        if (!redirect_client->is_connected()) {
+                            redirect_node->readonly_enabled = false;
                             if (auto connect_result = co_await connect_to_address(
                                     redirect_client.get(), redirect_node->address);
                                 !connect_result) {
                                 co_return std::unexpected(connect_result.error());
                             }
-                            redirect_node->connected.store(true, std::memory_order_release);
                         }
                     }
                     if (allow_auto_refresh) {
@@ -1700,18 +1791,16 @@ namespace galay::redis
                 }
 
                 if (redirect->type == RedirectInfoT::Type::Ask) {
-                    if (!asking_builder.has_value()) {
-                        auto& builder = asking_builder.emplace();
-                        builder.reserve(2, 2 + args.size(), 64 + cmd.size());
-                        builder.append("ASKING");
-
-                        std::vector<std::string_view> cmd_args;
-                        cmd_args.reserve(args.size());
-                        for (const auto& arg : args) {
-                            cmd_args.emplace_back(arg);
-                        }
-                        builder.append(cmd, std::span<const std::string_view>(cmd_args));
+                    static constexpr std::string_view kAskingWirePrefix("*1\r\n$6\r\nASKING\r\n");
+                    if (asking_wire.empty()) {
+                        asking_wire.reserve(kAskingWirePrefix.size() + encoded_cmd.encoded.size());
+                        asking_wire.append(kAskingWirePrefix);
+                        asking_wire.append(encoded_cmd.encoded);
                     }
+                    const RedisBorrowedCommand asking_borrowed(
+                        asking_wire,
+                        1 + encoded_cmd.expected_replies,
+                        encoded_cmd.state_flags);
 
                     std::vector<RedisValue> ask_values;
                     {
@@ -1722,25 +1811,20 @@ namespace galay::redis
                                 RedisError(RedisErrorType::kInternal, std::string(lock_res.error().message())));
                         }
                         AsyncMutexUnlockGuard redirect_guard(&redirect_node->io_mutex);
-                        if (redirect_client->is_connected()) {
-                            redirect_node->connected.store(true, std::memory_order_release);
-                        } else {
-                            redirect_node->connected.store(false, std::memory_order_release);
-                            redirect_node->readonly_enabled.store(false, std::memory_order_release);
+                        if (!redirect_client->is_connected()) {
+                            redirect_node->readonly_enabled = false;
                             if (auto connect_result = co_await connect_to_address(
                                     redirect_client.get(), redirect_node->address);
                                 !connect_result) {
                                 co_return std::unexpected(connect_result.error());
                             }
-                            redirect_node->connected.store(true, std::memory_order_release);
                         }
 
-                        auto asking_result = co_await redirect_client->batch(asking_builder->commands());
+                        auto asking_result = co_await redirect_client->command(asking_borrowed);
                         if (!asking_result) {
                             if (!redirect_client->is_connected() ||
                                 is_retryable_topology_error(asking_result.error())) {
-                                redirect_node->connected.store(false, std::memory_order_release);
-                                redirect_node->readonly_enabled.store(false, std::memory_order_release);
+                                redirect_node->readonly_enabled = false;
                             }
                             co_return std::unexpected(asking_result.error());
                         }
@@ -1926,14 +2010,36 @@ namespace galay::redis
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::execute(
-        const std::string& cmd,
+        std::string_view cmd,
         const std::vector<std::string>& args,
         bool prefer_read,
         bool auto_retry)
     {
         const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
         const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
-        co_return unwrap_redis_command_task(co_await run_auto_task(prefer_read, cmd, args, max_attempts));
+        return run_auto_task(prefer_read, encode_command(cmd, args), max_attempts);
+    }
+
+    template <typename ClientT>
+    Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::execute(
+        std::string_view cmd,
+        std::span<const std::string_view> args,
+        bool prefer_read,
+        bool auto_retry)
+    {
+        const size_t configured = m_state->auto_retry_attempts.load(std::memory_order_relaxed);
+        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured) : size_t(1);
+        return run_auto_task(prefer_read, encode_command_views(cmd, args), max_attempts);
+    }
+
+    template <typename ClientT>
+    Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::execute(
+        std::string_view cmd,
+        std::initializer_list<std::string_view> args,
+        bool prefer_read,
+        bool auto_retry)
+    {
+        return execute(cmd, std::span<const std::string_view>(args.begin(), args.size()), prefer_read, auto_retry);
     }
 
     template <typename ClientT>
@@ -2000,19 +2106,16 @@ namespace galay::redis
             stats.master_count = (snap->master_node && snap->master_node->client) ? 1 : 0;
             stats.replica_count = snap->replicas.size();
             stats.sentinel_count = snap->sentinels.size();
-            stats.master_connected = snap->master_node &&
-                                     (snap->master_node->connected.load(std::memory_order_acquire) ||
-                                      (snap->master_node->client && snap->master_node->client->is_connected()));
+            stats.master_connected = snap->master_node && snap->master_node->client &&
+                                     snap->master_node->client->is_connected();
             stats.connected_node_count = stats.master_connected ? 1 : 0;
             for (const auto& replica : snap->replicas) {
-                if (replica && (replica->connected.load(std::memory_order_acquire) ||
-                                (replica->client && replica->client->is_connected()))) {
+                if (replica && replica->client && replica->client->is_connected()) {
                     ++stats.connected_node_count;
                 }
             }
             for (const auto& sentinel : snap->sentinels) {
-                if (sentinel && (sentinel->connected.load(std::memory_order_acquire) ||
-                                 (sentinel->client && sentinel->client->is_connected()))) {
+                if (sentinel && sentinel->client && sentinel->client->is_connected()) {
                     ++stats.connected_node_count;
                 }
             }
@@ -2074,13 +2177,12 @@ namespace galay::redis
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::run_auto_task(
         bool prefer_read,
-        std::string cmd,
-        std::vector<std::string> args,
+        RedisEncodedCommand encoded_cmd,
         size_t max_attempts)
     {
         return run_master_slave_command(
             *m_state,
-            prefer_read, std::move(cmd), std::move(args), max_attempts,
+            prefer_read, std::move(encoded_cmd), max_attempts,
             m_read_policy,
             [this] { return ensure_master_node(); },
             [this] { return refresh_sentinel_task(); });
@@ -2203,19 +2305,48 @@ namespace galay::redis
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::execute(
-        const std::string& cmd,
+        std::string_view cmd,
         const std::vector<std::string>& args,
-        std::string routing_key,
+        std::string_view routing_key,
         bool auto_retry)
     {
-        if (routing_key.empty() && !args.empty()) {
-            routing_key = args.front();
-        }
-        const bool force_key_routing = !routing_key.empty();
+        const std::string_view effective_key = !routing_key.empty()
+            ? routing_key
+            : (!args.empty() ? std::string_view(args.front()) : std::string_view{});
+        const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
+        const bool readonly_cmd = is_readonly_redis_command(cmd);
         const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
         const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
-        co_return unwrap_redis_command_task(co_await run_auto_task(
-            routing_key, cmd, args, force_key_routing, auto_retry, max_attempts));
+        return run_auto_task(
+            encode_command(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+    }
+
+    template <typename ClientT>
+    Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::execute(
+        std::string_view cmd,
+        std::span<const std::string_view> args,
+        std::string_view routing_key,
+        bool auto_retry)
+    {
+        const std::string_view effective_key = !routing_key.empty()
+            ? routing_key
+            : (!args.empty() ? args.front() : std::string_view{});
+        const uint16_t target_slot = effective_key.empty() ? uint16_t{0} : compute_key_slot(effective_key);
+        const bool readonly_cmd = is_readonly_redis_command(cmd);
+        const size_t configured_attempts = m_state->max_retry_attempts.load(std::memory_order_relaxed);
+        const size_t max_attempts = auto_retry ? std::max<size_t>(1, configured_attempts) : size_t(1);
+        return run_auto_task(
+            encode_command_views(cmd, args), readonly_cmd, target_slot, auto_retry, max_attempts);
+    }
+
+    template <typename ClientT>
+    Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::execute(
+        std::string_view cmd,
+        std::initializer_list<std::string_view> args,
+        std::string_view routing_key,
+        bool auto_retry)
+    {
+        return execute(cmd, std::span<const std::string_view>(args.begin(), args.size()), routing_key, auto_retry);
     }
 
     template <typename ClientT>
@@ -2278,8 +2409,7 @@ namespace galay::redis
                 } else {
                     ++stats.master_count;
                 }
-                if (node_ptr->connected.load(std::memory_order_acquire) ||
-                    (node_ptr->client && node_ptr->client->is_connected())) {
+                if (node_ptr->client && node_ptr->client->is_connected()) {
                     ++stats.connected_node_count;
                 }
             }
@@ -2373,17 +2503,16 @@ namespace galay::redis
 
     template <typename ClientT>
     Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::run_auto_task(
-        std::string routing_key,
-        std::string cmd,
-        std::vector<std::string> args,
-        bool force_key_routing,
+        RedisEncodedCommand encoded_cmd,
+        bool readonly_cmd,
+        uint16_t target_slot,
         bool allow_auto_refresh,
         size_t max_attempts)
     {
         return run_cluster_command<RedirectInfo>(
             *m_state,
-            std::move(routing_key), std::move(cmd), std::move(args),
-            force_key_routing, allow_auto_refresh, max_attempts,
+            std::move(encoded_cmd), readonly_cmd, target_slot,
+            allow_auto_refresh, max_attempts,
             m_read_policy,
             [this] { return make_node_client(); },
             [this] { return should_auto_refresh(); },

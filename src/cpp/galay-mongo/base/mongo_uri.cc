@@ -187,6 +187,37 @@ bool is_tls_option(std::string_view key)
            key == "tlsAllowInvalidHostnames";
 }
 
+int decode_hex_nibble(char c) noexcept
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+std::expected<std::string, MongoError> percent_decode(std::string_view input, std::string_view field_name)
+{
+    std::string out;
+    out.reserve(input.size());
+    for (size_t i = 0; i < input.size(); ++i) {
+        if (input[i] != '%') {
+            out.push_back(input[i]);
+            continue;
+        }
+        if (i + 2 >= input.size()) {
+            return invalid_param("truncated percent-encoding in URI " + std::string(field_name));
+        }
+        const int hi = decode_hex_nibble(input[i + 1]);
+        const int lo = decode_hex_nibble(input[i + 2]);
+        if (hi < 0 || lo < 0) {
+            return invalid_param("invalid percent-encoding in URI " + std::string(field_name));
+        }
+        out.push_back(static_cast<char>((hi << 4) | lo));
+        i += 2;
+    }
+    return out;
+}
+
 std::expected<void, MongoError> apply_query_option(MongoConfig& cfg,
                                                  std::string_view key,
                                                  std::string_view value)
@@ -255,7 +286,15 @@ std::expected<void, MongoError> apply_query(MongoConfig& cfg, std::string_view q
             return invalid_param("URI option missing '='");
         }
 
-        auto applied = apply_query_option(cfg, pair.substr(0, eq), pair.substr(eq + 1));
+        auto decoded_key = percent_decode(pair.substr(0, eq), "query key");
+        if (!decoded_key) {
+            return std::unexpected(decoded_key.error());
+        }
+        auto decoded_val = percent_decode(pair.substr(eq + 1), "query value");
+        if (!decoded_val) {
+            return std::unexpected(decoded_val.error());
+        }
+        auto applied = apply_query_option(cfg, *decoded_key, *decoded_val);
         if (!applied) {
             return applied;
         }
@@ -290,15 +329,26 @@ std::expected<MongoConfig, MongoError> parse_mongo_uri(std::string_view uri)
     const std::string_view database =
         slash == std::string_view::npos ? std::string_view{} : before_query.substr(slash + 1);
 
-    const size_t at = authority.find('@');
+    const size_t at = authority.rfind('@');
     if (at != std::string_view::npos) {
         const std::string_view credential = authority.substr(0, at);
+        if (credential.find('@') != std::string_view::npos) {
+            return invalid_param("unescaped '@' in URI credentials");
+        }
         const size_t colon = credential.find(':');
         if (colon == std::string_view::npos) {
             return invalid_param("URI credentials must be user:password");
         }
-        cfg.username = std::string(credential.substr(0, colon));
-        cfg.password = std::string(credential.substr(colon + 1));
+        auto decoded_user = percent_decode(credential.substr(0, colon), "username");
+        if (!decoded_user) {
+            return std::unexpected(decoded_user.error());
+        }
+        auto decoded_pass = percent_decode(credential.substr(colon + 1), "password");
+        if (!decoded_pass) {
+            return std::unexpected(decoded_pass.error());
+        }
+        cfg.username = std::move(*decoded_user);
+        cfg.password = std::move(*decoded_pass);
         authority = authority.substr(at + 1);
     }
 
@@ -312,7 +362,12 @@ std::expected<MongoConfig, MongoError> parse_mongo_uri(std::string_view uri)
     cfg.port = cfg.seeds.front().port;
 
     if (!database.empty()) {
-        cfg.database = std::string(database);
+        auto decoded_db = percent_decode(database, "database");
+        if (!decoded_db) {
+            return std::unexpected(decoded_db.error());
+        }
+        cfg.database = std::move(*decoded_db);
+        cfg.auth_database = cfg.database;
     }
 
     if (!query.empty()) {

@@ -1274,9 +1274,29 @@ struct HttpRequestsReadState : HttpBatchRingReadBase {
         return scan_batch_frames(
             [this, &limits](const char* data, size_t len, bool is_contiguous_all)
                 -> galay::utils::RingScanStep<HttpError> {
-                m_view.reset();
-                m_uri_scratch.clear();
-                m_chunk_scratch.clear();
+                if (!m_cursor.header_parsed) {
+                    m_view.reset();
+                    m_uri_scratch.clear();
+                    m_chunk_scratch.clear();
+                    m_cursor_base = data;
+                } else {
+                    if (!is_contiguous_all && len < m_cursor.header_length) {
+                        const size_t min_needed = m_view.is_chunked()
+                            ? (m_cursor.header_length + m_cursor.chunk_scan_offset + 1)
+                            : (m_cursor.header_length + m_view.content_length());
+                        return galay::utils::RingScanStep<HttpError>::need_more(min_needed);
+                    }
+                    if (len < m_cursor.header_length) {
+                        m_cursor.reset();
+                        m_view.reset();
+                        m_uri_scratch.clear();
+                        m_chunk_scratch.clear();
+                        m_cursor_base = data;
+                    } else if (data != m_cursor_base) {
+                        m_cursor.views_dirty = true;
+                        m_cursor_base = data;
+                    }
+                }
                 bool hdr_ok = false;
                 auto [err, consumed] = parse_http1_request_fast(
                     data,
@@ -1285,19 +1305,29 @@ struct HttpRequestsReadState : HttpBatchRingReadBase {
                     m_view,
                     m_uri_scratch,
                     m_chunk_scratch,
-                    hdr_ok);
+                    hdr_ok,
+                    &m_cursor);
                 if (err == kNoError) {
+                    m_cursor_base = nullptr;
                     return galay::utils::RingScanStep<HttpError>::advance(
                         consumed, galay::utils::invoke_batch_visitor(m_visitor, m_view));
                 }
                 if (err == kIncomplete) {
                     if (is_contiguous_all && !hdr_ok && limits.max_header_size > 0 &&
                         len > limits.max_header_size) {
+                        m_cursor.reset();
+                        m_cursor_base = nullptr;
                         return galay::utils::RingScanStep<HttpError>::fail(
                             HttpError(kHeaderTooLong));
                     }
+                    if (hdr_ok && !m_view.is_chunked()) {
+                        return galay::utils::RingScanStep<HttpError>::need_more(
+                            m_view.header_length() + m_view.content_length());
+                    }
                     return galay::utils::RingScanStep<HttpError>::need_more();
                 }
+                m_cursor.reset();
+                m_cursor_base = nullptr;
                 return galay::utils::RingScanStep<HttpError>::fail(HttpError(err));
             },
             m_delivered);
@@ -1312,6 +1342,8 @@ struct HttpRequestsReadState : HttpBatchRingReadBase {
 
     std::decay_t<Visitor> m_visitor;
     HttpRequestView m_view;
+    HttpRequestParseCursor m_cursor;
+    const char* m_cursor_base = nullptr;
     std::string m_uri_scratch;
     std::string m_chunk_scratch;
     size_t m_delivered = 0;

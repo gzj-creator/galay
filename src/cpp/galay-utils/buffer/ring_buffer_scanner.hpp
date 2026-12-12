@@ -54,8 +54,11 @@ struct RingScanStep {
         return step;
     }
 
-    static RingScanStep need_more() noexcept {
-        return RingScanStep{};
+    static RingScanStep need_more(size_t min_required_bytes = 0) noexcept {
+        RingScanStep step;
+        step.status = RingScanStatus::kNeedMore;
+        step.consumed = min_required_bytes;
+        return step;
     }
 
     static RingScanStep fail(ErrorT err) noexcept(std::is_nothrow_move_constructible_v<ErrorT>) {
@@ -160,7 +163,11 @@ inline size_t scan_contiguous_slice(
     bool is_contiguous_all,
     StepFn& step_fn,
     RingScanOutcome<ErrorT>& outcome,
-    bool* deferred_error = nullptr) {
+    bool* deferred_error = nullptr,
+    size_t* out_min_required = nullptr) {
+    if (out_min_required != nullptr) {
+        *out_min_required = 0;
+    }
     size_t cursor = 0;
     while (cursor < total_len) {
         auto step = invoke_ring_scan_step<ErrorT>(
@@ -179,6 +186,9 @@ inline size_t scan_contiguous_slice(
             continue;
         }
         if (step.status == RingScanStatus::kNeedMore) {
+            if (out_min_required != nullptr) {
+                *out_min_required = step.consumed;
+            }
             break;
         }
         if (outcome.delivered == 0) {
@@ -215,45 +225,42 @@ inline RingScanOutcome<ErrorT> scan_ring_buffer_frames(
     std::array<std::string_view, 2> segs{};
 
     while (true) {
-        const size_t seg_count = detail::extract_ring_read_segments(ring_buffer, segs);
-        if (seg_count == 0 || segs[0].empty()) {
-            return outcome;
-        }
+        const size_t count = detail::extract_ring_read_segments(ring_buffer, segs);
+        if (count == 0 || segs[0].empty()) return outcome;
 
-        const size_t len0 = segs[0].size();
         bool deferred_error = false;
-        const size_t cursor = detail::scan_contiguous_slice<ErrorT>(
-            segs[0].data(), len0, seg_count == 1, step_fn, outcome, &deferred_error);
-        if (outcome.error.has_value()) {
-            return outcome;
-        }
-        if (cursor > 0) {
-            ring_buffer.consume(cursor);
-        }
-        if (outcome.stopped || deferred_error) {
-            return outcome;
-        }
-        if (cursor == len0 && seg_count == 2) {
-            continue;
-        }
-        break;
-    }
+        size_t required = 0;
+        size_t consumed = 0;
+        const auto scan = [&](std::string_view bytes, bool complete) {
+            consumed = detail::scan_contiguous_slice<ErrorT>(
+                bytes.data(), bytes.size(), complete, step_fn, outcome, &deferred_error, &required);
+            if (consumed > 0) ring_buffer.consume(consumed);
+        };
+        scan(segs[0], count == 1);
+        if (count == 1 || outcome.error || outcome.stopped || deferred_error) return outcome;
+        if (consumed == segs[0].size()) continue;
 
-    const size_t rem_count = detail::extract_ring_read_segments(ring_buffer, segs);
-    if (rem_count == 2) {
-        const size_t total = segs[0].size() + segs[1].size();
+        const auto first = segs[0].substr(consumed);
+        const size_t total = first.size() + segs[1].size();
+        if (required > total) return outcome;
+
+        constexpr size_t kStraddleProbeBytes = 128;
+        const bool probe = required > first.size() && required <= kStraddleProbeBytes &&
+                           total > kStraddleProbeBytes;
+        const size_t initial = probe ? kStraddleProbeBytes : total;
+        linear_scratch.resize(initial);
+        std::memcpy(linear_scratch.data(), first.data(), first.size());
+        std::memcpy(linear_scratch.data() + first.size(), segs[1].data(), initial - first.size());
+        scan({linear_scratch.data(), initial}, !probe);
+        if (!probe || outcome.error || outcome.stopped || deferred_error) return outcome;
+        if (consumed > 0) continue;
+        if (required > total) return outcome;
+
         linear_scratch.resize(total);
-        std::memcpy(linear_scratch.data(), segs[0].data(), segs[0].size());
-        std::memcpy(linear_scratch.data() + segs[0].size(), segs[1].data(), segs[1].size());
-
-        const size_t lin_cursor = detail::scan_contiguous_slice<ErrorT>(
-            linear_scratch.data(), total, true, step_fn, outcome);
-        if (!outcome.error.has_value() && lin_cursor > 0) {
-            ring_buffer.consume(lin_cursor);
-        }
+        std::memcpy(linear_scratch.data() + initial, segs[1].data() + (initial - first.size()), total - initial);
+        scan({linear_scratch.data(), total}, true);
+        return outcome;
     }
-
-    return outcome;
 }
 
 } // namespace galay::utils

@@ -353,6 +353,19 @@ struct Http2ChunkedBody
         m_single_view_cache.clear();
     }
 
+    void shrink_for_pool(size_t max_retained_bytes) {
+        clear();
+        if (m_single_chunk.capacity() > max_retained_bytes) {
+            std::string{}.swap(m_single_chunk);
+        }
+        if (m_chunks.capacity() > 8) {
+            std::vector<std::string>{}.swap(m_chunks);
+        }
+        if (m_single_view_cache.capacity() > 1) {
+            std::vector<std::string>{}.swap(m_single_view_cache);
+        }
+    }
+
     void set(std::string data) {
         clear();
         append(std::move(data));
@@ -639,14 +652,18 @@ struct Http2Request
     Http2ChunkedBody body;
     
     // 获取伪头部
-    std::string get_header(const std::string& name) const {
+    std::string_view get_header_view(std::string_view name) const noexcept {
         if (const auto* common = get_common_header_ptr(name); common != nullptr) {
             return *common;
         }
         for (const auto& h : headers) {
             if (h.name == name) return h.value;
         }
-        return "";
+        return {};
+    }
+
+    std::string get_header(const std::string& name) const {
+        return std::string(get_header_view(name));
     }
 
     void set_common_header(detail::Http2RequestCommonHeaderIndex idx, std::string value) {
@@ -667,6 +684,25 @@ struct Http2Request
             value.clear();
         }
         m_common_header_present.reset();
+    }
+
+    void shrink_for_pool(size_t max_retained_bytes) {
+        clear();
+        if (path.capacity() > 4096) {
+            std::string{}.swap(path);
+        }
+        if (authority.capacity() > 4096) {
+            std::string{}.swap(authority);
+        }
+        if (headers.capacity() > 64) {
+            std::vector<Http2HeaderField>{}.swap(headers);
+        }
+        body.shrink_for_pool(max_retained_bytes);
+        for (auto& value : m_common_headers) {
+            if (value.capacity() > 4096) {
+                std::string{}.swap(value);
+            }
+        }
     }
     size_t body_size() const { return body.size(); }
     size_t body_chunk_count() const { return body.chunk_count(); }
@@ -743,6 +779,16 @@ struct Http2Response
         status = 200;
         headers.clear();
         body.clear();
+    }
+
+    void shrink_for_pool(size_t max_retained_bytes) {
+        clear();
+        if (headers.capacity() > 64) {
+            std::vector<Http2HeaderField>{}.swap(headers);
+        }
+        if (body.capacity() > max_retained_bytes) {
+            std::string{}.swap(body);
+        }
     }
 
     /**
@@ -1953,22 +1999,31 @@ private:
         }
     }
 
-    void reset_for_reuse(uint32_t stream_id) {
+    static constexpr size_t kPoolRetainedBufferCap = 16384;
+
+    void release_to_pool() {
         notify_pending_data_waiters();
-        m_stream_id = stream_id;
+        if (m_header_block.capacity() > kPoolRetainedBufferCap) {
+            std::string{}.swap(m_header_block);
+        } else {
+            m_header_block.clear();
+        }
+        if (m_decoded_headers.capacity() > 64) {
+            std::vector<Http2HeaderField>{}.swap(m_decoded_headers);
+        } else {
+            m_decoded_headers.clear();
+        }
+        m_request.shrink_for_pool(kPoolRetainedBufferCap);
+        m_response.shrink_for_pool(kPoolRetainedBufferCap);
+
+        std::destroy_at(&m_frame_channel);
+        std::construct_at(&m_frame_channel);
         m_state = Http2StreamState::Idle;
         m_send_window = kDefaultInitialWindowSize;
         m_recv_window = kDefaultInitialWindowSize;
         m_end_stream_received = false;
         m_end_stream_sent = false;
         m_end_headers_received = false;
-        m_header_block.clear();
-        m_decoded_headers.clear();
-        m_request.clear();
-        m_response.clear();
-
-        std::destroy_at(&m_frame_channel);
-        std::construct_at(&m_frame_channel);
         m_frame_queue_closed = false;
         m_frame_queue_enabled = true;
         m_goaway_error.reset();
@@ -2056,6 +2111,29 @@ private:
                                        bool end_stream,
                                        bool end_headers,
                                        const Http2OutgoingFrame::WaiterPtr& waiter) {
+        if (is_send_channel_unavailable() || m_pending_end_stream || !can_send_headers()) {
+            if (waiter) {
+                waiter->notify();
+            }
+            return false;
+        }
+        if (header_block.size() > m_max_header_list_size) {
+            if (waiter) {
+                waiter->notify();
+            }
+            return false;
+        }
+        if (m_pending_data.empty() && header_block.size() <= m_max_frame_size) {
+            auto header_bytes = Http2FrameBuilder::headers_header_bytes(
+                m_stream_id, header_block.size(), end_stream, end_headers);
+            if (!enqueue_outgoing_data_frame(
+                    Http2OutgoingFrame::segmented(
+                        std::move(header_bytes), std::move(header_block), waiter))) {
+                return false;
+            }
+            on_headers_sent(end_stream);
+            return true;
+        }
         return send_encoded_headers_internal(
             std::make_shared<const std::string>(std::move(header_block)),
             end_stream,
@@ -2208,6 +2286,56 @@ private:
         return true;
     }
 
+    bool queue_or_send_owned_data(std::string&& data,
+                                  bool end_stream,
+                                  const Http2OutgoingFrame::WaiterPtr& waiter) {
+        if ((!m_send_queue && !m_send_channel) ||
+            m_frame_queue_closed ||
+            m_pending_end_stream ||
+            !can_send_data()) {
+            if (waiter) {
+                waiter->notify();
+            }
+            return false;
+        }
+        if (m_pending_data.empty() && !is_send_channel_unavailable()) {
+            const size_t len = data.size();
+            if (len == 0) {
+                auto header_bytes = Http2FrameBuilder::data_header_bytes(
+                    m_stream_id, 0, end_stream);
+                if (!enqueue_outgoing_data_frame(
+                        Http2OutgoingFrame::segmented(
+                            std::move(header_bytes), std::string{}, waiter))) {
+                    return false;
+                }
+                if (end_stream) {
+                    on_data_sent(true);
+                }
+                return true;
+            }
+            const auto stream_win = std::max<int32_t>(m_send_window, 0);
+            const auto conn_win = std::max<int32_t>(available_conn_send_window(), 0);
+            if (len <= static_cast<size_t>(m_max_frame_size) &&
+                len <= static_cast<size_t>(stream_win) &&
+                len <= static_cast<size_t>(conn_win)) {
+                auto header_bytes = Http2FrameBuilder::data_header_bytes(
+                    m_stream_id, len, end_stream);
+                if (!enqueue_outgoing_data_frame(
+                        Http2OutgoingFrame::segmented(
+                            std::move(header_bytes), std::move(data), waiter))) {
+                    return false;
+                }
+                consume_data_send_window(len);
+                if (end_stream) {
+                    on_data_sent(true);
+                }
+                return true;
+            }
+        }
+        return queue_data_for_send(
+            std::make_shared<const std::string>(std::move(data)), end_stream, waiter);
+    }
+
     bool send_data_internal(const std::string& data,
                             bool end_stream,
                             const Http2OutgoingFrame::WaiterPtr& waiter) {
@@ -2217,8 +2345,7 @@ private:
     bool send_data_internal(std::string&& data,
                             bool end_stream,
                             const Http2OutgoingFrame::WaiterPtr& waiter) {
-        return queue_data_for_send(
-            std::make_shared<const std::string>(std::move(data)), end_stream, waiter);
+        return queue_or_send_owned_data(std::move(data), end_stream, waiter);
     }
 
     bool send_data_internal(std::shared_ptr<const std::string> data,
@@ -2321,8 +2448,7 @@ private:
             return;
         }
         if (!data.empty()) {
-            const bool queued = queue_data_for_send(
-                std::make_shared<const std::string>(std::move(data)), true, waiter);
+            const bool queued = queue_or_send_owned_data(std::move(data), true, waiter);
             (void)queued;
         }
     }
@@ -2349,8 +2475,7 @@ private:
             return;
         }
         if (!data.empty()) {
-            const bool queued = queue_data_for_send(
-                std::make_shared<const std::string>(std::move(data)), true, waiter);
+            const bool queued = queue_or_send_owned_data(std::move(data), true, waiter);
             (void)queued;
         }
     }
@@ -2635,7 +2760,7 @@ public:
         if (!m_state->free_list.empty()) {
             stream = m_state->free_list.back();
             m_state->free_list.pop_back();
-            stream->reset_for_reuse(stream_id);
+            stream->m_stream_id = stream_id;
         } else {
             stream = new Http2Stream(stream_id);
         }
@@ -2649,6 +2774,7 @@ public:
             }
             if (auto cache = state.lock()) {
                 if (cache->free_list.size() < cache->max_capacity) {
+                    ptr->release_to_pool();
                     cache->free_list.push_back(ptr);
                     return;
                 }

@@ -538,6 +538,7 @@ struct WsSslEchoMachine {
     WsSslEchoMachine& operator=(WsSslEchoMachine&& other) noexcept {
         if (this != &other) {
             abort_direct_send();
+            release_echo_coalesce_buf();
             m_conn = std::exchange(other.m_conn, nullptr);
             m_reader_setting = std::move(other.m_reader_setting);
             m_read_state = std::move(other.m_read_state);
@@ -547,6 +548,8 @@ struct WsSslEchoMachine {
             m_preserve_message = other.m_preserve_message;
             m_loop_until_close = other.m_loop_until_close;
             m_close_after_send = other.m_close_after_send;
+            m_writer_using_writev = other.m_writer_using_writev;
+            m_echo_coalesce_buf = std::move(other.m_echo_coalesce_buf);
             m_direct_send = std::move(other.m_direct_send);
             m_stage = other.m_stage;
             m_result = std::move(other.m_result);
@@ -556,6 +559,7 @@ struct WsSslEchoMachine {
 
     ~WsSslEchoMachine() noexcept {
         abort_direct_send();
+        release_echo_coalesce_buf();
     }
 
     galay::ssl::SslMachineAction<result_type> advance() {
@@ -622,18 +626,25 @@ struct WsSslEchoMachine {
         }
 
         if (!result) {
+            release_echo_coalesce_buf();
             m_writer.reset_pending_state();
             m_result = std::unexpected(WsError(result.error()));
             return;
         }
         if (result.value() == 0) {
+            release_echo_coalesce_buf();
             m_writer.reset_pending_state();
             m_result = std::unexpected(WsError(kWsSendError, "SSL send returned zero bytes"));
             return;
         }
 
-        m_writer.update_remaining(result.value());
+        if (m_writer_using_writev) {
+            m_writer.update_remaining_writev(result.value());
+        } else {
+            m_writer.update_remaining(result.value());
+        }
         if (m_writer.get_remaining_bytes() == 0) {
+            release_echo_coalesce_buf();
             if (m_loop_until_close && !m_close_after_send) {
                 finish_loop_message();
             } else {
@@ -757,6 +768,7 @@ private:
         }
 
         if (m_writer.get_remaining_bytes() == 0) {
+            release_echo_coalesce_buf();
             if (m_loop_until_close && !m_close_after_send) {
                 finish_loop_message();
                 return advance_read();
@@ -765,6 +777,40 @@ private:
             return galay::ssl::SslMachineAction<result_type>::complete(true);
         }
 
+        const auto* iov_data = m_writer.get_iovecs_data();
+        const size_t iov_count = m_writer.get_iovecs_count();
+        if (iov_data != nullptr && iov_count > 0) {
+            m_writer_using_writev = true;
+            if (iov_count == 1 || iov_data[0].iov_len >= galay::ssl::detail::kSslBatchCoalesceCap) {
+                return galay::ssl::SslMachineAction<result_type>::send(
+                    static_cast<const char*>(iov_data[0].iov_base),
+                    iov_data[0].iov_len);
+            }
+            if (!m_echo_coalesce_buf) {
+                m_echo_coalesce_buf = galay::ssl::detail::thread_local_ssl_coalesce_pool().acquire();
+            }
+            const auto sel = galay::ssl::detail::select_ssl_coalesced_chunk(
+                std::span<const struct iovec>(iov_data, iov_count),
+                std::span<char>(m_echo_coalesce_buf.get(), galay::ssl::detail::kSslBatchCoalesceCap));
+            if (sel.invalid_segment) {
+                release_echo_coalesce_buf();
+                m_result = std::unexpected(WsError(kWsSendError, "Invalid SSL writev segment"));
+                return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
+            }
+            if (sel.chunk.empty()) {
+                release_echo_coalesce_buf();
+                if (m_loop_until_close && !m_close_after_send) {
+                    finish_loop_message();
+                    return advance_read();
+                }
+                m_result = true;
+                return galay::ssl::SslMachineAction<result_type>::complete(true);
+            }
+            return galay::ssl::SslMachineAction<result_type>::send(
+                sel.chunk.data(), sel.chunk.size());
+        }
+
+        m_writer_using_writev = false;
         return galay::ssl::SslMachineAction<result_type>::send(
             m_writer.buffer_data() + m_writer.sent_bytes(),
             m_writer.get_remaining_bytes());
@@ -789,9 +835,18 @@ private:
 
     void finish_loop_message() {
         m_close_after_send = false;
+        m_writer_using_writev = false;
+        release_echo_coalesce_buf();
         m_writer.reset_pending_state();
         m_stage = Stage::kRead;
         m_read_state.reset_for_next_message();
+    }
+
+    void release_echo_coalesce_buf() noexcept {
+        if (m_echo_coalesce_buf) {
+            galay::ssl::detail::thread_local_ssl_coalesce_pool().release(
+                std::move(m_echo_coalesce_buf));
+        }
     }
 
     WsConnImpl<SocketType, Strategy>* m_conn;
@@ -803,6 +858,8 @@ private:
     bool m_preserve_message = true;
     bool m_loop_until_close = false;
     bool m_close_after_send = false;
+    bool m_writer_using_writev = false;
+    std::unique_ptr<char[]> m_echo_coalesce_buf;
     DirectSendState m_direct_send;
     Stage m_stage = Stage::kRead;
     std::optional<result_type> m_result;

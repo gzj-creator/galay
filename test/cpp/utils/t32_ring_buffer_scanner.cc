@@ -134,6 +134,30 @@ bool test_wraparound_exact_boundary_zero_copy_and_straddle() {
     return got.size() == 2 && got[0] == "wrap" && got[1] == "next";
 }
 
+bool test_split_header_probe() {
+    using Step = RingScanStep<TestParseError>;
+    RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(512);
+    const std::string padding(511, 'x');
+    if (ring.try_write_batch(padding) != padding.size()) return false;
+    ring.consume(padding.size());
+    const auto bytes = encode_frame("first") + encode_frame(std::string(200, 'b'));
+    if (ring.try_write_batch(bytes) != bytes.size()) return false;
+    std::string scratch;
+    size_t visits = 0;
+    auto step = [&](const char* data, size_t length) {
+        if (length < 2) return Step::need_more(2);
+        const size_t required = 2 + static_cast<unsigned char>(data[1]);
+        if (length < required) return Step::need_more(required);
+        ++visits;
+        return Step::advance(required, visits != 1);
+    };
+    auto first = scan_ring_buffer_frames<TestParseError>(ring, scratch, step);
+    if (!first.stopped || first.delivered != 1 || visits != 1 || ring.readable() != 202 ||
+        scratch.size() > 128) return false;
+    auto second = scan_ring_buffer_frames<TestParseError>(ring, scratch, step);
+    return !second.stopped && second.delivered == 1 && visits == 2 && ring.empty();
+}
+
 bool test_partial_batch_error_boundary() {
     RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(128);
     std::string wire = encode_frame("ok1") + encode_frame("ok2") + "!corrupt";
@@ -219,6 +243,57 @@ bool test_p2_deferred_error_across_wrap_and_toml_escapes() {
         std::cerr << "[t32] P2-09 invalid Unicode scalar accepted by TomlParser\n";
         return false;
     }
+
+    // PERF-H21: Straddling incomplete large frame with need_more(min_required_bytes) skips linear_scratch full copy
+    {
+        RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb_large(4096);
+        const std::string pad(4000, 'x');
+        if (rb_large.try_write_batch(pad) != pad.size()) {
+            return false;
+        }
+        rb_large.consume(4000); // write pointer at 4000 (96B before wrap!)
+
+        // Frame header: 4-byte magic+uint16_t length = 2000B payload (total 2004B), straddling wrap with only 600B arrived!
+        std::string partial(600, 'A');
+        partial[0] = '#';
+        partial[1] = '#';
+        partial[2] = static_cast<char>((2000 >> 8) & 0xFF);
+        partial[3] = static_cast<char>(2000 & 0xFF);
+        if (rb_large.try_write_batch(partial) != partial.size()) { // 96B in seg0, 504B in seg1
+            return false;
+        }
+
+        std::string probe_scratch;
+        size_t delivered_large = 0;
+        auto large_step = [&](const char* d, size_t l) -> RingScanStep<TestParseError> {
+            if (l < 4) {
+                return RingScanStep<TestParseError>::need_more(4);
+            }
+            const size_t body = (static_cast<size_t>(static_cast<uint8_t>(d[2])) << 8) |
+                                static_cast<size_t>(static_cast<uint8_t>(d[3]));
+            if (l < 4 + body) {
+                return RingScanStep<TestParseError>::need_more(4 + body);
+            }
+            ++delivered_large;
+            return RingScanStep<TestParseError>::advance(4 + body, true);
+        };
+        auto out_inc = scan_ring_buffer_frames<TestParseError>(rb_large, probe_scratch, large_step);
+        if (out_inc.delivered != 0 || !probe_scratch.empty()) {
+            std::cerr << "[t32] PERF-H21 expected 0B linear_scratch copy on incomplete straddling frame, got "
+                      << probe_scratch.size() << "\n";
+            return false;
+        }
+        // Append remaining 1404B -> now complete 2004B straddling frame delivers cleanly!
+        const std::string tail(1404, 'B');
+        if (rb_large.try_write_batch(tail) != tail.size()) {
+            return false;
+        }
+        auto out_done = scan_ring_buffer_frames<TestParseError>(rb_large, probe_scratch, large_step);
+        if (out_done.delivered != 1 || delivered_large != 1 || !rb_large.empty()) {
+            std::cerr << "[t32] PERF-H21 straddling frame failed after completion\n";
+            return false;
+        }
+    }
     return true;
 }
 
@@ -231,7 +306,7 @@ int main() {
     if (!test_wraparound_exact_boundary_zero_copy_and_straddle()) {
         return 1;
     }
-    if (!test_partial_batch_error_boundary()) {
+    if (!test_split_header_probe() || !test_partial_batch_error_boundary()) {
         return 1;
     }
     if (!test_p2_deferred_error_across_wrap_and_toml_escapes()) {

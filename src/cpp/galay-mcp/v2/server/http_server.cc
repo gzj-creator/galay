@@ -313,6 +313,8 @@ bool McpHttpServer::process_commands()
             if (!subscription->registered.notify(true)) {
                 subscription->events.close();
                 subscription->finished.store(true, std::memory_order_release);
+            } else {
+                index_subscription(subscription);
             }
             continue;
         }
@@ -328,45 +330,136 @@ bool McpHttpServer::process_commands()
     return processed != 0;
 }
 
+void McpHttpServer::index_subscription(Subscription* subscription)
+{
+    if (subscription == nullptr) {
+        return;
+    }
+    const auto& filter = subscription->filter;
+    if (filter.toolsListChanged) {
+        m_toolsSubscribers.push_back(subscription);
+    }
+    if (filter.resourcesListChanged) {
+        m_resourcesSubscribers.push_back(subscription);
+    }
+    if (filter.promptsListChanged) {
+        m_promptsSubscribers.push_back(subscription);
+    }
+    for (const auto& uri : filter.resourceSubscriptions) {
+        auto& bucket = m_resourceUriSubscribers[uri];
+        if (std::find(bucket.begin(), bucket.end(), subscription) == bucket.end()) {
+            bucket.push_back(subscription);
+        }
+    }
+}
+
+void McpHttpServer::unindex_subscription(Subscription* subscription) noexcept
+{
+    if (subscription == nullptr) {
+        return;
+    }
+    const auto& filter = subscription->filter;
+    if (filter.toolsListChanged) {
+        std::erase(m_toolsSubscribers, subscription);
+    }
+    if (filter.resourcesListChanged) {
+        std::erase(m_resourcesSubscribers, subscription);
+    }
+    if (filter.promptsListChanged) {
+        std::erase(m_promptsSubscribers, subscription);
+    }
+    for (const auto& uri : filter.resourceSubscriptions) {
+        if (auto it = m_resourceUriSubscribers.find(uri); it != m_resourceUriSubscribers.end()) {
+            std::erase(it->second, subscription);
+            if (it->second.empty()) {
+                m_resourceUriSubscribers.erase(it);
+            }
+        }
+    }
+}
+
 void McpHttpServer::publish(CommandKind notification, const std::string& uri)
 {
-    for (auto* subscription = m_subscriptions.get(); subscription; subscription = subscription->next.get()) {
-        if (subscription->finished.load(std::memory_order_acquire) ||
+    const std::vector<Subscription*>* targets = nullptr;
+    std::string_view method;
+    switch (notification) {
+    case CommandKind::Tools:
+        targets = &m_toolsSubscribers;
+        method = NotificationMethods::TOOLS_LIST_CHANGED;
+        break;
+    case CommandKind::Resources:
+        targets = &m_resourcesSubscribers;
+        method = NotificationMethods::RESOURCES_LIST_CHANGED;
+        break;
+    case CommandKind::Prompts:
+        targets = &m_promptsSubscribers;
+        method = NotificationMethods::PROMPTS_LIST_CHANGED;
+        break;
+    case CommandKind::Resource: {
+        const auto it = m_resourceUriSubscribers.find(uri);
+        if (it == m_resourceUriSubscribers.end()) {
+            return;
+        }
+        targets = &it->second;
+        method = NotificationMethods::RESOURCES_UPDATED;
+        break;
+    }
+    }
+    if (targets == nullptr || targets->empty()) {
+        return;
+    }
+
+    std::string prefix;
+    std::string suffix;
+    bool fast_template_ready = false;
+    if (notification == CommandKind::Resource) {
+        if (auto encoded_uri = json::serialize(uri); encoded_uri.has_value()) {
+            prefix.reserve(96 + method.size());
+            prefix += "{\"jsonrpc\":\"2.0\",\"method\":\"";
+            prefix += method;
+            prefix += "\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":";
+            suffix.reserve(12 + encoded_uri->size());
+            suffix += "},\"uri\":";
+            suffix += *encoded_uri;
+            suffix += "}}";
+            fast_template_ready = true;
+        }
+    } else {
+        prefix.reserve(96 + method.size());
+        prefix += "{\"jsonrpc\":\"2.0\",\"method\":\"";
+        prefix += method;
+        prefix += "\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":";
+        suffix = "}}}";
+        fast_template_ready = true;
+    }
+
+    for (auto* subscription : *targets) {
+        if (subscription == nullptr ||
+            subscription->finished.load(std::memory_order_acquire) ||
             subscription->overflowed.load(std::memory_order_acquire)) {
             continue;
         }
-        const auto& filter = subscription->filter;
-        std::string_view method;
-        switch (notification) {
-        case CommandKind::Tools:
-            if (!filter.toolsListChanged) continue;
-            method = NotificationMethods::TOOLS_LIST_CHANGED;
-            break;
-        case CommandKind::Resources:
-            if (!filter.resourcesListChanged) continue;
-            method = NotificationMethods::RESOURCES_LIST_CHANGED;
-            break;
-        case CommandKind::Prompts:
-            if (!filter.promptsListChanged) continue;
-            method = NotificationMethods::PROMPTS_LIST_CHANGED;
-            break;
-        case CommandKind::Resource:
-            if (std::find(filter.resourceSubscriptions.begin(),
-                          filter.resourceSubscriptions.end(), uri) ==
-                filter.resourceSubscriptions.end()) continue;
-            method = NotificationMethods::RESOURCES_UPDATED;
-            break;
+
+        std::string payload;
+        if (fast_template_ready && subscription->encoded_id.has_value()) {
+            payload.reserve(prefix.size() + subscription->encoded_id->size() + suffix.size());
+            payload.append(prefix);
+            payload.append(*subscription->encoded_id);
+            payload.append(suffix);
+        } else {
+            auto message = make_subscription_notification(
+                method,
+                subscription->id,
+                notification == CommandKind::Resource
+                    ? std::optional<std::string_view>(uri)
+                    : std::nullopt);
+            if (!message) {
+                continue;
+            }
+            payload = std::move(*message);
         }
-        auto message = make_subscription_notification(
-            method,
-            subscription->id,
-            notification == CommandKind::Resource
-                ? std::optional<std::string_view>(uri)
-                : std::nullopt);
-        if (!message) {
-            continue;
-        }
-        if (!subscription->events.try_send(std::move(*message))) {
+
+        if (!subscription->events.try_send(std::move(payload))) {
             // Slow SSE subscriber buffer overflow: abort socket synchronized with conn.close() so FD reuse cannot hit unrelated sockets.
             if (subscription->abort_socket_fd()) {
                 subscription->overflowed.store(true, std::memory_order_release);
@@ -420,8 +513,8 @@ std::expected<std::string, McpError> McpHttpServer::header_name(
     http::HttpRequest& request,
     const ParsedRequest& parsed) const
 {
-    const std::string method = request.header().header_pairs().get_value("Mcp-Method");
-    if (method.empty() || method != parsed.request.method) {
+    const auto* method = request.header().header_pairs().get_value_ptr("Mcp-Method");
+    if (method == nullptr || method->empty() || *method != parsed.request.method) {
         return std::unexpected(McpError::protocol_error("Mcp-Method header mismatch"));
     }
     if (parsed.request.method != Methods::TOOLS_CALL &&
@@ -429,7 +522,8 @@ std::expected<std::string, McpError> McpHttpServer::header_name(
         parsed.request.method != Methods::PROMPTS_GET) {
         return std::string{};
     }
-    auto name = decode_header_value(request.header().header_pairs().get_value("Mcp-Name"));
+    const auto* raw_name = request.header().header_pairs().get_value_ptr("Mcp-Name");
+    auto name = decode_header_value(raw_name != nullptr ? std::string_view(*raw_name) : std::string_view{});
     if (!name || name->empty()) {
         return std::unexpected(McpError::protocol_error("missing Mcp-Name header"));
     }
@@ -441,13 +535,14 @@ std::expected<void, McpError> McpHttpServer::validate_headers(
     const ParsedRequest& parsed) const
 {
     const auto& headers = request.header().header_pairs();
-    const std::string accept = headers.get_value("Accept");
-    if (accept.find("application/json") == std::string::npos ||
-        accept.find("text/event-stream") == std::string::npos) {
+    const auto* accept = headers.get_value_ptr("Accept");
+    if (accept == nullptr ||
+        accept->find("application/json") == std::string::npos ||
+        accept->find("text/event-stream") == std::string::npos) {
         return std::unexpected(McpError::protocol_error("Accept must include JSON and SSE"));
     }
-    const std::string version = headers.get_value("MCP-Protocol-Version");
-    if (version.empty() || version != parsed.request.meta.protocolVersion) {
+    const auto* version = headers.get_value_ptr("MCP-Protocol-Version");
+    if (version == nullptr || version->empty() || *version != parsed.request.meta.protocolVersion) {
         return std::unexpected(McpError::protocol_error("MCP-Protocol-Version header mismatch"));
     }
     auto name = header_name(request, parsed);
@@ -604,6 +699,7 @@ void McpHttpServer::reap_subscriptions()
             link = &subscription->next;
             continue;
         }
+        unindex_subscription(subscription);
         auto finished = std::move(*link);
         *link = std::move(finished->next);
     }
@@ -906,8 +1002,8 @@ galay::kernel::Task<void> McpHttpServer::process(http::HttpConn& conn,
         co_return;
     }
     if (inbound->kind == InboundKind::Notification) {
-        const std::string hdr_method = request.header().header_pairs().get_value("Mcp-Method");
-        if (!hdr_method.empty() && hdr_method != inbound->notification.method) {
+        const auto* hdr_method = request.header().header_pairs().get_value_ptr("Mcp-Method");
+        if (hdr_method != nullptr && !hdr_method->empty() && *hdr_method != inbound->notification.method) {
             detail::log_task_status(
                 co_await finish_and_send(
                     error(std::nullopt, ErrorCodes::HEADER_MISMATCH, "Header mismatch", "Mcp-Method header mismatch", 400)),

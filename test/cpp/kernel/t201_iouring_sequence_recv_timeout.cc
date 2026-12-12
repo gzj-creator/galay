@@ -71,6 +71,14 @@ int main()
     assert(std::memcmp(received, payload, sizeof(payload)) == 0);
     assert(::close(sockets[0]) == 0);
     assert(::close(sockets[1]) == 0);
+    reactor.stop_accepts();
+    reactor.stop_non_accepts();
+    assert(ring.enter_ring_fd == ring.ring_fd);
+    assert(error.load() == 0);
+    int setup_error = 0;
+    auto* replacement = io_uring_setup_buf_ring(&ring, 8, 0, 0, &setup_error);
+    assert(replacement != nullptr && setup_error == 0);
+    assert(io_uring_free_buf_ring(&ring, replacement, 8, 0) == 0);
 
     // Cross-thread ~IOController() recycling provided buffers while reactor polls/tears down.
     {

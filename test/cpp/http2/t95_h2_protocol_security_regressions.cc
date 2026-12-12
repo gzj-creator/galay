@@ -1004,6 +1004,63 @@ void test_p2_h2_unknown_frame_trailers_and_decode_target_regressions()
         require(ok.has_value() && *ok,
                 "P2-26: trailer HEADERS without END_STREAM must emit RST_STREAM(PROTOCOL_ERROR)");
     }
+
+    // 5. PERF-H11, PERF-15, PERF-16: Http2StreamPool buffer shrinking, get_header_view,
+    {
+        Http2StreamPool pool(8);
+        {
+            auto s = pool.acquire(1);
+            s->append_request_data(std::string(128 * 1024, 'R'));
+            s->response().set_body(std::string(128 * 1024, 'S'));
+            s->append_header_block(std::string(64 * 1024, 'H'));
+            s->close_frame_queue();
+            s->request().headers.push_back({"x-trace", "abc-123"});
+            require(s->request().get_header_view("x-trace") == "abc-123",
+                    "PERF-15: get_header_view failed");
+        } // s released back to pool -> must immediately shrink >16KB buffers!
+        {
+            auto s2 = pool.acquire(3);
+            require(!s2->is_frame_queue_closed() && !s2->get_frame().await_ready(),
+                    "reused stream still contains a previous frame or close marker");
+            require(s2->response().body.capacity() <= 16384 &&
+                        s2->header_block().capacity() <= 16384,
+                    "PERF-H11: Http2StreamPool retained oversized response/header capacity");
+        }
+
+        // PERF-16: Oversized header (> 3/4 of 4096B dynamic table) must NOT evict existing dynamic entries
+        HpackEncoder enc;
+        HpackDecoder dec;
+        const auto b1 = enc.encode({{"x-small-cached", "keep-me"}});
+        require(dec.decode(b1).has_value() && enc.dynamic_table().count() == 1,
+                "PERF-16: initial small header should enter dynamic table");
+        const std::string huge_val(3500, 'J');
+        const auto b2 = enc.encode({{"x-giant-jwt", huge_val}, {"x-small-cached", "keep-me"}});
+        const auto d2 = dec.decode(b2);
+        require(d2.has_value() && d2->size() == 2 &&
+                    (*d2)[0].value == huge_val &&
+                    (*d2)[1].value == "keep-me" &&
+                    enc.dynamic_table().count() == 1 &&
+                    enc.dynamic_table().get(0)->name == "x-small-cached",
+                "PERF-16: oversized header evicted existing HPACK dynamic table entries");
+
+        struct DummyCfg {
+            std::vector<H2StaticRoute> static_routes;
+        } cfg;
+        cfg.static_routes.push_back(make_h2_static_route("/healthz", H2StaticResponse{.status = 200, .body = "ok"}));
+        cfg.static_routes.push_back(make_h2_static_route("/readyz", H2StaticResponse{.status = 204, .body = ""}));
+        Http2RuntimeConfig rt_cfg;
+        rt_cfg.from(cfg);
+        require(rt_cfg.find_static_route("/healthz") != nullptr &&
+                    rt_cfg.find_static_route("/healthz")->response.body == "ok" &&
+                    rt_cfg.find_static_route("/missing") == nullptr,
+                "PERF-16: Http2RuntimeConfig::find_static_route failed");
+        rt_cfg.static_routes[0].path = "/livez";
+        require(!rt_cfg.find_static_route("/healthz") && rt_cfg.find_static_route("/livez"),
+                "same-size route replacement left stale entries");
+        rt_cfg.static_routes[0].path = "/readyz";
+        require(rt_cfg.find_static_route("/readyz") == &rt_cfg.static_routes.front(),
+                "duplicate routes must preserve first-match ordering");
+    }
 }
 
 } // namespace

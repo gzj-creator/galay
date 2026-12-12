@@ -531,9 +531,41 @@ bool test_p2_ssl_context_alpn_bio_error_and_deferred_read_error()
     // P2-14: Deferred read error storage on SslEngine round-trips cleanly across take_deferred_read_error
     cli_bio.engine.set_deferred_read_error(hs_res.error());
     auto taken = cli_bio.engine.take_deferred_read_error();
-    return require_cond(taken.has_value() && taken->ssl_error() == hs_res.error().ssl_error() &&
-                        !cli_bio.engine.take_deferred_read_error().has_value(),
-                        "P2-14 deferred read error round-trip failed");
+    if (!require_cond(taken.has_value() && taken->ssl_error() == hs_res.error().ssl_error() &&
+                      !cli_bio.engine.take_deferred_read_error().has_value(),
+                      "P2-14 deferred read error round-trip failed")) {
+        return false;
+    }
+
+    // PERF-H07 & PERF-07: SslSpanSendMachine stays compact (<256B, no inline 16KB array)
+    // and coalesces {200B header, 40000B body} into [16384B record, 23816B zero-copy remainder].
+    static_assert(sizeof(galay::ssl::detail::SslSpanSendMachine) < 256,
+                  "PERF-H07: SslSpanSendMachine must not embed inline 16KB array");
+    const std::string small_hdr(200, 'H');
+    const std::string big_body(40000, 'B');
+    std::array<std::string_view, 2> segs{small_hdr, big_body};
+    galay::ssl::detail::SslSpanSendMachine machine(segs);
+    const auto a1 = machine.advance();
+    if (!require_cond(a1.signal == SslMachineSignal::kSend &&
+                          a1.write_length == galay::ssl::detail::kSslBatchCoalesceCap &&
+                          std::memcmp(a1.write_buffer, small_hdr.data(), 200) == 0 &&
+                          std::memcmp(a1.write_buffer + 200, big_body.data(), galay::ssl::detail::kSslBatchCoalesceCap - 200) == 0,
+                      "PERF-07: first record did not coalesce header + body prefix to 16384B")) {
+        return false;
+    }
+    machine.on_send(a1.write_length);
+    const auto a2 = machine.advance();
+    if (!require_cond(a2.signal == SslMachineSignal::kSend &&
+                          a2.write_buffer == big_body.data() + (galay::ssl::detail::kSslBatchCoalesceCap - 200) &&
+                          a2.write_length == 40000 - (galay::ssl::detail::kSslBatchCoalesceCap - 200),
+                      "PERF-07: remainder of large body was not sent zero-copy")) {
+        return false;
+    }
+    machine.on_send(a2.write_length);
+    const auto a3 = machine.advance();
+    return require_cond(a3.signal == SslMachineSignal::kComplete &&
+                            a3.result.has_value() && **a3.result == 40200,
+                        "PERF-07: total sent bytes mismatch");
 }
 
 } // namespace

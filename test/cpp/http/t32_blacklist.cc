@@ -360,6 +360,31 @@ void expect_response_blocked(const std::string& response, const char* message)
     }
 }
 
+void test_global_tracking_capacity()
+{
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+    BlackListConfig config;
+    BlackListConfig::IntervalBlockPolicy policy;
+    policy.max_attempts_per_interval = 1;
+    policy.interval = 30s;
+    config.policy = policy;
+    config.set_max_tracked_entries(1).auto_close(false);
+    BlackList<AsyncTcpSocket> plugin(config);
+    auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    if (!runtime.start()) fail("tracking capacity runtime start failed");
+    AsyncTcpSocket socket(IPType::IPV4);
+    const Host first(IPType::IPV4, "192.0.2.1", 1000);
+    const Host second(IPType::IPV4, "192.0.2.2", 1000);
+    for (const auto& host : {first, second, first}) {
+        const auto allowed = runtime.block_on_io(plugin.handle(runtime, socket, host));
+        if (!allowed || !*allowed) fail("global tracking capacity did not evict the previous address");
+    }
+    const auto repeated = runtime.block_on_io(plugin.handle(runtime, socket, first));
+    runtime.stop();
+    if (!repeated || *repeated) fail("tracking capacity must retain the most recent address");
+    BlackList<AsyncTcpSocket>::clear_conn_info();
+}
+
 void test_count_limit_compatibility()
 {
     BlackList<AsyncTcpSocket>::clear_conn_info();
@@ -712,6 +737,7 @@ void test_blacklist_stops_downstream_accept_plugin_and_handler()
 int main()
 {
     test_config_snake_setters();
+    test_global_tracking_capacity();
     test_count_limit_compatibility();
     test_interval_block_policy_unblocks_and_resets_counter();
     test_interval_block_policy_blocks_all_when_limit_is_zero();

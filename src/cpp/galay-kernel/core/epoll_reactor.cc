@@ -424,7 +424,7 @@ int EpollReactor::flush_pending_changes() {
         // 非 ACCEPT 注册失败（或 ACCEPT 已被其他路径完成）：必须移除坏条目，
         // 避免 m_pending_changes 头部永久卡死导致 100% CPU 死循环并饿死同线程健康连接。
         erase_pending_change(index);
-        fail_parked_controller_awaitables(controller, wakers_to_wake);
+        detail::fail_parked_controller_awaitables(controller, wakers_to_wake);
         retire_registration_entry(controller);
     }
 

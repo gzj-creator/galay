@@ -123,7 +123,9 @@ namespace galay::redis::protocol
         }
 
         const auto& target_host = std::as_const(*resolved);
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+        const auto deadline = timeout_ms > 0
+            ? (std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms))
+            : std::chrono::steady_clock::time_point::max();
         const int connect_result = ::connect(m_socket_fd, target_host.sock_addr(), target_host.addr_len());
         if (connect_result < 0) {
             if (errno != EINPROGRESS) {
@@ -135,7 +137,7 @@ namespace galay::redis::protocol
             }
 
             while (true) {
-                int wait_ms = 0;
+                int wait_ms = -1;
                 if (timeout_ms > 0) {
                     const auto now = std::chrono::steady_clock::now();
                     if (now >= deadline) {
@@ -200,17 +202,6 @@ namespace galay::redis::protocol
                 "Failed to restore blocking mode: " + std::string(std::strerror(saved_errno))));
         }
 
-        if (timeout_ms > 0) {
-            if (!apply_socket_timeout_opt(m_socket_fd, SO_RCVTIMEO, timeout_ms) ||
-                !apply_socket_timeout_opt(m_socket_fd, SO_SNDTIMEO, timeout_ms)) {
-                const int saved_errno = errno;
-                disconnect();
-                return std::unexpected(RedisError(
-                    RedisErrorType::kConnection,
-                    "Failed to configure socket I/O timeouts: " + std::string(std::strerror(saved_errno))));
-            }
-        }
-
 #ifdef SO_NOSIGPIPE
         {
             int no_sigpipe = 1;
@@ -220,6 +211,10 @@ namespace galay::redis::protocol
 #endif
 
         m_connected = true;
+        if (auto timeouts = set_io_timeouts(timeout_ms, timeout_ms); !timeouts) {
+            disconnect();
+            return timeouts;
+        }
         return {};
     }
 

@@ -74,21 +74,33 @@ namespace galay::redis
          * @param expected_replies 期望的回复数量
          */
         explicit RedisBorrowedCommand(const std::string& encoded,
-                                      size_t expected_replies = 1) noexcept
+                                      size_t expected_replies = 1,
+                                      uint8_t state_flags = 0) noexcept
             : m_encoded(encoded)
             , m_expected_replies(expected_replies)
+            , m_state_flags(state_flags)
         {
         }
 
-        RedisBorrowedCommand(std::string&&, size_t = 1) = delete;       ///< 禁止右值构造
-        RedisBorrowedCommand(std::string_view, size_t = 1) = delete;    ///< 禁止 string_view 构造
+        explicit RedisBorrowedCommand(const RedisEncodedCommand& cmd) noexcept
+            : m_encoded(cmd.encoded)
+            , m_expected_replies(cmd.expected_replies)
+            , m_state_flags(cmd.state_flags)
+        {
+        }
+
+        RedisBorrowedCommand(std::string&&, size_t = 1, uint8_t = 0) = delete;       ///< 禁止右值构造
+        RedisBorrowedCommand(std::string_view, size_t = 1, uint8_t = 0) = delete;    ///< 禁止 string_view 构造
+        RedisBorrowedCommand(RedisEncodedCommand&&) = delete;                        ///< 禁止临时包借用
 
         [[nodiscard]] std::string_view encoded() const noexcept { return m_encoded; }
         [[nodiscard]] size_t expected_replies() const noexcept { return m_expected_replies; }
+        [[nodiscard]] uint8_t state_flags() const noexcept { return m_state_flags; }
 
     private:
         std::string_view m_encoded;          ///< 编码后的命令视图
         size_t m_expected_replies = 1;       ///< 期望的回复数量
+        uint8_t m_state_flags = 0;           ///< 构建期预计算的状态特征位
     };
 
     /**
@@ -391,9 +403,8 @@ namespace galay::redis
 
         void set_closed(bool closed)
         {
-            m_is_closed = closed;
+            m_state.store(closed ? ConnectionState::kClosed : ConnectionState::kIdle, std::memory_order_release);
             if (closed) {
-                m_is_connected = false;
                 m_ring_buffer.clear();
                 m_parse_buffer.clear();
                 m_parser.reset();
@@ -401,21 +412,22 @@ namespace galay::redis
             }
         }
 
-        void set_connected(bool connected) noexcept { m_is_connected = connected; }
-        [[nodiscard]] bool is_connected() const noexcept { return m_is_connected && !m_is_closed; }
+        void set_connected(bool connected) noexcept
+        {
+            m_state.store(connected ? ConnectionState::kConnected : ConnectionState::kIdle, std::memory_order_release);
+        }
+        [[nodiscard]] bool is_connected() const noexcept
+        {
+            return m_state.load(std::memory_order_acquire) == ConnectionState::kConnected;
+        }
 
         auto close()
         {
-            m_is_closed = true;
-            m_is_connected = false;
-            m_ring_buffer.clear();
-            m_parse_buffer.clear();
-            m_parser.reset();
-            m_state_tracker.reset();
+            set_closed(true);
             return m_socket.close();
         }
 
-        bool is_closed() const { return m_is_closed; }
+        bool is_closed() const noexcept { return m_state.load(std::memory_order_acquire) == ConnectionState::kClosed; }
         [[nodiscard]] bool has_active_socket() const noexcept
         {
             return m_socket_used && m_socket.handle().fd >= 0;
@@ -441,8 +453,8 @@ namespace galay::redis
         IOScheduler* m_scheduler;                                              ///< IO 调度器
         IPType m_socket_ip_type = IPType::IPV4;                                ///< 当前套接字地址族
         bool m_socket_used = false;                                            ///< 当前套接字是否已发起过连接
-        bool m_is_connected = false;                                           ///< 是否已完成建连握手
-        bool m_is_closed = false;                                              ///< 连接关闭标志
+        enum class ConnectionState : uint8_t { kIdle, kConnected, kClosed };
+        std::atomic<ConnectionState> m_state{ConnectionState::kIdle};
         protocol::RespParser m_parser;                                         ///< 增量 RESP 协议解析器
     };
 

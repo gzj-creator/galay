@@ -180,7 +180,13 @@ namespace galay::http
         }
 
         if (is_chunked) {
-            auto body_iovecs = detail::slice_iovecs(iovecs, header_bytes);
+            std::array<iovec, 4> body_iov_scratch{};
+            std::vector<iovec> body_iov_overflow;
+            const auto body_iovecs = detail::slice_iovecs_view(
+                std::span<const iovec>(iovecs.data(), iovecs.size()),
+                header_bytes,
+                body_iov_scratch,
+                body_iov_overflow);
             if (body_iovecs.empty()) {
                 return {kNoError, newly_consumed};
             }

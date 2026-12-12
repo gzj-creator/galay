@@ -181,6 +181,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND GALAY_DISABLE_IOURING)
         TIMEOUT 40)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT GALAY_DISABLE_IOURING
        AND GALAY_LIBURING_INCLUDE_DIR AND GALAY_LIBURING_LIBRARY)
+    set_tests_properties(kernel.runtime PROPERTIES RUN_SERIAL TRUE)
     # io_uring's default queue depth is finite; this verifies the logical stop
     # boundary at a size that fits the current registration/backpressure path.
     add_test(NAME kernel.runtime_pending_accept_uring_2k

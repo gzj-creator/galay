@@ -1184,7 +1184,7 @@ private:
         m_buffer = std::move(other.m_buffer);
         m_payload_buffer = std::move(other.m_payload_buffer);
         m_writev_cursor = std::move(other.m_writev_cursor);
-        m_remaining_bytes = other.m_remaining_bytes;
+        m_sent_bytes = other.m_sent_bytes;
         m_operation_counters = other.m_operation_counters;
         m_fast_path_counters = other.m_fast_path_counters;
         for (size_t i = 0; i < sizeof(m_masking_key); ++i) {
@@ -1210,7 +1210,7 @@ private:
                 iovs[i].iov_base = m_payload_buffer.data() + offset;
             }
         }
-        m_remaining_bytes = is_tcp_socket_v<SocketType>
+        m_remaining_bytes = !m_writev_cursor.empty()
             ? m_writev_cursor.remaining_bytes()
             : other.m_remaining_bytes;
         other.reset_pending_state();
@@ -1440,28 +1440,27 @@ public:
         m_payload_buffer.clear();
         m_writev_cursor.clear();
         m_remaining_bytes = 0;
+        m_sent_bytes = 0;
     }
 
     void update_remaining(size_t bytes_sent) {
         if (bytes_sent >= m_remaining_bytes) {
-            m_remaining_bytes = 0;
-            m_buffer.clear();
+            reset_pending_state();
         } else {
             m_remaining_bytes -= bytes_sent;
+            m_sent_bytes += bytes_sent;
         }
     }
 
     void update_remaining_writev(size_t bytes_sent) {
         const size_t advanced = m_writev_cursor.advance(bytes_sent);
         if (advanced >= m_remaining_bytes) {
-            m_remaining_bytes = 0;
-            m_buffer.clear();
-            m_payload_buffer.clear();
-            m_writev_cursor.clear();
+            reset_pending_state();
             return;
         }
 
         m_remaining_bytes -= advanced;
+        m_sent_bytes += advanced;
     }
 
     size_t get_remaining_bytes() const {
@@ -1473,7 +1472,7 @@ public:
     }
 
     size_t sent_bytes() const {
-        return m_buffer.size() - m_remaining_bytes;
+        return m_sent_bytes;
     }
 
     const iovec* get_iovecs_data() const {
@@ -1494,6 +1493,7 @@ private:
     std::string m_payload_buffer;
     IoVecCursor m_writev_cursor;
     size_t m_remaining_bytes;
+    size_t m_sent_bytes = 0;
     OperationCounters m_operation_counters;
     FastPathCounters m_fast_path_counters;
     uint8_t m_masking_key[4];

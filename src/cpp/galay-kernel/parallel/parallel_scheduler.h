@@ -277,8 +277,9 @@ private:
 
     void notify_worker() noexcept
     {
-        m_wake_seq.fetch_add(1, std::memory_order_seq_cst);
-        if (m_sleeping.load(std::memory_order_seq_cst)) {
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        if (m_sleeping.load(std::memory_order_relaxed)) {
+            m_wake_seq.fetch_add(1, std::memory_order_acq_rel);
             m_wake_seq.notify_one();
         }
     }
@@ -292,7 +293,7 @@ private:
     std::atomic<bool> m_sleeping{false};                               ///< worker 是否正在睡眠等待
     alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态（worker 就绪后置为 true）
     std::atomic<bool> m_worker_active{false};                          ///< worker 线程仍在执行（含停机排空阶段）
-    std::atomic<std::size_t> m_submission_count{0};                    ///< 正在进入普通队列的提交者数量
+    alignas(::galay::utils::kCacheLineSize) std::atomic<std::size_t> m_submission_count{0}; ///< 正在进入普通队列的提交者数量
 };
 
 } // namespace galay::kernel

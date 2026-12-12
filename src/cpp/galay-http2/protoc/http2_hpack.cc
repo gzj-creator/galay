@@ -5328,6 +5328,14 @@ void HpackEncoder::encode_field(const Http2HeaderField& field, std::string& outp
     const size_t name_idx = static_idx > 0
         ? static_idx
         : ((dyn_idx != SIZE_MAX && dyn_name_only) ? static_table.size() + dyn_idx + 1 : 0);
+
+    // 超过动态表容量 3/4 的超大头部改走 Literal without Indexing (0000xxxx)，避免单字段清空整张动态表
+    const size_t max_dyn_size = m_dynamic_table.max_size();
+    if (max_dyn_size == 0 || field.size() > (max_dyn_size * 3) / 4) {
+        encode_literal(name_idx, field.name, field.value, 4, 0x00, output);
+        return;
+    }
+
     encode_literal(name_idx, field.name, field.value, 6, 0x40, output);
     m_dynamic_table.add(field);
 }

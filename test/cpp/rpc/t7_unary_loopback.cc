@@ -16,7 +16,6 @@
 #include <iostream>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -59,15 +58,10 @@ public:
 };
 
 struct CallResult {
-    bool done = false;
+    std::atomic<bool> done{false};
     bool ok = true;
     std::string error;
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(22000 + (::getpid() % 20000));
-}
 
 void fail(CallResult& state, std::string message)
 {
@@ -207,11 +201,9 @@ Task<void> run_unary_client(uint16_t port, CallResult* state)
 
 int main()
 {
-    const uint16_t port = loopback_port();
-
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -239,7 +231,7 @@ int main()
     }
 
     CallResult state;
-    if (!schedule_task(runtime.get_next_io_scheduler(), run_unary_client(port, &state))) {
+    if (!schedule_task(runtime.get_next_io_scheduler(), run_unary_client(server.bound_port(), &state))) {
         runtime.stop();
         server.stop();
         std::cerr << "failed to schedule unary client\n";

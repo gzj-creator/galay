@@ -849,20 +849,56 @@ public:
     explicit RpcRequestWriteState(const RpcRequest& request)
         : m_request(&request)
     {
-        rebuild_iovecs();
+        prepare_header_and_metadata();
     }
 
 private:
     RpcRequestWriteState(const RpcRequestWriteState&) = delete;
     RpcRequestWriteState& operator=(const RpcRequestWriteState&) = delete;
 public:
-    RpcRequestWriteState(RpcRequestWriteState&&) = delete;
-    RpcRequestWriteState& operator=(RpcRequestWriteState&&) = delete;
+    RpcRequestWriteState(RpcRequestWriteState&& other) noexcept
+        : RpcWriteStateBase<RpcAwaitableResult>(std::move(other))
+        , m_request(other.m_request)
+        , m_header(other.m_header)
+        , m_metadata(std::move(other.m_metadata))
+        , m_service_len(other.m_service_len)
+        , m_method_len(other.m_method_len)
+        , m_iovecs_bound(false)
+    {
+        this->clear_iovecs();
+        other.m_iovecs_bound = false;
+    }
+
+    RpcRequestWriteState& operator=(RpcRequestWriteState&& other) noexcept
+    {
+        if (this != &other) {
+            RpcWriteStateBase<RpcAwaitableResult>::operator=(std::move(other));
+            m_request = other.m_request;
+            m_header = other.m_header;
+            m_metadata = std::move(other.m_metadata);
+            m_service_len = other.m_service_len;
+            m_method_len = other.m_method_len;
+            this->clear_iovecs();
+            m_iovecs_bound = false;
+            other.m_iovecs_bound = false;
+        }
+        return *this;
+    }
+
+    bool prepare_write_iovecs()
+    {
+        if (has_write_error()) {
+            return false;
+        }
+        if (!m_iovecs_bound) {
+            m_iovecs_bound = true;
+            bind_iovecs();
+        }
+        return true;
+    }
 
 private:
-    /// @brief 重建iovec数组
-    /// @return 无返回值
-    void rebuild_iovecs()
+    void prepare_header_and_metadata()
     {
         auto validation = m_request->validate_for_write();
         if (!validation.has_value()) {
@@ -870,7 +906,6 @@ private:
             return;
         }
 
-        RpcPayloadView payload_view = m_request->payload_view();
         const size_t body_size = m_request->serialized_body_size();
 
         RpcHeader header;
@@ -886,7 +921,11 @@ private:
         m_service_len = rpc_htons(static_cast<uint16_t>(m_request->service_name().size()));
         m_method_len = rpc_htons(static_cast<uint16_t>(m_request->method_name().size()));
         rebuild_metadata_buffer();
+    }
 
+    void bind_iovecs()
+    {
+        RpcPayloadView payload_view = m_request->payload_view();
         clear_iovecs();
         push_iovec(m_header.data(), RPC_HEADER_SIZE);
         if (!m_metadata.empty()) {
@@ -953,6 +992,7 @@ private:
     std::vector<char> m_metadata;                     ///< 序列化后的metadata缓冲区
     uint16_t m_service_len = 0;                       ///< 网络字节序的服务名长度
     uint16_t m_method_len = 0;                        ///< 网络字节序的方法名长度
+    bool m_iovecs_bound = false;
 };
 
 /**
@@ -971,20 +1011,52 @@ public:
     explicit RpcResponseWriteState(const RpcResponse& response)
         : m_response(&response)
     {
-        rebuild_iovecs();
+        prepare_header();
     }
 
 private:
     RpcResponseWriteState(const RpcResponseWriteState&) = delete;
     RpcResponseWriteState& operator=(const RpcResponseWriteState&) = delete;
 public:
-    RpcResponseWriteState(RpcResponseWriteState&&) = delete;
-    RpcResponseWriteState& operator=(RpcResponseWriteState&&) = delete;
+    RpcResponseWriteState(RpcResponseWriteState&& other) noexcept
+        : RpcWriteStateBase<RpcAwaitableResult>(std::move(other))
+        , m_response(other.m_response)
+        , m_header(other.m_header)
+        , m_error_code(other.m_error_code)
+        , m_iovecs_bound(false)
+    {
+        this->clear_iovecs();
+        other.m_iovecs_bound = false;
+    }
+
+    RpcResponseWriteState& operator=(RpcResponseWriteState&& other) noexcept
+    {
+        if (this != &other) {
+            RpcWriteStateBase<RpcAwaitableResult>::operator=(std::move(other));
+            m_response = other.m_response;
+            m_header = other.m_header;
+            m_error_code = other.m_error_code;
+            this->clear_iovecs();
+            m_iovecs_bound = false;
+            other.m_iovecs_bound = false;
+        }
+        return *this;
+    }
+
+    bool prepare_write_iovecs()
+    {
+        if (has_write_error()) {
+            return false;
+        }
+        if (!m_iovecs_bound) {
+            m_iovecs_bound = true;
+            bind_iovecs();
+        }
+        return true;
+    }
 
 private:
-    /// @brief 重建iovec数组
-    /// @return 无返回值
-    void rebuild_iovecs()
+    void prepare_header()
     {
         auto validation = m_response->validate_for_write();
         if (!validation.has_value()) {
@@ -1003,7 +1075,11 @@ private:
         header.serialize(m_header.data());
 
         m_error_code = rpc_htons(static_cast<uint16_t>(m_response->error_code()));
+    }
 
+    void bind_iovecs()
+    {
+        RpcPayloadView payload_view = m_response->payload_view();
         clear_iovecs();
         push_iovec(m_header.data(), RPC_HEADER_SIZE);
         push_iovec(&m_error_code, sizeof(m_error_code));
@@ -1020,6 +1096,7 @@ private:
     const RpcResponse* m_response = nullptr;          ///< 响应对象指针
     std::array<char, RPC_HEADER_SIZE> m_header{};     ///< 序列化后的头部缓冲区
     uint16_t m_error_code = 0;                         ///< 网络字节序的错误码
+    bool m_iovecs_bound = false;
 };
 
 template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
@@ -1124,7 +1201,7 @@ public:
             this->m_linear_scratch,
             [this](const char* data, size_t len) -> galay::utils::RingScanStep<RpcError> {
                 if (len < RPC_HEADER_SIZE) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    return galay::utils::RingScanStep<RpcError>::need_more(RPC_HEADER_SIZE);
                 }
                 RpcRequestView view{};
                 auto parsed = try_parse_request_view_contiguous(
@@ -1137,7 +1214,11 @@ public:
                     return galay::utils::RingScanStep<RpcError>::fail(std::move(parsed.error()));
                 }
                 if (*parsed == 0) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    RpcHeader hdr;
+                    const size_t needed = hdr.deserialize(data)
+                        ? (RPC_HEADER_SIZE + static_cast<size_t>(hdr.m_body_length))
+                        : 0;
+                    return galay::utils::RingScanStep<RpcError>::need_more(needed);
                 }
                 return galay::utils::RingScanStep<RpcError>::advance(
                     *parsed, galay::utils::invoke_batch_visitor(m_visitor, view));
@@ -1202,7 +1283,7 @@ public:
             this->m_linear_scratch,
             [this](const char* data, size_t len) -> galay::utils::RingScanStep<RpcError> {
                 if (len < RPC_HEADER_SIZE) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    return galay::utils::RingScanStep<RpcError>::need_more(RPC_HEADER_SIZE);
                 }
                 RpcResponseView view{};
                 auto parsed = try_parse_response_view_contiguous(
@@ -1214,7 +1295,11 @@ public:
                     return galay::utils::RingScanStep<RpcError>::fail(std::move(parsed.error()));
                 }
                 if (*parsed == 0) {
-                    return galay::utils::RingScanStep<RpcError>::need_more();
+                    RpcHeader hdr;
+                    const size_t needed = hdr.deserialize(data)
+                        ? (RPC_HEADER_SIZE + static_cast<size_t>(hdr.m_body_length))
+                        : 0;
+                    return galay::utils::RingScanStep<RpcError>::need_more(needed);
                 }
                 return galay::utils::RingScanStep<RpcError>::advance(
                     *parsed, galay::utils::invoke_batch_visitor(m_visitor, view));
@@ -1246,8 +1331,8 @@ private:
     RpcBatchRequestsWriteState(const RpcBatchRequestsWriteState&) = delete;
     RpcBatchRequestsWriteState& operator=(const RpcBatchRequestsWriteState&) = delete;
 public:
-    RpcBatchRequestsWriteState(RpcBatchRequestsWriteState&&) = delete;
-    RpcBatchRequestsWriteState& operator=(RpcBatchRequestsWriteState&&) = delete;
+    RpcBatchRequestsWriteState(RpcBatchRequestsWriteState&&) noexcept = default;
+    RpcBatchRequestsWriteState& operator=(RpcBatchRequestsWriteState&&) noexcept = default;
 
 private:
     void build_batch(std::span<const RpcRequest> requests) {
@@ -1374,8 +1459,8 @@ private:
     RpcBatchResponsesWriteState(const RpcBatchResponsesWriteState&) = delete;
     RpcBatchResponsesWriteState& operator=(const RpcBatchResponsesWriteState&) = delete;
 public:
-    RpcBatchResponsesWriteState(RpcBatchResponsesWriteState&&) = delete;
-    RpcBatchResponsesWriteState& operator=(RpcBatchResponsesWriteState&&) = delete;
+    RpcBatchResponsesWriteState(RpcBatchResponsesWriteState&&) noexcept = default;
+    RpcBatchResponsesWriteState& operator=(RpcBatchResponsesWriteState&&) noexcept = default;
 
 private:
     void build_batch(std::span<const RpcResponse> responses) {
@@ -1565,11 +1650,10 @@ public:
      * @param socket Socket引用
      */
     SendRpcRequestAwaitable(const RpcRequest& request, SocketType& socket)
-        : m_state(std::make_shared<detail::RpcRequestWriteState>(request))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcWritevMachine<detail::RpcRequestWriteState>(m_state))
+                detail::RpcWritevMachine<detail::RpcRequestWriteState>(request))
                 .build())
     {}
 
@@ -1582,9 +1666,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcWritevMachine<detail::RpcRequestWriteState>>;
 
-    std::shared_ptr<detail::RpcRequestWriteState> m_state;  ///< 写入状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -1609,11 +1690,10 @@ public:
      * @param socket Socket引用
      */
     SendRpcResponseAwaitable(const RpcResponse& response, SocketType& socket)
-        : m_state(std::make_shared<detail::RpcResponseWriteState>(response))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcWritevMachine<detail::RpcResponseWriteState>(m_state))
+                detail::RpcWritevMachine<detail::RpcResponseWriteState>(response))
                 .build())
     {}
 
@@ -1626,9 +1706,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcWritevMachine<detail::RpcResponseWriteState>>;
 
-    std::shared_ptr<detail::RpcResponseWriteState> m_state;  ///< 写入状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -1653,11 +1730,10 @@ public:
      * @param socket Socket引用
      */
     SendRawDataAwaitable(std::vector<char>&& data, SocketType& socket)
-        : m_state(std::make_shared<detail::RpcVectorWriteState>(std::move(data)))
-        , m_inner(
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcWritevMachine<detail::RpcVectorWriteState>(m_state))
+                detail::RpcWritevMachine<detail::RpcVectorWriteState>(std::move(data)))
                 .build())
     {}
 
@@ -1670,9 +1746,6 @@ private:
     using InnerAwaitable =
         StateMachineAwaitable<detail::RpcWritevMachine<detail::RpcVectorWriteState>>;
 
-    std::shared_ptr<detail::RpcVectorWriteState> m_state;  ///< 写入状态
-
-private:
     InnerAwaitable m_inner;  ///< 内部状态机等待体
 };
 
@@ -1870,12 +1943,12 @@ public:
     friend class ForwardingAwaitable<SendRpcWriteStateAwaitable<SocketType, WriteStateT>>;
     using Result = detail::RpcAwaitableResult;
 
-    SendRpcWriteStateAwaitable(std::shared_ptr<WriteStateT> state, SocketType& socket)
-        : m_state(std::move(state))
-        , m_inner(
+    template<typename... Args>
+    explicit SendRpcWriteStateAwaitable(SocketType& socket, Args&&... args)
+        : m_inner(
             AwaitableBuilder<Result>::from_state_machine(
                 socket.controller(),
-                detail::RpcWritevMachine<WriteStateT>(m_state))
+                detail::RpcWritevMachine<WriteStateT>(std::forward<Args>(args)...))
                 .build()) {}
 
     SendRpcWriteStateAwaitable(SendRpcWriteStateAwaitable&&) noexcept = default;
@@ -1885,7 +1958,6 @@ public:
 
 private:
     using InnerAwaitable = StateMachineAwaitable<detail::RpcWritevMachine<WriteStateT>>;
-    std::shared_ptr<WriteStateT> m_state;
     InnerAwaitable m_inner;
 };
 
@@ -2043,7 +2115,7 @@ public:
      */
     auto send_requests(std::span<const RpcRequest> requests) {
         return SendRpcWriteStateAwaitable<SocketType, detail::RpcBatchRequestsWriteState>(
-            std::make_shared<detail::RpcBatchRequestsWriteState>(requests), m_socket);
+            m_socket, requests);
     }
 
     /**
@@ -2061,7 +2133,7 @@ public:
      */
     auto send_responses(std::span<const RpcResponse> responses) {
         return SendRpcWriteStateAwaitable<SocketType, detail::RpcBatchResponsesWriteState>(
-            std::make_shared<detail::RpcBatchResponsesWriteState>(responses), m_socket);
+            m_socket, responses);
     }
 
     /**
@@ -2085,7 +2157,7 @@ public:
 
     auto send_raw(std::string&& data) {
         return SendRpcWriteStateAwaitable<SocketType, detail::RpcStringWriteState>(
-            std::make_shared<detail::RpcStringWriteState>(std::move(data)), m_socket);
+            m_socket, std::move(data));
     }
 
     /**

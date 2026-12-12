@@ -26,6 +26,7 @@ namespace galay::redis
         , m_arg_slices(std::move(other.m_arg_slices))
         , m_commands(std::move(other.m_commands))
         , m_views_dirty(true)
+        , m_state_flags(std::exchange(other.m_state_flags, kRedisCmdFlagKnown))
     {
         other.m_arg_views.clear();
         other.m_command_views.clear();
@@ -41,6 +42,7 @@ namespace galay::redis
             m_arg_views.clear();
             m_command_views.clear();
             m_views_dirty = true;
+            m_state_flags = std::exchange(other.m_state_flags, kRedisCmdFlagKnown);
             other.m_arg_views.clear();
             other.m_command_views.clear();
             other.m_views_dirty = true;
@@ -55,6 +57,7 @@ namespace galay::redis
         cloned.m_arg_slices = m_arg_slices;
         cloned.m_commands = m_commands;
         cloned.m_views_dirty = true;
+        cloned.m_state_flags = m_state_flags;
         return cloned;
     }
 
@@ -66,6 +69,7 @@ namespace galay::redis
         m_arg_views.clear();
         m_command_views.clear();
         m_views_dirty = true;
+        m_state_flags = kRedisCmdFlagKnown;
     }
 
     void RedisCommandBuilder::reserve(size_t command_count, size_t arg_count, size_t storage_bytes)
@@ -116,6 +120,7 @@ namespace galay::redis
         }
         const Slice encoded_slice{encoded_offset, m_encoded.size() - encoded_offset};
         m_commands.push_back(CommandMeta{command_slice, arg_offset, args.size(), encoded_slice});
+        m_state_flags = detail::advance_redis_command_state_flags(m_state_flags, cmd);
         m_views_dirty = true;
         return *this;
     }
@@ -154,15 +159,18 @@ namespace galay::redis
         RedisEncodedCommand out;
         out.encoded = m_encoded;
         out.expected_replies = replies;
+        out.state_flags = m_commands.empty() ? 0 : m_state_flags;
         return out;
     }
 
     RedisEncodedCommand RedisCommandBuilder::release()
     {
         const size_t replies = m_commands.empty() ? 1 : m_commands.size();
+        const uint8_t flags = m_commands.empty() ? 0 : m_state_flags;
         RedisEncodedCommand out;
         out.encoded = std::move(m_encoded);
         out.expected_replies = replies;
+        out.state_flags = flags;
         clear();
         return out;
     }
@@ -219,6 +227,7 @@ namespace galay::redis
     {
         RedisEncodedCommand result;
         result.expected_replies = normalize_expected_replies(expected_replies);
+        result.state_flags = detail::advance_redis_command_state_flags(kRedisCmdFlagKnown, cmd);
         result.encoded.reserve(m_encoder.estimate_command_bytes(cmd, args));
         m_encoder.append_command_fast(result.encoded, cmd, args);
         return result;
@@ -239,6 +248,7 @@ namespace galay::redis
     {
         RedisEncodedCommand result;
         result.expected_replies = normalize_expected_replies(expected_replies);
+        result.state_flags = detail::advance_redis_command_state_flags(kRedisCmdFlagKnown, cmd);
         result.encoded.reserve(m_encoder.estimate_command_bytes(cmd, args));
         m_encoder.append_command_fast(result.encoded, cmd, args);
         return result;

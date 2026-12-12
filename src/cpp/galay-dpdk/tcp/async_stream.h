@@ -262,52 +262,100 @@ public:
         }
 
         bool try_consume_rx(char* dst, size_t max_len, size_t& out_total, bool& out_notify_consume) noexcept {
+            static constexpr size_t kDetachBatch = 16;
             size_t total = 0;
-            size_t extra_consumed = 0;
+            bool consumed_any = false;
             out_notify_consume = false;
-            {
-                RxHeadLock lock(rx_head_busy);
-                if (closed.load(std::memory_order_acquire)) {
-                    return false;
-                }
-                std::optional<galay::tcp::TcpPayload> chunk = std::move(rx_current);
-                rx_current.reset();
-                if (!chunk.has_value()) {
-                    galay::tcp::TcpPayload first;
-                    if (!rx_queue.try_dequeue(first)) {
-                        return false;
-                    }
-                    chunk.emplace(std::move(first));
-                }
-                for (;;) {
-                    const auto bytes = chunk->bytes();
-                    const size_t take = std::min(bytes.size(), max_len - total);
-                    if (take > 0) {
-                        std::memcpy(dst + total, bytes.data(), take);
-                        total += take;
-                    }
-                    if (take < bytes.size()) {
-                        auto leftover = chunk->slice(take);
-                        chunk.reset();
-                        if (!closed.load(std::memory_order_acquire)) {
-                            rx_current.emplace(std::move(leftover));
-                        } else {
-                            extra_consumed += leftover.size();
+
+            while (true) {
+                std::array<galay::tcp::TcpPayload, kDetachBatch> detached{};
+                std::optional<galay::tcp::TcpPayload> deferred_discard{};
+                size_t detached_count = 0;
+                size_t batch_bytes = 0;
+                size_t extra_consumed = 0;
+                bool done = false;
+                {
+                    RxHeadLock lock(rx_head_busy);
+                    if (closed.load(std::memory_order_acquire)) {
+                        if (!consumed_any) {
+                            return false;
                         }
                         break;
                     }
-                    chunk.reset();
-                    if (total >= max_len || closed.load(std::memory_order_acquire)) {
-                        break;
+                    std::optional<galay::tcp::TcpPayload> chunk = std::move(rx_current);
+                    rx_current.reset();
+                    if (!chunk.has_value()) {
+                        galay::tcp::TcpPayload first;
+                        if (!rx_queue.try_dequeue(first)) {
+                            if (!consumed_any) {
+                                return false;
+                            }
+                            break;
+                        }
+                        chunk.emplace(std::move(first));
                     }
-                    galay::tcp::TcpPayload next;
-                    if (!rx_queue.try_dequeue(next)) {
-                        break;
+                    consumed_any = true;
+                    for (;;) {
+                        const size_t chunk_sz = chunk->size();
+                        const size_t rem = max_len - (total + batch_bytes);
+                        const size_t take = std::min(chunk_sz, rem);
+                        if (take < chunk_sz) {
+                            auto leftover = chunk->slice(take);
+                            if (take > 0) {
+                                detached[detached_count++] = chunk->slice(0, take);
+                                batch_bytes += take;
+                            }
+                            chunk.reset();
+                            if (!closed.load(std::memory_order_acquire)) {
+                                rx_current.emplace(std::move(leftover));
+                            } else {
+                                extra_consumed += leftover.size();
+                                deferred_discard.emplace(std::move(leftover));
+                            }
+                            done = true;
+                            break;
+                        }
+                        if (take > 0) {
+                            detached[detached_count++] = std::move(*chunk);
+                            batch_bytes += take;
+                        }
+                        chunk.reset();
+                        if (total + batch_bytes >= max_len || closed.load(std::memory_order_acquire)) {
+                            done = true;
+                            break;
+                        }
+                        if (detached_count + 1 >= kDetachBatch) {
+                            break;
+                        }
+                        galay::tcp::TcpPayload next;
+                        if (!rx_queue.try_dequeue(next)) {
+                            done = true;
+                            break;
+                        }
+                        chunk.emplace(std::move(next));
                     }
-                    chunk.emplace(std::move(next));
+                    if (const size_t consume_bytes = batch_bytes + extra_consumed; consume_bytes > 0) {
+                        if (pending_consume.fetch_add(consume_bytes, std::memory_order_acq_rel) == 0) {
+                            out_notify_consume = true;
+                        }
+                    }
                 }
-                if (const size_t consume_bytes = total + extra_consumed; consume_bytes > 0) {
-                    out_notify_consume = (pending_consume.fetch_add(consume_bytes, std::memory_order_acq_rel) == 0);
+
+                // 锁外完成大块载荷拷贝与底层 mbuf 归还，绝不在自旋锁内长时间停留阻塞 DPDK 轮询核。
+                size_t copied_in_batch = 0;
+                for (size_t i = 0; i < detached_count; ++i) {
+                    if (copied_in_batch < batch_bytes) {
+                        const auto bytes = detached[i].bytes();
+                        const size_t to_copy = std::min(bytes.size(), batch_bytes - copied_in_batch);
+                        if (to_copy > 0) {
+                            std::memcpy(dst + total + copied_in_batch, bytes.data(), to_copy);
+                            copied_in_batch += to_copy;
+                        }
+                    }
+                }
+                total += copied_in_batch;
+                if (done || total >= max_len) {
+                    break;
                 }
             }
             out_total = total;
@@ -604,16 +652,28 @@ private:
     }
 
     [[nodiscard]] static size_t drain_unread_rx_payloads(Channel& channel) noexcept {
+        static constexpr size_t kDrainBatch = 16;
         size_t unread_drained = 0;
-        Channel::RxHeadLock lock(channel.rx_head_busy);
-        if (channel.rx_current.has_value()) {
-            unread_drained += channel.rx_current->size();
-            channel.rx_current.reset();
-        }
-        galay::tcp::TcpPayload queued;
-        while (channel.rx_queue.try_dequeue(queued)) {
-            unread_drained += queued.size();
-            queued = galay::tcp::TcpPayload{};
+        for (;;) {
+            std::array<galay::tcp::TcpPayload, kDrainBatch> detached{};
+            size_t count = 0;
+            bool more = false;
+            {
+                Channel::RxHeadLock lock(channel.rx_head_busy);
+                if (channel.rx_current.has_value()) {
+                    unread_drained += channel.rx_current->size();
+                    detached[count++] = std::move(*channel.rx_current);
+                    channel.rx_current.reset();
+                }
+                while (count < kDrainBatch && channel.rx_queue.try_dequeue(detached[count])) {
+                    unread_drained += detached[count].size();
+                    ++count;
+                }
+                more = (count == kDrainBatch);
+            }
+            if (!more) {
+                break;
+            }
         }
         return unread_drained;
     }

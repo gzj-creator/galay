@@ -17,7 +17,10 @@ using namespace galay::rpc;
 
 namespace {
 
-std::vector<char> join_iovecs(const struct iovec* iovecs, size_t count) {
+std::vector<char> join_iovecs(auto& state) {
+    if (!state.prepare_write_iovecs()) return {};
+    const auto* iovecs = state.write_iovecs_data();
+    const auto count = state.write_iovecs_count();
     std::vector<char> out;
     size_t total = 0;
     for (size_t i = 0; i < count; ++i) {
@@ -47,7 +50,10 @@ void test_request_payload_split_across_iovecs(test::TestResultWriter& writer) {
     request.payload_view(RpcPayloadView{first.data(), first.size(), second.data(), second.size()});
 
     galay::rpc::detail::RpcRequestWriteState write_state(request);
-    auto serialized = join_iovecs(write_state.write_iovecs_data(), write_state.write_iovecs_count());
+    auto serialized = join_iovecs(write_state);
+    if (serialized.size() < second.size()) {
+        return writer.write_test_case("prepare split request", false);
+    }
     const size_t split_at = serialized.size() - second.size();
     auto iovecs = split_message(serialized, split_at);
 
@@ -67,10 +73,15 @@ void test_request_metadata_split_across_iovecs(test::TestResultWriter& writer) {
     RpcRequest request(1006, "BoundaryService", "metadata");
     const std::string payload = "body";
     request.payload(payload.data(), payload.size());
-    request.metadata().insert("authorization", "token");
+    if (!request.metadata().insert("authorization", "token")) {
+        return writer.write_test_case("insert request metadata", false);
+    }
 
     galay::rpc::detail::RpcRequestWriteState write_state(request);
-    auto serialized = join_iovecs(write_state.write_iovecs_data(), write_state.write_iovecs_count());
+    auto serialized = join_iovecs(write_state);
+    if (serialized.size() < RPC_HEADER_SIZE + 3) {
+        return writer.write_test_case("prepare request metadata", false);
+    }
     auto iovecs = split_message(serialized, RPC_HEADER_SIZE + 3);
 
     RpcRequest parsed;
@@ -95,7 +106,10 @@ void test_response_payload_split_across_iovecs(test::TestResultWriter& writer) {
     response.payload_view(RpcPayloadView{first.data(), first.size(), second.data(), second.size()});
 
     galay::rpc::detail::RpcResponseWriteState write_state(response);
-    auto serialized = join_iovecs(write_state.write_iovecs_data(), write_state.write_iovecs_count());
+    auto serialized = join_iovecs(write_state);
+    if (serialized.size() < second.size()) {
+        return writer.write_test_case("prepare split response", false);
+    }
     const size_t split_at = serialized.size() - second.size();
     auto iovecs = split_message(serialized, split_at);
 

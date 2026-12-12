@@ -375,6 +375,14 @@ ChunkParser::parse(const std::vector<iovec>& iovecs,
                    std::string& chunk_data,
                    size_t max_body_size)
 {
+    return parse(std::span<const iovec>(iovecs.data(), iovecs.size()), chunk_data, max_body_size);
+}
+
+std::expected<std::pair<bool, size_t>, HttpError>
+ChunkParser::parse(std::span<const iovec> iovecs,
+                   std::string& chunk_data,
+                   size_t max_body_size)
+{
     size_t consumed = 0;
     m_last_consumed = 0;
     m_last_produced_chunk = false;

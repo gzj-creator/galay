@@ -71,11 +71,6 @@ std::string suffix()
            std::to_string(std::chrono::duration_cast<std::chrono::microseconds>(now).count());
 }
 
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(43000 + (::getpid() % 8000));
-}
-
 int fail(const std::string& message)
 {
     std::cerr << message << "\n";
@@ -151,7 +146,6 @@ int main()
     const std::string instance_id = "instance-" + run_id;
     const std::string key_template = "{prefix}/custom/{service}/by/{instance}";
     const std::string expected_key = prefix + "/custom/EtcdEcho/by/" + instance_id;
-    const uint16_t port = loopback_port();
 
     RpcEtcdRegistryConfig registry_config;
     registry_config.endpoint = endpoint;
@@ -161,7 +155,7 @@ int main()
 
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -179,6 +173,7 @@ int main()
         return 1;
     }
 
+    const uint16_t port = server.bound_port();
     RpcEndpointInfo info;
     info.host = "127.0.0.1";
     info.port = port;

@@ -1088,29 +1088,20 @@ public:
             return std::vector<T>{};
         }
 
-        const size_t available = size();
+        std::vector<T> values;
+        const size_t limit = std::min(maxCount, values.max_size());
+        size_t available = std::min(limit, prefetched_count());
+        append_ready_streams();
+        for (auto* stream = m_readyHead; stream && available < limit; stream = stream->shared.readyNext) {
+            const uint64_t pending = stream->shared.published.load(std::memory_order_acquire) -
+                                     stream->consumer.localConsumed;
+            available += std::min<uint64_t>(pending, limit - available);
+        }
         if (available == 0) {
             return std::nullopt;
         }
-
-        std::vector<T> values;
-        const size_t limit = std::min({maxCount, available, values.max_size()});
-        values.reserve(limit);
-        while (values.size() < limit) {
-            auto cached = try_pop_prefetched_value();
-            if (!cached.has_value()) {
-                break;
-            }
-            values.push_back(std::move(*cached));
-        }
-        while (values.size() < limit) {
-            auto value = try_pop_next_value();
-            if (!value.has_value()) {
-                break;
-            }
-            values.push_back(std::move(*value));
-        }
-        if (values.empty()) {
+        values.reserve(available);
+        if (drain_to(values, available) == 0) {
             return std::nullopt;
         }
         return values;

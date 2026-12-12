@@ -95,13 +95,15 @@
                                      std::string encoded_command,
                                      size_t expected_replies,
                                      bool recv_only,
-                                     std::vector<RedisValue>* external_values = nullptr);
+                                     std::vector<RedisValue>* external_values = nullptr,
+                                     uint8_t state_flags = 0);
 
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::string_view encoded_command,
                                      size_t expected_replies,
                                      bool recv_only,
-                                     std::vector<RedisValue>* external_values = nullptr);
+                                     std::vector<RedisValue>* external_values = nullptr,
+                                     uint8_t state_flags = 0);
 
             RedisExchangeSharedState(RedisClient<Strategy>& client,
                                      std::span<const RedisCommandView> commands,
@@ -499,13 +501,15 @@
                                        std::string encoded_command,
                                        size_t expected_replies,
                                        bool recv_only,
-                                       std::vector<RedisValue>* external_values = nullptr);
+                                       std::vector<RedisValue>* external_values = nullptr,
+                                       uint8_t state_flags = 0);
 
             RedissExchangeSharedStateT(RedissClientImpl* impl,
                                        std::string_view encoded_command,
                                        size_t expected_replies,
                                        bool recv_only,
-                                       std::vector<RedisValue>* external_values = nullptr);
+                                       std::vector<RedisValue>* external_values = nullptr,
+                                       uint8_t state_flags = 0);
 
             [[nodiscard]] std::string_view active_encoded_view() const noexcept
             {

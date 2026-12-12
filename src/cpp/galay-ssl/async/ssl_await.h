@@ -1642,8 +1642,40 @@ inline SslCoalescedChunk select_ssl_coalesced_chunk(
     };
 }
 
+struct SslCoalesceScratchPool {
+    static constexpr size_t kMaxCached = 32;
+    std::unique_ptr<char[]> slots[kMaxCached]{};
+    size_t count = 0;
+
+    std::unique_ptr<char[]> acquire() noexcept
+    {
+        if (count > 0) {
+            return std::move(slots[--count]);
+        }
+        return std::unique_ptr<char[]>(new (std::nothrow) char[kSslBatchCoalesceCap]);
+    }
+
+    void release(std::unique_ptr<char[]> buf) noexcept
+    {
+        if (!buf) {
+            return;
+        }
+        if (count < kMaxCached) {
+            slots[count++] = std::move(buf);
+        }
+    }
+};
+
+inline SslCoalesceScratchPool& thread_local_ssl_coalesce_pool() noexcept
+{
+    static thread_local SslCoalesceScratchPool pool;
+    return pool;
+}
+
 /**
  * @brief 多段切片（`std::string_view` 或 `struct iovec`）批量 SSL 发送状态机
+ * @details 按需从线程局部 LIFO 池借用 16KB 聚合缓冲（避免每协程帧内联 16KB 数组与零初始化开销），
+ *          并支持将小头部与后续大载荷的前缀拼满首条 16KB TLS Record，其余大段零拷贝直传。
  */
 template <typename SegmentT>
 struct SslSegmentsSendMachine {
@@ -1652,34 +1684,127 @@ struct SslSegmentsSendMachine {
     explicit SslSegmentsSendMachine(std::span<const SegmentT> segments) noexcept
         : m_segments(segments) {}
 
+    ~SslSegmentsSendMachine() noexcept
+    {
+        release_coalesce_scratch();
+    }
+
 private:
     SslSegmentsSendMachine(const SslSegmentsSendMachine&) = delete;
     SslSegmentsSendMachine& operator=(const SslSegmentsSendMachine&) = delete;
 public:
     SslSegmentsSendMachine(SslSegmentsSendMachine&&) noexcept = default;
-    SslSegmentsSendMachine& operator=(SslSegmentsSendMachine&&) noexcept = default;
+    SslSegmentsSendMachine& operator=(SslSegmentsSendMachine&& other) noexcept
+    {
+        if (this != &other) {
+            release_coalesce_scratch();
+            m_segments = other.m_segments;
+            m_index = other.m_index;
+            m_segment_offset = other.m_segment_offset;
+            m_next_index = other.m_next_index;
+            m_next_segment_offset = other.m_next_segment_offset;
+            m_total_sent = other.m_total_sent;
+            m_error = std::move(other.m_error);
+            m_coalesce_buf = std::move(other.m_coalesce_buf);
+        }
+        return *this;
+    }
 
     SslMachineAction<result_type> advance()
     {
         if (m_error.has_value()) {
+            release_coalesce_scratch();
             return SslMachineAction<result_type>::complete(std::unexpected(std::move(*m_error)));
         }
+        while (m_index < m_segments.size()) {
+            const size_t raw_len = ssl_segment_size(m_segments[m_index]);
+            const char* raw_ptr = ssl_segment_data(m_segments[m_index]);
+            if (raw_ptr == nullptr && raw_len != 0) {
+                release_coalesce_scratch();
+                return SslMachineAction<result_type>::complete(
+                    std::unexpected(SslError(SslErrorCode::kWriteFailed)));
+            }
+            if (m_segment_offset >= raw_len) {
+                ++m_index;
+                m_segment_offset = 0;
+                continue;
+            }
+            break;
+        }
         if (m_index >= m_segments.size()) {
+            release_coalesce_scratch();
             return SslMachineAction<result_type>::complete(m_total_sent);
         }
 
-        const auto sel = select_ssl_coalesced_chunk(
-            m_segments.subspan(m_index), std::span<char>(m_coalesce));
-        if (sel.invalid_segment) {
-            return SslMachineAction<result_type>::complete(
-                std::unexpected(SslError(SslErrorCode::kWriteFailed)));
+        const char* first_ptr = ssl_segment_data(m_segments[m_index]) + m_segment_offset;
+        const size_t first_rem = ssl_segment_size(m_segments[m_index]) - m_segment_offset;
+
+        // 寻找下一个非空段以判断是否需要聚合进单条 16KB TLS Record
+        size_t second_idx = m_index + 1;
+        while (second_idx < m_segments.size()) {
+            const size_t len = ssl_segment_size(m_segments[second_idx]);
+            const char* ptr = ssl_segment_data(m_segments[second_idx]);
+            if (ptr == nullptr && len != 0) {
+                release_coalesce_scratch();
+                return SslMachineAction<result_type>::complete(
+                    std::unexpected(SslError(SslErrorCode::kWriteFailed)));
+            }
+            if (len > 0) {
+                break;
+            }
+            ++second_idx;
         }
-        if (sel.chunk.empty()) {
-            m_index = m_segments.size();
-            return SslMachineAction<result_type>::complete(m_total_sent);
+
+        // 单段或当前剩余 >= 16KB：完全零拷贝直发，不借用任何聚合缓冲！
+        if (first_rem >= kSslBatchCoalesceCap || second_idx >= m_segments.size()) {
+            m_next_index = m_index + 1;
+            m_next_segment_offset = 0;
+            release_coalesce_scratch();
+            return SslMachineAction<result_type>::send(first_ptr, first_rem);
         }
-        m_pending_segments = sel.consumed_segments;
-        return SslMachineAction<result_type>::send(sel.chunk.data(), sel.chunk.size());
+
+        if (!m_coalesce_buf) {
+            m_coalesce_buf = thread_local_ssl_coalesce_pool().acquire();
+            if (!m_coalesce_buf) {
+                // OOM 降级：安全退回逐段零拷贝发送
+                m_next_index = m_index + 1;
+                m_next_segment_offset = 0;
+                return SslMachineAction<result_type>::send(first_ptr, first_rem);
+            }
+        }
+
+        std::memcpy(m_coalesce_buf.get(), first_ptr, first_rem);
+        size_t filled = first_rem;
+        size_t idx = second_idx;
+        size_t next_offset = 0;
+        while (idx < m_segments.size() && filled < kSslBatchCoalesceCap) {
+            const size_t len = ssl_segment_size(m_segments[idx]);
+            const char* ptr = ssl_segment_data(m_segments[idx]);
+            if (len == 0) {
+                ++idx;
+                continue;
+            }
+            if (ptr == nullptr) {
+                release_coalesce_scratch();
+                return SslMachineAction<result_type>::complete(
+                    std::unexpected(SslError(SslErrorCode::kWriteFailed)));
+            }
+            const size_t room = kSslBatchCoalesceCap - filled;
+            if (len <= room) {
+                std::memcpy(m_coalesce_buf.get() + filled, ptr, len);
+                filled += len;
+                ++idx;
+            } else {
+                // 小头 + 大载荷前缀拼满整条 16KB TLS Record，剩余大载荷下一轮零拷贝发送
+                std::memcpy(m_coalesce_buf.get() + filled, ptr, room);
+                filled += room;
+                next_offset = room;
+                break;
+            }
+        }
+        m_next_index = idx;
+        m_next_segment_offset = next_offset;
+        return SslMachineAction<result_type>::send(m_coalesce_buf.get(), filled);
     }
 
     void on_handshake(std::expected<void, SslError>) {}
@@ -1687,21 +1812,36 @@ public:
     void on_send(std::expected<size_t, SslError> result)
     {
         if (!result.has_value()) {
+            release_coalesce_scratch();
             m_error = std::move(result.error());
             return;
         }
         m_total_sent += *result;
-        m_index += m_pending_segments;
-        m_pending_segments = 0;
+        m_index = m_next_index;
+        m_segment_offset = m_next_segment_offset;
+        if (m_index >= m_segments.size()) {
+            release_coalesce_scratch();
+        }
     }
     void on_shutdown(std::expected<void, SslError>) {}
 
+private:
+    void release_coalesce_scratch() noexcept
+    {
+        if (m_coalesce_buf) {
+            thread_local_ssl_coalesce_pool().release(std::move(m_coalesce_buf));
+        }
+    }
+
+public:
     std::span<const SegmentT> m_segments{};
     size_t m_index = 0;
-    size_t m_pending_segments = 0;
+    size_t m_segment_offset = 0;
+    size_t m_next_index = 0;
+    size_t m_next_segment_offset = 0;
     size_t m_total_sent = 0;
     std::optional<SslError> m_error{};
-    std::array<char, kSslBatchCoalesceCap> m_coalesce{};
+    std::unique_ptr<char[]> m_coalesce_buf{};
 };
 
 using SslSpanSendMachine = SslSegmentsSendMachine<std::string_view>;

@@ -347,7 +347,7 @@ private:
     bool allow_challenge_ack() noexcept;
 
     TcpSegment build_segment(const Control& connection, uint32_t sequence, TcpFlags flags,
-                             const TcpPayload& payload, uint16_t gso_mss = 0) const noexcept;
+                             TcpPayload payload, uint16_t gso_mss = 0) const noexcept;
     void commit_ack_sent(Control& connection, const TcpSegment& segment) noexcept;
 
     uint32_t compute_pipe(const Control& connection) const noexcept;
@@ -359,7 +359,8 @@ private:
 
     void negotiate(Control& connection, const TcpSegment& segment);
     void established(Control& connection);
-    void receive_new_connection(const TcpSegment& segment);
+    void receive_new_connection(const TcpSegment& segment,
+                                std::optional<uint32_t> tw_prev_send_next = std::nullopt);
     void receive_syn_sent(Control& connection, const TcpSegment& segment);
     bool acknowledge(Control& connection, const TcpSegment& segment, bool unscaled_window = false);
     bool acceptable(const Control& connection, const TcpSegment& segment) const noexcept;
@@ -382,8 +383,8 @@ private:
     size_t emit_for_connection(Control& connection, size_t quota, Sink& sink, bool& blocked, bool& has_more);
 
     bool prepare_next_new_segment(Control& connection, uint32_t max_bytes, TcpPayload& out_payload,
-                                  bool& out_psh, uint16_t& out_gso_mss);
-    void commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload, uint16_t gso_mss = 0);
+                                  uint32_t& out_size, bool& out_psh, uint16_t& out_gso_mss);
+    void commit_new_segment(Control& connection, TcpFlags flags, uint32_t payload_size, uint16_t gso_mss = 0);
 
     TcpConfig m_config;
     uint64_t m_now;
@@ -403,6 +404,7 @@ private:
     std::vector<TcpEvent> m_events;
     std::vector<uint32_t> m_rx_dirty_slots;
     std::vector<void*> m_due;
+    std::vector<std::span<const std::byte>> m_tx_scatter_spans;
     bool m_in_rx_burst = false;
     bool m_draining_events = false;
 };
@@ -615,18 +617,19 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
             }
             const uint32_t avail_window = window - pipe;
             TcpPayload payload;
+            uint32_t seg_size = 0;
             bool psh = false;
             uint16_t gso_mss = 0;
-            if (!prepare_next_new_segment(connection, avail_window, payload, psh, gso_mss)) {
+            if (!prepare_next_new_segment(connection, avail_window, payload, seg_size, psh, gso_mss)) {
                 break;
             }
             const TcpFlags flags{.psh = psh, .ack = true};
-            const auto seg = build_segment(connection, connection.send_next, flags, payload, gso_mss);
+            const auto seg = build_segment(connection, connection.send_next, flags, std::move(payload), gso_mss);
             if (!try_send(seg)) {
                 // 失败时不修改 pending / flight / send_next，保持完全无损重试。
                 return emitted;
             }
-            commit_new_segment(connection, flags, std::move(payload), gso_mss);
+            commit_new_segment(connection, flags, seg_size, gso_mss);
         }
 
         if (emitted < quota && connection.shutdown && connection.pending.empty() &&

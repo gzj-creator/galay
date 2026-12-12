@@ -289,8 +289,8 @@ private:
     RpcWriteStateBase(const RpcWriteStateBase&) = delete;
     RpcWriteStateBase& operator=(const RpcWriteStateBase&) = delete;
 public:
-    RpcWriteStateBase(RpcWriteStateBase&&) = delete;
-    RpcWriteStateBase& operator=(RpcWriteStateBase&&) = delete;
+    RpcWriteStateBase(RpcWriteStateBase&&) noexcept = default;
+    RpcWriteStateBase& operator=(RpcWriteStateBase&&) noexcept = default;
     ~RpcWriteStateBase() = default;
 
     static constexpr size_t kMaxInlineIovecs = 8;
@@ -420,6 +420,11 @@ protected:
         m_error = std::move(error);
     }
 
+    bool has_write_error() const noexcept
+    {
+        return m_error.has_value();
+    }
+
 private:
     size_t active_iovec_total() const noexcept
     {
@@ -459,24 +464,54 @@ public:
     explicit RpcVectorWriteState(std::vector<char>&& data)
         : m_data(std::move(data))
     {
-        if (!m_data.empty()) {
-            push_iovec(m_data.data(), m_data.size());
-        }
     }
 
 private:
     RpcVectorWriteState(const RpcVectorWriteState&) = delete;
     RpcVectorWriteState& operator=(const RpcVectorWriteState&) = delete;
 public:
-    RpcVectorWriteState(RpcVectorWriteState&&) = delete;
-    RpcVectorWriteState& operator=(RpcVectorWriteState&&) = delete;
+    RpcVectorWriteState(RpcVectorWriteState&& other) noexcept
+        : RpcWriteStateBase<>(std::move(other))
+        , m_data(std::move(other.m_data))
+        , m_prepared(false)
+    {
+        this->clear_iovecs();
+        other.m_prepared = false;
+    }
+    RpcVectorWriteState& operator=(RpcVectorWriteState&& other) noexcept
+    {
+        if (this != &other) {
+            RpcWriteStateBase<>::operator=(std::move(other));
+            m_data = std::move(other.m_data);
+            this->clear_iovecs();
+            m_prepared = false;
+            other.m_prepared = false;
+        }
+        return *this;
+    }
+
+    bool prepare_write_iovecs()
+    {
+        if (has_write_error()) {
+            return false;
+        }
+        if (!m_prepared) {
+            m_prepared = true;
+            this->clear_iovecs();
+            if (!m_data.empty()) {
+                push_iovec(m_data.data(), m_data.size());
+            }
+        }
+        return true;
+    }
 
 private:
     std::vector<char> m_data;  ///< 持有的数据缓冲区
+    bool m_prepared = false;
 };
 
 /**
- * @brief 字符串持有写入状态（移动持有 std::string，0 拷贝）
+ * @brief 字符串持有写入状态（移动持有 std::string，0 拷贝，支持 SSO 延迟绑定）
  */
 class RpcStringWriteState : public RpcWriteStateBase<>
 {
@@ -484,20 +519,50 @@ public:
     explicit RpcStringWriteState(std::string&& data)
         : m_data(std::move(data))
     {
-        if (!m_data.empty()) {
-            push_iovec(m_data.data(), m_data.size());
-        }
     }
 
 private:
     RpcStringWriteState(const RpcStringWriteState&) = delete;
     RpcStringWriteState& operator=(const RpcStringWriteState&) = delete;
 public:
-    RpcStringWriteState(RpcStringWriteState&&) = delete;
-    RpcStringWriteState& operator=(RpcStringWriteState&&) = delete;
+    RpcStringWriteState(RpcStringWriteState&& other) noexcept
+        : RpcWriteStateBase<>(std::move(other))
+        , m_data(std::move(other.m_data))
+        , m_prepared(false)
+    {
+        this->clear_iovecs();
+        other.m_prepared = false;
+    }
+    RpcStringWriteState& operator=(RpcStringWriteState&& other) noexcept
+    {
+        if (this != &other) {
+            RpcWriteStateBase<>::operator=(std::move(other));
+            m_data = std::move(other.m_data);
+            this->clear_iovecs();
+            m_prepared = false;
+            other.m_prepared = false;
+        }
+        return *this;
+    }
+
+    bool prepare_write_iovecs()
+    {
+        if (has_write_error()) {
+            return false;
+        }
+        if (!m_prepared) {
+            m_prepared = true;
+            this->clear_iovecs();
+            if (!m_data.empty()) {
+                push_iovec(m_data.data(), m_data.size());
+            }
+        }
+        return true;
+    }
 
 private:
     std::string m_data;
+    bool m_prepared = false;
 };
 
 /**
@@ -591,13 +656,20 @@ struct RpcWritevMachine
     static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Write;
 
     /**
-     * @brief 构造写入状态机
-     * @param state 共享的状态对象
+     * @brief 构造写入状态机（值内联状态对象，零堆分配）
+     * @param args 透传给 StateT 构造函数的参数
      */
-    explicit RpcWritevMachine(std::shared_ptr<StateT> state)
-        : m_state(std::move(state))
+    template<typename... Args>
+        requires (!std::same_as<std::remove_cvref_t<Args>, RpcWritevMachine> && ...)
+    explicit RpcWritevMachine(Args&&... args)
+        : m_state(std::forward<Args>(args)...)
     {
     }
+
+    RpcWritevMachine(RpcWritevMachine&&) noexcept = default;
+    RpcWritevMachine& operator=(RpcWritevMachine&&) noexcept = default;
+    RpcWritevMachine(const RpcWritevMachine&) = delete;
+    RpcWritevMachine& operator=(const RpcWritevMachine&) = delete;
 
     /// @brief 推进状态机，返回下一步动作
     /// @return 状态机的下一步动作或最终结果
@@ -607,19 +679,19 @@ struct RpcWritevMachine
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (m_state->is_complete()) {
-            m_result = m_state->take_result();
+        if (!m_state.prepare_write_iovecs()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
-        if (!m_state->prepare_write_iovecs()) {
-            m_result = m_state->take_result();
+        if (m_state.is_complete()) {
+            m_result = m_state.take_result();
             return MachineAction<result_type>::complete(std::move(*m_result));
         }
 
         return MachineAction<result_type>::wait_writev(
-            m_state->write_iovecs_data(),
-            std::min<size_t>(m_state->write_iovecs_count(), kRpcMaxWritevIovecs));
+            m_state.write_iovecs_data(),
+            std::min<size_t>(m_state.write_iovecs_count(), kRpcMaxWritevIovecs));
     }
 
     /// @brief 读取完成回调（写入状态机中无操作）
@@ -634,24 +706,24 @@ struct RpcWritevMachine
     void on_write(std::expected<size_t, IOError> result)
     {
         if (!result.has_value()) {
-            m_state->set_send_error(result.error());
-            m_result = m_state->take_result();
+            m_state.set_send_error(result.error());
+            m_result = m_state.take_result();
             return;
         }
 
         if (result.value() == 0) {
-            m_state->on_zero_write();
-            m_result = m_state->take_result();
+            m_state.on_zero_write();
+            m_result = m_state.take_result();
             return;
         }
 
-        m_state->on_bytes_written(result.value());
-        if (m_state->is_complete()) {
-            m_result = m_state->take_result();
+        m_state.on_bytes_written(result.value());
+        if (m_state.is_complete()) {
+            m_result = m_state.take_result();
         }
     }
 
-    std::shared_ptr<StateT> m_state;         ///< 状态对象
+    StateT m_state;                          ///< 值内联状态对象
     std::optional<result_type> m_result;     ///< 缓存的最终结果
 };
 

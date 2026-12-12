@@ -1,3 +1,4 @@
+#include "loopback_port.h"
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_reconnect.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
@@ -9,9 +10,9 @@
 #include <chrono>
 #include <iostream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -39,11 +40,6 @@ struct TestState {
     std::string error;
 };
 
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(35000 + (::getpid() % 7000));
-}
-
 template<typename AwaitResult>
 bool call_payload_equals(const AwaitResult& result, const std::string& expected)
 {
@@ -54,7 +50,7 @@ bool call_payload_equals(const AwaitResult& result, const std::string& expected)
     return result->value()->is_ok() && std::string(payload.begin(), payload.end()) == expected;
 }
 
-Task<void> start_server_later(uint16_t port,
+Task<void> start_server_later(std::optional<test::LoopbackPort> reservation,
                             std::shared_ptr<RpcServer>* server_slot,
                             ReconnectService* service,
                             TestState* state)
@@ -62,7 +58,7 @@ Task<void> start_server_later(uint16_t port,
     co_await sleep(std::chrono::milliseconds(60));
     auto server = std::make_shared<RpcServer>(RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(reservation->port)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build_config());
@@ -73,6 +69,7 @@ Task<void> start_server_later(uint16_t port,
         state->done.store(true, std::memory_order_release);
         co_return;
     }
+    reservation.reset();
     auto started = server->start();
     if (!started.has_value()) {
         state->ok = false;
@@ -127,7 +124,12 @@ Task<void> run_reconnect_client(uint16_t port, TestState* state)
 
 int main()
 {
-    const uint16_t port = loopback_port();
+    auto reservation = test::reserve_loopback_port();
+    if (!reservation) {
+        std::cerr << reservation.error().message() << '\n';
+        return 1;
+    }
+    const auto port = reservation->port;
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     auto runtime_started = runtime.start();
     if (!runtime_started.has_value()) {
@@ -139,7 +141,7 @@ int main()
     std::shared_ptr<RpcServer> server;
     ReconnectService service;
     TestState state;
-    auto starter = runtime.spawn_io(start_server_later(port, &server, &service, &state));
+    auto starter = runtime.spawn_io(start_server_later(std::move(*reservation), &server, &service, &state));
     auto client = runtime.spawn_io(run_reconnect_client(port, &state));
     if (!starter.has_value() || !client.has_value()) {
         runtime.stop();

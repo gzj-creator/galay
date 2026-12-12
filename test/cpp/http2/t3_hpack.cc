@@ -91,6 +91,7 @@ int main() {
 
     std::vector<Http2HeaderField> headers = {
         {":method", "GET"},
+        {":scheme", "https"},
         {":path", "/"},
         {"user-agent", "galay-test"},
         {"accept", "*/*"},
@@ -109,6 +110,7 @@ int main() {
 
     auto conditional_block = encoder.encode_stateless({
         {":method", "GET"},
+        {":scheme", "https"},
         {":path", "/files/small.txt"},
         {"if-none-match", "\"etag-1\""},
         {"range", "bytes=0-99"},
@@ -124,6 +126,9 @@ int main() {
     // 2) Dynamic table size update contract
     encoder.set_max_table_size(128);
     std::vector<Http2HeaderField> headers2 = {
+        {":method", "GET"},
+        {":scheme", "https"},
+        {":path", "/custom"},
         {"x-custom", "value"}
     };
     auto block2 = encoder.encode(headers2);

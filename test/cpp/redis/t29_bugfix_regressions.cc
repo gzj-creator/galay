@@ -24,8 +24,10 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -1563,6 +1565,383 @@ namespace
         ::close(listen_fd);
         return ok;
     }
+
+    bool test_sync_io_timeout_defaults()
+    {
+        auto [listener, port] = create_loopback_listener();
+        if (listener < 0) return false;
+        bool ok = true;
+        for (const bool override_send : {false, true}) {
+            galay::redis::protocol::Connection connection;
+            if (!connection.connect("127.0.0.1", port, 50) ||
+                (override_send && (!connection.set_io_timeouts(50, 50) ||
+                                   !connection.set_io_timeouts(100, 0)))) {
+                ok = false;
+                break;
+            }
+            const int peer = accept_with_timeout(listener);
+            if (peer < 0) {
+                ok = false;
+                break;
+            }
+            std::thread server([peer] {
+                pollfd event{peer, POLLIN, 0};
+                const int ready = ::poll(&event, 1, 500);
+                if (::close(peer) != 0 || ready < 0) std::abort();
+            });
+            auto reply = connection.receive_reply();
+            connection.disconnect();
+            server.join();
+            if (reply || reply.error().type() != galay::redis::RedisErrorType::kTimeout) ok = false;
+        }
+        return ::close(listener) == 0 && ok;
+    }
+
+    bool test_p2_sync_zero_timeout_numeric_valtype_and_sentinel_replica_reuse()
+    {
+        // P2-38 & P2-39: Connection::connect(..., timeout_ms=0) + set_io_timeouts(0, 0) + numeric ValType lpush/rpush/sadd/srem
+        {
+            auto [lfd, port] = create_loopback_listener();
+            if (lfd < 0) return false;
+            constexpr std::array<std::string_view, 6> commands{
+                "*4\r\n$5\r\nLPUSH\r\n$8\r\nnum:list\r\n$2\r\n42\r\n$3\r\n3.5\r\n",
+                "*4\r\n$5\r\nRPUSH\r\n$8\r\nnum:list\r\n$2\r\n-7\r\n$2\r\nok\r\n",
+                "*4\r\n$4\r\nSADD\r\n$7\r\nnum:set\r\n$3\r\n100\r\n$4\r\n2.25\r\n",
+                "*4\r\n$4\r\nSREM\r\n$7\r\nnum:set\r\n$3\r\n100\r\n$4\r\n2.25\r\n",
+                "*4\r\n$6\r\nLRANGE\r\n$8\r\nnum:list\r\n$20\r\n-9223372036854775808\r\n$19\r\n9223372036854775807\r\n",
+                "*4\r\n$4\r\nZADD\r\n$7\r\nnum:set\r\n$23\r\n1.7976931348623157e+308\r\n$2\r\nok\r\n"};
+            std::atomic<bool> stop_sync{false};
+            size_t cmd_seen = 0;
+            std::thread sync_srv([&]() {
+                while (cmd_seen < commands.size() && !stop_sync.load(std::memory_order_acquire)) {
+                    const int peer = accept_with_timeout(lfd, 200);
+                    if (peer < 0) continue;
+                    std::string request;
+                    while (cmd_seen < commands.size()) {
+                        const auto part = recv_some(peer, 1000);
+                        if (part.empty()) break;
+                        request += part;
+                        if (!commands[cmd_seen].starts_with(request)) break;
+                        if (request.size() < commands[cmd_seen].size()) continue;
+                        if (!send_all(peer, ":2\r\n")) break;
+                        ++cmd_seen;
+                        request.clear();
+                    }
+                    if (::close(peer) != 0) std::abort();
+                }
+            });
+
+            galay::redis::protocol::Connection raw_conn;
+            auto c0 = raw_conn.connect("127.0.0.1", port, /*timeout_ms=*/0);
+            const bool conn_ok = c0.has_value() &&
+                                 raw_conn.set_io_timeouts(50, 50).has_value() &&
+                                 raw_conn.set_io_timeouts(0, 0).has_value();
+            raw_conn.disconnect();
+
+            galay::redis::RedisSessionConfig s_cfg;
+            s_cfg.host = "127.0.0.1";
+            s_cfg.port = port;
+            s_cfg.connect_timeout_ms = 0;
+            galay::redis::RedisSession sess(s_cfg);
+            bool num_ok = false;
+            if (sess.connect().has_value()) {
+                auto r1 = sess.lpush("num:list", int64_t{42}, 3.5);
+                auto r2 = sess.rpush("num:list", int64_t{-7}, std::string("ok"));
+                auto r3 = sess.sadd("num:set", int64_t{100}, 2.25);
+                auto r4 = sess.srem("num:set", int64_t{100}, 2.25);
+                auto range = sess.lrange("num:list", std::numeric_limits<int64_t>::min(),
+                                         std::numeric_limits<int64_t>::max());
+                auto score = sess.zadd("num:set", std::pair{std::numeric_limits<double>::max(), std::string("ok")});
+                const auto closed = sess.disconnect();
+                num_ok = r1 && r2 && r3 && r4 && range && score && closed;
+            }
+
+            stop_sync.store(true, std::memory_order_release);
+            sync_srv.join();
+            if (::close(lfd) != 0 || !conn_ok || !num_ok || cmd_seen != commands.size()) {
+                std::cerr << "[FAIL] P2-38/P2-39 sync timeout_ms=0 or numeric ValType failed\n";
+                return false;
+            }
+        }
+
+        // P2-41: Sentinel refresh reuses unchanged replica connection and closes retired replica
+        {
+            auto [sent_fd, sent_port] = create_loopback_listener();
+            auto [master_fd, master_port] = create_loopback_listener();
+            auto [rep1_fd, rep1_port] = create_loopback_listener();
+            auto [rep2_fd, rep2_port] = create_loopback_listener();
+            if (sent_fd < 0 || master_fd < 0 || rep1_fd < 0 || rep2_fd < 0) {
+                if (sent_fd >= 0) ::close(sent_fd);
+                if (master_fd >= 0) ::close(master_fd);
+                if (rep1_fd >= 0) ::close(rep1_fd);
+                if (rep2_fd >= 0) ::close(rep2_fd);
+                return false;
+            }
+
+            std::atomic<bool> stop_topo{false};
+            std::atomic<int> sentinel_phase{1};
+            std::atomic<int> rep1_accepts{0};
+            std::atomic<int> rep2_accepts{0};
+            std::atomic<bool> rep2_closed_seen{false};
+
+            auto serve_node = [&](int lfd, std::atomic<int>* accepts, std::atomic<bool>* closed_flag) {
+                std::vector<int> fds;
+                while (!stop_topo.load(std::memory_order_acquire)) {
+                    std::vector<pollfd> pfds{{lfd, POLLIN, 0}};
+                    for (int fd : fds) pfds.push_back(pollfd{fd, POLLIN, 0});
+                    if (::poll(pfds.data(), pfds.size(), 15) <= 0) continue;
+                    if ((pfds[0].revents & POLLIN) != 0) {
+                        const int c = ::accept(lfd, nullptr, nullptr);
+                        if (c >= 0) {
+                            if (accepts) accepts->fetch_add(1, std::memory_order_acq_rel);
+                            fds.push_back(c);
+                        }
+                    }
+                    for (size_t index = pfds.size() - 1; index > 0; --index) {
+                        if ((pfds[index].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                            continue;
+                        }
+                        char buf[256];
+                        const ssize_t received = ::recv(pfds[index].fd, buf, sizeof(buf), 0);
+                        if (received <= 0) {
+                            if (closed_flag) closed_flag->store(true, std::memory_order_release);
+                            if (::close(pfds[index].fd) != 0) std::abort();
+                            fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(index - 1));
+                            continue;
+                        }
+                        if (!send_all(pfds[index].fd, "+PONG\r\n")) std::abort();
+                    }
+                }
+                for (int fd : fds) ::close(fd);
+            };
+
+            auto bulk = [](std::string_view s) {
+                return "$" + std::to_string(s.size()) + "\r\n" + std::string(s) + "\r\n";
+            };
+            std::thread sent_srv([&]() {
+                const int c = accept_with_timeout(sent_fd, 2000);
+                if (c < 0) return;
+                while (!stop_topo.load(std::memory_order_acquire)) {
+                    const std::string req = recv_some(c, 30);
+                    if (req.empty()) continue;
+                    if (req.find("get-master-addr-by-name") != std::string::npos) {
+                        const std::string mp = std::to_string(master_port);
+                        (void)send_all(c, "*2\r\n" + bulk("127.0.0.1") + bulk(mp));
+                    } else if (req.find("replicas") != std::string::npos) {
+                        const std::string rp1 = std::to_string(rep1_port);
+                        const std::string rp2 = std::to_string(rep2_port);
+                        const std::string r1_entry =
+                            "*4\r\n" + bulk("ip") + bulk("127.0.0.1") + bulk("port") + bulk(rp1);
+                        const std::string r2_entry =
+                            "*4\r\n" + bulk("ip") + bulk("127.0.0.1") + bulk("port") + bulk(rp2);
+                        if (sentinel_phase.load(std::memory_order_acquire) == 1) {
+                            (void)send_all(c, "*2\r\n" + r1_entry + r2_entry);
+                        } else {
+                            (void)send_all(c, "*1\r\n" + r1_entry);
+                        }
+                    }
+                }
+                ::close(c);
+            });
+            std::thread master_srv([&]() { serve_node(master_fd, nullptr, nullptr); });
+            std::thread rep1_srv([&]() { serve_node(rep1_fd, &rep1_accepts, nullptr); });
+            std::thread rep2_srv([&]() { serve_node(rep2_fd, &rep2_accepts, &rep2_closed_seen); });
+
+            galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+                .io_scheduler_count(1)
+                .parallel_scheduler_count(0)
+                .build();
+            bool ok = false;
+            if (rt.start()) {
+                auto* sched = rt.get_io_scheduler(0);
+                auto coro = [&]() -> galay::kernel::Task<bool> {
+                    auto ms = galay::redis::RedisMasterSlaveClientBuilder()
+                        .scheduler(sched)
+                        .build();
+                    ms.set_sentinel_master_name("mymaster");
+                    galay::redis::RedisNodeAddress saddr;
+                    saddr.host = "127.0.0.1";
+                    saddr.port = sent_port;
+                    if (auto sc = co_await ms.add_sentinel(saddr).timeout(1000ms); !sc) {
+                        co_return false;
+                    }
+
+                    auto rf1 = co_await ms.refresh_from_sentinel();
+                    if (!rf1 || !rf1->has_value()) co_return false;
+
+                    // Phase 2: rep1 stays, rep2 is removed -> rep1 must NOT reconnect (accepts == 1), rep2 must close!
+                    sentinel_phase.store(2, std::memory_order_release);
+                    auto rf2 = co_await ms.refresh_from_sentinel();
+                    if (!rf2 || !rf2->has_value()) co_return false;
+
+                    for (int i = 0; i < 40 && !rep2_closed_seen.load(std::memory_order_acquire); ++i) {
+                        co_await galay::kernel::sleep(5ms);
+                    }
+                    auto replicas = galay::redis::RedisMasterSlaveClientBuilder()
+                        .scheduler(sched)
+                        .read_policy(galay::redis::RedisReadPolicy::PreferReplica)
+                        .build();
+                    galay::redis::RedisNodeAddress address;
+                    address.port = master_port;
+                    if (!(co_await replicas.add_replica(address).timeout(1000ms))) co_return false;
+                    auto first = replicas.replica(0);
+                    if (!first || !(co_await first->get().close())) co_return false;
+                    if (!(co_await replicas.add_replica(address).timeout(1000ms))) co_return false;
+                    address.port = 0;
+                    for (size_t index = 2; index < 65; ++index) {
+                        if (co_await replicas.add_replica(address)) co_return false;
+                    }
+                    if (replicas.replica_count() != 65) co_return false;
+                    auto reply = co_await replicas.execute("PING", std::span<const std::string_view>{}, true, false);
+                    if (!reply || !reply->has_value() || first->get().is_connected()) {
+                        std::cerr << "[FAIL] PreferReplica did not use an existing connection above 64 nodes\n";
+                        co_return false;
+                    }
+                    co_return rep1_accepts.load(std::memory_order_acquire) == 1 &&
+                              rep2_accepts.load(std::memory_order_acquire) == 1 &&
+                              rep2_closed_seen.load(std::memory_order_acquire);
+                };
+                if (auto j = rt.spawn_io(coro()); j) {
+                    auto r = j->join();
+                    ok = r.has_value() && *r;
+                }
+                rt.stop();
+            }
+
+            stop_topo.store(true, std::memory_order_release);
+            sent_srv.join();
+            master_srv.join();
+            rep1_srv.join();
+            rep2_srv.join();
+            ::close(sent_fd);
+            ::close(master_fd);
+            ::close(rep1_fd);
+            ::close(rep2_fd);
+            if (!ok) {
+                std::cerr << "[FAIL] P2-41 sentinel replica reuse/retire close check failed\n";
+                return false;
+            }
+        }
+
+        return true;
+    }
+
+    bool test_perf_command_flags_fast_parse_and_topology_span_execute()
+    {
+        // PERF-23: Verify RedisCommandBuilder & RedisEncodedCommand state_flags transitions
+        {
+            galay::redis::RedisCommandBuilder b;
+            auto get_cmd = b.get("k");
+            if ((get_cmd.state_flags & galay::redis::kRedisCmdFlagKnown) == 0 ||
+                (get_cmd.state_flags & galay::redis::kRedisCmdFlagHasPubSub) != 0 ||
+                (get_cmd.state_flags & galay::redis::kRedisCmdFlagSetsTx) != 0) {
+                std::cerr << "[FAIL] PERF-23 GET state_flags mismatch\n";
+                return false;
+            }
+            auto sub_cmd = b.subscribe("ch1");
+            if ((sub_cmd.state_flags & galay::redis::kRedisCmdFlagKnown) == 0 ||
+                (sub_cmd.state_flags & galay::redis::kRedisCmdFlagHasPubSub) == 0) {
+                std::cerr << "[FAIL] PERF-23 SUBSCRIBE state_flags mismatch\n";
+                return false;
+            }
+            b.clear();
+            b.append("WATCH", {"k1"}).append("MULTI").append("SET", {"k1", "v1"}).append("EXEC");
+            auto tx_done = b.release();
+            if ((tx_done.state_flags & galay::redis::kRedisCmdFlagKnown) == 0 ||
+                (tx_done.state_flags & galay::redis::kRedisCmdFlagSetsTx) != 0 ||
+                (tx_done.state_flags & galay::redis::kRedisCmdFlagClearsTx) == 0 ||
+                (tx_done.state_flags & galay::redis::kRedisCmdFlagClearsWatch) == 0) {
+                std::cerr << "[FAIL] PERF-23 WATCH/MULTI/EXEC pipeline state_flags mismatch\n";
+                return false;
+            }
+        }
+
+        // PERF-H16 + PERF-24: Cluster execute(string_view, span<string_view>) + fast_parse + split reply fallback
+        auto [srv_fd, srv_port] = create_loopback_listener();
+        if (srv_fd < 0) {
+            return false;
+        }
+        std::atomic<bool> stop_srv{false};
+        std::thread srv([&]() {
+            const int c = accept_with_timeout(srv_fd, 1500);
+            if (c < 0) {
+                return;
+            }
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) {
+                    continue;
+                }
+                if (req.find("SET") != std::string::npos) {
+                    (void)send_all(c, "+OK\r\n");
+                } else if (req.find("GET") != std::string::npos) {
+                    // Send split across 2 TCP writes to exercise parse_fast -> kIncomplete -> parse_incremental fallback!
+                    (void)send_all(c, "$14\r\nfast-and-");
+                    std::this_thread::sleep_for(2ms);
+                    (void)send_all(c, "split\r\n");
+                }
+            }
+            ::close(c);
+        });
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        bool ok = false;
+        if (rt.start()) {
+            auto* sched = rt.get_io_scheduler(0);
+            auto coro = [&]() -> galay::kernel::Task<bool> {
+                auto cluster = galay::redis::RedisClusterClientBuilder()
+                    .scheduler(sched)
+                    .refresh_config({60000ms})
+                    .read_policy(galay::redis::RedisReadPolicy::MasterOnly)
+                    .build();
+                galay::redis::RedisClusterNodeAddress node;
+                node.host = "127.0.0.1";
+                node.port = srv_port;
+                node.slot_start = 0;
+                node.slot_end = 16383;
+                if (auto c = co_await cluster.add_node(node).timeout(1000ms); !c) {
+                    co_return false;
+                }
+                if (cluster.get_stats().connected_node_count != 1) co_return false;
+                cluster.set_slot_range(0, 0, 16383);
+
+                const std::array<std::string_view, 2> set_args{"{t}k", "val"};
+                auto sres = co_await cluster.execute(
+                    std::string_view("SET"),
+                    std::span<const std::string_view>(set_args),
+                    std::string_view{},
+                    false);
+                if (!sres || !sres->has_value() || (*sres)->empty() || !(*sres)->front().is_status()) {
+                    co_return false;
+                }
+
+                const std::array<std::string_view, 1> get_args{"{t}k"};
+                auto gres = co_await cluster.execute(
+                    std::string_view("GET"),
+                    std::span<const std::string_view>(get_args),
+                    std::string_view{},
+                    false);
+                auto target = cluster.node(0);
+                if (!target || !(co_await target->get().close()) ||
+                    cluster.get_stats().connected_node_count != 0) co_return false;
+                co_return gres && gres->has_value() && !(*gres)->empty() &&
+                          (*gres)->front().is_string() &&
+                          (*gres)->front().to_string_view() == "fast-and-split";
+            };
+            if (auto j = rt.spawn_io(coro()); j) {
+                auto r = j->join();
+                ok = r.has_value() && *r;
+            }
+            rt.stop();
+        }
+        stop_srv.store(true, std::memory_order_release);
+        srv.join();
+        ::close(srv_fd);
+        return ok;
+    }
 } // namespace
 
 int main()
@@ -1592,6 +1971,18 @@ int main()
     }
     if (!test_lockfree_topology_snapshot_and_awaitable_move_safety()) {
         std::cerr << "[FAIL] test_lockfree_topology_snapshot_and_awaitable_move_safety failed\n";
+        return 1;
+    }
+    if (!test_sync_io_timeout_defaults()) {
+        std::cerr << "[FAIL] synchronous Redis receive timeout was not preserved\n";
+        return 1;
+    }
+    if (!test_p2_sync_zero_timeout_numeric_valtype_and_sentinel_replica_reuse()) {
+        std::cerr << "[FAIL] test_p2_sync_zero_timeout_numeric_valtype_and_sentinel_replica_reuse failed\n";
+        return 1;
+    }
+    if (!test_perf_command_flags_fast_parse_and_topology_span_execute()) {
+        std::cerr << "[FAIL] test_perf_command_flags_fast_parse_and_topology_span_execute failed\n";
         return 1;
     }
 

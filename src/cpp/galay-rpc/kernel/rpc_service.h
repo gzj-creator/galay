@@ -85,7 +85,7 @@ public:
      * @param method 方法名
      * @return 方法处理器，未找到返回nullptr
      */
-    RpcMethodHandler* find_method(const std::string& method) {
+    RpcMethodHandler* find_method(std::string_view method) {
         auto it = m_unary_methods.find(method);
         if (it != m_unary_methods.end()) {
             return &it->second;
@@ -99,7 +99,7 @@ public:
      * @param mode 调用模式
      * @return 方法处理器，未找到返回nullptr
      */
-    RpcMethodHandler* find_method(const std::string& method, RpcCallMode mode) {
+    RpcMethodHandler* find_method(std::string_view method, RpcCallMode mode) {
         if (mode == RpcCallMode::UNARY) {
             return find_method(method);
         }
@@ -121,7 +121,7 @@ public:
      * @param method 方法名
      * @return 流处理器，未找到返回nullptr
      */
-    RpcStreamHandler* find_stream_method(const std::string& method) {
+    RpcStreamHandler* find_stream_method(std::string_view method) {
         auto it = m_stream_session_methods.find(method);
         if (it != m_stream_session_methods.end()) {
             return &it->second;
@@ -327,10 +327,20 @@ private:
     }
 
 private:
+    struct TransparentMethodHash {
+        using is_transparent = void;
+        size_t operator()(std::string_view sv) const noexcept {
+            return std::hash<std::string_view>{}(sv);
+        }
+    };
+
     std::string m_name;                                             ///< 服务名
-    std::unordered_map<std::string, RpcMethodHandler> m_unary_methods;      ///< 一元方法注册表
-    std::unordered_map<std::string, RpcMethodSlots> m_stream_methods;       ///< 流式方法注册表
-    std::unordered_map<std::string, RpcStreamHandler> m_stream_session_methods;  ///< 流会话方法注册表
+    std::unordered_map<std::string, RpcMethodHandler, TransparentMethodHash, std::equal_to<>>
+        m_unary_methods;      ///< 一元方法注册表
+    std::unordered_map<std::string, RpcMethodSlots, TransparentMethodHash, std::equal_to<>>
+        m_stream_methods;       ///< 流式方法注册表
+    std::unordered_map<std::string, RpcStreamHandler, TransparentMethodHash, std::equal_to<>>
+        m_stream_session_methods;  ///< 流会话方法注册表
 };
 
 /**

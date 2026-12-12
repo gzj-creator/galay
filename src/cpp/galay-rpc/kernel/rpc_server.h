@@ -201,7 +201,7 @@ public:
      * @note 注册表使用固定内联存储，调用过程不执行堆分配；仅可在start()之前调用
      */
     std::expected<void, RpcError> register_service(RpcService& service) {
-        if (m_running.load(std::memory_order_acquire)) {
+        if (is_running()) {
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "Cannot register RPC service after server start"));
         }
@@ -231,7 +231,7 @@ public:
      * @note 返回成功时监听socket已经完成bind/listen；该函数不阻塞等待accept循环结束
      */
     std::expected<void, RpcError> start() {
-        if (m_running.load(std::memory_order_acquire)) {
+        if (is_running()) {
             return {};
         }
         RPC_LOG_INFO("[server] [start]",
@@ -320,7 +320,7 @@ public:
                         m_listener_fds.push_back(listener.handle().fd);
                     }
                     m_client_fds.clear();
-                    m_running.store(true, std::memory_order_release);
+                    m_bound_port.store(m_config.port, std::memory_order_release);
                 }
                 for (size_t i = 0; i < io_count; ++i) {
                     auto* scheduler = m_runtime.get_io_scheduler(i);
@@ -355,12 +355,17 @@ public:
             return std::unexpected(std::move(error));
         }
 
+        auto address = listener_result->local_addr();
+        if (!address) {
+            m_runtime.stop();
+            return std::unexpected(RpcError::from(address.error()));
+        }
         {
             FdSpinGuard lock(m_fd_lock);
             m_listener_fds.clear();
             m_listener_fds.push_back(listener_result->handle().fd);
             m_client_fds.clear();
-            m_running.store(true, std::memory_order_release);
+            m_bound_port.store(address->port(), std::memory_order_release);
         }
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
@@ -385,7 +390,7 @@ public:
         bool should_stop = false;
         {
             FdSpinGuard lock(m_fd_lock);
-            should_stop = m_running.exchange(false, std::memory_order_acq_rel);
+            should_stop = m_bound_port.exchange(0, std::memory_order_acq_rel) != 0;
             if (should_stop) {
                 shutdown_tracked_fds_locked();
             }
@@ -411,7 +416,7 @@ public:
         if (should_stop) {
             RPC_LOG_INFO("[server] [stop]", "port={}", m_config.port);
         }
-        if (!m_running.load(std::memory_order_acquire)) {
+        if (!is_running()) {
             drain_active_tasks();
             m_runtime.stop();
         }
@@ -422,7 +427,11 @@ public:
      * @return 正在运行时返回 true，否则返回 false
      */
     bool is_running() const {
-        return m_running.load(std::memory_order_acquire);
+        return bound_port() != 0;
+    }
+
+    [[nodiscard]] uint16_t bound_port() const noexcept {
+        return m_bound_port.load(std::memory_order_acquire);
     }
 
     /**
@@ -480,7 +489,7 @@ private:
                 return;
             }
             FdSpinGuard lock(server.m_fd_lock);
-            if (!server.m_running.load(std::memory_order_acquire)) {
+            if (!server.is_running()) {
                 return;
             }
             for (size_t i = 0; i < server.m_client_fds.size(); ++i) {
@@ -666,7 +675,7 @@ private:
         auto& ring_buffer = conn.ring_buffer();
         StreamReader reader(ring_buffer, socket, m_config.stream_limits);
 
-        while (m_running.load(std::memory_order_acquire)) {
+        while (is_running()) {
             StreamMessage init_frame;
             auto recv_result = co_await reader.get_message(init_frame);
             if (!recv_result.has_value()) {
@@ -817,11 +826,11 @@ private:
                            Scheduler* pinned_scheduler,
                            bool pre_counted = false) {
         ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
-        while (m_running.load(std::memory_order_acquire)) {
+        while (is_running()) {
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
             if (!accept_result) {
-                if (!m_running.load(std::memory_order_acquire)) {
+                if (!is_running()) {
                     break;
                 }
                 const uint32_t sys_err = static_cast<uint32_t>(accept_result.error().code() >> 32);
@@ -838,7 +847,7 @@ private:
                 }
                 continue;
             }
-            if (!m_running.load(std::memory_order_acquire)) {
+            if (!is_running()) {
                 RpcConn conn(accept_result.value(), RpcReaderSetting{}, RpcWriterSetting{}, m_config.ring_buffer_size);
                 auto close_result = co_await conn.close();
                 if (!close_result) {
@@ -901,6 +910,7 @@ private:
         Scheduler* scheduler = nullptr;
         std::vector<char> write_buf;
         std::vector<char> sending_buf;
+        size_t write_offset = 0;
         std::vector<std::unique_ptr<InFlightSlot>> free_slots;
         std::deque<PendingInFlightHandoff> pending_handoffs;
         AsyncWaiter<void>* capacity_waiter = nullptr;
@@ -910,6 +920,19 @@ private:
         bool reading_batch = false;
         bool write_in_progress = false;
         bool conn_failed = false;
+
+        bool has_pending_writes() const noexcept {
+            return write_offset < write_buf.size();
+        }
+
+        size_t pending_write_bytes() const noexcept {
+            return write_offset < write_buf.size() ? (write_buf.size() - write_offset) : 0;
+        }
+
+        void clear_write_buf() noexcept {
+            write_buf.clear();
+            write_offset = 0;
+        }
 
         std::unique_ptr<InFlightSlot> acquire_slot() {
             if (!free_slots.empty()) {
@@ -943,14 +966,17 @@ private:
     }
 
     bool try_flush_write_buf_inline(ConnPipelineState& state) noexcept {
-        if (state.write_in_progress || state.conn_failed || state.write_buf.empty()) {
-            return state.write_buf.empty();
+        if (state.write_in_progress || state.conn_failed || !state.has_pending_writes()) {
+            if (!state.has_pending_writes() && !state.write_buf.empty()) {
+                state.clear_write_buf();
+            }
+            return !state.has_pending_writes();
         }
         const int fd = state.conn->socket().handle().fd;
         if (fd < 0) {
             return false;
         }
-        size_t sent = 0;
+        size_t sent = state.write_offset;
         const size_t total = state.write_buf.size();
         while (sent < total) {
             const ssize_t n = ::send(
@@ -966,11 +992,7 @@ private:
                 continue;
             }
             if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                if (sent > 0) {
-                    state.write_buf.erase(
-                        state.write_buf.begin(),
-                        state.write_buf.begin() + static_cast<std::ptrdiff_t>(sent));
-                }
+                state.write_offset = sent;
                 return false;
             }
             const int send_errno = n == 0 ? 0 : errno;
@@ -978,26 +1000,29 @@ private:
                 IOError(kSendFailed, static_cast<uint32_t>(send_errno)),
                 RpcErrorCode::kInternalError);
             record_last_error(send_err);
-            state.write_buf.clear();
+            state.clear_write_buf();
             state.conn_failed = true;
             abort_connection_socket(state);
             return true;
         }
-        state.write_buf.clear();
+        state.clear_write_buf();
         return true;
     }
 
     Task<void> flush_pipeline_writes(ConnPipelineState* state) {
-        if (state->write_in_progress || state->conn_failed || state->write_buf.empty()) {
+        if (state->write_in_progress || state->conn_failed || !state->has_pending_writes()) {
+            if (!state->has_pending_writes() && !state->write_buf.empty()) {
+                state->clear_write_buf();
+            }
             co_return;
         }
         state->write_in_progress = true;
 
-        while (!state->write_buf.empty() && !state->conn_failed) {
+        while (state->has_pending_writes() && !state->conn_failed) {
             state->sending_buf.clear();
+            size_t sent = std::exchange(state->write_offset, 0);
             std::swap(state->write_buf, state->sending_buf);
 
-            size_t sent = 0;
             while (sent < state->sending_buf.size()) {
                 auto sr = co_await state->conn->socket().send(
                     state->sending_buf.data() + sent,
@@ -1012,7 +1037,7 @@ private:
                                  static_cast<int>(send_err.code()),
                                  send_err.message());
                     state->sending_buf.clear();
-                    state->write_buf.clear();
+                    state->clear_write_buf();
                     state->conn_failed = true;
                     abort_connection_socket(*state);
                     break;
@@ -1085,7 +1110,7 @@ private:
         if (!state->reading_batch &&
             !state->conn_failed &&
             !state->write_in_progress &&
-            !state->write_buf.empty() &&
+            state->has_pending_writes() &&
             state->scheduler != nullptr) {
             if (!try_flush_write_buf_inline(*state) && !state->conn_failed) {
                 if (!schedule_task_immediately(state->scheduler, flush_pipeline_writes(state))) {
@@ -1150,15 +1175,15 @@ private:
         auto& rb = conn.ring_buffer();
         bool switch_to_stream = false;
 
-        while (m_running.load(std::memory_order_acquire) && !state.conn_failed && !switch_to_stream) {
+        while (is_running() && !state.conn_failed && !switch_to_stream) {
             state.reading_batch = true;
             // 批量排空 RingBuffer 中所有已就绪的完整帧，支持单连接并发挂起与乱序回包。
-            while (m_running.load(std::memory_order_acquire) && !state.conn_failed) {
+            while (is_running() && !state.conn_failed) {
                 while (state.in_flight >= max_in_flight &&
                        !state.conn_failed &&
-                       m_running.load(std::memory_order_acquire)) {
+                       is_running()) {
                     state.reading_batch = false;
-                    if (!state.write_buf.empty() && !state.write_in_progress) {
+                    if (state.has_pending_writes() && !state.write_in_progress) {
                         co_await flush_pipeline_writes(&state);
                         if (state.conn_failed || state.in_flight < max_in_flight) {
                             state.reading_batch = true;
@@ -1177,7 +1202,7 @@ private:
                         break;
                     }
                 }
-                if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+                if (state.conn_failed || !is_running()) {
                     break;
                 }
 
@@ -1215,7 +1240,7 @@ private:
                     hb_reply.m_request_id = header.m_request_id;
                     hb_reply.m_body_length = 0;
                     hb_reply.serialize(state.write_buf.data() + base);
-                    if (state.write_buf.size() >= kWriteFlushThreshold && !state.write_in_progress) {
+                    if (state.pending_write_bytes() >= kWriteFlushThreshold && !state.write_in_progress) {
                         state.reading_batch = false;
                         co_await flush_pipeline_writes(&state);
                         state.reading_batch = true;
@@ -1259,20 +1284,21 @@ private:
                 slot->request.call_mode(rpc_decode_call_mode(header.m_flags));
                 slot->request.end_of_stream(rpc_is_end_stream(header.m_flags));
 
+                bool parsed = false;
                 if (readable >= frame_size) {
-                    slot->body_storage.resize(header.m_body_length);
-                    if (header.m_body_length > 0) {
-                        if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
-                            const auto* base = static_cast<const char*>(read_iovecs[0].iov_base);
-                            std::memcpy(slot->body_storage.data(), base + RPC_HEADER_SIZE, header.m_body_length);
-                        } else {
-                            detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, slot->body_storage.data(), header.m_body_length);
-                        }
+                    if (iov_count > 0 && read_iovecs[0].iov_len >= frame_size) {
+                        const auto* body = static_cast<const char*>(read_iovecs[0].iov_base) + RPC_HEADER_SIZE;
+                        parsed = slot->request.deserialize_body(body, header.m_body_length, has_metadata);
+                    } else {
+                        slot->body_storage.resize(header.m_body_length);
+                        detail::copy_from_iovecs(read_span, RPC_HEADER_SIZE, slot->body_storage.data(), header.m_body_length);
+                        parsed = slot->request.deserialize_body_view(
+                            slot->body_storage.data(), header.m_body_length, has_metadata);
                     }
                     rb.consume(frame_size);
                 } else {
                     // 超出 RingBuffer 容量的超大请求：先刷出已有响应，再流式读满 slot->body_storage。
-                    if (!state.write_buf.empty() && !state.write_in_progress) {
+                    if (state.has_pending_writes() && !state.write_in_progress) {
                         state.reading_batch = false;
                         co_await flush_pipeline_writes(&state);
                         state.reading_batch = true;
@@ -1298,7 +1324,7 @@ private:
                         filled = avail;
                     }
                     state.reading_batch = false;
-                    while (filled < body_len && m_running.load(std::memory_order_acquire)) {
+                    while (filled < body_len && is_running()) {
                         if (filled == slot->body_storage.size()) {
                             const size_t next_cap = std::min(
                                 body_len,
@@ -1321,14 +1347,15 @@ private:
                         filled += r.value();
                     }
                     state.reading_batch = true;
-                    if (state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+                    if (state.conn_failed || !is_running()) {
                         state.recycle_slot(std::move(slot));
                         break;
                     }
+                    parsed = slot->request.deserialize_body_view(
+                        slot->body_storage.data(), header.m_body_length, has_metadata);
                 }
 
-                if (!slot->request.deserialize_body_view(
-                        slot->body_storage.data(), header.m_body_length, has_metadata)) {
+                if (!parsed) {
                     state.recycle_slot(std::move(slot));
                     record_last_error(RpcErrorCode::kDeserializationError);
                     state.conn_failed = true;
@@ -1402,7 +1429,6 @@ private:
                         break;
                     }
                     if (handle.done()) {
-                        // 同步完成的 handler：零附加协程分配，原地序列化响应。
                         auto join_res = handle.join();
                         if (!join_res.has_value()) {
                             record_last_error(
@@ -1441,7 +1467,7 @@ private:
                     }
                 }
 
-                if (state.write_buf.size() >= kWriteFlushThreshold && !state.write_in_progress) {
+                if (state.pending_write_bytes() >= kWriteFlushThreshold && !state.write_in_progress) {
                     if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
                         state.reading_batch = false;
                         co_await flush_pipeline_writes(&state);
@@ -1454,12 +1480,12 @@ private:
             }
             state.reading_batch = false;
 
-            if (!state.write_buf.empty() && !state.write_in_progress && !state.conn_failed) {
+            if (state.has_pending_writes() && !state.write_in_progress && !state.conn_failed) {
                 if (!try_flush_write_buf_inline(state) && !state.conn_failed) {
                     co_await flush_pipeline_writes(&state);
                 }
             }
-            if (switch_to_stream || state.conn_failed || !m_running.load(std::memory_order_acquire)) {
+            if (switch_to_stream || state.conn_failed || !is_running()) {
                 break;
             }
 
@@ -1504,7 +1530,7 @@ private:
                 break;
             }
         }
-        if (!state.conn_failed && !state.write_buf.empty() && !state.write_in_progress) {
+        if (!state.conn_failed && state.has_pending_writes() && !state.write_in_progress) {
             co_await flush_pipeline_writes(&state);
         }
         while (state.write_in_progress) {
@@ -1520,7 +1546,7 @@ private:
             }
         }
 
-        if (switch_to_stream && !state.conn_failed && m_running.load(std::memory_order_acquire)) {
+        if (switch_to_stream && !state.conn_failed && is_running()) {
             co_await handle_stream_connection(conn);
         }
 
@@ -1580,7 +1606,7 @@ private:
     std::vector<int> m_listener_fds;   ///< 监听套接字fd列表，用于stop()主动唤醒accept
     std::vector<int> m_client_fds;     ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最后一次错误码（跨调度器无锁原子快照）
-    std::atomic<bool> m_running{false}; ///< 运行标志
+    std::atomic<uint16_t> m_bound_port{0};
     std::atomic<size_t> m_active_tasks{0}; ///< 活跃服务端协程数
     Runtime m_runtime;                 ///< 运行时（最后声明，确保先销毁所有挂起协程再销毁成员）
 };

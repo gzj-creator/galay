@@ -576,6 +576,16 @@ public:
             }
         }
 
+        if (m_closed.load(std::memory_order_seq_cst)) {
+            IdleEntry drained;
+            while (m_idle.try_dequeue(drained)) {
+                m_idle_count.fetch_sub(1, std::memory_order_acq_rel);
+                if (drained.client) {
+                    expired.push_back(std::move(drained.client));
+                }
+            }
+        }
+
         size_t evicted_count = 0;
         for (auto& dead : expired) {
             if (dead && !dead->is_closed()) {

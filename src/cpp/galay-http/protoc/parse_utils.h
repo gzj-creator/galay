@@ -13,9 +13,11 @@
 
 #include "http_header.h"
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cctype>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -227,6 +229,44 @@ inline std::vector<iovec> slice_iovecs(const std::vector<iovec>& iovecs, size_t 
     }
 
     return sliced;
+}
+
+template <size_t N = 4>
+inline std::span<const iovec> slice_iovecs_view(std::span<const iovec> iovecs,
+                                                size_t skip_bytes,
+                                                std::array<iovec, N>& scratch,
+                                                std::vector<iovec>& overflow)
+{
+    if (skip_bytes == 0) {
+        return iovecs;
+    }
+    if (iovecs.size() <= N) {
+        size_t count = 0;
+        size_t skip = skip_bytes;
+        for (const auto& iov : iovecs) {
+            if (skip >= iov.iov_len) {
+                skip -= iov.iov_len;
+                continue;
+            }
+            const char* base = static_cast<const char*>(iov.iov_base);
+            scratch[count++] = iovec{const_cast<char*>(base + skip), iov.iov_len - skip};
+            skip = 0;
+        }
+        return std::span<const iovec>(scratch.data(), count);
+    }
+    overflow.clear();
+    overflow.reserve(iovecs.size());
+    size_t skip = skip_bytes;
+    for (const auto& iov : iovecs) {
+        if (skip >= iov.iov_len) {
+            skip -= iov.iov_len;
+            continue;
+        }
+        const char* base = static_cast<const char*>(iov.iov_base);
+        overflow.push_back(iovec{const_cast<char*>(base + skip), iov.iov_len - skip});
+        skip = 0;
+    }
+    return std::span<const iovec>(overflow.data(), overflow.size());
 }
 
 /**

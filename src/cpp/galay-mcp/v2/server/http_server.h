@@ -18,6 +18,8 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -113,6 +115,9 @@ private:
             , id(requestId)
             , filter(std::move(acceptedFilter))
         {
+            if (auto serialized_id = json::serialize(id); serialized_id.has_value()) {
+                encoded_id = std::move(*serialized_id);
+            }
         }
 
         void attach_socket_fd(int fd) noexcept;
@@ -122,6 +127,7 @@ private:
         galay::mpmc::BoundedChannel<std::string> events;
         kernel::AsyncWaiter<bool> registered;
         RequestId id;
+        std::optional<std::string> encoded_id;
         SubscriptionFilter filter;
         std::unique_ptr<Subscription> next;
         std::atomic_flag socket_lock = ATOMIC_FLAG_INIT;
@@ -171,6 +177,8 @@ private:
     void wake_owner() noexcept;
     bool process_commands();
     void publish(CommandKind notification, const std::string& uri);
+    void index_subscription(Subscription* subscription);
+    void unindex_subscription(Subscription* subscription) noexcept;
     void reap_subscriptions();
     void close_subscriptions();
     void shutdown_subscription_sockets() noexcept;
@@ -189,6 +197,10 @@ private:
     std::expected<std::string, McpError> m_cachedResourcesListJson;
     std::expected<std::string, McpError> m_cachedPromptsListJson;
     std::unique_ptr<Subscription> m_subscriptions;
+    std::vector<Subscription*> m_toolsSubscribers;
+    std::vector<Subscription*> m_resourcesSubscribers;
+    std::vector<Subscription*> m_promptsSubscribers;
+    std::unordered_map<std::string, std::vector<Subscription*>> m_resourceUriSubscribers;
     std::optional<Command> m_pendingNotification;
     std::atomic<std::size_t> m_admission{kAdmissionClosed};
     std::atomic<std::size_t> m_activeSubscriptions{kAdmissionClosed};

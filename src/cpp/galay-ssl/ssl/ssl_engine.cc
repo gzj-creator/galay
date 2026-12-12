@@ -196,7 +196,11 @@ void SslEngine::consume_encrypted_output(size_t bytes) noexcept
         return;
     }
     const size_t pending = BIO_ctrl_pending(m_wbio);
-    size_t remaining = std::min(bytes, pending);
+    if (bytes >= pending) {
+        (void)BIO_reset(m_wbio);
+        return;
+    }
+    size_t remaining = bytes;
     char scratch[4096];
     while (remaining > 0) {
         const int chunk = static_cast<int>(std::min(remaining, sizeof(scratch)));

@@ -122,6 +122,11 @@ int main(int argc, char** argv)
         std::vector<char> raw_payload(owned_payload.begin(), owned_payload.end());
         galay::rpc::detail::RpcVectorWriteState vector_state(std::move(raw_payload));
 
+        if (!request_state.prepare_write_iovecs() || !response_state.prepare_write_iovecs() ||
+            !stream_state.prepare_write_iovecs() || !vector_state.prepare_write_iovecs()) {
+            ++errors;
+            continue;
+        }
         checksum += request_state.write_iovecs_count();
         checksum += response_state.write_iovecs_count();
         checksum += stream_state.write_iovecs_count();

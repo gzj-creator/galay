@@ -17,9 +17,6 @@ Task<void> test_handler(HttpConn& conn, HttpRequest req) {
 }
 
 void test_valid_paths() {
-
-    HttpRouter router;
-
     // 有效的路径
     std::vector<std::string> validPaths = {
         "/",
@@ -39,19 +36,11 @@ void test_valid_paths() {
         "/api/users/:userId123"
     };
 
-    size_t successCount = 0;
     for (const auto& path : validPaths) {
-        size_t beforeSize = router.size();
+        HttpRouter router;
         router.add_handler<HttpMethod::GET>(path, test_handler);
-        size_t afterSize = router.size();
-
-        if (afterSize > beforeSize) {
-            successCount++;
-        } else {
-        }
+        assert(router.size() == 1);
     }
-
-    assert(successCount == validPaths.size());
 }
 
 void test_invalid_paths() {
@@ -110,6 +99,20 @@ void test_duplicate_routes() {
 
     // 大小应该相同（覆盖而不是新增）
     assert(size1 == size2);
+
+    router.add_handler<HttpMethod::GET>("/api/users/:id", test_handler);
+    router.add_handler<HttpMethod::GET>("/api/users/:user_id", test_handler);
+    assert(router.size() == 2);
+    auto match = router.find_handler(HttpMethod::GET, "/api/users/42");
+    assert(match.handler != nullptr && match.params.size() == 1);
+    assert(match.params["user_id"] == "42");
+    RouteParamsView params;
+    auto* entry = router.find_handler_view(HttpMethod::GET, "/api/users/42", params);
+    assert(entry != nullptr && params.size() == 1 && params.get("user_id") == "42");
+    const bool removed = router.del_handler(HttpMethod::GET, "/api/users/:user_id");
+    assert(removed && router.size() == 1);
+    assert(router.find_handler(HttpMethod::GET, "/api/users/42").handler == nullptr);
+    assert(router.find_handler(HttpMethod::GET, "/api/users").handler != nullptr);
 }
 
 void test_parameter_extraction() {

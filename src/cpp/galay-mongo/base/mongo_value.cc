@@ -315,9 +315,19 @@ int32_t MongoValue::to_int32(int32_t default_value) const
 {
     if (is_int32()) return std::get<int32_t>(m_storage);
     if (is_int64() || is_date_time() || is_timestamp()) {
-        return static_cast<int32_t>(std::get<int64_t>(m_storage));
+        const int64_t v = std::get<int64_t>(m_storage);
+        if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+            return default_value;
+        }
+        return static_cast<int32_t>(v);
     }
-    if (is_double()) return static_cast<int32_t>(std::get<double>(m_storage));
+    if (is_double()) {
+        const double d = std::get<double>(m_storage);
+        if (!std::isfinite(d) || d <= -2147483649.0 || d >= 2147483648.0) {
+            return default_value;
+        }
+        return static_cast<int32_t>(d);
+    }
     if (is_bool()) return std::get<bool>(m_storage) ? 1 : 0;
     return default_value;
 }
@@ -328,7 +338,14 @@ int64_t MongoValue::to_int64(int64_t default_value) const
         return std::get<int64_t>(m_storage);
     }
     if (is_int32()) return std::get<int32_t>(m_storage);
-    if (is_double()) return static_cast<int64_t>(std::get<double>(m_storage));
+    if (is_double()) {
+        const double d = std::get<double>(m_storage);
+        // -2^63 is exact in IEEE-754 double; 2^63 (9223372036854775808.0) is the first double > INT64_MAX.
+        if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0) {
+            return default_value;
+        }
+        return static_cast<int64_t>(d);
+    }
     if (is_bool()) return std::get<bool>(m_storage) ? 1 : 0;
     return default_value;
 }

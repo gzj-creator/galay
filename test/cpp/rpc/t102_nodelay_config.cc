@@ -204,7 +204,7 @@ int observe_rpc_server_accepted_tcp_no_delay(bool tcp_no_delay)
 {
     RpcServerConfig config = RpcServerBuilder().tcp_no_delay(tcp_no_delay).build_config();
     RpcServer server(config);
-    server.m_running.store(true, std::memory_order_release);
+    server.m_bound_port.store(config.port, std::memory_order_release);
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     auto start_result = runtime.start();
@@ -221,7 +221,7 @@ int observe_rpc_server_accepted_tcp_no_delay(bool tcp_no_delay)
     const int observed = read_tcp_no_delay(server_fd);
 
     pair.close_client();
-    server.m_running.store(false, std::memory_order_release);
+    server.m_bound_port.store(0, std::memory_order_release);
     runtime.stop();
     return observed;
 }
@@ -230,7 +230,7 @@ int observe_rpc_stream_server_accepted_tcp_no_delay(bool tcp_no_delay)
 {
     RpcStreamServerConfig config = RpcStreamServerBuilder().tcp_no_delay(tcp_no_delay).build_config();
     RpcStreamServer server(config);
-    server.m_running.store(true, std::memory_order_release);
+    server.m_bound_port.store(config.port, std::memory_order_release);
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     auto start_result = runtime.start();
@@ -247,7 +247,7 @@ int observe_rpc_stream_server_accepted_tcp_no_delay(bool tcp_no_delay)
     const int observed = read_tcp_no_delay(server_fd);
 
     pair.close_client();
-    server.m_running.store(false, std::memory_order_release);
+    server.m_bound_port.store(0, std::memory_order_release);
     runtime.stop();
     return observed;
 }

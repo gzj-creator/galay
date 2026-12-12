@@ -298,8 +298,7 @@ namespace galay::redis
             RedisNodeAddress address;
             std::shared_ptr<ClientT> client;
             galay::kernel::AsyncMutex io_mutex;
-            std::atomic<bool> connected{false};
-            std::atomic<bool> readonly_enabled{false};
+            bool readonly_enabled = false;
         };
 
         template <typename ClientT>
@@ -352,9 +351,8 @@ namespace galay::redis
             std::shared_ptr<ClientT> client;
             galay::kernel::AsyncMutex io_mutex;
             size_t node_index = 0;
-            std::atomic<bool> connected{false};
             std::atomic<bool> is_replica{false};
-            std::atomic<bool> readonly_enabled{false};
+            bool readonly_enabled = false;
         };
 
         template <typename ClientT>
@@ -546,8 +544,16 @@ namespace galay::redis
         ConnectOperationType connect_master(const RedisNodeAddress& master);
         ConnectOperationType add_replica(const RedisNodeAddress& replica);
 
-        Task<RedisCommandResult> execute(const std::string& cmd,
+        Task<RedisCommandResult> execute(std::string_view cmd,
                                          const std::vector<std::string>& args,
+                                         bool prefer_read = false,
+                                         bool auto_retry = true);
+        Task<RedisCommandResult> execute(std::string_view cmd,
+                                         std::span<const std::string_view> args,
+                                         bool prefer_read = false,
+                                         bool auto_retry = true);
+        Task<RedisCommandResult> execute(std::string_view cmd,
+                                         std::initializer_list<std::string_view> args,
                                          bool prefer_read = false,
                                          bool auto_retry = true);
 
@@ -570,8 +576,7 @@ namespace galay::redis
 
         std::shared_ptr<ClientT> make_node_client() const;
         Task<RedisCommandResult> run_auto_task(bool prefer_read,
-                                               std::string cmd,
-                                               std::vector<std::string> args,
+                                               RedisEncodedCommand encoded_cmd,
                                                size_t max_attempts);
         Task<RedisCommandResult> refresh_sentinel_task();
 
@@ -645,9 +650,17 @@ namespace galay::redis
         void set_auto_refresh_interval(std::chrono::milliseconds interval);
         void set_auto_retry_attempts(size_t attempts) noexcept;
 
-        Task<RedisCommandResult> execute(const std::string& cmd,
+        Task<RedisCommandResult> execute(std::string_view cmd,
                                          const std::vector<std::string>& args,
-                                         std::string routing_key = std::string(),
+                                         std::string_view routing_key = {},
+                                         bool auto_retry = true);
+        Task<RedisCommandResult> execute(std::string_view cmd,
+                                         std::span<const std::string_view> args,
+                                         std::string_view routing_key = {},
+                                         bool auto_retry = true);
+        Task<RedisCommandResult> execute(std::string_view cmd,
+                                         std::initializer_list<std::string_view> args,
+                                         std::string_view routing_key = {},
                                          bool auto_retry = true);
 
         ExchangeOperationType batch(std::span<const RedisCommandView> commands,
@@ -666,10 +679,9 @@ namespace galay::redis
 
         std::shared_ptr<ClientT> make_node_client() const;
         Task<RedisCommandResult> refresh_slots_task();
-        Task<RedisCommandResult> run_auto_task(std::string routing_key,
-                                               std::string cmd,
-                                               std::vector<std::string> args,
-                                               bool force_key_routing,
+        Task<RedisCommandResult> run_auto_task(RedisEncodedCommand encoded_cmd,
+                                               bool readonly_cmd,
+                                               uint16_t target_slot,
                                                bool allow_auto_refresh,
                                                size_t max_attempts);
 

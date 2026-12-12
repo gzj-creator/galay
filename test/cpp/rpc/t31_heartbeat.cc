@@ -8,7 +8,6 @@
 #include <chrono>
 #include <iostream>
 #include <thread>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -40,11 +39,6 @@ struct TestState {
     bool ok = true;
     std::string error;
 };
-
-uint16_t loopback_port()
-{
-    return static_cast<uint16_t>(33000 + (::getpid() % 9000));
-}
 
 template<typename AwaitResult>
 bool ok_result(const AwaitResult& result)
@@ -109,12 +103,11 @@ Task<void> run_heartbeat_client(uint16_t port, TestState* state, std::atomic<int
 
 int main()
 {
-    const uint16_t port = loopback_port();
     std::atomic<int> route_calls{0};
 
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -142,7 +135,7 @@ int main()
     }
 
     TestState state;
-    auto root = runtime.spawn_io(run_heartbeat_client(port, &state, &route_calls));
+    auto root = runtime.spawn_io(run_heartbeat_client(server.bound_port(), &state, &route_calls));
     if (!root.has_value()) {
         runtime.stop();
         server.stop();
@@ -157,6 +150,10 @@ int main()
     runtime.stop();
     server.stop();
 
+    if (server.bound_port() != 0) {
+        std::cerr << "stopped heartbeat server still reports a bound port\n";
+        return 1;
+    }
     if (!state.done.load(std::memory_order_acquire)) {
         std::cerr << "heartbeat test timed out\n";
         return 1;

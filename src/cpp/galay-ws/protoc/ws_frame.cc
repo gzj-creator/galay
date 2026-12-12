@@ -625,30 +625,57 @@ void WsFrameParser::encode_message_into(std::string& out,
                                       bool fin,
                                       bool use_mask)
 {
-    const uint64_t payload_len = payload.size();
+    const size_t payload_size = payload.size();
+    const uint64_t payload_len = static_cast<uint64_t>(payload_size);
     const size_t header_len = ws_frame_header_length(payload_len, use_mask);
     uint8_t masking_key[4] = {0, 0, 0, 0};
 
-    out.clear();
-    out.swap(payload);
-
-    std::string header;
-    header.reserve(header_len);
-    append_ws_frame_header(header, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
-
-    if (out.empty()) {
-        out = std::move(header);
+    if (payload_size == 0) {
+        out.clear();
+        out.reserve(header_len);
+        append_ws_frame_header(out, opcode, fin, false, false, false, 0, use_mask, masking_key);
         return;
     }
 
-    const size_t payload_size = out.size();
-    out.reserve(header.size() + payload_size);
-    out.resize(header.size() + payload_size);
-    std::memmove(out.data() + header.size(), out.data(), payload_size);
-    std::memcpy(out.data(), header.data(), header.size());
-    if (use_mask) {
-        WsFrameParser::apply_mask_bytes(out.data() + header.size(), static_cast<size_t>(payload_len), masking_key);
+    const size_t total_len = header_len + payload_size;
+    if (&out != &payload && out.capacity() >= total_len) {
+        out.clear();
+        append_ws_frame_header(out, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
+        const size_t payload_offset = out.size();
+        out.append(payload.data(), payload_size);
+        if (use_mask) {
+            WsFrameParser::apply_mask_bytes(out.data() + payload_offset, payload_size, masking_key);
+        }
+        return;
     }
+
+    if (payload.capacity() >= total_len) {
+        std::string header;
+        header.reserve(header_len);
+        append_ws_frame_header(header, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
+
+        if (&out != &payload) {
+            out.clear();
+            out.swap(payload);
+        }
+        out.resize(header.size() + payload_size);
+        std::memmove(out.data() + header.size(), out.data(), payload_size);
+        std::memcpy(out.data(), header.data(), header.size());
+        if (use_mask) {
+            WsFrameParser::apply_mask_bytes(out.data() + header.size(), payload_size, masking_key);
+        }
+        return;
+    }
+
+    std::string fresh;
+    fresh.reserve(total_len);
+    append_ws_frame_header(fresh, opcode, fin, false, false, false, payload_len, use_mask, masking_key);
+    const size_t payload_offset = fresh.size();
+    fresh.append(payload.data(), payload_size);
+    if (use_mask) {
+        WsFrameParser::apply_mask_bytes(fresh.data() + payload_offset, payload_size, masking_key);
+    }
+    out = std::move(fresh);
 }
 
 std::string WsFrameParser::to_bytes_header(const WsFrame& frame, bool use_mask, uint8_t masking_key[4])

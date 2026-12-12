@@ -20,10 +20,6 @@
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
-#include <arpa/inet.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -49,29 +45,6 @@ bool require_cond(bool cond, const char* msg)
         return false;
     }
     return true;
-}
-
-uint16_t pick_free_port()
-{
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return 0;
-    }
-    int one = 1;
-    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    uint16_t port = 0;
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
-        socklen_t len = sizeof(addr);
-        if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0) {
-            port = ntohs(addr.sin_port);
-        }
-    }
-    (void)::close(fd);
-    return port;
 }
 
 std::string response_payload_str(const RpcResponse& resp)
@@ -324,16 +297,11 @@ Task<bool> run_unary_client_checks(uint16_t port)
 
 bool test_unary_oversized_interceptor_cancel_and_self_stop()
 {
-    const uint16_t port = pick_free_port();
-    if (!require_cond(port != 0, "pick_free_port failed")) {
-        return false;
-    }
-
     RpcServer* server_ptr = nullptr;
     RegressionUnaryService service(&server_ptr);
     RpcServer server = RpcServerBuilder()
                            .host("localhost")
-                           .port(port)
+                           .port(0)
                            .io_scheduler_count(1)
                            .parallel_scheduler_count(0)
                            .ring_buffer_size(4096)
@@ -355,7 +323,7 @@ bool test_unary_oversized_interceptor_cancel_and_self_stop()
     }
 
     Runtime client_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto ok = client_rt.block_on_io(run_unary_client_checks(port));
+    auto ok = client_rt.block_on_io(run_unary_client_checks(server.bound_port()));
     client_rt.stop();
     server.stop();
 
@@ -499,15 +467,10 @@ Task<bool> run_stream_checks(uint16_t port)
 
 bool test_stream_oversized_end_reset_and_owner_lifetime()
 {
-    const uint16_t port = pick_free_port();
-    if (!require_cond(port != 0, "pick_free_port for stream failed")) {
-        return false;
-    }
-
     RegressionStreamService svc;
     RpcStreamServer server = RpcStreamServerBuilder()
                                  .host("localhost")
-                                 .port(port)
+                                 .port(0)
                                  .io_scheduler_count(1)
                                  .parallel_scheduler_count(0)
                                  .ring_buffer_size(4096)
@@ -518,7 +481,7 @@ bool test_stream_oversized_end_reset_and_owner_lifetime()
     }
 
     Runtime client_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto ok = client_rt.block_on_io(run_stream_checks(port));
+    auto ok = client_rt.block_on_io(run_stream_checks(server.bound_port()));
     client_rt.stop();
     server.stop();
 
@@ -803,14 +766,10 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
 
     // 8. P1-55: RpcStreamServer enforces stream_limits.max_frame_bytes on subsequent STREAM_DATA frames
     {
-        const uint16_t port = pick_free_port();
-        if (!require_cond(port != 0, "P1-55: pick_free_port failed")) {
-            return false;
-        }
         RegressionStreamService svc;
         RpcStreamServer server = RpcStreamServerBuilder()
                                      .host("127.0.0.1")
-                                     .port(port)
+                                     .port(0)
                                      .io_scheduler_count(1)
                                      .parallel_scheduler_count(0)
                                      .max_frame_bytes(1024)
@@ -820,7 +779,7 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
             return false;
         }
         Runtime cli_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        auto enforced = cli_rt.block_on_io([port]() -> Task<bool> {
+        auto enforced = cli_rt.block_on_io([port = server.bound_port()]() -> Task<bool> {
             RpcClient client;
             if (!(co_await client.connect("127.0.0.1", port)).has_value()) {
                 co_return false;
@@ -1009,6 +968,105 @@ bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
     return true;
 }
 
+class PerfTier1RpcService : public RpcService
+{
+public:
+    PerfTier1RpcService()
+        : RpcService("PerfTier1RpcService")
+    {
+        register_method("sync_zero_copy_echo_long_method_name", &PerfTier1RpcService::sync_echo);
+        register_method("async_suspended_echo_long_method_name", &PerfTier1RpcService::async_echo);
+    }
+
+    Task<void> sync_echo(RpcContext& ctx)
+    {
+        ctx.set_payload(ctx.request().payload_view());
+        co_return;
+    }
+
+    Task<void> async_echo(RpcContext& ctx)
+    {
+        const auto view = ctx.request().payload_view();
+        co_await sleep(std::chrono::milliseconds(40));
+        const auto& owned = ctx.request().payload();
+        if (view.segment1_len == owned.size() &&
+            std::memcmp(view.segment1, owned.data(), owned.size()) == 0) {
+            ctx.set_payload(view);
+        }
+        co_return;
+    }
+};
+
+bool test_server_payload_lifetime_transparent_lookup_and_channel_writev()
+{
+    PerfTier1RpcService svc;
+    // PERF-44: string_view transparent lookup on >15-char method name without temporary std::string
+    const std::string_view sync_mth("sync_zero_copy_echo_long_method_name");
+    const std::string_view async_mth("async_suspended_echo_long_method_name");
+    if (!require_cond(svc.find_method(sync_mth) != nullptr && svc.find_method(async_mth) != nullptr &&
+                          svc.find_method(std::string_view("nonexistent_long_method_name")) == nullptr,
+                      "PERF-44: RpcService string_view transparent lookup failed")) {
+        return false;
+    }
+
+    RpcServer server = RpcServerBuilder()
+        .host("127.0.0.1")
+        .port(0)
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .max_in_flight_per_connection(16)
+        .ring_buffer_size(8192)
+        .build();
+    if (!require_cond(server.register_service(svc).has_value() && server.start().has_value(),
+                      "PERF-20/22: RpcServer start failed")) {
+        return false;
+    }
+
+    Runtime cli_rt = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+    auto channel = std::make_shared<RpcChannel>();
+    const auto run_one_call = [](std::shared_ptr<RpcChannel> client,
+                                 std::string_view method, std::string expected) -> Task<bool> {
+        auto response = co_await client->call_with_mode_view(
+            "PerfTier1RpcService", method, RpcCallMode::UNARY, true, expected.data(), expected.size());
+        co_return response && *response && **response && response_payload_str(***response) == expected;
+    };
+    const auto run_calls = [&]() -> Task<bool> {
+        auto connected = co_await channel->connect("127.0.0.1", server.bound_port());
+        if (!connected || !*connected) {
+            co_return false;
+        }
+        std::vector<JoinHandle<bool>> handles;
+        handles.reserve(12);
+        for (int index = 0; index < 12; ++index) {
+            const auto method = index % 3 == 0 ? async_mth : sync_mth;
+            std::string expected(index % 2 == 1 ? 4096 : 256, static_cast<char>('A' + index));
+            auto handle = cli_rt.spawn_io(run_one_call(channel, method, std::move(expected)));
+            if (!handle) {
+                break;
+            }
+            handles.push_back(std::move(*handle));
+        }
+        bool all_pass = handles.size() == 12;
+        for (auto& handle : handles) {
+            auto joined = co_await std::move(handle);
+            if (!joined || !*joined) {
+                all_pass = false;
+            }
+        }
+        const auto closed = co_await channel->close();
+        co_return closed && *closed && all_pass;
+    };
+    const auto result = cli_rt.block_on_io(run_calls());
+
+    cli_rt.stop();
+    server.stop();
+    if (!result) {
+        std::cerr << "[FAIL] RPC client runtime: " << result.error().message() << '\n';
+        return false;
+    }
+    return require_cond(*result, "RPC request view changed across suspension or channel roundtrip failed");
+}
+
 } // namespace
 
 int main()
@@ -1029,6 +1087,9 @@ int main()
         return 1;
     }
     if (!test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()) {
+        return 1;
+    }
+    if (!test_server_payload_lifetime_transparent_lookup_and_channel_writev()) {
         return 1;
     }
     std::cout << "t107_lifecycle_governance_and_oversized PASS\n";

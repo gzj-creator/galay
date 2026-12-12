@@ -1,3 +1,4 @@
+#include "loopback_port.h"
 #include <galay/cpp/galay-rpc/kernel/rpc_managed_client.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_service.h>
@@ -5,16 +6,11 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <atomic>
-#include <cerrno>
 #include <chrono>
-#include <cstring>
 #include <expected>
 #include <iostream>
 #include <string>
 #include <thread>
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 using namespace galay::kernel;
 using namespace galay::rpc;
@@ -50,24 +46,6 @@ struct TestState {
     std::string error;
 };
 
-std::expected<uint16_t, std::string> loopback_port()
-{
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return std::unexpected(std::strerror(errno));
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(address);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), length) != 0 ||
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        std::string error = std::strerror(errno);
-        if (::close(fd) != 0) error += std::string("; close: ") + std::strerror(errno);
-        return std::unexpected(std::move(error));
-    }
-    if (::close(fd) != 0) return std::unexpected(std::strerror(errno));
-    return ntohs(address.sin_port);
-}
-
 void fail(TestState* state, std::string message)
 {
     state->ok = false;
@@ -84,11 +62,11 @@ bool payload_equals(const AwaitResult& result, const std::string& expected)
     return result->value()->is_ok() && std::string(payload.begin(), payload.end()) == expected;
 }
 
-Task<void> run_managed_checks(uint16_t port, TestState* state)
+Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestState* state)
 {
     RpcStaticDiscovery discovery;
     discovery.set("ManagedService", {
-        RpcEndpoint{"127.0.0.1", static_cast<uint16_t>(port + 1)},
+        RpcEndpoint{"127.0.0.1", unavailable_port},
         RpcEndpoint{"127.0.0.1", port},
     });
 
@@ -107,7 +85,7 @@ Task<void> run_managed_checks(uint16_t port, TestState* state)
     auto selected_a = client.select_endpoint("ManagedService");
     auto selected_b = client.select_endpoint("ManagedService");
     if (!selected_a.has_value() || !selected_b.has_value() ||
-        selected_a->port != static_cast<uint16_t>(port + 1) || selected_b->port != port) {
+        selected_a->port != unavailable_port || selected_b->port != port) {
         fail(state, "round-robin endpoint selection failed");
         state->done.store(true, std::memory_order_release);
         co_return;
@@ -405,22 +383,17 @@ Task<bool> run_pool_shutdown_race_checks()
 
 std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks()
 {
-    const auto port_res = loopback_port();
-    if (!port_res.has_value()) {
-        return std::unexpected("failed to allocate stale-pool port: " + port_res.error());
-    }
-    const uint16_t port = *port_res;
-
     ManagedService service;
     auto server1 = std::make_unique<RpcServer>(RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build_config());
     if (!server1->register_service(service).has_value() || !server1->start().has_value()) {
         return std::unexpected("failed to start initial server for stale-pool check");
     }
+    const uint16_t port = server1->bound_port();
 
     {
         Runtime single_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
@@ -494,10 +467,11 @@ std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks(
     auto server2 = std::make_unique<RpcServer>(RpcServerBuilder()
         .host("127.0.0.1")
         .port(port)
-        .io_scheduler_count(1)
+        .io_scheduler_count(2)
         .parallel_scheduler_count(0)
         .build_config());
-    if (!server2->register_service(service).has_value() || !server2->start().has_value()) {
+    if (!server2->register_service(service).has_value() || !server2->start().has_value() ||
+        server2->bound_port() != port) {
         auto sd = client.shutdown();
         rt.stop();
         return std::unexpected(sd.has_value() ? "failed to restart server for stale-pool check"
@@ -556,16 +530,15 @@ std::expected<void, std::string> run_stale_pool_eviction_and_client_race_checks(
 
 int main()
 {
-    const auto selected_port = loopback_port();
-    if (!selected_port) {
-        std::cerr << "failed to select managed server port: " << selected_port.error() << '\n';
+    auto reservation = test::reserve_loopback_port();
+    if (!reservation) {
+        std::cerr << reservation.error().message() << '\n';
         return 1;
     }
-    const uint16_t port = *selected_port;
 
     auto server = RpcServerBuilder()
         .host("127.0.0.1")
-        .port(port)
+        .port(0)
         .io_scheduler_count(1)
         .parallel_scheduler_count(0)
         .build();
@@ -593,7 +566,8 @@ int main()
     }
 
     TestState state;
-    auto scheduled = runtime.spawn_io(run_managed_checks(port, &state));
+    const uint16_t port = server.bound_port();
+    auto scheduled = runtime.spawn_io(run_managed_checks(port, reservation->port, &state));
     if (!scheduled.has_value()) {
         runtime.stop();
         server.stop();

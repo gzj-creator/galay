@@ -366,11 +366,11 @@ public:
     const std::string& name() const;
 
     // 查找方法处理器，未找到返回 nullptr
-    RpcMethodHandler* find_method(const std::string& method);
-    RpcMethodHandler* find_method(const std::string& method, RpcCallMode mode);
+    RpcMethodHandler* find_method(std::string_view method);
+    RpcMethodHandler* find_method(std::string_view method, RpcCallMode mode);
 
     // 查找真实流方法（STREAM_* 会话）
-    RpcStreamHandler* find_stream_method(const std::string& method);
+    RpcStreamHandler* find_stream_method(std::string_view method);
 
     // 获取所有方法名
     std::vector<std::string> method_names() const;
@@ -585,6 +585,8 @@ public:
 补充公开别名：
 
 - `SendRawAwaitable = SendRawDataAwaitable<AsyncTcpSocket>`：`send_raw(const char*, size_t)` 会先把数据复制进内部 `std::vector<char>`；`len == 0` 时 `await_ready()` 直接为 `true`
+- `send_raw(std::string_view)` 和 `send_raw(std::span<const std::string_view>)` 借用输入。调用方须保证各段数据和视图数组在发送完成前有效。
+- `RpcWriter` 自动准备写入向量。直接操作底层写状态时，先检查 `prepare_write_iovecs()` 的返回值，成功后再读取 `write_iovecs_data()` 和 `write_iovecs_count()`。
 
 #### RpcConn (RpcConnImpl\<AsyncTcpSocket\>)
 
@@ -704,6 +706,7 @@ public:
 
     // 检查是否运行中
     bool is_running() const;
+    uint16_t bound_port() const noexcept;
 
     // 获取内部 Runtime
     Runtime& runtime();
@@ -718,6 +721,8 @@ public:
 - 头文件中的 `RouteCacheEntry` 是 `RpcServer` 私有路由缓存项，只用于最近命中优化；它不会出现在注册 / 调用公共接口里，也不应被业务代码持有。
 - `register_service` 不取得所有权，服务实例必须存活到服务器停止之后；服务名为空、重复或超过 64 个时通过 `std::expected` 返回错误。
 - `start()` 返回成功时监听 socket 已完成 `bind/listen`；runtime、socket、bind、listen 或 accept-loop 调度失败会直接返回 `RpcError`。
+- `RpcServer` 和 `RpcStreamServer` 均可用 `.port(0)` 让系统分配端口。启动成功后用 `bound_port()` 获取实际监听端口，未启动或已请求停止时返回 `0`。
+- `RpcServer` 的一元处理器可在挂起前取得 `ctx.request().payload_view()`，并在恢复后继续读取。视图不拥有数据，不应在请求处理结束后保留；需要跨请求保存时请复制内容。
 
 **使用示例：**
 
@@ -1103,6 +1108,7 @@ public:
     std::expected<void, RpcError> start();
     void stop();
     bool is_running() const;
+    uint16_t bound_port() const noexcept;
     Runtime& runtime();
     std::optional<RpcError> last_error() const;
 };

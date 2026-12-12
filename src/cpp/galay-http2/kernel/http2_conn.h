@@ -28,7 +28,6 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/timeout.hpp"
 #include "../../galay-kernel/async/async_tcp.h"
-#include <unordered_map>
 #include <memory>
 #include <expected>
 #include <array>
@@ -236,6 +235,15 @@ struct Http2RuntimeConfig
     Http2FlowControlStrategy flow_control_strategy;
     std::vector<H2StaticRoute> static_routes;
     std::vector<H2StaticFileMount> static_file_mounts;
+
+    const H2StaticRoute* find_static_route(std::string_view path) const noexcept {
+        for (const auto& route : static_routes) {
+            if (route.path == path) {
+                return &route;
+            }
+        }
+        return nullptr;
+    }
 
     template<typename Config>
     void from(const Config& config) {

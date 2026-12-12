@@ -148,7 +148,9 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
     const size_t usable_single_mbuf_room =
         data_room > RTE_PKTMBUF_HEADROOM ? static_cast<size_t>(data_room - RTE_PKTMBUF_HEADROOM) : 0;
     if ((use_tso || total_length > usable_single_mbuf_room) && context.has_multi_seg_tx()) {
-        auto head = context.allocate_chain(headers_length, segment.payload.bytes());
+        auto head = segment.payload.is_scattered()
+            ? context.allocate_chain(headers_length, segment.payload.scatter_spans(), payload_length)
+            : context.allocate_chain(headers_length, segment.payload.bytes());
         if (!head) {
             return std::unexpected(head.error());
         }
@@ -178,9 +180,19 @@ std::expected<void, DpdkError> transmit_segment(QueueContext& context, stack::Ar
     const auto cksum_mode = use_tso ? galay::tcp::TcpChecksumMode::kHardwareTso
                           : (offload_tcp ? galay::tcp::TcpChecksumMode::kHardwareChecksum
                                          : galay::tcp::TcpChecksumMode::kSoftware);
-    const auto payload_bytes = segment.payload.bytes();
-    if (!payload_bytes.empty()) {
-        std::memcpy(frame.data() + headers_length, payload_bytes.data(), payload_bytes.size());
+    if (segment.payload.is_scattered()) {
+        size_t written = 0;
+        for (const auto sp : segment.payload.scatter_spans()) {
+            if (!sp.empty()) {
+                std::memcpy(frame.data() + headers_length + written, sp.data(), sp.size());
+                written += sp.size();
+            }
+        }
+    } else {
+        const auto payload_bytes = segment.payload.bytes();
+        if (!payload_bytes.empty()) {
+            std::memcpy(frame.data() + headers_length, payload_bytes.data(), payload_bytes.size());
+        }
     }
     if (!galay::tcp::encode_segment_header(frame.subspan(l2_length + l3_length, l4_length), segment, cksum_mode) ||
         !net::write_ipv4_header(frame.subspan(l2_length, l3_length), ip_total, ip, offload_ip || use_tso) ||

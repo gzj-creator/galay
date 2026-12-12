@@ -3,6 +3,7 @@
  * @brief RPC服务器注册与启动错误传播表面测试
  */
 
+#include "loopback_port.h"
 #include "result_writer.h"
 
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
@@ -11,10 +12,8 @@
 
 #include <arpa/inet.h>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <concepts>
-#include <cstring>
 #include <expected>
 #include <memory>
 #include <optional>
@@ -56,38 +55,6 @@ static_assert(std::same_as<
 static_assert(std::same_as<
     decltype(std::declval<RpcStreamServer&>().start()),
     std::expected<void, RpcError>>);
-
-std::expected<std::pair<AsyncTcpSocket, uint16_t>, std::string> reserve_port()
-{
-    auto listener = AsyncTcpSocket::create(IPType::IPV4);
-    if (!listener.has_value()) {
-        return std::unexpected("failed to create blocking listener");
-    }
-
-    Host host(IPType::IPV4, "127.0.0.1", 0);
-    auto bound = listener->bind(host);
-    if (!bound.has_value()) {
-        return std::unexpected("failed to bind blocking listener");
-    }
-    auto listening = listener->listen(1);
-    if (!listening.has_value()) {
-        return std::unexpected("failed to listen on blocking listener");
-    }
-
-    sockaddr_in address{};
-    socklen_t address_length = sizeof(address);
-    const int rc = ::getsockname(
-        listener->handle().fd,
-        reinterpret_cast<sockaddr*>(&address),
-        &address_length);
-    if (rc != 0) {
-        return std::unexpected("failed to query blocking listener port");
-    }
-
-    return std::pair<AsyncTcpSocket, uint16_t>(
-        std::move(*listener),
-        ntohs(address.sin_port));
-}
 
 void test_service_registration(test::TestResultWriter& writer)
 {
@@ -157,13 +124,13 @@ void test_service_capacity(test::TestResultWriter& writer)
 
 void test_bind_failure_propagation(test::TestResultWriter& writer)
 {
-    auto reserved = reserve_port();
-    if (!reserved.has_value()) {
+    auto reserved = test::reserve_loopback_port();
+    if (!reserved || !reserved->socket.listen(1)) {
         writer.write_test_case("reserve occupied port", false);
         return;
     }
 
-    const uint16_t port = reserved->second;
+    const uint16_t port = reserved->port;
     RpcServer server = RpcServerBuilder()
                            .host("127.0.0.1")
                            .port(port)
@@ -173,7 +140,7 @@ void test_bind_failure_propagation(test::TestResultWriter& writer)
     auto started = server.start();
     writer.write_test_case(
         "RpcServer start returns bind failure and remains stopped",
-        !started.has_value() && !server.is_running());
+        !started.has_value() && !server.is_running() && server.bound_port() == 0);
 
     RpcStreamServer stream_server = RpcStreamServerBuilder()
                                         .host("127.0.0.1")
@@ -184,31 +151,7 @@ void test_bind_failure_propagation(test::TestResultWriter& writer)
     auto stream_started = stream_server.start();
     writer.write_test_case(
         "RpcStreamServer start returns bind failure and remains stopped",
-        !stream_started.has_value() && !stream_server.is_running());
-}
-
-std::expected<uint16_t, std::string> allocate_ephemeral_port()
-{
-    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) {
-        return std::unexpected(std::strerror(errno));
-    }
-    sockaddr_in address{};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    socklen_t length = sizeof(address);
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&address), length) != 0 ||
-        ::getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-        std::string err = std::strerror(errno);
-        if (::close(fd) != 0) {
-            err += std::string("; close: ") + std::strerror(errno);
-        }
-        return std::unexpected(std::move(err));
-    }
-    if (::close(fd) != 0) {
-        return std::unexpected(std::strerror(errno));
-    }
-    return ntohs(address.sin_port);
+        !stream_started.has_value() && !stream_server.is_running() && stream_server.bound_port() == 0);
 }
 
 bool send_all_bytes(int fd, const char* data, size_t len)
@@ -239,16 +182,9 @@ bool recv_all_bytes(int fd, char* data, size_t len)
 
 void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
 {
-    auto port_res = allocate_ephemeral_port();
-    if (!port_res.has_value()) {
-        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
-        return;
-    }
-    const uint16_t port = *port_res;
-
     RpcServer server = RpcServerBuilder()
                            .host("127.0.0.1")
-                           .port(port)
+                           .port(0)
                            .io_scheduler_count(2)
                            .parallel_scheduler_count(0)
                            .build();
@@ -278,7 +214,7 @@ void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    peer.sin_port = htons(port);
+    peer.sin_port = htons(server.bound_port());
     const bool connected = sockopt_ok &&
         (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
 
@@ -318,16 +254,9 @@ void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
 
 void test_stream_server_stop_wakes_idle_connections(test::TestResultWriter& writer)
 {
-    auto port_res = allocate_ephemeral_port();
-    if (!port_res.has_value()) {
-        writer.write_test_case("RpcStreamServer stop wakes and closes idle client connections", false);
-        return;
-    }
-    const uint16_t port = *port_res;
-
     RpcStreamServer server = RpcStreamServerBuilder()
                                  .host("127.0.0.1")
-                                 .port(port)
+                                 .port(0)
                                  .io_scheduler_count(1)
                                  .parallel_scheduler_count(0)
                                  .build();
@@ -357,7 +286,7 @@ void test_stream_server_stop_wakes_idle_connections(test::TestResultWriter& writ
     sockaddr_in peer{};
     peer.sin_family = AF_INET;
     peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    peer.sin_port = htons(port);
+    peer.sin_port = htons(server.bound_port());
     const bool connected = sockopt_ok &&
         (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
 
@@ -411,16 +340,9 @@ public:
 
 void test_null_interceptor_request_handling(test::TestResultWriter& writer)
 {
-    auto port_res = allocate_ephemeral_port();
-    if (!port_res.has_value()) {
-        writer.write_test_case("RpcServer with empty interceptor handles unary request", false);
-        return;
-    }
-    const uint16_t port = *port_res;
-
     RpcServer server = RpcServerBuilder()
                            .host("127.0.0.1")
-                           .port(port)
+                           .port(0)
                            .io_scheduler_count(1)
                            .parallel_scheduler_count(0)
                            .interceptor({})
@@ -433,7 +355,7 @@ void test_null_interceptor_request_handling(test::TestResultWriter& writer)
     }
 
     Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto call_ok = rt.block_on_io([port]() -> Task<bool> {
+    auto call_ok = rt.block_on_io([port = server.bound_port()]() -> Task<bool> {
         RpcClient client;
         auto conn = co_await client.connect("127.0.0.1", port);
         if (!conn.has_value() || !conn->has_value()) {

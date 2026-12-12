@@ -3,161 +3,122 @@
 
 #include "redis_session.h"
 #include <charconv>
+#include <type_traits>
 
 namespace galay::redis
 {
 
-namespace detail
+template<typename... Args>
+inline std::expected<RedisValue, RedisError> RedisSession::execute_command_args(
+    std::string_view cmd, const Args&... args)
 {
-template<typename ScoreT>
-inline std::string format_score_arg(ScoreT score)
-{
-    char buf[64];
-    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), score);
-    if (ec != std::errc{}) {
-        return "0";
+    constexpr size_t parts = (1u + ... + (KVPair<Args> || ScoreValType<Args> ? 2u : 1u));
+    m_send_buffer.clear();
+    m_send_buffer.push_back('*');
+    protocol::RespEncoder::append_unsigned_decimal(m_send_buffer, parts);
+    m_send_buffer.append("\r\n", 2);
+    protocol::RespEncoder::append_bulk_string(m_send_buffer, cmd);
+
+    const auto append = [this]<typename Value>(const Value& value) {
+        if constexpr (std::is_arithmetic_v<Value>) {
+            char buffer[64];
+            const auto [end, error] = std::to_chars(buffer, buffer + sizeof(buffer), value);
+            if (error != std::errc{}) return false;
+            protocol::RespEncoder::append_bulk_string(m_send_buffer, std::string_view(buffer, end));
+        } else {
+            protocol::RespEncoder::append_bulk_string(m_send_buffer, value);
+        }
+        return true;
+    };
+    const auto append_arg = [&]<typename Arg>(const Arg& arg) {
+        if constexpr (KVPair<Arg> || ScoreValType<Arg>) {
+            return append(arg.first) && append(arg.second);
+        } else {
+            return append(arg);
+        }
+    };
+    if (!(append_arg(args) && ...)) {
+        return std::unexpected(RedisError(RedisErrorType::kBufferOverflow, "Numeric Redis argument too long"));
     }
-    return std::string(buf, static_cast<size_t>(ptr - buf));
+    return execute_prepared_send_buffer();
 }
-} // namespace detail
 
 template <KVPair... KV>
 inline std::expected<RedisValue, RedisError> RedisSession::mset(KV... pairs)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("MSET");
-    ((cmd_parts.push_back(std::get<0>(pairs)), cmd_parts.push_back(std::get<1>(pairs))), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("MSET", pairs...);
 }
 
 template<KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::mget(Key... keys)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("MGET");
-    ((cmd_parts.push_back(keys)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("MGET", keys...);
 }
 
 template <KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::hdel(const std::string& key, Key... fields)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("HDEL");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(fields)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("HDEL", key, fields...);
 }
 
 template <KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::hmget(const std::string &key, Key... field)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("HMGET");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(field)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("HMGET", key, field...);
 }
 
 template <KVPair... KV>
 inline std::expected<RedisValue, RedisError> RedisSession::hmset(const std::string& key, KV... pairs)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("HMSET");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(std::get<0>(pairs)), cmd_parts.push_back(std::get<1>(pairs))), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("HMSET", key, pairs...);
 }
 
 template <ValType... Val>
 inline std::expected<RedisValue, RedisError> RedisSession::lpush(const std::string& key, Val... values)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("LPUSH");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(values)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("LPUSH", key, values...);
 }
 
 template <ValType... Val>
 inline std::expected<RedisValue, RedisError> RedisSession::rpush(const std::string& key, Val... values)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("RPUSH");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(values)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("RPUSH", key, values...);
 }
 
 template <ValType... Val>
 inline std::expected<RedisValue, RedisError> RedisSession::sadd(const std::string &key, Val... members)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("SADD");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(members)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("SADD", key, members...);
 }
 
 template <ValType... Val>
 inline std::expected<RedisValue, RedisError> RedisSession::srem(const std::string &key, Val... members)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("SREM");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(members)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("SREM", key, members...);
 }
 
 template <KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::sinter(Key... keys)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("SINTER");
-    ((cmd_parts.push_back(keys)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("SINTER", keys...);
 }
 
 template <KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::sunion(Key... keys)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("SUNION");
-    ((cmd_parts.push_back(keys)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("SUNION", keys...);
 }
 
 template <ScoreValType... KV>
 inline std::expected<RedisValue, RedisError> RedisSession::zadd(const std::string &key, KV... values)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("ZADD");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(detail::format_score_arg(std::get<0>(values))), cmd_parts.push_back(std::get<1>(values))), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("ZADD", key, values...);
 }
 
 template <KeyType... Key>
 inline std::expected<RedisValue, RedisError> RedisSession::zrem(const std::string &key, Key... members)
 {
-    std::vector<std::string> cmd_parts;
-    cmd_parts.push_back("ZREM");
-    cmd_parts.push_back(key);
-    ((cmd_parts.push_back(members)), ...);
-    auto reply = redis_command(m_encoder.encode_command(cmd_parts));
-    return reply;
+    return execute_command_args("ZREM", key, members...);
 }
 
 }

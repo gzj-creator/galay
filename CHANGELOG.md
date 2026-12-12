@@ -11,6 +11,24 @@
 
 ## [Unreleased]
 
+### Added
+
+- `galay-kernel`、`galay-ssl`、`galay-http`、`galay-ws`、`galay-rpc`：新增批量与借用视图收发接口，共用环形缓冲区切帧扫描和分段写入原语。
+- `RpcServer` 和 `RpcStreamServer` 新增 `bound_port()`，配合 `.port(0)` 获取系统分配的监听端口。
+
+### Changed
+
+- `galay-serde`：将 `thirdparty/serde` 固定到上游 `v1.0.0`（`eb869b6f`）。JSON 映射解码统一重复键策略；复用解析器时，即使新输入超限，旧文档和子节点也会失效。
+- `galay-kernel`、`galay-http2`：MPSC 批量接收按已发布的消息数预留空间并分块搬运；MPMC 回收链表在锁外扫描；HTTP/2 流归还时统一清理状态，复用时不再重复构造帧通道。
+- `galay-redis`、`galay-rpc`：Redis 拓扑命令在返回任务前完成编码，支持字符串视图参数；RPC 方法查找使用 `std::string_view`，底层写状态延迟绑定写入向量。
+
+### Fixed
+
+- 修复 RPC 异步处理器挂起后请求视图失效、TCP 数据段错误附加 SACK、分散载荷切片丢失数据及单块发送丢失原始所有权的问题。
+- 修复 Redis 同步收发超时被清除、拓扑连接状态并发访问和连接池关闭期间遗漏等待者的问题。
+- 修复 HTTP 连接追踪超出全局上限、HTTP/2 静态路由变更后查找错误和 WSS 部分发送进度下溢的问题。
+- 修复 Linux epoll 构建错误，并在 io_uring 所属线程停止时注销缓冲环和已注册的环描述符。
+
 ## [v10.1.0] - 2026-12-08
 
 ### Added

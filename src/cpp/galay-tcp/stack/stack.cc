@@ -433,7 +433,7 @@ bool TcpStack::try_accept_syn_cookie(const TcpSegment& ack) {
 }
 
 TcpSegment TcpStack::build_segment(const Control& connection, uint32_t sequence, TcpFlags flags,
-                                   const TcpPayload& payload, uint16_t gso_mss) const noexcept {
+                                   TcpPayload payload, uint16_t gso_mss) const noexcept {
     TcpSegment segment{
         .flow = connection.flow,
         .sequence = sequence,
@@ -441,7 +441,7 @@ TcpSegment TcpStack::build_segment(const Control& connection, uint32_t sequence,
         .flags = flags,
         .gso_mss = gso_mss,
         .connection = connection.id,
-        .payload = payload,
+        .payload = std::move(payload),
     };
     if (!flags.rst) {
         uint32_t window = receive_window(connection);
@@ -474,7 +474,7 @@ TcpSegment TcpStack::build_segment(const Control& connection, uint32_t sequence,
         } else if (connection.timestamps) {
             segment.timestamp = {static_cast<uint32_t>(m_now), connection.timestamp_recent};
         }
-        if (flags.ack && !flags.syn && payload.empty() && !flags.fin &&
+        if (flags.ack && !flags.syn && segment.payload.empty() && !flags.fin &&
             connection.sack && !connection.out_of_order.empty()) {
             size_t count = 0;
             std::pair<uint32_t, uint32_t> block{};
@@ -869,9 +869,13 @@ std::expected<size_t, TcpErrorCode> TcpStack::send(ConnectionId id, const TcpPay
     if (!accepted) {
         return std::unexpected(TcpErrorCode::kWouldBlock);
     }
-    connection->pending.push_back(bytes.owns_bytes()
-                                      ? bytes.slice(0, accepted)
-                                      : TcpPayload::copy(bytes.bytes().first(accepted)));
+    if (bytes.is_scattered()) {
+        connection->pending.push_back(TcpPayload::copy_spans(bytes.scatter_spans(), accepted));
+    } else if (bytes.owns_bytes()) {
+        connection->pending.push_back(bytes.slice(0, accepted));
+    } else {
+        connection->pending.push_back(TcpPayload::copy(bytes.bytes().first(accepted)));
+    }
     connection->send_buffered += static_cast<uint32_t>(accepted);
     schedule_tx_work(*connection);
     refresh_timer(*connection);
@@ -987,7 +991,7 @@ void TcpStack::schedule_tx_work(Control& connection) noexcept {
 }
 
 bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes, TcpPayload& out_payload,
-                                        bool& out_psh, uint16_t& out_gso_mss) {
+                                        uint32_t& out_size, bool& out_psh, uint16_t& out_gso_mss) {
     if (connection.pending.empty() || max_bytes == 0) {
         return false;
     }
@@ -1003,57 +1007,90 @@ bool TcpStack::prepare_next_new_segment(Control& connection, uint32_t max_bytes,
     if (m_config.nagle && !connection.shutdown && pipe > 0 && size < mss && max_bytes >= mss) {
         return false;
     }
+    out_size = size;
     out_gso_mss = size > mss ? static_cast<uint16_t>(mss) : 0;
     out_psh = (size == unsent);
 
     if (connection.pending.front().size() >= size) {
         out_payload = connection.pending.front().slice(0, size);
-    } else if (size <= kSmallPacketCopyThreshold) {
-        std::array<std::byte, kSmallPacketCopyThreshold> combined{};
-        size_t offset = 0;
-        for (const auto& chunk : connection.pending) {
-            const size_t take = std::min<size_t>(size - offset, chunk.size());
-            std::memcpy(combined.data() + offset, chunk.bytes().data(), take);
-            offset += take;
-            if (offset == size) {
-                break;
-            }
-        }
-        out_payload = TcpPayload::copy(std::span<const std::byte>{combined.data(), size});
     } else {
-        std::vector<std::byte> combined;
-        combined.reserve(size);
+        m_tx_scatter_spans.clear();
         size_t need = size;
         for (const auto& chunk : connection.pending) {
             const size_t take = std::min(need, chunk.size());
-            const auto src = chunk.bytes().first(take);
-            combined.insert(combined.end(), src.begin(), src.end());
-            need -= take;
+            if (take > 0) {
+                m_tx_scatter_spans.push_back(chunk.bytes().first(take));
+                need -= take;
+            }
             if (need == 0) {
                 break;
             }
         }
-        out_payload = TcpPayload::from_vector(std::move(combined));
+        out_payload = TcpPayload::borrow_spans(m_tx_scatter_spans);
     }
     return true;
 }
 
-void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, TcpPayload payload, uint16_t gso_mss) {
-    size_t remaining = payload.size();
-    while (remaining > 0 && !connection.pending.empty()) {
-        auto& front = connection.pending.front();
-        if (remaining >= front.size()) {
-            remaining -= front.size();
-            connection.pending.pop_front();
-        } else {
-            front = front.slice(remaining);
-            remaining = 0;
+void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, uint32_t payload_size, uint16_t gso_mss) {
+    auto take_pending_slice = [&](size_t chunk_len) -> TcpPayload {
+        if (chunk_len == 0 || connection.pending.empty()) {
+            return {};
         }
-    }
-    if (gso_mss > 0 && payload.size() > gso_mss) {
-        // 按硬件 TSO 实际上线的 gso_mss 粒度记录在途段（零拷贝 slice），确保 SACK 部分确认与单 MSS 精准重传。
+        auto& first = connection.pending.front();
+        if (first.size() == chunk_len) {
+            TcpPayload exact = std::move(first);
+            connection.pending.pop_front();
+            return exact;
+        }
+        if (first.size() > chunk_len) {
+            TcpPayload head = first.slice(0, chunk_len);
+            first = first.slice(chunk_len);
+            return head;
+        }
+        // 仅跨 pending 块边界的单 MSS 段需要合并该边界小片（绝不分配整个 64 KiB TSO 超帧）。
+        std::array<std::span<const std::byte>, 16> inline_spans{};
+        std::vector<std::span<const std::byte>> heap_spans;
+        size_t span_count = 0;
+        size_t need = chunk_len;
+        for (const auto& chunk : connection.pending) {
+            const size_t take = std::min(need, chunk.size());
+            if (take > 0) {
+                if (span_count < inline_spans.size() && heap_spans.empty()) {
+                    inline_spans[span_count++] = chunk.bytes().first(take);
+                } else {
+                    if (heap_spans.empty()) {
+                        heap_spans.assign(inline_spans.begin(), inline_spans.end());
+                    }
+                    heap_spans.push_back(chunk.bytes().first(take));
+                }
+                need -= take;
+            }
+            if (need == 0) {
+                break;
+            }
+        }
+        TcpPayload coalesced = heap_spans.empty()
+            ? TcpPayload::copy_spans(std::span{inline_spans}.first(span_count), chunk_len - need)
+            : TcpPayload::copy_spans(heap_spans, chunk_len - need);
+
+        size_t consume_rem = chunk_len - need;
+        while (consume_rem > 0 && !connection.pending.empty()) {
+            auto& front = connection.pending.front();
+            if (consume_rem >= front.size()) {
+                consume_rem -= front.size();
+                connection.pending.pop_front();
+            } else {
+                front = front.slice(consume_rem);
+                consume_rem = 0;
+            }
+        }
+        return coalesced;
+    };
+
+    const size_t total = payload_size;
+    if (gso_mss > 0 && total > gso_mss) {
+        // 按硬件 TSO 实际上线的 gso_mss 粒度记录在途段（单块直接零拷贝 slice），确保 SACK 部分确认与单 MSS 精准重传。
         size_t offset = 0;
-        const size_t total = payload.size();
         while (offset < total) {
             const size_t chunk_len = std::min<size_t>(gso_mss, total - offset);
             const bool first_slice = (offset == 0);
@@ -1066,15 +1103,17 @@ void TcpStack::commit_new_segment(Control& connection, TcpFlags flags, TcpPayloa
                 slice_flags.psh = false;
                 slice_flags.fin = false;
             }
+            TcpPayload slice_payload = take_pending_slice(chunk_len);
             connection.flight.emplace_back(detail::TcpTransmission{
-                connection.send_next, slice_flags, payload.slice(offset, chunk_len), m_now});
+                connection.send_next, slice_flags, std::move(slice_payload), m_now});
             connection.send_next += static_cast<uint32_t>(chunk_len) + slice_flags.syn + slice_flags.fin;
             offset += chunk_len;
         }
     } else {
-        const uint32_t seg_len = static_cast<uint32_t>(payload.size());
+        TcpPayload seg_payload = take_pending_slice(total);
+        const uint32_t seg_len = static_cast<uint32_t>(seg_payload.size());
         connection.flight.emplace_back(detail::TcpTransmission{
-            connection.send_next, flags, std::move(payload), m_now});
+            connection.send_next, flags, std::move(seg_payload), m_now});
         connection.send_next += seg_len + flags.syn + flags.fin;
     }
     if (connection.rto_at == kNoDeadline) {
