@@ -78,6 +78,11 @@ std::expected<void, RuntimeError> Runtime::start()
         create_default_schedulers();
     }
 
+    auto blocking_started = m_blockingExecutor.start();
+    if (!blocking_started.has_value()) {
+        return fail_start(RuntimeError(RuntimeErrorCode::kSchedulerStartFailed));
+    }
+
     apply_affinity_config();
     const std::vector<unsigned> scheduler_cpus = scheduler_affinity_cpus();
     auto timer_started =

@@ -657,6 +657,10 @@ void EtcdClusterClient::probe_due_endpoints()
             continue;
         }
         EtcdClientLease probe_lease(m_state, slot->client.get());
+        if (probe_lease->connected()) {
+            // 强制关闭池内可能残留的陈旧连接，确保探测执行真实 TCP 建连验证。
+            [[maybe_unused]] auto close_res = probe_lease->close();
+        }
         auto connected = probe_lease->connect();
         SpinFlagGuard lock(m_state->policy_lock);
         if (connected.has_value()) {

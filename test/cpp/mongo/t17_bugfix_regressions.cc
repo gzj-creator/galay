@@ -3,6 +3,7 @@
  * @brief Regression suite for galay-mongo bugfixes (M-BUG-1..5) and perf upgrades (M-PERF-1..2).
  */
 
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mongo/async/client.h>
 #include <galay/cpp/galay-mongo/async/conn_pool.h>
@@ -501,7 +502,7 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
         }
     });
 
-    auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
+    auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     if (!rt.start().has_value()) {
         stop_server.store(true, std::memory_order_release);
         ::close(listen_fd);
@@ -510,7 +511,6 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
     }
 
     auto* sched0 = rt.get_io_scheduler(0);
-    auto* sched1 = rt.get_io_scheduler(1);
 
     // 1. Concurrent commands on a single AsyncMongoClient (guarded by AsyncMutex) + localhost DNS
     AsyncMongoClient shared_client = AsyncMongoClientBuilder().scheduler(sched0).build();
@@ -587,22 +587,22 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
         concurrent_ok = false;
     }
 
-    // Off-scheduler close: await shared_client.close() from sched1 while client belongs to sched0!
-    std::atomic<bool> off_sched_close_done{false};
-    std::atomic<bool> off_sched_close_ok{false};
-    auto off_close_coro = [](AsyncMongoClient* cli,
-                             std::atomic<bool>* ok_flag,
-                             std::atomic<bool>* done_flag) -> Task<void> {
+    // Close on owner IOScheduler: await shared_client.close() on sched0
+    std::atomic<bool> owner_close_done{false};
+    std::atomic<bool> owner_close_ok{false};
+    auto owner_close_coro = [](AsyncMongoClient* cli,
+                               std::atomic<bool>* ok_flag,
+                               std::atomic<bool>* done_flag) -> Task<void> {
         auto cl = co_await cli->close();
         ok_flag->store(cl.has_value() && cli->is_closed(), std::memory_order_release);
         done_flag->store(true, std::memory_order_release);
         co_return;
     };
     if (!galay::kernel::schedule_task(
-            sched1, off_close_coro(&shared_client, &off_sched_close_ok, &off_sched_close_done))) {
+            sched0, owner_close_coro(&shared_client, &owner_close_ok, &owner_close_done))) {
         concurrent_ok = false;
     }
-    for (int i = 0; i < 200 && !off_sched_close_done.load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < 200 && !owner_close_done.load(std::memory_order_acquire); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
 
@@ -652,7 +652,53 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
         fresh_lease_res->value().mark_broken();
         fresh_lease_res->value().release();
         (void)co_await pool.close();
-        co_return true;
+
+        // P0-47 regression: High-contention PoolPermitController stress on owner IOScheduler (max_connections = 2,
+        // 8 concurrent waiters on sched0 * 6 rounds) -> zero lost wakeups!
+        MongoConnectionPoolConfig stress_cfg;
+        stress_cfg.max_connections = 2;
+        stress_cfg.mongo.host = "127.0.0.1";
+        stress_cfg.mongo.port = port;
+        stress_cfg.mongo.pool.wait_queue_timeout = std::chrono::milliseconds(1500);
+        MongoConnectionPool stress_pool(sched0, stress_cfg);
+
+        constexpr int kWorkers = 8;
+        std::atomic<int> workers_done{0};
+        std::atomic<int> workers_ok{0};
+        for (int w = 0; w < kWorkers; ++w) {
+            auto worker = [](MongoConnectionPool* p,
+                             int wid,
+                             std::atomic<int>* ok_cnt,
+                             std::atomic<int>* done_cnt) -> Task<void> {
+                bool ok = true;
+                for (int r = 0; r < 6; ++r) {
+                    auto acq = co_await p->acquire();
+                    if (!acq.has_value() || !acq->has_value()) {
+                        ok = false;
+                        break;
+                    }
+                    MongoDocument ping_cmd;
+                    ping_cmd.append("ping", int32_t{1});
+                    ping_cmd.append("marker", static_cast<int32_t>(wid * 10 + r));
+                    auto reply = co_await (*acq)->get()->command("admin", std::move(ping_cmd));
+                    if (!reply.has_value() || !reply->has_value()) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if (ok) {
+                    ok_cnt->fetch_add(1, std::memory_order_acq_rel);
+                }
+                done_cnt->fetch_add(1, std::memory_order_acq_rel);
+            };
+            (void)galay::kernel::schedule_task(
+                sched0, worker(&stress_pool, w, &workers_ok, &workers_done));
+        }
+        for (int i = 0; i < 1000 && workers_done.load(std::memory_order_acquire) < kWorkers; ++i) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(2));
+        }
+        (void)co_await stress_pool.close();
+        co_return workers_ok.load(std::memory_order_acquire) == kWorkers;
     };
 
     std::atomic<bool> pool_coro_done{false};
@@ -677,12 +723,381 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
     if (!concurrent_ok) {
         return fail_check("AsyncMutex concurrent command serialization failed");
     }
-    if (!off_sched_close_done.load() || !off_sched_close_ok.load()) {
-        return fail_check("Off-scheduler AsyncMongoClient::close() failed");
+    if (!owner_close_done.load() || !owner_close_ok.load()) {
+        return fail_check("Owner-scheduler AsyncMongoClient::close() failed");
     }
     if (!pool_coro_done.load() || !pool_ok) {
         return fail_check("MongoConnectionPool wait_queue_timeout / max_idle_time test failed");
     }
+    return true;
+}
+
+bool create_local_listener(int& out_fd, uint16_t& out_port)
+{
+    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) {
+        return false;
+    }
+    int reuse = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    socklen_t len = sizeof(addr);
+    if (::bind(fd, reinterpret_cast<const sockaddr*>(&addr), sizeof(addr)) != 0 ||
+        ::listen(fd, 16) != 0 ||
+        ::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) != 0) {
+        ::close(fd);
+        return false;
+    }
+    out_fd = fd;
+    out_port = ntohs(addr.sin_port);
+    return true;
+}
+
+bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
+{
+    // Part 1 (P1-71): Concurrent close() & off-thread close_detached() while AsyncMongoClient::command()
+    // is suspended inside readv_once() holding m_coord->op_mutex.
+    {
+        int listen_fd = -1;
+        uint16_t port = 0;
+        if (!create_local_listener(listen_fd, port)) {
+            return fail_check("P1-71 listener creation failed");
+        }
+
+        std::atomic<bool> stop_srv{false};
+        std::atomic<int> stalled_commands_seen{0};
+        std::thread srv([&] {
+            std::vector<std::thread> workers;
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                pollfd pfd{listen_fd, POLLIN, 0};
+                if (::poll(&pfd, 1, 15) <= 0) {
+                    continue;
+                }
+                const int cfd = ::accept(listen_fd, nullptr, nullptr);
+                if (cfd < 0) {
+                    continue;
+                }
+                workers.emplace_back([cfd, &stop_srv, &stalled_commands_seen] {
+                    // 1st message is hello -> reply immediately so connect() succeeds.
+                    if (!serve_one_op_msg(cfd)) {
+                        ::close(cfd);
+                        return;
+                    }
+                    // 2nd message is command() -> read header and then stall without replying!
+                    char buf[256];
+                    pollfd cp{cfd, POLLIN, 0};
+                    if (::poll(&cp, 1, 1500) > 0) {
+                        (void)::recv(cfd, buf, sizeof(buf), 0);
+                        stalled_commands_seen.fetch_add(1, std::memory_order_acq_rel);
+                        while (!stop_srv.load(std::memory_order_acquire)) {
+                            pollfd hup{cfd, POLLIN, 0};
+                            if (::poll(&hup, 1, 15) > 0) {
+                                const ssize_t n = ::recv(cfd, buf, sizeof(buf), 0);
+                                if (n <= 0) {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    ::close(cfd);
+                });
+            }
+            for (auto& t : workers) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        });
+
+        auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!rt.start().has_value()) {
+            stop_srv.store(true, std::memory_order_release);
+            ::close(listen_fd);
+            srv.join();
+            return fail_check("P1-71 runtime start failed");
+        }
+        auto* sched0 = rt.get_io_scheduler(0);
+
+        auto p1_coro = [&]() -> Task<bool> {
+            // Case A: Concurrent co_await client.close() on owner sched0 while command() is suspended in readv_once()
+            AsyncMongoClient cli_a = AsyncMongoClientBuilder().scheduler(sched0).build();
+            auto ca = co_await cli_a.connect("127.0.0.1", port, "admin");
+            if (!ca.has_value() || !ca->has_value()) {
+                co_return false;
+            }
+
+            std::atomic<bool> cmd_a_done{false};
+            std::atomic<bool> cmd_a_failed{false};
+            (void)galay::kernel::schedule_task(
+                sched0,
+                [](AsyncMongoClient* c,
+                   std::atomic<bool>* failed_out,
+                   std::atomic<bool>* done_out) -> Task<void> {
+                    MongoDocument slow_cmd;
+                    slow_cmd.append("find", "items");
+                    auto r = co_await c->command("admin", std::move(slow_cmd));
+                    failed_out->store(!r.has_value() || !r->has_value(), std::memory_order_release);
+                    done_out->store(true, std::memory_order_release);
+                }(&cli_a, &cmd_a_failed, &cmd_a_done));
+
+            for (int i = 0; i < 200 && stalled_commands_seen.load(std::memory_order_acquire) < 1; ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            if (stalled_commands_seen.load(std::memory_order_acquire) < 1) {
+                co_return false;
+            }
+
+            std::atomic<bool> close_a_done{false};
+            (void)galay::kernel::schedule_task(
+                sched0,
+                [](AsyncMongoClient* c, std::atomic<bool>* done_out) -> Task<void> {
+                    (void)co_await c->close();
+                    done_out->store(true, std::memory_order_release);
+                }(&cli_a, &close_a_done));
+
+            for (int i = 0;
+                 i < 200 && (!close_a_done.load(std::memory_order_acquire) ||
+                             !cmd_a_done.load(std::memory_order_acquire));
+                 ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            if (!close_a_done.load() || !cmd_a_done.load() || !cmd_a_failed.load() || !cli_a.is_closed()) {
+                co_return false;
+            }
+
+            // Case B: Early destruction of AsyncMongoClient (~AsyncMongoClient -> close_detached) on owner sched0
+            // while command() is still suspended in readv_once() -> OpSessionGuard/WireFlightGuard must NOT UAF!
+            auto cli_b = std::make_unique<AsyncMongoClient>(
+                AsyncMongoClientBuilder().scheduler(sched0).build());
+            auto cb = co_await cli_b->connect("127.0.0.1", port, "admin");
+            if (!cb.has_value() || !cb->has_value()) {
+                co_return false;
+            }
+
+            std::atomic<bool> cmd_b_done{false};
+            std::atomic<bool> cmd_b_failed{false};
+            (void)galay::kernel::schedule_task(
+                sched0,
+                [](AsyncMongoClient* c,
+                   std::atomic<bool>* failed_out,
+                   std::atomic<bool>* done_out) -> Task<void> {
+                    MongoDocument slow_cmd;
+                    slow_cmd.append("find", "items2");
+                    auto r = co_await c->command("admin", std::move(slow_cmd));
+                    failed_out->store(!r.has_value() || !r->has_value(), std::memory_order_release);
+                    done_out->store(true, std::memory_order_release);
+                }(cli_b.get(), &cmd_b_failed, &cmd_b_done));
+
+            for (int i = 0; i < 200 && stalled_commands_seen.load(std::memory_order_acquire) < 2; ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            if (stalled_commands_seen.load(std::memory_order_acquire) < 2) {
+                co_return false;
+            }
+
+            // Destroy AsyncMongoClient before in-flight command() resumes and unwinds!
+            cli_b.reset();
+
+            for (int i = 0; i < 200 && !cmd_b_done.load(std::memory_order_acquire); ++i) {
+                co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+            }
+            co_return cmd_b_done.load() && cmd_b_failed.load();
+        };
+
+        bool async_ok = false;
+        if (auto j = rt.spawn_io(p1_coro()); j.has_value()) {
+            auto r = j->join();
+            async_ok = r.has_value() && *r;
+        }
+        stop_srv.store(true, std::memory_order_release);
+        rt.stop();
+        ::close(listen_fd);
+        srv.join();
+        if (!async_ok) {
+            return fail_check("P1-71 concurrent close / close_detached vs in-flight readv failed");
+        }
+    }
+
+    // Part 2 (P1-75): Sync Connection::connect(timeout_ms=0), read/write poll timeout on silent peer,
+    // and replica-set server_selection_timeout deadline enforcement across multiple stalled seeds.
+    {
+        std::array<int, 3> silent_fds{{-1, -1, -1}};
+        std::array<uint16_t, 3> silent_ports{{0, 0, 0}};
+        for (size_t i = 0; i < 3; ++i) {
+            if (!create_local_listener(silent_fds[i], silent_ports[i])) {
+                for (int fd : silent_fds) {
+                    if (fd >= 0) ::close(fd);
+                }
+                return fail_check("P1-75 silent listener creation failed");
+            }
+        }
+
+        std::atomic<bool> stop_silent{false};
+        std::thread silent_accept_thread([&] {
+            std::vector<int> accepted;
+            while (!stop_silent.load(std::memory_order_acquire)) {
+                std::array<pollfd, 3> pfds{{
+                    pollfd{silent_fds[0], POLLIN, 0},
+                    pollfd{silent_fds[1], POLLIN, 0},
+                    pollfd{silent_fds[2], POLLIN, 0},
+                }};
+                if (::poll(pfds.data(), pfds.size(), 15) <= 0) {
+                    continue;
+                }
+                for (size_t i = 0; i < 3; ++i) {
+                    if ((pfds[i].revents & POLLIN) != 0) {
+                        const int c = ::accept(silent_fds[i], nullptr, nullptr);
+                        if (c >= 0) {
+                            accepted.push_back(c);
+                        }
+                    }
+                }
+            }
+            for (int c : accepted) {
+                ::close(c);
+            }
+        });
+
+        // (a) Connection::connect with timeout_ms == 0 must block-wait rather than immediately fail on EINPROGRESS
+        bool zero_timeout_connect_ok = false;
+        {
+            Connection conn;
+            Connection::ConnectOptions opts;
+            opts.host = "127.0.0.1";
+            opts.port = silent_ports[0];
+            opts.timeout_ms = 0;
+            auto cres = conn.connect(opts);
+            zero_timeout_connect_ok = cres.has_value() && conn.is_connected();
+            conn.disconnect();
+        }
+
+        // (b) Single silent node with connect_timeout_ms = 60ms must time out on hello recv instead of hanging
+        bool single_silent_timeout_ok = false;
+        {
+            MongoConfig single_cfg = MongoConfig::create("127.0.0.1", silent_ports[0], "admin");
+            single_cfg.connect_timeout_ms = 60;
+            MongoClient cli;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto res = cli.connect(single_cfg);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            single_silent_timeout_ok =
+                !res.has_value() &&
+                res.error().type() == MongoErrorType::kTimeout &&
+                elapsed_ms < 800;
+        }
+
+        // (c) 3 silent replica-set seeds with connect_timeout_ms = 2000ms and server_selection_timeout = 120ms
+        // must stop at the 120ms selection deadline instead of waiting 3 * 2000ms = 6000ms!
+        bool rs_deadline_ok = false;
+        {
+            MongoConfig rs_cfg;
+            rs_cfg.connect_timeout_ms = 2000;
+            rs_cfg.topology.replica_set_name = "rs0";
+            rs_cfg.topology.server_selection_timeout = std::chrono::milliseconds(120);
+            for (uint16_t p : silent_ports) {
+                rs_cfg.seeds.push_back(MongoEndpoint{"127.0.0.1", p});
+            }
+            MongoClient cli;
+            const auto t0 = std::chrono::steady_clock::now();
+            auto res = cli.connect(rs_cfg);
+            const auto elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0)
+                                        .count();
+            rs_deadline_ok =
+                !res.has_value() &&
+                res.error().type() == MongoErrorType::kTimeout &&
+                elapsed_ms < 900;
+        }
+
+        stop_silent.store(true, std::memory_order_release);
+        for (int fd : silent_fds) {
+            ::close(fd);
+        }
+        silent_accept_thread.join();
+
+        if (!zero_timeout_connect_ok) {
+            return fail_check("P1-75 Connection::connect(timeout_ms=0) failed");
+        }
+        if (!single_silent_timeout_ok) {
+            return fail_check("P1-75 sync MongoClient silent peer recv timeout failed");
+        }
+        if (!rs_deadline_ok) {
+            return fail_check("P1-75 sync MongoClient replica-set server_selection_timeout deadline blown");
+        }
+
+        // (d) server_selection_timeout == 0ms (single scan) MUST preserve config.connect_timeout_ms
+        // instead of overwriting it with 1ms!
+        int rs_primary_fd = -1;
+        uint16_t rs_primary_port = 0;
+        if (!create_local_listener(rs_primary_fd, rs_primary_port)) {
+            return fail_check("P1-75d primary listener creation failed");
+        }
+        std::atomic<bool> stop_rs_primary{false};
+        std::thread rs_primary_srv([&] {
+            while (!stop_rs_primary.load(std::memory_order_acquire)) {
+                pollfd pfd{rs_primary_fd, POLLIN, 0};
+                if (::poll(&pfd, 1, 15) <= 0) {
+                    continue;
+                }
+                const int cfd = ::accept(rs_primary_fd, nullptr, nullptr);
+                if (cfd < 0) {
+                    break;
+                }
+                char len_bytes[4]{};
+                if (recv_exact_fd(cfd, len_bytes, 4)) {
+                    const int32_t msg_len =
+                        (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[0]))      ) |
+                        (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[1])) <<  8) |
+                        (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[2])) << 16) |
+                        (static_cast<int32_t>(static_cast<uint8_t>(len_bytes[3])) << 24);
+                    if (msg_len >= 16 && msg_len <= 64 * 1024) {
+                        std::string raw(static_cast<size_t>(msg_len), '\0');
+                        std::memcpy(raw.data(), len_bytes, 4);
+                        if (recv_exact_fd(cfd, raw.data() + 4, static_cast<size_t>(msg_len - 4))) {
+                            auto req = MongoProtocol::decode_message(raw.data(), raw.size());
+                            if (req.has_value()) {
+                                // Delay hello by 20ms (>1ms!) to prove connect_timeout_ms=500 is preserved!
+                                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                                MongoDocument hello_reply;
+                                hello_reply.append("ok", 1.0);
+                                hello_reply.append("setName", "rs0");
+                                hello_reply.append("isWritablePrimary", true);
+                                std::string wire;
+                                if (MongoProtocol::append_op_msg(wire, 901, hello_reply).has_value()) {
+                                    write_int32_le_at(wire, 8, req->header.request_id);
+                                    (void)send_all_fd(cfd, wire);
+                                }
+                            }
+                        }
+                    }
+                }
+                ::close(cfd);
+            }
+        });
+
+        MongoConfig zero_sel_cfg;
+        zero_sel_cfg.connect_timeout_ms = 500;
+        zero_sel_cfg.topology.replica_set_name = "rs0";
+        zero_sel_cfg.topology.server_selection_timeout = std::chrono::milliseconds(0);
+        zero_sel_cfg.seeds.push_back(MongoEndpoint{"127.0.0.1", rs_primary_port});
+        MongoClient zero_sel_cli;
+        const auto zero_sel_res = zero_sel_cli.connect(zero_sel_cfg);
+        zero_sel_cli.close();
+
+        stop_rs_primary.store(true, std::memory_order_release);
+        ::close(rs_primary_fd);
+        rs_primary_srv.join();
+
+        if (!zero_sel_res.has_value()) {
+            return fail_check("P1-75d server_selection_timeout=0ms clobbered connect_timeout_ms");
+        }
+    }
+
     return true;
 }
 
@@ -696,6 +1111,7 @@ int main()
     if (!test_scram_bounds_nonce_and_hashed_cache()) return 4;
     if (!test_crc32c_hw_sw_equivalence()) return 5;
     if (!test_async_mutex_pool_timeouts_and_off_scheduler_close()) return 6;
+    if (!test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()) return 7;
 
     std::cout << "T17-MongoBugfixRegressions PASS\n";
     return 0;

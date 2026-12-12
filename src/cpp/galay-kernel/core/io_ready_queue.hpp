@@ -245,7 +245,7 @@ struct IOReadyQueue {
         }
         normal_inject_outstanding.fetch_add(1, std::memory_order_acq_rel);
         const bool was_empty =
-            injected_outstanding.fetch_add(1, std::memory_order_acq_rel) == 0;
+            injected_outstanding.fetch_add(1, std::memory_order_seq_cst) == 0;
         if (!ready_inject_queue.enqueue(std::move(entry))) {
             normal_inject_outstanding.fetch_sub(1, std::memory_order_acq_rel);
             injected_outstanding.fetch_sub(1, std::memory_order_acq_rel);
@@ -260,7 +260,7 @@ struct IOReadyQueue {
             return std::nullopt;
         }
         const bool was_empty =
-            injected_outstanding.fetch_add(1, std::memory_order_acq_rel) == 0;
+            injected_outstanding.fetch_add(1, std::memory_order_seq_cst) == 0;
         if (!ready_resume_queue.push(std::move(task))) {
             injected_outstanding.fetch_sub(1, std::memory_order_acq_rel);
             return std::nullopt;
@@ -356,7 +356,7 @@ struct IOReadyQueue {
     }
 
     bool has_pending_injected() const {
-        return injected_outstanding.load(std::memory_order_acquire) > 0;
+        return injected_outstanding.load(std::memory_order_seq_cst) > 0;
     }
 
     bool has_pending_normal_injected() const noexcept {

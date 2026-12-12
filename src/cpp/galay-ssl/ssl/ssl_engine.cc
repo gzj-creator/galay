@@ -48,14 +48,18 @@ SslEngine::SslEngine(SslEngine&& other) noexcept
     , m_rbio(other.m_rbio)
     , m_wbio(other.m_wbio)
     , m_handshakeState(other.m_handshakeState)
+    , m_deferred_read_error(std::move(other.m_deferred_read_error))
     , m_input_eof(other.m_input_eof)
+    , m_write_corrupted(other.m_write_corrupted)
 {
     other.m_ssl = nullptr;
     other.m_ctx = nullptr;
     other.m_handshakeState = SslHandshakeState::NotStarted;
     other.m_rbio = nullptr;
     other.m_wbio = nullptr;
+    other.m_deferred_read_error.reset();
     other.m_input_eof = false;
+    other.m_write_corrupted = false;
 }
 
 SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
@@ -69,13 +73,17 @@ SslEngine& SslEngine::operator=(SslEngine&& other) noexcept
         m_handshakeState = other.m_handshakeState;
         m_rbio = other.m_rbio;
         m_wbio = other.m_wbio;
+        m_deferred_read_error = std::move(other.m_deferred_read_error);
         m_input_eof = other.m_input_eof;
+        m_write_corrupted = other.m_write_corrupted;
         other.m_ssl = nullptr;
         other.m_ctx = nullptr;
         other.m_handshakeState = SslHandshakeState::NotStarted;
         other.m_rbio = nullptr;
         other.m_wbio = nullptr;
+        other.m_deferred_read_error.reset();
         other.m_input_eof = false;
+        other.m_write_corrupted = false;
     }
     return *this;
 }
@@ -155,7 +163,7 @@ std::expected<size_t, SslError> SslEngine::extract_encrypted_output(char* buffer
         return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
     }
 
-    ERR_clear_error();
+    clear_open_ssl_error_queue_if_needed();
     const int read = BIO_read(m_wbio, buffer, static_cast<int>(length));
     if (read < 0) {
         return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
@@ -367,11 +375,11 @@ SslIOResult SslEngine::read(char* buffer, size_t length, size_t& bytesRead)
 
 SslIOResult SslEngine::write(const char* buffer, size_t length, size_t& bytesWritten)
 {
-    if (!m_ssl) {
+    bytesWritten = 0;
+    if (!m_ssl || m_write_corrupted) {
         return SslIOResult::Error;
     }
 
-    bytesWritten = 0;
     const int clamped_len = static_cast<int>(
         std::min(length, static_cast<size_t>(std::numeric_limits<int>::max())));
     clear_open_ssl_error_queue_if_needed();
@@ -389,6 +397,9 @@ SslIOResult SslEngine::shutdown()
 {
     if (!m_ssl) {
         return SslIOResult::Success;
+    }
+    if (m_write_corrupted) {
+        return SslIOResult::Error;
     }
 
     ERR_clear_error();

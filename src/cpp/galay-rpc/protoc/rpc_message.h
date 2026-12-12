@@ -394,6 +394,17 @@ public:
     /// @return 对应的大小或数量
     size_t serialized_metadata_size() const { return metadata_wire_size(); }
 
+    void shrink_payload_if_oversized(size_t max_retained_capacity) noexcept {
+        m_metadata.clear();
+        if (m_payload.capacity() > max_retained_capacity) {
+            std::vector<char>().swap(m_payload);
+        } else {
+            m_payload.clear();
+        }
+        m_payload_view = RpcPayloadView{};
+        m_payload_owned = true;
+    }
+
     /**
      * @brief 校验请求是否可安全写入协议帧
      * @return 成功或INVALID_REQUEST
@@ -932,6 +943,16 @@ public:
         m_end_of_stream = end_of_stream;
         m_error_code = error_code;
         m_payload.clear();
+        m_payload_view = RpcPayloadView{};
+        m_payload_owned = true;
+    }
+
+    void shrink_payload_if_oversized(size_t max_retained_capacity) noexcept {
+        if (m_payload.capacity() > max_retained_capacity) {
+            std::vector<char>().swap(m_payload);
+        } else {
+            m_payload.clear();
+        }
         m_payload_view = RpcPayloadView{};
         m_payload_owned = true;
     }

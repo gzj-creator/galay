@@ -12,6 +12,7 @@
 #include <galay/cpp/galay-utils/buffer/ring_buffer.hpp>
 
 #include <arpa/inet.h>
+#include <fcntl.h>
 #include <netinet/in.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -1019,6 +1020,549 @@ namespace
         }
         return true;
     }
+
+    // 6. P0-37..P0-39: Off-owner RedisConnectionPool::shutdown(), multi-scheduler owner LIFO flush wakeup,
+    //    and immediate 0ms/1ms acquire timeout vs concurrent release race safety.
+    bool test_p0_pool_off_owner_shutdown_multischedule_lifo_and_timeout_race()
+    {
+        auto [listen_fd, port] = create_loopback_listener();
+        if (listen_fd < 0) {
+            return false;
+        }
+        std::atomic<bool> stop_srv{false};
+        std::thread srv([&]() {
+            std::vector<int> fds;
+            while (!stop_srv.load(std::memory_order_acquire)) {
+                std::vector<pollfd> pfds;
+                pfds.push_back(pollfd{listen_fd, POLLIN, 0});
+                for (int c : fds) {
+                    pfds.push_back(pollfd{c, POLLIN, 0});
+                }
+                if (::poll(pfds.data(), pfds.size(), 20) <= 0) {
+                    continue;
+                }
+                if ((pfds[0].revents & POLLIN) != 0) {
+                    const int c = ::accept(listen_fd, nullptr, nullptr);
+                    if (c >= 0) {
+                        fds.push_back(c);
+                    }
+                }
+                for (size_t i = 0; i < fds.size();) {
+                    if (i + 1 >= pfds.size() || (pfds[i + 1].revents & (POLLIN | POLLHUP | POLLERR)) == 0) {
+                        ++i;
+                        continue;
+                    }
+                    char buf[512];
+                    const ssize_t n = ::recv(fds[i], buf, sizeof(buf), 0);
+                    if (n <= 0) {
+                        ::close(fds[i]);
+                        fds.erase(fds.begin() + static_cast<std::ptrdiff_t>(i));
+                        continue;
+                    }
+                    (void)send_all(fds[i], "+PONG\r\n");
+                    ++i;
+                }
+            }
+            for (int c : fds) {
+                ::close(c);
+            }
+        });
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(2)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!rt.start()) {
+            stop_srv.store(true, std::memory_order_release);
+            srv.join();
+            ::close(listen_fd);
+            return false;
+        }
+        auto* sched0 = rt.get_io_scheduler(0);
+        auto* sched1 = rt.get_io_scheduler(1);
+
+        auto cfg = galay::redis::ConnectionPoolConfig::create("127.0.0.1", port, 1, 1);
+        cfg.initial_connections = 1;
+        cfg.acquire_timeout = 1000ms;
+        auto pool = std::make_unique<galay::redis::RedisConnectionPool>(sched0, cfg);
+
+        // Initialize on owner sched0 and hold sole connection
+        std::atomic<bool> init_done{false};
+        std::atomic<bool> init_ok{false};
+        std::shared_ptr<galay::redis::PooledConnection> held_on_sched0;
+        galay::kernel::schedule_task(
+            sched0,
+            [](galay::redis::RedisConnectionPool* p,
+               std::shared_ptr<galay::redis::PooledConnection>* held_out,
+               std::atomic<bool>* ok_out,
+               std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
+                auto ir = co_await p->initialize();
+                if (ir) {
+                    auto a = co_await p->acquire();
+                    if (a) {
+                        *held_out = std::move(*a);
+                        ok_out->store(true, std::memory_order_release);
+                    }
+                }
+                done_out->store(true, std::memory_order_release);
+            }(pool.get(), &held_on_sched0, &init_ok, &init_done));
+        for (int i = 0; i < 200 && !init_done.load(std::memory_order_acquire); ++i) {
+            std::this_thread::sleep_for(5ms);
+        }
+
+        // P0-38 & P0-39: Off-owner sched1 first tests immediate 2ms timeout while saturated,
+        // then waits while sched0 releases into owner LIFO -> must flush & wake sched1 waiter!
+        std::atomic<bool> sched1_parked{false};
+        std::atomic<bool> sched1_done{false};
+        std::atomic<bool> sched1_ok{false};
+        if (init_ok.load(std::memory_order_acquire)) {
+            galay::kernel::schedule_task(
+                sched1,
+                [](galay::redis::RedisConnectionPool* p,
+                   std::atomic<bool>* parked_out,
+                   std::atomic<bool>* ok_out,
+                   std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
+                    auto fast_to = co_await p->acquire().timeout(2ms);
+                    if (fast_to.has_value()) {
+                        done_out->store(true, std::memory_order_release);
+                        co_return;
+                    }
+                    parked_out->store(true, std::memory_order_release);
+                    auto cross = co_await p->acquire().timeout(1500ms);
+                    if (cross && *cross && (*cross)->get() != nullptr) {
+                        p->release(std::move(*cross));
+                        ok_out->store(true, std::memory_order_release);
+                    }
+                    done_out->store(true, std::memory_order_release);
+                }(pool.get(), &sched1_parked, &sched1_ok, &sched1_done));
+
+            for (int i = 0; i < 200 && !sched1_parked.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(2ms);
+            }
+            std::this_thread::sleep_for(5ms);
+
+            // Release on owner sched0 while sched1 waiter is parked
+            galay::kernel::schedule_task(
+                sched0,
+                [](galay::redis::RedisConnectionPool* p,
+                   std::shared_ptr<galay::redis::PooledConnection> conn) -> galay::kernel::Task<void> {
+                    p->release(std::move(conn));
+                    co_return;
+                }(pool.get(), std::move(held_on_sched0)));
+
+            for (int i = 0; i < 300 && !sched1_done.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(5ms);
+            }
+        }
+
+        // P0-37: Re-park connection in sched0 owner LIFO, then call shutdown() from foreign sched1!
+        std::atomic<bool> off_shutdown_done{false};
+        if (sched1_ok.load(std::memory_order_acquire)) {
+            std::atomic<bool> reparked{false};
+            galay::kernel::schedule_task(
+                sched0,
+                [](galay::redis::RedisConnectionPool* p,
+                   std::atomic<bool>* reparked_out) -> galay::kernel::Task<void> {
+                    auto a = co_await p->acquire().timeout(1000ms);
+                    if (a && *a) {
+                        p->release(std::move(*a));
+                    }
+                    reparked_out->store(true, std::memory_order_release);
+                }(pool.get(), &reparked));
+            for (int i = 0; i < 200 && !reparked.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(5ms);
+            }
+            galay::kernel::schedule_task(
+                sched1,
+                [](galay::redis::RedisConnectionPool* p,
+                   std::atomic<bool>* done_out) -> galay::kernel::Task<void> {
+                    p->shutdown();
+                    done_out->store(true, std::memory_order_release);
+                    co_return;
+                }(pool.get(), &off_shutdown_done));
+            for (int i = 0; i < 200 && !off_shutdown_done.load(std::memory_order_acquire); ++i) {
+                std::this_thread::sleep_for(5ms);
+            }
+            std::this_thread::sleep_for(15ms);
+            pool.reset();
+        }
+
+        rt.stop();
+        stop_srv.store(true, std::memory_order_release);
+        srv.join();
+        ::close(listen_fd);
+        return init_ok.load() && sched1_ok.load() && off_shutdown_done.load();
+    }
+
+    int count_open_fds_in_range(int max_fd = 512)
+    {
+        int count = 0;
+        for (int fd = 0; fd < max_fd; ++fd) {
+            if (::fcntl(fd, F_GETFD) != -1) {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    // 7. P1-60..P1-65: RespParser aggregate cap, exchange config timer cancellation on early destroy,
+    //    chained ASK redirects + ASKING error validation, and lazy 0-FD idle RedissClient construction.
+    bool test_p1_resp_cap_chained_ask_timer_cancel_and_lazy_rediss_fd()
+    {
+        // P1-60: Configurable aggregate element bound enforced on fixed & streamed arrays/sets/pushes & maps/attrs
+        {
+            galay::redis::protocol::RespParser parser;
+            parser.set_max_aggregate_elements(4);
+
+            const std::string bad_arr = "*5\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n";
+            auto r_arr = parser.parse(bad_arr.data(), bad_arr.size());
+            if (r_arr.has_value() || r_arr.error() != galay::redis::protocol::ParseError::kInvalidLength) {
+                std::cerr << "[FAIL] P1-60 array exceeding max_aggregate_elements was not rejected\n";
+                return false;
+            }
+
+            parser.reset();
+            const std::string bad_stream_arr = "*?\r\n:1\r\n:2\r\n:3\r\n:4\r\n:5\r\n.\r\n";
+            auto r_sarr = parser.parse(bad_stream_arr.data(), bad_stream_arr.size());
+            if (r_sarr.has_value() || r_sarr.error() != galay::redis::protocol::ParseError::kInvalidLength) {
+                std::cerr << "[FAIL] P1-60 streamed *? exceeding max_aggregate_elements was not rejected\n";
+                return false;
+            }
+
+            parser.reset();
+            // Maps allow max_aggregate_elements / 2 pairs (= 2 pairs when max is 4)
+            const std::string bad_map = "%3\r\n+a\r\n:1\r\n+b\r\n:2\r\n+c\r\n:3\r\n";
+            galay::redis::protocol::RedisReply inc_reply;
+            auto r_map = parser.parse_incremental(bad_map.data(), bad_map.size(), &inc_reply);
+            if (r_map.state != galay::redis::protocol::IncrementalParseState::kError ||
+                r_map.error != galay::redis::protocol::ParseError::kInvalidLength) {
+                std::cerr << "[FAIL] P1-60 map exceeding max_aggregate_elements/2 was not rejected\n";
+                return false;
+            }
+
+            parser.reset();
+            const std::string ok_map = "%2\r\n+a\r\n:1\r\n+b\r\n:2\r\n";
+            auto r_ok = parser.parse(ok_map.data(), ok_map.size());
+            if (!r_ok.has_value()) {
+                std::cerr << "[FAIL] P1-60 valid map within max_aggregate_elements/2 failed\n";
+                return false;
+            }
+        }
+
+        // P1-63, P1-64, P1-65 under live IO runtime
+        auto [silent_fd, silent_port] = create_loopback_listener();
+        auto [ask1_fd, ask1_port] = create_loopback_listener();
+        auto [ask2_fd, ask2_port] = create_loopback_listener();
+        auto [ask3_fd, ask3_port] = create_loopback_listener();
+        if (silent_fd < 0 || ask1_fd < 0 || ask2_fd < 0 || ask3_fd < 0) {
+            if (silent_fd >= 0) ::close(silent_fd);
+            if (ask1_fd >= 0) ::close(ask1_fd);
+            if (ask2_fd >= 0) ::close(ask2_fd);
+            if (ask3_fd >= 0) ::close(ask3_fd);
+            return false;
+        }
+
+        std::atomic<bool> stop_all{false};
+        std::thread silent_srv([&]() {
+            const int c = accept_with_timeout(silent_fd, 1500);
+            while (!stop_all.load(std::memory_order_acquire)) {
+                std::this_thread::sleep_for(10ms);
+            }
+            if (c >= 0) ::close(c);
+        });
+
+        // Node 1 redirects GET k -> ASK Node 2
+        std::thread ask1_srv([&]() {
+            const int c = accept_with_timeout(ask1_fd, 2000);
+            if (c < 0) return;
+            while (!stop_all.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                const std::string resp = "-ASK 12182 127.0.0.1:" + std::to_string(ask2_port) + "\r\n";
+                (void)send_all(c, resp);
+            }
+            ::close(c);
+        });
+
+        // Node 2 first accepts ASKING (+OK) and redirects GET -> ASK Node 3 (chained ASK!);
+        // on second call (when fail_asking == true), returns -ERR on ASKING itself!
+        std::atomic<bool> fail_asking_on_node2{false};
+        std::thread ask2_srv([&]() {
+            const int c = accept_with_timeout(ask2_fd, 2000);
+            if (c < 0) return;
+            while (!stop_all.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                size_t pos = 0;
+                while (pos < req.size()) {
+                    if (req.compare(pos, 16, "*1\r\n$6\r\nASKING\r\n") == 0) {
+                        if (fail_asking_on_node2.load(std::memory_order_acquire)) {
+                            (void)send_all(c, "-ERR ASKING denied\r\n");
+                        } else {
+                            (void)send_all(c, "+OK\r\n");
+                        }
+                        pos += 16;
+                        continue;
+                    }
+                    const std::string resp = "-ASK 12182 127.0.0.1:" + std::to_string(ask3_port) + "\r\n";
+                    (void)send_all(c, resp);
+                    break;
+                }
+            }
+            ::close(c);
+        });
+
+        // Node 3 expects ASKING (+OK) followed by GET -> returns $11\r\nchained-ok!\r\n
+        std::atomic<int> node3_asking_count{0};
+        std::thread ask3_srv([&]() {
+            const int c = accept_with_timeout(ask3_fd, 2000);
+            if (c < 0) return;
+            bool armed = false;
+            while (!stop_all.load(std::memory_order_acquire)) {
+                const std::string req = recv_some(c, 50);
+                if (req.empty()) continue;
+                size_t pos = 0;
+                while (pos < req.size()) {
+                    if (req.compare(pos, 16, "*1\r\n$6\r\nASKING\r\n") == 0) {
+                        armed = true;
+                        node3_asking_count.fetch_add(1, std::memory_order_acq_rel);
+                        (void)send_all(c, "+OK\r\n");
+                        pos += 16;
+                        continue;
+                    }
+                    if (armed) {
+                        armed = false;
+                        (void)send_all(c, "$11\r\nchained-ok!\r\n");
+                    } else {
+                        (void)send_all(c, "-ERR missing ASKING\r\n");
+                    }
+                    break;
+                }
+            }
+            ::close(c);
+        });
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!rt.start()) {
+            stop_all.store(true, std::memory_order_release);
+            silent_srv.join();
+            ask1_srv.join();
+            ask2_srv.join();
+            ask3_srv.join();
+            ::close(silent_fd);
+            ::close(ask1_fd);
+            ::close(ask2_fd);
+            ::close(ask3_fd);
+            return false;
+        }
+        auto* sched = rt.get_io_scheduler(0);
+
+        auto test_coro = [&]() -> galay::kernel::Task<bool> {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+            // P1-65: Constructing 16 idle RedissClient instances must allocate 0 socket FDs!
+            const int fds_before = count_open_fds_in_range();
+            std::vector<galay::redis::RedissClient> idle_tls_clients;
+            idle_tls_clients.reserve(16);
+            for (int i = 0; i < 16; ++i) {
+                idle_tls_clients.push_back(
+                    galay::redis::RedissClientBuilder().scheduler(sched).build());
+            }
+            const int fds_after = count_open_fds_in_range();
+            if (fds_after != fds_before) {
+                std::cerr << "[FAIL] P1-65 idle RedissClient leaked FDs: before=" << fds_before
+                          << " after=" << fds_after << "\n";
+                co_return false;
+            }
+            for (auto& c : idle_tls_clients) {
+                (void)co_await c.close();
+            }
+            idle_tls_clients.clear();
+#endif
+
+            // P1-63: Armed config recv_timeout (40ms) cancelled cleanly when outer .timeout(10ms) destroys op early,
+            // then sleep(60ms) past the 40ms config deadline to prove no dangling timer callback fires!
+            {
+                auto cli = galay::redis::RedisClientBuilder()
+                    .scheduler(sched)
+                    .send_timeout(40ms)
+                    .recv_timeout(40ms)
+                    .build();
+                auto conn = co_await cli.connect("127.0.0.1", silent_port).timeout(500ms);
+                if (!conn.has_value()) {
+                    co_return false;
+                }
+                galay::redis::RedisCommandBuilder b;
+                auto timed = co_await cli.command(b.ping()).timeout(10ms);
+                if (timed.has_value()) {
+                    co_return false;
+                }
+                (void)co_await cli.close();
+                co_await galay::kernel::sleep(60ms);
+            }
+
+            // P1-64: Chained ASK redirect (Node 1 -> ASK Node 2 -> ASK Node 3) + ASKING error handling
+            {
+                auto cluster = galay::redis::RedisClusterClientBuilder()
+                    .scheduler(sched)
+                    .retry_config({4})
+                    .build();
+                galay::redis::RedisClusterNodeAddress seed;
+                seed.host = "127.0.0.1";
+                seed.port = ask1_port;
+                seed.slot_start = 0;
+                seed.slot_end = 16383;
+                if (auto c = co_await cluster.add_node(seed).timeout(1000ms); !c) {
+                    co_return false;
+                }
+                auto chained = co_await cluster.execute("GET", {"foo"}, "foo", true);
+                if (!chained || !chained->has_value() ||
+                    chained->value().empty() ||
+                    chained->value()[0].to_string() != "chained-ok!" ||
+                    node3_asking_count.load(std::memory_order_acquire) != 1) {
+                    std::cerr << "[FAIL] P1-64 chained ASK redirect failed\n";
+                    co_return false;
+                }
+
+                fail_asking_on_node2.store(true, std::memory_order_release);
+                auto failed_ask = co_await cluster.execute("GET", {"foo"}, "foo", true);
+                if (!failed_ask || failed_ask->has_value()) {
+                    std::cerr << "[FAIL] P1-64 ASKING error reply was not surfaced as RedisError\n";
+                    co_return false;
+                }
+
+                for (size_t i = 0; i < cluster.node_count(); ++i) {
+                    if (auto n = cluster.node(i); n.has_value()) {
+                        (void)co_await n->get().close();
+                    }
+                }
+            }
+
+            co_return true;
+        };
+
+        bool ok = false;
+        if (auto j = rt.spawn_io(test_coro()); j) {
+            auto r = j->join();
+            ok = r.has_value() && *r;
+        }
+        stop_all.store(true, std::memory_order_release);
+        rt.stop();
+        silent_srv.join();
+        ask1_srv.join();
+        ask2_srv.join();
+        ask3_srv.join();
+        ::close(silent_fd);
+        ::close(ask1_fd);
+        ::close(ask2_fd);
+        ::close(ask3_fd);
+        return ok;
+    }
+
+    bool test_lockfree_topology_snapshot_and_awaitable_move_safety()
+    {
+        // 1. LockFreeSnapshotCell concurrent pin/publish safety + atomic slot_owner zero-copy update
+        {
+            struct DummySnap
+            {
+                int generation = 0;
+                mutable std::atomic<size_t> refs{1};
+            };
+            galay::redis::detail::LockFreeSnapshotCell<DummySnap> cell;
+            std::atomic<bool> stop_readers{false};
+            std::atomic<bool> reader_ok{true};
+            std::thread reader([&]() {
+                int last_gen = 0;
+                while (!stop_readers.load(std::memory_order_acquire)) {
+                    auto lease = cell.load();
+                    if (!lease || lease->generation < last_gen) {
+                        reader_ok.store(false, std::memory_order_release);
+                        break;
+                    }
+                    last_gen = lease->generation;
+                }
+            });
+            for (int g = 1; g <= 256; ++g) {
+                auto* next = new DummySnap();
+                next->generation = g;
+                cell.publish(next);
+            }
+            stop_readers.store(true, std::memory_order_release);
+            reader.join();
+            auto final_lease = cell.load();
+            if (!reader_ok.load(std::memory_order_acquire) || !final_lease || final_lease->generation != 256) {
+                std::cerr << "[FAIL] LockFreeSnapshotCell concurrent read/publish check failed\n";
+                return false;
+            }
+        }
+
+        // 2. RedisExchangeOperation & PoolAcquireAwaitable move construction/assignment safety with config timeouts
+        auto [listen_fd, port] = create_loopback_listener();
+        if (listen_fd < 0) {
+            return false;
+        }
+        std::thread srv([&]() {
+            const int c = accept_with_timeout(listen_fd, 1500);
+            if (c >= 0) {
+                if (!recv_some(c, 1000).empty()) {
+                    (void)send_all(c, "+PONG\r\n");
+                }
+                ::close(c);
+            }
+        });
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        if (!rt.start()) {
+            srv.join();
+            ::close(listen_fd);
+            return false;
+        }
+        auto* sched = rt.get_io_scheduler(0);
+        auto coro = [&]() -> galay::kernel::Task<bool> {
+            auto cli = galay::redis::RedisClientBuilder()
+                .scheduler(sched)
+                .send_timeout(200ms)
+                .recv_timeout(200ms)
+                .build();
+            if (auto c = co_await cli.connect("127.0.0.1", port).timeout(500ms); !c) {
+                co_return false;
+            }
+            galay::redis::RedisCommandBuilder b;
+            auto op1 = cli.command(b.ping());
+            auto op2 = std::move(op1);
+            op1 = std::move(op2);
+            auto reply = co_await std::move(op1);
+            (void)co_await cli.close();
+            if (!reply || !reply->has_value() || (*reply)->empty() || (*reply)->front().to_status() != "PONG") {
+                co_return false;
+            }
+
+            auto cfg = galay::redis::ConnectionPoolConfig::create("127.0.0.1", port, 0, 1);
+            cfg.initial_connections = 0;
+            galay::redis::RedisConnectionPool pool(sched, cfg);
+            (void)co_await pool.initialize();
+            auto acq1 = pool.acquire();
+            auto acq2 = std::move(acq1);
+            acq1 = std::move(acq2);
+            pool.shutdown();
+            co_return true;
+        };
+
+        bool ok = false;
+        if (auto j = rt.spawn_io(coro()); j) {
+            auto r = j->join();
+            ok = r.has_value() && *r;
+        }
+        rt.stop();
+        srv.join();
+        ::close(listen_fd);
+        return ok;
+    }
 } // namespace
 
 int main()
@@ -1036,6 +1580,18 @@ int main()
         return 1;
     }
     if (!test_topology_concurrency_singleflight_and_readonly()) {
+        return 1;
+    }
+    if (!test_p0_pool_off_owner_shutdown_multischedule_lifo_and_timeout_race()) {
+        std::cerr << "[FAIL] test_p0_pool_off_owner_shutdown_multischedule_lifo_and_timeout_race failed\n";
+        return 1;
+    }
+    if (!test_p1_resp_cap_chained_ask_timer_cancel_and_lazy_rediss_fd()) {
+        std::cerr << "[FAIL] test_p1_resp_cap_chained_ask_timer_cancel_and_lazy_rediss_fd failed\n";
+        return 1;
+    }
+    if (!test_lockfree_topology_snapshot_and_awaitable_move_safety()) {
+        std::cerr << "[FAIL] test_lockfree_topology_snapshot_and_awaitable_move_safety failed\n";
         return 1;
     }
 

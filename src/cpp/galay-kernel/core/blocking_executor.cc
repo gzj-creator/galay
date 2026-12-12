@@ -107,15 +107,31 @@ BlockingExecutor::BlockingExecutor()
 BlockingExecutor::BlockingExecutor(size_t min_workers,
                                    size_t max_workers,
                                    std::chrono::milliseconds keep_alive)
+    : m_min_workers(min_workers > (max_workers > 0 ? max_workers : 1)
+                        ? (max_workers > 0 ? max_workers : 1)
+                        : min_workers)
+    , m_max_workers(max_workers > 0 ? max_workers : 1)
+    , m_keep_alive(keep_alive)
+    , m_state(std::make_shared<SharedState>(m_min_workers, m_max_workers, m_keep_alive))
 {
-    const size_t clamped_max = max_workers > 0 ? max_workers : 1;
-    const size_t clamped_min = min_workers > clamped_max ? clamped_max : min_workers;
-    m_state = std::make_shared<SharedState>(clamped_min, clamped_max, keep_alive);
 }
 
 BlockingExecutor::~BlockingExecutor()
 {
     stop();
+}
+
+std::expected<void, BlockingExecutorError> BlockingExecutor::start() noexcept
+{
+    if (m_state && !m_state->stopping.load(std::memory_order_acquire)) {
+        return {};
+    }
+    auto* raw_state = new (std::nothrow) SharedState(m_min_workers, m_max_workers, m_keep_alive);
+    if (raw_state == nullptr) {
+        return std::unexpected(BlockingExecutorError(BlockingExecutorErrorCode::kSpawnFailed));
+    }
+    m_state.reset(raw_state);
+    return {};
 }
 
 void BlockingExecutor::stop() noexcept

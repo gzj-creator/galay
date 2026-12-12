@@ -201,6 +201,11 @@ public:
         return m_token.is_valid() ? m_token.scheduler() : nullptr;
     }
 
+    [[nodiscard]] bool is_valid() const noexcept
+    {
+        return m_token.is_valid();
+    }
+
     /**
      * @brief 清空内部恢复 token 并释放所持有的任务引用
      */

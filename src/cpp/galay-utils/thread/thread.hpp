@@ -150,6 +150,7 @@ public:
         m_accepting.store(false, std::memory_order_release);
         wait_for_submitters();
         wait_all();
+        m_workersExit.store(true, std::memory_order_release);
         enqueue_stop_signals();
 
         for (auto& worker : m_workers) {
@@ -170,14 +171,15 @@ public:
         m_accepting.store(false, std::memory_order_release);
         wait_for_submitters();
 
-        std::function<void()> discarded;
+        QueueItem discarded;
         while (m_tasks.try_dequeue(discarded)) {
-            if (discarded) {
+            if (!discarded.is_stop) {
                 m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
                 finish_queued_task();
             }
         }
 
+        m_workersExit.store(true, std::memory_order_release);
         enqueue_stop_signals();
 
         for (auto& worker : m_workers) {
@@ -217,6 +219,11 @@ private:
         }
     }
 
+    struct QueueItem {
+        std::function<void()> fn;
+        bool is_stop = false;
+    };
+
     std::expected<void, ThreadPoolError> enqueue_task(std::function<void()> task) {
         if (!begin_submit()) {
             return std::unexpected(ThreadPoolError::kStopped);
@@ -225,7 +232,7 @@ private:
         m_pendingTasks.fetch_add(1, std::memory_order_acq_rel);
         m_unfinishedTasks.fetch_add(1, std::memory_order_acq_rel);
 
-        const bool enqueued = m_tasks.enqueue(std::move(task));
+        const bool enqueued = m_tasks.enqueue(QueueItem{std::move(task), false});
         end_submit();
 
         if (!enqueued) {
@@ -239,7 +246,7 @@ private:
 
     void enqueue_stop_signals() noexcept {
         for (size_t i = 0; i < m_workers.size(); ++i) {
-            if (!m_tasks.enqueue(std::function<void()>{})) {
+            if (!m_tasks.enqueue(QueueItem{{}, true})) {
                 // OOM fallback: workers use wait_dequeue_timed and observe m_stopped without hanging.
                 break;
             }
@@ -259,16 +266,16 @@ private:
 
     void worker_loop() {
         while (true) {
-            std::function<void()> task;
-            if (!m_tasks.wait_dequeue_timed(task, std::chrono::milliseconds(20))) {
-                if (m_stopped.load(std::memory_order_acquire)) {
+            QueueItem item;
+            if (!m_tasks.wait_dequeue_timed(item, std::chrono::milliseconds(20))) {
+                if (m_workersExit.load(std::memory_order_acquire)) {
                     return;
                 }
                 continue;
             }
 
-            if (!task) {
-                if (m_stopped.load(std::memory_order_acquire)) {
+            if (item.is_stop) {
+                if (m_workersExit.load(std::memory_order_acquire)) {
                     return;
                 }
                 continue;
@@ -277,15 +284,18 @@ private:
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
             m_activeTasks.fetch_add(1, std::memory_order_acq_rel);
 
-            task();
+            if (item.fn) {
+                item.fn();
+            }
             finish_active_task();
         }
     }
 
     std::vector<std::thread> m_workers;
-    moodycamel::BlockingConcurrentQueue<std::function<void()>> m_tasks;
+    moodycamel::BlockingConcurrentQueue<QueueItem> m_tasks;
     std::atomic<bool> m_accepting{true};
     std::atomic<bool> m_stopped{false};
+    std::atomic<bool> m_workersExit{false};
     std::atomic<size_t> m_submitters{0};
     std::atomic<size_t> m_pendingTasks{0};
     std::atomic<size_t> m_unfinishedTasks{0};
@@ -396,9 +406,9 @@ private:
                     return;
                 }
             }
-            if (!sem.try_acquire()) {
-                // Concurrent finish_one exchanged timed_waiters and is about to call sem.release.
-            }
+            // observed == 0: concurrent finish_one() already claimed this waiter via exchange(0)
+            // and is releasing its corresponding permit; consume it so 0 stale permits remain.
+            sem.acquire();
         }
     };
 

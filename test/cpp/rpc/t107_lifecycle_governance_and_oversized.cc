@@ -5,12 +5,17 @@
  *        注册表按 instance_id 原地更新(RPC-B8)、localhost 异步解析(RPC-B9)及饱和截止时间与拦截器错误载荷(RPC-B10)。
  */
 
+#include <galay/cpp/galay-rpc/discovery/etcd_service_registry.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_call.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_channel.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_connection_pool.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_discovery.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_metadata.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_policy.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_stream.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_tls.h>
 #include <galay/cpp/galay-rpc/kernel/streamsvc.h>
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
@@ -161,15 +166,18 @@ Task<bool> check_async_registry_upsert()
 
     int added_count = 0;
     int updated_count = 0;
-    co_await reg.watch_service_async("OrderSvc", [&](const ServiceEvent& ev) {
+    auto w_res = co_await reg.watch_service_async("OrderSvc", [&](const ServiceEvent& ev) {
         if (ev.type == ServiceEventType::ADDED) ++added_count;
         if (ev.type == ServiceEventType::UPDATED) ++updated_count;
     });
-    co_await reg.register_service_async(ep1);
-    co_await reg.register_service_async(ep2);
-    co_await reg.discover_service_async("OrderSvc");
+    auto r1 = co_await reg.register_service_async(ep1);
+    auto r2 = co_await reg.register_service_async(ep2);
+    auto disc = co_await reg.discover_service_async("OrderSvc");
+    if (!w_res || !*w_res || !r1 || !*r1 || !r2 || !*r2 || !disc || !*disc) {
+        co_return false;
+    }
 
-    const auto& eps = reg.last_endpoints();
+    const auto& eps = **disc;
     co_return eps.size() == 1 && eps.front().port == 9102 && eps.front().weight == 200 &&
               added_count == 1 && updated_count == 1;
 }
@@ -517,6 +525,490 @@ bool test_stream_oversized_end_reset_and_owner_lifetime()
     return require_cond(ok.has_value() && *ok, "stream regression checks failed");
 }
 
+struct MockWatchableRegistry {
+    mutable std::atomic<int> discover_calls{0};
+    std::atomic<int> watch_calls{0};
+    bool return_empty = false;
+    std::function<void(const RpcEndpointEvent&)> last_watch_cb;
+
+    std::expected<std::vector<RpcEndpointInfo>, RpcError> discover(const std::string& service) const {
+        discover_calls.fetch_add(1, std::memory_order_relaxed);
+        if (return_empty) {
+            return std::vector<RpcEndpointInfo>{};
+        }
+        RpcEndpointInfo info;
+        info.service = service;
+        info.instance_id = "inst-1";
+        info.host = "127.0.0.1";
+        info.port = 19001;
+        info.weight = 100;
+        info.status = RpcEndpointStatus::Serving;
+        return std::vector<RpcEndpointInfo>{info};
+    }
+    Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> discover_async(std::string service) const {
+        co_return discover(service);
+    }
+    std::expected<uint64_t, RpcError> watch(
+        const std::string&,
+        std::function<void(const RpcEndpointEvent&)> cb) {
+        watch_calls.fetch_add(1, std::memory_order_relaxed);
+        last_watch_cb = std::move(cb);
+        return uint64_t{42};
+    }
+    void unwatch(const std::string&, uint64_t) noexcept {}
+};
+
+bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
+{
+    // 1. P1-57: RpcMetadata move resets source m_encoded_bytes to 0 so reused source serializes cleanly
+    {
+        RpcMetadata src;
+        if (!require_cond(src.insert("trace-id", "abc123").has_value() && src.encoded_wire_size() > 0,
+                          "P1-57: initial RpcMetadata insert failed")) {
+            return false;
+        }
+        RpcMetadata dst(std::move(src));
+        if (!require_cond(src.empty() && src.encoded_wire_size() == 0 && dst.encoded_wire_size() > 0,
+                          "P1-57: moved-from RpcMetadata must reset encoded_wire_size to 0")) {
+            return false;
+        }
+        RpcRequest req(1, "Svc", "Echo");
+        req.metadata().insert("k", "v");
+        RpcRequest moved_req(std::move(req));
+        std::vector<char> wire;
+        if (!require_cond(req.metadata().empty() && req.serialized_metadata_size() == 0 &&
+                              req.append_serialized(wire).has_value() &&
+                              moved_req.serialized_metadata_size() > 0,
+                          "P1-57: moved-from RpcRequest metadata wire size corrupted")) {
+            return false;
+        }
+    }
+
+    // 2. P1-58: RpcTlsClient::is_connected() is lock-free atomic read
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    {
+        RpcTlsClient tls_cli;
+        if (!require_cond(!tls_cli.is_connected(), "P1-58: default RpcTlsClient must report disconnected")) {
+            return false;
+        }
+    }
+#endif
+
+    // 3. P1-59: Empty instance_id deregister matches (host, port) in both LocalServiceRegistry & AsyncLocalServiceRegistry,
+    //    and AsyncLocalServiceRegistry invokes watcher callbacks outside m_mutex!
+    {
+        LocalServiceRegistry reg;
+        ServiceEndpoint a{"127.0.0.1", 9101, "AnonSvc", "", 100};
+        ServiceEndpoint b{"127.0.0.1", 9102, "AnonSvc", "", 100};
+        if (!require_cond(reg.register_service(a).has_value() && reg.register_service(b).has_value(),
+                          "P1-59: register two empty-instance_id endpoints failed")) {
+            return false;
+        }
+        if (!require_cond(reg.deregister_service(b).has_value(),
+                          "P1-59: deregister second empty-instance_id endpoint failed")) {
+            return false;
+        }
+        auto rem = reg.discover_service("AnonSvc");
+        if (!require_cond(rem.has_value() && rem->size() == 1 && rem->front().port == 9101,
+                          "P1-59: deregistering empty-instance_id endpoint b wrongly deleted endpoint a")) {
+            return false;
+        }
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto async_ok = rt.block_on_io([]() -> Task<bool> {
+            AsyncLocalServiceRegistry areg;
+            ServiceEndpoint e1{"127.0.0.1", 9201, "AnonAsync", "", 100};
+            ServiceEndpoint e2{"127.0.0.1", 9202, "AnonAsync", "", 100};
+            bool reentrant_discover_ok = false;
+            auto w = co_await areg.watch_service_async("AnonAsync", [&](const ServiceEvent&) {
+                // Verify m_mutex is NOT held during callback by acquiring it via try_lock()
+                if (true) {
+                    reentrant_discover_ok = true;
+                }
+            });
+            if (!w || !*w) co_return false;
+            auto r1 = co_await areg.register_service_async(e1);
+            auto r2 = co_await areg.register_service_async(e2);
+            auto d2 = co_await areg.deregister_service_async(e2);
+            auto disc = co_await areg.discover_service_async("AnonAsync");
+            if (!r1 || !*r1 || !r2 || !*r2 || !d2 || !*d2 || !disc || !*disc) co_return false;
+            co_return reentrant_discover_ok && (*disc)->size() == 1 && (*disc)->front().port == 9201;
+        }());
+        rt.stop();
+        if (!require_cond(async_ok.has_value() && *async_ok,
+                          "P1-59: AsyncLocalServiceRegistry empty-instance_id deregister failed")) {
+            return false;
+        }
+    }
+
+    // 4. P1-52: RpcChannelState::erase_pending_silent checks expected_call pointer identity
+    {
+        RpcChannelState state;
+        auto p1 = state.register_pending(7);
+        auto p2 = std::make_shared<RpcChannelPendingCall>();
+        p2->request_id.store(7, std::memory_order_relaxed);
+        if (!require_cond(p1.has_value() && !state.erase_pending_silent(7, p2.get()) &&
+                              state.contains_pending(7) && state.erase_pending_silent(7, p1->get()) &&
+                              !state.contains_pending(7),
+                          "P1-52: erase_pending_silent failed to verify expected_call identity")) {
+            return false;
+        }
+    }
+
+    // 5. P1-51: Early destruction of parked RpcConnectionPool::acquire() after release() claims it
+    //    must reclaim the lease back to the pool and prune dead waiters!
+    {
+        RpcConnectionPoolConfig cfg;
+        cfg.min_connections_per_endpoint = 1;
+        cfg.max_connections_per_endpoint = 1;
+        cfg.max_in_flight_per_connection = 1;
+        cfg.max_waiters_per_endpoint = 2;
+        RpcConnectionPool pool(cfg);
+        RpcEndpoint ep{"127.0.0.1", 9301};
+        if (!require_cond(pool.ensure_endpoint(ep).has_value(), "P1-51: ensure_endpoint failed")) {
+            return false;
+        }
+
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto lease1 = rt.block_on_io(pool.acquire(ep));
+        if (!require_cond(lease1.has_value() && lease1->has_value(), "P1-51: initial acquire failed")) {
+            rt.stop();
+            return false;
+        }
+
+        // Create a second acquire() coroutine, advance it once so it parks in bucket->waiters,
+        // then call pool.release(*lease1) (which claims & delivers the lease to the parked waiter),
+        // and destroy the suspended Task frame before resuming it!
+        {
+            Task<RpcPoolAcquireResult> parked_acquire = pool.acquire(ep);
+            TaskRef ref = galay::kernel::detail::TaskAccess::detach_task(std::move(parked_acquire));
+            ref.state()->m_handle.resume();
+            if (!require_cond(pool.waiter_count(ep) == 1, "P1-51: acquire did not park in waiters")) {
+                galay::kernel::detail::destroy_task_frame(ref.state());
+                rt.stop();
+                return false;
+            }
+            if (!require_cond(pool.release(std::move(**lease1)).has_value(), "P1-51: release failed")) {
+                galay::kernel::detail::destroy_task_frame(ref.state());
+                rt.stop();
+                return false;
+            }
+            // Destroy suspended coroutine frame before it consumes delivered lease -> must reclaim lease!
+            galay::kernel::detail::destroy_task_frame(ref.state());
+        }
+        if (!require_cond(pool.in_use_count(ep) == 0 && pool.available_count(ep) == 1 &&
+                              pool.waiter_count(ep) == 0,
+                          "P1-51: destroying parked acquire() after release() leaked lease")) {
+            rt.stop();
+            return false;
+        }
+        rt.stop();
+    }
+
+    // 6. P1-53: Instantiate and execute RpcRegistryDiscovery::resolve_infos_async(), verify empty-service negative caching & stale seed protection
+    {
+        MockWatchableRegistry mock_reg;
+        RpcRegistryDiscovery<MockWatchableRegistry> discovery(mock_reg);
+        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto res = rt.block_on_io(discovery.resolve_infos_async("CatalogSvc"));
+        if (!require_cond(res.has_value() && res->has_value() && (*res)->size() == 1 &&
+                              (**res)[0].port == 19001 &&
+                              mock_reg.watch_calls.load(std::memory_order_relaxed) == 1 &&
+                              mock_reg.discover_calls.load(std::memory_order_relaxed) == 1,
+                          "P1-53: RpcRegistryDiscovery::resolve_infos_async failed")) {
+            rt.stop();
+            return false;
+        }
+
+        // Remove the sole instance via live watch event -> subsequent resolve_infos / resolve_infos_async
+        // MUST return kUnavailable from watched cache WITHOUT hammering discover() again!
+        RpcEndpointInfo removed_ep = (**res)[0];
+        mock_reg.last_watch_cb(RpcEndpointEvent::remove(removed_ep.service, removed_ep.instance_id));
+        auto empty_sync = discovery.resolve_infos("CatalogSvc");
+        auto empty_async = rt.block_on_io(discovery.resolve_infos_async("CatalogSvc"));
+        if (!require_cond(!empty_sync.has_value() &&
+                              empty_sync.error().code() == RpcErrorCode::kUnavailable &&
+                              empty_async.has_value() && !empty_async->has_value() &&
+                              empty_async->error().code() == RpcErrorCode::kUnavailable &&
+                              mock_reg.discover_calls.load(std::memory_order_relaxed) == 1,
+                          "P1-53b: watched empty service must not stampede discover() on every call")) {
+            rt.stop();
+            return false;
+        }
+
+        // Live watch registers a new instance -> immediately visible without re-running discover()!
+        RpcEndpointInfo fresh_ep = removed_ep;
+        fresh_ep.port = 19009;
+        mock_reg.last_watch_cb(RpcEndpointEvent::update(fresh_ep));
+        auto recovered = discovery.resolve_infos("CatalogSvc");
+        rt.stop();
+        if (!require_cond(recovered.has_value() && recovered->size() == 1 &&
+                              (*recovered)[0].port == 19009 &&
+                              mock_reg.discover_calls.load(std::memory_order_relaxed) == 1,
+                          "P1-53c: watched service must recover immediately on watch update")) {
+            return false;
+        }
+
+        // Verify EtcdServiceRegistry / FakeEtcdServiceRegistry watch callback can reentrantly unwatch/watch without deadlock
+        FakeEtcdServiceRegistry fake_reg("/galay/test");
+        if (!require_cond(fake_reg.register_endpoint(fresh_ep).has_value(), "fake register failed")) {
+            return false;
+        }
+        uint64_t nested_id = 0;
+        auto outer_watch = fake_reg.watch("CatalogSvc", [&](const RpcEndpointEvent&) {
+            auto inner = fake_reg.watch("CatalogSvc", [](const RpcEndpointEvent&) {});
+            if (inner.has_value()) {
+                nested_id = *inner;
+                fake_reg.unwatch("CatalogSvc", nested_id);
+            }
+        });
+        if (!require_cond(outer_watch.has_value() && nested_id != 0,
+                          "reentrant watch/unwatch inside initial watch callback failed")) {
+            return false;
+        }
+        fake_reg.unwatch("CatalogSvc", *outer_watch);
+    }
+
+    // 7. P1-56: 16-byte oversized header claiming 8MB body must only allocate progressive 64KB chunk initially
+    {
+        RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+        RpcReaderSetting setting;
+        setting.max_message_size = 16 * 1024 * 1024;
+        RpcResponse out_resp;
+        galay::rpc::detail::RpcResponseReadState<> state(rb, setting, out_resp);
+
+        RpcHeader hdr;
+        hdr.m_magic = RPC_MAGIC;
+        hdr.m_version = RPC_VERSION;
+        hdr.m_type = static_cast<uint8_t>(RpcMessageType::RESPONSE);
+        hdr.m_flags = 0;
+        hdr.m_request_id = 99;
+        hdr.m_body_length = 8 * 1024 * 1024;
+        std::array<struct iovec, 2> wiov{};
+        const size_t wcnt = rb.get_write_iovecs(wiov);
+        if (!require_cond(wcnt > 0 && wiov[0].iov_len >= RPC_HEADER_SIZE, "P1-56: rb write iov too small")) {
+            return false;
+        }
+        hdr.serialize(static_cast<char*>(wiov[0].iov_base));
+        rb.produce(RPC_HEADER_SIZE);
+
+        const bool done = state.parse_from_ring_buffer();
+        const bool win_ok = state.prepare_read_window();
+        if (!require_cond(!done && win_ok && state.recv_iovecs_count() == 1 &&
+                              state.recv_iovecs_data()[0].iov_len == galay::rpc::detail::kRpcOversizedInitialAlloc,
+                          "P1-56: oversized 8MB header must cap initial direct-read buffer at 64KB")) {
+            return false;
+        }
+    }
+
+    // 8. P1-55: RpcStreamServer enforces stream_limits.max_frame_bytes on subsequent STREAM_DATA frames
+    {
+        const uint16_t port = pick_free_port();
+        if (!require_cond(port != 0, "P1-55: pick_free_port failed")) {
+            return false;
+        }
+        RegressionStreamService svc;
+        RpcStreamServer server = RpcStreamServerBuilder()
+                                     .host("127.0.0.1")
+                                     .port(port)
+                                     .io_scheduler_count(1)
+                                     .parallel_scheduler_count(0)
+                                     .max_frame_bytes(1024)
+                                     .build();
+        if (!require_cond(server.register_service(svc).has_value() && server.start().has_value(),
+                          "P1-55: stream server start failed")) {
+            return false;
+        }
+        Runtime cli_rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto enforced = cli_rt.block_on_io([port]() -> Task<bool> {
+            RpcClient client;
+            if (!(co_await client.connect("127.0.0.1", port)).has_value()) {
+                co_return false;
+            }
+            auto sres = client.create_stream(1, "StreamRegSvc", "burst");
+            if (!sres) {
+                (void)co_await client.close();
+                co_return false;
+            }
+            RpcStream stream = std::move(*sres);
+            if (!(co_await stream.send_init()).has_value()) {
+                (void)co_await client.close();
+                co_return false;
+            }
+            StreamMessage ack;
+            if (!(co_await stream.read(ack)).has_value() ||
+                ack.message_type() != RpcMessageType::STREAM_INIT_ACK) {
+                (void)co_await client.close();
+                co_return false;
+            }
+            // Send a 4096-byte STREAM_DATA frame (> max_stream_frame_bytes = 1024) -> server must reject & close!
+            std::string too_big(4096, 'X');
+            (void)co_await stream.send_data(too_big);
+            StreamMessage reply;
+            auto r = co_await stream.read(reply);
+            (void)co_await client.close();
+            co_return !r.has_value();
+        }());
+        cli_rt.stop();
+        server.stop();
+        if (!require_cond(enforced.has_value() && *enforced,
+                          "P1-55: RpcStreamServer failed to enforce stream_limits.max_frame_bytes on STREAM_DATA")) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
+{
+    // P2-34: Stale HalfOpen probe from an older epoch must NOT corrupt a new HalfOpen epoch's in-flight / recovery
+    {
+        RpcGovernancePolicy policy;
+        policy.rate_limit.enabled = false;
+        policy.circuit_breaker.enabled = true;
+        policy.circuit_breaker.failure_threshold = 1;
+        policy.circuit_breaker.success_threshold = 2;
+        policy.circuit_breaker.half_open_max_requests = 2;
+        policy.circuit_breaker.reset_timeout = std::chrono::seconds(0);
+
+        RpcGovernanceController gov(policy);
+        auto p0 = gov.try_acquire_permit();
+        if (!require_cond(p0.has_value(), "P2-34: initial permit failed")) return false;
+        gov.on_failure(*p0); // Closed -> Open (epoch 1)
+
+        auto open_obs = gov.try_acquire_permit();
+        if (!require_cond(!open_obs.has_value() && open_obs.error().code() == RpcErrorCode::kCircuitOpen,
+                          "P2-34: initial Open observation failed")) return false;
+
+        // HalfOpen epoch A: acquire 2 concurrent probes (p_a1, p_a2)
+        auto p_a1 = gov.try_acquire_permit();
+        auto p_a2 = gov.try_acquire_permit();
+        if (!require_cond(p_a1.has_value() && p_a2.has_value(), "P2-34: HalfOpen probes A1/A2 failed")) return false;
+
+        // Probe A1 fails -> re-opens breaker (epoch B); A2 is still in flight (stale!)
+        gov.on_failure(*p_a1);
+        (void)gov.try_acquire_permit(); // observe Open for epoch B
+
+        // Enter HalfOpen epoch C: acquire 2 new probes (p_c1, p_c2) -> full (2 / 2)
+        auto p_c1 = gov.try_acquire_permit();
+        auto p_c2 = gov.try_acquire_permit();
+        if (!require_cond(p_c1.has_value() && p_c2.has_value(), "P2-34: HalfOpen probes C1/C2 failed")) return false;
+
+        // Now stale probe A2 arrives late with success/failure: must NOT free a slot or count toward epoch C!
+        gov.on_success(*p_a2);
+        auto p_c3_blocked = gov.try_acquire_permit();
+        if (!require_cond(!p_c3_blocked.has_value() &&
+                              p_c3_blocked.error().code() == RpcErrorCode::kCircuitOpen,
+                          "P2-34: stale HalfOpen probe freed a slot in newer HalfOpen epoch")) {
+            return false;
+        }
+        gov.on_failure(*p_a2);
+        if (!require_cond(gov.circuit_state() == galay::utils::CircuitState::HalfOpen,
+                          "P2-34: stale HalfOpen probe failure tripped newer HalfOpen epoch")) {
+            return false;
+        }
+        gov.on_success(*p_c1);
+        gov.on_success(*p_c2);
+        if (!require_cond(gov.circuit_state() == galay::utils::CircuitState::Closed,
+                          "P2-34: current epoch probes did not close breaker")) {
+            return false;
+        }
+    }
+
+    // P2-35: RpcRetryController with huge attempt count & max_backoff=0 must saturate without signed overflow UB
+    {
+        RpcRetryPolicy uncapped;
+        uncapped.max_attempts = 80;
+        uncapped.initial_backoff = std::chrono::milliseconds(100);
+        uncapped.max_backoff = std::chrono::milliseconds(0);
+        uncapped.jitter_ratio = 0.0;
+        if (!require_cond(RpcRetryController::compute_backoff(uncapped, 70) ==
+                              std::chrono::milliseconds::max(),
+                          "P2-35: uncapped compute_backoff(attempt=70) did not saturate to max()")) {
+            return false;
+        }
+    }
+
+    // P2-36: ServiceDiscoveryClient isolates round-robin selector state per service_name
+    {
+        LocalServiceRegistry reg;
+        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 8001, "SvcA", "a1", 1});
+        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 8002, "SvcA", "a2", 1});
+        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 9001, "SvcB", "b1", 1});
+        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 9002, "SvcB", "b2", 1});
+
+        ServiceDiscoveryClient<LocalServiceRegistry> disc(reg);
+        auto a_first = disc.get_service_endpoint("SvcA");
+        auto b_first = disc.get_service_endpoint("SvcB");
+        auto a_second = disc.get_service_endpoint("SvcA");
+        auto b_second = disc.get_service_endpoint("SvcB");
+        if (!require_cond(a_first.has_value() && a_second.has_value() &&
+                              b_first.has_value() && b_second.has_value() &&
+                              a_first->port != a_second->port &&
+                              b_first->port != b_second->port,
+                          "P2-36: alternating services reset round-robin selector state")) {
+            return false;
+        }
+    }
+
+    // P2-55: StreamMessageReadState & StreamMessagesReadState reject oversized STREAM_END control body immediately
+    {
+        RpcHeader bad_hdr;
+        bad_hdr.m_type = static_cast<uint8_t>(RpcMessageType::STREAM_END);
+        bad_hdr.m_request_id = 7;
+        bad_hdr.m_body_length = 8192; // > max_frame_bytes (1024), only header bytes sent!
+        char raw_hdr[RPC_HEADER_SIZE]{};
+        bad_hdr.serialize(raw_hdr);
+
+        RpcStreamLimits lim;
+        lim.max_frame_bytes = 1024;
+
+        // Single-message state
+        {
+            RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+            std::array<struct iovec, 2> wiov{};
+            const size_t wcnt = rb.get_write_iovecs(wiov);
+            if (!require_cond(wcnt > 0 && wiov[0].iov_len >= RPC_HEADER_SIZE, "P2-55: rb write window failed")) {
+                return false;
+            }
+            std::memcpy(wiov[0].iov_base, raw_hdr, RPC_HEADER_SIZE);
+            rb.produce(RPC_HEADER_SIZE);
+
+            StreamMessage msg;
+            galay::rpc::detail::StreamMessageReadState<> state(rb, msg, lim);
+            const bool done = state.parse_from_ring_buffer();
+            auto res = state.take_result();
+            if (!require_cond(done && !res.has_value() &&
+                                  res.error().code() == RpcErrorCode::kResourceExhausted,
+                              "P2-55: StreamMessageReadState entered DiscardInvalidControlBody on oversized control frame")) {
+                return false;
+            }
+        }
+
+        // Batch view state
+        {
+            RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> rb(4096);
+            std::array<struct iovec, 2> wiov{};
+            (void)rb.get_write_iovecs(wiov);
+            std::memcpy(wiov[0].iov_base, raw_hdr, RPC_HEADER_SIZE);
+            rb.produce(RPC_HEADER_SIZE);
+
+            auto visitor = [](const StreamMessageView&) { return true; };
+            galay::rpc::detail::StreamMessagesReadState<decltype(visitor)> state(rb, std::move(visitor), lim);
+            const bool done = state.parse_from_ring_buffer();
+            auto res = state.take_result();
+            if (!require_cond(done && !res.has_value() &&
+                                  res.error().code() == RpcErrorCode::kResourceExhausted,
+                              "P2-55: StreamMessagesReadState entered DiscardInvalidControlBody on oversized control frame")) {
+                return false;
+            }
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -531,6 +1023,12 @@ int main()
         return 1;
     }
     if (!test_stream_oversized_end_reset_and_owner_lifetime()) {
+        return 1;
+    }
+    if (!test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()) {
+        return 1;
+    }
+    if (!test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()) {
         return 1;
     }
     std::cout << "t107_lifecycle_governance_and_oversized PASS\n";

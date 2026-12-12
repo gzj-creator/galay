@@ -308,6 +308,7 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
     if (auto checked = validate_metadata<Member>(descriptor); !checked) {
         return std::unexpected(std::move(checked.error()));
     }
+    std::optional<Schema> special_schema;
     if constexpr (requires { descriptor.wire_policy; }) {
         const json::FieldPolicy& policy = descriptor.wire_policy;
         using Value = Unwrapped<Member>;
@@ -324,15 +325,14 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                     return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
                         "field '" + std::string(descriptor.name) + "': presence_object cannot be array_only"));
                 }
-                Schema schema;
-                schema.type = "object";
-                schema.allow_additional_properties = (use == SchemaUse::input);
-                schema.preserve_additional_properties = (use == SchemaUse::input);
-                schema.nullable = false;
-                return schema;
+                Schema built;
+                built.type = "object";
+                built.allow_additional_properties = (use == SchemaUse::input);
+                built.preserve_additional_properties = (use == SchemaUse::input);
+                built.nullable = false;
+                special_schema.emplace(std::move(built));
             }
-        }
-        if (policy.raw) {
+        } else if (policy.raw) {
             if constexpr (Sequence<Value>::value) {
                 if constexpr (Sequence<Value>::fixed) {
                     return std::unexpected(error(ApiErrorCode::kUnsupportedType,
@@ -343,9 +343,9 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                         return std::unexpected(error(ApiErrorCode::kUnsupportedType,
                             "field '" + std::string(descriptor.name) + "': raw vector items must hold serialized JSON"));
                     }
-                    Schema schema;
-                    schema.type = "array";
-                    schema.nullable = reflect::is_optional_v<Member> && !policy.reject_null;
+                    Schema built;
+                    built.type = "array";
+                    built.nullable = reflect::is_optional_v<Member> && !policy.reject_null;
                     auto item = std::make_shared<Schema>();
                     if (policy.object_only) {
                         item->type = "object";
@@ -355,8 +355,8 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                         item->any_value = true;
                         item->nullable = true;
                     }
-                    schema.items = std::move(item);
-                    return schema;
+                    built.items = std::move(item);
+                    special_schema.emplace(std::move(built));
                 }
             } else {
                 if (!is_raw_json_carrier<Value>(use)) {
@@ -364,52 +364,56 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
                         "field '" + std::string(descriptor.name) + "': raw wire_policy requires string or json::RawValue"));
                 }
                 if (policy.object_only) {
-                    Schema schema;
-                    schema.type = "object";
-                    schema.allow_additional_properties = true;
-                    schema.preserve_additional_properties = true;
-                    schema.nullable = false;
-                    return schema;
-                }
-                if (policy.array_only) {
-                    Schema schema;
-                    schema.type = "array";
-                    schema.nullable = false;
+                    Schema built;
+                    built.type = "object";
+                    built.allow_additional_properties = true;
+                    built.preserve_additional_properties = true;
+                    built.nullable = false;
+                    special_schema.emplace(std::move(built));
+                } else if (policy.array_only) {
+                    Schema built;
+                    built.type = "array";
+                    built.nullable = false;
                     auto item = std::make_shared<Schema>();
                     item->any_value = true;
                     item->nullable = true;
-                    schema.items = std::move(item);
-                    return schema;
+                    built.items = std::move(item);
+                    special_schema.emplace(std::move(built));
+                } else {
+                    Schema built;
+                    built.any_value = true;
+                    built.nullable = !policy.reject_null;
+                    special_schema.emplace(std::move(built));
                 }
-                Schema schema;
-                schema.any_value = true;
-                schema.nullable = !policy.reject_null;
-                return schema;
             }
         }
     }
-    auto schema = build<Member, Seen...>(use);
+    ApiResult<Schema> schema = special_schema.has_value()
+        ? ApiResult<Schema>(std::move(*special_schema))
+        : build<Member, Seen...>(use);
     if (!schema) return schema;
     if constexpr (requires { descriptor.wire_policy; }) {
         const json::FieldPolicy& policy = descriptor.wire_policy;
-        using Value = Unwrapped<Member>;
-        if (policy.reject_null) {
-            schema->nullable = false;
-        }
-        if (policy.object_only) {
-            if constexpr (Sequence<Value>::value) {
-                if (Sequence<Value>::fixed || !schema->items || schema->items->type != "object") {
-                    return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
-                        "field '" + std::string(descriptor.name) + "': object_only requires an object or vector of objects"));
-                }
-            } else if (schema->type != "object") {
-                return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
-                    "field '" + std::string(descriptor.name) + "': object_only requires an object schema"));
+        if (!policy.presence_object && !policy.raw) {
+            using Value = Unwrapped<Member>;
+            if (policy.reject_null) {
+                schema->nullable = false;
             }
-        }
-        if (policy.array_only && schema->type != "array") {
-            return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
-                "field '" + std::string(descriptor.name) + "': array_only requires an array schema"));
+            if (policy.object_only) {
+                if constexpr (Sequence<Value>::value) {
+                    if (Sequence<Value>::fixed || !schema->items || schema->items->type != "object") {
+                        return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                            "field '" + std::string(descriptor.name) + "': object_only requires an object or vector of objects"));
+                    }
+                } else if (schema->type != "object") {
+                    return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                        "field '" + std::string(descriptor.name) + "': object_only requires an object schema"));
+                }
+            }
+            if (policy.array_only && schema->type != "array") {
+                return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                    "field '" + std::string(descriptor.name) + "': array_only requires an array schema"));
+            }
         }
     }
     if constexpr (requires { descriptor.options; }) {
@@ -417,6 +421,10 @@ ApiResult<Schema> build_field(const Descriptor& descriptor, SchemaUse use) {
         schema->description = options.description;
         if (options.minimum) schema->minimum = number(*options.minimum);
         if (options.maximum) schema->maximum = number(*options.maximum);
+        if ((options.min_length || options.max_length) && schema->type != "string") {
+            return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                "field '" + std::string(descriptor.name) + "': length bounds require a string JSON schema"));
+        }
         schema->min_length = options.min_length;
         schema->max_length = options.max_length;
         using Value = Unwrapped<Member>;

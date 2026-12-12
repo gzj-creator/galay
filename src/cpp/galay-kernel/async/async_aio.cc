@@ -48,15 +48,22 @@ AioCommitAwaitable::AioCommitAwaitable(IOController* controller,
     , m_event_fd(event_fd)
     , m_pending_count(pending_cbs.size())
 {
+    static std::atomic<uint32_t> s_next_batch_gen{1};
+    uint32_t batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
+    if (batch_gen == 0) {
+        batch_gen = s_next_batch_gen.fetch_add(1, std::memory_order_relaxed);
+    }
     m_state->m_controller = controller;
     m_state->m_aio_ctx = aio_ctx;
     m_state->m_event_fd = event_fd;
+    m_state->m_batch_gen = batch_gen;
     m_state->m_pending_cbs = std::move(pending_cbs);
     m_state->m_pending_count = m_state->m_pending_cbs.size();
     m_state->m_pending_ptrs.reserve(m_state->m_pending_count);
     for (size_t i = 0; i < m_state->m_pending_count; ++i) {
         auto& cb = m_state->m_pending_cbs[i];
-        cb.data = reinterpret_cast<void*>(static_cast<uintptr_t>(i));
+        cb.data = reinterpret_cast<void*>(
+            (static_cast<uintptr_t>(batch_gen) << 32) | static_cast<uintptr_t>(i));
         m_state->m_pending_ptrs.push_back(&cb);
     }
 }

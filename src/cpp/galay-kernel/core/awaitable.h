@@ -45,7 +45,9 @@
 #include <vector>
 #include <memory>
 #include <optional>
+#include <string>
 #include <type_traits>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <sys/socket.h>
@@ -1136,7 +1138,15 @@ private:
         if (m_owned && m_owned.use_count() == 1 && m_controller != nullptr &&
             m_controller->m_handle != GHandle::invalid()) {
 #ifdef USE_IOURING
-            if (m_controller->m_recv_multishot_armed || m_controller->m_accept_multishot_armed) {
+            if (m_controller->m_recv_multishot_armed ||
+                m_controller->m_accept_multishot_armed ||
+                m_controller->m_recvfrom_multishot_armed) {
+                if (auto* owner = m_controller->m_uring_multishot_scheduler;
+                    owner != nullptr && detail::current_scheduler() == owner) {
+                    (void)detail::register_io_scheduler_close(owner, m_controller);
+                    m_owned.reset();
+                    return;
+                }
                 (void)::shutdown(m_controller->m_handle.fd, SHUT_RDWR);
             }
 #endif
@@ -1424,10 +1434,15 @@ struct FileWatchIOContext: public IOContextBase {
     FileWatchIOContext(char* buffer,
                        size_t buffer_size,
                        FileWatchEvent events,
-                       std::deque<FileWatchResult>* ready_events = nullptr)
-        : m_buffer(buffer), m_buffer_size(buffer_size), m_ready_events(ready_events) {
-        m_events = static_cast<uint64_t>(events);
-    }
+                       std::deque<FileWatchResult>* ready_events = nullptr,
+                       const std::unordered_map<int, FileWatchEvent>* watch_events = nullptr,
+                       const std::unordered_map<int, std::string>* watch_paths = nullptr)
+        : m_buffer(buffer)
+        , m_buffer_size(buffer_size)
+        , m_ready_events(ready_events)
+        , m_events(static_cast<uint64_t>(events))
+        , m_watch_events(watch_events)
+        , m_watch_paths(watch_paths) {}
 #else
     FileWatchIOContext(char* buffer,
                        size_t buffer_size,
@@ -1453,6 +1468,8 @@ struct FileWatchIOContext: public IOContextBase {
     std::expected<FileWatchResult, IOError> m_result;  ///< 文件监控结果或错误
 #ifdef USE_KQUEUE
     uint64_t m_events = 0;  ///< kqueue 模式下的监控事件掩码
+    const std::unordered_map<int, FileWatchEvent>* m_watch_events = nullptr;  ///< kqueue 多 fd 事件掩码映射
+    const std::unordered_map<int, std::string>* m_watch_paths = nullptr;  ///< kqueue 多 fd 路径映射
 #endif
 };
 
@@ -1466,8 +1483,10 @@ struct FileWatchAwaitable: public FileWatchIOContext, public TimeoutSupport<File
     FileWatchAwaitable(IOController* controller,
                        char* buffer, size_t buffer_size,
                        FileWatchEvent events,
-                       std::deque<FileWatchResult>* ready_events = nullptr)
-        : FileWatchIOContext(buffer, buffer_size, events, ready_events),
+                       std::deque<FileWatchResult>* ready_events = nullptr,
+                       const std::unordered_map<int, FileWatchEvent>* watch_events = nullptr,
+                       const std::unordered_map<int, std::string>* watch_paths = nullptr)
+        : FileWatchIOContext(buffer, buffer_size, events, ready_events, watch_events, watch_paths),
           m_controller(controller) {}
 #else
     FileWatchAwaitable(IOController* controller,

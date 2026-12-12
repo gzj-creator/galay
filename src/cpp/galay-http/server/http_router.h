@@ -20,8 +20,10 @@
 #include "../protoc/http_request.h"
 #include "../protoc/http_response.h"
 #include "../protoc/http_base.h"
+#include "../../galay-kernel/core/runtime.h"
 #include "../../galay-kernel/core/task.h"
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <ctime>
 #include <functional>
@@ -226,6 +228,8 @@ public:
      */
     void set_default_policy(HttpServerPolicy policy) {
         m_defaultPolicy = std::move(policy);
+        m_hasExplicitPolicy = true;
+        sync_proxy_runtime_policy();
     }
 
     /**
@@ -235,6 +239,11 @@ public:
     const HttpServerPolicy& default_policy() const {
         return m_defaultPolicy;
     }
+
+    /**
+     * @brief 在服务器停机前关闭当前路由器归属的所有反向代理空闲连接
+     */
+    void close_proxy_pools(Runtime& runtime);
 
     /**
      * @brief 获取所有已注册的路由数量
@@ -313,6 +322,17 @@ public:
                ProxyMode mode = ProxyMode::Http);
 
 private:
+    struct ProxyRuntimeState;
+
+    bool has_explicit_policy() const noexcept { return m_hasExplicitPolicy; }
+    void apply_server_policy_if_unset(const HttpServerPolicy& policy) {
+        if (!m_hasExplicitPolicy) {
+            m_defaultPolicy = policy;
+            sync_proxy_runtime_policy();
+        }
+    }
+    void sync_proxy_runtime_policy() noexcept;
+
     bool has_fallback_proxy() const;
     HttpRouteHandler* fallback_proxy_handler();
 
@@ -360,7 +380,7 @@ private:
      * @param handlers 处理函数
      * @return 无返回值
      */
-    void insert_route(RouteTrieNode* root, const std::vector<std::string>& segments,
+    bool insert_route(RouteTrieNode* root, const std::vector<std::string>& segments,
                      HttpRouteEntry handlers);
 
     /**
@@ -536,8 +556,10 @@ private:
     // 默认回退代理（本地路由 miss 或 mount 文件未命中时使用）
     std::shared_ptr<std::optional<HttpRouteHandler>> m_fallbackProxyHandlerState;
 
-    // route-mode 默认生产策略；Task 1 只保存，不改变行为
+    // route-mode 默认生产策略
     HttpServerPolicy m_defaultPolicy;
+    bool m_hasExplicitPolicy = false;
+    std::shared_ptr<ProxyRuntimeState> m_proxyRuntimeState;
 
     // 路由计数
     size_t m_routeCount = 0;

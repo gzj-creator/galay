@@ -406,6 +406,11 @@ namespace galay::http {
         bool is_header_complete() const { return m_parseState == RequestParseState::Done; }
 
         /**
+         * @brief 获取当前已解析的请求头字节数
+         */
+        size_t parsed_bytes() const noexcept { return m_parsedBytes; }
+
+        /**
          * @brief 从字符串增量解析请求头
          * @param str 待解析的字符串
          * @return pair.first 为错误码（kNoError/kBadRequest/kVersionNotSupport），
@@ -603,6 +608,11 @@ namespace galay::http {
         bool is_header_complete() const { return m_parseState == ResponseParseState::Done; }
 
         /**
+         * @brief 获取当前已解析的响应头字节数
+         */
+        size_t parsed_bytes() const noexcept { return m_parsedBytes; }
+
+        /**
          * @brief 将响应头序列化为字符串
          * @return 格式如 "HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"
          */
@@ -657,9 +667,9 @@ namespace galay::http {
         HttpErrorCode parse_char(char c);
         /**
          * @brief 提交当前解析中的头部键值对
-         * @return 无返回值
+         * @return HttpErrorCode 操作结果
          */
-        void commit_parsed_header_pair();
+        HttpErrorCode commit_parsed_header_pair();
     private:
         HeaderPair m_headerPairs;                             ///< 头部键值对
         std::string m_parseVersionStr;                        ///< 解析中的版本字符串

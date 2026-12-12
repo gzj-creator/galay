@@ -178,7 +178,7 @@ struct BoundedChannelWaiter
 
         const uint64_t nextGeneration =
             generation.fetch_add(1, std::memory_order_relaxed) + 1;
-        waker = std::move(waiter_waker);
+        waker = timeout_timer != nullptr ? Waker{} : std::move(waiter_waker);
         timeoutTimer = std::move(timeout_timer);
         sendValue = send_value;
         recvValue = recv_value;
@@ -1350,8 +1350,13 @@ private:
                         BoundedWaiterWakePhase::kWakeIssued,
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
-                    Waker waker = std::move(waiter.waker);
-                    pendingWake.set_waker(std::move(waker));
+                    if (waiter.timeoutTimer != nullptr) {
+                        Waker waker = waiter.timeoutTimer->completion_waker().take_wake();
+                        pendingWake.set_waker(std::move(waker));
+                    } else {
+                        Waker waker = std::move(waiter.waker);
+                        pendingWake.set_waker(std::move(waker));
+                    }
                     return;
                 }
                 continue;
@@ -2396,7 +2401,8 @@ inline bool BoundedSendAwaitable<T, Capacity>::await_suspend(
     const auto progress = channel->try_complete_send_waiter(waiter, false, pendingWakes);
     const bool suspend =
         progress != BoundedWaiterProgress::kCompleted &&
-        progress != BoundedWaiterProgress::kSkipped && waiter->finish_arming();
+        progress != BoundedWaiterProgress::kSkipped &&
+        waiter->finish_arming();
     pendingWakes.wake_all();
     return suspend;
 }
@@ -2452,8 +2458,8 @@ inline void BoundedSendAwaitable<T, Capacity>::cancel_pending_on_destroy() noexc
         return;
     }
     if (m_waiter != nullptr) {
-        if (m_waiter->generation.load(std::memory_order_acquire) ==
-            m_waiterGeneration) {
+        while (m_waiter->generation.load(std::memory_order_acquire) ==
+               m_waiterGeneration) {
             channel_detail::ChannelWaiterState expected =
                 channel_detail::ChannelWaiterState::kWaiting;
             if (m_waiter->state.compare_exchange_strong(
@@ -2463,9 +2469,19 @@ inline void BoundedSendAwaitable<T, Capacity>::cancel_pending_on_destroy() noexc
                     std::memory_order_acquire) ||
                 expected == channel_detail::ChannelWaiterState::kCancelled) {
                 m_channel->remove_queued_waiter(m_channel->m_sendWaiters, m_waiter);
-            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
-                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                break;
             }
+            if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                if (m_waiter->state.load(std::memory_order_acquire) ==
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    continue;
+                }
+            }
+            break;
+        }
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
             [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
                 m_channel->m_sendWaiters, *m_waiter, m_waiterGeneration);
         }
@@ -2552,7 +2568,8 @@ inline bool BoundedRecvAwaitable<T, Capacity>::await_suspend(
     const auto progress = channel->try_complete_recv_waiter(waiter, false, pendingWakes);
     const bool suspend =
         progress != BoundedWaiterProgress::kCompleted &&
-        progress != BoundedWaiterProgress::kSkipped && waiter->finish_arming();
+        progress != BoundedWaiterProgress::kSkipped &&
+        waiter->finish_arming();
     pendingWakes.wake_all();
     return suspend;
 }
@@ -2614,8 +2631,8 @@ inline void BoundedRecvAwaitable<T, Capacity>::cancel_pending_on_destroy() noexc
         return;
     }
     if (m_waiter != nullptr) {
-        if (m_waiter->generation.load(std::memory_order_acquire) ==
-            m_waiterGeneration) {
+        while (m_waiter->generation.load(std::memory_order_acquire) ==
+               m_waiterGeneration) {
             channel_detail::ChannelWaiterState expected =
                 channel_detail::ChannelWaiterState::kWaiting;
             if (m_waiter->state.compare_exchange_strong(
@@ -2625,9 +2642,19 @@ inline void BoundedRecvAwaitable<T, Capacity>::cancel_pending_on_destroy() noexc
                     std::memory_order_acquire) ||
                 expected == channel_detail::ChannelWaiterState::kCancelled) {
                 m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
-            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
-                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                break;
             }
+            if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                if (m_waiter->state.load(std::memory_order_acquire) ==
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    continue;
+                }
+            }
+            break;
+        }
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
             [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
                 m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
         }
@@ -2731,7 +2758,8 @@ inline bool BoundedRecvBatchToAwaitable<T, Capacity>::await_suspend(
         channel->try_complete_recv_waiter(waiter, false, pendingWakes);
     const bool suspend =
         progress != BoundedWaiterProgress::kCompleted &&
-        progress != BoundedWaiterProgress::kSkipped && waiter->finish_arming();
+        progress != BoundedWaiterProgress::kSkipped &&
+        waiter->finish_arming();
     pendingWakes.wake_all();
     return suspend;
 }
@@ -2800,8 +2828,8 @@ inline void BoundedRecvBatchToAwaitable<T, Capacity>::cancel_pending_on_destroy(
         return;
     }
     if (m_waiter != nullptr) {
-        if (m_waiter->generation.load(std::memory_order_acquire) ==
-            m_waiterGeneration) {
+        while (m_waiter->generation.load(std::memory_order_acquire) ==
+               m_waiterGeneration) {
             channel_detail::ChannelWaiterState expected =
                 channel_detail::ChannelWaiterState::kWaiting;
             if (m_waiter->state.compare_exchange_strong(
@@ -2811,9 +2839,19 @@ inline void BoundedRecvBatchToAwaitable<T, Capacity>::cancel_pending_on_destroy(
                     std::memory_order_acquire) ||
                 expected == channel_detail::ChannelWaiterState::kCancelled) {
                 m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
-            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
-                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                break;
             }
+            if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                if (m_waiter->state.load(std::memory_order_acquire) ==
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    continue;
+                }
+            }
+            break;
+        }
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
             [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
                 m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
         }
@@ -2938,7 +2976,8 @@ inline bool BoundedRecvBatchAwaitable<T, Capacity>::await_suspend(
     const auto progress = channel->try_complete_recv_waiter(waiter, false, pendingWakes);
     const bool suspend =
         progress != BoundedWaiterProgress::kCompleted &&
-        progress != BoundedWaiterProgress::kSkipped && waiter->finish_arming();
+        progress != BoundedWaiterProgress::kSkipped &&
+        waiter->finish_arming();
     pendingWakes.wake_all();
     return suspend;
 }
@@ -2997,8 +3036,8 @@ inline void BoundedRecvBatchAwaitable<T, Capacity>::cancel_pending_on_destroy() 
         return;
     }
     if (m_waiter != nullptr) {
-        if (m_waiter->generation.load(std::memory_order_acquire) ==
-            m_waiterGeneration) {
+        while (m_waiter->generation.load(std::memory_order_acquire) ==
+               m_waiterGeneration) {
             channel_detail::ChannelWaiterState expected =
                 channel_detail::ChannelWaiterState::kWaiting;
             if (m_waiter->state.compare_exchange_strong(
@@ -3008,9 +3047,19 @@ inline void BoundedRecvBatchAwaitable<T, Capacity>::cancel_pending_on_destroy() 
                     std::memory_order_acquire) ||
                 expected == channel_detail::ChannelWaiterState::kCancelled) {
                 m_channel->remove_queued_waiter(m_channel->m_recvWaiters, m_waiter);
-            } else if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
-                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                break;
             }
+            if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
+                detail::wait_for_bounded_channel_fulfillment(*m_waiter);
+                if (m_waiter->state.load(std::memory_order_acquire) ==
+                    channel_detail::ChannelWaiterState::kWaiting) {
+                    continue;
+                }
+            }
+            break;
+        }
+        if (m_waiter->generation.load(std::memory_order_acquire) ==
+            m_waiterGeneration) {
             [[maybe_unused]] const bool reclaimed = m_channel->reclaim_waiter(
                 m_channel->m_recvWaiters, *m_waiter, m_waiterGeneration);
         }

@@ -70,7 +70,7 @@ struct RpcChannelPendingCall {
     std::string method;                  ///< 指标使用的方法名
     std::chrono::steady_clock::time_point started_at{};  ///< 调用开始时间
     void* pool_node = nullptr;           ///< 关联池化节点（外部直接构造时为空）
-    uint32_t request_id = 0;             ///< 请求ID
+    std::atomic<uint32_t> request_id{0}; ///< 请求ID（支持 writer_loop 冲突重分配跨线程原子同步）
     std::atomic<bool> completed{false};  ///< 是否已被通知
 };
 
@@ -136,7 +136,7 @@ public:
      */
     std::expected<std::shared_ptr<RpcChannelPendingCall>, RpcError> register_pending(uint32_t request_id) {
         auto pending = std::make_shared<RpcChannelPendingCall>();
-        pending->request_id = request_id;
+        pending->request_id.store(request_id, std::memory_order_relaxed);
         return register_pending(std::move(pending));
     }
 
@@ -151,7 +151,7 @@ public:
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pending call is null"));
         }
-        const uint32_t request_id = pending->request_id;
+        const uint32_t request_id = pending->request_id.load(std::memory_order_acquire);
         if (m_size >= m_options.max_in_flight) {
             return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC channel max in-flight exceeded"));
@@ -178,7 +178,7 @@ public:
             return std::unexpected(RpcError(RpcErrorCode::kInvalidRequest,
                                             "RPC pending call is null"));
         }
-        const uint32_t request_id = pending->request_id;
+        const uint32_t request_id = pending->request_id.load(std::memory_order_acquire);
         if (m_size >= m_options.max_in_flight) {
             return std::unexpected(RpcError(RpcErrorCode::kResourceExhausted,
                                             "RPC channel max in-flight exceeded"));
@@ -219,7 +219,7 @@ public:
             if (!notified) {
                 RPC_LOG_WARN("[channel] [recv] [notify-duplicate]",
                              "request_id={}",
-                             raw->request_id);
+                             raw->request_id.load(std::memory_order_relaxed));
             }
         }
         if (rel_fn != nullptr) {
@@ -262,7 +262,7 @@ public:
             if (!notified) {
                 RPC_LOG_WARN("[channel] [recv] [notify-duplicate]",
                              "request_id={}",
-                             raw->request_id);
+                             raw->request_id.load(std::memory_order_relaxed));
             }
         }
         if (rel_fn != nullptr) {
@@ -275,9 +275,13 @@ public:
     /**
      * @brief 静默移除已被调用侧取消/超时的 pending 槽位（不重复触发 waiter.notify）
      */
-    bool erase_pending_silent(uint32_t request_id) noexcept {
+    bool erase_pending_silent(uint32_t request_id,
+                              const RpcChannelPendingCall* expected_call = nullptr) noexcept {
         const size_t idx = find_slot_index(request_id);
         if (idx == kNpos) {
+            return false;
+        }
+        if (expected_call != nullptr && m_slots[idx].raw != expected_call) {
             return false;
         }
         RpcChannelPendingCall* raw = m_slots[idx].raw;
@@ -295,6 +299,17 @@ public:
         }
         (void)owned; // 作用域末尾释放
         return true;
+    }
+
+    void clear_all_silent() noexcept {
+        for (auto& slot : m_slots) {
+            if (slot.occupied) {
+                release_slot_payload(slot);
+                slot.occupied = false;
+                slot.key = 0;
+            }
+        }
+        m_size = 0;
     }
 
     /**
@@ -324,7 +339,7 @@ public:
             if (!notified) {
                 RPC_LOG_WARN("[channel] [fail] [notify-duplicate]",
                              "request_id={}",
-                             raw->request_id);
+                             raw->request_id.load(std::memory_order_relaxed));
             }
         }
         if (rel_fn != nullptr) {
@@ -377,7 +392,7 @@ public:
                 } else {
                     RPC_LOG_WARN("[channel] [fail-all] [notify-duplicate]",
                                  "request_id={}",
-                                 item.raw->request_id);
+                                 item.raw->request_id.load(std::memory_order_relaxed));
                 }
             }
             if (item.release_fn != nullptr) {
@@ -705,6 +720,8 @@ public:
     }
 
     ~RpcChannelImpl() {
+        release_unprocessed_call_cleanups();
+        m_state.clear_all_silent();
         destroy_pending_slabs();
     }
 
@@ -1209,7 +1226,7 @@ private:
             }
             new (&call) RpcChannelPendingCall();
             call.pool_node = this;
-            call.request_id = request_id;
+            call.request_id.store(request_id, std::memory_order_relaxed);
             constructed = true;
         }
 
@@ -1326,8 +1343,8 @@ private:
         PendingWaitGuard(RpcChannelImpl* channel, PendingNode* node, uint32_t request_id) noexcept
             : m_channel(channel)
             , m_node(node)
-            , m_request_id(request_id)
         {
+            (void)request_id;
         }
 
         PendingWaitGuard(const PendingWaitGuard&) = delete;
@@ -1338,7 +1355,7 @@ private:
                 if (m_needs_slot_cleanup) {
                     m_node->call.completed.store(true, std::memory_order_release);
                     if (m_channel != nullptr) {
-                        m_channel->cleanup_abandoned_call(m_request_id);
+                        m_channel->cleanup_abandoned_call(m_node);
                     }
                 }
                 if (m_channel != nullptr) {
@@ -1348,7 +1365,7 @@ private:
         }
 
         void arm_cleanup(uint32_t request_id) noexcept {
-            m_request_id = request_id;
+            (void)request_id;
             m_needs_slot_cleanup = true;
         }
 
@@ -1357,7 +1374,6 @@ private:
     private:
         RpcChannelImpl* m_channel = nullptr;
         PendingNode* m_node = nullptr;
-        uint32_t m_request_id = 0;
         bool m_needs_slot_cleanup = false;
     };
 
@@ -1479,7 +1495,7 @@ private:
                     if (!notified) {
                         RPC_LOG_WARN("[channel] [cancel] [notify-duplicate]",
                                      "request_id={}",
-                                     pending->request_id);
+                                     pending->request_id.load(std::memory_order_relaxed));
                     }
                 });
             if (cancelled_by_caller) {
@@ -1541,7 +1557,7 @@ private:
                         IOError(kSendFailed, static_cast<uint32_t>(err_no)),
                         RpcErrorCode::kInternalError);
                     cancellation_registration.deactivate();
-                    m_state.erase_pending_silent(request_id);
+                    m_state.erase_pending_silent(request_id, pending);
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
                     wait_guard.disarm_cleanup();
                     m_peer_closed.store(true, std::memory_order_release);
@@ -1576,7 +1592,7 @@ private:
             if (!reserve_result.has_value()) {
                 cancellation_registration.deactivate();
                 if (already_registered_on_owner) {
-                    m_state.erase_pending_silent(request_id);
+                    m_state.erase_pending_silent(request_id, pending);
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
                     wait_guard.disarm_cleanup();
                 } else {
@@ -1589,7 +1605,7 @@ private:
                 m_outbound_backpressure.release(reserved_bytes);
                 cancellation_registration.deactivate();
                 if (already_registered_on_owner) {
-                    m_state.erase_pending_silent(request_id);
+                    m_state.erase_pending_silent(request_id, pending);
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
                     wait_guard.disarm_cleanup();
                 } else {
@@ -1613,7 +1629,7 @@ private:
                 m_outbound_backpressure.release(reserved_bytes);
                 cancellation_registration.deactivate();
                 if (already_registered_on_owner) {
-                    m_state.erase_pending_silent(request_id);
+                    m_state.erase_pending_silent(request_id, pending);
                     m_pending_count.store(m_state.pending_count(), std::memory_order_release);
                     wait_guard.disarm_cleanup();
                 } else {
@@ -2001,7 +2017,7 @@ private:
                     if (m_state.contains_pending(outbound.request_id)) {
                         const uint32_t reassigned = m_state.allocate_free_request_id(m_request_id);
                         outbound.request_id = reassigned;
-                        node->call.request_id = reassigned;
+                        node->call.request_id.store(reassigned, std::memory_order_release);
                         outbound.wire_frame.patch_request_id(reassigned);
                     }
 
@@ -2037,7 +2053,7 @@ private:
                         if (!notified) {
                             RPC_LOG_WARN("[channel] [register] [notify-duplicate]",
                                          "request_id={}",
-                                         node->call.request_id);
+                                         node->call.request_id.load(std::memory_order_relaxed));
                         }
                     }
                     release_pending_node(node);
@@ -2245,10 +2261,11 @@ private:
                         emit_metrics_batch();
                     }
                     m_ring_buffer->consume(RPC_HEADER_SIZE);
-                    body_scratch.resize(header.m_body_length);
+                    const size_t body_len = static_cast<size_t>(header.m_body_length);
+                    const size_t avail = std::min(body_len, m_ring_buffer->readable());
+                    static constexpr size_t kInitialOversizedChunk = 64 * 1024;
+                    body_scratch.resize(std::min(body_len, std::max(kInitialOversizedChunk, avail)));
                     size_t filled = 0;
-                    const size_t avail = std::min(static_cast<size_t>(header.m_body_length),
-                                                  m_ring_buffer->readable());
                     if (avail > 0) {
                         std::array<struct iovec, 2> rem_iovs{};
                         const size_t rem_cnt = m_ring_buffer->get_read_iovecs(rem_iovs);
@@ -2260,11 +2277,17 @@ private:
                         m_ring_buffer->consume(avail);
                         filled = avail;
                     }
-                    while (filled < header.m_body_length &&
+                    while (filled < body_len &&
                            !m_shutdown_requested.load(std::memory_order_acquire)) {
+                        if (filled == body_scratch.size()) {
+                            const size_t next_cap = std::min(
+                                body_len,
+                                std::max(kInitialOversizedChunk, body_scratch.size() * 2));
+                            body_scratch.resize(next_cap);
+                        }
                         auto r = co_await m_socket->recv(
                                      body_scratch.data() + filled,
-                                     header.m_body_length - filled);
+                                     body_scratch.size() - filled);
                         if (!r.has_value()) {
                             if (m_shutdown_requested.load(std::memory_order_acquire)) {
                                 break;
@@ -2470,8 +2493,21 @@ private:
         m_metrics.emit(event);
     }
 
+    void release_unprocessed_call_cleanups() noexcept {
+        std::vector<PendingNode*> call_nodes;
+        {
+            CleanupSpinGuard lock(m_cleanup_lock);
+            call_nodes.swap(m_pending_call_cleanups);
+            m_pending_hb_cleanups.clear();
+            m_cleanup_wakeup_queued.store(false, std::memory_order_release);
+        }
+        for (PendingNode* node : call_nodes) {
+            release_pending_node(node);
+        }
+    }
+
     void drain_pending_cleanups_on_owner() noexcept {
-        std::vector<uint32_t> call_ids;
+        std::vector<PendingNode*> call_nodes;
         std::vector<uint32_t> hb_ids;
         {
             CleanupSpinGuard lock(m_cleanup_lock);
@@ -2479,14 +2515,18 @@ private:
                 m_cleanup_wakeup_queued.store(false, std::memory_order_release);
                 return;
             }
-            call_ids.swap(m_pending_call_cleanups);
+            call_nodes.swap(m_pending_call_cleanups);
             hb_ids.swap(m_pending_hb_cleanups);
             m_cleanup_wakeup_queued.store(false, std::memory_order_release);
         }
         bool changed = false;
-        for (uint32_t id : call_ids) {
-            if (m_state.erase_pending_silent(id)) {
-                changed = true;
+        for (PendingNode* node : call_nodes) {
+            if (node != nullptr) {
+                const uint32_t id = node->call.request_id.load(std::memory_order_acquire);
+                if (m_state.erase_pending_silent(id, &node->call)) {
+                    changed = true;
+                }
+                release_pending_node(node);
             }
         }
         for (uint32_t id : hb_ids) {
@@ -2497,24 +2537,35 @@ private:
         }
     }
 
-    void cleanup_abandoned_call(uint32_t request_id) noexcept {
-        if (m_writer_closed.load(std::memory_order_acquire)) {
+    void cleanup_abandoned_call(PendingNode* node) noexcept {
+        if (node == nullptr || m_writer_closed.load(std::memory_order_acquire)) {
             return;
         }
         Scheduler* owner = m_io_scheduler.load(std::memory_order_acquire);
         if (owner != nullptr && galay::kernel::detail::current_scheduler() == owner) {
-            if (m_state.erase_pending_silent(request_id)) {
+            const uint32_t request_id = node->call.request_id.load(std::memory_order_acquire);
+            if (m_state.erase_pending_silent(request_id, &node->call)) {
                 m_pending_count.store(m_state.pending_count(), std::memory_order_release);
             }
             return;
         }
+        node->refs.fetch_add(1, std::memory_order_acq_rel);
         bool should_wake = false;
+        bool already_closed = false;
         {
             CleanupSpinGuard lock(m_cleanup_lock);
-            m_pending_call_cleanups.push_back(request_id);
-            if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
-                should_wake = true;
+            if (m_writer_closed.load(std::memory_order_acquire)) {
+                already_closed = true;
+            } else {
+                m_pending_call_cleanups.push_back(node);
+                if (!m_cleanup_wakeup_queued.exchange(true, std::memory_order_acq_rel)) {
+                    should_wake = true;
+                }
             }
+        }
+        if (already_closed) {
+            release_pending_node(node);
+            return;
         }
         if (should_wake && !m_writer_closed.load(std::memory_order_acquire)) {
             OutboundCall wakeup;
@@ -2576,7 +2627,7 @@ private:
                 if (!node->call.waiter.notify(RpcCallResult(std::unexpected(error)))) {
                     RPC_LOG_DEBUG("[channel] [drain] [call-already-notified]",
                                   "request_id={}",
-                                  node->call.request_id);
+                                  node->call.request_id.load(std::memory_order_relaxed));
                 }
             }
             release_pending_node(node);
@@ -2652,8 +2703,8 @@ private:
     mutable std::atomic_flag m_pool_lock = ATOMIC_FLAG_INIT;   ///< PendingNode slab池自旋锁
     std::vector<std::unique_ptr<PendingSlabChunk>> m_pending_slabs;  ///< 持久化的pending节点块
     PendingNode* m_free_pending_head = nullptr;                ///< 空闲pending节点链表头
-    mutable std::atomic_flag m_cleanup_lock = ATOMIC_FLAG_INIT; ///< 跨线程取消ID聚合锁
-    std::vector<uint32_t> m_pending_call_cleanups;             ///< 待摘除的跨线程取消请求ID
+    mutable std::atomic_flag m_cleanup_lock = ATOMIC_FLAG_INIT; ///< 跨线程取消节点聚合锁
+    std::vector<PendingNode*> m_pending_call_cleanups;         ///< 待摘除的跨线程取消请求节点
     std::vector<uint32_t> m_pending_hb_cleanups;               ///< 待摘除的跨线程取消心跳ID
     std::vector<char> m_direct_remainder;                      ///< owner线程直发遇到EAGAIN的尾部余量
     std::vector<uint32_t> m_direct_remainder_ids;              ///< 尾部余量关联的请求ID

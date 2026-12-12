@@ -858,6 +858,17 @@ MysqlBatchResult MysqlClient::batch(std::span<const protocol::MysqlCommandView> 
             return std::unexpected(MysqlError(MysqlErrorType::kInvalidParam,
                                               "Batch command encoded payload is empty"));
         }
+        const uint8_t raw_cmd = cmd.encoded.size() > protocol::MYSQL_PACKET_HEADER_SIZE
+            ? static_cast<uint8_t>(cmd.encoded[protocol::MYSQL_PACKET_HEADER_SIZE])
+            : 0;
+        if (cmd.kind == protocol::MysqlCommandKind::StmtPrepare ||
+            cmd.kind == protocol::MysqlCommandKind::Quit ||
+            raw_cmd == static_cast<uint8_t>(protocol::CommandType::COM_STMT_PREPARE) ||
+            raw_cmd == static_cast<uint8_t>(protocol::CommandType::COM_QUIT)) {
+            return std::unexpected(MysqlError(
+                MysqlErrorType::kInvalidParam,
+                "Batch command kind is unsupported for text result-set batch()"));
+        }
         struct iovec iov{};
         iov.iov_base = const_cast<char*>(cmd.encoded.data());
         iov.iov_len = cmd.encoded.size();
@@ -1306,7 +1317,19 @@ MysqlVoidResult MysqlClient::reset_connection()
 
 MysqlVoidResult MysqlClient::use_database(const std::string& database)
 {
-    return run_simple_statement("USE " + database);
+    if (!m_connected) {
+        return std::unexpected(MysqlError(MysqlErrorType::kConnectionClosed, "Not connected"));
+    }
+    auto cmd = m_encoder.encode_init_db(database, 0);
+    auto send_result = send_all(cmd);
+    if (!send_result) {
+        return std::unexpected(send_result.error());
+    }
+    auto res = receive_result_set(false);
+    if (!res) {
+        return std::unexpected(res.error());
+    }
+    return {};
 }
 
 void MysqlClient::close()

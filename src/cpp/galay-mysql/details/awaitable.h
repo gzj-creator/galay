@@ -200,12 +200,14 @@ public:
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &&
     {
+        m_explicit_timeout = t;
         m_cfg_timeout.disable();
         return galay::kernel::WithTimeout<MysqlConnectAwaitable<Strategy>>{std::move(*this), t};
     }
 
     [[nodiscard]] auto timeout(std::chrono::milliseconds t) &
     {
+        m_explicit_timeout = t;
         m_cfg_timeout.disable();
         return galay::kernel::WithTimeout<MysqlConnectAwaitable<Strategy>>{std::move(*this), t};
     }
@@ -308,15 +310,20 @@ private:
 
     struct SlowDnsBridge
     {
-        std::atomic<bool> cancelled{false};
-        std::atomic<bool> completed{false};
+        static constexpr uint8_t kPending = 0;
+        static constexpr uint8_t kCompleted = 1;
+        static constexpr uint8_t kCancelled = 2;
+
+        std::atomic<uint8_t> state{kPending};
         galay::kernel::detail::DeferredWaker waker{};
+        std::unique_ptr<AsyncMysqlClient<Strategy>> connected_client;
         std::optional<Result> result;
     };
 
     static galay::kernel::Task<void> run_slow_dns_connect(
         std::shared_ptr<SlowDnsBridge> bridge,
-        AsyncMysqlClient<Strategy>* client,
+        IOScheduler* client_scheduler,
+        AsyncMysqlConfig client_async_config,
         MysqlConfig config,
         std::chrono::milliseconds timeout_ms);
 
@@ -325,6 +332,8 @@ private:
     std::optional<InnerAwaitable> m_inner;
     std::optional<SharedState> m_pending_state;
     std::shared_ptr<SlowDnsBridge> m_slow_bridge;
+    AsyncMysqlClient<Strategy>* m_slow_target_client = nullptr;
+    std::optional<std::chrono::milliseconds> m_explicit_timeout;
     galay::kernel::TimeoutTimer* m_bound_raw_timer = nullptr;
     ConfiguredTimeoutBinder m_cfg_timeout{};
     bool m_timed_out = false;
@@ -934,22 +943,39 @@ bool MysqlConnectAwaitable<Strategy>::await_suspend(std::coroutine_handle<Promis
         return false;
     }
 
+    if (m_pending_state->client->has_in_flight_io()) {
+        m_pending_state->result = std::unexpected(
+            MysqlError(MysqlErrorType::kInternal,
+                       IOError(galay::kernel::kNotReady, 0).message()));
+        m_pending_state->phase = Phase::Invalid;
+        return false;
+    }
+
     auto bridge = std::make_shared<SlowDnsBridge>();
     bridge->waker.set_waker(std::move(waker));
     m_slow_bridge = bridge;
 
-    const auto timeout_ms = m_cfg_timeout.enabled()
-        ? m_cfg_timeout.default_timeout
-        : std::chrono::milliseconds(-1);
+    const auto timeout_ms = m_explicit_timeout.has_value()
+        ? *m_explicit_timeout
+        : (m_cfg_timeout.enabled() ? m_cfg_timeout.default_timeout : std::chrono::milliseconds(-1));
     AsyncMysqlClient<Strategy>* client_ptr = m_pending_state->client;
+    m_slow_target_client = client_ptr;
+    auto* io_sched = static_cast<IOScheduler*>(sched);
+    IOScheduler* client_sched =
+        client_ptr->scheduler() != nullptr ? client_ptr->scheduler() : io_sched;
+    AsyncMysqlConfig client_async_cfg = client_ptr->async_config();
     MysqlConfig cfg_copy = std::move(m_pending_state->config);
     m_pending_state.reset();
 
-    auto* io_sched = static_cast<IOScheduler*>(sched);
     if (!galay::kernel::schedule_task(
             io_sched,
-            run_slow_dns_connect(bridge, client_ptr, std::move(cfg_copy), timeout_ms))) {
+            run_slow_dns_connect(bridge,
+                                 client_sched,
+                                 std::move(client_async_cfg),
+                                 std::move(cfg_copy),
+                                 timeout_ms))) {
         m_slow_bridge.reset();
+        m_slow_target_client = nullptr;
         m_pending_state.emplace(*client_ptr, MysqlConfig{});
         m_pending_state->result = std::unexpected(
             MysqlError(MysqlErrorType::kInternal, "Failed to schedule async DNS connect task"));

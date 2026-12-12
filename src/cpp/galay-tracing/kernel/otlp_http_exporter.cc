@@ -435,10 +435,11 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
 [[nodiscard]] std::string build_otlp_json_body(
     std::span<const Span> spans,
     std::string_view json_prefix,
-    std::size_t& capacity_hint) {
+    std::atomic<std::size_t>& capacity_hint) {
     std::string body;
     const std::size_t estimated = estimate_otlp_spans_size(spans, json_prefix.size());
-    body.reserve(std::max(capacity_hint, estimated));
+    const std::size_t current_hint = capacity_hint.load(std::memory_order_relaxed);
+    body.reserve(std::max(current_hint, estimated));
     body.append(json_prefix);
     for (std::size_t i = 0; i < spans.size(); ++i) {
         const auto& span = spans[i];
@@ -483,8 +484,13 @@ void add_attribute_estimate(std::size_t& size, std::span<const SpanAttribute> at
         body.push_back('}');
     }
     body.append("]}]}]}");
-    if (body.size() > capacity_hint) {
-        capacity_hint = body.size();
+    std::size_t observed_hint = capacity_hint.load(std::memory_order_relaxed);
+    while (body.size() > observed_hint &&
+           !capacity_hint.compare_exchange_weak(
+               observed_hint,
+               body.size(),
+               std::memory_order_relaxed,
+               std::memory_order_relaxed)) {
     }
     return body;
 }
@@ -677,16 +683,83 @@ public:
         m_config.io_scheduler_count = std::max<std::size_t>(m_config.io_scheduler_count, 1);
     }
 
-    ~GalayHttpTransportState() noexcept {
-        shutdown();
+    ~GalayHttpTransportState() {
+        force_shutdown();
     }
 
     GalayHttpTransportState(const GalayHttpTransportState&) = delete;
     GalayHttpTransportState& operator=(const GalayHttpTransportState&) = delete;
 
-    void shutdown() noexcept {
-        std::lock_guard lock(m_mutex);
-        m_stopped = true;
+    bool shutdown(std::chrono::milliseconds timeout) {
+        m_stopped.store(true, std::memory_order_release);
+        const auto clamped_timeout =
+            timeout < std::chrono::milliseconds::zero() ? std::chrono::milliseconds::zero() : timeout;
+
+        std::unique_lock<std::timed_mutex> lock(m_mutex, std::defer_lock);
+        if (clamped_timeout == std::chrono::milliseconds::zero()) {
+            if (!lock.try_lock()) {
+                return false;
+            }
+        } else if (!lock.try_lock_for(clamped_timeout)) {
+            return false;
+        }
+
+        teardown_locked();
+        return true;
+    }
+
+    OtlpHttpResponse send(OtlpHttpRequest request) {
+        if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
+            return OtlpHttpResponse{
+                .status_code = 0,
+                .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
+            };
+        }
+        if (m_stopped.load(std::memory_order_acquire)) {
+            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
+        }
+
+        const auto deadline = compute_request_deadline(request.timeout);
+        std::unique_lock<std::timed_mutex> lock(m_mutex, std::defer_lock);
+        if (request.timeout <= std::chrono::milliseconds::zero()) {
+            if (!lock.try_lock()) {
+                return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
+            }
+        } else if (!lock.try_lock_for(request.timeout)) {
+            return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
+        }
+
+        if (m_stopped.load(std::memory_order_acquire)) {
+            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
+        }
+        const auto remaining = remaining_timeout_budget(deadline);
+        if (!remaining.has_value()) {
+            return OtlpHttpResponse{.status_code = 0, .error = timeout_error_message()};
+        }
+        request.timeout = *remaining;
+
+        if (!ensure_runtime()) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to start OTLP HTTP transport runtime"};
+        }
+        auto join = spawn_pinned_io(send_on_runtime(std::move(request)));
+        if (!join) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
+        }
+        auto result = join->join();
+        if (!result) {
+            return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
+        }
+        return std::move(result.value());
+    }
+
+private:
+    void force_shutdown() {
+        m_stopped.store(true, std::memory_order_release);
+        std::lock_guard<std::timed_mutex> lock(m_mutex);
+        teardown_locked();
+    }
+
+    void teardown_locked() {
         const bool has_client = static_cast<bool>(m_client)
 #ifdef GALAY_SSL_FEATURE_ENABLED
             || static_cast<bool>(m_https_client)
@@ -695,9 +768,8 @@ public:
         if (has_client && m_runtime) {
             auto join = spawn_pinned_io(close_persistent_client());
             if (join) {
-                if (auto joined = join->join(); !joined) {
-                    TRACING_LOG_DEBUG("[otlp_http]", "close persistent client join failed during shutdown");
-                }
+                auto joined = join->join();
+                (void)joined; // Close persistent socket on owner IOScheduler before runtime stop
             }
         }
         m_client.reset();
@@ -715,34 +787,6 @@ public:
             m_runtime.reset();
         }
     }
-
-    OtlpHttpResponse send(OtlpHttpRequest request) {
-        if (m_config.reject_on_runtime_thread && galay::kernel::RuntimeHandle::try_current().has_value()) {
-            return OtlpHttpResponse{
-                .status_code = 0,
-                .error = "synchronous OTLP export is not allowed on a galay scheduler thread",
-            };
-        }
-
-        std::lock_guard lock(m_mutex);
-        if (m_stopped) {
-            return OtlpHttpResponse{.status_code = 0, .error = "OTLP HTTP transport is shut down"};
-        }
-        if (!ensure_runtime()) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to start OTLP HTTP transport runtime"};
-        }
-        auto join = spawn_pinned_io(send_on_runtime(std::move(request)));
-        if (!join) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to spawn OTLP HTTP transport task"};
-        }
-        auto result = join->join();
-        if (!result) {
-            return OtlpHttpResponse{.status_code = 0, .error = "failed to join OTLP HTTP transport task"};
-        }
-        return std::move(result.value());
-    }
-
-private:
     template <typename T>
     std::optional<galay::kernel::JoinHandle<T>> spawn_pinned_io(galay::kernel::Task<T> task) {
         auto* scheduler = m_runtime ? m_runtime->get_io_scheduler(0) : nullptr;
@@ -895,12 +939,14 @@ private:
     galay::kernel::Task<void> close_persistent_client() {
         if (m_client) {
             auto client = std::move(m_client);
-            co_await close_http_client_logged(*client, "persistent-http");
+            auto close_res = co_await client->close();
+            (void)close_res;
         }
 #ifdef GALAY_SSL_FEATURE_ENABLED
         if (m_https_client) {
             auto https_client = std::move(m_https_client);
-            co_await close_http_client_logged(*https_client, "persistent-https");
+            auto close_res = co_await https_client->close();
+            (void)close_res;
         }
 #endif
         m_connected_origin.clear();
@@ -1179,7 +1225,7 @@ private:
     }
 
     GalayHttpOtlpTransportConfig m_config;
-    std::mutex m_mutex;
+    std::timed_mutex m_mutex;
     std::unique_ptr<galay::kernel::Runtime> m_runtime;
     std::unique_ptr<galay::http::HttpClient> m_client;
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -1191,7 +1237,7 @@ private:
     std::string m_connected_origin;
     std::string m_cached_endpoint;
     std::optional<ParsedOtlpEndpoint> m_cached_parsed;
-    bool m_stopped{false};
+    std::atomic<bool> m_stopped{false};
 };
 #endif
 
@@ -1218,8 +1264,8 @@ OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config)
     m_transport = [state](OtlpHttpRequest request) {
         return state->send(std::move(request));
     };
-    m_shutdown_hook = [state]() noexcept {
-        state->shutdown();
+    m_shutdown_hook = [state](std::chrono::milliseconds timeout) {
+        return state->shutdown(timeout);
     };
 #else
     m_transport = make_unavailable_transport();
@@ -1237,6 +1283,10 @@ OtlpHttpExporter::OtlpHttpExporter(OtlpHttpExporterConfig config, OtlpHttpTransp
 }
 
 ExportResult OtlpHttpExporter::export_spans(std::span<const Span> spans) {
+    if (!m_runtime_state ||
+        m_runtime_state->shutting_down.load(std::memory_order_acquire)) {
+        return ExportResult::kFailure;
+    }
     if (spans.empty()) {
         return ExportResult::kSuccess;
     }
@@ -1245,29 +1295,14 @@ ExportResult OtlpHttpExporter::export_spans(std::span<const Span> spans) {
                       spans.size(),
                       m_config.endpoint);
 
-    OtlpHttpResponse response;
-#if defined(__cpp_exceptions)
-    try {
-        response = m_transport(OtlpHttpRequest{
-            .method = "POST",
-            .endpoint = m_config.endpoint,
-            .timeout = m_config.timeout,
-            .headers = m_headers,
-            .body = build_otlp_json_body(spans, m_json_prefix, m_body_capacity_hint),
-        });
-    } catch (...) {
-        TRACING_LOG_ERROR("[otlp_http_exporter]", "transport threw span_count={}", spans.size());
-        return ExportResult::kFailure;
-    }
-#else
-    response = m_transport(OtlpHttpRequest{
+    OtlpHttpResponse response = m_transport(OtlpHttpRequest{
         .method = "POST",
         .endpoint = m_config.endpoint,
         .timeout = m_config.timeout,
         .headers = m_headers,
-        .body = build_otlp_json_body(spans, m_json_prefix, m_body_capacity_hint),
+        .body = build_otlp_json_body(
+            spans, m_json_prefix, m_runtime_state->body_capacity_hint),
     });
-#endif
 
     if (response.status_code >= 200 && response.status_code < 300) {
         TRACING_LOG_DEBUG("[otlp_http_exporter]", "export succeeded status={} body_size={}",
@@ -1286,11 +1321,16 @@ bool OtlpHttpExporter::force_flush(std::chrono::milliseconds) {
     return true;
 }
 
-bool OtlpHttpExporter::shutdown(std::chrono::milliseconds) {
-    if (m_shutdown_hook) {
-        m_shutdown_hook();
-        m_shutdown_hook = nullptr;
+bool OtlpHttpExporter::shutdown(std::chrono::milliseconds timeout) {
+    if (!m_runtime_state ||
+        m_runtime_state->shutdown_completed.load(std::memory_order_acquire)) {
+        return true;
     }
+    m_runtime_state->shutting_down.store(true, std::memory_order_release);
+    if (m_shutdown_hook && !m_shutdown_hook(timeout)) {
+        return false;
+    }
+    m_runtime_state->shutdown_completed.store(true, std::memory_order_release);
     return true;
 }
 

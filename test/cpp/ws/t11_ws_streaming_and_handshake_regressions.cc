@@ -109,6 +109,32 @@ void test_large_single_frame_streaming_over_small_ring_buffer()
         check(res.has_value() && *res && out_op == WsOpcode::Text && out_msg == expected_payload,
               "WsMessageReadState must stream 64KiB payload intact");
     }
+
+    // 3. P0-35 regression: A frame header claiming 16 MiB with only 64 bytes buffered must cap initial reserve (<= 128 KiB)
+    {
+        std::string hdr_and_partial;
+        hdr_and_partial.push_back(static_cast<char>(0x82)); // FIN=1, Binary
+        hdr_and_partial.push_back(static_cast<char>(0x80 | 127)); // Masked, 64-bit length
+        const uint64_t claimed_len = 16ULL * 1024ULL * 1024ULL;
+        for (int shift = 56; shift >= 0; shift -= 8) {
+            hdr_and_partial.push_back(static_cast<char>((claimed_len >> shift) & 0xFF));
+        }
+        hdr_and_partial.append("\x01\x02\x03\x04", 4); // masking key
+        hdr_and_partial.append(64, 'A');
+
+        WsRingBuffer ring(8192);
+        WsReaderSetting setting;
+        setting.max_frame_size = 32 * 1024 * 1024;
+        WsFrame out_frame;
+        galay::websocket::detail::WsFrameReadState state(ring, setting, out_frame, true);
+        check(ring.try_write_batch(hdr_and_partial.data(), hdr_and_partial.size()) == hdr_and_partial.size(),
+              "ring write failed");
+        check(!state.parse_from_buffer(), "partial 16MiB frame must remain incomplete");
+        check(state.m_streaming_payload.size() == 64 &&
+                  state.m_streaming_payload.capacity() <= 128 * 1024 &&
+                  out_frame.payload.capacity() <= 128 * 1024,
+              "WsFrameReadState must cap initial reserve instead of pre-allocating 16MiB");
+    }
 }
 
 void test_incremental_utf8_close_codes_and_outbound_control_validation()
@@ -266,7 +292,13 @@ void test_handshake_url_wss_defaults_and_zero_task_timed_send()
         auto session_res = client.get_session(WsWriterSetting::by_client());
         if (!session_res) co_return;
         auto& session = **session_res;
-        auto up = co_await session.upgrade()();
+        // P0-34 regression: destroy temporary WsSessionUpgrader before co_awaiting the returned flow!
+        std::optional<decltype(session.upgrade()())> upgrade_flow;
+        {
+            auto temp_upgrader = session.upgrade();
+            upgrade_flow.emplace(temp_upgrader());
+        }
+        auto up = co_await std::move(*upgrade_flow);
         if (!up || !*up) co_return;
 
         // WS-BUG-3 & WS-PERF-1: >125B Ping and uncontended .timeout(...) send allocate 0 Task frames!
@@ -295,6 +327,214 @@ void test_handshake_url_wss_defaults_and_zero_task_timed_send()
           "WsClient localhost upgrade + 0-Task timed send + oversized Ping rejection failed");
 }
 
+void test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrade()
+{
+    // 1. P1-47: WsFrameReadState & WsFramesReadState preserve large-frame (>8KB) streaming progress across timeout!
+    {
+        std::string large_payload(18000, '\0');
+        for (size_t i = 0; i < large_payload.size(); ++i) {
+            large_payload[i] = static_cast<char>('a' + (i % 26));
+        }
+        const std::string wire = encode_masked(WsOpcode::Text, large_payload, true);
+
+        // (a) WsFrameReadState timeout mid-frame then resume
+        {
+            WsRingBuffer ring(4096);
+            WsReaderSetting setting;
+            auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+
+            // Feed first 2000 bytes (header + partial payload) -> starts streaming_frame, then timeout & destroy state!
+            check(ring.try_write_batch(wire.data(), 2000) == 2000, "initial ring write failed");
+            {
+                WsFrame partial_frame;
+                galay::websocket::detail::WsFrameReadState state1(ring, setting, partial_frame, true, progress);
+                check(!state1.parse_from_buffer(), "2000B of 18KB frame must not complete yet");
+                state1.set_recv_error(IOError(kTimeout, 0));
+            } // state1 destroyed here -> must stash partial streaming frame into progress!
+
+            WsFrame resumed_frame;
+            galay::websocket::detail::WsFrameReadState state2(ring, setting, resumed_frame, true, progress);
+            size_t pos = 2000;
+            bool done = false;
+            while (pos < wire.size()) {
+                const size_t chunk = std::min<size_t>(3000, wire.size() - pos);
+                check(ring.try_write_batch(wire.data() + pos, chunk) == chunk, "chunk write failed");
+                pos += chunk;
+                if (state2.parse_from_buffer()) {
+                    done = true;
+                    break;
+                }
+            }
+            check(done && pos == wire.size(), "resumed WsFrameReadState must finish exact wire bytes");
+            auto res = state2.take_result();
+            check(res.has_value() && *res && resumed_frame.payload == large_payload,
+                  "WsFrameReadState corrupted large frame across timeout cancellation");
+        }
+
+        // (b) WsFramesReadState timeout mid-frame then resume
+        {
+            WsRingBuffer ring(4096);
+            WsReaderSetting setting;
+            auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+
+            check(ring.try_write_batch(wire.data(), 2000) == 2000, "initial ring write failed");
+            {
+                auto state1 = galay::websocket::detail::WsFramesReadState(
+                    ring, setting, true, [](const WsFrameView&) {}, progress);
+                check(!state1.parse_from_buffer(), "2000B of 18KB frame must not complete yet");
+                state1.set_recv_error(IOError(kTimeout, 0));
+            }
+
+            std::string delivered_payload;
+            WsOpcode delivered_op = WsOpcode::Close;
+            auto state2 = galay::websocket::detail::WsFramesReadState(
+                ring,
+                setting,
+                true,
+                [&](const WsFrameView& view) {
+                    delivered_op = view.opcode;
+                    delivered_payload.assign(view.payload.data(), view.payload.size());
+                },
+                progress);
+            size_t pos = 2000;
+            bool done = false;
+            while (pos < wire.size()) {
+                const size_t chunk = std::min<size_t>(3000, wire.size() - pos);
+                check(ring.try_write_batch(wire.data() + pos, chunk) == chunk, "chunk write failed");
+                pos += chunk;
+                if (state2.parse_from_buffer()) {
+                    done = true;
+                    break;
+                }
+            }
+            check(done && pos == wire.size(), "resumed WsFramesReadState must finish exact wire bytes");
+            auto res = state2.take_result();
+            check(res.has_value() && *res == 1 && delivered_op == WsOpcode::Text &&
+                      delivered_payload == large_payload,
+                  "WsFramesReadState corrupted large frame across timeout cancellation");
+        }
+    }
+
+    // 2. P1-48: auto_fragment = false must deliver each fragment without resetting m_first_frame
+    {
+        WsRingBuffer ring(8192);
+        WsReaderSetting setting;
+        setting.auto_fragment = false;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+
+        // Split "hi-" + 4-byte emoji (\xF0\x9F | \x9A\x80) + "-end" across 3 fragments
+        const std::string f1 = encode_masked(WsOpcode::Text, std::string("hi-\xF0\x9F", 5), false);
+        const std::string f2 = encode_masked(WsOpcode::Continuation, std::string("\x9A\x80", 2), false);
+        const std::string f3 = encode_masked(WsOpcode::Continuation, "-end", true);
+        const std::string all = f1 + f2 + f3;
+        check(ring.try_write_batch(all.data(), all.size()) == all.size(), "write fragments failed");
+
+        std::string m1, m2, m3;
+        WsOpcode op1 = WsOpcode::Close, op2 = WsOpcode::Close, op3 = WsOpcode::Close;
+        {
+            galay::websocket::detail::WsMessageReadState s1(
+                ring, setting, m1, op1, true, false, {}, true, progress);
+            check(s1.parse_from_buffer() && s1.take_result().value_or(false), "f1 parse failed");
+        }
+        check(op1 == WsOpcode::Text && m1 == std::string("hi-\xF0\x9F", 5), "f1 mismatch or stolen on destroy");
+
+        {
+            galay::websocket::detail::WsMessageReadState s2(
+                ring, setting, m2, op2, true, false, {}, true, progress);
+            check(s2.parse_from_buffer() && s2.take_result().value_or(false), "f2 continuation parse failed");
+        }
+        check(op2 == WsOpcode::Continuation && m2 == std::string("\x9A\x80", 2), "f2 continuation mismatch");
+
+        {
+            galay::websocket::detail::WsMessageReadState s3(
+                ring, setting, m3, op3, true, false, {}, true, progress);
+            check(s3.parse_from_buffer() && s3.take_result().value_or(false), "f3 final continuation parse failed");
+        }
+        check(op3 == WsOpcode::Continuation && m3 == "-end", "f3 final continuation mismatch");
+    }
+
+    // 3. P1-46: WsSessionTcpUpgradeFlow handles multiple TCP short writes before reading 101 response
+    {
+        AsyncTcpSocket dummy_sock(GHandle::invalid());
+        WsSession session(
+            dummy_sock,
+            *WsUrl::parse("ws://127.0.0.1:8080/chat"),
+            WsWriterSetting::by_client(),
+            8192,
+            WsReaderSetting{});
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionTcpUpgradeFlow<AsyncTcpSocket> flow(&upgrader);
+
+        const size_t total_req_bytes = flow.m_send_buffer.size();
+        check(total_req_bytes > 30, "unexpectedly short upgrade request");
+
+        auto act1 = flow.advance();
+        check(act1.iov_count == 1 && act1.iovecs[0].iov_len == total_req_bytes, "act1 must write full buffer");
+        flow.on_write(size_t{7}); // Short write 1 (7 bytes)
+
+        auto act2 = flow.advance();
+        check(act2.iov_count == 1 && act2.iovecs[0].iov_len == total_req_bytes - 7,
+              "act2 must write remaining bytes after short write");
+        flow.on_write(size_t{13}); // Short write 2 (13 bytes)
+
+        auto act3 = flow.advance();
+        check(act3.iov_count == 1 && act3.iovecs[0].iov_len == total_req_bytes - 20,
+              "act3 must write remaining bytes after second short write");
+        flow.on_write(total_req_bytes - 20); // Remaining bytes written!
+
+        // Now advance() must transition to reading the upgrade response into ring buffer!
+        auto act_read = flow.advance();
+        check(act_read.iov_count >= 1, "flow must transition to readv after completing short writes");
+        const std::string resp =
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: " + WsUpgrade::generate_accept_key(flow.m_ws_key) + "\r\n\r\n";
+        check(act_read.iovecs[0].iov_len >= resp.size(), "ring write window too small");
+        std::memcpy(act_read.iovecs[0].iov_base, resp.data(), resp.size());
+        flow.on_read(resp.size());
+
+        auto act_done = flow.advance();
+        check(act_done.result.has_value() && act_done.result->has_value() && **act_done.result,
+              "WsSessionTcpUpgradeFlow failed to complete after short writes + 101 response");
+    }
+
+    // 4. WsFrameReadState streaming stash must NOT dereference caller WsFrame in ~WsFrameReadState()
+    {
+        RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(64);
+        WsReaderSetting setting;
+        setting.max_frame_size = 1024;
+        auto progress = std::make_shared<galay::websocket::detail::WsFragmentProgress>();
+        const std::string big_text(128, 'Z');
+        const std::string wire = encode_masked(WsOpcode::Text, big_text, true);
+        check(ring.try_write_batch(wire.data(), 40) == 40, "partial write failed");
+
+        std::optional<galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector>> stored_state;
+        {
+            WsFrame transient_frame;
+            stored_state.emplace(ring, setting, transient_frame, true, progress);
+            check(!stored_state->parse_from_buffer(), "partial large frame should stay streaming");
+        } // transient_frame destroyed BEFORE stored_state!
+        stored_state.reset(); // Must stash from internal streaming buffer without touching dead transient_frame!
+
+        WsFrame resumed_frame;
+        size_t pos = 40;
+        bool done = false;
+        while (!done && pos <= wire.size()) {
+            const size_t space = ring.writable();
+            if (space > 0 && pos < wire.size()) {
+                const size_t n = std::min(space, wire.size() - pos);
+                check(ring.try_write_batch(wire.data() + pos, n) == n, "resume write failed");
+                pos += n;
+            }
+            galay::websocket::detail::WsFrameReadState<RingBufferBackendStrategy::Vector> resume_state(
+                ring, setting, resumed_frame, true, progress);
+            done = resume_state.parse_from_buffer();
+        }
+        check(done && resumed_frame.payload == big_text, "resumed streaming frame payload mismatch");
+    }
+}
+
 } // namespace
 
 int main()
@@ -302,6 +542,7 @@ int main()
     test_large_single_frame_streaming_over_small_ring_buffer();
     test_incremental_utf8_close_codes_and_outbound_control_validation();
     test_handshake_url_wss_defaults_and_zero_task_timed_send();
+    test_p1_ws_streaming_timeout_resume_manual_fragments_and_short_write_upgrade();
     std::cout << "T11-WsStreamingAndHandshakeRegressions PASS\n";
     return 0;
 }

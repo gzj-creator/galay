@@ -1,6 +1,7 @@
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mysql/async/client.h>
 #include <galay/cpp/galay-mysql/async/conn_pool.h>
+#include <galay/cpp/galay-mysql/protoc/builder.h>
 #include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
 #include <galay/cpp/galay-mysql/sync/mysql_client.h>
 
@@ -394,6 +395,15 @@ private:
                 break;
             }
             const std::string_view sql(cmd.data() + 1, cmd.size() - 1);
+            if (cmd_type == static_cast<uint8_t>(protocol::CommandType::COM_INIT_DB)) {
+                m_init_db_count.fetch_add(1, std::memory_order_acq_rel);
+                m_last_init_db_matches_special.store(
+                    sql == "db`inject;DROP TABLE t", std::memory_order_release);
+                if (!send_all_fd(fd, make_ok_packet(1, protocol::SERVER_STATUS_AUTOCOMMIT))) {
+                    break;
+                }
+                continue;
+            }
             if (sql == "CALL proc()") {
                 uint8_t next_seq = 1;
                 std::string reply = make_single_text_result(
@@ -458,6 +468,8 @@ private:
 
 public:
     std::atomic<bool> m_fail_next_commit{false};
+    std::atomic<int> m_init_db_count{0};
+    std::atomic<bool> m_last_init_db_matches_special{false};
 
 private:
     int m_listen_fd = -1;
@@ -601,7 +613,136 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched0,
     if (!cl) {
         co_return 22;
     }
+
+    // P0-41: Slow-DNS hostname connect with explicit .timeout(10ms) against silent listener
+    // followed by immediate AsyncMysqlClient destruction while slow-DNS task unwinds -> no UAF!
+    {
+        const int silent_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (silent_fd < 0) {
+            co_return 23;
+        }
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        if (::bind(silent_fd, reinterpret_cast<sockaddr*>(&saddr), sizeof(saddr)) != 0 ||
+            ::listen(silent_fd, 4) != 0 ||
+            ::getsockname(silent_fd, reinterpret_cast<sockaddr*>(&saddr), &slen) != 0) {
+            ::close(silent_fd);
+            co_return 24;
+        }
+        const uint16_t silent_port = ntohs(saddr.sin_port);
+        {
+            auto ephemeral_client = std::make_unique<AsyncMysqlClient<>>(sched0, AsyncMysqlConfig::no_timeout());
+            auto timed_conn = co_await ephemeral_client
+                                  ->connect(MysqlConfig::create("localhost", silent_port, "root", "", "test"))
+                                  .timeout(15ms);
+            if (timed_conn.has_value()) {
+                ::close(silent_fd);
+                co_return 25;
+            }
+        } // ephemeral_client destroyed immediately while detached slow-DNS coroutine cleans up!
+        ::close(silent_fd);
+    }
+
+    // P0-43: Broken/closed MysqlConnectionPool slot replacement & re-acquire on owner scheduler
+    {
+        MysqlConnectionPoolConfig pcfg;
+        pcfg.mysql_config = MysqlConfig::create("localhost", server->port(), "root", "", "test");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        MysqlConnectionPool mpool(sched0, pcfg);
+        auto l1 = co_await mpool.acquire_lease().timeout(2s);
+        if (!l1 || !l1->has_value()) {
+            co_return 26;
+        }
+        auto cl1 = co_await (*l1)->get()->close();
+        (void)cl1;
+        l1->value().release();
+        auto l2 = co_await mpool.acquire_lease().timeout(2s);
+        if (!l2 || !l2->has_value()) {
+            co_return 27;
+        }
+        auto q2 = co_await (*l2)->get()->query("SELECT 42").timeout(2s);
+        if (!q2 || !q2->has_value() || q2->value().row_count() != 1) {
+            co_return 28;
+        }
+
+        // P1-66: AsyncMysqlClient::use_database sends COM_INIT_DB with raw schema name (no SQL injection)
+        auto udb = co_await (*l2)->get()->use_database("db`inject;DROP TABLE t").timeout(2s);
+        if (!udb || !udb->has_value() ||
+            !server->m_last_init_db_matches_special.load(std::memory_order_acquire)) {
+            co_return 29;
+        }
+
+        // P1-67: AsyncMysqlClient::batch rejects StmtPrepare and Quit with kInvalidParam without corrupting session
+        protocol::MysqlEncoder enc;
+        const std::string prep_pkt = enc.encode_stmt_prepare("SELECT ?", 0);
+        std::array<protocol::MysqlCommandView, 1> bad_prep{{
+            protocol::MysqlCommandView{
+                .encoded = prep_pkt,
+                .kind = protocol::MysqlCommandKind::StmtPrepare,
+            },
+        }};
+        auto prep_batch = co_await (*l2)->get()->batch(bad_prep).timeout(2s);
+        if (prep_batch.has_value() ||
+            prep_batch.error().type() != MysqlErrorType::kInvalidParam) {
+            co_return 30;
+        }
+
+        const std::string quit_pkt = enc.encode_quit(0);
+        std::array<protocol::MysqlCommandView, 1> bad_quit{{
+            protocol::MysqlCommandView{
+                .encoded = quit_pkt,
+                .kind = protocol::MysqlCommandKind::Quit,
+            },
+        }};
+        auto quit_batch = co_await (*l2)->get()->batch(bad_quit).timeout(2s);
+        if (quit_batch.has_value() ||
+            quit_batch.error().type() != MysqlErrorType::kInvalidParam) {
+            co_return 31;
+        }
+
+        auto q3 = co_await (*l2)->get()->query("SELECT 42").timeout(2s);
+        if (!q3 || !q3->has_value() || q3->value().row_count() != 1) {
+            co_return 32;
+        }
+    }
+
     co_return 0;
+}
+
+void test_p1_sync_init_db_and_batch_rejections(MockMysqlRegressionServer& server)
+{
+    MysqlClient client;
+    auto connected = client.connect("127.0.0.1", server.port(), "root", "", "test");
+    require_true(connected.has_value(), "sync connect failed in P1 test");
+
+    server.m_last_init_db_matches_special.store(false, std::memory_order_release);
+    const int before = server.m_init_db_count.load(std::memory_order_acquire);
+    auto init_res = client.use_database("db`inject;DROP TABLE t");
+    require_true(init_res.has_value() &&
+                     server.m_init_db_count.load(std::memory_order_acquire) == before + 1 &&
+                     server.m_last_init_db_matches_special.load(std::memory_order_acquire),
+                 "P1-66 sync use_database must send COM_INIT_DB directly");
+
+    protocol::MysqlEncoder enc;
+    const std::string prep_pkt = enc.encode_stmt_prepare("SELECT ?", 0);
+    std::array<protocol::MysqlCommandView, 1> bad_prep{{
+        protocol::MysqlCommandView{
+            .encoded = prep_pkt,
+            .kind = protocol::MysqlCommandKind::StmtPrepare,
+        },
+    }};
+    auto bad_res = client.batch(bad_prep);
+    require_true(!bad_res.has_value() && bad_res.error().type() == MysqlErrorType::kInvalidParam,
+                 "P1-67 sync batch must reject StmtPrepare with kInvalidParam");
+
+    auto after_q = client.query("SELECT 42");
+    require_true(after_q.has_value() && after_q->row_count() == 1,
+                 "P1-67 sync session must remain usable after rejected batch");
+    client.close();
 }
 
 } // namespace
@@ -612,6 +753,7 @@ int main()
 
     MockMysqlRegressionServer server;
     test_sync_client_regressions(server.port());
+    test_p1_sync_init_db_and_batch_rejections(server);
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
     require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");

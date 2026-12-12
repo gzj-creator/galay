@@ -218,16 +218,16 @@ public:
     /**
      * @brief 设置最小 TLS 版本
      * @param version TLS 版本（如 TLS1_2_VERSION）
-     * @return 无返回值
+     * @return 成功返回 void，失败返回 SslError
      */
-    void set_min_protocol_version(int version);
+    std::expected<void, SslError> set_min_protocol_version(int version);
 
     /**
      * @brief 设置最大 TLS 版本
      * @param version TLS 版本（如 TLS1_3_VERSION）
-     * @return 无返回值
+     * @return 成功返回 void，失败返回 SslError
      */
-    void set_max_protocol_version(int version);
+    std::expected<void, SslError> set_max_protocol_version(int version);
 
     /**
      * @brief 启用会话缓存
@@ -296,12 +296,9 @@ private:
                                   const unsigned char* in,
                                   unsigned int inlen,
                                   void* arg);
-    void refresh_callback_context() noexcept;
 
-    SSL_CTX* m_ctx;                                             ///< OpenSSL SSL_CTX
-    SslError m_error;                                           ///< 创建时的错误
-    std::function<bool(bool, X509_STORE_CTX*)> m_verify_callback;///< 验证回调
-    std::vector<std::string> m_alpnSelectProtocols;             ///< 服务端 ALPN 选择优先级
+    SSL_CTX* m_ctx;    ///< OpenSSL SSL_CTX（回调状态挂载于其 ex_data，随 SSL_CTX 引用计数释放）
+    SslError m_error;  ///< 创建时的错误
 };
 
 } // namespace galay::ssl

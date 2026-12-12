@@ -137,7 +137,9 @@ bool linux_uring_send_submissions_use_no_signal()
                "io_uring send helper must submit the merged no-SIGPIPE flags") &&
          ok;
     ok = check(contains(compact,
-                        "io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, kSendNoSignalFlag)"),
+                        "io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, kSendNoSignalFlag)") ||
+                   contains(compact,
+                            "::sendmsg(fd, &msg, kSendNoSignalFlag | MSG_DONTWAIT)"),
                "io_uring writev awaitable must pass MSG_NOSIGNAL") &&
          ok;
     return ok;

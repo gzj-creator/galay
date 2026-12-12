@@ -189,6 +189,7 @@ public:
     BlockingExecutor(size_t min_workers, size_t max_workers, std::chrono::milliseconds keep_alive);
     ~BlockingExecutor();
 
+    std::expected<void, BlockingExecutorError> start() noexcept;
     void stop() noexcept;
 
     BlockingExecutor(const BlockingExecutor&) = delete;
@@ -245,6 +246,9 @@ private:
     static bool unpark_worker(SharedState& state, bool prefer_claimed) noexcept;
     static bool try_retire_idle_worker(SharedState& state) noexcept;
 
+    size_t m_min_workers = 1;
+    size_t m_max_workers = 1;
+    std::chrono::milliseconds m_keep_alive{5000};
     std::shared_ptr<SharedState> m_state;
 };
 

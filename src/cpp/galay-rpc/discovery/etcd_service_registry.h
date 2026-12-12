@@ -24,6 +24,7 @@
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <concepts>
 #include <cctype>
 #include <condition_variable>
 #include <expected>
@@ -103,22 +104,43 @@ public:
         co_return discover(service);
     }
 
-    /// @note cache 必须活到 registry 停止通知；注册、通知和缓存读取在同一 owner 执行。
-    /// @param service 服务名称
-    /// @param cache 缓存对象
-    /// @param callback 回调函数
-    /// @return 成功时返回空值，失败时返回 RpcError 错误
-    std::expected<void, RpcError> watch(const std::string& service,
-                                        RpcEndpointCache& cache,
-                                        std::function<void()> callback = {}) {
-        m_watchers[service].push_back(Watcher{&cache, std::move(callback)});
-        return {};
+    /**
+     * @brief 订阅指定服务的 endpoint 变更事件，返回可用于 unwatch 的订阅 ID。
+     */
+    std::expected<uint64_t, RpcError> watch(
+        const std::string& service,
+        std::function<void(const RpcEndpointEvent&)> event_callback) {
+        const uint64_t id = ++m_next_watcher_id;
+        auto existing = m_services.find(service);
+        if (existing != m_services.end() && event_callback) {
+            for (const auto& ep : existing->second) {
+                event_callback(RpcEndpointEvent::update(ep));
+            }
+        }
+        m_watchers[service].push_back(Watcher{id, std::move(event_callback)});
+        return id;
+    }
+
+    void unwatch(const std::string& service, uint64_t watch_id) noexcept {
+        if (watch_id == 0) {
+            return;
+        }
+        auto it = m_watchers.find(service);
+        if (it == m_watchers.end()) {
+            return;
+        }
+        std::erase_if(it->second, [watch_id](const Watcher& w) {
+            return w.id == watch_id;
+        });
+        if (it->second.empty()) {
+            m_watchers.erase(it);
+        }
     }
 
 private:
     struct Watcher {
-        RpcEndpointCache* cache = nullptr;
-        std::function<void()> callback;
+        uint64_t id = 0;
+        std::function<void(const RpcEndpointEvent&)> event_callback;
     };
 
     void notify(const std::string& service, const RpcEndpointEvent& event) {
@@ -126,17 +148,20 @@ private:
         if (it == m_watchers.end()) {
             return;
         }
+        std::vector<std::function<void(const RpcEndpointEvent&)>> callbacks;
+        callbacks.reserve(it->second.size());
         for (auto& watcher : it->second) {
-            if (watcher.cache != nullptr) {
-                watcher.cache->apply(event);
+            if (watcher.event_callback) {
+                callbacks.push_back(watcher.event_callback);
             }
-            if (watcher.callback) {
-                watcher.callback();
-            }
+        }
+        for (auto& cb : callbacks) {
+            cb(event);
         }
     }
 
     std::string m_prefix;
+    uint64_t m_next_watcher_id = 0;
     std::unordered_map<std::string, std::vector<RpcEndpointInfo>> m_services;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
 };
@@ -302,15 +327,14 @@ public:
     }
 
     /**
-     * @brief 注册 endpoint 变更回调，并在启用 etcd 时启动后台跨进程增量同步。
+     * @brief 订阅 endpoint 变更事件，并在启用 etcd 时启动后台跨进程增量同步。
      * @param service 服务名称
-     * @param cache 缓存对象（必须活到 registry 析构停止通知）
-     * @param callback 回调函数
-     * @return 成功时返回空值，失败时返回 RpcError 错误
+     * @param event_callback 增量变更回调
+     * @return 成功时返回非零订阅 ID（配合 unwatch 取消），失败时返回 RpcError。
      */
-    std::expected<void, RpcError> watch(const std::string& service,
-                                        RpcEndpointCache& cache,
-                                        std::function<void()> callback = {}) {
+    std::expected<uint64_t, RpcError> watch(
+        const std::string& service,
+        std::function<void(const RpcEndpointEvent&)> event_callback) {
         auto prefix = service_prefix(service);
         if (!prefix.has_value()) {
             return std::unexpected(prefix.error());
@@ -328,20 +352,70 @@ public:
             ensure_background_worker_locked();
         }
 #endif
+        uint64_t id = 0;
+        auto initial_callback = event_callback;
         {
             std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
-            for (const auto& event : initial_events) {
-                cache.apply(event);
-            }
-            m_watchers[service].push_back(Watcher{&cache, std::move(callback)});
+            id = ++m_next_watcher_id;
+            m_watchers[service].push_back(Watcher{id, std::move(event_callback)});
         }
-        return {};
+        if (initial_callback) {
+            for (const auto& event : initial_events) {
+                initial_callback(event);
+            }
+        }
+        return id;
+    }
+
+    /**
+     * @brief 非阻塞协程 watch 注册（通过 Runtime blocking 线程池执行，绝不阻塞 IOScheduler）。
+     */
+    galay::kernel::Task<std::expected<uint64_t, RpcError>> watch_async(
+        std::string service,
+        std::function<void(const RpcEndpointEvent&)> event_callback) {
+        if (auto handle = galay::kernel::RuntimeHandle::try_current();
+            handle.has_value() && handle->is_valid()) {
+            auto spawned = handle->spawn_blocking(
+                [this, svc = std::move(service), cb = std::move(event_callback)]() mutable {
+                    return this->watch(svc, std::move(cb));
+                });
+            if (!spawned.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError,
+                             std::string(spawned.error().message())));
+            }
+            auto joined = co_await std::move(*spawned);
+            if (!joined.has_value()) {
+                co_return std::unexpected(
+                    RpcError(RpcErrorCode::kInternalError,
+                             std::string(joined.error().message())));
+            }
+            co_return std::move(*joined);
+        }
+        co_return watch(service, std::move(event_callback));
+    }
+
+    void unwatch(const std::string& service, uint64_t watch_id) noexcept {
+        if (watch_id == 0) {
+            return;
+        }
+        std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+        auto it = m_watchers.find(service);
+        if (it == m_watchers.end()) {
+            return;
+        }
+        std::erase_if(it->second, [watch_id](const Watcher& w) {
+            return w.id == watch_id;
+        });
+        if (it->second.empty()) {
+            m_watchers.erase(it);
+        }
     }
 
 private:
     struct Watcher {
-        RpcEndpointCache* cache = nullptr;
-        std::function<void()> callback;
+        uint64_t id = 0;
+        std::function<void(const RpcEndpointEvent&)> event_callback;
     };
 
 #ifdef GALAY_RPC_HAS_ETCD
@@ -927,30 +1001,28 @@ private:
     }
 
     void notify(const std::string& service, const RpcEndpointEvent& event) {
-        std::vector<std::function<void()>> callbacks;
+        std::vector<std::function<void(const RpcEndpointEvent&)>> event_callbacks;
         {
             std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
             auto it = m_watchers.find(service);
             if (it == m_watchers.end()) {
                 return;
             }
-            callbacks.reserve(it->second.size());
+            event_callbacks.reserve(it->second.size());
             for (auto& watcher : it->second) {
-                if (watcher.cache != nullptr) {
-                    watcher.cache->apply(event);
-                }
-                if (watcher.callback) {
-                    callbacks.push_back(watcher.callback);
+                if (watcher.event_callback) {
+                    event_callbacks.push_back(watcher.event_callback);
                 }
             }
         }
-        for (auto& cb : callbacks) {
-            cb();
+        for (auto& ecb : event_callbacks) {
+            ecb(event);
         }
     }
 
     RpcEtcdRegistryConfig m_config;
     mutable std::mutex m_watcher_mutex;
+    uint64_t m_next_watcher_id = 0;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
 #ifdef GALAY_RPC_HAS_ETCD
     mutable std::mutex m_etcd_mutex;
@@ -967,26 +1039,72 @@ private:
 };
 
 /**
+ * @brief 支持发现与订阅/退订生命周期的 RPC 服务注册中心约束。
+ */
+template <typename Registry>
+concept RpcWatchableRegistry = requires(
+    Registry& registry,
+    const Registry& const_registry,
+    const std::string& service,
+    uint64_t watch_id,
+    std::function<void(const RpcEndpointEvent&)> callback) {
+    { const_registry.discover(service) } -> std::same_as<std::expected<std::vector<RpcEndpointInfo>, RpcError>>;
+    { const_registry.discover_async(service) };
+    { registry.watch(service, std::move(callback)) } -> std::same_as<std::expected<uint64_t, RpcError>>;
+    { registry.unwatch(service, watch_id) } noexcept;
+};
+
+/**
  * @brief 适配 RpcManagedClientImpl 的非阻塞 etcd 服务发现器
  *
  * @details 首次查询在协程路径通过 blocking 线程池拉取并注册后台 watch，后续热路径直接读取内存快照。
  */
-template <typename Registry = EtcdServiceRegistry>
+template <RpcWatchableRegistry Registry = EtcdServiceRegistry>
 class RpcRegistryDiscovery {
 public:
     explicit RpcRegistryDiscovery(Registry& registry)
         : m_registry(&registry)
+        , m_state(std::make_shared<DiscoveryState>())
     {
     }
 
+    ~RpcRegistryDiscovery() {
+        unsubscribe_all();
+    }
+
+    RpcRegistryDiscovery(const RpcRegistryDiscovery&) = delete;
+    RpcRegistryDiscovery& operator=(const RpcRegistryDiscovery&) = delete;
+
+    RpcRegistryDiscovery(RpcRegistryDiscovery&& other) noexcept
+        : m_registry(std::exchange(other.m_registry, nullptr))
+        , m_state(std::move(other.m_state))
+    {
+    }
+
+    RpcRegistryDiscovery& operator=(RpcRegistryDiscovery&& other) noexcept {
+        if (this != &other) {
+            unsubscribe_all();
+            m_registry = std::exchange(other.m_registry, nullptr);
+            m_state = std::move(other.m_state);
+        }
+        return *this;
+    }
+
     std::expected<std::vector<RpcEndpointInfo>, RpcError> resolve_infos(const std::string& service) {
+        if (!m_state || m_registry == nullptr) {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                            "RPC discovery is closed"));
+        }
         {
-            SpinGuard lock(m_cache_lock);
-            if (m_watched.find(service) != m_watched.end()) {
-                auto selectable = m_cache.selectable(service);
-                if (!selectable.empty()) {
-                    return selectable;
+            SpinGuard lock(m_state->cache_lock);
+            const auto watched_it = m_state->watched.find(service);
+            if (watched_it != m_state->watched.end() && watched_it->second != 0) {
+                auto selectable = m_state->cache.selectable(service);
+                if (selectable.empty()) {
+                    return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                                    "RPC service has no selectable endpoints"));
                 }
+                return selectable;
             }
         }
         auto discovered = m_registry->discover(service);
@@ -995,9 +1113,20 @@ public:
         }
         install_watch_and_seed(service, *discovered);
         std::vector<RpcEndpointInfo> selectable;
-        for (const auto& item : *discovered) {
-            if (item.selectable()) {
-                selectable.push_back(item);
+        bool has_active_watch = false;
+        {
+            SpinGuard lock(m_state->cache_lock);
+            const auto watched_it = m_state->watched.find(service);
+            if (watched_it != m_state->watched.end() && watched_it->second != 0) {
+                has_active_watch = true;
+                selectable = m_state->cache.selectable(service);
+            }
+        }
+        if (!has_active_watch) {
+            for (const auto& item : *discovered) {
+                if (item.selectable()) {
+                    selectable.push_back(item);
+                }
             }
         }
         if (selectable.empty()) {
@@ -1009,24 +1138,59 @@ public:
 
     galay::kernel::Task<std::expected<std::vector<RpcEndpointInfo>, RpcError>> resolve_infos_async(
         std::string service) {
+        if (!m_state || m_registry == nullptr) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                               "RPC discovery is closed"));
+        }
         {
-            SpinGuard lock(m_cache_lock);
-            if (m_watched.find(service) != m_watched.end()) {
-                auto selectable = m_cache.selectable(service);
-                if (!selectable.empty()) {
-                    co_return selectable;
+            SpinGuard lock(m_state->cache_lock);
+            const auto watched_it = m_state->watched.find(service);
+            if (watched_it != m_state->watched.end() && watched_it->second != 0) {
+                auto selectable = m_state->cache.selectable(service);
+                if (selectable.empty()) {
+                    co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                                       "RPC service has no selectable endpoints"));
                 }
+                co_return selectable;
             }
         }
-        auto discovered = co_await m_registry->discover_async(service);
+        auto state_keepalive = m_state;
+        auto discovered_task = co_await m_registry->discover_async(service);
+        if (!discovered_task.has_value()) {
+            co_return std::unexpected(RpcError(
+                RpcErrorCode::kInternalError,
+                std::string(discovered_task.error().message())));
+        }
+        auto& discovered = *discovered_task;
         if (!discovered.has_value()) {
             co_return std::unexpected(discovered.error());
         }
-        install_watch_and_seed(service, *discovered);
+        if (!state_keepalive->alive.load(std::memory_order_acquire)) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                               "RPC discovery is closed"));
+        }
+        auto watch_install = co_await install_watch_and_seed_async(service, *discovered);
+        // Watch failure is non-fatal when initial discovery succeeded; placeholder is cleaned up internally.
+        (void)watch_install;
+        if (!state_keepalive->alive.load(std::memory_order_acquire)) {
+            co_return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                               "RPC discovery is closed"));
+        }
         std::vector<RpcEndpointInfo> selectable;
-        for (const auto& item : *discovered) {
-            if (item.selectable()) {
-                selectable.push_back(item);
+        bool has_active_watch = false;
+        {
+            SpinGuard lock(state_keepalive->cache_lock);
+            const auto watched_it = state_keepalive->watched.find(service);
+            if (watched_it != state_keepalive->watched.end() && watched_it->second != 0) {
+                has_active_watch = true;
+                selectable = state_keepalive->cache.selectable(service);
+            }
+        }
+        if (!has_active_watch) {
+            for (const auto& item : *discovered) {
+                if (item.selectable()) {
+                    selectable.push_back(item);
+                }
             }
         }
         if (selectable.empty()) {
@@ -1057,51 +1221,178 @@ private:
         SpinGuard& operator=(const SpinGuard&) = delete;
     };
 
-    void install_watch_and_seed(const std::string& service,
-                                const std::vector<RpcEndpointInfo>& endpoints) {
-        bool need_watch = false;
-        {
-            SpinGuard lock(m_cache_lock);
-            for (const auto& ep : endpoints) {
-                m_cache.apply(RpcEndpointEvent::update(ep));
-            }
-            if (m_watched.find(service) == m_watched.end()) {
-                m_watched.emplace(service, true);
-                need_watch = true;
-            }
+    struct DiscoveryState {
+        mutable std::atomic_flag cache_lock = ATOMIC_FLAG_INIT;
+        std::atomic<bool> alive{true};
+        RpcEndpointCache cache;
+        std::unordered_map<std::string, uint64_t> watched;
+    };
+
+    void unsubscribe_all() noexcept {
+        if (!m_state) {
+            return;
         }
-        if (need_watch) {
-            // Watch 回调仅同步内部暂存缓存，随后在自旋锁下拷贝快照至读取侧缓存。
-            [[maybe_unused]] auto watched = m_registry->watch(
-                service,
-                m_watch_sink,
-                [this, service]() {
-                    auto latest = m_watch_sink.snapshot(service);
-                    SpinGuard lock(m_cache_lock);
-                    auto prev = m_cache.snapshot(service);
-                    for (const auto& old_ep : prev) {
-                        const bool still_present = std::any_of(
-                            latest.begin(),
-                            latest.end(),
-                            [&](const RpcEndpointInfo& cur) {
-                                return cur.instance_id == old_ep.instance_id;
-                            });
-                        if (!still_present) {
-                            m_cache.apply(RpcEndpointEvent::remove(service, old_ep.instance_id));
-                        }
-                    }
-                    for (const auto& ep : latest) {
-                        m_cache.apply(RpcEndpointEvent::update(ep));
-                    }
-                });
+        m_state->alive.store(false, std::memory_order_release);
+        std::unordered_map<std::string, uint64_t> to_unwatch;
+        {
+            SpinGuard lock(m_state->cache_lock);
+            to_unwatch.swap(m_state->watched);
+        }
+        if (m_registry != nullptr) {
+            for (const auto& [svc, id] : to_unwatch) {
+                if (id != 0) {
+                    m_registry->unwatch(svc, id);
+                }
+            }
         }
     }
 
+    void install_watch_and_seed(const std::string& service,
+                                const std::vector<RpcEndpointInfo>& endpoints) {
+        if (!m_state || !m_state->alive.load(std::memory_order_acquire)) {
+            return;
+        }
+        bool need_watch = false;
+        {
+            SpinGuard lock(m_state->cache_lock);
+            if (m_state->watched.find(service) == m_state->watched.end()) {
+                for (const auto& ep : endpoints) {
+                    m_state->cache.apply(RpcEndpointEvent::update(ep));
+                }
+                m_state->watched.emplace(service, 0);
+                need_watch = true;
+            }
+        }
+        if (need_watch && m_registry != nullptr) {
+            std::weak_ptr<DiscoveryState> weak_state = m_state;
+            auto watched = m_registry->watch(
+                service,
+                [weak_state](const RpcEndpointEvent& event) {
+                    auto state = weak_state.lock();
+                    if (!state || !state->alive.load(std::memory_order_acquire)) {
+                        return;
+                    }
+                    SpinGuard lock(state->cache_lock);
+                    state->cache.apply(event);
+                });
+            if (watched.has_value()) {
+                bool should_cleanup = false;
+                {
+                    SpinGuard lock(m_state->cache_lock);
+                    if (!m_state->alive.load(std::memory_order_acquire)) {
+                        should_cleanup = true;
+                    } else {
+                        m_state->watched[service] = *watched;
+                    }
+                }
+                if (should_cleanup) {
+                    m_registry->unwatch(service, *watched);
+                }
+            } else {
+                SpinGuard lock(m_state->cache_lock);
+                auto it = m_state->watched.find(service);
+                if (it != m_state->watched.end() && it->second == 0) {
+                    m_state->watched.erase(it);
+                }
+            }
+        }
+    }
+
+    galay::kernel::Task<void> install_watch_and_seed_async(
+        const std::string& service,
+        const std::vector<RpcEndpointInfo>& endpoints) {
+        if (!m_state || !m_state->alive.load(std::memory_order_acquire)) {
+            co_return;
+        }
+        bool need_watch = false;
+        {
+            SpinGuard lock(m_state->cache_lock);
+            if (m_state->watched.find(service) == m_state->watched.end()) {
+                for (const auto& ep : endpoints) {
+                    m_state->cache.apply(RpcEndpointEvent::update(ep));
+                }
+                m_state->watched.emplace(service, 0);
+                need_watch = true;
+            }
+        }
+        if (need_watch && m_registry != nullptr) {
+            auto state_keepalive = m_state;
+            Registry* reg = m_registry;
+            std::weak_ptr<DiscoveryState> weak_state = m_state;
+            auto watch_cb = [weak_state](const RpcEndpointEvent& event) {
+                auto state = weak_state.lock();
+                if (!state || !state->alive.load(std::memory_order_acquire)) {
+                    return;
+                }
+                SpinGuard lock(state->cache_lock);
+                state->cache.apply(event);
+            };
+
+            std::expected<uint64_t, RpcError> watched =
+                std::unexpected(RpcError(RpcErrorCode::kInternalError, "Watch not executed"));
+            if constexpr (requires(Registry& r,
+                                   std::string s,
+                                   std::function<void(const RpcEndpointEvent&)> cb) {
+                              { r.watch_async(std::move(s), std::move(cb)) };
+                          }) {
+                auto watched_task = co_await reg->watch_async(service, std::move(watch_cb));
+                if (!watched_task.has_value()) {
+                    watched = std::unexpected(
+                        RpcError(RpcErrorCode::kInternalError,
+                                 std::string(watched_task.error().message())));
+                } else {
+                    watched = std::move(*watched_task);
+                }
+            } else if (auto handle = galay::kernel::RuntimeHandle::try_current();
+                       handle.has_value() && handle->is_valid()) {
+                auto spawned = handle->spawn_blocking(
+                    [reg, svc = service, cb = std::move(watch_cb)]() mutable {
+                        return reg->watch(svc, std::move(cb));
+                    });
+                if (!spawned.has_value()) {
+                    watched = std::unexpected(
+                        RpcError(RpcErrorCode::kInternalError,
+                                 std::string(spawned.error().message())));
+                } else {
+                    auto joined = co_await std::move(*spawned);
+                    if (!joined.has_value()) {
+                        watched = std::unexpected(
+                            RpcError(RpcErrorCode::kInternalError,
+                                     std::string(joined.error().message())));
+                    } else {
+                        watched = std::move(*joined);
+                    }
+                }
+            } else {
+                watched = reg->watch(service, std::move(watch_cb));
+            }
+
+            if (watched.has_value()) {
+                bool should_cleanup = false;
+                {
+                    SpinGuard lock(state_keepalive->cache_lock);
+                    if (!state_keepalive->alive.load(std::memory_order_acquire)) {
+                        should_cleanup = true;
+                    } else {
+                        state_keepalive->watched[service] = *watched;
+                    }
+                }
+                if (should_cleanup) {
+                    reg->unwatch(service, *watched);
+                }
+            } else {
+                SpinGuard lock(state_keepalive->cache_lock);
+                auto it = state_keepalive->watched.find(service);
+                if (it != state_keepalive->watched.end() && it->second == 0) {
+                    state_keepalive->watched.erase(it);
+                }
+            }
+        }
+        co_return;
+    }
+
     Registry* m_registry = nullptr;
-    mutable std::atomic_flag m_cache_lock = ATOMIC_FLAG_INIT;
-    RpcEndpointCache m_cache;
-    RpcEndpointCache m_watch_sink;
-    std::unordered_map<std::string, bool> m_watched;
+    std::shared_ptr<DiscoveryState> m_state;
 };
 
 } // namespace galay::rpc

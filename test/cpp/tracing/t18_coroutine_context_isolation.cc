@@ -183,6 +183,26 @@ Task<void> verify_nested_span_guard_in_coroutine() {
     co_return;
 }
 
+// Regression for P0-48: SpanGuard created in a coroutine and moved out to outlive the coroutine
+// (or destroyed inside another coroutine) must not UAF owner_task or corrupt the other coroutine's context.
+Task<galay::tracing::SpanGuard> return_escaped_span_guard() {
+    auto guard = galay::tracing::start_span("escaped-span");
+    require_true(galay::tracing::current_context().has_value());
+    co_return std::move(guard);
+}
+
+Task<void> destroy_foreign_guard_in_other_coro(galay::tracing::SpanGuard foreign_guard) {
+    auto own_guard = galay::tracing::start_span("own-span");
+    const auto own_ctx = galay::tracing::current_context();
+    require_true(own_ctx.has_value());
+    {
+        auto to_drop = std::move(foreign_guard);
+    }
+    // Destroying a guard from another coroutine must NOT overwrite own_coro's context.
+    require_true(galay::tracing::current_context() == own_ctx);
+    co_return;
+}
+
 } // namespace
 
 int main() {
@@ -210,6 +230,19 @@ int main() {
 
     auto rn = runtime.block_on_io(verify_nested_span_guard_in_coroutine());
     require_true(rn.has_value());
+
+    // Escaped SpanGuard destroyed on main thread after owner coroutine finishes
+    {
+        auto escaped = runtime.block_on_io(return_escaped_span_guard());
+        require_true(escaped.has_value());
+    }
+    // Escaped SpanGuard destroyed inside a different coroutine
+    {
+        auto escaped = runtime.block_on_io(return_escaped_span_guard());
+        require_true(escaped.has_value());
+        auto r_other = runtime.block_on_io(destroy_foreign_guard_in_other_coro(std::move(*escaped)));
+        require_true(r_other.has_value());
+    }
 
     // 主线程未受协程上下文影响
     assert(!galay::tracing::current_context().has_value());

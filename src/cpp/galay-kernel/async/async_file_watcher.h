@@ -167,7 +167,7 @@ private:
     char m_buffer[BUFFER_SIZE];                    ///< 事件缓冲区
 
 #ifdef USE_KQUEUE
-    galay::kernel::FileWatchEvent m_current_events; ///< macOS: 当前监控的事件类型
+    std::unordered_map<int, galay::kernel::FileWatchEvent> m_watch_events; ///< macOS: 每个监控 fd 的独立事件掩码
 #endif
 };
 

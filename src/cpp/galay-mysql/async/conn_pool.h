@@ -47,97 +47,96 @@ namespace detail
 {
 
 struct MysqlPoolAwaitableTraits;
-class MysqlPoolSharedState;
 
-struct MysqlPoolWaiter
+struct MysqlSlotPoolPolicy
 {
-    MysqlPoolWaiter(std::shared_ptr<MysqlPoolSharedState> state,
-                    galay::kernel::Waker waiter_waker,
-                    galay::kernel::IOScheduler* fallback_sched = nullptr) noexcept
-        : pool_state(std::move(state))
-        , waker(std::move(waiter_waker))
-        , fallback_io_scheduler(fallback_sched)
+    using Client = AsyncMysqlClient<>;
+    using ConnectConfig = MysqlConfig;
+    using AsyncConfig = AsyncMysqlConfig;
+    using PoolConfig = MysqlConnectionPoolConfig;
+    using Error = MysqlError;
+    using IOScheduler = galay::kernel::IOScheduler;
+    using Waker = galay::kernel::Waker;
+    using DeferredWaker = galay::kernel::detail::DeferredWaker;
+    using TaskVoid = galay::kernel::Task<void>;
+    using TaskRef = galay::kernel::TaskRef;
+
+    static constexpr bool kPreallocateMinConnections = false;
+
+    static ConnectConfig move_connect_config(PoolConfig& cfg) noexcept
     {
+        return std::move(cfg.mysql_config);
+    }
+    static AsyncConfig move_async_config(PoolConfig& cfg) noexcept
+    {
+        return std::move(cfg.async_config);
+    }
+    static size_t min_connections(const PoolConfig& cfg) noexcept { return cfg.min_connections; }
+    static size_t max_connections(const PoolConfig& cfg) noexcept { return cfg.max_connections; }
+
+    static bool is_current_io_scheduler() noexcept
+    {
+        auto* cur = galay::kernel::detail::current_scheduler();
+        return cur != nullptr && cur->type() == galay::kernel::kIOScheduler;
+    }
+    static IOScheduler* current_io_scheduler_or(IOScheduler* fallback) noexcept
+    {
+        auto* cur = galay::kernel::detail::current_scheduler();
+        return (cur != nullptr && cur->type() == galay::kernel::kIOScheduler)
+            ? static_cast<IOScheduler*>(cur)
+            : fallback;
+    }
+    static bool is_current_scheduler(const IOScheduler* target) noexcept
+    {
+        return galay::kernel::detail::current_scheduler() ==
+               static_cast<const galay::kernel::Scheduler*>(target);
+    }
+    static IOScheduler* as_io_scheduler(galay::kernel::Scheduler* sched) noexcept
+    {
+        return (sched != nullptr && sched->type() == galay::kernel::kIOScheduler)
+            ? static_cast<IOScheduler*>(sched)
+            : nullptr;
+    }
+    static bool schedule_task(IOScheduler* target, TaskVoid task)
+    {
+        return galay::kernel::schedule_task(target, std::move(task));
     }
 
-    ~MysqlPoolWaiter();
+    static bool is_reusable_idle(Client& client) noexcept
+    {
+        return !client.is_closed() &&
+               !client.in_transaction() &&
+               !client.has_more_results() &&
+               client.is_autocommit() &&
+               client.ring_buffer().readable() == 0 &&
+               !client.has_pending_large_frame() &&
+               !client.has_in_flight_io();
+    }
 
-    MysqlPoolWaiter(const MysqlPoolWaiter&) = delete;
-    MysqlPoolWaiter& operator=(const MysqlPoolWaiter&) = delete;
-
-    std::shared_ptr<MysqlPoolSharedState> pool_state;
-    galay::kernel::detail::DeferredWaker waker;
-    galay::kernel::IOScheduler* fallback_io_scheduler = nullptr;
-    std::atomic<AsyncMysqlClient<>*> client{nullptr};
-    std::optional<MysqlError> connect_error;
-    std::atomic<bool> needs_reconnect{false};
-    std::atomic<galay::utils::detail::PoolWaiterPhase> phase{
-        galay::utils::detail::PoolWaiterPhase::kSuspending};
-    std::atomic<bool> claimed{false};
+    static Error make_missing_slot_error()
+    {
+        return MysqlError(MysqlErrorType::kInternal, "Missing MySQL pool slot");
+    }
+    static Error make_pool_closed_error(bool during_connect)
+    {
+        return MysqlError(
+            MysqlErrorType::kConnectionClosed,
+            during_connect
+                ? "MySQL connection pool closed during connect"
+                : "MySQL connection pool is closed");
+    }
+    static Error make_connect_without_value_error()
+    {
+        return MysqlError(MysqlErrorType::kInternal, "Connect awaitable resumed without value");
+    }
+    static Error make_schedule_reconnect_error()
+    {
+        return MysqlError(MysqlErrorType::kInternal, "Failed to schedule MySQL pool reconnect");
+    }
 };
 
-class MysqlPoolSharedState : public std::enable_shared_from_this<MysqlPoolSharedState>
-{
-public:
-    MysqlPoolSharedState(galay::kernel::IOScheduler* scheduler,
-                         MysqlConnectionPoolConfig config);
-    ~MysqlPoolSharedState();
-
-    MysqlPoolSharedState(const MysqlPoolSharedState&) = delete;
-    MysqlPoolSharedState& operator=(const MysqlPoolSharedState&) = delete;
-
-    void shutdown() noexcept;
-
-    [[nodiscard]] size_t max_connections() const noexcept { return m_max_connections; }
-    [[nodiscard]] size_t size() const noexcept
-    {
-        return m_total_connections.load(std::memory_order_relaxed);
-    }
-    [[nodiscard]] size_t idle_count() const noexcept
-    {
-        return m_idle_connections.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool is_closed() const noexcept
-    {
-        return m_closed.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool is_on_owner_scheduler() const noexcept;
-    [[nodiscard]] const MysqlConfig& mysql_config() const noexcept { return m_mysql_config; }
-    [[nodiscard]] galay::kernel::IOScheduler* scheduler() const noexcept { return m_scheduler; }
-
-    void prepare_slot_for_connect_on_owner(AsyncMysqlClient<>* client);
-    AsyncMysqlClient<>* try_acquire();
-    AsyncMysqlClient<>* create_client();
-    void recycle_disconnected(AsyncMysqlClient<>* client);
-    void return_disconnected_slot(AsyncMysqlClient<>* client);
-    [[nodiscard]] bool has_available_slot() const noexcept;
-    bool enqueue_waiter(std::shared_ptr<MysqlPoolWaiter> waiter);
-    bool wake_one_waiter();
-    bool fail_one_waiter();
-    void release(AsyncMysqlClient<>* client);
-    bool dispatch_waiter_reconnect(std::shared_ptr<MysqlPoolWaiter> waiter);
-
-private:
-    size_t find_slot_index(const AsyncMysqlClient<>* client) const noexcept;
-
-    galay::kernel::IOScheduler* m_scheduler = nullptr;
-    MysqlConfig m_mysql_config;
-    AsyncMysqlConfig m_async_config;
-    size_t m_min_connections = 0;
-    size_t m_max_connections = 0;
-    std::atomic<bool> m_closed{false};
-
-    moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_idle_clients;
-    moodycamel::ConcurrentQueue<AsyncMysqlClient<>*> m_disconnected_clients;
-    moodycamel::ConcurrentQueue<std::shared_ptr<MysqlPoolWaiter>> m_waiters;
-    std::vector<std::unique_ptr<AsyncMysqlClient<>>> m_all_clients;
-    std::unique_ptr<std::atomic<AsyncMysqlClient<>*>[]> m_slot_ptrs;
-    std::unique_ptr<std::atomic<bool>[]> m_slot_dirty;
-    std::atomic<size_t> m_total_connections{0};
-    std::atomic<size_t> m_idle_connections{0};
-    std::atomic<size_t> m_disconnected_connections{0};
-    std::atomic<size_t> m_waiter_count{0};
-};
+using MysqlPoolWaiter = galay::utils::detail::AsyncSlotPoolWaiter<MysqlSlotPoolPolicy>;
+using MysqlPoolSharedState = galay::utils::detail::AsyncSlotPoolSharedState<MysqlSlotPoolPolicy>;
 
 } // namespace detail
 

@@ -172,7 +172,7 @@ public:
                 co_return last;
             }
 
-            const auto delay = next_backoff(policy, attempt);
+            const auto delay = compute_backoff(policy, attempt);
             if (deadline.has_value()) {
                 const auto now = RpcClock::now();
                 if (*deadline <= now) {
@@ -192,28 +192,35 @@ public:
         co_return last;
     }
 
-private:
-    static std::chrono::milliseconds next_backoff(const RpcRetryPolicy& policy, uint32_t attempt) {
+    static std::chrono::milliseconds compute_backoff(const RpcRetryPolicy& policy, uint32_t attempt) {
         auto base = policy.initial_backoff;
         if (base <= std::chrono::milliseconds::zero()) {
             return std::chrono::milliseconds::zero();
         }
-        for (uint32_t i = 1; i < attempt; ++i) {
-            base *= 2;
-            if (base >= policy.max_backoff) {
-                base = policy.max_backoff;
-                break;
+        const auto cap = policy.max_backoff > std::chrono::milliseconds::zero()
+            ? policy.max_backoff
+            : std::chrono::milliseconds::max();
+        if (base >= cap) {
+            base = cap;
+        } else {
+            for (uint32_t i = 1; i < attempt; ++i) {
+                if (base >= cap / 2) {
+                    base = cap;
+                    break;
+                }
+                base *= 2;
             }
-        }
-        if (policy.max_backoff > std::chrono::milliseconds::zero()) {
-            base = std::min(base, policy.max_backoff);
         }
         if (policy.jitter_ratio <= 0.0 || base.count() <= 0) {
             return base;
         }
 
         thread_local std::minstd_rand rng{std::random_device{}()};
-        const auto spread = static_cast<int64_t>(static_cast<double>(base.count()) * policy.jitter_ratio);
+        const double raw_spread = static_cast<double>(base.count()) * policy.jitter_ratio;
+        const int64_t max_spread = std::numeric_limits<int64_t>::max() - base.count();
+        const auto spread = raw_spread >= static_cast<double>(max_spread)
+            ? max_spread
+            : static_cast<int64_t>(raw_spread);
         if (spread <= 0) {
             return base;
         }
@@ -221,6 +228,7 @@ private:
         return std::chrono::milliseconds(std::max<int64_t>(0, base.count() + dist(rng)));
     }
 
+private:
     template<typename Result, typename AwaitResult>
     static Result unwrap_task_result(AwaitResult&& await_result) {
         if constexpr (requires { await_result.has_value(); await_result.error().message(); }) {
@@ -243,6 +251,11 @@ private:
  */
 class RpcGovernanceController {
 public:
+    struct Permit {
+        utils::CircuitBreakerPermit breaker{};
+        bool rate_permit_acquired{false};
+    };
+
     explicit RpcGovernanceController(RpcGovernancePolicy policy = {})
         : m_policy(policy)
         , m_semaphore(policy.rate_limit.capacity)
@@ -252,19 +265,21 @@ public:
     }
 
     /**
-     * @brief 尝试通过限流和熔断前置检查
-     * @return 成功或RATE_LIMITED/CIRCUIT_OPEN
+     * @brief 尝试获取绑定熔断代次的治理许可（推荐用于并发异步调用）
+     * @return 成功返回 Permit，失败返回 RATE_LIMITED / CIRCUIT_OPEN
      */
-    std::expected<void, RpcError> try_acquire() {
+    std::expected<Permit, RpcError> try_acquire_permit() {
         if (m_policy.circuit_breaker.enabled) {
             const auto current_state = m_breaker.state();
-            if (current_state == utils::CircuitState::Open &&
-                !m_open_observed.exchange(true, std::memory_order_acq_rel)) {
-                return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+            if (current_state == utils::CircuitState::Open) {
+                const int32_t open_epoch = static_cast<int32_t>(m_breaker.current_epoch());
+                if (m_last_observed_open_epoch.exchange(open_epoch, std::memory_order_acq_rel) != open_epoch) {
+                    return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
+                }
             }
             const size_t max_probes = std::max<size_t>(1, m_policy.circuit_breaker.half_open_max_requests);
             if (current_state == utils::CircuitState::HalfOpen &&
-                m_half_open_in_flight.load(std::memory_order_acquire) >= max_probes) {
+                m_breaker.half_open_in_flight() >= max_probes) {
                 return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
             }
         }
@@ -279,33 +294,61 @@ public:
             }
         }
 
+        utils::CircuitBreakerPermit breaker_permit{};
         if (m_policy.circuit_breaker.enabled) {
-            if (!m_breaker.allow_request()) {
+            auto acquired = m_breaker.try_acquire_permit();
+            if (!acquired.has_value()) {
                 if (rate_permit_acquired && m_policy.rate_limit.refill_per_second <= 0.0) {
                     m_semaphore.release();
                 }
                 return std::unexpected(RpcError(RpcErrorCode::kCircuitOpen, "RPC circuit breaker is open"));
             }
-            if (m_breaker.state() == utils::CircuitState::HalfOpen) {
-                m_half_open_in_flight.fetch_add(1, std::memory_order_acq_rel);
-            }
+            breaker_permit = *acquired;
         }
 
-        m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
+        if (rate_permit_acquired) {
+            m_acquired_rate_permits.fetch_add(1, std::memory_order_relaxed);
+        }
+        return Permit{.breaker = breaker_permit, .rate_permit_acquired = rate_permit_acquired};
+    }
+
+    /**
+     * @brief 尝试通过限流和熔断前置检查
+     * @return 成功或RATE_LIMITED/CIRCUIT_OPEN
+     */
+    std::expected<void, RpcError> try_acquire() {
+        auto permit = try_acquire_permit();
+        if (!permit.has_value()) {
+            return std::unexpected(std::move(permit.error()));
+        }
+        m_last_unscoped_permit.store(pack_breaker_permit(permit->breaker), std::memory_order_release);
         return {};
+    }
+
+    /// @brief 记录带代次许可的成功调用
+    void on_success(Permit permit) noexcept {
+        if (m_policy.circuit_breaker.enabled) {
+            m_breaker.on_success(permit.breaker);
+        }
     }
 
     /// @brief 记录成功调用
     /// @return 无返回值
     void on_success() {
         if (m_policy.circuit_breaker.enabled) {
-            m_breaker.on_success();
-            if (m_breaker.state() == utils::CircuitState::Closed) {
-                m_half_open_in_flight.store(0, std::memory_order_release);
-                m_open_observed.store(false, std::memory_order_release);
+            const uint32_t packed = m_last_unscoped_permit.exchange(0, std::memory_order_acq_rel);
+            if (packed != 0) {
+                m_breaker.on_success(unpack_breaker_permit(packed));
             } else {
-                decrement_half_open_in_flight();
+                m_breaker.on_success();
             }
+        }
+    }
+
+    /// @brief 记录带代次许可的失败调用
+    void on_failure(Permit permit) noexcept {
+        if (m_policy.circuit_breaker.enabled) {
+            m_breaker.on_failure(permit.breaker);
         }
     }
 
@@ -313,14 +356,22 @@ public:
     /// @return 无返回值
     void on_failure() {
         if (m_policy.circuit_breaker.enabled) {
-            m_breaker.on_failure();
-            if (m_breaker.state() == utils::CircuitState::Open) {
-                m_half_open_in_flight.store(0, std::memory_order_release);
-                m_open_observed.store(false, std::memory_order_release);
+            const uint32_t packed = m_last_unscoped_permit.exchange(0, std::memory_order_acq_rel);
+            if (packed != 0) {
+                m_breaker.on_failure(unpack_breaker_permit(packed));
             } else {
-                decrement_half_open_in_flight();
+                m_breaker.on_failure();
             }
         }
+    }
+
+    /// @brief 归还带许可的限流配额
+    void release(Permit& permit) noexcept {
+        if (!permit.rate_permit_acquired) {
+            return;
+        }
+        permit.rate_permit_acquired = false;
+        release();
     }
 
     /// @brief 归还限流许可；令牌桶模式无需归还
@@ -345,6 +396,22 @@ public:
     utils::CircuitState circuit_state() const { return m_breaker.state(); }
 
 private:
+    static constexpr uint32_t pack_breaker_permit(utils::CircuitBreakerPermit p) noexcept {
+        if (!p.tracked) {
+            return 0;
+        }
+        return (1U << 17) | (static_cast<uint32_t>(p.is_probe ? 1U : 0U) << 16) |
+               static_cast<uint32_t>(p.epoch);
+    }
+
+    static constexpr utils::CircuitBreakerPermit unpack_breaker_permit(uint32_t word) noexcept {
+        return utils::CircuitBreakerPermit{
+            .epoch = static_cast<uint16_t>(word & 0xffffU),
+            .is_probe = ((word >> 16) & 1U) != 0,
+            .tracked = ((word >> 17) & 1U) != 0,
+        };
+    }
+
     static utils::CircuitBreakerConfig make_breaker_config(const RpcCircuitBreakerPolicy& policy) {
         utils::CircuitBreakerConfig config;
         config.failureThreshold = policy.failure_threshold;
@@ -354,23 +421,13 @@ private:
         return config;
     }
 
-    void decrement_half_open_in_flight() noexcept {
-        size_t cur = m_half_open_in_flight.load(std::memory_order_relaxed);
-        while (cur > 0) {
-            if (m_half_open_in_flight.compare_exchange_weak(
-                    cur, cur - 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                return;
-            }
-        }
-    }
-
     RpcGovernancePolicy m_policy;
     utils::CountingSemaphore m_semaphore;
     utils::TokenBucketLimiter m_bucket;
     utils::CircuitBreaker m_breaker;
     std::atomic<size_t> m_acquired_rate_permits{0};
-    std::atomic<size_t> m_half_open_in_flight{0};
-    std::atomic<bool> m_open_observed{false};
+    std::atomic<int32_t> m_last_observed_open_epoch{-1};
+    std::atomic<uint32_t> m_last_unscoped_permit{0};
 };
 
 } // namespace galay::rpc

@@ -310,6 +310,88 @@ void poll_recv_flushes_pending_wbio_before_read()
     }
 }
 
+void write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_context()
+{
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+
+    // P0-20 regression: heap-allocate SslContext, register ALPN select list, ticket keys,
+    // and custom verify callback, construct SslEngines (retaining SSL_CTX via OpenSSL refcount),
+    // then DESTROY SslContext BEFORE running the handshake that invokes those callbacks!
+    std::unique_ptr<galay::ssl::SslEngine> srv_engine;
+    std::unique_ptr<galay::ssl::SslEngine> cli_engine;
+    std::atomic<int> verify_hits{0};
+
+    {
+        auto srv_ctx = std::make_unique<galay::ssl::SslContext>(galay::ssl::SslMethod::TLS_Server);
+        auto cli_ctx = std::make_unique<galay::ssl::SslContext>(galay::ssl::SslMethod::TLS_Client);
+        assert(srv_ctx->is_valid() && cli_ctx->is_valid());
+        assert(srv_ctx->load_certificate((certs_dir / "server.crt").string()).has_value());
+        assert(srv_ctx->load_private_key((certs_dir / "server.key").string()).has_value());
+        assert(cli_ctx->load_ca_certificate((certs_dir / "ca.crt").string()).has_value());
+
+        srv_ctx->enable_session_tickets(1);
+        assert(srv_ctx->set_alpn_select_protocols({"h2", "http/1.1"}).has_value());
+        cli_ctx->set_verify_mode(galay::ssl::SslVerifyMode::Peer, [&verify_hits](bool, X509_STORE_CTX*) -> bool {
+            verify_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        });
+        assert(cli_ctx->set_alpn_protocols({"h2", "http/1.1"}).has_value());
+
+        srv_engine = std::make_unique<galay::ssl::SslEngine>(srv_ctx.get());
+        cli_engine = std::make_unique<galay::ssl::SslEngine>(cli_ctx.get());
+        assert(srv_engine->init_memory_bio().has_value());
+        assert(cli_engine->init_memory_bio().has_value());
+        assert(cli_engine->set_sni_hostname("localhost").has_value());
+        srv_engine->set_accept_state();
+        cli_engine->set_connect_state();
+    } // Both SslContext instances destroyed here while SslEngines remain alive!
+
+    complete_in_memory_handshake(*cli_engine, *srv_engine);
+    assert(cli_engine->get_alpn_protocol() == "h2");
+    assert(verify_hits.load(std::memory_order_relaxed) >= 1);
+
+    // P0-19 regression: SslOperationDriver::mark_send_timed_out() during an active SEND
+    // permanently latches write corruption on SslEngine so subsequent sends fail closed.
+    galay::ssl::SslContext srv_ctx2(galay::ssl::SslMethod::TLS_Server);
+    assert(srv_ctx2.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx2.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx2.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    galay::ssl::SslEngine srv_engine2(&srv_ctx2);
+    assert(srv_engine2.init_memory_bio().has_value());
+    srv_engine2.set_accept_state();
+
+    galay::ssl::SslContext sock_ctx(galay::ssl::SslMethod::TLS_Client);
+    sock_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    galay::ssl::SslSocket sock(&sock_ctx);
+    assert(sock.is_valid());
+    galay::ssl::SslOperationDriver driver(&sock);
+    driver.start_handshake();
+    complete_in_memory_handshake(*sock.engine(), srv_engine2);
+    assert(!sock.engine()->is_write_corrupted());
+
+    driver.start_send("hello-tls", 9);
+    const auto first_wait = driver.poll();
+    assert(first_wait.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+    driver.mark_send_timed_out();
+    assert(sock.engine()->is_write_corrupted());
+
+    size_t written = 99;
+    assert(sock.engine()->write("retry", 5, written) == galay::ssl::SslIOResult::Error);
+    assert(written == 0);
+
+    galay::ssl::SslOperationDriver driver2(&sock);
+    driver2.start_send("retry", 5);
+    const auto second_wait = driver2.poll();
+    assert(second_wait.kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+    assert(driver2.completed());
+    assert(!driver2.take_send_result().has_value());
+
+    const int raw_fd = sock.handle().fd;
+    if (raw_fd >= 0) {
+        assert(::close(raw_fd) == 0);
+    }
+}
+
 void large_payload_loopback_succeeds()
 {
     static constexpr size_t kLargeSendBytes = 5 * 1024 * 1024; // > 4MB (80 x 64KB chunks > 64)
@@ -446,6 +528,119 @@ void large_payload_loopback_succeeds()
     assert(server_ok.load(std::memory_order_acquire));
 }
 
+void p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err()
+{
+    const auto certs_dir = project_root() / "test/cpp/ssl/certs";
+
+    // P1-21: Concurrent failed load_certificate / load_private_key across threads must be race-free
+    {
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([t]() {
+                for (int i = 0; i < 8; ++i) {
+                    galay::ssl::SslContext ctx(galay::ssl::SslMethod::TLS_Server);
+                    assert(!ctx.load_certificate("/nonexistent/cert_" + std::to_string(t) + ".pem").has_value());
+                    assert(!ctx.load_private_key("/nonexistent/key_" + std::to_string(t) + ".pem").has_value());
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+    }
+
+    // P1-20 & P1-19: In-memory TLS 1.3 driver verification
+    galay::ssl::SslContext srv_ctx(galay::ssl::SslMethod::TLS_1_3_Server);
+    galay::ssl::SslContext cli_ctx(galay::ssl::SslMethod::TLS_1_3_Client);
+    assert(srv_ctx.load_certificate((certs_dir / "server.crt").string()).has_value());
+    assert(srv_ctx.load_private_key((certs_dir / "server.key").string()).has_value());
+    srv_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+    cli_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
+
+    galay::ssl::SslSocket cli_sock(&cli_ctx);
+    assert(cli_sock.is_valid());
+    galay::ssl::SslOperationDriver driver(&cli_sock);
+    driver.start_handshake();
+
+    galay::ssl::SslEngine srv(&srv_ctx);
+    assert(srv.init_memory_bio().has_value());
+    srv.set_accept_state();
+    complete_in_memory_handshake(*cli_sock.engine(), srv);
+
+    // P1-20: Peer sends KeyUpdate(update_requested) + application data; pure recv must flush KeyUpdate reply!
+    assert(SSL_key_update(srv.native(), SSL_KEY_UPDATE_REQUESTED) == 1);
+    size_t srv_written = 0;
+    assert(srv.write("key-upd", 7, srv_written) == galay::ssl::SslIOResult::Success && srv_written == 7);
+    assert(pump_bio_bytes(srv, *cli_sock.engine()));
+
+    char rbuf[32]{};
+    driver.start_recv(rbuf, sizeof(rbuf));
+    auto recv_act = driver.poll();
+    assert(!driver.completed());
+    assert(recv_act.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+    const size_t ku_reply_len = driver.send_context().m_length;
+    assert(ku_reply_len > 0);
+    // Feed client's KeyUpdate response to server and mark write done on driver
+    assert(srv.feed_encrypted_input(driver.send_context().m_buffer, ku_reply_len).has_value());
+    driver.on_write(ku_reply_len);
+    assert(driver.completed());
+    auto recv_res = driver.take_recv_result();
+    assert(recv_res.has_value() && *recv_res == 7 && std::string_view(rbuf, 7) == "key-upd");
+
+    // P1-19: Peer sends close_notify into client's rbio BEFORE client starts shutdown.
+    // After client flushes its own close_notify, second SSL_shutdown() must complete immediately without WaitKind::kRead!
+    (void)srv.shutdown();
+    assert(pump_bio_bytes(srv, *cli_sock.engine()));
+
+    driver.start_shutdown();
+    auto sd_act1 = driver.poll();
+    assert(!driver.completed());
+    assert(sd_act1.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+    const size_t cn_len = driver.send_context().m_length;
+    assert(cn_len > 0);
+    driver.on_write(cn_len);
+
+    auto sd_act2 = driver.poll();
+    assert(sd_act2.kind == galay::ssl::SslOperationDriver::WaitKind::kNone);
+    assert(driver.completed());
+    assert(driver.take_shutdown_result().has_value());
+
+    // Also verify that if post-handshake control write fails AFTER plaintext was already decrypted,
+    // driver still delivers the decrypted plaintext and marks write corrupted rather than dropping data.
+    {
+        galay::ssl::SslSocket cli_sock2(&cli_ctx);
+        galay::ssl::SslOperationDriver driver2(&cli_sock2);
+        driver2.start_handshake();
+        galay::ssl::SslEngine srv2(&srv_ctx);
+        assert(srv2.init_memory_bio().has_value());
+        srv2.set_accept_state();
+        complete_in_memory_handshake(*cli_sock2.engine(), srv2);
+
+        assert(SSL_key_update(srv2.native(), SSL_KEY_UPDATE_REQUESTED) == 1);
+        size_t w2 = 0;
+        assert(srv2.write("kept", 4, w2) == galay::ssl::SslIOResult::Success && w2 == 4);
+        assert(pump_bio_bytes(srv2, *cli_sock2.engine()));
+
+        char rbuf2[16]{};
+        driver2.start_recv(rbuf2, sizeof(rbuf2));
+        auto act2 = driver2.poll();
+        assert(act2.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite);
+        driver2.on_write(std::unexpected(galay::kernel::IOError(galay::kernel::kSendFailed, EPIPE)));
+        assert(driver2.completed());
+        auto res2 = driver2.take_recv_result();
+        assert(res2.has_value() && *res2 == 4 && std::string_view(rbuf2, 4) == "kept");
+        assert(cli_sock2.engine()->is_write_corrupted());
+        if (cli_sock2.handle().fd >= 0) {
+            assert(::close(cli_sock2.handle().fd) == 0);
+        }
+    }
+
+    const int raw_fd = cli_sock.handle().fd;
+    if (raw_fd >= 0) {
+        assert(::close(raw_fd) == 0);
+    }
+}
+
 } // namespace
 
 int main()
@@ -458,7 +653,9 @@ int main()
     ktls_and_session_tickets_controls_work();
     engine_read_write_clamp_oversized_length();
     poll_recv_flushes_pending_wbio_before_read();
+    write_timeout_latches_write_corruption_and_ctx_callbacks_outlive_ssl_context();
     large_payload_loopback_succeeds();
+    p1_shutdown_buffered_close_notify_keyupdate_and_threadsafe_err();
     std::cout << "T14-SslSecurityLifecycle PASS\n";
     return 0;
 }

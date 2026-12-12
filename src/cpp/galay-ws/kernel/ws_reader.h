@@ -667,14 +667,43 @@ struct WsStreamingFrameProgress {
     }
 };
 
+struct WsSingleFrameStreamProgress {
+    WsStreamingFrameProgress frame{};
+    std::string payload;
+    WsUtf8Validator utf8{};
+    bool utf8_check = false;
+
+    void reset() noexcept {
+        frame.reset();
+        payload.clear();
+        utf8.reset();
+        utf8_check = false;
+    }
+};
+
+struct WsBatchFrameStreamProgress {
+    WsStreamingFrameProgress frame{};
+    std::string payload;
+
+    void reset() noexcept {
+        frame.reset();
+        payload.clear();
+    }
+};
+
 struct WsFragmentProgress {
     bool active = false;
     WsOpcode opcode = WsOpcode::Close;
     std::string payload;
     WsUtf8Validator utf8_validator{};
     WsStreamingFrameProgress streaming_frame{};
+    bool manual_fragment_active = false;
+    WsOpcode manual_fragment_opcode = WsOpcode::Close;
+    WsUtf8Validator manual_utf8_validator{};
     bool frame_text_fragmenting = false;
     WsUtf8Validator frame_utf8_validator{};
+    WsSingleFrameStreamProgress single_stream{};
+    WsBatchFrameStreamProgress batch_stream{};
 
     void reset() noexcept {
         active = false;
@@ -682,8 +711,13 @@ struct WsFragmentProgress {
         payload.clear();
         utf8_validator.reset();
         streaming_frame.reset();
+        manual_fragment_active = false;
+        manual_fragment_opcode = WsOpcode::Close;
+        manual_utf8_validator.reset();
         frame_text_fragmenting = false;
         frame_utf8_validator.reset();
+        single_stream.reset();
+        batch_stream.reset();
     }
 };
 
@@ -742,12 +776,64 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                      std::shared_ptr<WsFragmentProgress> fragment_progress = nullptr)
         : Base(ring_buffer, setting, is_server)
         , m_frame(&frame)
-        , m_fragment_progress(std::move(fragment_progress)) {}
+        , m_fragment_progress(std::move(fragment_progress))
+    {
+        if (m_fragment_progress != nullptr && m_fragment_progress->single_stream.frame.active) {
+            m_streaming_frame = m_fragment_progress->single_stream.frame;
+            m_streaming_payload = std::move(m_fragment_progress->single_stream.payload);
+            m_streaming_utf8 = m_fragment_progress->single_stream.utf8;
+            m_streaming_utf8_check = m_fragment_progress->single_stream.utf8_check;
+            m_fragment_progress->single_stream.reset();
+        }
+    }
 
     WsFrameReadState(const WsFrameReadState&) = delete;
     WsFrameReadState& operator=(const WsFrameReadState&) = delete;
-    WsFrameReadState(WsFrameReadState&&) noexcept = default;
-    WsFrameReadState& operator=(WsFrameReadState&&) noexcept = default;
+
+    WsFrameReadState(WsFrameReadState&& other) noexcept
+        : Base(std::move(static_cast<Base&>(other)))
+        , m_frame(other.m_frame)
+        , m_fragment_progress(std::move(other.m_fragment_progress))
+        , m_streaming_frame(other.m_streaming_frame)
+        , m_streaming_payload(std::move(other.m_streaming_payload))
+        , m_streaming_utf8(other.m_streaming_utf8)
+        , m_streaming_utf8_check(other.m_streaming_utf8_check)
+        , m_discard_stream(other.m_discard_stream)
+    {
+        other.m_streaming_frame.reset();
+        other.m_streaming_utf8.reset();
+    }
+
+    WsFrameReadState& operator=(WsFrameReadState&& other) noexcept {
+        if (this != &other) {
+            stash_raw_frame_progress_if_needed();
+            static_cast<Base&>(*this) = std::move(static_cast<Base&>(other));
+            m_frame = other.m_frame;
+            m_fragment_progress = std::move(other.m_fragment_progress);
+            m_streaming_frame = other.m_streaming_frame;
+            m_streaming_payload = std::move(other.m_streaming_payload);
+            m_streaming_utf8 = other.m_streaming_utf8;
+            m_streaming_utf8_check = other.m_streaming_utf8_check;
+            m_discard_stream = other.m_discard_stream;
+            other.m_streaming_frame.reset();
+            other.m_streaming_utf8.reset();
+        }
+        return *this;
+    }
+
+    ~WsFrameReadState() noexcept {
+        stash_raw_frame_progress_if_needed();
+    }
+
+    void stash_raw_frame_progress_if_needed() noexcept {
+        if (m_streaming_frame.active && !m_discard_stream && m_fragment_progress != nullptr) {
+            m_fragment_progress->single_stream.frame = m_streaming_frame;
+            m_fragment_progress->single_stream.payload = std::move(m_streaming_payload);
+            m_fragment_progress->single_stream.utf8 = m_streaming_utf8;
+            m_fragment_progress->single_stream.utf8_check = m_streaming_utf8_check;
+            m_streaming_frame.reset();
+        }
+    }
 
     bool validate_completed_frame_utf8(bool payload_already_fed) {
         const WsOpcode op = m_frame->header.opcode;
@@ -840,17 +926,18 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
     bool parse_from_buffer() {
         while (true) {
             if (m_streaming_frame.active) {
-                const size_t offset_before = m_frame->payload.size();
+                const size_t offset_before = m_streaming_payload.size();
                 const size_t drained = drain_ws_ring_payload_into_string(
                     *m_ring_buffer,
-                    m_frame->payload,
+                    m_streaming_payload,
                     m_streaming_frame.remaining_payload,
                     m_streaming_frame.header.mask,
                     m_streaming_frame.header.masking_key,
                     m_streaming_frame.mask_offset);
                 if (drained > 0 && m_streaming_utf8_check) {
-                    if (!m_streaming_utf8.feed(m_frame->payload.data() + offset_before, drained)) {
+                    if (!m_streaming_utf8.feed(m_streaming_payload.data() + offset_before, drained)) {
                         m_streaming_frame.reset();
+                        m_streaming_payload.clear();
                         if (m_fragment_progress != nullptr) {
                             m_fragment_progress->frame_text_fragmenting = false;
                             m_fragment_progress->frame_utf8_validator.reset();
@@ -863,6 +950,8 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                 if (m_streaming_frame.remaining_payload > 0) {
                     return false;
                 }
+                m_frame->header = m_streaming_frame.header;
+                m_frame->payload = std::move(m_streaming_payload);
                 m_streaming_frame.reset();
                 (void)validate_completed_frame_utf8(m_streaming_utf8_check);
                 return true;
@@ -910,9 +999,9 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
                         return true;
                     }
 
-                    m_frame->header = header;
-                    m_frame->payload.clear();
-                    m_frame->payload.reserve(payload_size);
+                    m_streaming_payload.clear();
+                    static constexpr size_t kInitialFrameReserveCap = 64 * 1024;
+                    m_streaming_payload.reserve(std::min<size_t>(payload_size, kInitialFrameReserveCap));
                     m_ring_buffer->consume(header_bytes);
                     m_streaming_frame.active = true;
                     m_streaming_frame.header = header;
@@ -963,20 +1052,42 @@ struct WsFrameReadState : WsRingBufferReadBase<Strategy> {
         return true;
     }
 
-    void set_recv_error(const IOError& io_error) { m_ws_error = WsError(io_error); }
+    void fail_raw_frame_recv(WsError&& err) {
+        if (err.code() != kWsTimeout) {
+            m_discard_stream = true;
+            m_streaming_frame.reset();
+            m_streaming_payload.clear();
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->single_stream.reset();
+            }
+        }
+        m_ws_error = std::move(err);
+    }
+
+    void set_recv_error(const IOError& io_error) { fail_raw_frame_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) { m_ws_error = WsError(error); }
+    void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_raw_frame_recv(WsError(error)); }
 #endif
 
-    void on_peer_closed() { m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer"); }
-    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
+    void on_peer_closed() { set_parse_error(WsError(kWsConnectionClosed, "Connection closed by peer")); }
+    void set_parse_error(WsError&& error) {
+        m_discard_stream = true;
+        m_streaming_frame.reset();
+        m_streaming_payload.clear();
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->single_stream.reset();
+        }
+        m_ws_error = std::move(error);
+    }
 
     WsFrame* m_frame;
     std::shared_ptr<WsFragmentProgress> m_fragment_progress;
     WsStreamingFrameProgress m_streaming_frame{};
+    std::string m_streaming_payload;
     WsUtf8Validator m_streaming_utf8{};
     bool m_streaming_utf8_check = false;
+    bool m_discard_stream = false;
 };
 
 template<RingBufferBackendStrategy Strategy>
@@ -1031,8 +1142,19 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             *m_message = std::move(m_fragment_progress->payload);
             m_utf8_validator = m_fragment_progress->utf8_validator;
             m_streaming_frame = m_fragment_progress->streaming_frame;
+            m_manual_fragment_in_progress = m_fragment_progress->manual_fragment_active;
+            m_manual_base_opcode = m_fragment_progress->manual_fragment_active
+                ? m_fragment_progress->manual_fragment_opcode
+                : m_fragment_progress->opcode;
             m_fragment_progress->active = false;
             m_fragment_progress->streaming_frame.reset();
+        } else if (!m_setting.auto_fragment &&
+                   m_fragment_progress != nullptr &&
+                   m_fragment_progress->manual_fragment_active) {
+            m_first_frame = false;
+            m_manual_fragment_in_progress = true;
+            m_manual_base_opcode = m_fragment_progress->manual_fragment_opcode;
+            m_utf8_validator = m_fragment_progress->manual_utf8_validator;
         }
     }
 
@@ -1053,6 +1175,9 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         , m_control_opcode(std::exchange(other.m_control_opcode, nullptr))
         , m_is_control_frame_out(std::exchange(other.m_is_control_frame_out, nullptr))
         , m_discard_fragments(other.m_discard_fragments)
+        , m_completed_delivery(std::exchange(other.m_completed_delivery, false))
+        , m_manual_fragment_in_progress(std::exchange(other.m_manual_fragment_in_progress, false))
+        , m_manual_base_opcode(other.m_manual_base_opcode)
         , m_utf8_validator(other.m_utf8_validator)
         , m_streaming_frame(other.m_streaming_frame) {
         other.m_utf8_validator.reset();
@@ -1078,6 +1203,9 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         m_control_opcode = std::exchange(other.m_control_opcode, nullptr);
         m_is_control_frame_out = std::exchange(other.m_is_control_frame_out, nullptr);
         m_discard_fragments = other.m_discard_fragments;
+        m_completed_delivery = std::exchange(other.m_completed_delivery, false);
+        m_manual_fragment_in_progress = std::exchange(other.m_manual_fragment_in_progress, false);
+        m_manual_base_opcode = other.m_manual_base_opcode;
         m_utf8_validator = other.m_utf8_validator;
         m_streaming_frame = other.m_streaming_frame;
         other.m_utf8_validator.reset();
@@ -1095,8 +1223,11 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
     }
 
     void stash_fragment_progress_if_needed() noexcept {
+        if (m_completed_delivery) {
+            return;
+        }
         if (m_fragment_progress != nullptr &&
-            (!m_first_frame || m_streaming_frame.active) &&
+            ((m_setting.auto_fragment && !m_first_frame) || m_streaming_frame.active) &&
             !m_discard_fragments &&
             m_message != nullptr && m_opcode != nullptr) {
             m_fragment_progress->active = true;
@@ -1138,7 +1269,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         }
 
         const size_t payload_size = static_cast<size_t>(header.payload_length);
-        const size_t accumulated = m_first_frame ? 0 : m_message->size();
+        const size_t accumulated = (m_first_frame || !m_setting.auto_fragment) ? 0 : m_message->size();
         if (payload_size > m_setting.max_message_size ||
             accumulated > m_setting.max_message_size - payload_size) {
             set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
@@ -1156,15 +1287,20 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 return LargeStreamStart::kError;
             }
             *m_opcode = header.opcode;
+            m_manual_base_opcode = header.opcode;
             m_first_frame = false;
             m_utf8_validator.reset();
             m_message->clear();
         } else if (header.opcode != WsOpcode::Continuation) {
             set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
             return LargeStreamStart::kError;
+        } else if (!m_setting.auto_fragment) {
+            *m_opcode = WsOpcode::Continuation;
+            m_message->clear();
         }
 
-        m_message->reserve(m_message->size() + payload_size);
+        static constexpr size_t kInitialFrameReserveCap = 64 * 1024;
+        m_message->reserve(m_message->size() + std::min<size_t>(payload_size, kInitialFrameReserveCap));
         m_ring_buffer->consume(header_bytes);
         m_streaming_frame.active = true;
         m_streaming_frame.header = header;
@@ -1184,7 +1320,11 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                     m_streaming_frame.header.mask,
                     m_streaming_frame.header.masking_key,
                     m_streaming_frame.mask_offset);
-                if (drained > 0 && *m_opcode == WsOpcode::Text) {
+                const WsOpcode effective_opcode =
+                    (!m_setting.auto_fragment && m_manual_fragment_in_progress)
+                        ? m_manual_base_opcode
+                        : *m_opcode;
+                if (drained > 0 && effective_opcode == WsOpcode::Text) {
                     if (!m_utf8_validator.feed(m_message->data() + offset_before, drained)) {
                         m_streaming_frame.reset();
                         set_parse_error(WsError(kWsInvalidUtf8));
@@ -1199,22 +1339,34 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 const bool fin = m_streaming_frame.header.fin;
                 m_streaming_frame.reset();
                 if (fin) {
-                    if (*m_opcode == WsOpcode::Text && !m_utf8_validator.accepted()) {
+                    if (effective_opcode == WsOpcode::Text && !m_utf8_validator.accepted()) {
                         set_parse_error(WsError(kWsInvalidUtf8));
                         return true;
                     }
                     m_utf8_validator.reset();
                     m_first_frame = true;
+                    m_manual_fragment_in_progress = false;
+                    if (m_fragment_progress != nullptr) {
+                        m_fragment_progress->manual_fragment_active = false;
+                        m_fragment_progress->manual_utf8_validator.reset();
+                    }
                     if (m_is_control_frame_out != nullptr) {
                         *m_is_control_frame_out = false;
                     }
+                    m_completed_delivery = true;
                     return true;
                 }
                 if (!m_setting.auto_fragment) {
-                    m_first_frame = true;
+                    m_manual_fragment_in_progress = true;
+                    if (m_fragment_progress != nullptr) {
+                        m_fragment_progress->manual_fragment_active = true;
+                        m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
+                        m_fragment_progress->manual_utf8_validator = m_utf8_validator;
+                    }
                     if (m_is_control_frame_out != nullptr) {
                         *m_is_control_frame_out = false;
                     }
+                    m_completed_delivery = true;
                     return true;
                 }
                 if (m_ring_buffer->readable() == 0) {
@@ -1308,6 +1460,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                         *m_is_control_frame_out = true;
                     }
                 }
+                m_completed_delivery = true;
                 return true;
             }
 
@@ -1317,6 +1470,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                     return true;
                 }
                 *m_opcode = frame.header.opcode;
+                m_manual_base_opcode = frame.header.opcode;
                 m_first_frame = false;
                 m_utf8_validator.reset();
                 if (*m_opcode == WsOpcode::Text &&
@@ -1330,12 +1484,21 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                     set_parse_error(WsError(kWsProtocolError, "Expected continuation frame"));
                     return true;
                 }
-                if (*m_opcode == WsOpcode::Text &&
+                const WsOpcode effective_opcode =
+                    (!m_setting.auto_fragment && m_manual_fragment_in_progress)
+                        ? m_manual_base_opcode
+                        : *m_opcode;
+                if (effective_opcode == WsOpcode::Text &&
                     !m_utf8_validator.feed(frame.payload.data(), frame.payload.size())) {
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return true;
                 }
-                m_message->append(frame.payload);
+                if (m_setting.auto_fragment) {
+                    m_message->append(frame.payload);
+                } else {
+                    *m_opcode = WsOpcode::Continuation;
+                    *m_message = std::move(frame.payload);
+                }
             }
 
             if (m_message->size() > m_setting.max_message_size) {
@@ -1344,23 +1507,39 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             }
 
             if (frame.header.fin) {
-                if (*m_opcode == WsOpcode::Text && !m_utf8_validator.accepted()) {
+                const WsOpcode effective_opcode =
+                    (!m_setting.auto_fragment && m_manual_fragment_in_progress)
+                        ? m_manual_base_opcode
+                        : *m_opcode;
+                if (effective_opcode == WsOpcode::Text && !m_utf8_validator.accepted()) {
                     set_parse_error(WsError(kWsInvalidUtf8));
                     return true;
                 }
                 m_utf8_validator.reset();
                 m_first_frame = true;
+                m_manual_fragment_in_progress = false;
+                if (m_fragment_progress != nullptr) {
+                    m_fragment_progress->manual_fragment_active = false;
+                    m_fragment_progress->manual_utf8_validator.reset();
+                }
                 if (m_is_control_frame_out != nullptr) {
                     *m_is_control_frame_out = false;
                 }
+                m_completed_delivery = true;
                 return true;
             }
 
             if (!m_setting.auto_fragment) {
-                m_first_frame = true;
+                m_manual_fragment_in_progress = true;
+                if (m_fragment_progress != nullptr) {
+                    m_fragment_progress->manual_fragment_active = true;
+                    m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
+                    m_fragment_progress->manual_utf8_validator = m_utf8_validator;
+                }
                 if (m_is_control_frame_out != nullptr) {
                     *m_is_control_frame_out = false;
                 }
+                m_completed_delivery = true;
                 return true;
             }
 
@@ -1390,7 +1569,8 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         }
 
         const size_t payload_size = static_cast<size_t>(prefix.payload_length);
-        const bool replace_message = m_first_frame;
+        const bool is_initial_fragment = m_first_frame;
+        const bool replace_message = is_initial_fragment || !m_setting.auto_fragment;
         const size_t old_size = replace_message ? 0 : m_message->size();
         if (payload_size > m_setting.max_frame_size ||
             payload_size > m_setting.max_message_size ||
@@ -1424,10 +1604,13 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             ws_apply_mask_in_place(m_message->data() + write_offset, payload_size, prefix.masking_key);
         }
 
-        const bool is_text_msg =
-            replace_message ? (prefix.opcode == WsOpcode::Text) : (*m_opcode == WsOpcode::Text);
+        const bool is_text_msg = is_initial_fragment
+            ? (prefix.opcode == WsOpcode::Text)
+            : ((!m_setting.auto_fragment && m_manual_fragment_in_progress)
+                   ? (m_manual_base_opcode == WsOpcode::Text)
+                   : (*m_opcode == WsOpcode::Text));
         if (is_text_msg) {
-            WsUtf8Validator next_utf8 = replace_message ? WsUtf8Validator{} : m_utf8_validator;
+            WsUtf8Validator next_utf8 = is_initial_fragment ? WsUtf8Validator{} : m_utf8_validator;
             if (!next_utf8.feed(m_message->data() + write_offset, payload_size) ||
                 (prefix.fin && !next_utf8.accepted())) {
                 m_message->resize(old_size);
@@ -1435,13 +1618,16 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
                 return WsMessageFastPathStatus::kReturn;
             }
             m_utf8_validator = next_utf8;
-        } else if (replace_message) {
+        } else if (is_initial_fragment) {
             m_utf8_validator.reset();
         }
 
-        if (replace_message) {
+        if (is_initial_fragment) {
             *m_opcode = prefix.opcode;
+            m_manual_base_opcode = prefix.opcode;
             m_first_frame = false;
+        } else if (!m_setting.auto_fragment) {
+            *m_opcode = prefix.opcode;
         }
 
         m_ring_buffer->consume(prefix.frame_length);
@@ -1455,17 +1641,29 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
         if (prefix.fin) {
             m_utf8_validator.reset();
             m_first_frame = true;
+            m_manual_fragment_in_progress = false;
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->manual_fragment_active = false;
+                m_fragment_progress->manual_utf8_validator.reset();
+            }
             if (m_is_control_frame_out != nullptr) {
                 *m_is_control_frame_out = false;
             }
+            m_completed_delivery = true;
             return WsMessageFastPathStatus::kReturn;
         }
 
         if (!m_setting.auto_fragment) {
-            m_first_frame = true;
+            m_manual_fragment_in_progress = true;
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->manual_fragment_active = true;
+                m_fragment_progress->manual_fragment_opcode = m_manual_base_opcode;
+                m_fragment_progress->manual_utf8_validator = m_utf8_validator;
+            }
             if (m_is_control_frame_out != nullptr) {
                 *m_is_control_frame_out = false;
             }
+            m_completed_delivery = true;
             return WsMessageFastPathStatus::kReturn;
         }
 
@@ -1528,7 +1726,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             return true;
         }
         if (!is_control_frame(declared_opcode)) {
-            const size_t accumulated = m_first_frame ? 0 : m_message->size();
+            const size_t accumulated = (m_first_frame || !m_setting.auto_fragment) ? 0 : m_message->size();
             if (declared_len > m_setting.max_message_size ||
                 accumulated > m_setting.max_message_size - static_cast<size_t>(declared_len)) {
                 set_parse_error(WsError(kWsMessageTooLarge, "Message size exceeds limit"));
@@ -1541,6 +1739,7 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
     void reset_for_next_message() {
         m_fast_path_frames = 0;
         m_discard_fragments = false;
+        m_completed_delivery = false;
         m_recv_staged = false;
         m_ws_error.reset();
         m_write_iovecs.set_count(0);
@@ -1551,11 +1750,29 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
             *m_message = std::move(m_fragment_progress->payload);
             m_utf8_validator = m_fragment_progress->utf8_validator;
             m_streaming_frame = m_fragment_progress->streaming_frame;
+            m_manual_fragment_in_progress = m_fragment_progress->manual_fragment_active;
+            m_manual_base_opcode = m_fragment_progress->manual_fragment_active
+                ? m_fragment_progress->manual_fragment_opcode
+                : m_fragment_progress->opcode;
             m_fragment_progress->active = false;
             m_fragment_progress->streaming_frame.reset();
             return;
         }
+        if (!m_setting.auto_fragment &&
+            m_fragment_progress != nullptr &&
+            m_fragment_progress->manual_fragment_active) {
+            m_first_frame = false;
+            m_manual_fragment_in_progress = true;
+            m_manual_base_opcode = m_fragment_progress->manual_fragment_opcode;
+            m_utf8_validator = m_fragment_progress->manual_utf8_validator;
+            m_streaming_frame.reset();
+            if (m_message != nullptr) {
+                m_message->clear();
+            }
+            return;
+        }
         m_first_frame = true;
+        m_manual_fragment_in_progress = false;
         m_utf8_validator.reset();
         m_streaming_frame.reset();
         if (m_fragment_progress != nullptr) {
@@ -1578,6 +1795,9 @@ struct WsMessageReadState : WsRingBufferReadBase<Strategy> {
     WsOpcode* m_control_opcode = nullptr;
     bool* m_is_control_frame_out = nullptr;
     bool m_discard_fragments = false;
+    bool m_completed_delivery = false;
+    bool m_manual_fragment_in_progress = false;
+    WsOpcode m_manual_base_opcode = WsOpcode::Close;
     WsUtf8Validator m_utf8_validator{};
     WsStreamingFrameProgress m_streaming_frame{};
 };
@@ -1628,14 +1848,60 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
     WsFramesReadState(RingBufferType& ring_buffer,
                       const WsReaderSetting& setting,
                       bool is_server,
-                      Visitor visitor)
+                      Visitor visitor,
+                      std::shared_ptr<WsFragmentProgress> fragment_progress = nullptr)
         : Base(ring_buffer, setting, is_server)
-        , m_visitor(std::move(visitor)) {}
+        , m_visitor(std::move(visitor))
+        , m_fragment_progress(std::move(fragment_progress))
+    {
+        if (m_fragment_progress != nullptr && m_fragment_progress->batch_stream.frame.active) {
+            m_streaming_frame = m_fragment_progress->batch_stream.frame;
+            m_scratch = std::move(m_fragment_progress->batch_stream.payload);
+            m_fragment_progress->batch_stream.reset();
+        }
+    }
 
     WsFramesReadState(const WsFramesReadState&) = delete;
     WsFramesReadState& operator=(const WsFramesReadState&) = delete;
-    WsFramesReadState(WsFramesReadState&&) noexcept = default;
-    WsFramesReadState& operator=(WsFramesReadState&&) noexcept = default;
+
+    WsFramesReadState(WsFramesReadState&& other) noexcept
+        : Base(std::move(static_cast<Base&>(other)))
+        , m_visitor(std::move(other.m_visitor))
+        , m_scratch(std::move(other.m_scratch))
+        , m_delivered(other.m_delivered)
+        , m_fragment_progress(std::move(other.m_fragment_progress))
+        , m_streaming_frame(other.m_streaming_frame)
+        , m_discard_stream(other.m_discard_stream)
+    {
+        other.m_streaming_frame.reset();
+    }
+
+    WsFramesReadState& operator=(WsFramesReadState&& other) noexcept {
+        if (this != &other) {
+            stash_raw_frames_progress_if_needed();
+            static_cast<Base&>(*this) = std::move(static_cast<Base&>(other));
+            m_visitor = std::move(other.m_visitor);
+            m_scratch = std::move(other.m_scratch);
+            m_delivered = other.m_delivered;
+            m_fragment_progress = std::move(other.m_fragment_progress);
+            m_streaming_frame = other.m_streaming_frame;
+            m_discard_stream = other.m_discard_stream;
+            other.m_streaming_frame.reset();
+        }
+        return *this;
+    }
+
+    ~WsFramesReadState() noexcept {
+        stash_raw_frames_progress_if_needed();
+    }
+
+    void stash_raw_frames_progress_if_needed() noexcept {
+        if (m_streaming_frame.active && !m_discard_stream && m_fragment_progress != nullptr) {
+            m_fragment_progress->batch_stream.frame = m_streaming_frame;
+            m_fragment_progress->batch_stream.payload = std::move(m_scratch);
+            m_streaming_frame.reset();
+        }
+    }
 
     ResultType take_result() {
         if (m_ws_error.has_value()) {
@@ -1662,15 +1928,33 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
         return true;
     }
 
-    void set_recv_error(const IOError& io_error) { m_ws_error = WsError(io_error); }
+    void fail_raw_frames_recv(WsError&& err) {
+        if (err.code() != kWsTimeout) {
+            m_discard_stream = true;
+            m_streaming_frame.reset();
+            if (m_fragment_progress != nullptr) {
+                m_fragment_progress->batch_stream.reset();
+            }
+        }
+        m_ws_error = std::move(err);
+    }
+
+    void set_recv_error(const IOError& io_error) { fail_raw_frames_recv(WsError(io_error)); }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    void set_ssl_recv_error(const galay::ssl::SslError& error) { m_ws_error = WsError(error); }
+    void set_ssl_recv_error(const galay::ssl::SslError& error) { fail_raw_frames_recv(WsError(error)); }
 #endif
 
-    void on_peer_closed() { m_ws_error = WsError(kWsConnectionClosed, "Connection closed by peer"); }
+    void on_peer_closed() { set_parse_error(WsError(kWsConnectionClosed, "Connection closed by peer")); }
 
-    void set_parse_error(WsError&& error) { m_ws_error = std::move(error); }
+    void set_parse_error(WsError&& error) {
+        m_discard_stream = true;
+        m_streaming_frame.reset();
+        if (m_fragment_progress != nullptr) {
+            m_fragment_progress->batch_stream.reset();
+        }
+        m_ws_error = std::move(error);
+    }
 
     bool parse_from_buffer() {
         while (true) {
@@ -1837,7 +2121,8 @@ struct WsFramesReadState : WsRingBufferReadBase<Strategy> {
                     return true;
                 }
                 m_scratch.clear();
-                m_scratch.reserve(payload_length);
+                static constexpr size_t kInitialFrameReserveCap = 64 * 1024;
+                m_scratch.reserve(std::min<size_t>(payload_length, kInitialFrameReserveCap));
                 m_ring_buffer->consume(header_bytes);
                 m_streaming_frame.active = true;
                 m_streaming_frame.header = header;
@@ -1919,14 +2204,17 @@ private:
     Visitor m_visitor;
     std::string m_scratch;
     size_t m_delivered = 0;
+    std::shared_ptr<WsFragmentProgress> m_fragment_progress;
     WsStreamingFrameProgress m_streaming_frame{};
+    bool m_discard_stream = false;
 };
 
 template<typename Visitor, RingBufferBackendStrategy Strategy>
 WsFramesReadState(WsRingBufferOf<Strategy>&,
                   const WsReaderSetting&,
                   bool,
-                  Visitor) -> WsFramesReadState<Visitor, Strategy>;
+                  Visitor,
+                  std::shared_ptr<WsFragmentProgress> = nullptr) -> WsFramesReadState<Visitor, Strategy>;
 
 template<typename SocketType, typename StateT>
 auto build_read_operation(SocketType& socket, StateT state) {
@@ -2075,7 +2363,8 @@ public:
                 *m_ring_buffer,
                 m_setting,
                 m_is_server,
-                std::forward<Visitor>(visitor)));
+                std::forward<Visitor>(visitor),
+                ensure_fragment_progress()));
     }
 
     void reset_fragment_progress() noexcept {

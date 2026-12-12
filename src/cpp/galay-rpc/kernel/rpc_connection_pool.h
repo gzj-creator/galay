@@ -229,32 +229,39 @@ public:
         }
 
         struct WaiterCancelGuard {
+            RpcConnectionPool* pool = nullptr;
             EndpointBucket* bucket = nullptr;
             std::shared_ptr<PoolWaiter> waiter;
             bool completed = false;
 
             ~WaiterCancelGuard() {
-                if (completed || waiter == nullptr || bucket == nullptr) {
+                if (completed || pool == nullptr || waiter == nullptr || bucket == nullptr) {
                     return;
                 }
-                if (waiter->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    return;
-                }
-                SpinGuard bucket_lock(bucket->lock);
-                if (bucket->active_waiters > 0) {
-                    --bucket->active_waiters;
-                }
-                bucket->atomic_waiters.store(bucket->active_waiters, std::memory_order_release);
+                pool->cancel_abandoned_waiter(*bucket, *waiter);
             }
-        } cancel_guard{bucket, waiter, false};
+        } cancel_guard{this, bucket, waiter, false};
 
         auto wait_result = co_await waiter->waiter.wait();
-        cancel_guard.completed = true;
         if (!wait_result.has_value()) {
             co_return RpcPoolAcquireResult(std::unexpected(
                 RpcError(RpcErrorCode::kInternalError, wait_result.error().message())));
         }
-        auto acquired = std::move(wait_result.value());
+        std::optional<RpcPoolAcquireResult> delivered;
+        {
+            SpinGuard bucket_lock(bucket->lock);
+            if (waiter->delivered.has_value()) {
+                waiter->consumed = true;
+                cancel_guard.completed = true;
+                delivered = std::move(waiter->delivered);
+                waiter->delivered.reset();
+            }
+        }
+        if (!delivered.has_value()) {
+            co_return RpcPoolAcquireResult(std::unexpected(
+                RpcError(RpcErrorCode::kInternalError, "RPC connection pool waiter woke without result")));
+        }
+        auto acquired = std::move(*delivered);
         if (acquired.has_value() && m_shutdown.load(std::memory_order_acquire)) {
             auto release_res = release(std::move(*acquired));
             if (!release_res.has_value()) {
@@ -299,25 +306,7 @@ public:
             sync_bucket_atomics_locked(*bucket);
         }
 
-        while (!to_wake.empty()) {
-            WakeBatch current = std::move(to_wake);
-            to_wake.clear();
-            for (size_t i = 0; i < current.size(); ++i) {
-                auto& item = current[i];
-                const RpcEndpoint ep = item.second.endpoint();
-                const uint64_t lease_id = item.second.id();
-                if (!item.first->waiter.notify(RpcPoolAcquireResult(std::move(item.second)))) {
-                    RPC_LOG_DEBUG("[pool] [wake] [waiter-already-done]",
-                                  "host={} port={}",
-                                  ep.host,
-                                  ep.port);
-                    SpinGuard bucket_lock(bucket->lock);
-                    return_lease_locked(*bucket, lease_id, false);
-                    collect_wake_waiters_locked(*bucket, to_wake);
-                    sync_bucket_atomics_locked(*bucket);
-                }
-            }
-        }
+        notify_wake_batch(to_wake);
         return {};
     }
 
@@ -330,7 +319,8 @@ public:
             return {};
         }
 
-        std::vector<std::pair<std::shared_ptr<PoolWaiter>, RpcEndpoint>> to_wake;
+        RpcError error(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down");
+        std::vector<std::shared_ptr<PoolWaiter>> to_wake;
         for (auto& shard : m_shards) {
             std::vector<EndpointBucket*> buckets;
             {
@@ -346,9 +336,12 @@ public:
                 while (!bucket->waiters.empty()) {
                     auto waiter = std::move(bucket->waiters.front());
                     bucket->waiters.pop_front();
-                    if (!waiter->claimed.exchange(true, std::memory_order_acq_rel)) {
-                        to_wake.emplace_back(std::move(waiter), bucket->endpoint);
+                    if (!waiter || waiter->cancelled || waiter->claimed) {
+                        continue;
                     }
+                    waiter->claimed = true;
+                    waiter->delivered.emplace(std::unexpected(error));
+                    to_wake.push_back(std::move(waiter));
                 }
                 bucket->active_waiters = 0;
                 bucket->connections.clear();
@@ -360,14 +353,9 @@ public:
             }
         }
 
-        RpcError error(RpcErrorCode::kConnectionClosed, "RPC connection pool shut down");
-        for (auto& [waiter, ep] : to_wake) {
-            if (!waiter->waiter.notify(RpcPoolAcquireResult(std::unexpected(error)))) {
-                RPC_LOG_DEBUG("[pool] [shutdown] [waiter-already-done]",
-                              "host={} port={}",
-                              ep.host,
-                              ep.port);
-            }
+        for (auto& waiter : to_wake) {
+            // Waiter may already be cancelled concurrently; result is already stored under bucket->lock.
+            (void)waiter->waiter.notify();
         }
         return {};
     }
@@ -420,11 +408,14 @@ private:
     };
 
     struct PoolWaiter {
-        AsyncWaiter<RpcPoolAcquireResult> waiter;
-        std::atomic<bool> claimed{false};
+        AsyncWaiter<void> waiter;
+        std::optional<RpcPoolAcquireResult> delivered;
+        bool claimed = false;
+        bool cancelled = false;
+        bool consumed = false;
     };
 
-    using WakeItem = std::pair<std::shared_ptr<PoolWaiter>, RpcPooledConnection>;
+    using WakeItem = std::shared_ptr<PoolWaiter>;
 
     class WakeBatch {
     public:
@@ -449,12 +440,12 @@ private:
 
         ~WakeBatch() { clear(); }
 
-        void push_back(std::shared_ptr<PoolWaiter> waiter, RpcPooledConnection lease) {
+        void push_back(std::shared_ptr<PoolWaiter> waiter) {
             if (m_inline_size < kInlineCap && m_overflow.empty()) {
-                new (&m_inline[m_inline_size]) WakeItem(std::move(waiter), std::move(lease));
+                new (&m_inline[m_inline_size]) WakeItem(std::move(waiter));
                 ++m_inline_size;
             } else {
-                m_overflow.emplace_back(std::move(waiter), std::move(lease));
+                m_overflow.emplace_back(std::move(waiter));
             }
         }
 
@@ -712,27 +703,59 @@ private:
         }
     }
 
+    static void notify_wake_batch(WakeBatch& batch) noexcept {
+        for (size_t i = 0; i < batch.size(); ++i) {
+            if (batch[i]) {
+                // Result is already placed in PoolWaiter::delivered under bucket.lock; WaiterCancelGuard reclaims if abandoned.
+                (void)batch[i]->waiter.notify();
+            }
+        }
+    }
+
+    void cancel_abandoned_waiter(EndpointBucket& bucket, PoolWaiter& waiter) noexcept {
+        WakeBatch rebound_wake;
+        {
+            SpinGuard bucket_lock(bucket.lock);
+            waiter.cancelled = true;
+            if (!waiter.claimed) {
+                if (bucket.active_waiters > 0) {
+                    --bucket.active_waiters;
+                }
+                std::erase_if(bucket.waiters, [](const std::shared_ptr<PoolWaiter>& queued) {
+                    return !queued || queued->cancelled;
+                });
+                sync_bucket_atomics_locked(bucket);
+            } else if (!waiter.consumed && waiter.delivered.has_value()) {
+                auto abandoned = std::move(*waiter.delivered);
+                waiter.delivered.reset();
+                if (abandoned.has_value() && !m_shutdown.load(std::memory_order_acquire)) {
+                    return_lease_locked(bucket, abandoned->id(), abandoned->broken());
+                    collect_wake_waiters_locked(bucket, rebound_wake);
+                    sync_bucket_atomics_locked(bucket);
+                }
+            }
+        }
+        notify_wake_batch(rebound_wake);
+    }
+
     void collect_wake_waiters_locked(EndpointBucket& bucket, WakeBatch& out) {
         while (!bucket.waiters.empty() && !m_shutdown.load(std::memory_order_acquire)) {
-            auto& front = bucket.waiters.front();
-            if (front->claimed.load(std::memory_order_acquire)) {
-                bucket.waiters.pop_front();
+            auto waiter = std::move(bucket.waiters.front());
+            bucket.waiters.pop_front();
+            if (!waiter || waiter->cancelled || waiter->claimed) {
                 continue;
             }
             auto lease = checkout_from_bucket_locked(bucket);
             if (!lease.has_value()) {
+                bucket.waiters.push_front(std::move(waiter));
                 return;
             }
-            auto waiter = std::move(front);
-            bucket.waiters.pop_front();
-            if (waiter->claimed.exchange(true, std::memory_order_acq_rel)) {
-                return_lease_locked(bucket, lease->id(), false);
-                continue;
-            }
+            waiter->claimed = true;
+            waiter->delivered.emplace(RpcPoolAcquireResult(std::move(*lease)));
             if (bucket.active_waiters > 0) {
                 --bucket.active_waiters;
             }
-            out.push_back(std::move(waiter), std::move(*lease));
+            out.push_back(std::move(waiter));
         }
     }
 

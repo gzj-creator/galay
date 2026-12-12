@@ -11,6 +11,7 @@
 #include <optional>
 
 #ifdef USE_EPOLL
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -189,6 +190,34 @@ void existing_entry_survives_merged_and_cancelled_changes(EpollReactor& reactor)
             "retired registration leaves no pending entry");
 }
 
+void failed_epollet_pending_change_is_erased_and_does_not_block_following_fds(EpollReactor& reactor)
+{
+    // P0-02 regression: regular file fd fails epoll_ctl(EPOLL_CTL_ADD) with EPERM even with EPOLLET.
+    // flush_pending_changes() must erase it, retire its slot, and still flush subsequent valid fds!
+    char tmpl[] = "/tmp/galay_epoll_p0_XXXXXX";
+    const int reg_fd = ::mkstemp(tmpl);
+    require(reg_fd >= 0, "mkstemp regular file");
+    (void)::unlink(tmpl);
+
+    SocketPair valid_pair;
+    IOController bad_ctrl(GHandle{.fd = reg_fd});
+    IOController good_ctrl(GHandle{.fd = valid_pair.fds[0]});
+
+    require(reactor.add_file_read(&bad_ctrl) == 0 &&
+                reactor.add_file_read(&good_ctrl) == 0,
+            "queue failing regular-file fd followed by valid socket fd");
+    require(reactor.flush_pending_changes() < 0, "flush reports epoll_ctl failure");
+    require(EpollReactorTestAccess::pending_count(reactor) == 0 &&
+                EpollReactorTestAccess::pending_index_count(reactor) == 0 &&
+                bad_ctrl.m_registration_owner_slot == nullptr,
+            "failed EPOLLET pending change is erased and retired without poisoning queue");
+    check_read_registration(reactor, good_ctrl, valid_pair);
+    require(reactor.remove(&good_ctrl, IOController::READ) == 0 &&
+                reactor.flush_pending_changes() == 0,
+            "remove surviving good registration");
+    require(::close(reg_fd) == 0, "close regular file fd");
+}
+
 } // namespace
 #endif
 
@@ -203,6 +232,8 @@ int main()
     cancelled_middle_change_keeps_swapped_index(reactor);
     existing_entry_survives_merged_and_cancelled_changes(reactor);
     require(last_error.load() == 0, "reactor reports no backend errors");
+    failed_epollet_pending_change_is_erased_and_does_not_block_following_fds(reactor);
+    require(last_error.load() != 0, "failed epoll_ctl records backend error");
     require(std::puts("epoll pending registration PASS") >= 0, "print test result");
 #else
     if (std::puts("epoll pending registration SKIP (requires epoll)") < 0) {

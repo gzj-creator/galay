@@ -12,9 +12,11 @@
 
 #include "span_exporter.h"
 
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -156,12 +158,19 @@ private:
     OtlpHttpExporter(const OtlpHttpExporter&) = delete;
     OtlpHttpExporter& operator=(const OtlpHttpExporter&) = delete;
 
+    struct ExporterRuntimeState {
+        std::atomic<std::size_t> body_capacity_hint{0};
+        std::atomic<bool> shutting_down{false};
+        std::atomic<bool> shutdown_completed{false};
+    };
+
     OtlpHttpExporterConfig m_config;       ///< 导出器配置
     std::vector<OtlpHttpHeader> m_headers; ///< 编码后的请求头
     std::string m_json_prefix;             ///< 预序列化的 resourceSpans/scopeSpans JSON 前缀
-    std::size_t m_body_capacity_hint{0};   ///< 历史批次 JSON 体积预留水位
+    std::unique_ptr<ExporterRuntimeState> m_runtime_state{
+        std::make_unique<ExporterRuntimeState>()}; ///< 导出器并发运行期状态
     OtlpHttpTransport m_transport;         ///< HTTP 传输函数
-    std::function<void()> m_shutdown_hook; ///< 内置传输层优雅停止钩子
+    std::function<bool(std::chrono::milliseconds)> m_shutdown_hook; ///< 内置传输层带超时优雅停止钩子
 };
 
 } // namespace galay::tracing

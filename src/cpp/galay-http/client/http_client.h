@@ -54,7 +54,14 @@ struct HttpUrl {
      * @param url 完整的 URL 字符串
      * @return 解析成功返回 HttpUrl，失败返回 std::nullopt
      */
-    static std::optional<HttpUrl> parse(const std::string& url) {
+    static std::optional<HttpUrl> parse(const std::string& raw_url) {
+        const std::string_view url_view = std::string_view(raw_url).substr(0, raw_url.find('#'));
+        for (const unsigned char ch : url_view) {
+            if (ch <= 0x20U || ch == 0x7FU) {
+                return std::nullopt;
+            }
+        }
+        const std::string url(url_view);
         const auto scheme_end = url.find("://");
         if (scheme_end == std::string::npos || scheme_end == 0) {
             return std::nullopt;
@@ -236,7 +243,9 @@ public:
      * @return 连接任务；成功后可通过 `url()` 读取解析结果
      * @note 对明文 `HttpClient` 而言只接受 `http://`；若传入 `https://` 请改用 `HttpsClient`
      */
-    Task<std::expected<void, IOError>> connect(const std::string& url) {
+    Task<std::expected<void, IOError>> connect(
+        const std::string& url,
+        std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt) {
         auto parsed_url = HttpUrl::parse(url);
         if (!parsed_url) {
             co_return std::unexpected(IOError(kParamInvalid, 0));
@@ -278,7 +287,9 @@ public:
             }
         }
 
-        auto connect_result = co_await m_socket->connect(*resolved);
+        auto connect_result = connect_timeout.has_value()
+            ? co_await m_socket->connect(*resolved).timeout(*connect_timeout)
+            : co_await m_socket->connect(*resolved);
         if (!connect_result) {
             (void)co_await m_socket->close();
             m_socket.reset();
@@ -424,7 +435,9 @@ public:
      * @return 连接任务；URL 非法或 socket 初始化失败时返回错误
      * @note 该函数不会自动执行 TLS 握手；成功连接后仍需显式调用 `handshake()`
      */
-    Task<std::expected<void, IOError>> connect(const std::string& url) {
+    Task<std::expected<void, IOError>> connect(
+        const std::string& url,
+        std::optional<std::chrono::milliseconds> connect_timeout = std::nullopt) {
         auto parsed_url = HttpUrl::parse(url);
         if (!parsed_url) {
             co_return std::unexpected(IOError(kParamInvalid, 0));
@@ -468,15 +481,21 @@ public:
             }
         }
 
-        // RFC 6066 §3: 仅对域名设置 SNI，IP 字面量不发送 SNI
-        if (!Host(IPType::AUTO, m_url.host, 0).valid()) {
-            auto sni_result = m_socket->set_hostname(m_url.host);
-            if (!sni_result) {
-                HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", m_url.host);
+        // 统一对域名与 IP 字面量配置证书身份校验（SslEngine::set_hostname 内部对 IP 仅设置 IP SAN 校验而不发 SNI）
+        auto hostname_result = m_socket->set_hostname(m_url.host);
+        if (!hostname_result) {
+            if (m_https_config.verify_peer) {
+                HTTP_LOG_ERROR("[connect] [hostname-verify] [fail]", "host={}", m_url.host);
+                (void)co_await m_socket->close();
+                m_socket.reset();
+                co_return std::unexpected(IOError(kConnectFailed, EINVAL));
             }
+            HTTP_LOG_WARN("[connect] [sni] [fail]", "host={}", m_url.host);
         }
 
-        auto connect_result = co_await m_socket->connect(*resolved);
+        auto connect_result = connect_timeout.has_value()
+            ? co_await m_socket->connect(*resolved).timeout(*connect_timeout)
+            : co_await m_socket->connect(*resolved);
         if (!connect_result) {
             (void)co_await m_socket->close();
             m_socket.reset();

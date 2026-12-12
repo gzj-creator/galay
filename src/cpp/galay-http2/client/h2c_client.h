@@ -178,10 +178,8 @@ public:
             co_return std::unexpected(connect_res.error());
         }
         if (prior_knowledge && !init_prior_knowledge()) {
-            if (m_socket && m_socket->handle().fd >= 0) {
-                const int cr = ::close(m_socket->handle().fd);
-                (void)cr;
-            }
+            // AsyncTcpSocket/Http2ConnImpl 析构已负责单次关闭底层 fd，禁止手工二次 ::close(fd)
+            m_conn.reset();
             m_socket.reset();
             m_ring_buffer.reset();
             co_return std::unexpected(IOError(kConnectFailed, 0));
@@ -568,12 +566,20 @@ private:
         }
 
         auto frame_header = Http2FrameHeader::deserialize(header);
+        if (frame_header.length > kDefaultMaxFrameSize) {
+            set_protocol_error("SETTINGS frame exceeds max_frame_size");
+            return true;
+        }
         const size_t frame_size = kHttp2FrameHeaderLength + static_cast<size_t>(frame_header.length);
         if (available < frame_size) {
             return false;
         }
         if (frame_header.type != Http2FrameType::Settings) {
             set_protocol_error("expected SETTINGS, got " + http2_frame_type_to_string(frame_header.type));
+            return true;
+        }
+        if ((frame_header.flags & Http2FrameFlags::kAck) != 0) {
+            set_protocol_error("unexpected SETTINGS ACK as server connection preface");
             return true;
         }
         std::string frame_bytes(frame_size, '\0');

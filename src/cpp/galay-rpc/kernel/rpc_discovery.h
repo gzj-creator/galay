@@ -195,11 +195,14 @@ public:
             endpoints.push_back(endpoint);
         }
 
-        // 触发回调
+        // 触发回调（先拷贝列表，防止回调内修改 watchers 导致迭代器失效）
         if (auto it = m_watchers.find(endpoint.service_name); it != m_watchers.end()) {
+            const auto callbacks = it->second;
             ServiceEvent event{ev_type, endpoint};
-            for (auto& callback : it->second) {
-                callback(event);
+            for (const auto& callback : callbacks) {
+                if (callback) {
+                    callback(event);
+                }
             }
         }
 
@@ -220,7 +223,10 @@ public:
         auto& endpoints = it->second;
         auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
             [&](const ServiceEndpoint& ep) {
-                return ep.instance_id == endpoint.instance_id;
+                if (!endpoint.instance_id.empty()) {
+                    return ep.instance_id == endpoint.instance_id;
+                }
+                return ep.instance_id.empty() && ep.host == endpoint.host && ep.port == endpoint.port;
             });
 
         if (ep_it == endpoints.end()) {
@@ -230,11 +236,14 @@ public:
         ServiceEndpoint removed = *ep_it;
         endpoints.erase(ep_it);
 
-        // 触发回调
+        // 触发回调（先拷贝列表，防止回调内修改 watchers 导致迭代器失效）
         if (auto wit = m_watchers.find(endpoint.service_name); wit != m_watchers.end()) {
+            const auto callbacks = wit->second;
             ServiceEvent event{ServiceEventType::REMOVED, removed};
-            for (auto& callback : wit->second) {
-                callback(event);
+            for (const auto& callback : callbacks) {
+                if (callback) {
+                    callback(event);
+                }
             }
         }
 
@@ -287,7 +296,7 @@ static_assert(ServiceRegistry<LocalServiceRegistry>, "LocalServiceRegistry must 
  * @brief 异步服务注册中心 Concept
  *
  * @details 定义异步服务注册中心必须实现的接口，用于协程环境。
- * 所有方法返回Task<void>，支持co_await。
+ * 每个操作通过 Task<std::expected<..., DiscoveryError>> 显式返回独立结果，避免并发协程间共享可变状态。
  */
 template<typename T>
 concept AsyncServiceRegistry = requires(T registry,
@@ -295,23 +304,19 @@ concept AsyncServiceRegistry = requires(T registry,
                                         const ServiceEndpoint& endpoint,
                                         ServiceWatchCallback callback) {
     // 异步注册服务
-    { registry.register_service_async(endpoint) } -> std::same_as<Task<void>>;
+    { registry.register_service_async(endpoint) } -> std::same_as<Task<std::expected<void, DiscoveryError>>>;
 
     // 异步注销服务
-    { registry.deregister_service_async(endpoint) } -> std::same_as<Task<void>>;
+    { registry.deregister_service_async(endpoint) } -> std::same_as<Task<std::expected<void, DiscoveryError>>>;
 
     // 异步发现服务
-    { registry.discover_service_async(service_name) } -> std::same_as<Task<void>>;
+    { registry.discover_service_async(service_name) } -> std::same_as<Task<std::expected<std::vector<ServiceEndpoint>, DiscoveryError>>>;
 
     // 异步监听服务变更
-    { registry.watch_service_async(service_name, callback) } -> std::same_as<Task<void>>;
+    { registry.watch_service_async(service_name, callback) } -> std::same_as<Task<std::expected<void, DiscoveryError>>>;
 
     // 异步取消监听
-    { registry.unwatch_service_async(service_name) } -> std::same_as<Task<void>>;
-
-    // 获取最后一次操作的结果
-    { registry.last_error() } -> std::same_as<DiscoveryError>;
-    { registry.last_endpoints() } -> std::same_as<std::vector<ServiceEndpoint>>;
+    { registry.unwatch_service_async(service_name) } -> std::same_as<Task<std::expected<void, DiscoveryError>>>;
 };
 
 /**
@@ -328,172 +333,169 @@ public:
     /**
      * @brief 异步注册服务
      * @param endpoint 服务端点
-     * @return 执行该操作的协程任务，完成后无结果值
+     * @return 成功时返回空值，失败时返回 DiscoveryError
      */
-    Task<void> register_service_async(const ServiceEndpoint& endpoint) {
+    Task<std::expected<void, DiscoveryError>> register_service_async(const ServiceEndpoint& endpoint) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
-            co_return;
+            co_return std::unexpected(DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout"));
         }
 
-        auto& endpoints = m_services[endpoint.service_name];
-        auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
-            [&](const ServiceEndpoint& existing) {
-                if (!endpoint.instance_id.empty()) {
-                    return existing.instance_id == endpoint.instance_id;
-                }
-                return existing.host == endpoint.host && existing.port == endpoint.port;
-            });
-
+        std::vector<ServiceWatchCallback> callbacks;
         ServiceEventType ev_type = ServiceEventType::ADDED;
-        if (ep_it != endpoints.end()) {
-            *ep_it = endpoint;
-            ev_type = ServiceEventType::UPDATED;
-        } else {
-            endpoints.push_back(endpoint);
-        }
+        {
+            AsyncUnlockGuard guard{&m_mutex};
+            auto& endpoints = m_services[endpoint.service_name];
+            auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
+                [&](const ServiceEndpoint& existing) {
+                    if (!endpoint.instance_id.empty()) {
+                        return existing.instance_id == endpoint.instance_id;
+                    }
+                    return existing.host == endpoint.host && existing.port == endpoint.port;
+                });
 
-        // 触发回调
-        if (auto it = m_watchers.find(endpoint.service_name); it != m_watchers.end()) {
-            ServiceEvent event{ev_type, endpoint};
-            for (auto& callback : it->second) {
-                callback(event);
+            if (ep_it != endpoints.end()) {
+                *ep_it = endpoint;
+                ev_type = ServiceEventType::UPDATED;
+            } else {
+                endpoints.push_back(endpoint);
+            }
+
+            if (auto it = m_watchers.find(endpoint.service_name); it != m_watchers.end()) {
+                callbacks = it->second;
             }
         }
 
-        m_last_error = DiscoveryError();
-        m_mutex.unlock();
-        co_return;
+        if (!callbacks.empty()) {
+            ServiceEvent event{ev_type, endpoint};
+            for (const auto& callback : callbacks) {
+                if (callback) {
+                    callback(event);
+                }
+            }
+        }
+
+        co_return std::expected<void, DiscoveryError>{};
     }
 
     /**
      * @brief 异步注销服务
      * @param endpoint 服务端点
-     * @return 执行该操作的协程任务，完成后无结果值
+     * @return 成功时返回空值，失败时返回 DiscoveryError
      */
-    Task<void> deregister_service_async(const ServiceEndpoint& endpoint) {
+    Task<std::expected<void, DiscoveryError>> deregister_service_async(const ServiceEndpoint& endpoint) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
-            co_return;
+            co_return std::unexpected(DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout"));
         }
 
-        auto it = m_services.find(endpoint.service_name);
-        if (it == m_services.end()) {
-            m_last_error = DiscoveryError(DiscoveryError::kNotFound, "Service not found");
-            m_mutex.unlock();
-            co_return;
-        }
+        std::vector<ServiceWatchCallback> callbacks;
+        ServiceEndpoint removed;
+        {
+            AsyncUnlockGuard guard{&m_mutex};
+            auto it = m_services.find(endpoint.service_name);
+            if (it == m_services.end()) {
+                co_return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "Service not found"));
+            }
 
-        auto& endpoints = it->second;
-        auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
-            [&](const ServiceEndpoint& ep) {
-                return ep.instance_id == endpoint.instance_id;
-            });
+            auto& endpoints = it->second;
+            auto ep_it = std::find_if(endpoints.begin(), endpoints.end(),
+                [&](const ServiceEndpoint& ep) {
+                    if (!endpoint.instance_id.empty()) {
+                        return ep.instance_id == endpoint.instance_id;
+                    }
+                    return ep.instance_id.empty() && ep.host == endpoint.host && ep.port == endpoint.port;
+                });
 
-        if (ep_it == endpoints.end()) {
-            m_last_error = DiscoveryError(DiscoveryError::kNotFound, "Instance not found");
-            m_mutex.unlock();
-            co_return;
-        }
+            if (ep_it == endpoints.end()) {
+                co_return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "Instance not found"));
+            }
 
-        ServiceEndpoint removed = *ep_it;
-        endpoints.erase(ep_it);
+            removed = *ep_it;
+            endpoints.erase(ep_it);
 
-        // 触发回调
-        if (auto wit = m_watchers.find(endpoint.service_name); wit != m_watchers.end()) {
-            ServiceEvent event{ServiceEventType::REMOVED, removed};
-            for (auto& callback : wit->second) {
-                callback(event);
+            if (auto wit = m_watchers.find(endpoint.service_name); wit != m_watchers.end()) {
+                callbacks = wit->second;
             }
         }
 
-        m_last_error = DiscoveryError();
-        m_mutex.unlock();
-        co_return;
+        if (!callbacks.empty()) {
+            ServiceEvent event{ServiceEventType::REMOVED, removed};
+            for (const auto& callback : callbacks) {
+                if (callback) {
+                    callback(event);
+                }
+            }
+        }
+
+        co_return std::expected<void, DiscoveryError>{};
     }
 
     /**
      * @brief 异步发现服务
      * @param service_name 服务名称
-     * @return 执行该操作的协程任务，完成后无结果值
+     * @return 成功时返回端点列表，失败时返回 DiscoveryError
      */
-    Task<void> discover_service_async(const std::string& service_name) {
+    Task<std::expected<std::vector<ServiceEndpoint>, DiscoveryError>> discover_service_async(const std::string& service_name) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
-            m_last_endpoints.clear();
-            co_return;
+            co_return std::unexpected(DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout"));
         }
 
+        AsyncUnlockGuard guard{&m_mutex};
         auto it = m_services.find(service_name);
         if (it == m_services.end()) {
-            m_last_endpoints.clear();
-        } else {
-            m_last_endpoints = it->second;
+            co_return std::vector<ServiceEndpoint>{};
         }
-
-        m_last_error = DiscoveryError();
-        m_mutex.unlock();
-        co_return;
+        co_return it->second;
     }
 
     /**
      * @brief 异步监听服务变更
      * @param service_name 服务名称
      * @param callback 回调函数
-     * @return 执行该操作的协程任务，完成后无结果值
+     * @return 成功时返回空值，失败时返回 DiscoveryError
      */
-    Task<void> watch_service_async(const std::string& service_name, ServiceWatchCallback callback) {
+    Task<std::expected<void, DiscoveryError>> watch_service_async(const std::string& service_name, ServiceWatchCallback callback) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
-            co_return;
+            co_return std::unexpected(DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout"));
         }
 
+        AsyncUnlockGuard guard{&m_mutex};
         m_watchers[service_name].push_back(std::move(callback));
-        m_last_error = DiscoveryError();
-        m_mutex.unlock();
-        co_return;
+        co_return std::expected<void, DiscoveryError>{};
     }
 
     /**
      * @brief 异步取消监听
      * @param service_name 服务名称
-     * @return 执行该操作的协程任务，完成后无结果值
+     * @return 成功时返回空值，失败时返回 DiscoveryError
      */
-    Task<void> unwatch_service_async(const std::string& service_name) {
+    Task<std::expected<void, DiscoveryError>> unwatch_service_async(const std::string& service_name) {
         auto lock_result = co_await m_mutex.lock();
         if (!lock_result) {
-            m_last_error = DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout");
-            co_return;
+            co_return std::unexpected(DiscoveryError(DiscoveryError::kLockTimeout, "Lock timeout"));
         }
 
+        AsyncUnlockGuard guard{&m_mutex};
         m_watchers.erase(service_name);
-        m_last_error = DiscoveryError();
-        m_mutex.unlock();
-        co_return;
+        co_return std::expected<void, DiscoveryError>{};
     }
 
-    /**
-     * @brief 获取最后一次操作的错误
-     * @return 最近一次操作记录的错误
-     */
-    DiscoveryError last_error() const { return m_last_error; }
-
-    /**
-     * @brief 获取最后一次发现的端点列表
-     * @return 最近一次服务发现取得的端点列表
-     */
-    std::vector<ServiceEndpoint> last_endpoints() const { return m_last_endpoints; }
-
 private:
+    struct AsyncUnlockGuard {
+        kernel::AsyncMutex* mutex = nullptr;
+        ~AsyncUnlockGuard() {
+            if (mutex != nullptr) {
+                mutex->unlock();
+            }
+        }
+    };
+
     kernel::AsyncMutex m_mutex;       ///< 异步互斥锁
     std::unordered_map<std::string, std::vector<ServiceEndpoint>> m_services;    ///< 服务名到端点列表的映射
     std::unordered_map<std::string, std::vector<ServiceWatchCallback>> m_watchers;  ///< 服务名到监听回调的映射
-    DiscoveryError m_last_error;      ///< 最后一次操作错误
-    std::vector<ServiceEndpoint> m_last_endpoints;  ///< 最后一次发现的端点列表
 };
 
 // 验证AsyncLocalServiceRegistry满足AsyncServiceRegistry concept
@@ -537,12 +539,13 @@ public:
             return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "No available instance"));
         }
 
-        if (!m_selector.has_value() || !same_endpoints(m_selector_endpoints, endpoints)) {
-            emplace_selector(endpoints);
-            m_selector_endpoints = endpoints;
+        auto& state = m_selectors[service_name];
+        if (!state.selector.has_value() || !same_endpoints(state.endpoints, endpoints)) {
+            emplace_selector(state.selector, endpoints);
+            state.endpoints = endpoints;
         }
 
-        auto selected = m_selector->select();
+        auto selected = state.selector->select();
 
         if (!selected) {
             return std::unexpected(DiscoveryError(DiscoveryError::kNotFound, "No available instance"));
@@ -571,6 +574,11 @@ public:
     }
 
 private:
+    struct SelectorState {
+        std::optional<Selector> selector;
+        std::vector<ServiceEndpoint> endpoints;
+    };
+
     static bool same_endpoint(const ServiceEndpoint& lhs, const ServiceEndpoint& rhs) {
         return lhs.host == rhs.host &&
                lhs.port == rhs.port &&
@@ -601,14 +609,15 @@ private:
         return weights;
     }
 
-    void emplace_selector(const std::vector<ServiceEndpoint>& endpoints) {
+    static void emplace_selector(std::optional<Selector>& selector,
+                                 const std::vector<ServiceEndpoint>& endpoints) {
         if constexpr (std::is_constructible_v<Selector, const std::vector<ServiceEndpoint>&>) {
-            m_selector.emplace(endpoints);
+            selector.emplace(endpoints);
         } else if constexpr (std::is_constructible_v<Selector,
                                                      const std::vector<ServiceEndpoint>&,
                                                      const std::vector<uint32_t>&>) {
             auto weights = endpoint_weights(endpoints);
-            m_selector.emplace(endpoints, weights);
+            selector.emplace(endpoints, weights);
         } else {
             static_assert(std::is_constructible_v<Selector, const std::vector<ServiceEndpoint>&> ||
                               std::is_constructible_v<Selector,
@@ -619,8 +628,7 @@ private:
     }
 
     Registry& m_registry;   ///< 注册中心引用
-    std::optional<Selector> m_selector;  ///< 负载均衡选择器
-    std::vector<ServiceEndpoint> m_selector_endpoints;  ///< selector对应的endpoint快照
+    std::unordered_map<std::string, SelectorState> m_selectors;  ///< 按服务维度隔离的选择器缓存
 };
 
 } // namespace galay::rpc

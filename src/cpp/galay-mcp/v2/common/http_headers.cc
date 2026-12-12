@@ -41,8 +41,11 @@ constexpr auto reflect_fields(std::type_identity<AnnotationFields>) {
 
 bool safe_header_value(std::string_view value) noexcept
 {
+    constexpr std::string_view prefix = "=?base64?";
+    constexpr std::string_view suffix = "?=";
     if (value.empty() || value.front() == ' ' || value.back() == ' ' ||
-        value.front() == '\t' || value.back() == '\t') {
+        value.front() == '\t' || value.back() == '\t' ||
+        value.starts_with(prefix) || value.ends_with(suffix)) {
         return false;
     }
     for (const unsigned char ch : value) {
@@ -62,7 +65,7 @@ std::expected<std::string, McpError> decode_header_value(std::string_view value)
     constexpr std::string_view prefix = "=?base64?";
     constexpr std::string_view suffix = "?=";
     if (value.starts_with(prefix) || value.ends_with(suffix)) {
-        if (value.size() <= prefix.size() + suffix.size() ||
+        if (value.size() < prefix.size() + suffix.size() ||
             !value.starts_with(prefix) || !value.ends_with(suffix)) {
             return std::unexpected(McpError::protocol_error("invalid encoded header value"));
         }

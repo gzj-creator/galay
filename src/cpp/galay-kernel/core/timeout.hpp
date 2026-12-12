@@ -88,8 +88,7 @@ public:
             return true;
         }
         if (expected == State::kPending) {
-            // request_wake() / take_wake() 不会离开 kPending，只有注册方在这里消费该状态并释放引用。
-            m_state.store(State::kIssued, std::memory_order_release);
+            // request_wake() / take_wake() 不会离开 kPending，只有注册方在这里通过 clear_waker() 消费该状态并释放引用。
             clear_waker();
         }
         return false;
@@ -170,15 +169,31 @@ public:
      */
     void clear_waker() noexcept
     {
-        while (m_state.load(std::memory_order_acquire) == State::kClaiming) {
+        State state = m_state.load(std::memory_order_acquire);
+        for (;;) {
+            if (state == State::kIssued) {
+                return;
+            }
+            if (state == State::kClaiming) {
 #if defined(__x86_64__) || defined(__i386__)
-            __builtin_ia32_pause();
+                __builtin_ia32_pause();
 #elif defined(__aarch64__) || defined(__arm__)
-            asm volatile("yield" ::: "memory");
+                asm volatile("yield" ::: "memory");
 #endif
+                state = m_state.load(std::memory_order_acquire);
+                continue;
+            }
+            if (m_state.compare_exchange_weak(state,
+                                              State::kClaiming,
+                                              std::memory_order_acq_rel,
+                                              std::memory_order_acquire)) {
+                Waker detached = std::move(m_waker);
+                m_waker.reset();
+                m_state.store(State::kIssued, std::memory_order_release);
+                detached.reset();
+                return;
+            }
         }
-        Waker detached = std::move(m_waker);
-        detached.reset();
     }
 
 private:
@@ -767,8 +782,7 @@ public:
 
     void arm_on_owner(std::chrono::milliseconds duration, TaskState* waiter_state) noexcept
     {
-        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
-        reset_inline_owner(ns > 0 ? static_cast<uint64_t>(ns) : 0ULL);
+        reset_inline_owner(detail::clamp_timer_delay_ns(duration));
         m_waiter_state = waiter_state;
         m_timed_out = false;
         m_operation_won = false;
@@ -1033,20 +1047,21 @@ struct WithTimeout {
             return m_inner.await_resume();
         }
         const bool timedOut = timer->timeouted();
-        // 当前协程已在执行，timer 不再需要保留独立 TaskRef。
-        timer->clear_waker();
         if (timedOut) [[unlikely]] {
             if (!check_owns_io_registration()) {
                 timer->cancel();
+                timer->clear_waker();
                 return m_inner.await_resume();
             }
             remove_timed_out_registration(m_scheduler);
             inject_timeout_result();
             timer->cancel();
+            timer->clear_waker();
         } else {
             // reactor 通常会在唤醒协程前取消绑定 timer。同步或跨线程完成路径
             // 可能尚未在 owner 线程摘链，cancel() 保证此处 O(1) 摘链回收。
             timer->cancel();
+            timer->clear_waker();
         }
         return m_inner.await_resume();
     }
@@ -1128,10 +1143,11 @@ private:
             if (!added || m_inline_timer.timed_out()) [[unlikely]] {
                 m_inner.cancel_bound_timeout_timer();
                 m_inline_timer.cancel_on_owner();
-                if (check_owns_io_registration()) {
-                    remove_timed_out_registration(scheduler);
-                    inject_timeout_result();
+                if (!check_owns_io_registration()) {
+                    return true;
                 }
+                remove_timed_out_registration(scheduler);
+                inject_timeout_result();
                 return false;
             }
             m_using_inline_timer = true;
@@ -1146,7 +1162,10 @@ private:
         if (!timer_added) {
             timer->timeout_now();
         }
-        return timer->arm_waker();
+        if (!timer->arm_waker()) {
+            return false;
+        }
+        return true;
     }
 
     template <typename Promise>

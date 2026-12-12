@@ -15,9 +15,11 @@
 #include "awaitable.h"
 #include "../common/log_macro.h"
 
+#include <fcntl.h>
 #include <sys/eventfd.h>
 #include <sys/poll.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 
@@ -342,6 +344,16 @@ inline void attach_one_shot_request(struct io_uring_sqe* sqe,
     io_uring_sqe_set_data(sqe, handle);
 }
 
+inline void prep_poll_one_shot_sqe(struct io_uring_sqe* sqe,
+                                   int fd,
+                                   unsigned poll_mask,
+                                   SqeRequestHandle* handle) noexcept {
+    io_uring_prep_poll_add(sqe, fd, poll_mask);
+    if (handle != nullptr) {
+        handle->poll_mode = true;
+    }
+}
+
 inline int ready_result_to_cqe_res(const std::expected<size_t, IOError>& result) noexcept {
     if (result.has_value()) {
         return static_cast<int>(result.value());
@@ -378,8 +390,35 @@ inline bool consume_ready_for_sequence(IOController* controller,
     return false;
 }
 
+inline bool is_fd_nonblocking(int fd) noexcept {
+    const int flags = ::fcntl(fd, F_GETFL, 0);
+    return flags >= 0 && (flags & O_NONBLOCK) != 0;
+}
+
+inline bool pop_next_cqe(struct io_uring* ring, struct io_uring_cqe& out_cqe) noexcept {
+    struct io_uring_cqe_iter iter = io_uring_cqe_iter_init(ring);
+    struct io_uring_cqe* cqe = nullptr;
+    if (!io_uring_cqe_iter_next(&iter, &cqe) || cqe == nullptr) {
+        return false;
+    }
+    out_cqe = *cqe;
+    io_uring_cqe_seen(ring, cqe);
+    return true;
+}
+
 inline bool try_immediate_recv(int fd, RecvIOContext* ctx, int& res) {
-    const auto count = ::recv(fd, ctx->m_buffer, ctx->m_length, MSG_DONTWAIT);
+    if (ctx == nullptr) {
+        res = -EINVAL;
+        return true;
+    }
+    ssize_t count = ::recv(fd, ctx->m_buffer, ctx->m_length, MSG_DONTWAIT);
+    if (count < 0 && errno == ENOTSOCK) {
+        if (!is_fd_nonblocking(fd)) {
+            res = -ENOTSOCK;
+            return true;
+        }
+        count = ::read(fd, ctx->m_buffer, ctx->m_length);
+    }
     if (count >= 0) {
         res = static_cast<int>(count);
         return true;
@@ -401,9 +440,25 @@ inline bool try_immediate_readv(int fd, ReadvIOContext* ctx, int& res) {
     if (ctx->m_iovecs.size() == 1) {
         const auto& iov = ctx->m_iovecs[0];
         n = ::recv(fd, iov.iov_base, iov.iov_len, MSG_DONTWAIT);
+        if (n < 0 && errno == ENOTSOCK) {
+            if (!is_fd_nonblocking(fd)) {
+                res = -ENOTSOCK;
+                return true;
+            }
+            n = ::read(fd, iov.iov_base, iov.iov_len);
+        }
     } else {
         msghdr msg = ctx->m_msg;
         n = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+        if (n < 0 && errno == ENOTSOCK) {
+            if (!is_fd_nonblocking(fd)) {
+                res = -ENOTSOCK;
+                return true;
+            }
+            n = ::readv(fd,
+                        ctx->m_iovecs.data(),
+                        static_cast<int>(ctx->m_iovecs.size()));
+        }
     }
 
     if (n >= 0) {
@@ -414,6 +469,153 @@ inline bool try_immediate_readv(int fd, ReadvIOContext* ctx, int& res) {
         return false;
     }
     res = -errno;
+    return true;
+}
+
+inline bool try_immediate_send(int fd, SendIOContext* ctx, int& res) {
+    if (ctx == nullptr) {
+        res = -EINVAL;
+        return true;
+    }
+    ssize_t count = ::send(fd, ctx->m_buffer, ctx->m_length, kSendNoSignalFlag | MSG_DONTWAIT);
+    if (count < 0 && errno == ENOTSOCK) {
+        if (!is_fd_nonblocking(fd)) {
+            res = -ENOTSOCK;
+            return true;
+        }
+        count = ::write(fd, ctx->m_buffer, ctx->m_length);
+    }
+    if (count >= 0) {
+        res = static_cast<int>(count);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    res = -errno;
+    return true;
+}
+
+inline bool try_immediate_writev(int fd, WritevIOContext* ctx, int& res) {
+    if (ctx == nullptr || ctx->m_iovecs.empty()) {
+        res = 0;
+        return true;
+    }
+
+    ssize_t n = 0;
+    if (ctx->m_iovecs.size() == 1) {
+        const auto& iov = ctx->m_iovecs[0];
+        n = ::send(fd, iov.iov_base, iov.iov_len, kSendNoSignalFlag | MSG_DONTWAIT);
+        if (n < 0 && errno == ENOTSOCK) {
+            if (!is_fd_nonblocking(fd)) {
+                res = -ENOTSOCK;
+                return true;
+            }
+            n = ::write(fd, iov.iov_base, iov.iov_len);
+        }
+    } else {
+        msghdr msg = ctx->m_msg;
+        n = ::sendmsg(fd, &msg, kSendNoSignalFlag | MSG_DONTWAIT);
+        if (n < 0 && errno == ENOTSOCK) {
+            if (!is_fd_nonblocking(fd)) {
+                res = -ENOTSOCK;
+                return true;
+            }
+            n = ::writev(fd,
+                         ctx->m_iovecs.data(),
+                         static_cast<int>(ctx->m_iovecs.size()));
+        }
+    }
+
+    if (n >= 0) {
+        res = static_cast<int>(n);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    res = -errno;
+    return true;
+}
+
+inline bool try_immediate_recv_from(int fd, RecvFromIOContext* ctx, int& res) {
+    if (ctx == nullptr) {
+        res = -EINVAL;
+        return true;
+    }
+    std::memset(&ctx->m_addr, 0, sizeof(ctx->m_addr));
+    socklen_t addr_len = sizeof(ctx->m_addr);
+    const ssize_t n = ::recvfrom(fd,
+                                 ctx->m_buffer,
+                                 ctx->m_length,
+                                 MSG_DONTWAIT,
+                                 reinterpret_cast<sockaddr*>(&ctx->m_addr),
+                                 &addr_len);
+    if (n >= 0) {
+        res = static_cast<int>(n);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    res = -errno;
+    return true;
+}
+
+inline bool try_immediate_send_to(int fd, SendToIOContext* ctx, int& res) {
+    if (ctx == nullptr) {
+        res = -EINVAL;
+        return true;
+    }
+    const ssize_t n = ::sendto(fd,
+                               ctx->m_buffer,
+                               ctx->m_length,
+                               kSendNoSignalFlag | MSG_DONTWAIT,
+                               ctx->m_to.sock_addr(),
+                               *ctx->m_to.addr_len());
+    if (n >= 0) {
+        res = static_cast<int>(n);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    res = -errno;
+    return true;
+}
+
+inline bool try_immediate_file_watch(int fd, FileWatchIOContext* ctx, int& res) {
+    if (ctx == nullptr) {
+        res = -EINVAL;
+        return true;
+    }
+    const ssize_t n = ::read(fd, ctx->m_buffer, ctx->m_buffer_size);
+    if (n >= 0) {
+        res = static_cast<int>(n);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    res = -errno;
+    return true;
+}
+
+template <typename Fn>
+inline bool resolve_poll_cqe(const SqeRequestHandle* handle,
+                             const struct io_uring_cqe* cqe,
+                             Fn&& try_fn,
+                             struct io_uring_cqe& out_cqe) {
+    out_cqe = *cqe;
+    out_cqe.flags = 0;
+    if (handle == nullptr || !handle->poll_mode || cqe->res < 0) {
+        return true;
+    }
+    int immediate_res = 0;
+    if (!try_fn(immediate_res)) {
+        return false;
+    }
+    out_cqe.res = immediate_res;
     return true;
 }
 
@@ -533,6 +735,12 @@ void IOUringReactor::teardown_ring() noexcept {
     m_accept_registrations.clear();
     for (auto& weak_arena : m_tracked_arenas) {
         if (auto arena = weak_arena.lock()) {
+            if (auto* ctrl = arena->state()->owner.load(std::memory_order_acquire); ctrl != nullptr) {
+                ctrl->m_uring_multishot_scheduler = nullptr;
+                ctrl->m_accept_multishot_armed = false;
+                ctrl->m_recv_multishot_armed = false;
+                ctrl->m_recvfrom_multishot_armed = false;
+            }
             arena->recycle_all_handles_on_teardown();
         }
     }
@@ -771,6 +979,7 @@ int IOUringReactor::submit_multishot_accept(IOController* controller) {
     handle->multishot_type = ACCEPT;
     handle->persistent = true;
     controller->m_accept_multishot_handle = handle;
+    controller->m_uring_multishot_scheduler = detail::current_scheduler();
     controller->m_accept_multishot_armed = true;
     return 0;
 }
@@ -823,6 +1032,10 @@ void IOUringReactor::stop_non_accepts() {
     for (auto& waker : wakers) {
         waker.wake_up();
     }
+    if (m_ring_initialized && io_uring_sq_ready(&m_ring) > 0) {
+        // Flush any pending close/cancel SQEs on the SINGLE_ISSUER owner thread before loop exit.
+        (void)submit_ring();
+    }
 }
 
 int IOUringReactor::add_connect(IOController* controller) {
@@ -839,10 +1052,14 @@ int IOUringReactor::add_connect(IOController* controller) {
         return -EAGAIN;
     }
 
+    const socklen_t len = std::min<socklen_t>(
+        *awaitable->m_host.addr_len(), sizeof(handle->addr_storage));
+    handle->addr_len = len;
+    std::memcpy(&handle->addr_storage, awaitable->m_host.sock_addr(), len);
     io_uring_prep_connect(sqe,
                           controller->m_handle.fd,
-                          awaitable->m_host.sock_addr(),
-                          *awaitable->m_host.addr_len());
+                          reinterpret_cast<const sockaddr*>(&handle->addr_storage),
+                          handle->addr_len);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -863,11 +1080,7 @@ int IOUringReactor::add_recv_one_shot(IOController* controller, RecvAwaitable* a
         return -EAGAIN;
     }
 
-    io_uring_prep_recv(sqe,
-                       controller->m_handle.fd,
-                       awaitable->m_buffer,
-                       static_cast<unsigned>(awaitable->m_length),
-                       0);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -921,6 +1134,7 @@ int IOUringReactor::submit_multishot_recv(IOController* controller) {
     handle->multishot_type = RECV;
     handle->persistent = true;
     controller->m_recv_multishot_handle = handle;
+    controller->m_uring_multishot_scheduler = detail::current_scheduler();
     controller->m_recv_multishot_armed = true;
     return 0;
 }
@@ -939,13 +1153,7 @@ int IOUringReactor::add_send(IOController* controller) {
         return -EAGAIN;
     }
 
-    prepare_send_sqe(sqe,
-                   handle,
-                   controller->m_handle.fd,
-                   awaitable->m_buffer,
-                   awaitable->m_length,
-                   0,
-                   false);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -966,16 +1174,7 @@ int IOUringReactor::add_readv_one_shot(IOController* controller, ReadvAwaitable*
         return -EAGAIN;
     }
 
-    if (awaitable->m_iovecs.size() == 1) {
-        const auto& iov = awaitable->m_iovecs[0];
-        io_uring_prep_recv(sqe,
-                           controller->m_handle.fd,
-                           iov.iov_base,
-                           static_cast<unsigned>(iov.iov_len),
-                           0);
-    } else {
-        io_uring_prep_recvmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, 0);
-    }
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1016,16 +1215,7 @@ int IOUringReactor::add_writev(IOController* controller) {
         return -EAGAIN;
     }
 
-    if (awaitable->m_iovecs.size() == 1) {
-        const auto& iov = awaitable->m_iovecs[0];
-        io_uring_prep_send(sqe,
-                           controller->m_handle.fd,
-                           iov.iov_base,
-                           static_cast<unsigned>(iov.iov_len),
-                           kSendNoSignalFlag);
-    } else {
-        io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, kSendNoSignalFlag);
-    }
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1044,7 +1234,7 @@ int IOUringReactor::add_send_file(IOController* controller) {
         return -EAGAIN;
     }
 
-    io_uring_prep_poll_add(sqe, controller->m_handle.fd, POLLOUT);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1066,6 +1256,19 @@ int IOUringReactor::add_close(IOController* controller) {
             // 不使用 emplace 的可写别名；仅在资源记账完成后消费局部恢复权。
             if (resume) { accept_resume.emplace(std::move(*resume)); }
             else { detail::store_backend_error(m_last_error_code, kNotReady, EINVAL); }
+        }
+    }
+
+    std::vector<Waker> non_accept_wakers;
+    detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
+
+    // Ensure any in-flight borrowed-DMA SQEs (e.g., regular-file read/write) are cancelled and
+    // drained before resuming parked coroutines so stack/borrowed buffers remain safe.
+    for (const auto slot : {IOController::READ, IOController::WRITE}) {
+        if (auto* state = controller->m_sqe_state[slot];
+            state != nullptr && state->in_flight_request != nullptr &&
+            !state->in_flight_request->persistent && state->in_flight_request->borrowed_dma) {
+            (void)remove(controller, slot);
         }
     }
 
@@ -1102,11 +1305,17 @@ int IOUringReactor::add_close(IOController* controller) {
     controller->m_type = IOEventType::INVALID;
     controller->m_awaitable[IOController::READ] = nullptr;
     controller->m_awaitable[IOController::WRITE] = nullptr;
+    controller->m_sequence_owner[IOController::READ] = nullptr;
+    controller->m_sequence_owner[IOController::WRITE] = nullptr;
+    detail::clear_sequence_interest_mask(controller);
     controller->invalidate_sqe_requests();
     controller->m_handle = GHandle::invalid();
 
     if (accept_resume) {
         std::move(*accept_resume).resume();
+    }
+    for (auto& waker : non_accept_wakers) {
+        waker.wake_up();
     }
     return result;
 }
@@ -1125,6 +1334,7 @@ int IOUringReactor::add_file_read(IOController* controller) {
         return -EAGAIN;
     }
 
+    handle->borrowed_dma = true;
     io_uring_prep_read(sqe,
                        controller->m_handle.fd,
                        awaitable->m_buffer,
@@ -1148,6 +1358,7 @@ int IOUringReactor::add_file_write(IOController* controller) {
         return -EAGAIN;
     }
 
+    handle->borrowed_dma = true;
     io_uring_prep_write(sqe,
                         controller->m_handle.fd,
                         awaitable->m_buffer,
@@ -1243,6 +1454,7 @@ int IOUringReactor::submit_multishot_recv_from([[maybe_unused]] IOController* co
     handle->multishot_type = RECVFROM;
     handle->persistent = true;
     controller->m_recvfrom_multishot_handle = handle;
+    controller->m_uring_multishot_scheduler = detail::current_scheduler();
     controller->m_recvfrom_multishot_armed = true;
     return 0;
 #endif
@@ -1266,16 +1478,7 @@ int IOUringReactor::add_recv_from_one_shot(IOController* controller,
         return -EAGAIN;
     }
 
-    std::memset(&awaitable->m_msg, 0, sizeof(awaitable->m_msg));
-    std::memset(&awaitable->m_addr, 0, sizeof(awaitable->m_addr));
-    awaitable->m_iov.iov_base = awaitable->m_buffer;
-    awaitable->m_iov.iov_len = awaitable->m_length;
-    awaitable->m_msg.msg_iov = &awaitable->m_iov;
-    awaitable->m_msg.msg_iovlen = 1;
-    awaitable->m_msg.msg_name = &awaitable->m_addr;
-    awaitable->m_msg.msg_namelen = sizeof(awaitable->m_addr);
-
-    io_uring_prep_recvmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, 0);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1294,15 +1497,7 @@ int IOUringReactor::add_send_to(IOController* controller) {
         return -EAGAIN;
     }
 
-    std::memset(&awaitable->m_msg, 0, sizeof(awaitable->m_msg));
-    awaitable->m_iov.iov_base = const_cast<char*>(awaitable->m_buffer);
-    awaitable->m_iov.iov_len = awaitable->m_length;
-    awaitable->m_msg.msg_iov = &awaitable->m_iov;
-    awaitable->m_msg.msg_iovlen = 1;
-    awaitable->m_msg.msg_name = const_cast<sockaddr*>(awaitable->m_to.sock_addr());
-    awaitable->m_msg.msg_namelen = *awaitable->m_to.addr_len();
-
-    io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &awaitable->m_msg, kSendNoSignalFlag);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1321,11 +1516,7 @@ int IOUringReactor::add_file_watch(IOController* controller) {
         return -EAGAIN;
     }
 
-    io_uring_prep_read(sqe,
-                       controller->m_handle.fd,
-                       awaitable->m_buffer,
-                       awaitable->m_buffer_size,
-                       0);
+    prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
     attach_one_shot_request(sqe, handle, m_submit_epoch);
     return 0;
 }
@@ -1491,12 +1682,11 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
     switch (type) {
     case RECV: {
         // Timed sequences must not let a stale CQE consume bytes into a freed buffer.
-        io_uring_prep_poll_add(sqe, controller->m_handle.fd, POLLIN);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
         break;
     }
     case SEND: {
-        auto* c = static_cast<SendIOContext*>(ctx);
-        prepare_send_sqe(sqe, handle, controller->m_handle.fd, c->m_buffer, c->m_length, 0, false);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
         break;
     }
     case ACCEPT: {
@@ -1504,10 +1694,12 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
         sockaddr* peer_addr = nullptr;
         socklen_t* peer_len = nullptr;
         if (c->m_host != nullptr) {
-            *c->m_host->addr_len() = Host::max_addr_len();
-            peer_addr = c->m_host->sock_addr();
-            peer_len = c->m_host->addr_len();
+            handle->addr_len = sizeof(handle->addr_storage);
+            std::memset(&handle->addr_storage, 0, sizeof(handle->addr_storage));
+            peer_addr = reinterpret_cast<sockaddr*>(&handle->addr_storage);
+            peer_len = &handle->addr_len;
         }
+        handle->multishot_type = ACCEPT;
         io_uring_prep_accept(sqe,
                              controller->m_handle.fd,
                              peer_addr,
@@ -1517,71 +1709,49 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
     }
     case CONNECT: {
         auto* c = static_cast<ConnectIOContext*>(ctx);
+        const socklen_t len = std::min<socklen_t>(
+            *c->m_host.addr_len(), sizeof(handle->addr_storage));
+        handle->addr_len = len;
+        std::memcpy(&handle->addr_storage, c->m_host.sock_addr(), len);
         io_uring_prep_connect(sqe,
                               controller->m_handle.fd,
-                              c->m_host.sock_addr(),
-                              *c->m_host.addr_len());
+                              reinterpret_cast<const sockaddr*>(&handle->addr_storage),
+                              handle->addr_len);
         break;
     }
     case READV: {
-        io_uring_prep_poll_add(sqe, controller->m_handle.fd, POLLIN);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
         break;
     }
     case WRITEV: {
-        auto* c = static_cast<WritevIOContext*>(ctx);
-        if (c->m_iovecs.size() == 1) {
-            const auto& iov = c->m_iovecs[0];
-            io_uring_prep_send(sqe,
-                               controller->m_handle.fd,
-                               iov.iov_base,
-                               static_cast<unsigned>(iov.iov_len),
-                               kSendNoSignalFlag);
-        } else {
-            io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &c->m_msg, kSendNoSignalFlag);
-        }
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
         break;
     }
     case FILEREAD: {
         auto* c = static_cast<FileReadIOContext*>(ctx);
+        handle->borrowed_dma = true;
         io_uring_prep_read(sqe, controller->m_handle.fd, c->m_buffer, c->m_length, c->m_offset);
         break;
     }
     case FILEWRITE: {
         auto* c = static_cast<FileWriteIOContext*>(ctx);
+        handle->borrowed_dma = true;
         io_uring_prep_write(sqe, controller->m_handle.fd, c->m_buffer, c->m_length, c->m_offset);
         break;
     }
     case RECVFROM: {
-        auto* c = static_cast<RecvFromIOContext*>(ctx);
-        std::memset(&c->m_msg, 0, sizeof(c->m_msg));
-        std::memset(&c->m_addr, 0, sizeof(c->m_addr));
-        c->m_iov.iov_base = c->m_buffer;
-        c->m_iov.iov_len = c->m_length;
-        c->m_msg.msg_iov = &c->m_iov;
-        c->m_msg.msg_iovlen = 1;
-        c->m_msg.msg_name = &c->m_addr;
-        c->m_msg.msg_namelen = sizeof(c->m_addr);
-        io_uring_prep_recvmsg(sqe, controller->m_handle.fd, &c->m_msg, 0);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
         break;
     }
     case SENDTO: {
-        auto* c = static_cast<SendToIOContext*>(ctx);
-        std::memset(&c->m_msg, 0, sizeof(c->m_msg));
-        c->m_iov.iov_base = const_cast<char*>(c->m_buffer);
-        c->m_iov.iov_len = c->m_length;
-        c->m_msg.msg_iov = &c->m_iov;
-        c->m_msg.msg_iovlen = 1;
-        c->m_msg.msg_name = const_cast<sockaddr*>(c->m_to.sock_addr());
-        c->m_msg.msg_namelen = *c->m_to.addr_len();
-        io_uring_prep_sendmsg(sqe, controller->m_handle.fd, &c->m_msg, kSendNoSignalFlag);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
         break;
     }
     case SENDFILE:
-        io_uring_prep_poll_add(sqe, controller->m_handle.fd, POLLOUT);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
         break;
     case FILEWATCH: {
-        auto* c = static_cast<FileWatchIOContext*>(ctx);
-        io_uring_prep_read(sqe, controller->m_handle.fd, c->m_buffer, c->m_buffer_size, 0);
+        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLIN, handle);
         break;
     }
     default:
@@ -1623,25 +1793,28 @@ int IOUringReactor::remove(IOController* controller, IOController::Index slot) {
         return 0;
     }
 
-    // If a one-shot SQE with borrowed awaitable addresses (&m_msg / m_host / m_buffer)
-    // has not yet been flushed to the kernel, convert it directly into IORING_OP_NOP
-    // in place so the kernel can never touch destroyed coroutine-frame memory.
+    // If a one-shot SQE has not yet been flushed to the kernel in the current submit
+    // epoch, convert it directly into IORING_OP_NOP in place.
     if (!target->persistent && target->sqe_ptr != nullptr) {
-        const unsigned mask = m_ring.sq.ring_mask;
-        for (unsigned idx = m_ring.sq.sqe_head; idx != m_ring.sq.sqe_tail; ++idx) {
-            if (&m_ring.sq.sqes[idx & mask] == target->sqe_ptr) {
-                io_uring_prep_nop(target->sqe_ptr);
-                io_uring_sqe_set_data(target->sqe_ptr, target);
-                target->sqe_ptr = nullptr;
-                return 0;
+        if (target->submit_epoch == m_submit_epoch) {
+            const unsigned mask = m_ring.sq.ring_mask;
+            for (unsigned idx = m_ring.sq.sqe_head; idx != m_ring.sq.sqe_tail; ++idx) {
+                if (&m_ring.sq.sqes[idx & mask] == target->sqe_ptr) {
+                    io_uring_prep_nop(target->sqe_ptr);
+                    io_uring_sqe_set_data(target->sqe_ptr, target);
+                    target->sqe_ptr = nullptr;
+                    target->cancelled = true;
+                    target->borrowed_dma = false;
+                    return 0;
+                }
             }
         }
         target->sqe_ptr = nullptr;
     }
 
-    // Flush any queued unsubmitted SQEs before issuing IORING_OP_ASYNC_CANCEL so
-    // cancel64 always sees the target request in the kernel.
-    if (io_uring_sq_ready(&m_ring) > 0) {
+    const bool must_drain_dma = !target->persistent && target->borrowed_dma;
+    if ((must_drain_dma || (target->persistent && target->submit_epoch == m_submit_epoch)) &&
+        io_uring_sq_ready(&m_ring) > 0) {
         const int flush_ret = submit_ring();
         if (flush_ret < 0) {
             detail::store_backend_error(
@@ -1656,14 +1829,53 @@ int IOUringReactor::remove(IOController* controller, IOController::Index slot) {
         return -EAGAIN;
     }
 
+    if (!target->persistent) {
+        target->cancelled = true;
+    }
     io_uring_prep_cancel64(sqe, reinterpret_cast<uint64_t>(target), 0);
     io_uring_sqe_set_data(sqe, nullptr);
-    if (!target->persistent) {
+    if (must_drain_dma) {
         const int cancel_ret = submit_ring();
         if (cancel_ret < 0) {
             detail::store_backend_error(
                 m_last_error_code, kNotReady, negative_ret_or_errno(cancel_ret));
             return cancel_ret;
+        }
+
+        // Only regular-file read/write SQEs pass raw user buffers to io-wq;
+        // socket/inotify operations use POLL_ADD/multishot/arena storage and never block here.
+        bool wake_seen = false;
+        while (state != nullptr && state->in_flight_request == target) {
+            struct io_uring_cqe* cqe = nullptr;
+            const int wait_ret = io_uring_wait_cqe(&m_ring, &cqe);
+            if (wait_ret == -EINTR) {
+                continue;
+            }
+            if (wait_ret < 0 || cqe == nullptr) {
+                detail::store_backend_error(
+                    m_last_error_code, kNotReady, negative_ret_or_errno(wait_ret));
+                return wait_ret < 0 ? wait_ret : -EIO;
+            }
+            unsigned count = 0;
+            struct io_uring_cqe local_cqe{};
+            while (pop_next_cqe(&m_ring, local_cqe)) {
+                void* user_data = io_uring_cqe_get_data(&local_cqe);
+                if (user_data == wake_user_data()) {
+                    wake_seen = true;
+                    m_wake_read_armed = false;
+                } else if (user_data != nullptr) {
+                    process_completion(&local_cqe);
+                }
+                ++count;
+            }
+            if (count > 0) {
+                flush_recv_buffer_pool(m_recv_buffer_pool);
+                flush_recv_buffer_pool(m_recvfrom_buffer_pool);
+            }
+        }
+        if (wake_seen) {
+            ensure_wake_read_armed();
+            notify();
         }
     }
     return 0;
@@ -1732,23 +1944,22 @@ void IOUringReactor::poll(uint64_t timeout_ns, WakeCoordinator& wake_coordinator
         }
     }
 
-    unsigned head = 0;
     unsigned count = 0;
     bool wake_triggered = false;
+    struct io_uring_cqe local_cqe{};
 
-    io_uring_for_each_cqe(&m_ring, head, cqe) {
-        void* user_data = io_uring_cqe_get_data(cqe);
+    while (pop_next_cqe(&m_ring, local_cqe)) {
+        void* user_data = io_uring_cqe_get_data(&local_cqe);
         if (user_data == wake_user_data()) {
             wake_triggered = true;
             m_wake_read_armed = false;
         } else if (user_data != nullptr) {
-            process_completion(cqe);
+            process_completion(&local_cqe);
         }
         ++count;
     }
 
     if (count > 0) {
-        io_uring_cq_advance(&m_ring, count);
         flush_recv_buffer_pool(m_recv_buffer_pool);
         flush_recv_buffer_pool(m_recvfrom_buffer_pool);
     }
@@ -1799,8 +2010,8 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     }
     cqe = &dispatch_cqe;
     auto* state = handle->state;
-    auto* controller = state != nullptr &&
-            state->generation.load(std::memory_order_acquire) == handle->generation
+    auto* controller = (!handle->cancelled && state != nullptr &&
+            state->generation.load(std::memory_order_acquire) == handle->generation)
         ? state->owner.load(std::memory_order_acquire) : nullptr;
     if (!controller) {
         // A stale accept still transfers a process fd, and stale multishot
@@ -1869,7 +2080,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     case RECV: {
         auto* awaitable = static_cast<RecvAwaitable*>(base);
         controller->m_recv_buffer_exhausted = false;
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_recv(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(RECV);
             complete_and_wake(awaitable);
         } else {
@@ -1885,7 +2102,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     }
     case SEND: {
         auto* awaitable = static_cast<SendAwaitable*>(base);
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_send(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(SEND);
             complete_and_wake(awaitable);
         } else {
@@ -1902,7 +2125,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     case READV: {
         auto* awaitable = static_cast<ReadvAwaitable*>(base);
         controller->m_recv_buffer_exhausted = false;
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_readv(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(READV);
             complete_and_wake(awaitable);
         } else {
@@ -1918,7 +2147,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     }
     case WRITEV: {
         auto* awaitable = static_cast<WritevAwaitable*>(base);
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_writev(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(WRITEV);
             complete_and_wake(awaitable);
         } else {
@@ -1969,7 +2204,15 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
         if (controller->m_recvfrom_multishot_armed) {
             process_recv_from_completion(controller, awaitable, handle, cqe);
         } else {
-            if (awaitable->handle_complete(cqe, controller->m_handle)) {
+            io_uring_cqe ready_cqe{};
+            const bool delivered = resolve_poll_cqe(
+                handle,
+                cqe,
+                [&](int& r) {
+                    return try_immediate_recv_from(controller->m_handle.fd, awaitable, r);
+                },
+                ready_cqe);
+            if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
                 controller->remove_awaitable(RECVFROM);
                 complete_and_wake(awaitable);
             } else {
@@ -1986,7 +2229,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     }
     case SENDTO: {
         auto* awaitable = static_cast<SendToAwaitable*>(base);
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_send_to(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(SENDTO);
             complete_and_wake(awaitable);
         } else {
@@ -2002,7 +2251,13 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
     }
     case FILEWATCH: {
         auto* awaitable = static_cast<FileWatchAwaitable*>(base);
-        if (awaitable->handle_complete(cqe, controller->m_handle)) {
+        io_uring_cqe ready_cqe{};
+        const bool delivered = resolve_poll_cqe(
+            handle,
+            cqe,
+            [&](int& r) { return try_immediate_file_watch(controller->m_handle.fd, awaitable, r); },
+            ready_cqe);
+        if (delivered && awaitable->handle_complete(&ready_cqe, controller->m_handle)) {
             controller->remove_awaitable(FILEWATCH);
             complete_and_wake(awaitable);
         } else {
@@ -2039,26 +2294,54 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
         controller->advance_sqe_generation(slot);
 
         SequenceProgress progress = SequenceProgress::kNeedWait;
-        if (slot == IOController::READ && (event_type == READV || event_type == RECV)) {
-            io_uring_cqe ready_cqe = *cqe;
-            bool deliver = cqe->res < 0;
-            if (cqe->res >= 0) {
-                auto* task = sequence->front();
-                int immediate_res = 0;
-                const bool ready = task != nullptr && (event_type == RECV
-                    ? try_immediate_recv(controller->m_handle.fd,
-                        static_cast<RecvIOContext*>(task->context), immediate_res)
-                    : try_immediate_readv(controller->m_handle.fd,
-                        static_cast<ReadvIOContext*>(task->context), immediate_res));
-                if (ready) {
-                    ready_cqe.res = immediate_res;
-                    deliver = true;
-                }
-            }
-            if (deliver) {
+        const int fd = controller->m_handle.fd;
+        if (event_type == RECV || event_type == READV || event_type == SEND ||
+            event_type == WRITEV || event_type == RECVFROM || event_type == SENDTO ||
+            event_type == FILEWATCH) {
+            auto* task = sequence->front();
+            io_uring_cqe ready_cqe{};
+            const bool delivered = task != nullptr && resolve_poll_cqe(
+                handle,
+                cqe,
+                [&](int& r) {
+                    switch (event_type) {
+                    case RECV:
+                        return try_immediate_recv(fd, static_cast<RecvIOContext*>(task->context), r);
+                    case READV:
+                        return try_immediate_readv(fd, static_cast<ReadvIOContext*>(task->context), r);
+                    case SEND:
+                        return try_immediate_send(fd, static_cast<SendIOContext*>(task->context), r);
+                    case WRITEV:
+                        return try_immediate_writev(fd, static_cast<WritevIOContext*>(task->context), r);
+                    case RECVFROM:
+                        return try_immediate_recv_from(
+                            fd, static_cast<RecvFromIOContext*>(task->context), r);
+                    case SENDTO:
+                        return try_immediate_send_to(
+                            fd, static_cast<SendToIOContext*>(task->context), r);
+                    case FILEWATCH:
+                        return try_immediate_file_watch(
+                            fd, static_cast<FileWatchIOContext*>(task->context), r);
+                    default:
+                        return false;
+                    }
+                },
+                ready_cqe);
+            if (delivered) {
                 progress = sequence->on_active_event(&ready_cqe, controller->m_handle);
             }
         } else {
+            if (event_type == ACCEPT && cqe->res >= 0) {
+                if (auto* task = sequence->front();
+                    task != nullptr && task->context != nullptr) {
+                    auto* accept_ctx = static_cast<AcceptIOContext*>(task->context);
+                    if (accept_ctx->m_host != nullptr && handle->addr_len > 0) {
+                        *accept_ctx->m_host = Host::from_sock_addr(
+                            reinterpret_cast<const sockaddr*>(&handle->addr_storage),
+                            handle->addr_len);
+                    }
+                }
+            }
             progress = sequence->on_active_event(cqe, controller->m_handle);
         }
         if (progress == SequenceProgress::kCompleted) {
@@ -2414,6 +2697,18 @@ void IOUringReactor::process_recv_from_completion(
     }
 
     if (more) {
+        if (controller->m_awaitable[IOController::READ] == nullptr &&
+            controller->m_sequence_owner[IOController::READ] == nullptr &&
+            controller->m_ready_recvfrom.size() >= kReadyRecvHighWaterMark &&
+            controller->m_recvfrom_multishot_handle != nullptr) {
+            if (struct io_uring_sqe* cancel_sqe = acquire_sqe(); cancel_sqe != nullptr) {
+                io_uring_prep_cancel64(
+                    cancel_sqe,
+                    reinterpret_cast<uint64_t>(controller->m_recvfrom_multishot_handle),
+                    0);
+                io_uring_sqe_set_data(cancel_sqe, nullptr);
+            }
+        }
         return;
     }
 

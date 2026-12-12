@@ -1719,13 +1719,27 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(std::str
         }
 
         EtcdWatchEvent event;
+        // proto3 JSON 序列化会省略默认枚举值 PUT(0)，因此缺失 "type" 时按协议默认值为 Put。
+        event.type = EtcdWatchEventType::Put;
 
-        if (auto type_string = find_string_view_field(event_object, "type");
-            type_string.has_value()) {
-            if (*type_string == "PUT") {
-                event.type = EtcdWatchEventType::Put;
-            } else if (*type_string == "DELETE") {
-                event.type = EtcdWatchEventType::Delete;
+        const json::Json type_field = event_object.at("type");
+        if (type_field.valid()) {
+            if (auto type_string = type_field.as_string(); type_string.has_value()) {
+                if (*type_string == "PUT" || *type_string == "0") {
+                    event.type = EtcdWatchEventType::Put;
+                } else if (*type_string == "DELETE" || *type_string == "1") {
+                    event.type = EtcdWatchEventType::Delete;
+                } else {
+                    event.type = EtcdWatchEventType::Unknown;
+                }
+            } else if (auto type_int = as_int64(type_field); type_int.has_value()) {
+                if (*type_int == 0) {
+                    event.type = EtcdWatchEventType::Put;
+                } else if (*type_int == 1) {
+                    event.type = EtcdWatchEventType::Delete;
+                } else {
+                    event.type = EtcdWatchEventType::Unknown;
+                }
             } else {
                 event.type = EtcdWatchEventType::Unknown;
             }
@@ -1742,11 +1756,6 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(std::str
                 return std::unexpected(kv_result.error());
             }
             event.kv = std::move(kv_result.value());
-            if (event.type == EtcdWatchEventType::Unknown) {
-                event.type = event.kv.value.empty()
-                    ? EtcdWatchEventType::Delete
-                    : EtcdWatchEventType::Put;
-            }
         }
 
         const json::Json prev_kv_field = event_object.at("prev_kv");
@@ -1768,6 +1777,279 @@ inline std::expected<EtcdWatchResponse, EtcdError> parse_watch_response(std::str
 
     return response;
 }
+
+inline constexpr size_t kMaxWatchHeaderBytes = 64 * 1024;
+inline constexpr size_t kMaxChunkedBodyBytes = 64 * 1024 * 1024;
+
+struct ParsedHttpHeaders
+{
+    std::optional<size_t> content_length = std::nullopt;
+    int status_code = 0;
+    bool chunked = false;
+    bool connection_close = false;
+};
+
+inline std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view header_block)
+{
+    ParsedHttpHeaders headers;
+
+    const size_t status_line_end = header_block.find("\r\n");
+    const std::string_view status_line = status_line_end == std::string_view::npos
+        ? header_block
+        : header_block.substr(0, status_line_end);
+    if (status_line.empty()) {
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http response status line"));
+    }
+    const size_t first_space = status_line.find(' ');
+    if (first_space == std::string_view::npos) {
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status line format"));
+    }
+    size_t second_space = status_line.find(' ', first_space + 1);
+    if (second_space == std::string_view::npos) {
+        second_space = status_line.size();
+    }
+
+    int status_code = 0;
+    const std::string_view status_code_view =
+        trim_ascii(status_line.substr(first_space + 1, second_space - first_space - 1));
+    auto [status_ptr, status_ec] = std::from_chars(
+        status_code_view.data(),
+        status_code_view.data() + status_code_view.size(),
+        status_code);
+    if (status_ec != std::errc() || status_ptr != status_code_view.data() + status_code_view.size()) {
+        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status code"));
+    }
+    headers.status_code = status_code;
+
+    size_t line_pos = status_line_end == std::string_view::npos
+        ? header_block.size()
+        : status_line_end + 2;
+    while (line_pos < header_block.size()) {
+        size_t line_end = header_block.find("\r\n", line_pos);
+        if (line_end == std::string_view::npos) {
+            line_end = header_block.size();
+        }
+        if (line_end == line_pos) {
+            line_pos = line_end + 2;
+            continue;
+        }
+
+        const std::string_view line = header_block.substr(line_pos, line_end - line_pos);
+        const size_t colon = line.find(':');
+        if (colon != std::string_view::npos) {
+            const std::string_view key = trim_ascii(line.substr(0, colon));
+            const std::string_view value = trim_ascii(line.substr(colon + 1));
+
+            if (equals_ascii_ignore_case(key, "content-length")) {
+                uint64_t parsed = 0;
+                auto [len_ptr, len_ec] = std::from_chars(
+                    value.data(),
+                    value.data() + value.size(),
+                    parsed);
+                if (len_ec != std::errc() || len_ptr != value.data() + value.size()) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid content-length value"));
+                }
+                if (parsed > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
+                    parsed > kMaxChunkedBodyBytes) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
+                }
+                headers.content_length = static_cast<size_t>(parsed);
+            } else if (equals_ascii_ignore_case(key, "transfer-encoding")) {
+                if (contains_ascii_token_ignore_case(value, "chunked")) {
+                    headers.chunked = true;
+                }
+            } else if (equals_ascii_ignore_case(key, "connection")) {
+                headers.connection_close = contains_ascii_token_ignore_case(value, "close");
+            }
+        }
+
+        if (line_end == header_block.size()) {
+            break;
+        }
+        line_pos = line_end + 2;
+    }
+
+    return headers;
+}
+
+class ChunkStreamDecoder
+{
+public:
+    bool append(std::string_view encoded, std::string& decoded, std::string& error)
+    {
+        if (m_complete) {
+            return true;
+        }
+        if (m_read_pos == m_buffer.size()) {
+            m_buffer.clear();
+            m_read_pos = 0;
+        }
+
+        const size_t unread = m_buffer.size() - m_read_pos;
+        if (encoded.size() > kMaxChunkBufferBytes ||
+            unread > kMaxChunkBufferBytes - encoded.size()) {
+            error = "chunk buffer exceeds maximum limit";
+            return false;
+        }
+        if (m_read_pos > 0 && m_buffer.size() > kMaxChunkBufferBytes - encoded.size()) {
+            m_buffer.erase(0, m_read_pos);
+            m_read_pos = 0;
+        }
+        m_buffer.append(encoded.data(), encoded.size());
+
+        while (!m_complete) {
+            const size_t avail = m_buffer.size() - m_read_pos;
+            if (m_state == State::kReadSize) {
+                const size_t line_end = m_buffer.find("\r\n", m_read_pos);
+                if (line_end == std::string::npos) {
+                    if (avail > kMaxWatchHeaderBytes) {
+                        error = "chunk size line exceeds maximum size";
+                        return false;
+                    }
+                    break;
+                }
+                if (line_end - m_read_pos > kMaxWatchHeaderBytes) {
+                    error = "chunk size line exceeds maximum size";
+                    return false;
+                }
+
+                std::string_view size_line = trim_ascii(
+                    std::string_view(m_buffer.data() + m_read_pos, line_end - m_read_pos));
+                const size_t ext_sep = size_line.find(';');
+                if (ext_sep != std::string_view::npos) {
+                    size_line = trim_ascii(size_line.substr(0, ext_sep));
+                }
+                if (size_line.empty()) {
+                    error = "invalid chunk size line";
+                    return false;
+                }
+
+                uint64_t chunk_size = 0;
+                auto [size_ptr, size_ec] = std::from_chars(
+                    size_line.data(),
+                    size_line.data() + size_line.size(),
+                    chunk_size,
+                    16);
+                if (size_ec != std::errc() || size_ptr != size_line.data() + size_line.size()) {
+                    error = "invalid chunk size value";
+                    return false;
+                }
+                if (chunk_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - 2)) {
+                    error = "chunk size overflows buffer bounds";
+                    return false;
+                }
+                if (chunk_size > kMaxChunkedBodyBytes) {
+                    error = "chunk size exceeds maximum limit";
+                    return false;
+                }
+
+                const size_t size_line_framing = (line_end - m_read_pos) + 2;
+                if (m_framing_bytes > kMaxChunkFramingBytes - size_line_framing) {
+                    error = "chunk framing overhead exceeds maximum limit";
+                    return false;
+                }
+                m_framing_bytes += size_line_framing;
+
+                m_read_pos = line_end + 2;
+                m_expected_size = static_cast<size_t>(chunk_size);
+                m_state = m_expected_size == 0 ? State::kReadTrailer : State::kReadData;
+                continue;
+            }
+
+            if (m_state == State::kReadData) {
+                if (avail < m_expected_size + 2) {
+                    break;
+                }
+                if (decoded.size() > kMaxChunkedBodyBytes - m_expected_size) {
+                    error = "decoded chunk exceeds maximum limit";
+                    return false;
+                }
+                if (m_buffer.compare(m_read_pos + m_expected_size, 2, "\r\n") != 0) {
+                    error = "missing CRLF after chunk data";
+                    return false;
+                }
+                if (m_framing_bytes > kMaxChunkFramingBytes - 2) {
+                    error = "chunk framing overhead exceeds maximum limit";
+                    return false;
+                }
+                m_framing_bytes += 2;
+                decoded.append(m_buffer.data() + m_read_pos, m_expected_size);
+                m_read_pos += m_expected_size + 2;
+                m_expected_size = 0;
+                m_state = State::kReadSize;
+                continue;
+            }
+
+            if (avail < 2) {
+                break;
+            }
+            if (m_buffer.compare(m_read_pos, 2, "\r\n") == 0) {
+                if (m_framing_bytes > kMaxChunkFramingBytes - 2) {
+                    error = "chunk framing overhead exceeds maximum limit";
+                    return false;
+                }
+                m_framing_bytes += 2;
+                m_complete = true;
+                m_read_pos += 2;
+                break;
+            }
+            const size_t trailer_end = m_buffer.find("\r\n\r\n", m_read_pos);
+            if (trailer_end == std::string::npos) {
+                if (avail > kMaxWatchHeaderBytes) {
+                    error = "chunk trailer exceeds maximum size";
+                    return false;
+                }
+                break;
+            }
+            if (trailer_end - m_read_pos > kMaxWatchHeaderBytes) {
+                error = "chunk trailer exceeds maximum size";
+                return false;
+            }
+            const size_t trailer_framing = (trailer_end - m_read_pos) + 4;
+            if (m_framing_bytes > kMaxChunkFramingBytes - trailer_framing) {
+                error = "chunk framing overhead exceeds maximum limit";
+                return false;
+            }
+            m_framing_bytes += trailer_framing;
+            m_complete = true;
+            m_read_pos = trailer_end + 4;
+            break;
+        }
+
+        if (m_read_pos == m_buffer.size()) {
+            m_buffer.clear();
+            m_read_pos = 0;
+        } else if (m_read_pos >= 4096 && m_read_pos * 2 >= m_buffer.size()) {
+            m_buffer.erase(0, m_read_pos);
+            m_read_pos = 0;
+        }
+        return true;
+    }
+
+    [[nodiscard]] bool complete() const noexcept
+    {
+        return m_complete;
+    }
+
+private:
+    static constexpr size_t kMaxChunkBufferBytes =
+        kMaxChunkedBodyBytes + (kMaxWatchHeaderBytes * 2) + 16;
+    static constexpr size_t kMaxChunkFramingBytes = 8ULL * 1024ULL * 1024ULL;
+
+    enum class State
+    {
+        kReadSize,
+        kReadData,
+        kReadTrailer,
+    };
+
+    std::string m_buffer;
+    size_t m_read_pos = 0;
+    size_t m_expected_size = 0;
+    size_t m_framing_bytes = 0;
+    State m_state = State::kReadSize;
+    bool m_complete = false;
+};
 
 } // namespace galay::etcd::internal
 

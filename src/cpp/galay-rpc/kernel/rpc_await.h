@@ -46,6 +46,16 @@ inline constexpr size_t kRpcMaxWritevIovecs = 1024;
 #endif
 
 inline constexpr size_t kRpcBatchZeroCopyPayloadThreshold = 512;
+inline constexpr size_t kRpcOversizedInitialAlloc = 64 * 1024;
+
+inline void prepare_progressive_oversized_buffer(
+    std::vector<char>& vec,
+    size_t total_len,
+    size_t initial_needed)
+{
+    const size_t initial_cap = std::min(total_len, std::max(kRpcOversizedInitialAlloc, initial_needed));
+    vec.resize(initial_cap);
+}
 
 /**
  * @brief 准备环形缓冲区的读取窗口
@@ -110,6 +120,19 @@ public:
     /// @return 读取窗口准备成功时返回 true，否则返回 false
     bool prepare_read_window()
     {
+        if (m_direct_vec != nullptr && m_direct_filled < m_direct_target_total) {
+            if (m_direct_filled == m_direct_vec->size()) {
+                const size_t next_cap = std::min(
+                    m_direct_target_total,
+                    std::max(kRpcOversizedInitialAlloc, m_direct_vec->size() * 2));
+                m_direct_vec->resize(next_cap);
+            }
+            m_read_iovecs[0] = iovec{
+                m_direct_vec->data() + m_direct_filled,
+                m_direct_vec->size() - m_direct_filled};
+            m_read_iov_count = 1;
+            return true;
+        }
         if (m_direct_ptr != nullptr && m_direct_remaining > 0) {
             m_read_iovecs[0] = iovec{m_direct_ptr, m_direct_remaining};
             m_read_iov_count = 1;
@@ -149,6 +172,17 @@ public:
     /// @return 无返回值
     void on_bytes_received(size_t bytes_read)
     {
+        if (m_direct_vec != nullptr && m_direct_filled < m_direct_target_total) {
+            const size_t rem = m_direct_target_total - m_direct_filled;
+            const size_t step = bytes_read < rem ? bytes_read : rem;
+            m_direct_filled += step;
+            if (m_direct_filled >= m_direct_target_total) {
+                m_direct_vec = nullptr;
+                m_direct_target_total = 0;
+                m_direct_filled = 0;
+            }
+            return;
+        }
         if (m_direct_ptr != nullptr && m_direct_remaining > 0) {
             const size_t step = bytes_read < m_direct_remaining ? bytes_read : m_direct_remaining;
             m_direct_ptr += step;
@@ -179,12 +213,43 @@ protected:
     /// @brief 设置超大帧直接读取目标缓冲区（绕过 RingBuffer 容量上限）
     void set_direct_read_target(char* ptr, size_t len) noexcept
     {
+        m_direct_vec = nullptr;
+        m_direct_target_total = 0;
+        m_direct_filled = 0;
         m_direct_ptr = len > 0 ? ptr : nullptr;
         m_direct_remaining = len;
     }
 
+    /// @brief 启动按块渐进扩容的超大帧直接读取（避免仅凭 16 字节帧头提交 16MB 内存）
+    void begin_progressive_direct_read(std::vector<char>& vec,
+                                       size_t total_len,
+                                       size_t initial_filled)
+    {
+        m_direct_ptr = nullptr;
+        m_direct_remaining = 0;
+        if (initial_filled >= total_len) {
+            vec.resize(total_len);
+            m_direct_vec = nullptr;
+            m_direct_target_total = 0;
+            m_direct_filled = 0;
+            return;
+        }
+        if (vec.size() < initial_filled || vec.empty()) {
+            prepare_progressive_oversized_buffer(vec, total_len, initial_filled);
+        }
+        m_direct_vec = &vec;
+        m_direct_target_total = total_len;
+        m_direct_filled = initial_filled;
+    }
+
     /// @brief 查询剩余待直接读取字节数
-    size_t direct_read_remaining() const noexcept { return m_direct_remaining; }
+    size_t direct_read_remaining() const noexcept
+    {
+        if (m_direct_vec != nullptr && m_direct_filled < m_direct_target_total) {
+            return m_direct_target_total - m_direct_filled;
+        }
+        return m_direct_remaining;
+    }
 
     /// @brief 设置读取错误
     /// @param error 错误信息
@@ -200,6 +265,9 @@ private:
     size_t m_read_iov_count = 0;                  ///< 读取iovec数量
     char* m_direct_ptr = nullptr;                 ///< 超大帧直接读取缓冲区指针
     size_t m_direct_remaining = 0;                ///< 超大帧剩余待读字节数
+    std::vector<char>* m_direct_vec = nullptr;    ///< 按需渐进扩容目标缓冲区
+    size_t m_direct_target_total = 0;             ///< 超大帧总目标字节数
+    size_t m_direct_filled = 0;                   ///< 超大帧已读字节数
     std::optional<RpcError> m_error;              ///< 可选的错误信息
 };
 

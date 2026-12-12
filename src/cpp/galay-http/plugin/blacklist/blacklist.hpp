@@ -110,9 +110,18 @@ struct BlackListConfig {
         return *this;
     }
 
+    /**
+     * @brief 设置连接状态表最大追踪条目数（0 表示无限制）。
+     */
+    BlackListConfig& set_max_tracked_entries(std::size_t max_entries) noexcept {
+        max_tracked_entries = max_entries;
+        return *this;
+    }
+
     Policy policy = IntervalBlockPolicy{}; ///< 当前 blacklist 策略。
     ClientKeyMode client_key_mode = ClientKeyMode::IpOnly; ///< 客户端地址聚合方式。
     bool close_blocked_socket = true; ///< 返回 false 前是否关闭已接入的 socket。
+    std::size_t max_tracked_entries = ConnInfoStorage::kDefaultMaxEntries; ///< 连接追踪表容量上限。
     std::unordered_set<std::string> exclude_ips; ///< 不受 blacklist 策略限制的客户端 IP 列表。
 };
 
@@ -202,6 +211,7 @@ public:
 
         const bool include_port =
             m_config.client_key_mode == BlackListConfig::ClientKeyMode::IpAndPort;
+        m_storage.set_max_entries(m_config.max_tracked_entries);
         ConnInfo& conn_info = m_storage.get_or_create_conn_info(host, include_port);
         const auto now = std::chrono::steady_clock::now();
         const bool allowed = std::visit(

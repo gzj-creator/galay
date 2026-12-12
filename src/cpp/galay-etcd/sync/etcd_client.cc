@@ -33,9 +33,6 @@ using namespace internal;
 namespace
 {
 
-constexpr size_t kMaxWatchHeaderBytes = 64 * 1024;
-constexpr size_t kMaxChunkedBodyBytes = 64 * 1024 * 1024;
-
 bool is_timeout_errno(int error_number)
 {
     return error_number == EAGAIN || error_number == EWOULDBLOCK || error_number == ETIMEDOUT;
@@ -191,209 +188,6 @@ EtcdVoidResult send_all(int fd, std::string_view payload)
     return {};
 }
 
-struct ParsedHttpHeaders
-{
-    std::optional<size_t> content_length = std::nullopt;
-    int status_code = 0;
-    bool chunked = false;
-    bool connection_close = false;
-};
-
-std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::string_view header_block)
-{
-    ParsedHttpHeaders headers;
-
-    const size_t status_line_end = header_block.find("\r\n");
-    const std::string_view status_line = status_line_end == std::string_view::npos
-        ? header_block
-        : header_block.substr(0, status_line_end);
-    if (status_line.empty()) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http response status line"));
-    }
-    const size_t first_space = status_line.find(' ');
-    if (first_space == std::string_view::npos) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status line format"));
-    }
-    size_t second_space = status_line.find(' ', first_space + 1);
-    if (second_space == std::string_view::npos) {
-        second_space = status_line.size();
-    }
-
-    int status_code = 0;
-    const std::string_view status_code_view = trim_ascii(status_line.substr(first_space + 1, second_space - first_space - 1));
-    const char* code_begin = status_code_view.data();
-    const char* code_end = code_begin + status_code_view.size();
-    auto [status_ptr, status_ec] = std::from_chars(code_begin, code_end, status_code);
-    if (status_ec != std::errc() || status_ptr != code_end) {
-        return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid http status code"));
-    }
-    headers.status_code = status_code;
-
-    size_t line_pos = status_line_end == std::string_view::npos
-        ? header_block.size()
-        : status_line_end + 2;
-    while (line_pos < header_block.size()) {
-        size_t line_end = header_block.find("\r\n", line_pos);
-        if (line_end == std::string_view::npos) {
-            line_end = header_block.size();
-        }
-        if (line_end == line_pos) {
-            line_pos = line_end + 2;
-            continue;
-        }
-
-        const std::string_view line = header_block.substr(line_pos, line_end - line_pos);
-        const size_t colon = line.find(':');
-        if (colon != std::string_view::npos) {
-            const std::string_view key = trim_ascii(line.substr(0, colon));
-            const std::string_view value = trim_ascii(line.substr(colon + 1));
-
-            if (equals_ascii_ignore_case(key, "content-length")) {
-                uint64_t parsed = 0;
-                const char* len_begin = value.data();
-                const char* len_end = len_begin + value.size();
-                auto [len_ptr, len_ec] = std::from_chars(len_begin, len_end, parsed);
-                if (len_ec != std::errc() || len_ptr != len_end) {
-                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "invalid content-length value"));
-                }
-                if (parsed > static_cast<uint64_t>(std::numeric_limits<size_t>::max()) ||
-                    parsed > kMaxChunkedBodyBytes) {
-                    return std::unexpected(EtcdError(EtcdErrorType::kParse, "content-length value too large"));
-                }
-                headers.content_length = static_cast<size_t>(parsed);
-            } else if (equals_ascii_ignore_case(key, "transfer-encoding")) {
-                if (contains_ascii_token_ignore_case(value, "chunked")) {
-                    headers.chunked = true;
-                }
-            } else if (equals_ascii_ignore_case(key, "connection")) {
-                if (contains_ascii_token_ignore_case(value, "close")) {
-                    headers.connection_close = true;
-                }
-            }
-        }
-
-        if (line_end == header_block.size()) {
-            break;
-        }
-        line_pos = line_end + 2;
-    }
-
-    return headers;
-}
-
-enum class ChunkDecodeState
-{
-    Complete,
-    Incomplete,
-    Error,
-};
-
-struct ChunkDecodeResult
-{
-    std::string body;
-    std::string error;
-    size_t consumed = 0;
-    ChunkDecodeState state = ChunkDecodeState::Incomplete;
-};
-
-ChunkDecodeResult decode_chunked_body(std::string_view raw)
-{
-    ChunkDecodeResult result;
-    size_t pos = 0;
-    std::string decoded;
-    decoded.reserve(std::min(raw.size(), kMaxChunkedBodyBytes));
-
-    auto make_error = [](const std::string& message) {
-        ChunkDecodeResult res;
-        res.state = ChunkDecodeState::Error;
-        res.error = message;
-        return res;
-    };
-
-    while (true) {
-        const size_t line_end = raw.find("\r\n", pos);
-        if (line_end == std::string_view::npos) {
-            if (raw.size() - pos > kMaxWatchHeaderBytes) {
-                return make_error("chunk size line exceeds maximum size");
-            }
-            return result;
-        }
-        if (line_end - pos > kMaxWatchHeaderBytes) {
-            return make_error("chunk size line exceeds maximum size");
-        }
-
-        std::string_view size_line = trim_ascii(raw.substr(pos, line_end - pos));
-        const size_t ext_sep = size_line.find(';');
-        if (ext_sep != std::string_view::npos) {
-            size_line = trim_ascii(size_line.substr(0, ext_sep));
-        }
-        if (size_line.empty()) {
-            return make_error("invalid chunk size line");
-        }
-
-        uint64_t chunk_size = 0;
-        auto [size_ptr, size_ec] = std::from_chars(
-            size_line.data(),
-            size_line.data() + size_line.size(),
-            chunk_size,
-            16);
-        if (size_ec != std::errc() || size_ptr != size_line.data() + size_line.size()) {
-            return make_error("invalid chunk size value");
-        }
-
-        pos = line_end + 2;
-        if (chunk_size == 0) {
-            if (raw.size() - pos < 2) {
-                return result;
-            }
-            if (raw.compare(pos, 2, "\r\n") == 0) {
-                result.state = ChunkDecodeState::Complete;
-                result.body = std::move(decoded);
-                result.consumed = pos + 2;
-                return result;
-            }
-            const size_t trailer_end = raw.find("\r\n\r\n", pos);
-            if (trailer_end == std::string_view::npos) {
-                if (raw.size() - pos > kMaxWatchHeaderBytes) {
-                    return make_error("chunk trailer exceeds maximum size");
-                }
-                return result;
-            }
-            if (trailer_end - pos > kMaxWatchHeaderBytes) {
-                return make_error("chunk trailer exceeds maximum size");
-            }
-            result.state = ChunkDecodeState::Complete;
-            result.body = std::move(decoded);
-            result.consumed = trailer_end + 4;
-            return result;
-        }
-
-        if (chunk_size > static_cast<uint64_t>(std::numeric_limits<size_t>::max() - 2)) {
-            return make_error("chunk size overflows buffer bounds");
-        }
-        if (chunk_size > kMaxChunkedBodyBytes) {
-            return make_error("chunk size exceeds maximum limit");
-        }
-        const size_t body_size = static_cast<size_t>(chunk_size);
-        if (pos > std::numeric_limits<size_t>::max() - body_size - 2) {
-            return make_error("chunk size overflows buffer bounds");
-        }
-        if (decoded.size() > kMaxChunkedBodyBytes - body_size) {
-            return make_error("chunked body exceeds maximum limit");
-        }
-        if (raw.size() - pos < body_size + 2) {
-            return result;
-        }
-
-        decoded.append(raw.data() + pos, body_size);
-        pos += body_size;
-        if (raw.compare(pos, 2, "\r\n") != 0) {
-            return make_error("missing CRLF after chunk data");
-        }
-        pos += 2;
-    }
-}
-
 struct HttpResponseData
 {
     std::string body;
@@ -419,22 +213,21 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
     std::optional<ParsedHttpHeaders> headers = std::nullopt;
     size_t header_end = std::string::npos;
     bool peer_closed = false;
+    ChunkStreamDecoder chunk_decoder;
+    std::string chunked_body;
+    std::string chunk_error;
 
     while (true) {
         if (headers.has_value()) {
             const size_t body_offset = header_end + 4;
 
             if (headers->chunked) {
-                auto chunked = decode_chunked_body(std::string_view(raw.data() + body_offset, raw.size() - body_offset));
-                if (chunked.state == ChunkDecodeState::Complete) {
+                if (chunk_decoder.complete()) {
                     return HttpResponseData{
-                        .body = std::move(chunked.body),
+                        .body = std::move(chunked_body),
                         .status_code = headers->status_code,
                         .connection_close = headers->connection_close || peer_closed,
                     };
-                }
-                if (chunked.state == ChunkDecodeState::Error) {
-                    return std::unexpected(EtcdError(EtcdErrorType::kParse, chunked.error));
                 }
             } else if (headers->content_length.has_value()) {
                 const size_t content_length = headers->content_length.value();
@@ -464,6 +257,16 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
 
         const ssize_t recv_bytes = ::recv(fd, buffer.data(), buffer.size(), 0);
         if (recv_bytes > 0) {
+            if (headers.has_value() && headers->chunked) {
+                if (!chunk_decoder.append(
+                        std::string_view(buffer.data(), static_cast<size_t>(recv_bytes)),
+                        chunked_body,
+                        chunk_error)) {
+                    return std::unexpected(EtcdError(EtcdErrorType::kParse, chunk_error));
+                }
+                continue;
+            }
+
             raw.append(buffer.data(), static_cast<size_t>(recv_bytes));
             if (!headers.has_value()) {
                 header_end = raw.find("\r\n\r\n");
@@ -492,6 +295,19 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
                             EtcdErrorType::kParse,
                             "response missing content-length or chunked encoding"));
                     }
+
+                    if (headers->chunked) {
+                        const size_t body_offset = header_end + 4;
+                        if (raw.size() > body_offset) {
+                            if (!chunk_decoder.append(
+                                    std::string_view(raw.data() + body_offset, raw.size() - body_offset),
+                                    chunked_body,
+                                    chunk_error)) {
+                                return std::unexpected(EtcdError(EtcdErrorType::kParse, chunk_error));
+                            }
+                            raw.resize(body_offset);
+                        }
+                    }
                 }
             }
             continue;
@@ -505,10 +321,9 @@ std::expected<HttpResponseData, EtcdError> recv_http_response(
 
             const size_t body_offset = header_end + 4;
             if (headers->chunked) {
-                auto chunked = decode_chunked_body(std::string_view(raw.data() + body_offset, raw.size() - body_offset));
-                if (chunked.state == ChunkDecodeState::Complete) {
+                if (chunk_decoder.complete()) {
                     return HttpResponseData{
-                        .body = std::move(chunked.body),
+                        .body = std::move(chunked_body),
                         .status_code = headers->status_code,
                         .connection_close = true,
                     };

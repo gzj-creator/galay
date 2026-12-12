@@ -164,59 +164,36 @@ hmac_sha256(const std::vector<uint8_t>& key, const std::string& data)
     return std::vector<uint8_t>(digest.begin(), digest.end());
 }
 
-struct AsyncMutexUnlockGuard
+struct CloseWaitersFallbackGuard
 {
-    std::shared_ptr<galay::kernel::AsyncMutex> mutex;
+    std::vector<std::shared_ptr<detail::MongoCloseWaiter>> waiters;
 
-    explicit AsyncMutexUnlockGuard(std::shared_ptr<galay::kernel::AsyncMutex> m) noexcept
-        : mutex(std::move(m))
+    explicit CloseWaitersFallbackGuard(
+        std::vector<std::shared_ptr<detail::MongoCloseWaiter>>&& w) noexcept
+        : waiters(std::move(w))
     {
     }
 
-    AsyncMutexUnlockGuard(const AsyncMutexUnlockGuard&) = delete;
-    AsyncMutexUnlockGuard& operator=(const AsyncMutexUnlockGuard&) = delete;
+    CloseWaitersFallbackGuard(const CloseWaitersFallbackGuard&) = delete;
+    CloseWaitersFallbackGuard& operator=(const CloseWaitersFallbackGuard&) = delete;
 
-    AsyncMutexUnlockGuard(AsyncMutexUnlockGuard&& other) noexcept
-        : mutex(std::move(other.mutex))
-    {
-    }
-
-    ~AsyncMutexUnlockGuard() noexcept
-    {
-        if (mutex != nullptr) {
-            mutex->unlock();
-        }
-    }
-};
-
-struct CloseWaiterFallbackGuard
-{
-    std::shared_ptr<detail::MongoOffSchedulerCloseState> state;
-
-    explicit CloseWaiterFallbackGuard(
-        std::shared_ptr<detail::MongoOffSchedulerCloseState> s) noexcept
-        : state(std::move(s))
-    {
-    }
-
-    CloseWaiterFallbackGuard(const CloseWaiterFallbackGuard&) = delete;
-    CloseWaiterFallbackGuard& operator=(const CloseWaiterFallbackGuard&) = delete;
-
-    CloseWaiterFallbackGuard(CloseWaiterFallbackGuard&& other) noexcept
-        : state(std::move(other.state))
+    CloseWaitersFallbackGuard(CloseWaitersFallbackGuard&& other) noexcept
+        : waiters(std::move(other.waiters))
     {
     }
 
     void disarm() noexcept
     {
-        state.reset();
+        waiters.clear();
     }
 
-    ~CloseWaiterFallbackGuard() noexcept
+    ~CloseWaitersFallbackGuard() noexcept
     {
-        if (state != nullptr) {
-            // 协程帧在调度器停止时提前销毁：兜底唤醒等待者，防止悬挂死锁。
-            (void)state->waiter.notify(std::expected<void, IOError>{});
+        for (auto& waiter : waiters) {
+            if (waiter != nullptr) {
+                // 协程帧在调度器停止时提前销毁：兜底唤醒所有同调度器关闭等待者。
+                (void)waiter->notify(std::expected<void, IOError>{});
+            }
         }
     }
 };
@@ -232,18 +209,22 @@ Task<void> close_mongo_socket_holder_task(std::shared_ptr<AsyncTcpSocket> holder
     co_return;
 }
 
-Task<void> close_mongo_socket_with_waiter_task(
+Task<void> close_mongo_socket_with_waiters_task(
     std::shared_ptr<AsyncTcpSocket> holder,
-    std::shared_ptr<detail::MongoOffSchedulerCloseState> state,
-    CloseWaiterFallbackGuard fallback_guard)
+    std::vector<std::shared_ptr<detail::MongoCloseWaiter>> waiters,
+    CloseWaitersFallbackGuard fallback_guard)
 {
     std::expected<void, IOError> close_res{};
-    if (holder != nullptr) {
+    if (holder != nullptr &&
+        (holder->get_controller() != nullptr || holder->handle() != GHandle::invalid())) {
         close_res = co_await holder->close();
     }
-    if (state != nullptr) {
-        // notify 返回 false 仅表示等待方已超时或提前取消，无需额外处理。
-        (void)state->waiter.notify(std::move(close_res));
+    for (auto& waiter : waiters) {
+        if (waiter != nullptr) {
+            std::expected<void, IOError> copy = close_res;
+            // notify 返回 false 仅表示等待方已超时或提前取消，无需额外处理。
+            (void)waiter->notify(std::move(copy));
+        }
     }
     fallback_guard.disarm();
     co_return;
@@ -506,6 +487,29 @@ MongoError make_server_error(MongoReply&& reply, std::string_view default_messag
 namespace detail
 {
 
+int32_t reserve_session_request_id_block(MongoAsyncSession& session, size_t count) noexcept
+{
+    if (count == 0) {
+        count = 1;
+    }
+    if (session.next_request_id <= 0) {
+        session.next_request_id = 1;
+    }
+
+    const int64_t max_request_id = std::numeric_limits<int32_t>::max();
+    const int64_t first_candidate = static_cast<int64_t>(session.next_request_id);
+    if (first_candidate + static_cast<int64_t>(count) - 1 > max_request_id) {
+        session.next_request_id = 1;
+    }
+
+    const int32_t first = session.next_request_id;
+    const int64_t next_candidate = static_cast<int64_t>(first) + static_cast<int64_t>(count);
+    session.next_request_id = (next_candidate > max_request_id)
+        ? 1
+        : static_cast<int32_t>(next_candidate);
+    return first;
+}
+
 void retire_mongo_socket_safely(IOScheduler* scheduler, AsyncTcpSocket&& socket) noexcept
 {
     if (socket.get_controller() == nullptr && socket.handle() == GHandle::invalid()) {
@@ -520,52 +524,63 @@ void retire_mongo_socket_safely(IOScheduler* scheduler, AsyncTcpSocket&& socket)
             if (task.is_valid() && galay::kernel::schedule_task(scheduler, std::move(task))) {
                 return;
             }
-            // scheduler 已停止时安全同步释放句柄。
+            // scheduler 已停止时安全释放句柄。
             auto local_close = holder->close();
+            (void)local_close;
             return;
         }
     }
 
-    if (scheduler == nullptr || galay::kernel::detail::current_scheduler() == scheduler) {
-        auto local_close = socket.close();
-        return;
-    }
-    auto fallback_close = socket.close();
+    auto local_close = socket.close();
+    (void)local_close;
 }
 
-bool schedule_mongo_socket_close_with_waiter(
+void retire_mongo_socket_and_notify_waiters(
     IOScheduler* scheduler,
     AsyncTcpSocket&& socket,
-    std::shared_ptr<MongoOffSchedulerCloseState>& out_state) noexcept
+    std::vector<std::shared_ptr<MongoCloseWaiter>>&& waiters) noexcept
 {
-    if (scheduler == nullptr) {
-        auto local_close = socket.close();
-        return false;
+    if (waiters.empty()) {
+        retire_mongo_socket_safely(scheduler, std::move(socket));
+        return;
     }
 
-    std::shared_ptr<MongoOffSchedulerCloseState> state(
-        new (std::nothrow) MongoOffSchedulerCloseState());
-    std::shared_ptr<AsyncTcpSocket> holder(
-        new (std::nothrow) AsyncTcpSocket(std::move(socket)));
-    if (state == nullptr || holder == nullptr) {
-        if (holder != nullptr) {
-            auto local_close = holder->close();
-        } else {
-            auto local_close = socket.close();
+    auto notify_all_sync = [&](const std::expected<void, IOError>& res) noexcept {
+        for (auto& waiter : waiters) {
+            if (waiter != nullptr) {
+                std::expected<void, IOError> copy = res;
+                // notify 返回 false 仅表示等待方已取消，无需额外处理。
+                (void)waiter->notify(std::move(copy));
+            }
         }
-        return false;
+    };
+
+    if (socket.get_controller() == nullptr && socket.handle() == GHandle::invalid()) {
+        notify_all_sync(std::unexpected(IOError(galay::kernel::kClosed, 0)));
+        return;
     }
 
-    auto task = close_mongo_socket_with_waiter_task(
-        holder, state, CloseWaiterFallbackGuard(state));
-    if (!task.is_valid() || !galay::kernel::schedule_task(scheduler, std::move(task))) {
-        // 调度器已停止且不再驱动事件循环，安全同步关闭。
-        auto local_close = holder->close();
-        return false;
+    if (scheduler != nullptr) {
+        std::shared_ptr<AsyncTcpSocket> holder(
+            new (std::nothrow) AsyncTcpSocket(std::move(socket)));
+        if (holder != nullptr) {
+            std::vector<std::shared_ptr<MongoCloseWaiter>> fallback_copy = waiters;
+            auto task = close_mongo_socket_with_waiters_task(
+                holder,
+                std::move(waiters),
+                CloseWaitersFallbackGuard(std::move(fallback_copy)));
+            if (task.is_valid() && galay::kernel::schedule_task(scheduler, std::move(task))) {
+                return;
+            }
+            auto local_close = holder->close();
+            (void)local_close;
+            return;
+        }
     }
 
-    out_state = std::move(state);
-    return true;
+    auto local_close = socket.close();
+    (void)local_close;
+    notify_all_sync(std::expected<void, IOError>{});
 }
 
 } // namespace detail
@@ -580,7 +595,7 @@ struct AsyncMongoClientInternals
     };
 
     struct ConnectFlowState {
-        AsyncMongoClient& client;
+        detail::MongoAsyncSession& session;
         MongoConfig config;
         std::string auth_db;
         std::string auth_client_nonce;
@@ -591,8 +606,8 @@ struct AsyncMongoClientInternals
         AuthPhase auth_phase = AuthPhase::HelloReply;
         bool auth_enabled = false;
 
-        ConnectFlowState(AsyncMongoClient& client_ref, MongoConfig cfg)
-            : client(client_ref)
+        ConnectFlowState(detail::MongoAsyncSession& session_ref, MongoConfig cfg)
+            : session(session_ref)
             , config(std::move(cfg))
         {
         }
@@ -621,7 +636,7 @@ struct AsyncMongoClientInternals
             encoded_request.clear();
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                client.next_request_id(),
+                detail::reserve_session_request_id_block(session, 1),
                 hello);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -677,7 +692,7 @@ struct AsyncMongoClientInternals
             encoded_request.clear();
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                client.next_request_id(),
+                detail::reserve_session_request_id_block(session, 1),
                 sasl_start);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -804,7 +819,7 @@ struct AsyncMongoClientInternals
             encoded_request.clear();
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                client.next_request_id(),
+                detail::reserve_session_request_id_block(session, 1),
                 sasl_continue);
             if (!encoded) {
                 co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -854,7 +869,7 @@ struct AsyncMongoClientInternals
             encoded_request.clear();
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                client.next_request_id(),
+                detail::reserve_session_request_id_block(session, 1),
                 final_continue);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -873,21 +888,83 @@ struct AsyncMongoClientInternals
         }
     };
 
-    static void mark_closed(AsyncMongoClient& client) noexcept
+    static void mark_closed(detail::MongoAsyncSession& session) noexcept
     {
-        client.m_is_closed = true;
-        client.m_last_server_request_id = 0;
-        client.m_ring_buffer.clear();
-        client.m_decode_scratch.clear();
+        session.is_closed = true;
+        session.last_server_request_id = 0;
+        session.ring_buffer.clear();
+        session.decode_scratch.clear();
     }
+
+    struct OpSessionGuard
+    {
+        std::shared_ptr<detail::MongoAsyncSession> session;
+        bool active = false;
+
+        OpSessionGuard(std::shared_ptr<detail::MongoAsyncSession> s,
+                       bool is_connect_op) noexcept
+            : session(std::move(s))
+        {
+            if (session == nullptr) {
+                return;
+            }
+            if (is_connect_op) {
+                auto stale_waiters = std::move(session->pending_close_waiters);
+                session->close_requested = false;
+                session->is_closed = true;
+                session->op_active = true;
+                active = true;
+                for (auto& w : stale_waiters) {
+                    if (w != nullptr) {
+                        (void)w->notify(std::expected<void, IOError>{});
+                    }
+                }
+            } else if (!session->close_requested && !session->is_closed) {
+                session->op_active = true;
+                active = true;
+            }
+        }
+
+        OpSessionGuard(const OpSessionGuard&) = delete;
+        OpSessionGuard& operator=(const OpSessionGuard&) = delete;
+
+        ~OpSessionGuard() noexcept
+        {
+            if (session == nullptr) {
+                return;
+            }
+            bool need_retire = false;
+            AsyncTcpSocket sock_to_retire;
+            IOScheduler* sched = session->scheduler;
+            std::vector<std::shared_ptr<detail::MongoCloseWaiter>> waiters;
+            if (active) {
+                session->op_active = false;
+                if (session->close_requested) {
+                    session->is_closed = true;
+                    session->socket_used = true;
+                    session->last_server_request_id = 0;
+                    session->ring_buffer.clear();
+                    session->decode_scratch.clear();
+                    sock_to_retire = std::move(session->m_socket);
+                    waiters = std::move(session->pending_close_waiters);
+                    need_retire = true;
+                }
+            }
+            session->op_mutex.unlock();
+            if (need_retire) {
+                detail::retire_mongo_socket_and_notify_waiters(
+                    sched, std::move(sock_to_retire), std::move(waiters));
+            }
+        }
+    };
 
     struct WireFlightGuard
     {
-        AsyncMongoClient* client = nullptr;
+        std::shared_ptr<detail::MongoAsyncSession> session;
         bool in_flight = true;
 
-        explicit WireFlightGuard(AsyncMongoClient& c) noexcept
-            : client(&c)
+        explicit WireFlightGuard(std::shared_ptr<detail::MongoAsyncSession> s) noexcept
+            : session(std::move(s))
         {
         }
 
@@ -901,14 +978,21 @@ struct AsyncMongoClientInternals
 
         ~WireFlightGuard() noexcept
         {
-            if (in_flight && client != nullptr) {
-                client->close_detached();
+            if (in_flight && session != nullptr) {
+                session->is_closed = true;
+                session->close_requested = true;
+                const int fd = session->m_socket.handle().fd;
+                if (fd >= 0) {
+                    if (::shutdown(fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+                        // 套接字可能尚未连接或已关闭。
+                    }
+                }
             }
         }
     };
 
     static void copy_ring_prefix(
-        const galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring,
+        const detail::MongoRingBuffer& ring,
         char* dst,
         size_t len) noexcept
     {
@@ -922,30 +1006,30 @@ struct AsyncMongoClientInternals
         }
     }
 
-    static Task<std::expected<size_t, IOError>> writev_once(AsyncMongoClient& client,
-                                                           std::array<struct iovec, 3>& iovecs,
+    static Task<std::expected<size_t, IOError>> writev_once(detail::MongoAsyncSession& session,
+                                                            std::array<struct iovec, 3>& iovecs,
+                                                            size_t count)
+    {
+        auto awaitable = session.m_socket.writev(iovecs, count);
+        if (session.config.is_send_timeout_enabled()) {
+            co_return co_await awaitable.timeout(session.config.send_timeout);
+        }
+        co_return co_await awaitable;
+    }
+
+    static Task<std::expected<size_t, IOError>> readv_once(detail::MongoAsyncSession& session,
+                                                           std::array<struct iovec, 2>& iovecs,
                                                            size_t count)
     {
-        auto awaitable = client.m_socket.writev(iovecs, count);
-        if (client.m_config.is_send_timeout_enabled()) {
-            co_return co_await awaitable.timeout(client.m_config.send_timeout);
+        auto awaitable = session.m_socket.readv(iovecs, count);
+        if (session.config.is_recv_timeout_enabled()) {
+            co_return co_await awaitable.timeout(session.config.recv_timeout);
         }
         co_return co_await awaitable;
     }
 
-    static Task<std::expected<size_t, IOError>> readv_once(AsyncMongoClient& client,
-                                                          std::array<struct iovec, 2>& iovecs,
-                                                          size_t count)
-    {
-        auto awaitable = client.m_socket.readv(iovecs, count);
-        if (client.m_config.is_recv_timeout_enabled()) {
-            co_return co_await awaitable.timeout(client.m_config.recv_timeout);
-        }
-        co_return co_await awaitable;
-    }
-
-    static Task<std::expected<void, MongoError>> connect_socket(AsyncMongoClient& client,
-                                                               const MongoConfig& config)
+    static Task<std::expected<void, MongoError>> connect_socket(detail::MongoAsyncSession& client,
+                                                                const MongoConfig& config)
     {
         if (config.host.empty() || config.port == 0) {
             co_return std::unexpected(MongoError(
@@ -953,10 +1037,10 @@ struct AsyncMongoClientInternals
                 "Mongo host and port must be non-empty"));
         }
 
-        if (client.m_scheduler == nullptr) {
+        if (client.scheduler == nullptr) {
             auto* current = galay::kernel::detail::current_scheduler();
             if (current != nullptr && current->type() == galay::kernel::kIOScheduler) {
-                client.m_scheduler = static_cast<IOScheduler*>(current);
+                client.scheduler = static_cast<IOScheduler*>(current);
             }
         }
 
@@ -974,15 +1058,15 @@ struct AsyncMongoClientInternals
         const auto ip_type = host.is_ipv6()
             ? galay::kernel::IPType::IPV6
             : galay::kernel::IPType::IPV4;
-        if (client.m_socket_used ||
+        if (client.socket_used ||
             client.m_socket.handle().fd < 0 ||
-            client.m_socket_ip_type != ip_type) {
+            client.socket_ip_type != ip_type) {
             if (const int old_fd = client.m_socket.handle().fd; old_fd >= 0) {
                 if (::shutdown(old_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
                     MONGO_LOG_DEBUG("[connect]", "shutdown previous socket failed");
                 }
                 auto close_prev = co_await MongoCloseAwaitable(
-                    client.m_scheduler, std::move(client.m_socket));
+                    client.scheduler, std::move(client.m_socket));
                 if (!close_prev.has_value()) {
                     MONGO_LOG_DEBUG("[connect]", "close previous socket returned error");
                 }
@@ -991,10 +1075,20 @@ struct AsyncMongoClientInternals
             if (!created.has_value()) {
                 co_return std::unexpected(map_io_error(created.error(), MongoErrorType::kConnection));
             }
+            if (client.close_requested) {
+                detail::retire_mongo_socket_safely(client.scheduler, std::move(*created));
+                co_return std::unexpected(MongoError(
+                    MongoErrorType::kConnectionClosed,
+                    "Mongo client closed during connect"));
+            }
             client.m_socket = std::move(*created);
-            client.m_socket_ip_type = ip_type;
+            client.socket_ip_type = ip_type;
+        } else if (client.close_requested) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kConnectionClosed,
+                "Mongo client closed during connect"));
         }
-        client.m_socket_used = true;
+        client.socket_used = true;
 
         auto non_block_result = client.m_socket.option().handle_non_block();
         if (!non_block_result.has_value()) {
@@ -1019,17 +1113,17 @@ struct AsyncMongoClientInternals
     }
 
     static std::expected<std::optional<protocol::MongoMessage>, MongoError>
-    try_parse_message(AsyncMongoClient& client)
+    try_parse_message(detail::MongoAsyncSession& session)
     {
         struct iovec read_iovecs[2];
-        const size_t read_iovecs_count = client.m_ring_buffer.get_read_iovecs(read_iovecs, 2);
+        const size_t read_iovecs_count = session.ring_buffer.get_read_iovecs(read_iovecs, 2);
         if (read_iovecs_count == 0) {
             return std::optional<protocol::MongoMessage>{};
         }
 
         auto decode_view_or_err = prepare_decode_view(
             std::span<const struct iovec>(read_iovecs, read_iovecs_count),
-            client.m_decode_scratch);
+            session.decode_scratch);
         if (!decode_view_or_err) {
             return std::unexpected(decode_view_or_err.error());
         }
@@ -1044,37 +1138,37 @@ struct AsyncMongoClientInternals
             return std::unexpected(message.error());
         }
 
-        client.m_ring_buffer.consume(static_cast<size_t>(view.msg_len));
+        session.ring_buffer.consume(static_cast<size_t>(view.msg_len));
         return std::optional<protocol::MongoMessage>(std::move(message.value()));
     }
 
     static Task<std::expected<protocol::MongoMessage, MongoError>>
-    recv_message(AsyncMongoClient& client,
-                MongoErrorType io_error_type,
-                std::string_view closed_message,
-                std::string_view no_space_message)
+    recv_message(detail::MongoAsyncSession& session,
+                 MongoErrorType io_error_type,
+                 std::string_view closed_message,
+                 std::string_view no_space_message)
     {
         while (true) {
-            if (client.m_ring_buffer.readable() >= 16) {
+            if (session.ring_buffer.readable() >= 16) {
                 char header_bytes[16]{};
-                copy_ring_prefix(client.m_ring_buffer, header_bytes, sizeof(header_bytes));
+                copy_ring_prefix(session.ring_buffer, header_bytes, sizeof(header_bytes));
                 const int32_t frame_len = read_int32_le(header_bytes);
                 if (frame_len < 16) {
-                    mark_closed(client);
+                    mark_closed(session);
                     co_return std::unexpected(MongoError(
                         MongoErrorType::kProtocol,
                         "Invalid Mongo message length in response"));
                 }
                 if (static_cast<size_t>(frame_len) > kAsyncMaxMessageSize) {
-                    mark_closed(client);
+                    mark_closed(session);
                     co_return std::unexpected(MongoError(
                         MongoErrorType::kProtocol,
                         "Mongo message exceeds max supported size"));
                 }
 
                 const size_t frame_size = static_cast<size_t>(frame_len);
-                if (frame_size > client.m_ring_buffer.capacity()) {
-                    const size_t buffered = std::min(client.m_ring_buffer.readable(), frame_size);
+                if (frame_size > session.ring_buffer.capacity()) {
+                    const size_t buffered = std::min(session.ring_buffer.readable(), frame_size);
                     std::vector<char> large_frame;
                     const size_t initial_alloc = std::min(
                         frame_size,
@@ -1083,8 +1177,8 @@ struct AsyncMongoClientInternals
                             : frame_size);
                     large_frame.resize(initial_alloc);
                     if (buffered > 0) {
-                        copy_ring_prefix(client.m_ring_buffer, large_frame.data(), buffered);
-                        client.m_ring_buffer.consume(buffered);
+                        copy_ring_prefix(session.ring_buffer, large_frame.data(), buffered);
+                        session.ring_buffer.consume(buffered);
                     }
 
                     size_t got = buffered;
@@ -1102,14 +1196,14 @@ struct AsyncMongoClientInternals
                         direct_iovecs[0].iov_base = large_frame.data() + got;
                         direct_iovecs[0].iov_len = large_frame.size() - got;
                         auto read_result = flatten_io_task_result(
-                            co_await readv_once(client, direct_iovecs, 1),
+                            co_await readv_once(session, direct_iovecs, 1),
                             io_error_type);
                         if (!read_result.has_value()) {
-                            mark_closed(client);
+                            mark_closed(session);
                             co_return std::unexpected(std::move(read_result.error()));
                         }
                         if (read_result.value() == 0) {
-                            mark_closed(client);
+                            mark_closed(session);
                             co_return std::unexpected(
                                 MongoError(MongoErrorType::kConnectionClosed,
                                            std::string(closed_message)));
@@ -1120,16 +1214,16 @@ struct AsyncMongoClientInternals
                     auto decoded = protocol::MongoProtocol::decode_message(
                         large_frame.data(), frame_size);
                     if (!decoded) {
-                        mark_closed(client);
+                        mark_closed(session);
                         co_return std::unexpected(std::move(decoded.error()));
                     }
                     co_return std::move(decoded.value());
                 }
             }
 
-            auto message_or_err = try_parse_message(client);
+            auto message_or_err = try_parse_message(session);
             if (!message_or_err) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(std::move(message_or_err.error()));
             }
             if (message_or_err->has_value()) {
@@ -1137,9 +1231,9 @@ struct AsyncMongoClientInternals
             }
 
             struct iovec read_iovecs[2];
-            const size_t count = client.m_ring_buffer.get_write_iovecs(read_iovecs, 2);
+            const size_t count = session.ring_buffer.get_write_iovecs(read_iovecs, 2);
             if (count == 0) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kRecv, std::string(no_space_message)));
             }
@@ -1150,23 +1244,23 @@ struct AsyncMongoClientInternals
             }
 
             auto read_result = flatten_io_task_result(
-                co_await readv_once(client, borrowed_iovecs, count),
+                co_await readv_once(session, borrowed_iovecs, count),
                 io_error_type);
             if (!read_result.has_value()) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(std::move(read_result.error()));
             }
             if (read_result.value() == 0) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
-            client.m_ring_buffer.produce(read_result.value());
+            session.ring_buffer.produce(read_result.value());
         }
     }
 
     static Task<std::expected<bool, MongoError>> send_segments(
-        AsyncMongoClient& client,
+        detail::MongoAsyncSession& session,
         std::span<const SendSegment> segments,
         MongoErrorType io_error_type,
         std::string_view closed_message)
@@ -1182,20 +1276,20 @@ struct AsyncMongoClientInternals
         while (sent < total_len) {
             const size_t iov_count = fill_send_iovecs_from_segments(borrowed_iovecs, segments, sent);
             if (iov_count == 0) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "sendSegments produced empty iovecs"));
             }
 
             auto write_result = flatten_io_task_result(
-                co_await writev_once(client, borrowed_iovecs, iov_count),
+                co_await writev_once(session, borrowed_iovecs, iov_count),
                 io_error_type);
             if (!write_result.has_value()) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(std::move(write_result.error()));
             }
             if (write_result.value() == 0) {
-                mark_closed(client);
+                mark_closed(session);
                 co_return std::unexpected(
                     MongoError(MongoErrorType::kConnectionClosed, std::string(closed_message)));
             }
@@ -1206,7 +1300,8 @@ struct AsyncMongoClientInternals
         co_return true;
     }
 
-    static MongoConnectAwaitable connect(AsyncMongoClient& client, MongoConfig config)
+    static MongoConnectAwaitable connect(std::shared_ptr<detail::MongoAsyncSession> session,
+                                         MongoConfig config)
     {
         if (config.seeds.size() > 1 ||
             !config.topology.replica_set_name.empty() ||
@@ -1219,63 +1314,63 @@ struct AsyncMongoClientInternals
             config.host = config.seeds.front().host;
             config.port = config.seeds.front().port;
         }
-
-        if (client.m_op_mutex == nullptr) {
-            client.m_op_mutex = std::make_shared<galay::kernel::AsyncMutex>();
+        if (session == nullptr) {
+            co_return std::unexpected(MongoError(MongoErrorType::kInternal,
+                                                 "Mongo session is uninitialized"));
         }
-        auto op_mutex = client.m_op_mutex;
-        co_await op_mutex->lock();
-        AsyncMutexUnlockGuard lock_guard(std::move(op_mutex));
 
-        mark_closed(client);
+        co_await session->op_mutex.lock();
+        OpSessionGuard session_guard(session, true);
 
-        ConnectFlowState state(client, std::move(config));
+        mark_closed(*session);
+
+        ConnectFlowState state(*session, std::move(config));
         auto init_result = state.initialize();
         if (!init_result.has_value()) {
             co_return std::unexpected(std::move(init_result.error()));
         }
 
         auto connect_result = flatten_mongo_task_result(
-            co_await connect_socket(client, state.config),
+            co_await connect_socket(*session, state.config),
             MongoErrorType::kConnection);
         if (!connect_result.has_value()) {
-            mark_closed(client);
+            mark_closed(*session);
             co_return std::unexpected(std::move(connect_result.error()));
         }
 
-        WireFlightGuard flight_guard(client);
+        WireFlightGuard flight_guard(session);
         while (true) {
             const std::array<SendSegment, 1> segments{{
                 SendSegment{state.encoded_request.data(), state.encoded_request.size()}
             }};
             auto send_result = flatten_mongo_task_result(
                 co_await send_segments(
-                    client,
+                    *session,
                     std::span<const SendSegment>(segments),
                     MongoErrorType::kSend,
                     "Connection closed during connect/auth request send"),
                 MongoErrorType::kSend);
             if (!send_result.has_value()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(std::move(send_result.error()));
             }
 
             auto message_result = flatten_mongo_task_result(
                 co_await recv_message(
-                    client,
+                    *session,
                     MongoErrorType::kRecv,
                     "Connection closed while receiving connect/auth reply",
                     "No writable ring buffer space while receiving connect/auth reply"),
                 MongoErrorType::kRecv);
             if (!message_result.has_value()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(std::move(message_result.error()));
             }
-            client.m_last_server_request_id = message_result->header.request_id;
+            session->last_server_request_id = message_result->header.request_id;
 
             MongoReply reply(std::move(message_result->body), message_result->flags);
             if (!reply.ok()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(make_server_error(
                     std::move(reply),
                     "Mongo connect/auth command failed"));
@@ -1285,12 +1380,17 @@ struct AsyncMongoClientInternals
                 co_await state.handle_reply(std::move(reply)),
                 MongoErrorType::kAuth);
             if (!next_result.has_value()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(std::move(next_result.error()));
             }
             if (next_result.value()) {
+                if (session->close_requested) {
+                    co_return std::unexpected(MongoError(
+                        MongoErrorType::kConnectionClosed,
+                        "Mongo client closed during connect"));
+                }
                 flight_guard.finish_cleanly();
-                client.m_is_closed = false;
+                session->is_closed = false;
                 if (state.auth_enabled) {
                     MONGO_LOG_INFO("[client]", "Mongo connected and authenticated successfully to {}:{}",
                                  state.config.host,
@@ -1305,7 +1405,7 @@ struct AsyncMongoClientInternals
         }
     }
 
-    static MongoCommandAwaitable command(AsyncMongoClient& client,
+    static MongoCommandAwaitable command(std::shared_ptr<detail::MongoAsyncSession> session,
                                          std::string database,
                                          MongoDocument command)
     {
@@ -1313,20 +1413,19 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "database name must not be empty"));
         }
-        auto op_mutex = client.m_op_mutex;
-        if (op_mutex == nullptr) {
+        if (session == nullptr) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await op_mutex->lock();
-        AsyncMutexUnlockGuard lock_guard(std::move(op_mutex));
+        co_await session->op_mutex.lock();
+        OpSessionGuard session_guard(session, false);
 
-        if (client.m_is_closed) {
+        if (!session_guard.active) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
 
-        const int32_t request_id = client.next_request_id();
+        const int32_t request_id = detail::reserve_session_request_id_block(*session, 1);
         std::array<char, 4> request_id_le{};
         write_int32_le(request_id_le.data(), request_id);
 
@@ -1335,11 +1434,11 @@ struct AsyncMongoClientInternals
         size_t send_segment_count = 0;
 
         if (is_simple_ping_command(command, database)) {
-            if (client.m_ping_encoded_template.empty() || client.m_ping_template_db != database) {
-                client.m_ping_template_db = database;
-                client.m_ping_encoded_template.clear();
+            if (session->ping_encoded_template.empty() || session->ping_template_db != database) {
+                session->ping_template_db = database;
+                session->ping_encoded_template.clear();
                 auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
-                    client.m_ping_encoded_template,
+                    session->ping_encoded_template,
                     0,
                     command,
                     database);
@@ -1348,16 +1447,16 @@ struct AsyncMongoClientInternals
                 }
             }
 
-            if (client.m_ping_encoded_template.size() < 8) {
+            if (session->ping_encoded_template.size() < 8) {
                 co_return std::unexpected(MongoError(MongoErrorType::kInternal,
                                                      "Invalid cached ping template"));
             }
 
-            send_segments[0] = SendSegment{client.m_ping_encoded_template.data(), 4};
+            send_segments[0] = SendSegment{session->ping_encoded_template.data(), 4};
             send_segments[1] = SendSegment{request_id_le.data(), request_id_le.size()};
             send_segments[2] = SendSegment{
-                client.m_ping_encoded_template.data() + 8,
-                client.m_ping_encoded_template.size() - 8
+                session->ping_encoded_template.data() + 8,
+                session->ping_encoded_template.size() - 8
             };
             send_segment_count = 3;
         } else {
@@ -1373,10 +1472,10 @@ struct AsyncMongoClientInternals
             send_segment_count = 1;
         }
 
-        WireFlightGuard flight_guard(client);
+        WireFlightGuard flight_guard(session);
         auto send_result = flatten_mongo_task_result(
             co_await AsyncMongoClientInternals::send_segments(
-                client,
+                *session,
                 std::span<const SendSegment>(send_segments.data(), send_segment_count),
                 MongoErrorType::kSend,
                 "Connection closed during command send"),
@@ -1387,22 +1486,22 @@ struct AsyncMongoClientInternals
 
         auto message_result = flatten_mongo_task_result(
             co_await recv_message(
-                client,
+                *session,
                 MongoErrorType::kRecv,
                 "Connection closed while receiving command reply",
                 "No writable ring buffer space while receiving command reply"),
             MongoErrorType::kRecv);
         if (!message_result.has_value()) {
-            mark_closed(client);
+            mark_closed(*session);
             co_return std::unexpected(std::move(message_result.error()));
         }
         if (message_result->header.response_to != request_id) {
-            mark_closed(client);
+            mark_closed(*session);
             co_return std::unexpected(MongoError(
                 MongoErrorType::kProtocol,
                 "Response responseTo does not match sent requestId"));
         }
-        client.m_last_server_request_id = message_result->header.request_id;
+        session->last_server_request_id = message_result->header.request_id;
         flight_guard.finish_cleanly();
 
         MongoReply reply(std::move(message_result->body), message_result->flags);
@@ -1413,28 +1512,28 @@ struct AsyncMongoClientInternals
         co_return std::move(reply);
     }
 
-    static MongoVoidCommandAwaitable send_more_to_come(AsyncMongoClient& client,
-                                                       std::string database,
-                                                       MongoDocument command)
+    static MongoVoidCommandAwaitable send_more_to_come(
+        std::shared_ptr<detail::MongoAsyncSession> session,
+        std::string database,
+        MongoDocument command)
     {
         if (database.empty() && !command.has("$db")) {
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "database name must not be empty"));
         }
-        auto op_mutex = client.m_op_mutex;
-        if (op_mutex == nullptr) {
+        if (session == nullptr) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await op_mutex->lock();
-        AsyncMutexUnlockGuard lock_guard(std::move(op_mutex));
+        co_await session->op_mutex.lock();
+        OpSessionGuard session_guard(session, false);
 
-        if (client.m_is_closed) {
+        if (!session_guard.active) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
 
-        const int32_t request_id = client.next_request_id();
+        const int32_t request_id = detail::reserve_session_request_id_block(*session, 1);
         std::string encoded_request;
         auto encoded = protocol::MongoProtocol::append_op_msg_with_database(
             encoded_request,
@@ -1446,13 +1545,13 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
         }
 
-        WireFlightGuard flight_guard(client);
+        WireFlightGuard flight_guard(session);
         const std::array<SendSegment, 1> segments{{
             SendSegment{encoded_request.data(), encoded_request.size()}
         }};
         auto send_result = flatten_mongo_task_result(
             co_await AsyncMongoClientInternals::send_segments(
-                client,
+                *session,
                 std::span<const SendSegment>(segments),
                 MongoErrorType::kSend,
                 "Connection closed during moreToCome send"),
@@ -1464,42 +1563,43 @@ struct AsyncMongoClientInternals
         co_return std::expected<void, MongoError>{};
     }
 
-    static MongoCommandAwaitable recv_reply(AsyncMongoClient& client, bool check_ok)
+    static MongoCommandAwaitable recv_reply(
+        std::shared_ptr<detail::MongoAsyncSession> session,
+        bool check_ok)
     {
-        auto op_mutex = client.m_op_mutex;
-        if (op_mutex == nullptr) {
+        if (session == nullptr) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await op_mutex->lock();
-        AsyncMutexUnlockGuard lock_guard(std::move(op_mutex));
+        co_await session->op_mutex.lock();
+        OpSessionGuard session_guard(session, false);
 
-        if (client.m_is_closed) {
+        if (!session_guard.active) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
 
-        WireFlightGuard flight_guard(client);
+        WireFlightGuard flight_guard(session);
         auto message_result = flatten_mongo_task_result(
             co_await recv_message(
-                client,
+                *session,
                 MongoErrorType::kRecv,
                 "Connection closed while receiving continuation reply",
                 "No writable ring buffer space while receiving continuation reply"),
             MongoErrorType::kRecv);
         if (!message_result.has_value()) {
-            mark_closed(client);
+            mark_closed(*session);
             co_return std::unexpected(std::move(message_result.error()));
         }
-        if (client.m_last_server_request_id > 0 &&
+        if (session->last_server_request_id > 0 &&
             message_result->header.response_to != 0 &&
-            message_result->header.response_to != client.m_last_server_request_id) {
-            mark_closed(client);
+            message_result->header.response_to != session->last_server_request_id) {
+            mark_closed(*session);
             co_return std::unexpected(MongoError(
                 MongoErrorType::kProtocol,
                 "Continuation responseTo does not match previous server requestId"));
         }
-        client.m_last_server_request_id = message_result->header.request_id;
+        session->last_server_request_id = message_result->header.request_id;
         flight_guard.finish_cleanly();
 
         MongoReply reply(std::move(message_result->body), message_result->flags);
@@ -1509,7 +1609,7 @@ struct AsyncMongoClientInternals
         co_return std::move(reply);
     }
 
-    static MongoPipelineAwaitable pipeline(AsyncMongoClient& client,
+    static MongoPipelineAwaitable pipeline(std::shared_ptr<detail::MongoAsyncSession> session,
                                            std::string database,
                                            std::span<const MongoDocument> commands)
     {
@@ -1525,22 +1625,22 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam,
                                                  "Pipeline commands exceed supported size"));
         }
-
-        auto op_mutex = client.m_op_mutex;
-        if (op_mutex == nullptr) {
+        if (session == nullptr) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await op_mutex->lock();
-        AsyncMutexUnlockGuard lock_guard(std::move(op_mutex));
 
-        if (client.m_is_closed) {
+        co_await session->op_mutex.lock();
+        OpSessionGuard session_guard(session, false);
+
+        if (!session_guard.active) {
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
 
         std::vector<MongoPipelineResponse> responses(commands.size());
-        const int32_t first_request_id = client.reserve_request_id_block(commands.size());
+        const int32_t first_request_id =
+            detail::reserve_session_request_id_block(*session, commands.size());
         for (size_t i = 0; i < commands.size(); ++i) {
             responses[i].request_id = static_cast<int32_t>(
                 static_cast<int64_t>(first_request_id) + static_cast<int64_t>(i));
@@ -1550,18 +1650,18 @@ struct AsyncMongoClientInternals
             database,
             first_request_id,
             commands,
-            client.m_pipeline_reserve_per_command);
+            session->pipeline_reserve_per_command);
         if (!encoded_batch) {
             co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded_batch.error()));
         }
 
-        WireFlightGuard flight_guard(client);
+        WireFlightGuard flight_guard(session);
         const std::array<SendSegment, 1> send_segments{{
             SendSegment{encoded_batch->data(), encoded_batch->size()}
         }};
         auto send_result = flatten_mongo_task_result(
             co_await AsyncMongoClientInternals::send_segments(
-                client,
+                *session,
                 std::span<const SendSegment>(send_segments),
                 MongoErrorType::kSend,
                 "Connection closed during pipeline send"),
@@ -1574,19 +1674,19 @@ struct AsyncMongoClientInternals
         while (received < responses.size()) {
             auto message_result = flatten_mongo_task_result(
                 co_await recv_message(
-                    client,
+                    *session,
                     MongoErrorType::kRecv,
                     "Connection closed while receiving pipeline replies",
                     "No writable ring buffer space while receiving pipeline replies"),
                 MongoErrorType::kRecv);
             if (!message_result.has_value()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(std::move(message_result.error()));
             }
 
             const int32_t response_to = message_result->header.response_to;
             if (response_to <= 0) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(MongoError(MongoErrorType::kProtocol,
                                                      "Pipeline response has invalid responseTo"));
             }
@@ -1594,7 +1694,7 @@ struct AsyncMongoClientInternals
             const int64_t index_i64 =
                 static_cast<int64_t>(response_to) - static_cast<int64_t>(first_request_id);
             if (index_i64 < 0 || index_i64 >= static_cast<int64_t>(responses.size())) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline responseTo does not match any in-flight requestId"));
@@ -1602,18 +1702,18 @@ struct AsyncMongoClientInternals
 
             auto& slot = responses[static_cast<size_t>(index_i64)];
             if (slot.request_id != response_to) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline responseTo does not map to expected requestId"));
             }
             if (slot.reply.has_value() || slot.error.has_value()) {
-                mark_closed(client);
+                mark_closed(*session);
                 co_return std::unexpected(MongoError(
                     MongoErrorType::kProtocol,
                     "Pipeline received duplicate response for the same requestId"));
             }
-            client.m_last_server_request_id = message_result->header.request_id;
+            session->last_server_request_id = message_result->header.request_id;
 
             MongoReply reply(std::move(message_result->body), message_result->flags);
             if (reply.ok()) {
@@ -1630,31 +1730,17 @@ struct AsyncMongoClientInternals
     }
 };
 
+std::shared_ptr<detail::MongoAsyncSession>& AsyncMongoClient::ensure_session() const
+{
+    if (m_session == nullptr) {
+        m_session = std::make_shared<detail::MongoAsyncSession>(m_scheduler, m_config);
+    }
+    return m_session;
+}
+
 int32_t AsyncMongoClient::reserve_request_id_block(size_t count)
 {
-    if (count == 0) {
-        count = 1;
-    }
-
-    if (m_next_request_id <= 0) {
-        m_next_request_id = 1;
-    }
-
-    const int64_t max_request_id = std::numeric_limits<int32_t>::max();
-    const int64_t first_candidate = static_cast<int64_t>(m_next_request_id);
-    if (first_candidate + static_cast<int64_t>(count) - 1 > max_request_id) {
-        m_next_request_id = 1;
-    }
-
-    const int32_t first = m_next_request_id;
-    const int64_t next_candidate = static_cast<int64_t>(first) + static_cast<int64_t>(count);
-    if (next_candidate > max_request_id) {
-        m_next_request_id = 1;
-    } else {
-        m_next_request_id = static_cast<int32_t>(next_candidate);
-    }
-
-    return first;
+    return detail::reserve_session_request_id_block(*ensure_session(), count);
 }
 
 int32_t AsyncMongoClient::next_request_id()
@@ -1662,14 +1748,26 @@ int32_t AsyncMongoClient::next_request_id()
     return reserve_request_id_block(1);
 }
 
+AsyncTcpSocket& AsyncMongoClient::socket()
+{
+    return ensure_session()->m_socket;
+}
+
+detail::MongoRingBuffer& AsyncMongoClient::ring_buffer()
+{
+    return ensure_session()->ring_buffer;
+}
+
+const detail::MongoRingBuffer& AsyncMongoClient::ring_buffer() const
+{
+    return ensure_session()->ring_buffer;
+}
+
 AsyncMongoClient::AsyncMongoClient(IOScheduler* scheduler,
                                    AsyncMongoConfig config)
     : m_scheduler(scheduler)
-    , m_op_mutex(std::make_shared<galay::kernel::AsyncMutex>())
     , m_config(std::move(config))
-    , m_ring_buffer(m_config.buffer_size > 0 ? m_config.buffer_size
-                                             : galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent>::kDefaultCapacity)
-    , m_pipeline_reserve_per_command(std::max<size_t>(32, m_config.pipeline_reserve_per_command))
+    , m_session(std::make_shared<detail::MongoAsyncSession>(m_scheduler, m_config))
 {
 }
 
@@ -1680,23 +1778,9 @@ AsyncMongoClient::~AsyncMongoClient() noexcept
 
 AsyncMongoClient::AsyncMongoClient(AsyncMongoClient&& other) noexcept
     : m_scheduler(std::exchange(other.m_scheduler, nullptr))
-    , m_op_mutex(std::move(other.m_op_mutex))
     , m_config(std::move(other.m_config))
-    , m_socket(std::move(other.m_socket))
-    , m_ring_buffer(std::move(other.m_ring_buffer))
-    , m_decode_scratch(std::move(other.m_decode_scratch))
-    , m_ping_template_db(std::move(other.m_ping_template_db))
-    , m_ping_encoded_template(std::move(other.m_ping_encoded_template))
-    , m_pipeline_reserve_per_command(other.m_pipeline_reserve_per_command)
-    , m_next_request_id(other.m_next_request_id)
-    , m_last_server_request_id(other.m_last_server_request_id)
-    , m_socket_ip_type(other.m_socket_ip_type)
-    , m_socket_used(other.m_socket_used)
-    , m_is_closed(other.m_is_closed)
+    , m_session(std::move(other.m_session))
 {
-    other.m_last_server_request_id = 0;
-    other.m_socket_used = true;
-    other.m_is_closed = true;
 }
 
 AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
@@ -1704,29 +1788,70 @@ AsyncMongoClient& AsyncMongoClient::operator=(AsyncMongoClient&& other) noexcept
     if (this != &other) {
         close_detached();
         m_scheduler = std::exchange(other.m_scheduler, nullptr);
-        m_op_mutex = std::move(other.m_op_mutex);
-        m_socket_ip_type = other.m_socket_ip_type;
-        m_socket_used = other.m_socket_used;
-        m_is_closed = other.m_is_closed;
         m_config = std::move(other.m_config);
-        m_socket = std::move(other.m_socket);
-        m_ring_buffer = std::move(other.m_ring_buffer);
-        m_decode_scratch = std::move(other.m_decode_scratch);
-        m_ping_template_db = std::move(other.m_ping_template_db);
-        m_ping_encoded_template = std::move(other.m_ping_encoded_template);
-        m_pipeline_reserve_per_command = other.m_pipeline_reserve_per_command;
-        m_next_request_id = other.m_next_request_id;
-        m_last_server_request_id = other.m_last_server_request_id;
-        other.m_last_server_request_id = 0;
-        other.m_socket_used = true;
-        other.m_is_closed = true;
+        m_session = std::move(other.m_session);
     }
     return *this;
 }
 
+MongoCloseAwaitable AsyncMongoClient::close() noexcept
+{
+    if (m_session == nullptr) {
+        return MongoCloseAwaitable(m_scheduler, AsyncTcpSocket{});
+    }
+
+    m_session->is_closed = true;
+    m_session->close_requested = true;
+    if (!m_session->op_active) {
+        m_session->socket_used = true;
+        m_session->last_server_request_id = 0;
+        m_session->ring_buffer.clear();
+        m_session->decode_scratch.clear();
+        return MongoCloseAwaitable(m_session->scheduler, std::move(m_session->m_socket));
+    }
+
+    std::shared_ptr<detail::MongoCloseWaiter> deferred_waiter(
+        new (std::nothrow) detail::MongoCloseWaiter());
+    if (deferred_waiter != nullptr) {
+        m_session->pending_close_waiters.push_back(deferred_waiter);
+    }
+    const int shutdown_fd = m_session->m_socket.handle().fd;
+    if (shutdown_fd >= 0) {
+        if (::shutdown(shutdown_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+            // 套接字可能尚未连接或已关闭。
+        }
+    }
+    return MongoCloseAwaitable(std::move(deferred_waiter));
+}
+
+void AsyncMongoClient::close_detached() noexcept
+{
+    if (m_session == nullptr) {
+        return;
+    }
+
+    m_session->is_closed = true;
+    m_session->close_requested = true;
+    if (!m_session->op_active) {
+        m_session->socket_used = true;
+        m_session->last_server_request_id = 0;
+        m_session->ring_buffer.clear();
+        m_session->decode_scratch.clear();
+        detail::retire_mongo_socket_safely(m_session->scheduler, std::move(m_session->m_socket));
+        return;
+    }
+
+    const int shutdown_fd = m_session->m_socket.handle().fd;
+    if (shutdown_fd >= 0) {
+        if (::shutdown(shutdown_fd, SHUT_RDWR) != 0 && errno != ENOTCONN && errno != EBADF) {
+            // 套接字可能尚未连接或已关闭。
+        }
+    }
+}
+
 MongoConnectAwaitable AsyncMongoClient::connect(MongoConfig config)
 {
-    return AsyncMongoClientInternals::connect(*this, std::move(config));
+    return AsyncMongoClientInternals::connect(ensure_session(), std::move(config));
 }
 
 MongoConnectAwaitable AsyncMongoClient::connect(std::string_view host,
@@ -1742,19 +1867,19 @@ MongoConnectAwaitable AsyncMongoClient::connect(std::string_view host,
 
 MongoCommandAwaitable AsyncMongoClient::command(std::string database, MongoDocument command)
 {
-    return AsyncMongoClientInternals::command(*this, std::move(database), std::move(command));
+    return AsyncMongoClientInternals::command(m_session, std::move(database), std::move(command));
 }
 
 MongoVoidCommandAwaitable AsyncMongoClient::send_more_to_come(std::string database,
                                                               MongoDocument command)
 {
     return AsyncMongoClientInternals::send_more_to_come(
-        *this, std::move(database), std::move(command));
+        m_session, std::move(database), std::move(command));
 }
 
 MongoCommandAwaitable AsyncMongoClient::recv_reply(bool check_ok)
 {
-    return AsyncMongoClientInternals::recv_reply(*this, check_ok);
+    return AsyncMongoClientInternals::recv_reply(m_session, check_ok);
 }
 
 MongoCommandAwaitable AsyncMongoClient::ping(std::string database)
@@ -2005,7 +2130,7 @@ MongoCommandAwaitable AsyncMongoClient::kill_cursors(std::string database,
 MongoPipelineAwaitable AsyncMongoClient::pipeline(std::string database,
                                                   std::span<const MongoDocument> commands)
 {
-    return AsyncMongoClientInternals::pipeline(*this, std::move(database), commands);
+    return AsyncMongoClientInternals::pipeline(m_session, std::move(database), commands);
 }
 
 } // namespace galay::mongo

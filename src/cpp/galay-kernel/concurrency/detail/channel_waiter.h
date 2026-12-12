@@ -337,12 +337,12 @@ public:
         if (node == nullptr) {
             return false;
         }
+        m_count.fetch_add(1, std::memory_order_release);
         Node* head = m_inStack.load(std::memory_order_relaxed);
         do {
             node->next = head;
         } while (!m_inStack.compare_exchange_weak(
             head, node, std::memory_order_release, std::memory_order_relaxed));
-        m_count.fetch_add(1, std::memory_order_release);
         return true;
     }
 

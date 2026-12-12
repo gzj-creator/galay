@@ -123,7 +123,9 @@ namespace galay::http
                 if (content_length != nullptr) {
                     return {kBadRequest, -1};
                 }
-                is_chunked = detail::header_value_contains_token(*te, "chunked");
+                if (!detail::validate_response_transfer_encoding(*te, is_chunked)) {
+                    return {kBadRequest, -1};
+                }
             }
             m_is_chunked = is_chunked && !m_body_suppressed;
             if (content_length != nullptr) {

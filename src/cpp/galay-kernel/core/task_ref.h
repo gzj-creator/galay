@@ -519,6 +519,7 @@ struct alignas(::galay::utils::kCacheLineSize) TaskState
     std::optional<detail::TaskResultError> m_result_error;  ///< 任务错误
     bool m_symmetric_continuation = false;  ///< 是否允许在 final_suspend 直接对称转移回父任务
     bool m_has_caller_slot = false;  ///< m_result_storage 前 8 字节是否暂存了父 awaiter 直写槽
+    uint32_t m_context_owner_epoch = 0;  ///< 协程局部上下文宿主代次标签（供守卫免引用计数校验 ABA）
     /**
      * @brief 销毁尚未消费的结果对象
      * @return 无返回值

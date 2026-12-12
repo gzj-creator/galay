@@ -94,7 +94,8 @@ void TcpStack::receive_new_connection(const TcpSegment& segment) {
 }
 
 void TcpStack::receive_syn_sent(Control& connection, const TcpSegment& segment) {
-    if (segment.flags.ack && segment.acknowledgement != connection.send_next) {
+    if (segment.flags.ack &&
+        (connection.pending_syn || segment.acknowledgement != connection.send_next)) {
         queue_stateless_reset(segment);
         return;
     }
@@ -211,7 +212,8 @@ void TcpStack::input(TcpSegment segment) {
             refresh_timer(connection);
             return;
         }
-        if (!connection.passive && segment.acknowledgement == connection.send_next) {
+        if (!connection.passive && !connection.pending_syn && !connection.pending_syn_ack &&
+            segment.acknowledgement == connection.send_next) {
             segment.flags.syn = false;
             ++segment.sequence;
             simultaneous_open = true;
@@ -262,7 +264,8 @@ void TcpStack::input(TcpSegment segment) {
         }
     }
     if (connection.state == TcpState::kSynReceived) {
-        if (segment.acknowledgement != connection.send_next) {
+        if (connection.pending_syn_ack || connection.pending_syn ||
+            segment.acknowledgement != connection.send_next) {
             queue_stateless_reset(segment);
             return;
         }

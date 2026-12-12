@@ -1062,8 +1062,8 @@ std::coroutine_handle<> complete_task_state_and_resume_continuation(TaskState* s
         next_state->m_handle != nullptr &&
         (next_state->m_runtime == nullptr || next_state->m_runtime == g_currentRuntime)) {
         const std::coroutine_handle<> next_handle = next_state->m_handle;
-        next_state->m_queued.store(false, std::memory_order_relaxed);
-        next_state->m_resume_queue_claimed.store(false, std::memory_order_release);
+        next_state->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
+        next_state->m_queued.store(false, std::memory_order_release);
         *g_resumeKeepalive = std::move(next);
         swap_current_task_state(next_state);
         return next_handle;

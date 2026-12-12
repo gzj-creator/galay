@@ -410,14 +410,16 @@ public:
         }
 
         std::vector<T> result;
-        if (max_symbols > 0) {
-            result.reserve(max_symbols);
-        }
         if (valid_bits == 0) {
             return result;
         }
         if (m_table.size() == 0 || m_maxCodeLen < m_minCodeLen) {
             return std::unexpected(HuffmanError::kInvalidCode);
+        }
+        const size_t min_code_bits = std::max<size_t>(1, m_minCodeLen);
+        const size_t max_possible_symbols = valid_bits / min_code_bits;
+        if (max_symbols > 0) {
+            result.reserve(std::min(max_symbols, max_possible_symbols));
         }
 
         const uint8_t effective_max_len =

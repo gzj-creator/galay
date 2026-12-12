@@ -114,8 +114,13 @@ std::optional<MongoEndpoint> parse_advertised_endpoint(const std::string& text)
     return endpoint;
 }
 
+constexpr size_t kMaxDiscoveredEndpoints = 128;
+
 void append_endpoint_if_missing(std::vector<MongoEndpoint>& endpoints, MongoEndpoint endpoint)
 {
+    if (endpoints.size() >= kMaxDiscoveredEndpoints) {
+        return;
+    }
     const auto duplicate = std::find_if(
         endpoints.begin(),
         endpoints.end(),
@@ -304,19 +309,24 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
         std::vector<MongoServerCandidate> candidates;
 
         for (size_t index = 0; index < endpoints.size(); ++index) {
+            const auto now = std::chrono::steady_clock::now();
+            if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
+                break;
+            }
+
             MongoConfig candidate_config = config;
             candidate_config.host = endpoints[index].host;
             candidate_config.port = endpoints[index].port;
 
-            const auto now = std::chrono::steady_clock::now();
-            if (now < deadline) {
+            if (timeout > std::chrono::milliseconds(0)) {
                 const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
                     deadline - now);
                 const auto remaining_count = std::max<int64_t>(1, remaining.count());
-                candidate_config.connect_timeout_ms = static_cast<uint32_t>(
-                    std::min<int64_t>(candidate_config.connect_timeout_ms, remaining_count));
-            } else if (timeout == std::chrono::milliseconds(0)) {
-                candidate_config.connect_timeout_ms = 1;
+                candidate_config.connect_timeout_ms = candidate_config.connect_timeout_ms == 0
+                    ? static_cast<uint32_t>(std::min<int64_t>(
+                          remaining_count, std::numeric_limits<uint32_t>::max()))
+                    : static_cast<uint32_t>(std::min<int64_t>(
+                          candidate_config.connect_timeout_ms, remaining_count));
             }
 
             const auto started = std::chrono::steady_clock::now();
@@ -357,9 +367,23 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
         const MongoServerCandidate* selected =
             select_server(candidates, config.topology.read_preference);
         if (selected != nullptr) {
+            const auto now = std::chrono::steady_clock::now();
+            if (timeout > std::chrono::milliseconds(0) && now >= deadline) {
+                break;
+            }
             MongoConfig selected_config = config;
             selected_config.host = selected->endpoint.host;
             selected_config.port = selected->endpoint.port;
+            if (timeout > std::chrono::milliseconds(0)) {
+                const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    deadline - now);
+                const auto remaining_count = std::max<int64_t>(1, remaining.count());
+                selected_config.connect_timeout_ms = selected_config.connect_timeout_ms == 0
+                    ? static_cast<uint32_t>(std::min<int64_t>(
+                          remaining_count, std::numeric_limits<uint32_t>::max()))
+                    : static_cast<uint32_t>(std::min<int64_t>(
+                          selected_config.connect_timeout_ms, remaining_count));
+            }
 
             auto hello_result = connect_and_hello(selected_config);
             if (hello_result) {
@@ -380,6 +404,8 @@ MongoVoidResult MongoClient::connect(const MongoConfig& config)
                         close();
                         return auth_result;
                     }
+                    m_config.connect_timeout_ms = config.connect_timeout_ms;
+                    m_connection.set_op_timeout_ms(config.connect_timeout_ms);
                     return {};
                 }
 

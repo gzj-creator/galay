@@ -619,6 +619,12 @@ public:
             m_message->set_end(is_end_frame);
 
             if (is_end_frame) {
+                if (m_body_length > m_limits.max_frame_bytes) {
+                    this->set_read_error(RpcError(RpcErrorCode::kResourceExhausted,
+                                                "RPC stream frame limit exceeded"));
+                    m_state = State::ReadHeader;
+                    return true;
+                }
                 if (m_body_length != 0) {
                     m_message->payload_view(RpcPayloadView{});
                     rb.consume(RPC_HEADER_SIZE);
@@ -659,8 +665,8 @@ public:
 
             rb.consume(RPC_HEADER_SIZE);
             if (m_body_length > rb.capacity()) {
-                m_oversized_body.resize(m_body_length);
                 const size_t buffered = std::min(rb.readable(), m_body_length);
+                prepare_progressive_oversized_buffer(m_oversized_body, m_body_length, buffered);
                 if (buffered > 0) {
                     read_iovecs_count = rb.get_read_iovecs(read_iovecs_storage);
                     read_iovecs = std::span<const struct iovec>(read_iovecs_storage.data(), read_iovecs_count);
@@ -668,7 +674,7 @@ public:
                     rb.consume(buffered);
                 }
                 m_state = State::ReadOversizedBody;
-                this->set_direct_read_target(m_oversized_body.data() + buffered, m_body_length - buffered);
+                this->begin_progressive_direct_read(m_oversized_body, m_body_length, buffered);
                 if (buffered == m_body_length) {
                     m_message->payload(std::move(m_oversized_body));
                     m_state = State::ReadHeader;
@@ -971,17 +977,17 @@ public:
                     (msg_type == RpcMessageType::STREAM_END || msg_type == RpcMessageType::STREAM_CANCEL);
                 const size_t body_len = hdr.m_body_length;
 
+                if (body_len > m_limits.max_frame_bytes) {
+                    return galay::utils::RingScanStep<RpcError>::fail(
+                        RpcError(RpcErrorCode::kResourceExhausted,
+                                 "RPC stream frame limit exceeded"));
+                }
                 if (is_end_frame && body_len != 0) {
                     saw_invalid_control_body = true;
                     invalid_control_body_len = body_len;
                     return galay::utils::RingScanStep<RpcError>::fail(
                         RpcError(RpcErrorCode::kInvalidRequest,
                                  "RPC stream control frame must not carry a body"));
-                }
-                if (body_len > m_limits.max_frame_bytes) {
-                    return galay::utils::RingScanStep<RpcError>::fail(
-                        RpcError(RpcErrorCode::kResourceExhausted,
-                                 "RPC stream frame limit exceeded"));
                 }
                 const size_t msg_len = RPC_HEADER_SIZE + body_len;
                 if (len < msg_len) {
@@ -1036,8 +1042,8 @@ public:
                     body_len <= m_limits.max_frame_bytes &&
                     (RPC_HEADER_SIZE + body_len) > rb.capacity()) {
                     rb.consume(RPC_HEADER_SIZE);
-                    m_oversized_body.resize(body_len);
                     const size_t buffered = std::min(rb.readable(), body_len);
+                    prepare_progressive_oversized_buffer(m_oversized_body, body_len, buffered);
                     if (buffered > 0) {
                         const size_t rcnt = rb.get_read_iovecs(iov);
                         copy_from_iovecs(std::span<const struct iovec>(iov.data(), rcnt),
@@ -1045,7 +1051,7 @@ public:
                         rb.consume(buffered);
                     }
                     m_state = State::ReadOversizedBody;
-                    this->set_direct_read_target(m_oversized_body.data() + buffered, body_len - buffered);
+                    this->begin_progressive_direct_read(m_oversized_body, body_len, buffered);
                     if (buffered == body_len) {
                         return parse_from_ring_buffer();
                     }
@@ -1518,15 +1524,23 @@ public:
                   uint32_t stream_id,
                   std::string service_name = {},
                   std::string method_name = {},
-                  std::shared_ptr<void> owner_lifetime = nullptr)
+                  std::shared_ptr<void> owner_lifetime = nullptr,
+                  RpcStreamLimits limits = {})
         : m_owner_lifetime(std::move(owner_lifetime))
         , m_socket(&socket)
         , m_ring_buffer(&ring_buffer)
         , m_stream_id(stream_id)
         , m_service_name(std::move(service_name))
         , m_method_name(std::move(method_name))
-        , m_reader(ring_buffer, socket)
+        , m_reader(ring_buffer, socket, limits)
         , m_writer(socket, stream_id)
+    {}
+
+    RpcStreamImpl(SocketType& socket,
+                  RingBuffer<Strategy, std::dynamic_extent>& ring_buffer,
+                  uint32_t stream_id,
+                  RpcStreamLimits limits)
+        : RpcStreamImpl(socket, ring_buffer, stream_id, {}, {}, nullptr, limits)
     {}
 
 private:

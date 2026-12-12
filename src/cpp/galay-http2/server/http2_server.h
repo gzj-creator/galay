@@ -944,6 +944,16 @@ private:
                         co_return;
                     }
                 }
+                static constexpr size_t kMaxH2cUpgradeBodySize = 1024 * 1024;
+                if (upgrade_content_len > kMaxH2cUpgradeBodySize) {
+                    static constexpr char kTooLargeResp[] =
+                        "HTTP/1.1 413 Payload Too Large\r\n"
+                        "Content-Length: 0\r\n"
+                        "Connection: close\r\n"
+                        "\r\n";
+                    (void)co_await conn.socket().send(kTooLargeResp, sizeof(kTooLargeResp) - 1);
+                    co_return;
+                }
 
                 const size_t body_start = header_end + 4;
                 while (header_data.size() - body_start < upgrade_content_len) {

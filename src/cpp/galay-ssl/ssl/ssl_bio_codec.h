@@ -112,13 +112,15 @@ struct SslMemoryBioSession
         for (size_t offset = 0; offset < payload.size();) {
             size_t written = 0;
             const auto res = engine.write(payload.data() + offset, payload.size() - offset, written);
-            if (auto drained = drain_wbio(cipher); !drained) return drained;
             if ((res == SslIOResult::Success || res == SslIOResult::WantWrite ||
                  res == SslIOResult::WantRead) && written > 0) {
+                if (auto drained = drain_wbio(cipher); !drained) return drained;
                 offset += written;
                 continue;
             }
-            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kWriteFailed));
+            const auto err = SslError::from_open_ssl(SslErrorCode::kWriteFailed);
+            (void)drain_wbio(cipher);
+            return std::unexpected(err);
         }
         if (auto drained = drain_wbio(cipher); !drained) return drained;
         payload = std::move(cipher);
@@ -196,16 +198,19 @@ struct SslMemoryBioSession
     {
         if (std::exchange(handshake_want_read, false)) return SslHandshakeStep::kNeedFlushOrRead;
         const auto hs = engine.do_handshake();
-        if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
         if (hs == SslIOResult::Success) {
+            if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
             active = true;
             return SslHandshakeStep::kComplete;
         }
         if (hs == SslIOResult::WantRead || hs == SslIOResult::WantWrite) {
+            if (auto drained = drain_wbio(tx_out); !drained) return std::unexpected(drained.error());
             handshake_want_read = (!tx_out.empty() && hs == SslIOResult::WantRead);
             return SslHandshakeStep::kNeedFlushOrRead;
         }
-        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kHandshakeFailed));
+        const auto err = SslError::from_open_ssl(SslErrorCode::kHandshakeFailed);
+        (void)drain_wbio(tx_out);
+        return std::unexpected(err);
     }
 };
 

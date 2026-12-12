@@ -18,6 +18,7 @@
 #include "../../core/timeout.hpp"
 #include "../../core/wait_registration.h"
 #include "../../core/waker.h"
+#include "../detail/asymmetric_memory_barrier.h"
 #include "../detail/channel_cpu_pause.h"
 #include "../../../galay-utils/common/defn.hpp"
 
@@ -983,6 +984,8 @@ public:
      */
     explicit UnboundedChannel(WakeMode wakeMode = WakeMode::Inline) noexcept
         : m_wakeMode(wakeMode)
+        , m_use_asymmetric_barrier(
+              galay::kernel::detail::asymmetric_memory_barrier_support().has_value())
     {
         Block* first = new (std::nothrow) Block;
         m_producer.block = first;
@@ -1521,22 +1524,41 @@ private:
      *          waiter registration switches to the existing acq_rel RMW handshake
      *          before any wake-up can depend on this publication.
      */
+    static constexpr uint8_t kWaiterPathUsed = 0x01;
+    static constexpr uint8_t kWaiterBarrierDone = 0x02;
+
+    void register_waiter_path() noexcept
+    {
+        if ((m_waiterPathUsed.load(std::memory_order_acquire) & kWaiterBarrierDone) != 0) {
+            return;
+        }
+        m_waiterPathUsed.fetch_or(kWaiterPathUsed, std::memory_order_seq_cst);
+        if (!m_use_asymmetric_barrier ||
+            !galay::kernel::detail::asymmetric_heavy_barrier().has_value()) {
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+        }
+        m_waiterPathUsed.fetch_or(kWaiterBarrierDone, std::memory_order_release);
+    }
+
     [[nodiscard]] size_t publish_producer_count(ProducerState& producer,
                                               size_t count,
                                               bool& waiterPathUsed) noexcept
     {
-        waiterPathUsed = m_waiterPathUsed.load(std::memory_order_relaxed);
-        if (waiterPathUsed) {
-            const size_t previous =
-                producer.published.fetch_add(count, std::memory_order_acq_rel);
-            producer.publishedValue = previous + count;
-            return previous;
-        }
-
         const size_t previous = producer.publishedValue;
         producer.publishedValue += count;
         producer.published.store(
             producer.publishedValue, std::memory_order_release);
+        if (m_use_asymmetric_barrier) [[likely]] {
+            galay::kernel::detail::asymmetric_light_barrier();
+            if ((m_waiterPathUsed.load(std::memory_order_relaxed) &
+                 kWaiterPathUsed) == 0) [[likely]] {
+                waiterPathUsed = false;
+                return previous;
+            }
+        }
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        waiterPathUsed =
+            (m_waiterPathUsed.load(std::memory_order_seq_cst) & kWaiterPathUsed) != 0;
         return previous;
     }
 
@@ -1596,7 +1618,7 @@ private:
 #ifdef GALAY_SPSC_UNBOUNDED_CLAIMED_TEST_POINT
         GALAY_SPSC_UNBOUNDED_CLAIMED_TEST_POINT();
 #endif
-        m_waiterPathUsed.store(true, std::memory_order_release);
+        register_waiter_path();
         m_waiter.owner.store(waiterState, std::memory_order_relaxed);
         threshold = std::max<size_t>(1, threshold);
         m_waiter.threshold.store(threshold, std::memory_order_release);
@@ -1606,8 +1628,9 @@ private:
 #ifdef GALAY_SPSC_UNBOUNDED_REGISTERING_TEST_POINT
         GALAY_SPSC_UNBOUNDED_REGISTERING_TEST_POINT();
 #endif
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         const size_t firstPublished =
-            m_producer.published.fetch_add(0, std::memory_order_acq_rel);
+            m_producer.published.load(std::memory_order_acquire);
         const size_t firstConsumed =
             m_consumer.consumed.load(std::memory_order_relaxed);
         if (firstPublished - firstConsumed >= threshold) {
@@ -1651,8 +1674,9 @@ private:
                 : WaiterArmResult::kUnavailable;
         }
 
+        std::atomic_thread_fence(std::memory_order_seq_cst);
         const size_t secondPublished =
-            m_producer.published.fetch_add(0, std::memory_order_acq_rel);
+            m_producer.published.load(std::memory_order_acquire);
         const size_t secondConsumed =
             m_consumer.consumed.load(std::memory_order_relaxed);
         if (secondPublished - secondConsumed >= threshold) {
@@ -1809,6 +1833,13 @@ private:
             return;
         }
 
+        if (timeoutTimer != nullptr) {
+            waiter_task = TaskRef{};
+            Waker waker = timeoutTimer->completion_waker().take_wake();
+            waker.wake_up();
+            return;
+        }
+
         // 无 scheduler 的手工驱动任务不会进入 request_task_resume_state()，
         // 因而不存在 m_queued 标志需要由恢复路径复位。
         if (wakeMode == WakeMode::Inline && waiterState->m_scheduler == nullptr &&
@@ -1896,8 +1927,9 @@ private:
     ConsumerState m_consumer;
     WaitState m_waiter;
     alignas(::galay::utils::kCacheLineSize) std::atomic<Block*> m_recycled{nullptr};
-    std::atomic<bool> m_waiterPathUsed{false};
+    std::atomic<uint8_t> m_waiterPathUsed{0};
     WakeMode m_wakeMode;
+    bool m_use_asymmetric_barrier = false;
     bool m_valid = false;
 };
 

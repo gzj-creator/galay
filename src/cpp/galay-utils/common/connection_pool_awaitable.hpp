@@ -6,17 +6,50 @@
 #ifndef GALAY_UTILS_COMMON_CONNECTION_POOL_AWAITABLE_HPP
 #define GALAY_UTILS_COMMON_CONNECTION_POOL_AWAITABLE_HPP
 
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
+
+#include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <coroutine>
+#include <cstddef>
 #include <cstdint>
 #include <expected>
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 namespace galay::utils::detail
 {
+
+/** @brief 面向极短元数据临界区的轻量 atomic_flag 自旋守卫。 */
+class AtomicFlagSpinGuard
+{
+public:
+    explicit AtomicFlagSpinGuard(std::atomic_flag& flag) noexcept
+        : m_flag(&flag)
+    {
+        while (m_flag->test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+            __builtin_ia32_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+            asm volatile("yield" ::: "memory");
+#endif
+        }
+    }
+
+    AtomicFlagSpinGuard(const AtomicFlagSpinGuard&) = delete;
+    AtomicFlagSpinGuard& operator=(const AtomicFlagSpinGuard&) = delete;
+
+    ~AtomicFlagSpinGuard() noexcept
+    {
+        m_flag->clear(std::memory_order_release);
+    }
+
+private:
+    std::atomic_flag* m_flag = nullptr;
+};
 
 /** @brief 连接池等待节点在挂起与跨线程唤醒之间的原子阶段。 */
 enum class PoolWaiterPhase : uint8_t
@@ -500,6 +533,860 @@ public:
 
 private:
     ConnectionPoolAcquireAwaitable<Traits> m_acquire; ///< 底层连接获取等待体。
+};
+
+template <typename Policy>
+class AsyncSlotPoolSharedState;
+
+/**
+ * @brief 槽位连接池的排队等待与异步重连交接节点。
+ */
+template <typename Policy>
+struct AsyncSlotPoolWaiter
+{
+    using State = AsyncSlotPoolSharedState<Policy>;
+    using Client = typename Policy::Client;
+    using Error = typename Policy::Error;
+    using IOScheduler = typename Policy::IOScheduler;
+    using Waker = typename Policy::Waker;
+    using DeferredWaker = typename Policy::DeferredWaker;
+
+    AsyncSlotPoolWaiter(std::shared_ptr<State> state,
+                        Waker waiter_waker,
+                        IOScheduler* fallback_sched = nullptr) noexcept
+        : pool_state(std::move(state))
+        , waker(std::move(waiter_waker))
+        , fallback_io_scheduler(fallback_sched)
+    {
+    }
+
+    ~AsyncSlotPoolWaiter()
+    {
+        waker.clear_waker();
+        if (auto* orphan = client.exchange(nullptr, std::memory_order_acq_rel); orphan != nullptr) {
+            if (pool_state != nullptr) {
+                if (needs_reconnect.load(std::memory_order_acquire)) {
+                    pool_state->on_slot_connect_failure(orphan);
+                } else {
+                    pool_state->release(orphan);
+                }
+            }
+        }
+    }
+
+    AsyncSlotPoolWaiter(const AsyncSlotPoolWaiter&) = delete;
+    AsyncSlotPoolWaiter& operator=(const AsyncSlotPoolWaiter&) = delete;
+
+    std::shared_ptr<State> pool_state;
+    DeferredWaker waker;
+    IOScheduler* fallback_io_scheduler = nullptr;
+    std::atomic<Client*> client{nullptr};
+    std::optional<Error> connect_error;
+    std::atomic<bool> needs_reconnect{false};
+    std::atomic<PoolWaiterPhase> phase{PoolWaiterPhase::kSuspending};
+    std::atomic<bool> claimed{false};
+};
+
+/**
+ * @brief MySQL / PostgreSQL 共用的固定最大槽位异步连接池共享状态。
+ */
+template <typename Policy>
+class AsyncSlotPoolSharedState
+    : public std::enable_shared_from_this<AsyncSlotPoolSharedState<Policy>>
+{
+public:
+    using Client = typename Policy::Client;
+    using ConnectConfig = typename Policy::ConnectConfig;
+    using AsyncConfig = typename Policy::AsyncConfig;
+    using PoolConfig = typename Policy::PoolConfig;
+    using Error = typename Policy::Error;
+    using IOScheduler = typename Policy::IOScheduler;
+    using TaskVoid = typename Policy::TaskVoid;
+    using Waiter = AsyncSlotPoolWaiter<Policy>;
+
+    AsyncSlotPoolSharedState(IOScheduler* scheduler, PoolConfig config)
+        : m_scheduler(scheduler)
+        , m_connect_config(Policy::move_connect_config(config))
+        , m_async_config(Policy::move_async_config(config))
+        , m_min_connections(std::min(Policy::min_connections(config), Policy::max_connections(config)))
+        , m_max_connections(Policy::max_connections(config))
+        , m_idle_clients(m_max_connections == 0 ? 1 : m_max_connections)
+        , m_disconnected_clients(m_max_connections == 0 ? 1 : m_max_connections)
+        , m_waiters(m_max_connections == 0 ? 1 : m_max_connections)
+        , m_all_clients(m_max_connections)
+        , m_slot_ptrs(m_max_connections > 0
+                          ? std::make_unique<std::atomic<Client*>[]>(m_max_connections)
+                          : nullptr)
+        , m_slot_dirty(m_max_connections > 0
+                           ? std::make_unique<std::atomic<bool>[]>(m_max_connections)
+                           : nullptr)
+    {
+        for (size_t slot = 0; slot < m_max_connections; ++slot) {
+            m_slot_ptrs[slot].store(nullptr, std::memory_order_relaxed);
+            m_slot_dirty[slot].store(false, std::memory_order_relaxed);
+        }
+        if constexpr (Policy::kPreallocateMinConnections) {
+            for (size_t slot = 0; slot < m_min_connections; ++slot) {
+                auto client = std::make_unique<Client>(m_scheduler, m_async_config);
+                auto* pointer = client.get();
+                m_all_clients[slot] = std::move(client);
+                m_slot_ptrs[slot].store(pointer, std::memory_order_relaxed);
+                m_disconnected_connections.fetch_add(1, std::memory_order_relaxed);
+                if (!m_disconnected_clients.enqueue(pointer)) {
+                    m_disconnected_connections.fetch_sub(1, std::memory_order_relaxed);
+                    m_slot_ptrs[slot].store(nullptr, std::memory_order_relaxed);
+                    m_all_clients[slot].reset();
+                    break;
+                }
+                m_total_connections.fetch_add(1, std::memory_order_release);
+            }
+        }
+    }
+
+    ~AsyncSlotPoolSharedState()
+    {
+        shutdown();
+        std::vector<std::unique_ptr<Client>> slots_snapshot;
+        {
+            AtomicFlagSpinGuard guard(m_slots_lock);
+            slots_snapshot.swap(m_all_clients);
+        }
+        for (auto& client : slots_snapshot) {
+            if (client == nullptr) {
+                continue;
+            }
+            auto* owner = client->scheduler() != nullptr ? client->scheduler() : m_scheduler;
+            const bool off_owner = owner != nullptr && !Policy::is_current_scheduler(owner);
+            const bool needs_async_close =
+                owner != nullptr && (!client->is_closed() || client->has_in_flight_io());
+            if (off_owner || needs_async_close) {
+                if (!Policy::schedule_task(owner, retire_client_on_owner(std::move(client)))) {
+                    // Owner scheduler is already stopped; safe to destroy inline on current thread.
+                }
+            }
+        }
+    }
+
+    AsyncSlotPoolSharedState(const AsyncSlotPoolSharedState&) = delete;
+    AsyncSlotPoolSharedState& operator=(const AsyncSlotPoolSharedState&) = delete;
+
+    void shutdown() noexcept
+    {
+        m_closed.store(true, std::memory_order_release);
+
+        std::shared_ptr<Waiter> waiter;
+        while (m_waiters.try_dequeue(waiter)) {
+            m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
+            (void)try_fail_waiter(waiter); // Waiter may have cancelled concurrently
+        }
+
+        Client* client = nullptr;
+        while (m_idle_clients.try_dequeue(client)) {
+            m_idle_connections.fetch_sub(1, std::memory_order_acq_rel);
+        }
+        while (m_disconnected_clients.try_dequeue(client)) {
+            m_disconnected_connections.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    [[nodiscard]] size_t max_connections() const noexcept { return m_max_connections; }
+    [[nodiscard]] size_t size() const noexcept
+    {
+        return m_total_connections.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] size_t idle_count() const noexcept
+    {
+        return m_idle_connections.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool is_closed() const noexcept
+    {
+        return m_closed.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool is_on_owner_scheduler() const noexcept
+    {
+        if (!Policy::is_current_io_scheduler()) {
+            return false;
+        }
+        return m_scheduler == nullptr || Policy::is_current_scheduler(m_scheduler);
+    }
+    [[nodiscard]] const ConnectConfig& connect_config() const noexcept { return m_connect_config; }
+    [[nodiscard]] IOScheduler* scheduler() const noexcept { return m_scheduler; }
+
+    void prepare_slot_for_connect_on_owner(Client*& client)
+    {
+        const size_t slot = find_slot_index(client);
+        if (slot >= m_max_connections || client == nullptr) {
+            return;
+        }
+        auto* io_sched = Policy::current_io_scheduler_or(m_scheduler);
+        if (!is_on_client_owner_scheduler(client)) {
+            client = retire_and_replace_slot(slot, io_sched);
+            return;
+        }
+        const bool was_dirty = m_slot_dirty[slot].exchange(false, std::memory_order_acq_rel);
+        if (client->has_in_flight_io()) {
+            client = retire_and_replace_slot(slot, io_sched);
+        } else if (was_dirty || client->scheduler() != io_sched) {
+            *client = Client(io_sched, m_async_config);
+        }
+    }
+
+    Client* try_acquire()
+    {
+        if (is_closed()) {
+            return nullptr;
+        }
+        Client* client = nullptr;
+        while (m_idle_clients.try_dequeue(client)) {
+            m_idle_connections.fetch_sub(1, std::memory_order_acq_rel);
+            if (client == nullptr) {
+                continue;
+            }
+            if (!Policy::is_reusable_idle(*client)) {
+                recycle_disconnected(client);
+                continue;
+            }
+            return client;
+        }
+        return nullptr;
+    }
+
+    Client* create_client()
+    {
+        if (is_closed()) {
+            return nullptr;
+        }
+        Client* recycled = nullptr;
+        if (m_disconnected_clients.try_dequeue(recycled)) {
+            m_disconnected_connections.fetch_sub(1, std::memory_order_acq_rel);
+            return recycled;
+        }
+
+        size_t count = m_total_connections.load(std::memory_order_acquire);
+        while (count < m_max_connections) {
+            if (m_total_connections.compare_exchange_weak(
+                    count, count + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                auto client = std::make_unique<Client>(m_scheduler, m_async_config);
+                auto* pointer = client.get();
+                for (size_t slot = 0; slot < m_max_connections; ++slot) {
+                    Client* expected = nullptr;
+                    if (m_slot_ptrs[slot].compare_exchange_strong(
+                            expected, pointer, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                        AtomicFlagSpinGuard guard(m_slots_lock);
+                        m_slot_dirty[slot].store(false, std::memory_order_release);
+                        m_all_clients[slot] = std::move(client);
+                        return pointer;
+                    }
+                }
+                m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
+                return nullptr;
+            }
+        }
+        return nullptr;
+    }
+
+    void return_disconnected_slot(Client* client)
+    {
+        if (client == nullptr || is_closed()) {
+            return;
+        }
+        m_disconnected_connections.fetch_add(1, std::memory_order_seq_cst);
+        if (!m_disconnected_clients.enqueue(client)) {
+            m_disconnected_connections.fetch_sub(1, std::memory_order_acq_rel);
+            const size_t slot = find_slot_index(client);
+            if (slot < m_max_connections) {
+                if (is_on_client_owner_scheduler(client) && !client->has_in_flight_io()) {
+                    AtomicFlagSpinGuard guard(m_slots_lock);
+                    m_all_clients[slot].reset();
+                    m_slot_dirty[slot].store(false, std::memory_order_release);
+                    m_slot_ptrs[slot].store(nullptr, std::memory_order_release);
+                    m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
+                } else {
+                    m_slot_dirty[slot].store(true, std::memory_order_release);
+                }
+            }
+            (void)fail_one_waiter(); // No active waiter may be queued
+        }
+    }
+
+    void recycle_disconnected(Client* client)
+    {
+        if (client == nullptr) {
+            return;
+        }
+        const size_t slot = find_slot_index(client);
+        if (slot >= m_max_connections) {
+            return;
+        }
+        Client* slot_to_return = client;
+        if (is_on_client_owner_scheduler(client) && !client->has_in_flight_io()) {
+            auto* io_sched = Policy::current_io_scheduler_or(m_scheduler);
+            *client = Client(io_sched, m_async_config);
+            m_slot_dirty[slot].store(false, std::memory_order_release);
+        } else {
+            slot_to_return = retire_and_replace_slot(slot, m_scheduler);
+        }
+        if (!is_closed() && slot_to_return != nullptr) {
+            return_disconnected_slot(slot_to_return);
+        }
+    }
+
+    void on_slot_connect_failure(Client* client)
+    {
+        if (client == nullptr) {
+            return;
+        }
+        recycle_disconnected(client);
+        (void)wake_one_waiter(); // No queued waiter may be present
+    }
+
+    [[nodiscard]] bool has_available_slot() const noexcept
+    {
+        if (is_closed()) {
+            return false;
+        }
+        return m_idle_connections.load(std::memory_order_seq_cst) > 0 ||
+               m_disconnected_connections.load(std::memory_order_seq_cst) > 0 ||
+               m_disconnected_clients.size_approx() > 0 ||
+               m_total_connections.load(std::memory_order_seq_cst) < m_max_connections;
+    }
+
+    bool enqueue_waiter(std::shared_ptr<Waiter> waiter)
+    {
+        if (waiter == nullptr || is_closed()) {
+            return false;
+        }
+        m_waiter_count.fetch_add(1, std::memory_order_seq_cst);
+        if (!m_waiters.enqueue(std::move(waiter))) {
+            m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
+            return false;
+        }
+        return true;
+    }
+
+    bool dispatch_waiter_reconnect(std::shared_ptr<Waiter> waiter)
+    {
+        if (waiter == nullptr || is_closed()) {
+            return false;
+        }
+        IOScheduler* target_sched =
+            waiter->fallback_io_scheduler != nullptr ? waiter->fallback_io_scheduler : m_scheduler;
+        if (target_sched == nullptr) {
+            return false;
+        }
+        return Policy::schedule_task(
+            target_sched, run_pool_reconnect(this->shared_from_this(), std::move(waiter)));
+    }
+
+    bool wake_one_waiter()
+    {
+        if (is_closed()) {
+            return false;
+        }
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            if (m_waiter_count.load(std::memory_order_seq_cst) == 0) {
+                return false;
+            }
+
+            bool needs_reconnect = false;
+            Client* slot_client = try_acquire();
+            if (slot_client == nullptr) {
+                slot_client = create_client();
+                if (slot_client == nullptr) {
+                    return false;
+                }
+                needs_reconnect = true;
+            }
+
+            std::shared_ptr<Waiter> waiter;
+            while (m_waiters.try_dequeue(waiter)) {
+                m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
+                if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+                    continue;
+                }
+
+                waiter->client.store(slot_client, std::memory_order_release);
+                waiter->needs_reconnect.store(needs_reconnect, std::memory_order_release);
+
+                auto expected = waiter->phase.load(std::memory_order_acquire);
+                bool transitioned = false;
+                while (expected == PoolWaiterPhase::kSuspending ||
+                       expected == PoolWaiterPhase::kWaiting) {
+                    const PoolWaiterPhase desired =
+                        (expected == PoolWaiterPhase::kWaiting && needs_reconnect)
+                            ? PoolWaiterPhase::kReconnecting
+                            : PoolWaiterPhase::kAssigned;
+                    if (waiter->phase.compare_exchange_weak(
+                            expected,
+                            desired,
+                            std::memory_order_acq_rel,
+                            std::memory_order_acquire)) {
+                        transitioned = true;
+                        break;
+                    }
+                }
+
+                if (!transitioned) {
+                    waiter->client.store(nullptr, std::memory_order_release);
+                    waiter->needs_reconnect.store(false, std::memory_order_release);
+                    continue;
+                }
+
+                if (expected == PoolWaiterPhase::kSuspending) {
+                    return true;
+                }
+
+                if (!needs_reconnect) {
+                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                    return true;
+                }
+
+                if (dispatch_waiter_reconnect(waiter)) {
+                    return true;
+                }
+
+                if (auto* reclaimed = waiter->client.exchange(nullptr, std::memory_order_acq_rel);
+                    reclaimed != nullptr) {
+                    slot_client = reclaimed;
+                }
+                waiter->needs_reconnect.store(false, std::memory_order_release);
+                waiter->connect_error = Policy::make_schedule_reconnect_error();
+                const auto prev =
+                    waiter->phase.exchange(PoolWaiterPhase::kAssigned, std::memory_order_acq_rel);
+                if (prev != PoolWaiterPhase::kCancelled) {
+                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                }
+            }
+
+            if (!needs_reconnect) {
+                if (is_closed()) {
+                    recycle_disconnected(slot_client);
+                } else {
+                    m_idle_connections.fetch_add(1, std::memory_order_seq_cst);
+                    if (!m_idle_clients.enqueue(slot_client)) {
+                        m_idle_connections.fetch_sub(1, std::memory_order_seq_cst);
+                        recycle_disconnected(slot_client);
+                    }
+                }
+            } else {
+                return_disconnected_slot(slot_client);
+            }
+        }
+        return false;
+    }
+
+    bool fail_one_waiter()
+    {
+        std::shared_ptr<Waiter> waiter;
+        while (m_waiters.try_dequeue(waiter)) {
+            m_waiter_count.fetch_sub(1, std::memory_order_seq_cst);
+            if (try_fail_waiter(waiter)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void release(Client* client)
+    {
+        if (client == nullptr) {
+            return;
+        }
+        if (!is_on_client_owner_scheduler(client) && find_slot_index(client) < m_max_connections) {
+            auto* owner = client->scheduler() != nullptr ? client->scheduler() : m_scheduler;
+            if (owner != nullptr &&
+                Policy::schedule_task(
+                    owner, release_client_on_owner(this->shared_from_this(), client))) {
+                return;
+            }
+            recycle_disconnected(client);
+            if (!is_closed()) {
+                (void)wake_one_waiter();
+            }
+            return;
+        }
+        if (is_closed()) {
+            recycle_disconnected(client);
+            return;
+        }
+        if (!Policy::is_reusable_idle(*client)) {
+            recycle_disconnected(client);
+            (void)wake_one_waiter();
+            return;
+        }
+        m_idle_connections.fetch_add(1, std::memory_order_seq_cst);
+        if (!m_idle_clients.enqueue(client)) {
+            m_idle_connections.fetch_sub(1, std::memory_order_seq_cst);
+            recycle_disconnected(client);
+            (void)wake_one_waiter();
+            return;
+        }
+        (void)wake_one_waiter();
+    }
+
+private:
+    static bool try_claim_waiter(Waiter& waiter) noexcept
+    {
+        bool expected = false;
+        return waiter.claimed.compare_exchange_strong(
+            expected, true, std::memory_order_acq_rel, std::memory_order_acquire);
+    }
+
+    static bool try_fail_waiter(const std::shared_ptr<Waiter>& waiter) noexcept
+    {
+        if (waiter == nullptr || !try_claim_waiter(*waiter)) {
+            return false;
+        }
+        waiter->client.store(nullptr, std::memory_order_release);
+        waiter->needs_reconnect.store(false, std::memory_order_release);
+        auto expected = waiter->phase.load(std::memory_order_acquire);
+        while (expected == PoolWaiterPhase::kSuspending ||
+               expected == PoolWaiterPhase::kWaiting) {
+            if (waiter->phase.compare_exchange_weak(
+                    expected,
+                    PoolWaiterPhase::kAssigned,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                if (expected == PoolWaiterPhase::kWaiting) {
+                    (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static TaskVoid retire_client_on_owner(std::unique_ptr<Client> client)
+    {
+        if (client != nullptr && (!client->is_closed() || client->has_in_flight_io())) {
+            auto cl = co_await client->close();
+            (void)cl; // Drain in-flight IO and close fd on owner scheduler
+        }
+        co_return;
+    }
+
+    static TaskVoid release_client_on_owner(
+        std::shared_ptr<AsyncSlotPoolSharedState> state,
+        Client* client)
+    {
+        if (state != nullptr && client != nullptr) {
+            state->release(client);
+        }
+        co_return;
+    }
+
+    static TaskVoid run_pool_reconnect(
+        std::shared_ptr<AsyncSlotPoolSharedState> state,
+        std::shared_ptr<Waiter> waiter)
+    {
+        if (state == nullptr || waiter == nullptr) {
+            co_return;
+        }
+
+        PoolWaiterPhase expected = PoolWaiterPhase::kReconnecting;
+        if (!waiter->phase.compare_exchange_strong(
+                expected,
+                PoolWaiterPhase::kExecutingReconnect,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            if (auto* orphan = waiter->client.exchange(nullptr, std::memory_order_acq_rel);
+                orphan != nullptr) {
+                state->on_slot_connect_failure(orphan);
+            }
+            co_return;
+        }
+
+        Client* slot = waiter->client.exchange(nullptr, std::memory_order_acq_rel);
+        if (slot == nullptr) {
+            waiter->connect_error = Policy::make_missing_slot_error();
+            PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+            if (waiter->phase.compare_exchange_strong(
+                    fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            }
+            co_return;
+        }
+
+        if (state->is_closed()) {
+            state->recycle_disconnected(slot);
+            waiter->connect_error = Policy::make_pool_closed_error(false);
+            PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+            if (waiter->phase.compare_exchange_strong(
+                    fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            }
+            co_return;
+        }
+
+        state->prepare_slot_for_connect_on_owner(slot);
+        auto connected = co_await slot->connect(state->connect_config());
+        if (!connected || !connected->has_value()) {
+            Error err = !connected
+                ? std::move(connected.error())
+                : Policy::make_connect_without_value_error();
+            state->on_slot_connect_failure(slot);
+            waiter->connect_error = std::move(err);
+            waiter->needs_reconnect.store(false, std::memory_order_release);
+            PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+            if (waiter->phase.compare_exchange_strong(
+                    fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            }
+            co_return;
+        }
+
+        if (state->is_closed()) {
+            state->recycle_disconnected(slot);
+            waiter->connect_error = Policy::make_pool_closed_error(true);
+            waiter->needs_reconnect.store(false, std::memory_order_release);
+            PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+            if (waiter->phase.compare_exchange_strong(
+                    fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            }
+            co_return;
+        }
+
+        waiter->needs_reconnect.store(false, std::memory_order_release);
+        waiter->client.store(slot, std::memory_order_release);
+        PoolWaiterPhase fin = PoolWaiterPhase::kExecutingReconnect;
+        if (waiter->phase.compare_exchange_strong(
+                fin, PoolWaiterPhase::kAssigned, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            (void)waiter->waker.request_wake(); // Caller may have cancelled concurrently
+            co_return;
+        }
+
+        if (auto* orphan = waiter->client.exchange(nullptr, std::memory_order_acq_rel);
+            orphan != nullptr) {
+            state->release(orphan);
+        }
+    }
+
+    size_t find_slot_index(const Client* client) const noexcept
+    {
+        if (client == nullptr || m_slot_ptrs == nullptr) {
+            return m_max_connections;
+        }
+        for (size_t slot = 0; slot < m_max_connections; ++slot) {
+            if (m_slot_ptrs[slot].load(std::memory_order_acquire) == client) {
+                return slot;
+            }
+        }
+        return m_max_connections;
+    }
+
+    [[nodiscard]] bool is_on_client_owner_scheduler(const Client* client) const noexcept
+    {
+        if (!Policy::is_current_io_scheduler()) {
+            return false;
+        }
+        auto* owner = (client != nullptr && client->scheduler() != nullptr)
+            ? client->scheduler()
+            : m_scheduler;
+        return owner == nullptr || Policy::is_current_scheduler(owner);
+    }
+
+    Client* retire_and_replace_slot(size_t slot, IOScheduler* new_owner)
+    {
+        if (slot >= m_max_connections) {
+            return nullptr;
+        }
+        auto replacement = std::make_unique<Client>(new_owner, m_async_config);
+        auto* new_ptr = replacement.get();
+        std::unique_ptr<Client> old_client;
+        {
+            AtomicFlagSpinGuard guard(m_slots_lock);
+            old_client = std::move(m_all_clients[slot]);
+            m_all_clients[slot] = std::move(replacement);
+            m_slot_dirty[slot].store(false, std::memory_order_release);
+            m_slot_ptrs[slot].store(new_ptr, std::memory_order_release);
+        }
+        if (old_client != nullptr) {
+            auto* old_owner =
+                old_client->scheduler() != nullptr ? old_client->scheduler() : m_scheduler;
+            if (old_owner != nullptr) {
+                if (!Policy::schedule_task(
+                        old_owner, retire_client_on_owner(std::move(old_client)))) {
+                    // Owner scheduler already stopped; safe to destroy inline.
+                }
+            }
+        }
+        return new_ptr;
+    }
+
+    IOScheduler* m_scheduler = nullptr;
+    ConnectConfig m_connect_config;
+    AsyncConfig m_async_config;
+    size_t m_min_connections = 0;
+    size_t m_max_connections = 0;
+    std::atomic<bool> m_closed{false};
+    mutable std::atomic_flag m_slots_lock = ATOMIC_FLAG_INIT;
+
+    moodycamel::ConcurrentQueue<Client*> m_idle_clients;
+    moodycamel::ConcurrentQueue<Client*> m_disconnected_clients;
+    moodycamel::ConcurrentQueue<std::shared_ptr<Waiter>> m_waiters;
+    std::vector<std::unique_ptr<Client>> m_all_clients;
+    std::unique_ptr<std::atomic<Client*>[]> m_slot_ptrs;
+    std::unique_ptr<std::atomic<bool>[]> m_slot_dirty;
+    std::atomic<size_t> m_total_connections{0};
+    std::atomic<size_t> m_idle_connections{0};
+    std::atomic<size_t> m_disconnected_connections{0};
+    std::atomic<size_t> m_waiter_count{0};
+};
+
+/**
+ * @brief 为 AsyncSlotPoolSharedState 提供 ConnectionPoolAcquireAwaitable 通用 traits 实现。
+ */
+template <typename Policy, typename PoolT, typename LeaseT, typename ConnectAwaitableT>
+struct AsyncSlotPoolAwaitableTraitsBase
+{
+    using Pool = PoolT;
+    using PoolState = AsyncSlotPoolSharedState<Policy>;
+    using PoolStatePtr = std::shared_ptr<PoolState>;
+    using Client = typename Policy::Client;
+    using Waiter = AsyncSlotPoolWaiter<Policy>;
+    using ConnectAwaitable = ConnectAwaitableT;
+    using Lease = LeaseT;
+    using Error = typename Policy::Error;
+    using TaskRef = typename Policy::TaskRef;
+
+    static size_t max_connections(const PoolState& state) noexcept
+    {
+        return state.max_connections();
+    }
+
+    static bool is_pool_closed(const PoolState& state) noexcept
+    {
+        return state.is_closed();
+    }
+
+    static bool is_on_owner_scheduler(const PoolState& state) noexcept
+    {
+        return state.is_on_owner_scheduler();
+    }
+
+    static void prepare_slot_for_connect_on_owner(PoolState& state, Client*& slot)
+    {
+        state.prepare_slot_for_connect_on_owner(slot);
+    }
+
+    static Client* try_acquire(PoolState& state)
+    {
+        return state.try_acquire();
+    }
+
+    static Client* create_client(PoolState& state)
+    {
+        return state.create_client();
+    }
+
+    static const typename Policy::ConnectConfig& connect_config(const PoolState& state) noexcept
+    {
+        return state.connect_config();
+    }
+
+    template <typename Promise>
+    static std::shared_ptr<Waiter> make_waiter(
+        const PoolStatePtr& state,
+        std::coroutine_handle<Promise> handle)
+    {
+        auto* belong_sched = handle.promise().task_ref_view().belong_scheduler();
+        return std::make_shared<Waiter>(
+            state,
+            typename Policy::Waker(handle),
+            Policy::as_io_scheduler(belong_sched));
+    }
+
+    static bool enqueue_waiter(PoolState& state, const std::shared_ptr<Waiter>& waiter)
+    {
+        return state.enqueue_waiter(waiter);
+    }
+
+    static bool has_idle_connection(const PoolState& state) noexcept
+    {
+        return state.has_available_slot();
+    }
+
+    static bool wake_one_waiter(PoolState& state)
+    {
+        return state.wake_one_waiter();
+    }
+
+    static bool schedule_waiter_reconnect(const PoolStatePtr& state,
+                                          const std::shared_ptr<Waiter>& waiter,
+                                          Client* slot)
+    {
+        if (state == nullptr || waiter == nullptr || slot == nullptr) {
+            return false;
+        }
+        waiter->client.store(slot, std::memory_order_release);
+        waiter->needs_reconnect.store(true, std::memory_order_release);
+        waiter->phase.store(PoolWaiterPhase::kReconnecting, std::memory_order_release);
+        if (state->dispatch_waiter_reconnect(waiter)) {
+            return true;
+        }
+        waiter->client.store(nullptr, std::memory_order_release);
+        waiter->needs_reconnect.store(false, std::memory_order_release);
+        waiter->phase.store(PoolWaiterPhase::kCancelled, std::memory_order_release);
+        return false;
+    }
+
+    static bool arm_waiter(Waiter& waiter, PoolWaiterPhase target_phase) noexcept
+    {
+        if (target_phase == PoolWaiterPhase::kWaiting) {
+            PoolWaiterPhase expected = PoolWaiterPhase::kSuspending;
+            if (!waiter.phase.compare_exchange_strong(
+                    expected,
+                    PoolWaiterPhase::kWaiting,
+                    std::memory_order_acq_rel,
+                    std::memory_order_acquire)) {
+                waiter.waker.clear_waker();
+                return false;
+            }
+        }
+        return waiter.waker.arm();
+    }
+
+    static Client* take_waiter_client(Waiter& waiter) noexcept
+    {
+        return waiter.client.exchange(nullptr, std::memory_order_acq_rel);
+    }
+
+    static std::optional<Error> take_waiter_error(Waiter& waiter) noexcept
+    {
+        auto err = std::move(waiter.connect_error);
+        waiter.connect_error.reset();
+        return err;
+    }
+
+    static bool waiter_needs_reconnect(Waiter& waiter) noexcept
+    {
+        return waiter.needs_reconnect.load(std::memory_order_acquire);
+    }
+
+    static std::atomic<PoolWaiterPhase>& waiter_phase(Waiter& waiter) noexcept
+    {
+        return waiter.phase;
+    }
+
+    static void clear_waiter_waker(Waiter& waiter) noexcept
+    {
+        waiter.waker.clear_waker();
+    }
+
+    static void release_client(const PoolStatePtr& state, Client* client)
+    {
+        if (state != nullptr) {
+            state->release(client);
+        }
+    }
+
+    static void on_connect_failure(const PoolStatePtr& state, Client* client)
+    {
+        if (state != nullptr && client != nullptr) {
+            state->on_slot_connect_failure(client);
+        }
+    }
 };
 
 } // namespace galay::utils::detail

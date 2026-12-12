@@ -557,6 +557,11 @@ public:
     std::expected<void, SslError> take_shutdown_result();
 
     /**
+     * @brief 标记写方向超时取消，防止后续续写重复发送已入核密文破坏 TLS 流
+     */
+    void mark_send_timed_out() noexcept;
+
+    /**
      * @brief 获取接收 IO 上下文
      * @return 接收上下文引用
      */
@@ -777,6 +782,7 @@ private:
         size_t plain_length = 0;                         ///< 明文长度
         std::expected<size_t, SslError> result{};        ///< 接收结果（明文字节数）
         bool result_set = false;                         ///< 结果是否已设置
+        bool flush_success = false;                      ///< 待刷回后握手控制帧后再标记完成
     } m_recv;
 
     /**
@@ -933,6 +939,11 @@ public:
      */
     void mark_timeout()
     {
+        // 若超时发生在密文 SEND 在途阶段，内核可能已发出部分密文但未回调 consume_encrypted_output，
+        // 必须立即将 TLS 写流标记为损坏，避免后续写重复发送密文破坏记录流。
+        if (m_has_active_task && m_active_task.type == SEND) {
+            m_driver.mark_send_timed_out();
+        }
         clear_active_task();
         const auto timeout = std::unexpected(SslError(SslErrorCode::kTimeout));
         switch (m_running_signal) {

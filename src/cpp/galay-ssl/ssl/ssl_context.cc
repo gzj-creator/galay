@@ -10,6 +10,15 @@ namespace galay::ssl
 
 namespace {
 
+struct SslContextCallbackState {
+    std::function<bool(bool, X509_STORE_CTX*)> verify_callback;
+    std::vector<std::string> alpn_select_protocols;
+};
+
+void free_ssl_ctx_callback_state(void*, void* ptr, CRYPTO_EX_DATA*, int, long, void*) {
+    delete static_cast<SslContextCallbackState*>(ptr);
+}
+
 std::once_flag g_ssl_init_once;
 int g_ssl_ctx_ex_data_index = -1;
 
@@ -18,7 +27,8 @@ void initialize_open_ssl() {
         SSL_library_init();
         SSL_load_error_strings();
         OpenSSL_add_all_algorithms();
-        g_ssl_ctx_ex_data_index = SSL_CTX_get_ex_new_index(0, nullptr, nullptr, nullptr, nullptr);
+        g_ssl_ctx_ex_data_index = SSL_CTX_get_ex_new_index(
+            0, nullptr, nullptr, nullptr, &free_ssl_ctx_callback_state);
     });
 }
 
@@ -27,18 +37,39 @@ int ssl_ctx_ex_data_index() noexcept {
     return g_ssl_ctx_ex_data_index;
 }
 
+SslContextCallbackState* get_or_create_callback_state(SSL_CTX* ctx) noexcept {
+    if (!ctx) {
+        return nullptr;
+    }
+    const int ex_idx = ssl_ctx_ex_data_index();
+    if (ex_idx < 0) {
+        return nullptr;
+    }
+    auto* state = static_cast<SslContextCallbackState*>(SSL_CTX_get_ex_data(ctx, ex_idx));
+    if (state != nullptr) {
+        return state;
+    }
+    auto* created = new (std::nothrow) SslContextCallbackState();
+    if (created == nullptr) {
+        return nullptr;
+    }
+    if (SSL_CTX_set_ex_data(ctx, ex_idx, created) != 1) {
+        delete created;
+        return nullptr;
+    }
+    return created;
+}
+
 const SSL_METHOD* get_method(SslMethod method) {
     switch (method) {
         case SslMethod::TLS_Client:
+        case SslMethod::TLS_1_2_Client:
+        case SslMethod::TLS_1_3_Client:
             return TLS_client_method();
         case SslMethod::TLS_Server:
-            return TLS_server_method();
-        case SslMethod::TLS_1_2_Client:
         case SslMethod::TLS_1_2_Server:
-            return TLS_method();
-        case SslMethod::TLS_1_3_Client:
         case SslMethod::TLS_1_3_Server:
-            return TLS_method();
+            return TLS_server_method();
         case SslMethod::DTLS_Client:
             return DTLS_client_method();
         case SslMethod::DTLS_Server:
@@ -58,6 +89,12 @@ bool is_server_method(SslMethod method) {
         default:
             return false;
     }
+}
+
+std::string format_openssl_error(unsigned long err) {
+    char buf[256]{};
+    ERR_error_string_n(err, buf, sizeof(buf));
+    return std::string(buf);
 }
 
 } // anonymous namespace
@@ -113,13 +150,23 @@ SslContext::SslContext(SslMethod method)
     switch (method) {
         case SslMethod::TLS_1_2_Client:
         case SslMethod::TLS_1_2_Server:
-            SSL_CTX_set_min_proto_version(m_ctx, TLS1_2_VERSION);
-            SSL_CTX_set_max_proto_version(m_ctx, TLS1_2_VERSION);
+            if (SSL_CTX_set_min_proto_version(m_ctx, TLS1_2_VERSION) != 1 ||
+                SSL_CTX_set_max_proto_version(m_ctx, TLS1_2_VERSION) != 1) {
+                m_error = SslError::from_open_ssl(SslErrorCode::kContextCreateFailed);
+                SSL_CTX_free(m_ctx);
+                m_ctx = nullptr;
+                return;
+            }
             break;
         case SslMethod::TLS_1_3_Client:
         case SslMethod::TLS_1_3_Server:
-            SSL_CTX_set_min_proto_version(m_ctx, TLS1_3_VERSION);
-            SSL_CTX_set_max_proto_version(m_ctx, TLS1_3_VERSION);
+            if (SSL_CTX_set_min_proto_version(m_ctx, TLS1_3_VERSION) != 1 ||
+                SSL_CTX_set_max_proto_version(m_ctx, TLS1_3_VERSION) != 1) {
+                m_error = SslError::from_open_ssl(SslErrorCode::kContextCreateFailed);
+                SSL_CTX_free(m_ctx);
+                m_ctx = nullptr;
+                return;
+            }
             break;
         default:
             // 使用默认版本范围
@@ -138,11 +185,8 @@ SslContext::~SslContext()
 SslContext::SslContext(SslContext&& other) noexcept
     : m_ctx(other.m_ctx)
     , m_error(std::move(other.m_error))
-    , m_verify_callback(std::move(other.m_verify_callback))
-    , m_alpnSelectProtocols(std::move(other.m_alpnSelectProtocols))
 {
     other.m_ctx = nullptr;
-    refresh_callback_context();
 }
 
 SslContext& SslContext::operator=(SslContext&& other) noexcept
@@ -153,10 +197,7 @@ SslContext& SslContext::operator=(SslContext&& other) noexcept
         }
         m_ctx = other.m_ctx;
         m_error = std::move(other.m_error);
-        m_verify_callback = std::move(other.m_verify_callback);
-        m_alpnSelectProtocols = std::move(other.m_alpnSelectProtocols);
         other.m_ctx = nullptr;
-        refresh_callback_context();
     }
     return *this;
 }
@@ -173,7 +214,7 @@ std::expected<void, SslError> SslContext::load_certificate(
     if (SSL_CTX_use_certificate_file(m_ctx, certFile.c_str(), static_cast<int>(type)) != 1) {
         unsigned long _cert_err = ERR_get_error();
         ERR_clear_error();
-        SSL_LOG_ERROR("[context] [cert]", "path={} error={}", certFile, ERR_error_string(_cert_err, nullptr));
+        SSL_LOG_ERROR("[context] [cert]", "path={} error={}", certFile, format_openssl_error(_cert_err));
         return std::unexpected(SslError(SslErrorCode::kCertificateLoadFailed, _cert_err));
     }
 
@@ -206,7 +247,7 @@ std::expected<void, SslError> SslContext::load_private_key(
     if (SSL_CTX_use_PrivateKey_file(m_ctx, keyFile.c_str(), static_cast<int>(type)) != 1) {
         unsigned long _key_err = ERR_get_error();
         ERR_clear_error();
-        SSL_LOG_ERROR("[context] [key]", "path={} error={}", keyFile, ERR_error_string(_key_err, nullptr));
+        SSL_LOG_ERROR("[context] [key]", "path={} error={}", keyFile, format_openssl_error(_key_err));
         return std::unexpected(SslError(SslErrorCode::kPrivateKeyLoadFailed, _key_err));
     }
 
@@ -214,7 +255,7 @@ std::expected<void, SslError> SslContext::load_private_key(
     if (SSL_CTX_check_private_key(m_ctx) != 1) {
         unsigned long _mismatch_err = ERR_get_error();
         ERR_clear_error();
-        SSL_LOG_ERROR("[context] [key]", "path={} mismatch error={}", keyFile, ERR_error_string(_mismatch_err, nullptr));
+        SSL_LOG_ERROR("[context] [key]", "path={} mismatch error={}", keyFile, format_openssl_error(_mismatch_err));
         return std::unexpected(SslError(SslErrorCode::kPrivateKeyMismatch, _mismatch_err));
     }
 
@@ -269,26 +310,28 @@ void SslContext::set_verify_mode(SslVerifyMode mode,
 {
     if (!m_ctx) return;
 
-    m_verify_callback = std::move(callback);
-
-    if (m_verify_callback) {
-        // 设置带回调的验证
+    if (callback) {
+        auto* state = get_or_create_callback_state(m_ctx);
+        if (state == nullptr) {
+            SSL_CTX_set_verify(m_ctx, static_cast<int>(mode), nullptr);
+            return;
+        }
+        state->verify_callback = std::move(callback);
+        // 设置带回调的验证；回调状态与 SSL_CTX 同生命周期，避免 SslContext 析构/移动悬空
         SSL_CTX_set_verify(m_ctx, static_cast<int>(mode),
             [](int preverify_ok, X509_STORE_CTX* ctx) -> int {
-                // 获取 SSL 对象
                 SSL* ssl = static_cast<SSL*>(X509_STORE_CTX_get_ex_data(
                     ctx, SSL_get_ex_data_X509_STORE_CTX_idx()));
                 if (!ssl) return preverify_ok;
 
-                // 获取 SSL_CTX
                 SSL_CTX* ssl_ctx = SSL_get_SSL_CTX(ssl);
                 if (!ssl_ctx) return preverify_ok;
 
-                // 获取 SslContext 指针
                 const int ex_idx = ssl_ctx_ex_data_index();
                 if (ex_idx < 0) return preverify_ok;
-                SslContext* self = static_cast<SslContext*>(SSL_CTX_get_ex_data(ssl_ctx, ex_idx));
-                if (!self || !self->m_verify_callback) return preverify_ok;
+                auto* cb_state = static_cast<SslContextCallbackState*>(
+                    SSL_CTX_get_ex_data(ssl_ctx, ex_idx));
+                if (!cb_state || !cb_state->verify_callback) return preverify_ok;
 
                 if (preverify_ok == 0) {
                     int depth = X509_STORE_CTX_get_error_depth(ctx);
@@ -301,15 +344,16 @@ void SslContext::set_verify_mode(SslVerifyMode mode,
                     SSL_LOG_WARN("[verify]", "depth={} err={} subject={}", depth, err, subject);
                 }
 
-                return self->m_verify_callback(preverify_ok != 0, ctx) ? 1 : 0;
+                return cb_state->verify_callback(preverify_ok != 0, ctx) ? 1 : 0;
             });
-
-        // 存储 this 指针
+    } else {
         const int ex_idx = ssl_ctx_ex_data_index();
         if (ex_idx >= 0) {
-            (void)SSL_CTX_set_ex_data(m_ctx, ex_idx, this);
+            if (auto* state = static_cast<SslContextCallbackState*>(
+                    SSL_CTX_get_ex_data(m_ctx, ex_idx))) {
+                state->verify_callback = nullptr;
+            }
         }
-    } else {
         SSL_CTX_set_verify(m_ctx, static_cast<int>(mode), nullptr);
     }
 }
@@ -409,9 +453,12 @@ std::expected<void, SslError> SslContext::set_alpn_protocols(const std::vector<s
     // 构建 ALPN 协议字符串（长度前缀格式）
     std::vector<unsigned char> alpn;
     for (const auto& proto : protocols) {
-        if (proto.size() > 255) continue;
+        if (proto.empty() || proto.size() > 255) continue;
         alpn.push_back(static_cast<unsigned char>(proto.size()));
         alpn.insert(alpn.end(), proto.begin(), proto.end());
+    }
+    if (alpn.empty()) {
+        return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
     }
 
     ERR_clear_error();
@@ -428,17 +475,22 @@ std::expected<void, SslError> SslContext::set_alpn_select_protocols(const std::v
         return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
 
-    m_alpnSelectProtocols.clear();
+    std::vector<std::string> filtered;
     for (const auto& proto : protocols) {
         if (!proto.empty() && proto.size() <= 255) {
-            m_alpnSelectProtocols.push_back(proto);
+            filtered.push_back(proto);
         }
     }
-    if (m_alpnSelectProtocols.empty()) {
+    if (filtered.empty()) {
         return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
     }
 
-    SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, this);
+    auto* state = get_or_create_callback_state(m_ctx);
+    if (state == nullptr) {
+        return std::unexpected(SslError(SslErrorCode::kALPNSetFailed));
+    }
+    state->alpn_select_protocols = std::move(filtered);
+    SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, state);
     return {};
 }
 
@@ -449,12 +501,12 @@ int SslContext::select_alpn_callback(SSL*,
                                    unsigned int inlen,
                                    void* arg)
 {
-    auto* self = static_cast<SslContext*>(arg);
-    if (!self || !out || !outlen || !in) {
+    auto* state = static_cast<SslContextCallbackState*>(arg);
+    if (!state || !out || !outlen || !in) {
         return SSL_TLSEXT_ERR_NOACK;
     }
 
-    for (const auto& preferred : self->m_alpnSelectProtocols) {
+    for (const auto& preferred : state->alpn_select_protocols) {
         unsigned int offset = 0;
         while (offset < inlen) {
             const unsigned int len = in[offset++];
@@ -474,34 +526,28 @@ int SslContext::select_alpn_callback(SSL*,
     return SSL_TLSEXT_ERR_NOACK;
 }
 
-void SslContext::refresh_callback_context() noexcept
+std::expected<void, SslError> SslContext::set_min_protocol_version(int version)
 {
     if (!m_ctx) {
-        return;
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
-    if (m_verify_callback) {
-        const int ex_idx = ssl_ctx_ex_data_index();
-        if (ex_idx >= 0) {
-            (void)SSL_CTX_set_ex_data(m_ctx, ex_idx, this);
-        }
+    ERR_clear_error();
+    if (SSL_CTX_set_min_proto_version(m_ctx, version) != 1) {
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kContextCreateFailed));
     }
-    if (!m_alpnSelectProtocols.empty()) {
-        SSL_CTX_set_alpn_select_cb(m_ctx, &SslContext::select_alpn_callback, this);
-    }
+    return {};
 }
 
-void SslContext::set_min_protocol_version(int version)
+std::expected<void, SslError> SslContext::set_max_protocol_version(int version)
 {
-    if (m_ctx) {
-        SSL_CTX_set_min_proto_version(m_ctx, version);
+    if (!m_ctx) {
+        return std::unexpected(SslError(SslErrorCode::kContextCreateFailed));
     }
-}
-
-void SslContext::set_max_protocol_version(int version)
-{
-    if (m_ctx) {
-        SSL_CTX_set_max_proto_version(m_ctx, version);
+    ERR_clear_error();
+    if (SSL_CTX_set_max_proto_version(m_ctx, version) != 1) {
+        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kContextCreateFailed));
     }
+    return {};
 }
 
 void SslContext::set_session_cache_mode(long mode)

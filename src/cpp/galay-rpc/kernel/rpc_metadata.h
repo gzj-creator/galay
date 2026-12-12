@@ -45,6 +45,24 @@ public:
     using Storage = std::vector<Entry>;
     using const_iterator = Storage::const_iterator;
 
+    RpcMetadata() = default;
+    RpcMetadata(const RpcMetadata&) = default;
+    RpcMetadata& operator=(const RpcMetadata&) = default;
+
+    RpcMetadata(RpcMetadata&& other) noexcept
+        : m_values(std::move(other.m_values))
+        , m_encoded_bytes(std::exchange(other.m_encoded_bytes, 0))
+    {
+    }
+
+    RpcMetadata& operator=(RpcMetadata&& other) noexcept {
+        if (this != &other) {
+            m_values = std::move(other.m_values);
+            m_encoded_bytes = std::exchange(other.m_encoded_bytes, 0);
+        }
+        return *this;
+    }
+
     /**
      * @brief 校验metadata键名
      * @param key 待校验键名

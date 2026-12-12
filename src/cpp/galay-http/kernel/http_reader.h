@@ -214,7 +214,8 @@ struct HttpRequestReadState {
                          HttpRequest& request)
         : m_ring_buffer(&ring_buffer)
         , m_setting(&setting)
-        , m_request(&request) {}
+        , m_request(&request)
+        , m_total_received(ring_buffer.readable()) {}
 
     /**
      * @brief 重置状态用于下一次读取
@@ -224,7 +225,7 @@ struct HttpRequestReadState {
     void reset_for_next_read(HttpRequest& request) {
         m_request = &request;
         m_request->reset();
-        m_total_received = 0;
+        m_total_received = m_ring_buffer != nullptr ? m_ring_buffer->readable() : 0;
         m_parse_iovecs.clear();
         m_write_iovecs = {};
         m_http_error.reset();
@@ -260,10 +261,18 @@ struct HttpRequestReadState {
             return true;
         }
 
-        if (!m_request->header().is_header_complete() &&
-            m_total_received >= m_setting->get_max_header_size()) {
-            set_parse_error(HttpError(kHeaderTooLarge));
-            return true;
+        const size_t max_header_size = m_setting->get_max_header_size();
+        if (max_header_size > 0) {
+            if (m_request->header().is_header_complete()) {
+                if (m_request->header().parsed_bytes() > max_header_size) {
+                    set_parse_error(HttpError(kHeaderTooLarge));
+                    return true;
+                }
+            } else if (m_request->header().parsed_bytes() >= max_header_size ||
+                       m_total_received >= max_header_size) {
+                set_parse_error(HttpError(kHeaderTooLarge));
+                return true;
+            }
         }
 
         if (error_code == kHeaderInComplete || error_code == kIncomplete) {
@@ -459,10 +468,18 @@ struct HttpResponseReadState {
                 return true;
             }
 
-            if (!m_response->header().is_header_complete() &&
-                m_total_received >= m_setting->get_max_header_size()) {
-                set_parse_error(HttpError(kHeaderTooLarge));
-                return true;
+            const size_t max_header_size = m_setting->get_max_header_size();
+            if (max_header_size > 0) {
+                if (m_response->header().is_header_complete()) {
+                    if (m_response->header().parsed_bytes() > max_header_size) {
+                        set_parse_error(HttpError(kHeaderTooLarge));
+                        return true;
+                    }
+                } else if (m_response->header().parsed_bytes() >= max_header_size ||
+                           m_total_received >= max_header_size) {
+                    set_parse_error(HttpError(kHeaderTooLarge));
+                    return true;
+                }
             }
 
             if (error_code == kHeaderInComplete || error_code == kIncomplete) {
@@ -672,8 +689,11 @@ struct HttpResponseHeaderReadState {
 
         auto [error_code, consumed] = m_header->from_io_vec(m_parse_iovecs);
         if (consumed > 0) m_ring_buffer->consume(static_cast<size_t>(consumed));
+        const size_t max_header_size = m_setting->get_max_header_size();
         if (error_code == kIncomplete || error_code == kHeaderInComplete) {
-            if (m_total_received >= m_setting->get_max_header_size()) {
+            if (max_header_size > 0 &&
+                (m_header->parsed_bytes() >= max_header_size ||
+                 m_total_received >= max_header_size)) {
                 m_http_error = HttpError(kHeaderTooLarge);
                 return true;
             }
@@ -681,6 +701,10 @@ struct HttpResponseHeaderReadState {
         }
         if (error_code != kNoError) {
             m_http_error = HttpError(error_code);
+            return true;
+        }
+        if (max_header_size > 0 && m_header->parsed_bytes() > max_header_size) {
+            m_http_error = HttpError(kHeaderTooLarge);
             return true;
         }
         return m_header->is_header_complete();
@@ -1300,9 +1324,13 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
     HttpChunksReadState(
         RingBufferType& ring_buffer,
         const HttpReaderSetting& setting,
-        Visitor&& visitor)
+        Visitor&& visitor,
+        size_t* accumulated_body_bytes = nullptr)
         : HttpBatchRingReadBase(ring_buffer, setting)
-        , m_visitor(std::forward<Visitor>(visitor)) {}
+        , m_visitor(std::forward<Visitor>(visitor))
+        , m_accumulated_body_bytes_ptr(accumulated_body_bytes != nullptr
+                                           ? accumulated_body_bytes
+                                           : &m_local_accumulated_body_bytes) {}
 
     bool parse_from_ring_buffer() {
         const size_t max_body = m_setting->get_max_body_size();
@@ -1317,14 +1345,15 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
                         data,
                         len,
                         max_body,
-                        m_accumulated_body_bytes,
+                        *m_accumulated_body_bytes_ptr,
                         view,
                         consumed,
                         err)) {
-                    m_accumulated_body_bytes += view.data.size();
+                    *m_accumulated_body_bytes_ptr += view.data.size();
                     const bool keep_going =
                         galay::utils::invoke_batch_visitor(m_visitor, view);
                     if (view.is_last) {
+                        *m_accumulated_body_bytes_ptr = 0;
                         m_is_last = true;
                         return galay::utils::RingScanStep<HttpError>::advance(consumed, false);
                     }
@@ -1333,6 +1362,7 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
                 if (err == kIncomplete) {
                     return galay::utils::RingScanStep<HttpError>::need_more();
                 }
+                *m_accumulated_body_bytes_ptr = 0;
                 return galay::utils::RingScanStep<HttpError>::fail(HttpError(err));
             },
             delivered);
@@ -1346,7 +1376,8 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
     }
 
     std::decay_t<Visitor> m_visitor;
-    size_t m_accumulated_body_bytes = 0;
+    size_t m_local_accumulated_body_bytes = 0;
+    size_t* m_accumulated_body_bytes_ptr = nullptr;
     bool m_is_last = false;
 };
 
@@ -1498,6 +1529,7 @@ public:
      *         std::expected<bool, HttpError>，成功值为 true，失败时 error() 为 HttpError
      */
     ReadOperation<detail::HttpRequestReadState> get_request(HttpRequest& request) {
+        m_chunks_accumulated_body_bytes = 0;
         auto state = get_reusable_request_read_state(request);
         const uint64_t generation = state->m_generation;
         return ReadOperation<detail::HttpRequestReadState>(*this, std::move(state), generation);
@@ -1511,6 +1543,7 @@ public:
     template<typename Visitor>
         requires detail::HttpRequestViewVisitor<std::decay_t<Visitor>>
     ReadOperation<detail::HttpRequestsReadState<std::decay_t<Visitor>>> get_requests(Visitor&& visitor) {
+        m_chunks_accumulated_body_bytes = 0;
         using State = detail::HttpRequestsReadState<std::decay_t<Visitor>>;
         return ReadOperation<State>(
             *this,
@@ -1526,6 +1559,7 @@ public:
     ReadOperation<detail::HttpResponseReadState> get_response(
         HttpResponse& response,
         HttpMethod request_method = HttpMethod::GET) {
+        m_chunks_accumulated_body_bytes = 0;
         return ReadOperation<detail::HttpResponseReadState>(
             *this,
             detail::HttpResponseReadState(*m_ring_buffer, m_setting, response, request_method));
@@ -1538,6 +1572,7 @@ public:
      */
     ReadOperation<detail::HttpResponseHeaderReadState> get_response_header(
         HttpResponseHeader& header) {
+        m_chunks_accumulated_body_bytes = 0;
         return ReadOperation<detail::HttpResponseHeaderReadState>(
             *this,
             detail::HttpResponseHeaderReadState(*m_ring_buffer, m_setting, header));
@@ -1580,7 +1615,7 @@ public:
         using State = detail::HttpChunksReadState<std::decay_t<Visitor>>;
         return ReadOperation<State>(
             *this,
-            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor)));
+            State(*m_ring_buffer, m_setting, std::forward<Visitor>(visitor), &m_chunks_accumulated_body_bytes));
     }
 
 private:
@@ -1634,6 +1669,8 @@ private:
         bool body_timeout_armed = false;
         if (timeout.has_value()) {
             deadline = SteadyClock::now() + *timeout;
+        } else if (m_setting.get_recv_timeout() > 0) {
+            deadline = SteadyClock::now() + std::chrono::milliseconds(m_setting.get_recv_timeout());
         }
 
         StateT& state_ref = [&]() -> StateT& {
@@ -1754,6 +1791,7 @@ private:
     HttpReaderSetting m_setting;                                        ///< 读取器配置
     SocketType* m_socket;                                               ///< Socket 指针
     std::shared_ptr<detail::HttpRequestReadState> m_request_read_state; ///< 可复用的请求读取状态
+    size_t m_chunks_accumulated_body_bytes = 0;                         ///< get_chunks 跨批次累计正文长度
 };
 
 using HttpReader = HttpReaderImpl<AsyncTcpSocket>; ///< HTTP 明文读取器类型别名

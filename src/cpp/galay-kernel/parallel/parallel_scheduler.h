@@ -290,7 +290,7 @@ private:
     detail::TaskResumeQueue m_resumeQueue;                             ///< Waker 专用无分配恢复队列
     alignas(::galay::utils::kCacheLineSize) std::atomic<uint32_t> m_wake_seq{0};  ///< 统一 futex/ulock 唤醒代数
     std::atomic<bool> m_sleeping{false};                               ///< worker 是否正在睡眠等待
-    alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态
+    alignas(::galay::utils::kCacheLineSize) std::atomic<bool> m_running{false};   ///< 运行状态（worker 就绪后置为 true）
     std::atomic<bool> m_worker_active{false};                          ///< worker 线程仍在执行（含停机排空阶段）
     std::atomic<std::size_t> m_submission_count{0};                    ///< 正在进入普通队列的提交者数量
 };

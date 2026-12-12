@@ -6,6 +6,7 @@
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-kernel/core/task.h>
+#include <galay/cpp/galay-tracing/adapters/kernel_context.h>
 #include <galay/cpp/galay-tracing/context/context_storage.h>
 #include <galay/cpp/galay-tracing/kernel/batch_span_processor.h>
 #include <galay/cpp/galay-tracing/kernel/file_span_exporter.h>
@@ -263,6 +264,30 @@ bool test_console_sink_null_source_and_unsampled_zero_copy()
     return true;
 }
 
+bool test_p2_async_log_sink_and_context_noexcept_contract()
+{
+    // P2-57: current_context / capture_trace_context / KernelTraceContextScope copy std::string tracestate,
+    // so they must NOT advertise false noexcept.
+    static_assert(!noexcept(current_context()));
+    static_assert(!noexcept(capture_trace_context()));
+    static_assert(!std::is_nothrow_constructible_v<KernelTraceContextScope, std::optional<TraceContext>>);
+
+    // P2-56: AsyncLogSink lock-free coroutine-safe delivery + flush
+    std::ostringstream oss;
+    auto inner = std::make_shared<ConsoleSink>(oss);
+    AsyncLogSink async_sink(inner, 64);
+    for (int i = 0; i < 16; ++i) {
+        async_sink.write(LogRecord(LogLevel::kInfo, "async-msg-" + std::to_string(i), SourceLocation{"test.cc", static_cast<std::uint_least32_t>(i), "fn"}));
+    }
+    async_sink.flush();
+    async_sink.shutdown();
+    const std::string out = oss.str();
+    return require_cond(async_sink.dropped_count() == 0 &&
+                            out.find("async-msg-0") != std::string::npos &&
+                            out.find("async-msg-15") != std::string::npos,
+                        "AsyncLogSink failed to flush queued records");
+}
+
 } // namespace
 
 int main()
@@ -277,6 +302,9 @@ int main()
         return 1;
     }
     if (!test_console_sink_null_source_and_unsampled_zero_copy()) {
+        return 1;
+    }
+    if (!test_p2_async_log_sink_and_context_noexcept_contract()) {
         return 1;
     }
     std::cout << "t19_context_utf8_and_unsampled PASS\n";

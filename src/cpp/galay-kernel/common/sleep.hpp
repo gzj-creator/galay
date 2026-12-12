@@ -227,10 +227,7 @@ struct SleepAwaitable
 
     template<concepts::ChronoDuration Duration>
     explicit SleepAwaitable(Duration duration) noexcept
-        : m_delay_ns(static_cast<uint64_t>(
-            std::max<int64_t>(
-                0,
-                std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count()))) {}
+        : m_delay_ns(detail::clamp_timer_delay_ns(duration)) {}
 
     SleepAwaitable(SleepAwaitable&& other) noexcept
         : m_delay_ns(other.m_delay_ns)

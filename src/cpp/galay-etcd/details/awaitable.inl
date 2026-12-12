@@ -75,6 +75,57 @@ details::PostJsonAwaitable::PostJsonAwaitable(
     m_ctx.emplace(client, std::move(serialized_http_request), effective_timeout);
 }
 
+details::PostJsonAwaitable::PostJsonAwaitable(PostJsonAwaitable&& other) noexcept
+    : m_client(std::exchange(other.m_client, nullptr))
+    , m_ctx(std::move(other.m_ctx))
+    , m_auth_api_path(std::move(other.m_auth_api_path))
+    , m_auth_body(std::move(other.m_auth_body))
+    , m_auth_timeout(std::exchange(other.m_auth_timeout, std::nullopt))
+    , m_auth_wait_state(std::move(other.m_auth_wait_state))
+    , m_auth_waiter(std::move(other.m_auth_waiter))
+    , m_use_auth_task(std::exchange(other.m_use_auth_task, false))
+{
+}
+
+details::PostJsonAwaitable&
+details::PostJsonAwaitable::operator=(PostJsonAwaitable&& other) noexcept
+{
+    if (this != &other) {
+        cancel_auth_wait_state();
+        m_client = std::exchange(other.m_client, nullptr);
+        m_ctx = std::move(other.m_ctx);
+        m_auth_api_path = std::move(other.m_auth_api_path);
+        m_auth_body = std::move(other.m_auth_body);
+        m_auth_timeout = std::exchange(other.m_auth_timeout, std::nullopt);
+        m_auth_wait_state = std::move(other.m_auth_wait_state);
+        m_auth_waiter = std::move(other.m_auth_waiter);
+        m_use_auth_task = std::exchange(other.m_use_auth_task, false);
+    }
+    return *this;
+}
+
+details::PostJsonAwaitable::~PostJsonAwaitable() noexcept
+{
+    cancel_auth_wait_state();
+}
+
+void details::PostJsonAwaitable::cancel_auth_wait_state() noexcept
+{
+    m_auth_waiter.reset();
+    if (auto state = std::move(m_auth_wait_state)) {
+        state->cancelled.store(true, std::memory_order_release);
+        std::unique_ptr<galay::async::AsyncTcpSocket> orphan_sock;
+        {
+            SpinFlagGuard guard(state->state_lock);
+            state->http_session.reset();
+            orphan_sock = std::move(state->socket);
+        }
+        if (orphan_sock != nullptr) {
+            retire_etcd_socket_safely(state->scheduler, std::move(orphan_sock));
+        }
+    }
+}
+
 bool details::PostJsonAwaitable::await_ready() const noexcept
 {
     if (m_use_auth_task) {
@@ -86,7 +137,7 @@ bool details::PostJsonAwaitable::await_ready() const noexcept
 std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
 {
     if (m_use_auth_task) {
-        if (!m_auth_waiter.has_value()) {
+        if (!m_auth_waiter.has_value() || m_auth_wait_state == nullptr) {
             if (m_client != nullptr) {
                 ++m_client->m_stats.request_failures;
                 if (!m_client->m_last_error.is_ok()) {
@@ -96,8 +147,42 @@ std::expected<std::string, EtcdError> details::PostJsonAwaitable::await_resume()
             return std::unexpected(
                 EtcdError(EtcdErrorType::kInternal, "failed to schedule async auth request"));
         }
+        auto state = std::move(m_auth_wait_state);
         auto waited = m_auth_waiter->await_resume();
         m_auth_waiter.reset();
+
+        std::optional<galay::kernel::Host> resolved_host;
+        galay::kernel::IPType ip_type = galay::kernel::IPType::IPV4;
+        std::unique_ptr<galay::async::AsyncTcpSocket> returned_sock;
+        std::unique_ptr<galay::http::HttpSession> returned_sess;
+        uint64_t refreshes = 0;
+        {
+            SpinFlagGuard guard(state->state_lock);
+            resolved_host = state->resolved_host;
+            ip_type = state->ip_type;
+            returned_sock = std::move(state->socket);
+            returned_sess = std::move(state->http_session);
+            refreshes = state->auth_refreshes_delta;
+        }
+
+        if (m_client != nullptr) {
+            m_client->m_stats.auth_refreshes += refreshes;
+            if (resolved_host.has_value()) {
+                m_client->m_server_host = *resolved_host;
+                m_client->m_ip_type = ip_type;
+            }
+            if (returned_sock != nullptr && returned_sess != nullptr &&
+                !m_client->m_connected && m_client->m_socket == nullptr) {
+                m_client->m_socket = std::move(returned_sock);
+                m_client->m_http_session = std::move(returned_sess);
+                m_client->m_connected = true;
+            }
+        }
+        if (returned_sock != nullptr) {
+            returned_sess.reset();
+            retire_etcd_socket_safely(state->scheduler, std::move(returned_sock));
+        }
+
         if (!waited.has_value()) {
             EtcdError err = map_kernel_io_error(waited.error(), EtcdErrorType::kInternal);
             if (m_client != nullptr) {
@@ -448,6 +533,51 @@ details::ConnectAwaitable::ConnectAwaitable(AsyncEtcdClient& client)
     m_inner.emplace(build_inner(client));
 }
 
+details::ConnectAwaitable::ConnectAwaitable(ConnectAwaitable&& other) noexcept
+    : m_client(std::exchange(other.m_client, nullptr))
+    , m_inner(std::move(other.m_inner))
+    , m_async_state(std::move(other.m_async_state))
+    , m_async_waiter(std::move(other.m_async_waiter))
+    , m_use_async_flow(std::exchange(other.m_use_async_flow, false))
+{
+}
+
+details::ConnectAwaitable&
+details::ConnectAwaitable::operator=(ConnectAwaitable&& other) noexcept
+{
+    if (this != &other) {
+        cancel_async_state();
+        m_client = std::exchange(other.m_client, nullptr);
+        m_inner = std::move(other.m_inner);
+        m_async_state = std::move(other.m_async_state);
+        m_async_waiter = std::move(other.m_async_waiter);
+        m_use_async_flow = std::exchange(other.m_use_async_flow, false);
+    }
+    return *this;
+}
+
+details::ConnectAwaitable::~ConnectAwaitable() noexcept
+{
+    cancel_async_state();
+}
+
+void details::ConnectAwaitable::cancel_async_state() noexcept
+{
+    m_async_waiter.reset();
+    if (auto state = std::move(m_async_state)) {
+        state->cancelled.store(true, std::memory_order_release);
+        std::unique_ptr<galay::async::AsyncTcpSocket> orphan_sock;
+        {
+            SpinFlagGuard guard(state->state_lock);
+            state->http_session.reset();
+            orphan_sock = std::move(state->socket);
+        }
+        if (orphan_sock != nullptr) {
+            retire_etcd_socket_safely(state->scheduler, std::move(orphan_sock));
+        }
+    }
+}
+
 bool details::ConnectAwaitable::await_ready() noexcept
 {
     if (m_use_async_flow) {
@@ -459,21 +589,71 @@ bool details::ConnectAwaitable::await_ready() noexcept
 EtcdBoolResult details::ConnectAwaitable::await_resume()
 {
     if (m_use_async_flow) {
-        if (!m_async_waiter.has_value()) {
+        if (!m_async_waiter.has_value() || m_async_state == nullptr) {
             if (m_client != nullptr && !m_client->m_last_error.is_ok()) {
                 return std::unexpected(m_client->m_last_error);
             }
             return std::unexpected(
                 EtcdError(EtcdErrorType::kInternal, "failed to start async connect flow"));
         }
+        auto state = std::move(m_async_state);
         auto waited = m_async_waiter->await_resume();
         m_async_waiter.reset();
+
+        std::optional<galay::kernel::Host> resolved_host;
+        galay::kernel::IPType ip_type = galay::kernel::IPType::IPV4;
+        std::unique_ptr<galay::async::AsyncTcpSocket> connected_sock;
+        std::unique_ptr<galay::http::HttpSession> connected_sess;
+        std::optional<EtcdError> state_err;
+        {
+            SpinFlagGuard guard(state->state_lock);
+            resolved_host = state->resolved_host;
+            ip_type = state->ip_type;
+            connected_sock = std::move(state->socket);
+            connected_sess = std::move(state->http_session);
+            state_err = std::move(state->error);
+        }
+
+        if (m_client != nullptr && resolved_host.has_value()) {
+            m_client->m_server_host = *resolved_host;
+            m_client->m_ip_type = ip_type;
+        }
+
         if (!waited.has_value()) {
+            connected_sess.reset();
+            if (connected_sock != nullptr) {
+                retire_etcd_socket_safely(state->scheduler, std::move(connected_sock));
+            }
             EtcdError err = map_kernel_io_error(waited.error());
             if (m_client != nullptr) {
                 m_client->set_error(err);
             }
             return std::unexpected(std::move(err));
+        }
+
+        if (!waited->has_value() || connected_sock == nullptr || connected_sess == nullptr) {
+            connected_sess.reset();
+            if (connected_sock != nullptr) {
+                retire_etcd_socket_safely(state->scheduler, std::move(connected_sock));
+            }
+            EtcdError err = !waited->has_value()
+                ? waited->error()
+                : state_err.value_or(EtcdError(EtcdErrorType::kConnection, "async connect incomplete"));
+            if (m_client != nullptr) {
+                m_client->set_error(err);
+            }
+            return std::unexpected(std::move(err));
+        }
+
+        if (m_client != nullptr) {
+            m_client->retire_client_socket();
+            m_client->m_socket = std::move(connected_sock);
+            m_client->m_http_session = std::move(connected_sess);
+            (void)m_client->ensure_watch_alive_gate();
+            m_client->m_connected = true;
+        } else {
+            connected_sess.reset();
+            retire_etcd_socket_safely(state->scheduler, std::move(connected_sock));
         }
         return std::move(*waited);
     }
@@ -508,13 +688,11 @@ EtcdBoolResult details::CloseAwaitable::await_resume()
             m_client->set_error(error);
             result = std::unexpected(error);
         } else if (m_drain_state != nullptr) {
-            while (m_drain_state->error_lock.test_and_set(std::memory_order_acquire)) {
-            }
+            SpinFlagGuard err_guard(m_drain_state->error_lock);
             if (m_drain_state->close_error.has_value()) {
                 m_client->set_error(*m_drain_state->close_error);
                 result = std::unexpected(*m_drain_state->close_error);
             }
-            m_drain_state->error_lock.clear(std::memory_order_release);
         }
     } else {
         auto& io_awaitable = awaitable();

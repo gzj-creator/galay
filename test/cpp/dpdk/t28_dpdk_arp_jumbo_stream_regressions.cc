@@ -297,6 +297,109 @@ galay::kernel::Task<bool> auto_tick_echo_client(DpdkStreamHub& hub) {
     co_return cl.has_value();
 }
 
+// P1-76 + P1-78 + P1-79: MbufReturnRing teardown quiesce + final drain (Mempool::close succeeds with 0 leaks),
+// intrusive zero-control-block ChannelPtr reuse, and multi-thread shared zero-copy mbuf release acquire sync.
+int test_p1_return_ring_teardown_race_and_shared_mbuf_release() {
+    // 1) P1-78: Intrusive ChannelPtr copy/move/awaitable retention & pool reuse
+    {
+        auto cfg = fixture::tcp_config();
+        auto stack = tcp::TcpStack::create(cfg, 100);
+        CHECK(stack);
+        DpdkStreamHub hub{4};
+        for (uint32_t i = 1; i <= 32; ++i) {
+            const tcp::ConnectionId cid{0, i};
+            hub.on_tcp_event(*stack, tcp::TcpEvent{.type = tcp::TcpEventType::kConnected, .connection = cid});
+            auto s = hub.try_take_stream();
+            CHECK(s.has_value());
+            char buf[8]{};
+            auto r_aw = s->recv(buf, sizeof(buf));
+            auto c_aw = s->close();
+            hub.on_tcp_event(*stack, tcp::TcpEvent{.type = tcp::TcpEventType::kClosed, .connection = cid});
+            (void)r_aw;
+            (void)c_aw;
+        }
+        CHECK(hub.stats().channels_reused >= 28);
+    }
+
+    // 2) P1-76 + P1-79: Scoped Mempool + QueueContext destroyed concurrently while 4 non-EAL threads
+    // read & drop shared/sliced zero-copy TcpPayloads -> 0 leaked mbufs, Mempool::close() succeeds!
+    {
+        auto isolated_pool = dpdk::Mempool::create({.name = "galay_p1_iso", .capacity = 63, .cache_size = 0});
+        CHECK(isolated_pool.has_value());
+        rte_ring* rx_ring = rte_ring_create("galay_p1_rx", 256, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        rte_ring* tx_ring = rte_ring_create("galay_p1_tx", 256, SOCKET_ID_ANY, RING_F_SP_ENQ | RING_F_SC_DEQ);
+        CHECK(rx_ring != nullptr && tx_ring != nullptr);
+        const int iso_port_id = rte_eth_from_rings("galay_p1_port", &rx_ring, 1, &tx_ring, 1, SOCKET_ID_ANY);
+        CHECK(iso_port_id >= 0);
+        auto isolated_port = dpdk::Port::start({.port_id = static_cast<uint16_t>(iso_port_id)}, *isolated_pool);
+        CHECK(isolated_port.has_value());
+
+        std::atomic<bool> payload_corrupted{false};
+        for (int round = 0; round < 24; ++round) {
+            auto created_ctx = dpdk::QueueContext::create(*isolated_port, 0);
+            CHECK(created_ctx.has_value());
+            std::optional<dpdk::QueueContext> ctx(std::move(*created_ctx));
+
+            std::vector<tcp::TcpPayload> shared_payloads;
+            shared_payloads.reserve(12);
+            for (int m = 0; m < 12; ++m) {
+                auto pkt = ctx->allocate(0, 512);
+                CHECK(pkt.has_value());
+                auto span = pkt->data();
+                std::ranges::fill(span, static_cast<std::byte>((round + m) & 0xff));
+                shared_payloads.push_back(dpdk::tcp::detail::retain_input(*pkt, span));
+            }
+
+            std::vector<std::vector<tcp::TcpPayload>> per_thread(4);
+            for (int t = 0; t < 4; ++t) {
+                per_thread[t].reserve(shared_payloads.size());
+                for (const auto& p : shared_payloads) {
+                    per_thread[t].push_back(p.slice(static_cast<size_t>(t * 64), 128));
+                }
+            }
+            shared_payloads.clear();
+
+            std::atomic<int> ready{0};
+            std::atomic<bool> start{false};
+            std::vector<std::thread> workers;
+            workers.reserve(4);
+            for (int t = 0; t < 4; ++t) {
+                workers.emplace_back([&, t]() {
+                    ready.fetch_add(1, std::memory_order_acq_rel);
+                    while (!start.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                    }
+                    for (size_t idx = 0; idx < per_thread[t].size(); ++idx) {
+                        const auto expected_byte = static_cast<std::byte>((round + static_cast<int>(idx)) & 0xff);
+                        const auto bytes = per_thread[t][idx].bytes();
+                        if (bytes.size() != 128 || bytes.front() != expected_byte || bytes.back() != expected_byte) {
+                            payload_corrupted.store(true, std::memory_order_relaxed);
+                        }
+                        per_thread[t][idx] = tcp::TcpPayload{};
+                    }
+                });
+            }
+            while (ready.load(std::memory_order_acquire) < 4) {
+                std::this_thread::yield();
+            }
+            start.store(true, std::memory_order_release);
+            // Destroy QueueContext concurrently with the 4 non-EAL threads releasing their mbuf refs!
+            ctx.reset();
+            for (auto& w : workers) {
+                w.join();
+            }
+            CHECK(!payload_corrupted.load(std::memory_order_relaxed));
+            CHECK(isolated_pool->available() == 63);
+        }
+
+        CHECK(isolated_port->close().has_value());
+        rte_ring_free(rx_ring);
+        rte_ring_free(tx_ring);
+        CHECK(isolated_pool->close().has_value());
+    }
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +409,7 @@ int main() {
     CHECK(pool);
 
     CHECK(test_rx_queue_concurrent_reset_no_midstream_corruption() == 0);
+    CHECK(test_p1_return_ring_teardown_race_and_shared_mbuf_release() == 0);
 
     auto rings = dpdk::example::RingPair::create();
     CHECK(rings);

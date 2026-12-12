@@ -87,8 +87,8 @@ bool ExpectedRpcResponseReadState<Strategy>::parse_from_ring_buffer()
                 }
                 rb.consume(RPC_HEADER_SIZE);
                 const size_t body_len = m_oversized_header.m_body_length;
-                m_oversized_body.resize(body_len);
                 const size_t buffered = std::min(rb.readable(), body_len);
+                prepare_progressive_oversized_buffer(m_oversized_body, body_len, buffered);
                 if (buffered > 0) {
                     const size_t rem_iov_cnt = rb.get_read_iovecs(read_iovecs);
                     copy_from_iovecs(std::span<const iovec>(read_iovecs.data(), rem_iov_cnt),
@@ -96,7 +96,7 @@ bool ExpectedRpcResponseReadState<Strategy>::parse_from_ring_buffer()
                     rb.consume(buffered);
                 }
                 m_reading_oversized = true;
-                this->set_direct_read_target(m_oversized_body.data() + buffered, body_len - buffered);
+                this->begin_progressive_direct_read(m_oversized_body, body_len, buffered);
                 if (buffered == body_len) {
                     return parse_from_ring_buffer();
                 }

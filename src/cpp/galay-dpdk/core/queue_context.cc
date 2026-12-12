@@ -12,6 +12,7 @@
 #include <new>
 #include <utility>
 #include <rte_ethdev.h>
+#include <rte_pause.h>
 #include <rte_prefetch.h>
 
 namespace galay::dpdk {
@@ -30,26 +31,48 @@ public:
     }
 
     void acquire_owner() noexcept {
-        m_active_owners.fetch_add(1, std::memory_order_acq_rel);
+        m_owner_and_inflight.fetch_add(kOwnerStep, std::memory_order_acq_rel);
     }
 
-    void release_owner() noexcept {
-        m_active_owners.fetch_sub(1, std::memory_order_acq_rel);
+    bool release_owner_and_quiesce() noexcept {
+        const uint64_t prev =
+            m_owner_and_inflight.fetch_sub(kOwnerStep, std::memory_order_acq_rel);
+        const bool last_owner = ((prev >> 32) == 1);
+        if (last_owner) {
+            while ((m_owner_and_inflight.load(std::memory_order_acquire) & kInFlightMask) != 0) {
+                rte_pause();
+            }
+        }
+        return last_owner;
     }
 
     bool is_active() const noexcept {
-        return m_active_owners.load(std::memory_order_acquire) > 0;
+        return (m_owner_and_inflight.load(std::memory_order_acquire) >> 32) > 0;
     }
 
     bool has_pending() const noexcept {
-        return m_enqueue_pos.load(std::memory_order_relaxed) !=
-               m_dequeue_pos_hint.load(std::memory_order_relaxed);
+        return m_enqueue_pos.load(std::memory_order_acquire) !=
+               m_dequeue_pos_hint.load(std::memory_order_acquire);
     }
 
     bool try_enqueue(rte_mbuf* mbuf) noexcept {
-        if (!is_active()) {
-            return false;
+        uint64_t st = m_owner_and_inflight.load(std::memory_order_acquire);
+        for (;;) {
+            if ((st >> 32) == 0) {
+                return false;
+            }
+            if (m_owner_and_inflight.compare_exchange_weak(
+                    st, st + 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                break;
+            }
         }
+        struct InFlightGuard {
+            std::atomic<uint64_t>& word;
+            ~InFlightGuard() noexcept {
+                word.fetch_sub(1, std::memory_order_acq_rel);
+            }
+        } guard{m_owner_and_inflight};
+
         size_t pos = m_enqueue_pos.load(std::memory_order_relaxed);
         for (;;) {
             Slot& slot = m_slots[pos & kMask];
@@ -70,8 +93,12 @@ public:
         }
     }
 
-    size_t drain_bulk(std::span<rte_mbuf*> out) noexcept {
-        if (m_draining.test_and_set(std::memory_order_acquire)) {
+    size_t drain_bulk(std::span<rte_mbuf*> out, bool wait_if_busy = false) noexcept {
+        if (wait_if_busy) {
+            while (m_draining.test_and_set(std::memory_order_acquire)) {
+                rte_pause();
+            }
+        } else if (m_draining.test_and_set(std::memory_order_acquire)) {
             return 0;
         }
         size_t count = 0;
@@ -88,13 +115,16 @@ public:
             ++m_dequeue_pos;
         }
         if (count > 0) {
-            m_dequeue_pos_hint.store(m_dequeue_pos, std::memory_order_relaxed);
+            m_dequeue_pos_hint.store(m_dequeue_pos, std::memory_order_release);
         }
         m_draining.clear(std::memory_order_release);
         return count;
     }
 
 private:
+    static constexpr uint64_t kOwnerStep = 1ULL << 32;
+    static constexpr uint64_t kInFlightMask = 0xFFFFFFFFULL;
+
     struct Slot {
         std::atomic<size_t> seq{0};
         rte_mbuf* mbuf = nullptr;
@@ -104,7 +134,7 @@ private:
     alignas(64) size_t m_dequeue_pos = 0;
     std::atomic<size_t> m_dequeue_pos_hint{0};
     std::atomic_flag m_draining = ATOMIC_FLAG_INIT;
-    std::atomic<uint32_t> m_active_owners{0};
+    std::atomic<uint64_t> m_owner_and_inflight{0};
     std::array<Slot, kCapacity> m_slots{};
 };
 
@@ -185,9 +215,21 @@ QueueContext::QueueContext(QueueContext&& other) noexcept
 
 QueueContext::~QueueContext() {
     if (m_return_ring) {
-        m_return_ring->release_owner();
-        // 析构时排空残留异步归还 mbuf，返回值已累计进 m_stats。
-        static_cast<void>(drain_returned_mbufs());
+        const bool last_owner = m_return_ring->release_owner_and_quiesce();
+        if (last_owner) {
+            std::array<rte_mbuf*, kMaxBurst> batch{};
+            for (;;) {
+                const size_t n = m_return_ring->drain_bulk(batch, true);
+                if (n == 0) {
+                    break;
+                }
+                Mempool::free_bulk(std::span{batch}.first(n));
+                m_stats.async_mbuf_returns += static_cast<uint32_t>(n);
+            }
+        } else {
+            // 仍有其他共享所有者存活：尽力排空当前已提交归还项。
+            static_cast<void>(drain_returned_mbufs());
+        }
         m_return_ring = nullptr;
     }
     if (m_pending > 0) {

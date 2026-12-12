@@ -68,8 +68,9 @@ bool test_chunk_output_boundaries() {
                     payload[index] = static_cast<char>(index % 256);
                 }
             }
-            const std::string expected = std::string(length_case.hex_length)
-                + "\r\n" + payload + "\r\n";
+            const std::string expected = (length_case.length == 0)
+                ? std::string{}
+                : (std::string(length_case.hex_length) + "\r\n" + payload + "\r\n");
             const std::string string_chunk = Chunk::to_chunk(payload, false);
             const std::string buffer_chunk = Chunk::to_chunk(payload.data(), payload.size(), false);
             if (string_chunk != expected || buffer_chunk != expected) {

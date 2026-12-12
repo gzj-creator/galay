@@ -97,7 +97,20 @@ public:
 
     void enqueue_waiter(const std::shared_ptr<PoolPermitWaiterSlot>& slot)
     {
-        m_waiters.enqueue(slot);
+        if (!m_waiters.enqueue(slot)) {
+            if (slot) {
+                uint8_t expected = PoolPermitWaiterSlot::kPending;
+                if (slot->claim_state.compare_exchange_strong(
+                        expected,
+                        PoolPermitWaiterSlot::kClosed,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+                }
+            }
+            return;
+        }
+        m_waiter_count.fetch_add(1, std::memory_order_seq_cst);
         if (m_closed.load(std::memory_order_seq_cst)) {
             drain_waiters_on_close();
             return;
@@ -112,25 +125,29 @@ public:
             return;
         }
 
-        std::shared_ptr<PoolPermitWaiterSlot> slot;
-        while (m_waiters.try_dequeue(slot)) {
-            if (!slot) {
-                continue;
-            }
-            uint8_t expected = PoolPermitWaiterSlot::kPending;
-            if (slot->claim_state.compare_exchange_strong(
-                    expected,
-                    PoolPermitWaiterSlot::kGranted,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
-                if (m_closed.load(std::memory_order_seq_cst)) {
-                    slot->claim_state.store(PoolPermitWaiterSlot::kClosed, std::memory_order_release);
-                    (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
-                    drain_waiters_on_close();
+        if (m_waiter_count.load(std::memory_order_acquire) > 0) {
+            std::shared_ptr<PoolPermitWaiterSlot> slot;
+            while (m_waiters.try_dequeue(slot)) {
+                m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
+                if (!slot) {
+                    continue;
+                }
+                uint8_t expected = PoolPermitWaiterSlot::kPending;
+                if (slot->claim_state.compare_exchange_strong(
+                        expected,
+                        PoolPermitWaiterSlot::kGranted,
+                        std::memory_order_acq_rel,
+                        std::memory_order_acquire)) {
+                    if (m_closed.load(std::memory_order_seq_cst)) {
+                        slot->claim_state.store(
+                            PoolPermitWaiterSlot::kClosed, std::memory_order_release);
+                        (void)slot->waiter.notify(PoolPermitOutcome::kClosed);
+                        drain_waiters_on_close();
+                        return;
+                    }
+                    (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
                     return;
                 }
-                (void)slot->waiter.notify(PoolPermitOutcome::kGranted);
-                return;
             }
         }
 
@@ -139,7 +156,9 @@ public:
             drain_waiters_on_close();
             return;
         }
-        pump_available_to_waiters();
+        if (m_waiter_count.load(std::memory_order_seq_cst) > 0) {
+            pump_available_to_waiters();
+        }
     }
 
     void close() noexcept
@@ -152,11 +171,13 @@ private:
     void pump_available_to_waiters() noexcept
     {
         while (!m_closed.load(std::memory_order_acquire) &&
-               m_waiters.size_approx() > 0 &&
+               m_waiter_count.load(std::memory_order_seq_cst) > 0 &&
+               m_available.load(std::memory_order_seq_cst) > 0 &&
                try_acquire()) {
             bool handed_off = false;
             std::shared_ptr<PoolPermitWaiterSlot> slot;
             while (m_waiters.try_dequeue(slot)) {
+                m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
                 if (!slot) {
                     continue;
                 }
@@ -180,7 +201,9 @@ private:
             }
             if (!handed_off) {
                 m_available.fetch_add(1, std::memory_order_seq_cst);
-                break;
+                if (m_waiter_count.load(std::memory_order_seq_cst) <= 0) {
+                    break;
+                }
             }
         }
     }
@@ -189,6 +212,7 @@ private:
     {
         std::shared_ptr<PoolPermitWaiterSlot> slot;
         while (m_waiters.try_dequeue(slot)) {
+            m_waiter_count.fetch_sub(1, std::memory_order_acq_rel);
             if (!slot) {
                 continue;
             }
@@ -204,6 +228,7 @@ private:
     }
 
     std::atomic<size_t> m_available{1};
+    std::atomic<int64_t> m_waiter_count{0};
     std::atomic<bool> m_closed{false};
     moodycamel::ConcurrentQueue<std::shared_ptr<PoolPermitWaiterSlot>> m_waiters;
 };

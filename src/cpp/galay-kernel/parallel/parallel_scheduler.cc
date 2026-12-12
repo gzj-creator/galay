@@ -10,8 +10,6 @@
 
 #include "parallel_scheduler.h"
 
-#include <future>
-
 namespace galay::kernel
 {
 
@@ -27,45 +25,43 @@ ParallelScheduler::~ParallelScheduler()
 
 std::expected<void, IOError> ParallelScheduler::start_impl()
 {
-    bool expected = false;
-    if (!m_running.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+    if (m_running.load(std::memory_order_acquire)) {
         return {};  // 已经在运行
-    }
-    if (!m_resumeQueue.reopen()) {
-        m_running.store(false, std::memory_order_release);
-        return std::unexpected(IOError(kNotReady, 0));
     }
 
     // 不指定配置：沿用正在运行的 TimerScheduler，未运行时以默认阻塞模式启动。
     if (const auto timer_started = TimerScheduler::get_instance()->start(); !timer_started) {
-        m_resumeQueue.close();
-        m_running.store(false, std::memory_order_release);
         return std::unexpected(
             IOError(kNotReady, static_cast<uint32_t>(timer_started.error().system_code())));
     }
 
-    std::promise<void> thread_ready;
-    auto ready = thread_ready.get_future();
-    m_thread = std::thread([this, thread_ready = std::move(thread_ready)]() mutable {
+    if (!m_resumeQueue.reopen()) {
+        TimerScheduler::get_instance()->stop();
+        return std::unexpected(IOError(kNotReady, 0));
+    }
+
+    m_worker_active.store(false, std::memory_order_relaxed);
+    m_thread = std::thread([this]() {
         detail::SchedulerThreadScope scheduler_thread_scope(this);
         m_threadId = std::this_thread::get_id();
+        m_running.store(true, std::memory_order_release);
         m_worker_active.store(true, std::memory_order_release);
-        thread_ready.set_value();
+        m_worker_active.notify_one();
         (void)apply_configured_affinity();
         worker_loop();
         m_worker_active.store(false, std::memory_order_release);
     });
-    ready.wait();
+    m_worker_active.wait(false, std::memory_order_acquire);
     return {};
 }
 
 void ParallelScheduler::stop_impl()
 {
-    m_resumeQueue.close();
     bool expected = true;
     if (!m_running.compare_exchange_strong(expected, false, std::memory_order_acq_rel)) {
         return;  // 已经停止
     }
+    m_resumeQueue.close();
 
     notify_worker();
 

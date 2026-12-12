@@ -255,8 +255,11 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
         auto frame_result = Http2FrameParser::parse_frame(frame_data, frame_size);
         ring_buffer.consume(frame_size);
         if (!frame_result.has_value()) {
-            error = Http2ErrorCode::kProtocolError;
+            error = frame_result.error();
             return false;
+        }
+        if (!frame_result.value()) {
+            return parse_frame_from_ring_buffer(ring_buffer, max_frame_size, error, scratch, frame);
         }
         frame = std::move(frame_result.value());
         return true;
@@ -273,8 +276,11 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
     auto frame_result = Http2FrameParser::parse_frame(scratch.data(), frame_size);
     ring_buffer.consume(frame_size);
     if (!frame_result.has_value()) {
-        error = Http2ErrorCode::kProtocolError;
+        error = frame_result.error();
         return false;
+    }
+    if (!frame_result.value()) {
+        return parse_frame_from_ring_buffer(ring_buffer, max_frame_size, error, scratch, frame);
     }
     frame = std::move(frame_result.value());
     return true;
@@ -547,6 +553,9 @@ public:
             if (m_timed_out || galay::kernel::IOError::contains(wait_res.error().code(), kTimeout)) {
                 m_stream->send_rst_stream(Http2ErrorCode::kCancel);
                 m_stream->close_frame_queue();
+                if (m_client && m_client->m_conn && m_client->m_conn->stream_manager()) {
+                    m_client->m_conn->stream_manager()->request_retire_stream(m_stream->stream_id());
+                }
             }
             return std::unexpected(Http2ErrorCode::kCancel);
         }
@@ -615,23 +624,12 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     const std::string& host,
     uint16_t port) {
     const auto discard_socket = [](std::unique_ptr<galay::ssl::SslSocket>& socket) {
-        if (socket && socket->handle().fd >= 0) {
-            int close_result = ::close(socket->handle().fd);
-            if (close_result != 0) {
-                HTTP_LOG_WARN("[h2-client] [socket-close-fail]", "discard socket");
-            }
-        }
+        // SslSocket 析构函数已负责单次关闭底层 fd 并置为 invalid，禁止手工二次 ::close(fd)
         socket.reset();
     };
 
     const auto discard_transport = [this, &discard_socket]() {
         if (m_conn) {
-            if (m_conn->socket().handle().fd >= 0) {
-                int close_result = ::close(m_conn->socket().handle().fd);
-                if (close_result != 0) {
-                    m_close_result = std::unexpected(Http2ErrorCode::kConnectError);
-                }
-            }
             m_conn.reset();
         }
         discard_socket(m_socket);

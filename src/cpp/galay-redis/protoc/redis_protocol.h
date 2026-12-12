@@ -210,6 +210,19 @@ namespace galay::redis::protocol
          */
         void reset() noexcept;
 
+        /**
+         * @brief 设置聚合类型（Array/Set/Push/Map，含 RESP3 流式聚合）最大元素上限
+         */
+        void set_max_aggregate_elements(size_t max_elements) noexcept
+        {
+            m_max_aggregate_elements = max_elements;
+        }
+
+        [[nodiscard]] size_t max_aggregate_elements() const noexcept
+        {
+            return m_max_aggregate_elements;
+        }
+
     private:
         enum class StreamState : uint8_t
         {
@@ -243,7 +256,7 @@ namespace galay::redis::protocol
             [[nodiscard]] AggregateFrame clone() const;
         };
 
-        bool emit_incremental_reply(RedisReply&& reply, RedisReply* out);
+        ParseError emit_incremental_reply(RedisReply&& reply, RedisReply* out, bool& completed);
         ParseError consume_header_line(const char* line_data,
                                        size_t line_len,
                                        const char* chunk_data,
@@ -321,6 +334,7 @@ namespace galay::redis::protocol
         bool m_in_streamed_bulk = false;
         size_t m_bulk_remaining = 0;
         size_t m_consecutive_attrs = 0;
+        size_t m_max_aggregate_elements = 512ULL * 1024ULL * 1024ULL;
         std::string m_line_buf;
         std::string m_bulk_buf;
         std::vector<AggregateFrame> m_frames;

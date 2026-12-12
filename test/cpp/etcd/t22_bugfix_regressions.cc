@@ -768,14 +768,97 @@ bool test_lifecycle_close_awaitable_drain_token_and_off_scheduler_close()
         step1_ok = res1.has_value() && *res1;
     }
 
-    auto close_from_cpu_scheduler = [&]() -> galay::kernel::Task<bool> {
+    auto close_on_owner_scheduler_and_interrupt_hanging_auth_op = [&]() -> galay::kernel::Task<bool> {
         auto closed = co_await client.close();
-        co_return closed.has_value() && *closed && !client.connected();
+        if (!closed.has_value() || !*closed || client.connected()) {
+            co_return false;
+        }
+
+        // Verify close() on the owner IOScheduler interrupts an in-flight post_coro even when request_timeout is disabled (-1ms)!
+        int hang_listen_fd = -1;
+        uint16_t hang_port = 0;
+        if (!create_loopback_listener(hang_listen_fd, hang_port)) {
+            co_return false;
+        }
+        std::atomic<bool> accepted_get{false};
+        std::atomic<bool> release_hang{false};
+        std::thread hang_srv([&] {
+            int cfd1 = -1;
+            while (!release_hang.load(std::memory_order_acquire)) {
+                pollfd pfd{hang_listen_fd, POLLIN, 0};
+                if (::poll(&pfd, 1, 20) > 0) {
+                    cfd1 = ::accept(hang_listen_fd, nullptr, nullptr);
+                    break;
+                }
+            }
+            if (cfd1 >= 0) {
+                auto req1 = read_http_request_message(cfd1, 1000);
+                if (req1.has_value() && req1->find("/auth/authenticate") != std::string::npos) {
+                    // Send Connection: keep-alive auth token, then stall forever on subsequent /kv/range!
+                    (void)send_all_bytes(cfd1, build_http_json_response(200, "OK", R"({"token":"tok-hang"})", true));
+                    auto req2 = read_http_request_message(cfd1, 1000);
+                    if (req2.has_value()) {
+                        accepted_get.store(true, std::memory_order_release);
+                        while (!release_hang.load(std::memory_order_acquire)) {
+                            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                        }
+                    }
+                }
+                ::close(cfd1);
+            }
+            ::close(hang_listen_fd);
+        });
+
+        EtcdCredentialConfig creds;
+        creds.username = "root";
+        creds.password = "secret";
+        auto auth_cli = AsyncEtcdClientBuilder()
+            .scheduler(io_sched)
+            .endpoint("http://127.0.0.1:" + std::to_string(hang_port))
+            .request_timeout(std::chrono::milliseconds(-1)) // disable request timeout (req_timeout == std::nullopt)!
+            .credentials(std::move(creds))
+            .build();
+
+        auto conn_ok = co_await auth_cli.connect();
+        if (!conn_ok.has_value() || !*conn_ok) {
+            release_hang.store(true, std::memory_order_release);
+            hang_srv.join();
+            co_return false;
+        }
+
+        galay::kernel::AsyncWaiter<bool> get_done;
+        auto run_hanging_get = [&]() -> galay::kernel::Task<void> {
+            auto res = co_await auth_cli.get("stalled-key");
+            (void)get_done.notify(!res.has_value());
+            co_return;
+        };
+        if (!galay::kernel::schedule_task(io_sched, run_hanging_get())) {
+            release_hang.store(true, std::memory_order_release);
+            hang_srv.join();
+            co_return false;
+        }
+
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!accepted_get.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            co_await galay::kernel::sleep(std::chrono::milliseconds(5));
+        }
+        const auto close_t0 = std::chrono::steady_clock::now();
+        const auto close_res = co_await auth_cli.close();
+        const auto close_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - close_t0);
+        const auto get_aborted = co_await get_done.wait().timeout(std::chrono::milliseconds(500));
+        release_hang.store(true, std::memory_order_release);
+        hang_srv.join();
+        co_return accepted_get.load(std::memory_order_acquire) &&
+                  close_res.has_value() && *close_res &&
+                  close_elapsed < std::chrono::milliseconds(500) &&
+                  get_aborted.has_value() && *get_aborted;
     };
 
     bool step2_ok = false;
     if (step1_ok) {
-        if (auto join2 = runtime.spawn_cpu(close_from_cpu_scheduler()); join2.has_value()) {
+        if (auto join2 = runtime.spawn_io(close_on_owner_scheduler_and_interrupt_hanging_auth_op()); join2.has_value()) {
             auto res2 = join2->join();
             step2_ok = res2.has_value() && *res2;
         }
@@ -922,6 +1005,375 @@ bool test_cluster_failover_and_retry_sync_and_async()
     return true;
 }
 
+bool test_p0_async_dns_connect_cancel_and_task_watch_close_race()
+{
+    int listen_fd = -1;
+    uint16_t port = 0;
+    if (!create_loopback_listener(listen_fd, port)) {
+        return false;
+    }
+
+    std::atomic<bool> stop_server{false};
+    const std::string key_b64 = internal::encode_base64("/p0/watch");
+    const std::string val_b64 = internal::encode_base64("v1");
+
+    std::thread server_thread([&] {
+        while (!stop_server.load(std::memory_order_acquire)) {
+            pollfd pfd{};
+            pfd.fd = listen_fd;
+            pfd.events = POLLIN;
+            if (::poll(&pfd, 1, 30) <= 0) {
+                continue;
+            }
+            const int fd = ::accept(listen_fd, nullptr, nullptr);
+            if (fd < 0) {
+                break;
+            }
+            auto req = read_http_request_message(fd, 500);
+            if (req.has_value() && req->find("/watch") != std::string::npos) {
+                const std::string headers =
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                const std::string line =
+                    R"({"result":{"header":{"revision":"1"},"events":[{"type":"PUT","kv":{"key":")" +
+                    key_b64 + R"(","value":")" + val_b64 + R"("}}]}})" "\n";
+                (void)send_all_bytes(fd, headers + encode_chunk(line));
+                // Keep stream open briefly while client closes concurrently!
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+            } else if (req.has_value() && req->find("/auth/authenticate") != std::string::npos) {
+                // Delay auth response so connect().timeout(10ms) cancels in-flight async connect_coro!
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                (void)send_all_bytes(fd, build_http_json_response(200, "OK", R"({"token":"tok-late"})"));
+            }
+            ::close(fd);
+        }
+    });
+
+    galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
+        .io_scheduler_count(1)
+        .parallel_scheduler_count(0)
+        .build();
+    if (!runtime.start()) {
+        stop_server.store(true, std::memory_order_release);
+        (void)::shutdown(listen_fd, SHUT_RDWR);
+        ::close(listen_fd);
+        server_thread.join();
+        return false;
+    }
+    auto* scheduler = runtime.get_io_scheduler(0);
+
+    auto run_coro = [&]() -> galay::kernel::Task<bool> {
+        // P0-46: Hostname ("localhost") + password auth triggers start_async_connect_task();
+        // cancel via .timeout(10ms) and immediately close & destroy client while connect_coro finishes!
+        {
+            EtcdCredentialConfig creds;
+            creds.username = "root";
+            creds.password = "secret";
+            auto ephemeral = std::make_unique<AsyncEtcdClient>(
+                scheduler,
+                AsyncEtcdClientBuilder()
+                    .endpoint("http://localhost:" + std::to_string(port))
+                    .request_timeout(std::chrono::milliseconds(15))
+                    .credentials(std::move(creds))
+                    .build_config());
+            auto timed = co_await ephemeral->connect();
+            if (timed.has_value()) {
+                co_return false;
+            }
+            auto closed = co_await ephemeral->close();
+            if (!closed.has_value()) {
+                co_return false;
+            }
+        } // ephemeral destroyed here; connect_coro must hold zero raw `this`!
+
+        // P0-45: watch(..., WatchTaskHandler) callback dispatching a Task concurrently with close() & destroy!
+        std::atomic<int> task_events{0};
+        std::atomic<int> task_completed{0};
+        galay::kernel::AsyncWaiter<void> handler_entered;
+        {
+            auto watch_client = std::make_unique<AsyncEtcdClient>(
+                scheduler,
+                AsyncEtcdClientBuilder()
+                    .endpoint("http://localhost:" + std::to_string(port))
+                    .request_timeout(std::chrono::seconds(2))
+                    .build_config());
+            auto started = watch_client->watch(
+                "/p0/watch",
+                AsyncEtcdClient::WatchTaskHandler(
+                    [&task_events, &task_completed, &handler_entered](EtcdWatchResponse resp)
+                        -> galay::kernel::Task<void> {
+                        if (!resp.events.empty()) {
+                            task_events.fetch_add(1, std::memory_order_acq_rel);
+                            (void)handler_entered.notify();
+                        }
+                        co_await galay::kernel::sleep(std::chrono::milliseconds(25));
+                        task_completed.fetch_add(1, std::memory_order_acq_rel);
+                    }));
+            if (!started.has_value() || !*started) {
+                co_return false;
+            }
+            auto entered = co_await handler_entered.wait().timeout(std::chrono::seconds(2));
+            if (!entered.has_value()) {
+                co_return false;
+            }
+            // Close & destroy watch_client WHILE WatchTaskHandler is suspended in sleep(25ms)!
+            auto closed = co_await watch_client->close();
+            if (!closed.has_value()) {
+                co_return false;
+            }
+        }
+        co_return task_events.load(std::memory_order_acquire) >= 1 &&
+                  task_completed.load(std::memory_order_acquire) >= 1;
+    };
+
+    bool ok = false;
+    if (auto join = runtime.spawn_io(run_coro()); join.has_value()) {
+        auto res = join->join();
+        ok = res.has_value() && *res;
+    }
+    runtime.stop();
+    stop_server.store(true, std::memory_order_release);
+    (void)::shutdown(listen_fd, SHUT_RDWR);
+    ::close(listen_fd);
+    server_thread.join();
+    return ok;
+}
+
+bool test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap()
+{
+    // 1. P1-72: proto3 JSON watch event omitting default "type" (PUT=0) and empty "value" ("")
+    // MUST parse as EtcdWatchEventType::Put, NOT Delete; integer 0/1 and string PUT/DELETE supported.
+    {
+        const std::string key_b64 = internal::encode_base64("/cfg/empty_flag");
+        const std::string body =
+            R"({"result":{"header":{"revision":"42"},"events":[)"
+            R"({"kv":{"key":")" + key_b64 + R"("}},)"
+            R"({"type":0,"kv":{"key":")" + key_b64 + R"("}},)"
+            R"({"type":1,"kv":{"key":")" + key_b64 + R"("}},)"
+            R"({"type":"DELETE","kv":{"key":")" + key_b64 + R"("}})"
+            R"(]}})";
+        auto parsed = internal::parse_watch_response(body);
+        if (!parsed.has_value() ||
+            parsed->events.size() != 4 ||
+            parsed->events[0].type != EtcdWatchEventType::Put ||
+            !parsed->events[0].kv.value.empty() ||
+            parsed->events[1].type != EtcdWatchEventType::Put ||
+            parsed->events[2].type != EtcdWatchEventType::Delete ||
+            parsed->events[3].type != EtcdWatchEventType::Delete) {
+            std::cerr << "P1-72 proto3 empty-value watch PUT parsed as DELETE\n";
+            return false;
+        }
+    }
+
+    // 2. P1-73: Cluster health probe with connections_per_endpoint = 2 must NOT falsely mark a crashed
+    // endpoint Healthy by short-circuiting on a second idle slot's stale m_connected == true!
+    {
+        int ep0_fd = -1;
+        uint16_t ep0_port = 0;
+        int ep1_fd = -1;
+        uint16_t ep1_port = 0;
+        if (!create_loopback_listener(ep0_fd, ep0_port) ||
+            !create_loopback_listener(ep1_fd, ep1_port)) {
+            if (ep0_fd >= 0) ::close(ep0_fd);
+            if (ep1_fd >= 0) ::close(ep1_fd);
+            return false;
+        }
+
+        std::atomic<bool> stop_ep0{false};
+        std::atomic<bool> stop_ep1{false};
+        const std::string key_b64 = internal::encode_base64("k");
+        const std::string val_b64 = internal::encode_base64("v");
+        const std::string ok_json =
+            R"({"header":{"revision":"1"},"kvs":[{"key":")" + key_b64 +
+            R"(","value":")" + val_b64 + R"("}],"count":"1"})";
+
+        auto serve_http_keepalive = [&](int lfd, std::atomic<bool>& stop_flag) {
+            std::vector<std::thread> conns;
+            while (!stop_flag.load(std::memory_order_acquire)) {
+                pollfd pfd{lfd, POLLIN, 0};
+                if (::poll(&pfd, 1, 15) <= 0) {
+                    continue;
+                }
+                const int cfd = ::accept(lfd, nullptr, nullptr);
+                if (cfd < 0) {
+                    break;
+                }
+                conns.emplace_back([cfd, &stop_flag, &ok_json] {
+                    while (!stop_flag.load(std::memory_order_acquire)) {
+                        auto req = read_http_request_message(cfd, 50);
+                        if (!req.has_value()) {
+                            continue;
+                        }
+                        // Keep-alive HTTP response so pooled client stays connected() == true!
+                        const std::string resp = build_http_json_response(200, "OK", ok_json, false);
+                        if (!send_all_bytes(cfd, resp)) {
+                            break;
+                        }
+                    }
+                    ::close(cfd);
+                });
+            }
+            for (auto& t : conns) {
+                if (t.joinable()) {
+                    t.join();
+                }
+            }
+        };
+
+        std::thread ep0_thread([&] { serve_http_keepalive(ep0_fd, stop_ep0); });
+        std::thread ep1_thread([&] { serve_http_keepalive(ep1_fd, stop_ep1); });
+
+        EtcdProductionConfig prod;
+        prod.endpoints = {
+            "http://127.0.0.1:" + std::to_string(ep0_port),
+            "http://127.0.0.1:" + std::to_string(ep1_port),
+        };
+        prod.connections_per_endpoint = 2;
+        prod.health_interval = std::chrono::milliseconds(25);
+        prod.retry.attempts = 2;
+        prod.retry.initial_backoff = std::chrono::milliseconds(1);
+        prod.retry.max_backoff = std::chrono::milliseconds(2);
+
+        // Sync cluster + Async cluster both warm 2 connections on ep0 BEFORE ep0 crashes!
+        EtcdClusterClient sync_cluster = EtcdClusterClientBuilder()
+            .production_config(prod)
+            .request_timeout(std::chrono::milliseconds(300))
+            .build();
+        auto s_w1 = sync_cluster.get("k");
+        auto s_w2 = sync_cluster.get("k");
+
+        galay::kernel::Runtime rt = galay::kernel::RuntimeBuilder()
+            .io_scheduler_count(1)
+            .parallel_scheduler_count(0)
+            .build();
+        bool rt_started = static_cast<bool>(rt.start());
+        bool sync_probe_ok = false;
+        bool async_probe_ok = false;
+
+        if (rt_started && s_w1.has_value() && s_w2.has_value()) {
+            auto* sched = rt.get_io_scheduler(0);
+            AsyncEtcdClusterClient async_cluster = AsyncEtcdClusterClientBuilder()
+                .scheduler(sched)
+                .production_config(prod)
+                .request_timeout(std::chrono::milliseconds(300))
+                .build();
+
+            auto warm_async = [&]() -> galay::kernel::Task<bool> {
+                auto a1 = co_await async_cluster.get("k");
+                auto a2 = co_await async_cluster.get("k");
+                co_return a1.has_value() && a1->has_value() && a2.has_value() && a2->has_value();
+            };
+            bool warmed = false;
+            if (auto j = rt.spawn_io(warm_async()); j.has_value()) {
+                auto r = j->join();
+                warmed = r.has_value() && *r;
+            }
+
+            // Now crash Endpoint 0 completely!
+            stop_ep0.store(true, std::memory_order_release);
+            (void)::shutdown(ep0_fd, SHUT_RDWR);
+            ::close(ep0_fd);
+            ep0_fd = -1;
+            ep0_thread.join();
+
+            if (warmed) {
+                // Failover request 1 marks ep0 Unhealthy (closing slot 0, leaving slot 1 with stale connected()==true!)
+                auto sf1 = sync_cluster.get("k");
+                std::this_thread::sleep_for(std::chrono::milliseconds(40)); // exceed 25ms health_interval
+                // Request 2 triggers probe_due_endpoints() -> MUST close stale slot 1 and see ECONNREFUSED!
+                auto sf2 = sync_cluster.get("k");
+                const auto s_snaps = sync_cluster.get_endpoint_snapshots();
+                sync_probe_ok = sf1.has_value() && sf2.has_value() &&
+                                s_snaps.size() == 2 &&
+                                s_snaps[0].state == EtcdEndpointHealthState::Unhealthy;
+
+                auto verify_async = [&]() -> galay::kernel::Task<bool> {
+                    auto af1 = co_await async_cluster.get("k");
+                    co_await galay::kernel::sleep(std::chrono::milliseconds(40));
+                    auto af2 = co_await async_cluster.get("k");
+                    const auto a_snaps = async_cluster.get_endpoint_snapshots();
+                    co_return af1.has_value() && af1->has_value() &&
+                              af2.has_value() && af2->has_value() &&
+                              a_snaps.size() == 2 &&
+                              a_snaps[0].state == EtcdEndpointHealthState::Unhealthy;
+                };
+                if (auto j2 = rt.spawn_io(verify_async()); j2.has_value()) {
+                    auto r2 = j2->join();
+                    async_probe_ok = r2.has_value() && *r2;
+                }
+            }
+        }
+
+        if (rt_started) {
+            rt.stop();
+        }
+        if (ep0_fd >= 0) {
+            stop_ep0.store(true, std::memory_order_release);
+            (void)::shutdown(ep0_fd, SHUT_RDWR);
+            ::close(ep0_fd);
+            ep0_thread.join();
+        }
+        stop_ep1.store(true, std::memory_order_release);
+        (void)::shutdown(ep1_fd, SHUT_RDWR);
+        ::close(ep1_fd);
+        ep1_thread.join();
+
+        if (!sync_probe_ok || !async_probe_ok) {
+            std::cerr << "P1-73 stale connection health probe false-positive (sync="
+                      << sync_probe_ok << ", async=" << async_probe_ok << ")\n";
+            return false;
+        }
+    }
+
+    // 3. P1-74: Sync EtcdClient streaming chunk-extension amplification flood (>8 MiB framing overhead
+    // with tiny 1-byte chunks) must abort deterministically with kParse instead of growing raw unboundedly.
+    {
+        int flood_fd = -1;
+        uint16_t flood_port = 0;
+        if (!create_loopback_listener(flood_fd, flood_port)) {
+            return false;
+        }
+
+        std::thread flood_srv([&] {
+            const int cfd = ::accept(flood_fd, nullptr, nullptr);
+            if (cfd < 0) {
+                return;
+            }
+            (void)read_http_request_message(cfd, 500);
+            const std::string hdr =
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if (send_all_bytes(cfd, hdr)) {
+                // Each chunk has 1 byte payload + 32 KiB chunk extension -> 260 chunks > 8 MiB framing limit!
+                std::string ext_chunk = "1;";
+                ext_chunk.append(32 * 1024, 'x');
+                ext_chunk += "\r\n{\r\n";
+                for (int i = 0; i < 300; ++i) {
+                    if (!send_all_bytes(cfd, ext_chunk)) {
+                        break;
+                    }
+                }
+            }
+            ::close(cfd);
+        });
+
+        EtcdClient sync_cli = EtcdClientBuilder()
+            .endpoint("http://127.0.0.1:" + std::to_string(flood_port))
+            .request_timeout(std::chrono::seconds(2))
+            .build();
+        const auto connected = sync_cli.connect();
+        auto get_res = sync_cli.get("k");
+        ::close(flood_fd);
+        flood_srv.join();
+
+        if (!connected.has_value() || get_res.has_value() ||
+            get_res.error().type() != EtcdErrorType::kParse) {
+            std::cerr << "P1-74 sync chunk-extension flood did not fail with kParse\n";
+            return false;
+        }
+    }
+
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -942,6 +1394,14 @@ int main()
         return 1;
     }
     if (!test_cluster_failover_and_retry_sync_and_async()) {
+        return 1;
+    }
+    if (!test_p0_async_dns_connect_cancel_and_task_watch_close_race()) {
+        std::cerr << "test_p0_async_dns_connect_cancel_and_task_watch_close_race failed\n";
+        return 1;
+    }
+    if (!test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap()) {
+        std::cerr << "test_p1_watch_empty_put_probe_stale_conn_and_sync_chunk_framing_cap failed\n";
         return 1;
     }
     std::cout << "t22_bugfix_regressions passed\n";

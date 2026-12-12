@@ -115,12 +115,17 @@ private:
         {
         }
 
+        void attach_socket_fd(int fd) noexcept;
+        void detach_socket_fd() noexcept;
+        bool abort_socket_fd() noexcept;
+
         galay::mpmc::BoundedChannel<std::string> events;
         kernel::AsyncWaiter<bool> registered;
         RequestId id;
         SubscriptionFilter filter;
         std::unique_ptr<Subscription> next;
-        std::atomic<int> socket_fd{-1};
+        std::atomic_flag socket_lock = ATOMIC_FLAG_INIT;
+        int socket_fd = -1;
         std::atomic<bool> overflowed{false};
         std::atomic<bool> finished{false};
     };

@@ -25,6 +25,7 @@
 #include <array>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <format>
 #include <memory>
 #include <mutex>
@@ -303,20 +304,20 @@ void write_event_unchecked(
  * @param writer 写入器
  * @return 无返回值
  */
-void set_default_log_writer_ref(ErasedLogWriter writer) noexcept;
+void set_default_log_writer_ref(ErasedLogWriter writer);
 extern std::atomic<const ErasedLogWriter*> g_defaultLogWriterPtr;   ///< 全局默认写入器原子指针
 
 /**
  * @brief 获取内置默认写入器指针
  * @return 内置默认写入器指针
  */
-[[nodiscard]] const ErasedLogWriter* built_in_default_log_writer_ptr() noexcept;
+[[nodiscard]] const ErasedLogWriter* built_in_default_log_writer_ptr();
 
 /**
  * @brief 获取当前默认写入器指针
  * @return 优先返回用户设置的写入器，否则返回内置默认写入器
  */
-[[nodiscard]] inline const ErasedLogWriter* default_log_writer_ptr() noexcept {
+[[nodiscard]] inline const ErasedLogWriter* default_log_writer_ptr() {
     if (auto* writer = g_defaultLogWriterPtr.load(std::memory_order_acquire); writer != nullptr) {
         return writer;
     }
@@ -327,13 +328,13 @@ extern std::atomic<const ErasedLogWriter*> g_defaultLogWriterPtr;   ///< 全局�
  * @brief 获取默认写入器的类型擦除引用
  * @return 默认日志写入器的类型擦除引用
  */
-[[nodiscard]] ErasedLogWriter default_log_writer_ref() noexcept;
+[[nodiscard]] ErasedLogWriter default_log_writer_ref();
 
 /**
  * @brief 获取默认写入器的值类型实例
  * @return 默认日志写入器实例
  */
-[[nodiscard]] DefaultLogWriter default_log_writer() noexcept;
+[[nodiscard]] DefaultLogWriter default_log_writer();
 
 } // namespace detail
 
@@ -352,6 +353,11 @@ public:
     explicit Logger(LogLevel level = LogLevel::kTrace) noexcept;
 
     /**
+     * @brief 析构日志器并释放当前 Sink 快照
+     */
+    ~Logger();
+
+    /**
      * @brief Logger 持有互斥锁、原子快照指针和历史快照，禁止移动
      */
     Logger(Logger&&) = delete;
@@ -368,8 +374,14 @@ public:
      */
     struct SinkSnapshot {
         SinkSnapshot() = default;
-        SinkSnapshot(SinkSnapshot&&) noexcept = default;
-        SinkSnapshot& operator=(SinkSnapshot&&) noexcept = default;
+        SinkSnapshot(SinkSnapshot&& other) noexcept
+            : sinks(std::move(other.sinks)) {}
+        SinkSnapshot& operator=(SinkSnapshot&& other) noexcept {
+            if (this != &other) {
+                sinks = std::move(other.sinks);
+            }
+            return *this;
+        }
 
         /**
          * @brief 显式复制 Sink 指针容器
@@ -382,10 +394,11 @@ public:
         }
 
         std::vector<std::shared_ptr<LogSink>> sinks; ///< Sink 列表
+        mutable std::atomic<std::uint32_t> refs{1};  ///< 侵入式无锁引用计数
 
     private:
-        SinkSnapshot(const SinkSnapshot&) = default;
-        SinkSnapshot& operator=(const SinkSnapshot&) = default;
+        SinkSnapshot(const SinkSnapshot&) = delete;
+        SinkSnapshot& operator=(const SinkSnapshot&) = delete;
     };
 
     /**
@@ -497,30 +510,32 @@ private:
     Logger(const Logger&) = delete;
     Logger& operator=(const Logger&) = delete;
 
-    std::mutex m_mutex;                                         ///< Sink 管理互斥锁
-    std::vector<std::unique_ptr<SinkSnapshot>> m_sinkSnapshots; ///< Sink 快照历史
-    std::atomic<const SinkSnapshot*> m_sinkSnapshot{nullptr};   ///< 当前活跃的 Sink 快照
-    std::atomic<LogLevel> m_level;                              ///< 原子日志级别
+    void replace_sink_snapshot(const SinkSnapshot* next) noexcept;
+
+    std::mutex m_mutex;                                              ///< Sink 管理互斥锁
+    std::atomic<const SinkSnapshot*> m_sink_snapshot{nullptr};       ///< 当前活跃的 Sink 快照（原生无锁指针）
+    mutable std::atomic<std::uint32_t> m_snapshot_pin_count{0};      ///< 瞬时指针固定计数
+    std::atomic<LogLevel> m_level;                                   ///< 原子日志级别
 };
 
 /**
  * @brief 获取进程级默认 Logger
  * @return 默认 Logger 的引用
  */
-[[nodiscard]] Logger& default_logger() noexcept;
+[[nodiscard]] Logger& default_logger();
 
 /**
  * @brief 设置进程级默认 Logger
  * @param logger Logger 指针（不获取所有权）
  * @return 无返回值
  */
-void set_default_logger(Logger* logger) noexcept;
+void set_default_logger(Logger* logger);
 
 /**
  * @brief 清除默认日志写入器
  * @return 无返回值
  */
-void set_default_log_writer(std::nullptr_t) noexcept;
+void set_default_log_writer(std::nullptr_t);
 
 /**
  * @brief 设置进程级默认写入器（不获取所有权）
@@ -531,7 +546,7 @@ void set_default_log_writer(std::nullptr_t) noexcept;
  */
 template <typename Writer>
     requires(LogWriter<Writer> || StructuredLogWriter<Writer>)
-void set_default_log_writer(Writer* writer) noexcept {
+void set_default_log_writer(Writer* writer) {
     if (writer == nullptr) {
         detail::set_default_log_writer_ref({});
         return;

@@ -12,6 +12,7 @@
 
 #include "trace_context.h"
 
+#include <cstdint>
 #include <optional>
 #include <string>
 
@@ -36,10 +37,18 @@ struct CurrentContextState {
  * @brief 零拷贝上下文保存令牌（供 SpanGuard 压栈/弹栈使用）
  */
 struct SavedContextToken {
+    SavedContextToken() noexcept = default;
+    ~SavedContextToken() noexcept;
+    SavedContextToken(SavedContextToken&& other) noexcept;
+    SavedContextToken& operator=(SavedContextToken&& other) noexcept;
+    SavedContextToken(const SavedContextToken&) = delete;
+    SavedContextToken& operator=(const SavedContextToken&) = delete;
+
     void* saved_node{nullptr};                           ///< 协程上下文节点引用（from_coroutine 为 true 时有效）
-    galay::kernel::TaskState* owner_task{nullptr};       ///< 压栈时绑定的宿主协程 TaskState（避免跨协程析构误写）
+    galay::kernel::TaskState* owner_task{nullptr};       ///< 压栈时的宿主协程指针（仅在与 current_task_state() 相等且代次一致时恢复）
     std::string previous_tracestate;                     ///< 普通线程模式保存的 tracestate
     std::optional<SpanContext> previous_context;         ///< 普通线程模式保存的 SpanContext
+    uint32_t owner_epoch{0};                             ///< 宿主协程上下文代次（避免 TaskState 回收复用后的 ABA 误写）
     bool from_coroutine{false};                          ///< 是否来自协程上下文槽
     bool engaged{false};                                 ///< 令牌是否有效
 };
@@ -81,7 +90,7 @@ void set_current_context_state(CurrentContextState state);
  * @brief 获取当前线程的活跃追踪上下文
  * @return 当前线程的 TraceContext，若未设置则返回空
  */
-[[nodiscard]] std::optional<TraceContext> current_context() noexcept;
+[[nodiscard]] std::optional<TraceContext> current_context();
 
 /**
  * @brief 设置当前线程的活跃追踪上下文

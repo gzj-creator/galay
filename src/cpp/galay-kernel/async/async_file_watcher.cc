@@ -61,9 +61,6 @@ static uint32_t to_inotify_mask(FileWatchEvent events)
 AsyncFileWatcher::AsyncFileWatcher()
     : m_controller(std::make_unique<IOController>(GHandle::invalid()))
     , m_watch_fd(-1)
-#ifdef USE_KQUEUE
-    , m_current_events(FileWatchEvent::None)
-#endif
 {
 #if defined(USE_IOURING) || defined(USE_EPOLL)
     m_controller->m_handle.fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
@@ -80,14 +77,18 @@ AsyncFileWatcher::~AsyncFileWatcher()
 #if defined(USE_IOURING) || defined(USE_EPOLL)
     if (m_controller->m_handle.fd >= 0) {
         for (const auto& [wd, path] : m_watches) {
-            inotify_rm_watch(m_controller->m_handle.fd, wd);
+            (void)inotify_rm_watch(m_controller->m_handle.fd, wd);
         }
-        close(m_controller->m_handle.fd);
+        (void)close(m_controller->m_handle.fd);
     }
 #else
+    if (m_controller) {
+        m_controller->release_registration_owner_slot();
+        m_controller->m_handle = GHandle::invalid();
+    }
     // macOS: 关闭所有打开的文件描述符
     for (const auto& [fd, path] : m_watches) {
-        close(fd);
+        (void)close(fd);
     }
 #endif
 }
@@ -102,7 +103,7 @@ AsyncFileWatcher::AsyncFileWatcher(AsyncFileWatcher&& other) noexcept
     , m_watches(std::move(other.m_watches))
     , m_watch_fd(other.m_watch_fd)
 #ifdef USE_KQUEUE
-    , m_current_events(other.m_current_events)
+    , m_watch_events(std::move(other.m_watch_events))
 #endif
 {
     other.m_watch_fd = -1;
@@ -122,13 +123,17 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
 #if defined(USE_IOURING) || defined(USE_EPOLL)
         if (m_controller->m_handle.fd >= 0) {
             for (const auto& [wd, path] : m_watches) {
-                inotify_rm_watch(m_controller->m_handle.fd, wd);
+                (void)inotify_rm_watch(m_controller->m_handle.fd, wd);
             }
-            close(m_controller->m_handle.fd);
+            (void)close(m_controller->m_handle.fd);
         }
 #else
+        if (m_controller) {
+            m_controller->release_registration_owner_slot();
+            m_controller->m_handle = GHandle::invalid();
+        }
         for (const auto& [fd, path] : m_watches) {
-            close(fd);
+            (void)close(fd);
         }
 #endif
 
@@ -141,7 +146,7 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
         // FIX: 创建新的 controller 给 moved-from 对象
         other.m_controller = std::make_unique<IOController>(GHandle::invalid());
 #ifdef USE_KQUEUE
-        m_current_events = other.m_current_events;
+        m_watch_events = std::move(other.m_watch_events);
 #endif
     }
     return *this;
@@ -180,9 +185,9 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
     }
 
     m_watches[fd] = path;
-    m_current_events = events;
+    m_watch_events[fd] = events;
 
-    // 设置第一个监控的 fd 作为 watch_fd
+    // 设置第一个监控的 fd 作为主锚点 watch_fd
     if (m_controller->m_handle.fd < 0) {
         m_controller->m_handle.fd = fd;
         m_watch_fd = fd;
@@ -195,8 +200,8 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
 /**
  * @brief 通过描述符移除先前注册的监控
  *
- * @details 在 Linux 上调用 inotify_rm_watch。在 macOS 上关闭文件描述符，
- * 如果被移除的 fd 是活跃的则更新控制器。
+ * @details 在 Linux 上调用 inotify_rm_watch。在 macOS 上先解绑旧注册槽位并关闭文件描述符，
+ * 如果被移除的 fd 是主锚点 fd 则切换到剩余监控 fd。
  *
  * @param wd 要移除的监控描述符
  * @return 成功返回 void，描述符无效或移除失败时返回 IOError
@@ -220,16 +225,22 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
     m_watches.erase(it);
     return {};
 #else
-    // macOS: 关闭文件描述符
+    // macOS: 解绑旧注册槽位并关闭文件描述符（close 自动从 kqueue 移除该 fd 的 EVFILT_VNODE）
     auto it = m_watches.find(wd);
     if (it == m_watches.end()) {
         return std::unexpected(IOError(kOpenFailed, EINVAL));
     }
 
-    close(wd);
-    m_watches.erase(it);
+    if (wd == m_controller->m_handle.fd) {
+        m_controller->release_registration_owner_slot();
+    }
 
-    // 如果删除的是当前 watch_fd，更新为下一个
+    const int close_rc = close(wd);
+    const int close_err = errno;
+    m_watches.erase(it);
+    m_watch_events.erase(wd);
+
+    // 如果删除的是当前主锚点 watch_fd，更新为下一个
     if (wd == m_controller->m_handle.fd) {
         if (!m_watches.empty()) {
             m_controller->m_handle.fd = m_watches.begin()->first;
@@ -240,6 +251,9 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
         }
     }
 
+    if (close_rc < 0) {
+        return std::unexpected(IOError(kDisconnectError, static_cast<uint32_t>(close_err)));
+    }
     return {};
 #endif
 }
@@ -247,7 +261,7 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
 /**
  * @brief 创建一个可等待对象，挂起直到文件系统事件到达
  *
- * @details 在 macOS 上，将当前事件掩码传递给可等待对象用于 kqueue EVFILT_VNODE 过滤器设置。
+ * @details 在 macOS 上，将每个监控 fd 的独立事件掩码映射传递给可等待对象用于 kqueue EVFILT_VNODE 过滤器设置。
  * 在 Linux 上，直接使用 inotify fd。
  *
  * @return 绑定到该监控器控制器的 FileWatchAwaitable
@@ -255,8 +269,19 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
 FileWatchAwaitable AsyncFileWatcher::watch()
 {
 #ifdef USE_KQUEUE
+    FileWatchEvent primary_events = FileWatchEvent::None;
+    if (auto it = m_watch_events.find(m_watch_fd); it != m_watch_events.end()) {
+        primary_events = it->second;
+    } else if (!m_watch_events.empty()) {
+        primary_events = m_watch_events.begin()->second;
+    }
     return FileWatchAwaitable(m_controller.get(),
-                              m_buffer, BUFFER_SIZE, m_current_events, &m_ready_events);
+                              m_buffer,
+                              BUFFER_SIZE,
+                              primary_events,
+                              &m_ready_events,
+                              &m_watch_events,
+                              &m_watches);
 #else
     return FileWatchAwaitable(m_controller.get(),
                               m_buffer, BUFFER_SIZE, &m_ready_events);

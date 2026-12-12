@@ -360,10 +360,40 @@ private:
                 }
                 continue;
             }
+            if (ftype == protocol::kMsgDescribe) {
+                char s_type = 0;
+                std::string tmp;
+                if (!recv_frontend_msg(fd, &s_type, &tmp) || s_type != protocol::kMsgSync) {
+                    break;
+                }
+                std::string param_desc;
+                protocol::write_int16(param_desc, 1);
+                protocol::write_int32(param_desc, static_cast<uint32_t>(PostgresOid::INT4));
+                std::array<std::string_view, 1> cols{"desc_col"};
+                std::string reply = pg_backend_msg(protocol::kMsgParameterDescription, param_desc);
+                reply += make_row_desc(cols);
+                reply += pg_backend_msg(protocol::kMsgReadyForQuery, "I");
+                if (!send_all_fd(fd, reply)) {
+                    break;
+                }
+                continue;
+            }
             if (ftype != protocol::kMsgQuery || fpayload.empty()) {
                 break;
             }
             const std::string_view sql(fpayload.data(), fpayload.size() - 1);
+            if (sql == "SELECT 2mb") {
+                const std::string huge(2 * 1024 * 1024, 'Z');
+                std::array<std::string_view, 1> cols{"huge"};
+                std::array<std::string_view, 1> row{huge};
+                std::string reply = make_row_desc(cols) + make_data_row(row) +
+                                    make_cmd_complete("SELECT 1") +
+                                    pg_backend_msg(protocol::kMsgReadyForQuery, "I");
+                if (!send_all_fd(fd, reply)) {
+                    break;
+                }
+                continue;
+            }
             if (sql == "SELECT 1; SELECT 'a', 'b'") {
                 std::array<std::string_view, 1> cols1{"c1"};
                 std::array<std::string_view, 1> row1{"1"};
@@ -633,7 +663,146 @@ Task<int> test_async_and_pool_regressions(IOScheduler* sched, MockPgRegressionSe
     if (!cl || !cl->has_value()) {
         co_return 21;
     }
+
+    // P0-42: Slow-DNS hostname connect with explicit .timeout(15ms) against silent listener
+    // followed by immediate AsyncPostgresClient destruction while slow-DNS task unwinds -> no UAF!
+    {
+        const int silent_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (silent_fd < 0) {
+            co_return 22;
+        }
+        sockaddr_in saddr{};
+        saddr.sin_family = AF_INET;
+        saddr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        saddr.sin_port = 0;
+        socklen_t slen = sizeof(saddr);
+        if (::bind(silent_fd, reinterpret_cast<sockaddr*>(&saddr), sizeof(saddr)) != 0 ||
+            ::listen(silent_fd, 4) != 0 ||
+            ::getsockname(silent_fd, reinterpret_cast<sockaddr*>(&saddr), &slen) != 0) {
+            ::close(silent_fd);
+            co_return 23;
+        }
+        const uint16_t silent_port = ntohs(saddr.sin_port);
+        {
+            auto ephemeral_client = std::make_unique<AsyncPostgresClient<>>(sched, AsyncPostgresConfig::no_timeout());
+            auto timed_conn = co_await ephemeral_client
+                                  ->connect(PostgresConfig::create("localhost", silent_port, "postgres", "", "postgres"))
+                                  .timeout(15ms);
+            if (timed_conn.has_value()) {
+                ::close(silent_fd);
+                co_return 24;
+            }
+        } // ephemeral_client destroyed immediately while detached slow-DNS coroutine cleans up!
+        ::close(silent_fd);
+    }
+
+    // P0-44: Broken/dirty slot replacement in PostgresConnectionPool without in-place overwrite UAF
+    {
+        PostgresConnectionPoolConfig pcfg;
+        pcfg.postgres_config =
+            PostgresConfig::create("localhost", server->port(), "postgres", "", "postgres");
+        pcfg.min_connections = 0;
+        pcfg.max_connections = 1;
+        PostgresConnectionPool pg_pool(sched, pcfg);
+        auto l1 = co_await pg_pool.lease().timeout(2s);
+        if (!l1 || !l1->has_value()) {
+            co_return 25;
+        }
+        (*l1)->get()->set_closed(true); // Mark closed so pool retires & replaces slot on release
+        l1->value().release();
+        auto l2 = co_await pg_pool.lease().timeout(2s);
+        if (!l2 || !l2->has_value()) {
+            co_return 26;
+        }
+        auto q2 = co_await (*l2)->get()->query("SELECT 1").timeout(2s);
+        if (!q2 || !q2->has_value() || q2->value().row_count() != 1) {
+            co_return 27;
+        }
+
+        // P1-68: Async batch without trailing Sync or Query must fail fast with kInvalidParam
+        {
+            protocol::PostgresCommandBuilder bad_builder;
+            bad_builder.append_describe_statement("s1");
+            auto bad_res = co_await (*l2)->get()->batch(bad_builder.commands()).timeout(2s);
+            if (bad_res.has_value() ||
+                bad_res.error().type() != PostgresErrorType::kInvalidParam) {
+                co_return 28;
+            }
+        }
+
+        // P1-69: Async batch with DescribeStatement + Sync handles ParameterDescription('t') cleanly
+        {
+            protocol::PostgresCommandBuilder ok_builder;
+            ok_builder.append_describe_statement("s1");
+            ok_builder.append_sync();
+            auto desc_res = co_await (*l2)->get()->batch(ok_builder.commands()).timeout(2s);
+            if (!desc_res || !desc_res->has_value() ||
+                desc_res->value().size() != 1 ||
+                desc_res->value()[0].field_count() != 1 ||
+                desc_res->value()[0].fields()[0].name() != "desc_col") {
+                co_return 29;
+            }
+        }
+        (void)co_await (*l2)->get()->close();
+        l2->value().release();
+    }
+
+    // P1-70: 2 MiB oversized message > 1 MiB initial cap streamed progressively on 4 KiB ring buffer
+    {
+        AsyncPostgresConfig small_buf_cfg = AsyncPostgresConfig::no_timeout();
+        small_buf_cfg.buffer_size = 4096;
+        AsyncPostgresClient<> huge_cli(sched, small_buf_cfg);
+        auto hc = co_await huge_cli
+                      .connect(PostgresConfig::create(
+                          "127.0.0.1", server->port(), "postgres", "", "postgres"))
+                      .timeout(2s);
+        if (!hc || !hc->has_value()) {
+            co_return 30;
+        }
+        auto hq = co_await huge_cli.query("SELECT 2mb").timeout(3s);
+        if (!hq || !hq->has_value() || hq->value().row_count() != 1 ||
+            hq->value().row(0).get_string(0).size() != 2 * 1024 * 1024) {
+            co_return 31;
+        }
+        (void)co_await huge_cli.close();
+    }
+
     co_return 0;
+}
+
+void test_p1_sync_batch_sync_guard_param_desc_and_progressive_frame(MockPgRegressionServer& server)
+{
+    auto cfg = PostgresConfig::create("127.0.0.1", server.port(), "postgres", "", "postgres");
+    PostgresClient client;
+    require_true(client.connect(cfg).has_value(), "P1 sync pg connect failed");
+
+    // P1-68: Sync batch missing trailing Sync/Query rejected upfront with kInvalidParam
+    {
+        protocol::PostgresCommandBuilder bad_builder;
+        bad_builder.append_describe_statement("s1");
+        auto bad_res = client.batch(bad_builder.commands());
+        require_true(!bad_res.has_value() && bad_res.error().type() == PostgresErrorType::kInvalidParam,
+                     "P1-68 sync batch missing trailing Sync/Query must fail with kInvalidParam");
+    }
+
+    // P1-69: Sync batch with DescribeStatement + Sync consumes ParameterDescription('t')
+    {
+        protocol::PostgresCommandBuilder ok_builder;
+        ok_builder.append_describe_statement("s1");
+        ok_builder.append_sync();
+        auto ok_res = client.batch(ok_builder.commands());
+        require_true(ok_res.has_value() && ok_res->size() == 1 &&
+                         (*ok_res)[0].field_count() == 1 &&
+                         (*ok_res)[0].fields()[0].name() == "desc_col",
+                     "P1-69 sync batch DescribeStatement + Sync failed");
+    }
+
+    // P1-70: Sync 2 MiB DataRow > 1 MiB initial cap streamed progressively on 4 KiB ring buffer
+    auto huge_res = client.query("SELECT 2mb");
+    require_true(huge_res.has_value() && huge_res->row_count() == 1 &&
+                     huge_res->row(0).get_string(0).size() == 2 * 1024 * 1024,
+                 "P1-70 sync progressive 2 MiB DataRow failed");
+    client.close();
 }
 
 } // namespace
@@ -644,6 +813,7 @@ int main()
 
     MockPgRegressionServer server;
     test_sync_client_regressions(server);
+    test_p1_sync_batch_sync_guard_param_desc_and_progressive_frame(server);
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     require_true(static_cast<bool>(runtime.start()), "runtime.start() failed");

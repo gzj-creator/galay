@@ -75,10 +75,23 @@ void AsyncUdpSocket::release_shared_ownership() noexcept
     }
     if (m_controller.use_count() == 1 && m_controller->m_handle != GHandle::invalid()) {
         const int fd = m_controller->m_handle.fd;
+#ifdef USE_IOURING
+        if (m_controller->m_recvfrom_multishot_armed) {
+            if (auto* owner = m_controller->m_uring_multishot_scheduler;
+                owner != nullptr && galay::kernel::detail::current_scheduler() == owner) {
+                (void)galay::kernel::detail::register_io_scheduler_close(
+                    owner, m_controller.get());
+                m_controller.reset();
+                return;
+            }
+        }
+#endif
         if (galay_close(fd) != 0) {
             GALAY_KERNEL_LOG_WARN("[udp] [close]", "close fd={} failed errno={}", fd, errno);
         }
-        m_controller->m_handle = GHandle::invalid();
+        if (m_controller != nullptr) {
+            m_controller->m_handle = GHandle::invalid();
+        }
     }
     m_controller.reset();
 }
@@ -487,10 +500,6 @@ bool UdpSendBatchInner::drain_nonblocking(int fd) noexcept
 
         if (rc > 0) {
             m_index += static_cast<size_t>(rc);
-            if (static_cast<size_t>(rc) < chunk) {
-                bind_current_packet();
-                return false;
-            }
             continue;
         }
         if (rc == 0 || errno == EAGAIN || errno == EWOULDBLOCK) {

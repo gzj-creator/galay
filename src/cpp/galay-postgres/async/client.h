@@ -178,6 +178,7 @@ public:
     }
 
     galay::async::AsyncTcpSocket& socket() noexcept { return m_socket; }
+    [[nodiscard]] galay::kernel::IOScheduler* scheduler() const noexcept { return m_scheduler; }
     RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() noexcept { return m_ring_buffer; }
     const RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const noexcept { return m_ring_buffer; }
     protocol::PostgresParser& parser() noexcept { return m_parser; }

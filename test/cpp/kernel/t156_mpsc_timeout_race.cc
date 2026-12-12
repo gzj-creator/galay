@@ -383,7 +383,8 @@ bool run_immediate_completion(bool publishValue)
         : !state.receivedValue.load(std::memory_order_acquire) &&
             state.receivedTimeout.load(std::memory_order_acquire);
 
-    const int expectedScheduleCalls = publishValue ? 1 : 0;
+    // 无论是 operation 还是 timeout 在外层 DeferredWaker arm 前获胜，均由当前栈同步继续，不会提前入队恢复。
+    const int expectedScheduleCalls = 0;
     return started && state.completed.load(std::memory_order_acquire) &&
         state.resumeCount.load(std::memory_order_acquire) == 1 && correctResult &&
         scheduler.add_timer_calls() == 1 &&

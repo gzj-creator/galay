@@ -6,6 +6,7 @@
 
 #include <galay/cpp/galay-ssl/async/ssl_socket.h>
 #include <galay/cpp/galay-ssl/common/error.h>
+#include <galay/cpp/galay-ssl/ssl/ssl_bio_codec.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_context.h>
 #include <galay/cpp/galay-ssl/ssl/ssl_engine.h>
 #include <galay/cpp/galay-utils/buffer/byte_queue_view.hpp>
@@ -483,6 +484,58 @@ bool test_loopback_multiframe_and_truncated_eof()
            require_cond(state.truncated_eof_detected, "truncated TLS EOF was not detected");
 }
 
+bool test_p2_ssl_context_alpn_bio_error_and_deferred_read_error()
+{
+    // P2-13: Role-specific TLS_1_2/1_3_Client/Server, protocol version return values, and empty ALPN rejection
+    SslContext tls13_cli(SslMethod::TLS_1_3_Client);
+    SslContext tls13_srv(SslMethod::TLS_1_3_Server);
+    if (!require_cond(tls13_cli.is_valid() && tls13_srv.is_valid(), "P2-13 TLS_1_3 contexts invalid")) {
+        return false;
+    }
+    if (!require_cond(tls13_cli.set_min_protocol_version(TLS1_3_VERSION).has_value() &&
+                      tls13_cli.set_max_protocol_version(TLS1_3_VERSION).has_value(),
+                      "P2-13 valid protocol version setters failed")) {
+        return false;
+    }
+    if (!require_cond(!tls13_cli.set_alpn_protocols({}).has_value() &&
+                      !tls13_cli.set_alpn_protocols({""}).has_value() &&
+                      tls13_cli.set_alpn_protocols({"h2"}).has_value(),
+                      "P2-13 empty ALPN vector or empty protocol name not rejected")) {
+        return false;
+    }
+
+    // P2-11: SslMemoryBioSession::advance_handshake preserves OpenSSL error code on corrupt ServerHello
+    SslMemoryBioSession cli_bio;
+    if (!require_cond(cli_bio.configure_client_tls("", "", "", "", false, false).has_value(),
+                      "P2-11 cli_bio.configure_client_tls failed")) {
+        return false;
+    }
+    std::string hello_out;
+    auto step1 = cli_bio.advance_handshake(hello_out);
+    if (!require_cond(step1.has_value() && *step1 == SslHandshakeStep::kNeedFlushOrRead && !hello_out.empty(),
+                      "P2-11 initial ClientHello step failed")) {
+        return false;
+    }
+    static constexpr char kGarbageCipher[] = "\x16\x03\x03\x00\x05hello";
+    std::memcpy(cli_bio.rx_cipher.data(), kGarbageCipher, sizeof(kGarbageCipher) - 1);
+    if (!require_cond(cli_bio.feed_ciphertext(sizeof(kGarbageCipher) - 1).has_value(), "P2-11 feed garbage failed")) {
+        return false;
+    }
+    std::string alert_out;
+    auto hs_res = cli_bio.advance_handshake(alert_out);
+    if (!require_cond(!hs_res.has_value() && hs_res.error().ssl_error() != 0,
+                      "P2-11 advance_handshake lost OpenSSL error code during drain_wbio")) {
+        return false;
+    }
+
+    // P2-14: Deferred read error storage on SslEngine round-trips cleanly across take_deferred_read_error
+    cli_bio.engine.set_deferred_read_error(hs_res.error());
+    auto taken = cli_bio.engine.take_deferred_read_error();
+    return require_cond(taken.has_value() && taken->ssl_error() == hs_res.error().ssl_error() &&
+                        !cli_bio.engine.take_deferred_read_error().has_value(),
+                        "P2-14 deferred read error round-trip failed");
+}
+
 } // namespace
 
 int main()
@@ -494,6 +547,9 @@ int main()
         return 1;
     }
     if (!test_loopback_multiframe_and_truncated_eof()) {
+        return 1;
+    }
+    if (!test_p2_ssl_context_alpn_bio_error_and_deferred_read_error()) {
         return 1;
     }
     std::cout << "t17_bio_zerocopy_and_eof PASS\n";

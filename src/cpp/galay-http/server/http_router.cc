@@ -33,11 +33,31 @@ namespace {
 struct PooledProxyClient {
     std::unique_ptr<HttpClient> client;
     std::unique_ptr<HttpSession> session;
+    std::chrono::steady_clock::time_point idle_since{};
 };
 
-constexpr size_t kProxyMaxIdleConnectionsPerUpstream = 32;
 constexpr size_t kProxyRawRelayBufferSize = 16 * 1024;
-thread_local std::unordered_map<std::string, std::vector<PooledProxyClient>> g_proxyClientPools;
+thread_local std::unordered_map<uint64_t, std::unordered_map<std::string, std::vector<PooledProxyClient>>>
+    g_proxyClientPoolsByRouter;
+
+uint64_t allocate_proxy_pool_owner_id() noexcept {
+    static std::atomic<uint64_t> s_next_owner_id{1};
+    return s_next_owner_id.fetch_add(1, std::memory_order_relaxed);
+}
+
+bool is_idempotent_proxy_method(HttpMethod method) noexcept {
+    switch (method) {
+        case HttpMethod::GET:
+        case HttpMethod::HEAD:
+        case HttpMethod::PUT:
+        case HttpMethod::DELETE:
+        case HttpMethod::OPTIONS:
+        case HttpMethod::TRACE:
+            return true;
+        default:
+            return false;
+    }
+}
 
 bool is_pooled_proxy_entry_clean_and_alive(HttpClient& client, HttpSession* session) noexcept {
     if (session == nullptr || session->get_ring_buffer().readable() != 0) {
@@ -56,26 +76,118 @@ bool is_pooled_proxy_entry_clean_and_alive(HttpClient& client, HttpSession* sess
     return peeked < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
 }
 
-Task<PooledProxyClient> acquire_pooled_proxy_client(const std::string& pool_key) {
-    auto& pool = g_proxyClientPools[pool_key];
-    while (!pool.empty()) {
-        PooledProxyClient candidate = std::move(pool.back());
-        pool.pop_back();
+Task<void> close_http_client_logged(HttpClient& client, const char* context) {
+    auto close_result = co_await client.close();
+    if (!close_result) {
+        HTTP_LOG_WARN("[proxy] [client-close-fail]",
+                      "context={} error={}",
+                      context,
+                      close_result.error().message());
+    } else if (!*close_result && close_result->error().code() != kClosed) {
+        HTTP_LOG_WARN("[proxy] [client-close-fail]",
+                      "context={} error={}",
+                      context,
+                      close_result->error().message());
+    }
+}
+
+Task<void> close_pooled_proxy_entry(PooledProxyClient& entry, const char* context) {
+    entry.session.reset();
+    if (entry.client) {
+        co_await close_http_client_logged(*entry.client, context);
+        entry.client.reset();
+    }
+}
+
+std::vector<PooledProxyClient> take_expired_pooled_proxy_clients(
+    std::vector<PooledProxyClient>& pool,
+    std::chrono::milliseconds idle_ttl) {
+    std::vector<PooledProxyClient> expired;
+    if (idle_ttl <= std::chrono::milliseconds(0) || pool.empty()) {
+        return expired;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    size_t write_idx = 0;
+    for (size_t i = 0; i < pool.size(); ++i) {
+        if (pool[i].idle_since != std::chrono::steady_clock::time_point{} &&
+            now - pool[i].idle_since >= idle_ttl) {
+            expired.push_back(std::move(pool[i]));
+        } else {
+            if (write_idx != i) {
+                pool[write_idx] = std::move(pool[i]);
+            }
+            ++write_idx;
+        }
+    }
+    pool.resize(write_idx);
+    return expired;
+}
+
+Task<void> close_pooled_proxy_entries(std::vector<PooledProxyClient>& entries,
+                                      const char* context) {
+    for (auto& item : entries) {
+        co_await close_pooled_proxy_entry(item, context);
+    }
+}
+
+Task<PooledProxyClient> acquire_pooled_proxy_client(uint64_t owner_id,
+                                                    const std::string& pool_key,
+                                                    std::chrono::milliseconds idle_ttl) {
+    for (;;) {
+        std::vector<PooledProxyClient> expired;
+        PooledProxyClient candidate;
+        bool has_candidate = false;
+        {
+            auto router_it = g_proxyClientPoolsByRouter.find(owner_id);
+            if (router_it == g_proxyClientPoolsByRouter.end()) {
+                co_return PooledProxyClient{};
+            }
+            auto pool_it = router_it->second.find(pool_key);
+            if (pool_it == router_it->second.end()) {
+                co_return PooledProxyClient{};
+            }
+            auto& pool = pool_it->second;
+            expired = take_expired_pooled_proxy_clients(pool, idle_ttl);
+            if (!pool.empty()) {
+                candidate = std::move(pool.back());
+                pool.pop_back();
+                has_candidate = true;
+            }
+        }
+        if (!expired.empty()) {
+            co_await close_pooled_proxy_entries(expired, "evict-idle-ttl");
+        }
+        if (!has_candidate) {
+            co_return PooledProxyClient{};
+        }
         if (candidate.client &&
             is_pooled_proxy_entry_clean_and_alive(*candidate.client, candidate.session.get())) {
             co_return candidate;
         }
-        candidate.session.reset();
-        if (candidate.client) {
-            auto close_result = co_await candidate.client->close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                              "context=discard-stale-pool-entry error={}",
-                              close_result.error().message());
-            }
+        co_await close_pooled_proxy_entry(candidate, "discard-stale-pool-entry");
+    }
+}
+
+Task<void> drain_router_proxy_pool_on_current_thread(uint64_t owner_id) {
+    auto node = g_proxyClientPoolsByRouter.extract(owner_id);
+    if (node.empty()) {
+        co_return;
+    }
+    for (auto& [_, pool] : node.mapped()) {
+        for (auto& entry : pool) {
+            co_await close_pooled_proxy_entry(entry, "router-shutdown");
         }
     }
-    co_return PooledProxyClient{};
+}
+
+Task<void> close_downstream_on_failure(HttpConn& conn, const char* context) {
+    auto close_res = co_await conn.close();
+    if (!close_res && close_res.error().code() != kClosed) {
+        HTTP_LOG_WARN("[conn] [close-fail]",
+                      "context={} error={}",
+                      context,
+                      close_res.error().message());
+    }
 }
 
 std::string to_lower_ascii(std::string value) {
@@ -157,15 +269,22 @@ std::string normalize_route_prefix(std::string routePrefix) {
         return "/";
     }
 
-    if (routePrefix.front() != '/') {
-        routePrefix.insert(routePrefix.begin(), '/');
+    std::string normalized;
+    normalized.reserve(routePrefix.size() + 1);
+    normalized.push_back('/');
+    for (char ch : routePrefix) {
+        if (ch == '/' || ch == '\\') {
+            if (normalized.back() != '/') {
+                normalized.push_back('/');
+            }
+        } else {
+            normalized.push_back(ch);
+        }
     }
-
-    if (routePrefix.size() > 1 && routePrefix.back() == '/') {
-        routePrefix.pop_back();
+    if (normalized.size() > 1 && normalized.back() == '/') {
+        normalized.pop_back();
     }
-
-    return routePrefix;
+    return normalized;
 }
 
 std::string build_upstream_key(const std::string& host, uint16_t port) {
@@ -333,7 +452,11 @@ Task<void> send_proxy_error(HttpConn& conn, HttpStatusCode code, const std::stri
     auto writer = conn.get_writer();
     while (true) {
         auto result = co_await writer.send_response(response);
-        if (!result || result.value()) {
+        if (!result) {
+            co_await close_downstream_on_failure(conn, "proxy-error-send-fail");
+            break;
+        }
+        if (result.value()) {
             break;
         }
     }
@@ -342,13 +465,18 @@ Task<void> send_proxy_error(HttpConn& conn, HttpStatusCode code, const std::stri
 
 Task<void> connect_proxy_upstream(HttpClient& client,
                                 const std::string& url,
+                                std::chrono::milliseconds connect_timeout,
                                 bool& ok,
                                 std::string& err_msg)
 {
     ok = false;
     err_msg.clear();
 
-    auto connect_result = co_await client.connect(url);
+    const std::optional<std::chrono::milliseconds> timeout_opt =
+        connect_timeout > std::chrono::milliseconds(0)
+            ? std::optional<std::chrono::milliseconds>(connect_timeout)
+            : std::nullopt;
+    auto connect_result = co_await client.connect(url, timeout_opt);
     if (!connect_result) {
         err_msg = connect_result.error().message();
         co_return;
@@ -360,6 +488,7 @@ Task<void> connect_proxy_upstream(HttpClient& client,
 
 Task<void> relay_raw_upstream_to_downstream(AsyncTcpSocket& upstream,
                                         AsyncTcpSocket& downstream,
+                                        std::chrono::milliseconds upstream_read_timeout,
                                         std::chrono::milliseconds downstream_write_timeout,
                                         bool& ok,
                                         std::string& err_msg)
@@ -369,7 +498,9 @@ Task<void> relay_raw_upstream_to_downstream(AsyncTcpSocket& upstream,
 
     std::array<char, kProxyRawRelayBufferSize> buffer{};
     while (true) {
-        auto recv_result = co_await upstream.recv(buffer.data(), buffer.size());
+        auto recv_result = upstream_read_timeout > std::chrono::milliseconds(0)
+            ? co_await upstream.recv(buffer.data(), buffer.size()).timeout(upstream_read_timeout)
+            : co_await upstream.recv(buffer.data(), buffer.size());
         if (!recv_result) {
             err_msg = recv_result.error().message();
             co_return;
@@ -409,10 +540,76 @@ std::chrono::milliseconds response_write_timeout_from_conn(const HttpConn& conn)
 
 } // namespace
 
+struct HttpRouter::ProxyRuntimeState {
+    uint64_t owner_id = allocate_proxy_pool_owner_id();
+    mutable std::atomic_flag policy_lock = ATOMIC_FLAG_INIT;
+    HttpProxyPolicy policy{};
+    std::atomic<bool> stopping{false};
+
+    void store_policy(const HttpProxyPolicy& next) noexcept {
+        while (policy_lock.test_and_set(std::memory_order_acquire)) {}
+        policy = next;
+        policy_lock.clear(std::memory_order_release);
+    }
+
+    HttpProxyPolicy load_policy() const noexcept {
+        while (policy_lock.test_and_set(std::memory_order_acquire)) {}
+        const HttpProxyPolicy snapshot = policy;
+        policy_lock.clear(std::memory_order_release);
+        return snapshot;
+    }
+
+    ~ProxyRuntimeState() {
+        g_proxyClientPoolsByRouter.erase(owner_id);
+    }
+};
+
 HttpRouter::HttpRouter()
     : m_fallbackProxyHandlerState(std::make_shared<std::optional<HttpRouteHandler>>())
+    , m_proxyRuntimeState(std::make_shared<ProxyRuntimeState>())
     , m_routeCount(0)
 {
+    m_proxyRuntimeState->store_policy(m_defaultPolicy.proxy);
+}
+
+void HttpRouter::sync_proxy_runtime_policy() noexcept
+{
+    if (m_proxyRuntimeState) {
+        m_proxyRuntimeState->store_policy(m_defaultPolicy.proxy);
+    }
+}
+
+void HttpRouter::close_proxy_pools(Runtime& runtime)
+{
+    if (!m_proxyRuntimeState) {
+        return;
+    }
+    m_proxyRuntimeState->stopping.store(true, std::memory_order_release);
+    const uint64_t owner_id = m_proxyRuntimeState->owner_id;
+    const size_t io_count = runtime.get_io_scheduler_count();
+    std::vector<JoinHandle<void>> pending;
+    pending.reserve(io_count);
+    for (size_t i = 0; i < io_count; ++i) {
+        auto* scheduler = runtime.get_io_scheduler(i);
+        if (scheduler == nullptr) {
+            continue;
+        }
+        auto task = drain_router_proxy_pool_on_current_thread(owner_id);
+        const auto& reference = galay::kernel::detail::TaskAccess::task_ref(task);
+        galay::kernel::detail::set_task_runtime(reference, &runtime);
+        galay::kernel::detail::set_task_scheduler(reference, scheduler);
+        if (scheduler->schedule(reference)) {
+            pending.emplace_back(galay::kernel::detail::TaskAccess::detach_task(std::move(task)));
+        } else {
+            HTTP_LOG_WARN("[proxy] [drain-schedule-fail]", "index={}", i);
+        }
+    }
+    for (auto& handle : pending) {
+        if (const auto joined = handle.join(); !joined) {
+            HTTP_LOG_WARN("[proxy] [drain-join-fail]", "error={}", joined.error().message());
+        }
+    }
+    g_proxyClientPoolsByRouter.erase(owner_id);
 }
 
 void HttpRouter::add_handler_internal(HttpMethod method, const std::string& path, HttpRouteHandler handler)
@@ -439,8 +636,9 @@ void HttpRouter::add_route(HttpMethod method, const std::string& path, HttpRoute
         }
 
         auto segments = split_path(path);
-        insert_route(root.get(), segments, std::move(handlers));
-        m_routeCount++;
+        if (insert_route(root.get(), segments, std::move(handlers))) {
+            m_routeCount++;
+        }
     } else {
         // 精确匹配路由 - 按 HttpMethod 直接索引 + 透明 string_view 查找
         auto& methodRoutes = m_exactRoutes[idx];
@@ -563,9 +761,84 @@ bool HttpRouter::has_unmanaged_connection_handlers() const
 }
 bool HttpRouter::del_handler(HttpMethod method, const std::string& path)
 {
-    auto& methodRoutes = m_exactRoutes[method_index(method)];
+    const size_t idx = method_index(method);
+    if (is_fuzzy_pattern(path)) {
+        auto& root = m_fuzzyRoutes[idx];
+        if (!root) {
+            return false;
+        }
+        const auto segments = split_path(path);
+        auto is_empty_node = [](const RouteTrieNode* n) noexcept {
+            return !n->isEnd && n->children.empty() && !n->param_child &&
+                   !n->wildcard_child && !n->greedy_child;
+        };
+        auto erase_dfs = [&](auto&& self, RouteTrieNode* node, size_t depth) -> bool {
+            if (node == nullptr) {
+                return false;
+            }
+            if (depth == segments.size()) {
+                if (!node->isEnd) {
+                    return false;
+                }
+                node->isEnd = false;
+                node->handlers = HttpRouteEntry{};
+                node->paramNames.clear();
+                return true;
+            }
+            const std::string& seg = segments[depth];
+            if (seg == "*") {
+                if (!self(self, node->wildcard_child.get(), depth + 1)) {
+                    return false;
+                }
+                if (is_empty_node(node->wildcard_child.get())) {
+                    node->wildcard_child.reset();
+                }
+                return true;
+            }
+            if (seg == "**") {
+                if (!self(self, node->greedy_child.get(), depth + 1)) {
+                    return false;
+                }
+                if (is_empty_node(node->greedy_child.get())) {
+                    node->greedy_child.reset();
+                }
+                return true;
+            }
+            if (!seg.empty() && seg[0] == ':') {
+                if (!self(self, node->param_child.get(), depth + 1)) {
+                    return false;
+                }
+                if (is_empty_node(node->param_child.get())) {
+                    node->param_child.reset();
+                }
+                return true;
+            }
+            auto it = node->children.find(seg);
+            if (it == node->children.end() || !self(self, it->second.get(), depth + 1)) {
+                return false;
+            }
+            if (is_empty_node(it->second.get())) {
+                node->children.erase(it);
+            }
+            return true;
+        };
+        if (erase_dfs(erase_dfs, root.get(), 0)) {
+            if (is_empty_node(root.get())) {
+                root.reset();
+            }
+            if (m_routeCount > 0) {
+                --m_routeCount;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    auto& methodRoutes = m_exactRoutes[idx];
     if (const auto removed = methodRoutes.erase(path); removed > 0) {
-        m_routeCount--;
+        if (m_routeCount > 0) {
+            m_routeCount--;
+        }
         return true;
     }
     return false;
@@ -622,7 +895,7 @@ std::vector<std::string> HttpRouter::split_path(const std::string& path)
     return segments;
 }
 
-void HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string>& segments,
+bool HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string>& segments,
                              HttpRouteEntry handlers)
 {
     RouteTrieNode* node = root;
@@ -659,9 +932,11 @@ void HttpRouter::insert_route(RouteTrieNode* root, const std::vector<std::string
         }
     }
 
+    const bool is_new = !node->isEnd;
     node->isEnd = true;
     node->handlers = std::move(handlers);
     node->paramNames = std::move(paramNames);
+    return is_new;
 }
 
 HttpRouteEntry* HttpRouter::search_route(RouteTrieNode* root, const std::vector<std::string>& segments,
@@ -941,8 +1216,10 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
         return;
     }
 
+    const std::string normalizedPrefix = normalize_route_prefix(routePrefix);
+
     // 保存挂载信息
-    m_mountedDirs[routePrefix] = dirPath;
+    m_mountedDirs[normalizedPrefix] = dirPath;
 
     // 创建动态文件处理器。文件未命中时，优先走 fallback proxy（如已配置）
     auto fallback_state = m_fallbackProxyHandlerState;
@@ -964,10 +1241,10 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
         co_return;
     };
 
-    auto handler = create_static_file_handler(routePrefix, dirPath, config, std::move(fallback));
+    auto handler = create_static_file_handler(normalizedPrefix, dirPath, config, std::move(fallback));
 
-    // 注册通配符路由：routePrefix/**
-    std::string wildcardPath = routePrefix;
+    // 注册通配符路由：normalizedPrefix/**
+    std::string wildcardPath = normalizedPrefix;
     if (wildcardPath.back() != '/') {
         wildcardPath += '/';
     }
@@ -976,7 +1253,7 @@ void HttpRouter::mount(const std::string& routePrefix, const std::string& dirPat
     // 为 GET 和 HEAD 方法注册路由
     add_managed_handler<HttpMethod::GET, HttpMethod::HEAD>(wildcardPath, handler);
 
-    HTTP_LOG_INFO("[mount]", "dir={} route={}", dirPath, routePrefix);
+    HTTP_LOG_INFO("[mount]", "dir={} route={}", dirPath, normalizedPrefix);
 }
 
 void HttpRouter::mount_hardly(const std::string& routePrefix, const std::string& dirPath,
@@ -990,10 +1267,12 @@ void HttpRouter::mount_hardly(const std::string& routePrefix, const std::string&
         return;
     }
 
-    // 递归遍历目录并注册所有文件
-    register_files_recursively(routePrefix, dirPath, config, "");
+    const std::string normalizedPrefix = normalize_route_prefix(routePrefix);
 
-    HTTP_LOG_INFO("[mount-hard]", "dir={} route={}", dirPath, routePrefix);
+    // 递归遍历目录并注册所有文件
+    register_files_recursively(normalizedPrefix, dirPath, config, "");
+
+    HTTP_LOG_INFO("[mount-hard]", "dir={} route={}", dirPath, normalizedPrefix);
 }
 
 void HttpRouter::try_files(const std::string& routePrefix,
@@ -1144,15 +1423,49 @@ HttpRouteHandler HttpRouter::create_static_file_handler(const std::string& route
             co_return;
         }
 
-        // 从 URI 中提取相对路径，剥离全部前导 '/' 与 '\\' 防止绝对路径覆盖
+        // 从 URI 中按路径段剥离挂载前缀（兼容 //static//app.js 等连续斜杠），防止下标错位与绝对路径覆盖
         std::string relativePath;
-        if (requestPath.size() > routePrefix.size()) {
-            size_t start = routePrefix.size();
-            while (start < requestPath.size() &&
-                   (requestPath[start] == '/' || requestPath[start] == '\\')) {
-                ++start;
+        {
+            const std::string normalizedMount = normalize_route_prefix(routePrefix);
+            size_t reqIdx = 0;
+            size_t pfxIdx = 0;
+            bool matchedPrefix = true;
+            while (pfxIdx < normalizedMount.size()) {
+                while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] == '/') {
+                    ++pfxIdx;
+                }
+                if (pfxIdx >= normalizedMount.size()) {
+                    break;
+                }
+                const size_t pfxSegBegin = pfxIdx;
+                while (pfxIdx < normalizedMount.size() && normalizedMount[pfxIdx] != '/') {
+                    ++pfxIdx;
+                }
+                const std::string_view pfxSeg(normalizedMount.data() + pfxSegBegin, pfxIdx - pfxSegBegin);
+
+                while (reqIdx < requestPath.size() &&
+                       (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
+                    ++reqIdx;
+                }
+                const size_t reqSegBegin = reqIdx;
+                while (reqIdx < requestPath.size() &&
+                       requestPath[reqIdx] != '/' && requestPath[reqIdx] != '\\') {
+                    ++reqIdx;
+                }
+                if (std::string_view(requestPath.data() + reqSegBegin, reqIdx - reqSegBegin) != pfxSeg) {
+                    matchedPrefix = false;
+                    break;
+                }
             }
-            relativePath = requestPath.substr(start);
+            if (matchedPrefix) {
+                while (reqIdx < requestPath.size() &&
+                       (requestPath[reqIdx] == '/' || requestPath[reqIdx] == '\\')) {
+                    ++reqIdx;
+                }
+                if (reqIdx < requestPath.size()) {
+                    relativePath = requestPath.substr(reqIdx);
+                }
+            }
         }
         std::replace(relativePath.begin(), relativePath.end(), '\\', '/');
         while (!relativePath.empty() && relativePath.front() == '/') {
@@ -1371,7 +1684,25 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                                                 uint16_t upstreamPort,
                                                 ProxyMode mode)
 {
-    return [routePrefix, upstreamHost, mode, upstreamPort](HttpConn& conn, HttpRequest req) -> Task<void> {
+    auto proxy_state = m_proxyRuntimeState;
+    return [routePrefix, upstreamHost, mode, upstreamPort, proxy_state](HttpConn& conn, HttpRequest req) -> Task<void> {
+        const HttpProxyPolicy proxy_policy = proxy_state ? proxy_state->load_policy() : HttpProxyPolicy{};
+        const uint64_t pool_owner_id = proxy_state ? proxy_state->owner_id : 0;
+        const bool idempotent_method = is_idempotent_proxy_method(req.header().method());
+        HttpReaderSetting upstream_reader_setting;
+        if (proxy_policy.upstream_read_timeout > std::chrono::milliseconds(0)) {
+            upstream_reader_setting.set_recv_timeout(
+                static_cast<int>(proxy_policy.upstream_read_timeout.count()));
+        }
+        HttpWriterSetting upstream_writer_setting;
+        if (proxy_policy.upstream_write_timeout > std::chrono::milliseconds(0)) {
+            upstream_writer_setting.set_send_timeout(
+                static_cast<int>(proxy_policy.upstream_write_timeout.count()));
+        }
+        const std::chrono::milliseconds downstream_write_timeout =
+            proxy_policy.downstream_write_timeout > std::chrono::milliseconds(0)
+                ? proxy_policy.downstream_write_timeout
+                : response_write_timeout_from_conn(conn);
         const bool downstream_keep_alive =
             req.header().is_keep_alive() && !req.header().is_connection_close();
         const std::string request_uri = req.header().uri();
@@ -1423,7 +1754,8 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             auto client = std::make_unique<HttpClient>();
             bool connect_ok = false;
             std::string connect_err;
-            co_await connect_proxy_upstream(*client, upstream_connect_url, connect_ok, connect_err);
+            co_await connect_proxy_upstream(
+                *client, upstream_connect_url, proxy_policy.connect_timeout, connect_ok, connect_err);
             if (!connect_ok) {
                 HTTP_LOG_ERROR("[proxy-raw] [connect-fail]", "error={}", connect_err);
                 co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
@@ -1431,15 +1763,10 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
                 co_return;
             }
 
-            auto session_result = client->get_session();
+            auto session_result = client->get_session(8192, upstream_reader_setting, upstream_writer_setting);
             if (!session_result) {
                 HTTP_LOG_ERROR("[proxy-raw] [session-fail]", "error={}", session_result.error().message());
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=raw-session-fail error={}",
-                                  close_result.error().message());
-                }
+                co_await close_http_client_logged(*client, "raw-session-fail");
                 co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
                                         "Bad Gateway: upstream session failed");
                 co_return;
@@ -1461,12 +1788,7 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
 
             if (!send_ok) {
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=raw-send-fail error={}",
-                                  close_result.error().message());
-                }
+                co_await close_http_client_logged(*client, "raw-send-fail");
                 co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
                                         "Bad Gateway: send upstream failed");
                 co_return;
@@ -1477,31 +1799,22 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             auto upstream_socket = client->socket();
             if (!upstream_socket) {
                 HTTP_LOG_ERROR("[proxy-raw] [socket-fail]", "error={}", upstream_socket.error().message());
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=raw-socket-fail error={}",
-                                  close_result.error().message());
-                }
+                co_await close_http_client_logged(*client, "raw-socket-fail");
                 co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
                                         "Bad Gateway: upstream socket failed");
                 co_return;
             }
             co_await relay_raw_upstream_to_downstream(upstream_socket.value().get(),
                                                   conn.get_socket(),
-                                                  response_write_timeout_from_conn(conn),
+                                                  proxy_policy.upstream_read_timeout,
+                                                  downstream_write_timeout,
                                                   relay_ok,
                                                   relay_err);
             if (!relay_ok && !relay_err.empty()) {
                 HTTP_LOG_WARN("[proxy-raw] [relay-fail]", "error={}", relay_err);
             }
 
-            auto close_result = co_await client->close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                              "context=raw-complete error={}",
-                              close_result.error().message());
-            }
+            co_await close_http_client_logged(*client, "raw-complete");
             auto downstream_close = co_await conn.close();
             if (!downstream_close && downstream_close.error().code() != kClosed) {
                 HTTP_LOG_WARN("[proxy-raw] [downstream-close-fail]",
@@ -1514,18 +1827,23 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         std::unique_ptr<HttpClient> client;
         std::unique_ptr<HttpSession> session;
         bool borrowed_from_pool = false;
-        if (auto pooled_entry = co_await acquire_pooled_proxy_client(pool_key);
-            pooled_entry.has_value() && pooled_entry->client) {
-            client = std::move(pooled_entry->client);
-            session = std::move(pooled_entry->session);
-            borrowed_from_pool = true;
+        if (pool_owner_id != 0 &&
+            !(proxy_state && proxy_state->stopping.load(std::memory_order_acquire))) {
+            if (auto pooled_entry = co_await acquire_pooled_proxy_client(
+                    pool_owner_id, pool_key, proxy_policy.idle_ttl);
+                pooled_entry.has_value() && pooled_entry->client) {
+                client = std::move(pooled_entry->client);
+                session = std::move(pooled_entry->session);
+                borrowed_from_pool = true;
+            }
         }
 
         if (!client) {
             client = std::make_unique<HttpClient>();
             bool connect_ok = false;
             std::string connect_err;
-            co_await connect_proxy_upstream(*client, upstream_connect_url, connect_ok, connect_err);
+            co_await connect_proxy_upstream(
+                *client, upstream_connect_url, proxy_policy.connect_timeout, connect_ok, connect_err);
             if (!connect_ok) {
                 HTTP_LOG_ERROR("[proxy] [connect-fail]", "error={}", connect_err);
                 co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
@@ -1540,15 +1858,10 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
         while (!request_ok) {
             if (!session) {
-                auto session_result = client->get_session();
+                auto session_result = client->get_session(8192, upstream_reader_setting, upstream_writer_setting);
                 if (!session_result) {
                     HTTP_LOG_ERROR("[proxy] [session-fail]", "error={}", session_result.error().message());
-                    auto close_result = co_await client->close();
-                    if (!close_result) {
-                        HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                      "context=session-fail error={}",
-                                      close_result.error().message());
-                    }
+                    co_await close_http_client_logged(*client, "session-fail");
                     co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
                                             "Bad Gateway: upstream session failed");
                     co_return;
@@ -1573,19 +1886,18 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
             if (!send_ok) {
                 session.reset();
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=send-fail error={}",
-                                  close_result.error().message());
-                }
-                if (borrowed_from_pool && !retried) {
+                co_await close_http_client_logged(*client, "send-fail");
+                if (proxy_policy.retry_stale_pooled_connection &&
+                    idempotent_method &&
+                    borrowed_from_pool &&
+                    !retried) {
                     retried = true;
                     borrowed_from_pool = false;
                     client = std::make_unique<HttpClient>();
                     bool reconnect_ok = false;
                     std::string reconnect_err;
-                    co_await connect_proxy_upstream(*client, upstream_connect_url, reconnect_ok, reconnect_err);
+                    co_await connect_proxy_upstream(
+                        *client, upstream_connect_url, proxy_policy.connect_timeout, reconnect_ok, reconnect_err);
                     if (!reconnect_ok) {
                         HTTP_LOG_ERROR("[proxy] [reconnect-fail]", "error={}", reconnect_err);
                         co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
@@ -1605,7 +1917,10 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             bool recv_ok = false;
             while (true) {
                 std::expected<bool, HttpError> recv_result =
-                    co_await upstream_reader.get_response(upstream_response, req.header().method());
+                    proxy_policy.upstream_read_timeout > std::chrono::milliseconds(0)
+                        ? co_await upstream_reader.get_response(upstream_response, req.header().method())
+                              .timeout(proxy_policy.upstream_read_timeout)
+                        : co_await upstream_reader.get_response(upstream_response, req.header().method());
                 if (!recv_result) {
                     HTTP_LOG_WARN("[proxy] [recv-fail]",
                                   "error={}",
@@ -1620,19 +1935,18 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
 
             if (!recv_ok) {
                 session.reset();
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=recv-fail error={}",
-                                  close_result.error().message());
-                }
-                if (borrowed_from_pool && !retried) {
+                co_await close_http_client_logged(*client, "recv-fail");
+                if (proxy_policy.retry_stale_pooled_connection &&
+                    idempotent_method &&
+                    borrowed_from_pool &&
+                    !retried) {
                     retried = true;
                     borrowed_from_pool = false;
                     client = std::make_unique<HttpClient>();
                     bool reconnect_ok = false;
                     std::string reconnect_err;
-                    co_await connect_proxy_upstream(*client, upstream_connect_url, reconnect_ok, reconnect_err);
+                    co_await connect_proxy_upstream(
+                        *client, upstream_connect_url, proxy_policy.connect_timeout, reconnect_ok, reconnect_err);
                     if (!reconnect_ok) {
                         HTTP_LOG_ERROR("[proxy] [reconnect-fail]", "error={}", reconnect_err);
                         co_await send_proxy_error(conn, HttpStatusCode::BadGateway_502,
@@ -1684,7 +1998,12 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
         }
         (void)resp_headers.set_header_pair("Connection", downstream_keep_alive ? "keep-alive" : "close");
 
-        auto downstream_writer = conn.get_writer();
+        HttpWriterSetting downstream_writer_setting = conn.default_writer_setting();
+        if (downstream_write_timeout > std::chrono::milliseconds(0)) {
+            downstream_writer_setting.set_send_timeout(
+                static_cast<int>(downstream_write_timeout.count()));
+        }
+        auto downstream_writer = conn.get_writer(downstream_writer_setting);
         bool downstream_ok = false;
         while (true) {
             auto forward_result = is_head_request
@@ -1702,32 +2021,47 @@ HttpRouteHandler HttpRouter::create_proxy_handler(const std::string& routePrefix
             }
         }
 
-        bool keep_upstream = downstream_ok &&
-                             session != nullptr &&
-                             session->get_ring_buffer().readable() == 0 &&
-                             upstream_wants_keep_alive;
+        const bool pool_stopping =
+            proxy_state && proxy_state->stopping.load(std::memory_order_acquire);
+        const bool keep_upstream =
+            downstream_ok &&
+            !pool_stopping &&
+            pool_owner_id != 0 &&
+            proxy_policy.max_idle_connections_per_upstream > 0 &&
+            session != nullptr &&
+            session->get_ring_buffer().readable() == 0 &&
+            upstream_wants_keep_alive;
 
         if (keep_upstream) {
-            auto& idle = g_proxyClientPools[pool_key];
-            if (idle.size() < kProxyMaxIdleConnectionsPerUpstream) {
-                idle.push_back(PooledProxyClient{std::move(client), std::move(session)});
-            } else if (client) {
-                session.reset();
-                auto close_result = co_await client->close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                                  "context=pool-full error={}",
-                                  close_result.error().message());
+            std::vector<PooledProxyClient> expired;
+            PooledProxyClient overflow;
+            {
+                auto& idle = g_proxyClientPoolsByRouter[pool_owner_id][pool_key];
+                expired = take_expired_pooled_proxy_clients(idle, proxy_policy.idle_ttl);
+                if (!(proxy_state && proxy_state->stopping.load(std::memory_order_acquire)) &&
+                    idle.size() < proxy_policy.max_idle_connections_per_upstream) {
+                    idle.push_back(PooledProxyClient{
+                        std::move(client),
+                        std::move(session),
+                        std::chrono::steady_clock::now(),
+                    });
+                } else if (client) {
+                    overflow = PooledProxyClient{std::move(client), std::move(session), {}};
                 }
             }
-        } else if (client) {
-            session.reset();
-            auto close_result = co_await client->close();
-            if (!close_result) {
-                HTTP_LOG_WARN("[proxy] [client-close-fail]",
-                              "context=not-keepalive error={}",
-                              close_result.error().message());
+            if (!expired.empty()) {
+                co_await close_pooled_proxy_entries(expired, "evict-idle-ttl");
             }
+            if (overflow.client) {
+                co_await close_pooled_proxy_entry(overflow, "pool-full");
+            }
+        } else if (client) {
+            PooledProxyClient discard{std::move(client), std::move(session), {}};
+            co_await close_pooled_proxy_entry(discard, "not-keepalive");
+        }
+
+        if (!downstream_ok) {
+            co_await close_downstream_on_failure(conn, "proxy-downstream-forward-fail");
         }
 
         co_return;
@@ -1894,6 +2228,27 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         co_return;
     }
 
+    auto send_static_open_error = [&](int err_no, const char* context) -> Task<void> {
+        const HttpStatusCode status = (err_no == ENOENT)
+            ? HttpStatusCode::NotFound_404
+            : HttpStatusCode::InternalServerError_500;
+        const std::string_view text = (err_no == ENOENT)
+            ? std::string_view("404 Not Found")
+            : std::string_view("500 Internal Server Error");
+        auto error_response = Http1_1ResponseBuilder()
+            .status(status)
+            .body(std::string(text))
+            .build_move();
+        auto send_result = co_await writer.send(error_response.to_string());
+        if (!send_result) {
+            HTTP_LOG_ERROR("[send] [static-open-error-fail]",
+                           "context={} error={}",
+                           context,
+                           send_result.error().message());
+            co_await close_downstream_on_failure(conn, context);
+        }
+    };
+
     switch (mode) {
         case FileTransferMode::MEMORY: {
             auto awaited_read = co_await StaticFileReader::read_all(filePath,
@@ -1908,16 +2263,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                "path={} error={}",
                                filePath,
                                awaited_read.error().message());
-                auto error_response = Http1_1ResponseBuilder()
-                    .status(HttpStatusCode::InternalServerError_500)
-                    .body("500 Internal Server Error")
-                    .build_move();
-                auto send_result = co_await writer.send(error_response.to_string());
-                if (!send_result) {
-                    HTTP_LOG_ERROR("[send] [read-await-error-fail]",
-                                   "error={}",
-                                   send_result.error().message());
-                }
+                co_await send_static_open_error(EIO, "static-memory-await-fail");
                 co_return;
             }
 
@@ -1932,16 +2278,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                read_error.close_error_number,
                                read_error.expected_bytes,
                                read_error.actual_bytes);
-                auto error_response = Http1_1ResponseBuilder()
-                    .status(HttpStatusCode::InternalServerError_500)
-                    .body("500 Internal Server Error")
-                    .build_move();
-                auto send_result = co_await writer.send(error_response.to_string());
-                if (!send_result) {
-                    HTTP_LOG_ERROR("[send] [read-error-fail]",
-                                   "error={}",
-                                   send_result.error().message());
-                }
+                co_await send_static_open_error(read_error.error_number, "static-memory-read-fail");
                 co_return;
             }
 
@@ -1954,6 +2291,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                     HTTP_LOG_ERROR("[send] [fail]",
                                    "error={}",
                                    result.error().message());
+                    co_await close_downstream_on_failure(conn, "static-memory-send-fail");
                     break;
                 }
                 if (result.value()) {
@@ -1964,31 +2302,13 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         }
 
         case FileTransferMode::CHUNK: {
-            // Chunk 模式：使用 HTTP chunked 编码分块传输
-            response.header().header_pairs().add_header_pair("Transfer-Encoding", "chunked");
-
-            // 发送响应头（只发送头部，不包含 body）
-            HttpResponseHeader header = response.header().clone();
-            auto headerResult = co_await writer.send_header(std::move(header));
-            if (!headerResult) {
-                HTTP_LOG_ERROR("[send] [header-fail]",
-                               "error={}",
-                               headerResult.error().message());
-                co_return;
-            }
-
-            // 分块读取并发送
-            const size_t chunkSize = config.get_chunk_size();
-            size_t offset = 0;
-            bool hasError = false;
-
             auto opened = co_await StaticFileReader::open(filePath);
             if (!opened.has_value()) {
                 HTTP_LOG_ERROR("[file] [open-await-fail] [chunk]",
                                "path={} error={}",
                                filePath,
                                opened.error().message());
-                co_await writer.send_chunk("", true);
+                co_await send_static_open_error(EIO, "static-chunk-open-await-fail");
                 co_return;
             }
             StaticFileSessionResult session_result = std::move(opened.value());
@@ -1999,10 +2319,29 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(open_error.code),
                                open_error.error_number);
-                co_await writer.send_chunk("", true);
+                co_await send_static_open_error(open_error.error_number, "static-chunk-open-fail");
                 co_return;
             }
             StaticFileSession session = std::move(session_result.value());
+
+            // Chunk 模式：使用 HTTP chunked 编码分块传输
+            (void)response.header().header_pairs().set_header_pair("Transfer-Encoding", "chunked");
+
+            // 发送响应头（只发送头部，不包含 body）
+            HttpResponseHeader header = response.header().clone();
+            auto headerResult = co_await writer.send_header(std::move(header));
+            if (!headerResult) {
+                HTTP_LOG_ERROR("[send] [header-fail]",
+                               "error={}",
+                               headerResult.error().message());
+                co_await close_downstream_on_failure(conn, "static-chunk-header-fail");
+                co_return;
+            }
+
+            // 分块读取并发送
+            const size_t chunkSize = config.get_chunk_size();
+            size_t offset = 0;
+            bool hasError = false;
 
             while (offset < fileSize) {
                 const size_t toRead = std::min(fileSize - offset, chunkSize);
@@ -2030,8 +2369,12 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 }
 
                 std::string chunk = std::move(chunk_result.value());
-                if (chunk.empty()) {
-                    HTTP_LOG_ERROR("[file] [short-read] [chunk]", "path={}", filePath);
+                if (chunk.size() != toRead) {
+                    HTTP_LOG_ERROR("[file] [short-read] [chunk]",
+                                   "path={} expected={} actual={}",
+                                   filePath,
+                                   toRead,
+                                   chunk.size());
                     hasError = true;
                     break;
                 }
@@ -2047,34 +2390,30 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 offset += toRead;
             }
 
-            // 发送最后一个空 chunk
             if (!hasError) {
-                co_await writer.send_chunk("", true);
+                auto end_res = co_await writer.send_chunk("", true);
+                if (!end_res) {
+                    HTTP_LOG_ERROR("[send] [last-chunk-fail]",
+                                   "error={}",
+                                   end_res.error().message());
+                    hasError = true;
+                }
+            }
+            if (hasError) {
+                co_await close_downstream_on_failure(conn, "static-chunk-transfer-fail");
             }
 
             break;
         }
 
         case FileTransferMode::SENDFILE: {
-            // SendFile 模式：使用零拷贝 sendfile 系统调用
-            response.header().header_pairs().add_header_pair("Content-Length", std::to_string(fileSize));
-
-            // 发送响应头（只发送头部，不包含 body）
-            HttpResponseHeader header = response.header().clone();
-            auto headerResult = co_await writer.send_header(std::move(header));
-            if (!headerResult) {
-                HTTP_LOG_ERROR("[send] [header-fail]",
-                               "error={}",
-                               headerResult.error().message());
-                co_return;
-            }
-
             auto opened = co_await StaticFileReader::open_for_sendfile(filePath);
             if (!opened.has_value()) {
                 HTTP_LOG_ERROR("[file] [open-await-fail] [sendfile]",
                                "path={} error={}",
                                filePath,
                                opened.error().message());
+                co_await send_static_open_error(EIO, "static-sendfile-open-await-fail");
                 co_return;
             }
             StaticFileDescriptorResult descriptor_result = std::move(opened.value());
@@ -2084,9 +2423,24 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                                filePath,
                                static_file_read_error_name(descriptor_result.error().code),
                                descriptor_result.error().error_number);
+                co_await send_static_open_error(descriptor_result.error().error_number, "static-sendfile-open-fail");
                 co_return;
             }
             FileDescriptor fd = std::move(descriptor_result.value());
+
+            // SendFile 模式：使用零拷贝 sendfile 系统调用
+            (void)response.header().header_pairs().set_header_pair("Content-Length", std::to_string(fileSize));
+
+            // 发送响应头（只发送头部，不包含 body）
+            HttpResponseHeader header = response.header().clone();
+            auto headerResult = co_await writer.send_header(std::move(header));
+            if (!headerResult) {
+                HTTP_LOG_ERROR("[send] [header-fail]",
+                               "error={}",
+                               headerResult.error().message());
+                co_await close_downstream_on_failure(conn, "static-sendfile-header-fail");
+                co_return;
+            }
 
             // 使用 sendfile 零拷贝发送文件内容
             off_t offset = 0;
@@ -2115,6 +2469,9 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
                 offset += sent;
                 remaining -= sent;
             }
+            if (remaining > 0) {
+                co_await close_downstream_on_failure(conn, "static-sendfile-incomplete");
+            }
 
             // fd 会在作用域结束时自动关闭
             break;
@@ -2123,6 +2480,7 @@ Task<void> HttpRouter::send_file_content(HttpConn& conn,
         case FileTransferMode::AUTO:
             // AUTO 模式应该在 decide_transfer_mode 中已经被转换为具体模式
             HTTP_LOG_ERROR("[mode] [auto] [invalid]", "file={}", filePath);
+            co_await send_static_open_error(EINVAL, "static-auto-mode-invalid");
             break;
     }
 
@@ -2142,6 +2500,78 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
                                        const StaticFileSetting& config)
 {
     auto writer = conn.get_writer();
+    const bool is_head = (req.header().method() == HttpMethod::HEAD);
+    const FileTransferMode mode = config.decide_transfer_mode(range.length);
+
+    auto send_range_open_error = [&](int err_no, const char* context) -> Task<void> {
+        const HttpStatusCode status = (err_no == ENOENT)
+            ? HttpStatusCode::NotFound_404
+            : HttpStatusCode::InternalServerError_500;
+        const std::string_view text = (err_no == ENOENT)
+            ? std::string_view("404 Not Found")
+            : std::string_view("500 Internal Server Error");
+        auto error_response = Http1_1ResponseBuilder()
+            .status(status)
+            .body(std::string(text))
+            .build_move();
+        auto send_result = co_await writer.send(error_response.to_string());
+        if (!send_result) {
+            HTTP_LOG_ERROR("[send] [range-open-error-fail]",
+                           "context={} error={}",
+                           context,
+                           send_result.error().message());
+            co_await close_downstream_on_failure(conn, context);
+        }
+    };
+
+    std::optional<FileDescriptor> sendfile_fd;
+    std::optional<StaticFileSession> read_session;
+    if (!is_head) {
+        if (mode == FileTransferMode::SENDFILE) {
+            auto opened = co_await StaticFileReader::open_for_sendfile(filePath);
+            if (!opened.has_value()) {
+                HTTP_LOG_ERROR("[file] [open-await-fail] [range]",
+                               "path={} error={}",
+                               filePath,
+                               opened.error().message());
+                co_await send_range_open_error(EIO, "range-sendfile-open-await-fail");
+                co_return;
+            }
+            StaticFileDescriptorResult descriptor_result = std::move(opened.value());
+            if (!descriptor_result.has_value()) {
+                HTTP_LOG_ERROR("[file] [open-fail] [range]",
+                               "path={} code={} errno={}",
+                               filePath,
+                               static_file_read_error_name(descriptor_result.error().code),
+                               descriptor_result.error().error_number);
+                co_await send_range_open_error(descriptor_result.error().error_number, "range-sendfile-open-fail");
+                co_return;
+            }
+            sendfile_fd.emplace(std::move(descriptor_result.value()));
+        } else {
+            auto opened = co_await StaticFileReader::open(filePath);
+            if (!opened.has_value()) {
+                HTTP_LOG_ERROR("[file] [open-await-fail] [range]",
+                               "path={} error={}",
+                               filePath,
+                               opened.error().message());
+                co_await send_range_open_error(EIO, "range-read-open-await-fail");
+                co_return;
+            }
+            StaticFileSessionResult session_result = std::move(opened.value());
+            if (!session_result.has_value()) {
+                const auto& open_error = session_result.error();
+                HTTP_LOG_ERROR("[file] [open-fail] [range]",
+                               "path={} code={} errno={}",
+                               filePath,
+                               static_file_read_error_name(open_error.code),
+                               open_error.error_number);
+                co_await send_range_open_error(open_error.error_number, "range-read-open-fail");
+                co_return;
+            }
+            read_session.emplace(std::move(session_result.value()));
+        }
+    }
 
     // 构建 206 Partial Content 响应
     Http1_1ResponseBuilder responseBuilder;
@@ -2164,36 +2594,15 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
         HTTP_LOG_ERROR("[send] [header-fail]",
                        "error={}",
                        headerResult.error().message());
+        co_await close_downstream_on_failure(conn, "range-single-header-fail");
         co_return;
     }
 
-    if (req.header().method() == HttpMethod::HEAD) {
+    if (is_head) {
         co_return;
     }
-
-    // 根据配置决定传输模式
-    FileTransferMode mode = config.decide_transfer_mode(range.length);
 
     if (mode == FileTransferMode::SENDFILE) {
-        auto opened = co_await StaticFileReader::open_for_sendfile(filePath);
-        if (!opened.has_value()) {
-            HTTP_LOG_ERROR("[file] [open-await-fail] [range]",
-                           "path={} error={}",
-                           filePath,
-                           opened.error().message());
-            co_return;
-        }
-        StaticFileDescriptorResult descriptor_result = std::move(opened.value());
-        if (!descriptor_result.has_value()) {
-            HTTP_LOG_ERROR("[file] [open-fail] [range]",
-                           "path={} code={} errno={}",
-                           filePath,
-                           static_file_read_error_name(descriptor_result.error().code),
-                           descriptor_result.error().error_number);
-            co_return;
-        }
-        FileDescriptor fd = std::move(descriptor_result.value());
-
         // 使用 sendfile 零拷贝发送范围内容
         off_t offset = range.start;
         size_t remaining = range.length;
@@ -2202,7 +2611,7 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
 
         while (remaining > 0) {
             size_t toSend = std::min(remaining, sendfileChunkSize);
-            auto result = co_await conn.socket().sendfile(fd.get(), offset, toSend)
+            auto result = co_await conn.socket().sendfile(sendfile_fd->get(), offset, toSend)
                 .timeout(response_write_timeout);
 
             if (!result) {
@@ -2221,35 +2630,18 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
             offset += sent;
             remaining -= sent;
         }
+        if (remaining > 0) {
+            co_await close_downstream_on_failure(conn, "range-sendfile-incomplete");
+        }
     } else {
         // 使用统一 reader 读取范围内容，避免在 IO scheduler 上执行同步文件操作。
         const size_t chunkSize = config.get_chunk_size();
         size_t offset = range.start;
         size_t remaining = range.length;
 
-        auto opened = co_await StaticFileReader::open(filePath);
-        if (!opened.has_value()) {
-            HTTP_LOG_ERROR("[file] [open-await-fail] [range]",
-                           "path={} error={}",
-                           filePath,
-                           opened.error().message());
-            co_return;
-        }
-        StaticFileSessionResult session_result = std::move(opened.value());
-        if (!session_result.has_value()) {
-            const auto& open_error = session_result.error();
-            HTTP_LOG_ERROR("[file] [open-fail] [range]",
-                           "path={} code={} errno={}",
-                           filePath,
-                           static_file_read_error_name(open_error.code),
-                           open_error.error_number);
-            co_return;
-        }
-        StaticFileSession session = std::move(session_result.value());
-
         while (remaining > 0) {
             const size_t toRead = std::min(remaining, chunkSize);
-            auto read_result = co_await session.read_at(offset, toRead);
+            auto read_result = co_await read_session->read_at(offset, toRead);
             if (!read_result.has_value()) {
                 HTTP_LOG_ERROR("[file] [read-await-fail] [range]",
                                "path={} error={}",
@@ -2271,8 +2663,12 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
             }
 
             std::string chunk = std::move(chunk_result.value());
-            if (chunk.empty()) {
-                HTTP_LOG_ERROR("[file] [short-read] [range]", "path={}", filePath);
+            if (chunk.size() != toRead) {
+                HTTP_LOG_ERROR("[file] [short-read] [range]",
+                               "path={} expected={} actual={}",
+                               filePath,
+                               toRead,
+                               chunk.size());
                 break;
             }
             auto result = co_await writer.send(std::move(chunk));
@@ -2285,6 +2681,9 @@ Task<void> HttpRouter::send_single_range(HttpConn& conn,
 
             offset += toRead;
             remaining -= toRead;
+        }
+        if (remaining > 0) {
+            co_await close_downstream_on_failure(conn, "range-read-incomplete");
         }
     }
 
@@ -2302,6 +2701,50 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
                                           const StaticFileSetting& config)
 {
     auto writer = conn.get_writer();
+    const bool is_head = (req.header().method() == HttpMethod::HEAD);
+
+    std::optional<StaticFileSession> session;
+    if (!is_head) {
+        auto opened = co_await StaticFileReader::open(filePath);
+        if (!opened.has_value()) {
+            HTTP_LOG_ERROR("[file] [open-await-fail] [range-multi]",
+                           "path={} error={}",
+                           filePath,
+                           opened.error().message());
+            auto error_response = Http1_1ResponseBuilder()
+                .status(HttpStatusCode::InternalServerError_500)
+                .body("500 Internal Server Error")
+                .build_move();
+            if (!co_await writer.send(error_response.to_string())) {
+                co_await close_downstream_on_failure(conn, "range-multi-open-await-error-send");
+            }
+            co_return;
+        }
+        StaticFileSessionResult session_result = std::move(opened.value());
+        if (!session_result.has_value()) {
+            const auto& open_error = session_result.error();
+            HTTP_LOG_ERROR("[file] [open-fail] [range-multi]",
+                           "path={} code={} errno={}",
+                           filePath,
+                           static_file_read_error_name(open_error.code),
+                           open_error.error_number);
+            const HttpStatusCode status = (open_error.error_number == ENOENT)
+                ? HttpStatusCode::NotFound_404
+                : HttpStatusCode::InternalServerError_500;
+            const std::string_view text = (open_error.error_number == ENOENT)
+                ? std::string_view("404 Not Found")
+                : std::string_view("500 Internal Server Error");
+            auto error_response = Http1_1ResponseBuilder()
+                .status(status)
+                .body(std::string(text))
+                .build_move();
+            if (!co_await writer.send(error_response.to_string())) {
+                co_await close_downstream_on_failure(conn, "range-multi-open-error-send");
+            }
+            co_return;
+        }
+        session.emplace(std::move(session_result.value()));
+    }
 
     // 构建 206 Partial Content 响应（multipart/byteranges）
     std::string boundary = rangeResult.boundary;
@@ -2336,7 +2779,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
     // 最后的边界
     totalLength += 2 + boundary.length() + 4;  // "--boundary--\r\n"
 
-    response.header().header_pairs().add_header_pair("Content-Length", std::to_string(totalLength));
+    (void)response.header().header_pairs().set_header_pair("Content-Length", std::to_string(totalLength));
 
     // 发送响应头
     HttpResponseHeader header = response.header().clone();
@@ -2345,34 +2788,15 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
         HTTP_LOG_ERROR("[send] [header-fail]",
                        "error={}",
                        headerResult.error().message());
+        co_await close_downstream_on_failure(conn, "range-multi-header-fail");
         co_return;
     }
 
-    if (req.header().method() == HttpMethod::HEAD) {
+    if (is_head) {
         co_return;
     }
 
-    auto opened = co_await StaticFileReader::open(filePath);
-    if (!opened.has_value()) {
-        HTTP_LOG_ERROR("[file] [open-await-fail] [range-multi]",
-                       "path={} error={}",
-                       filePath,
-                       opened.error().message());
-        co_return;
-    }
-    StaticFileSessionResult session_result = std::move(opened.value());
-    if (!session_result.has_value()) {
-        const auto& open_error = session_result.error();
-        HTTP_LOG_ERROR("[file] [open-fail] [range-multi]",
-                       "path={} code={} errno={}",
-                       filePath,
-                       static_file_read_error_name(open_error.code),
-                       open_error.error_number);
-        co_return;
-    }
-    StaticFileSession session = std::move(session_result.value());
-
-    // 发送每个范围
+    // 发送每个范围（响应头已发出，后续任何失败必须立即关闭连接，防止 Content-Length 帧长不匹配）
     for (const auto& range : rangeResult.ranges) {
         // 发送边界
         std::string boundaryLine = "--" + boundary + "\r\n";
@@ -2381,6 +2805,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
             HTTP_LOG_ERROR("[send] [boundary-fail]",
                            "error={}",
                            boundaryResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-boundary-fail");
             co_return;
         }
 
@@ -2391,6 +2816,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
             HTTP_LOG_ERROR("[send] [ctype-fail]",
                            "error={}",
                            ctResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-ctype-fail");
             co_return;
         }
 
@@ -2402,6 +2828,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
             HTTP_LOG_ERROR("[send] [crange-fail]",
                            "error={}",
                            crResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-crange-fail");
             co_return;
         }
 
@@ -2412,6 +2839,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
             HTTP_LOG_ERROR("[send] [emptyline-fail]",
                            "error={}",
                            emptyLineResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-emptyline-fail");
             co_return;
         }
 
@@ -2422,12 +2850,13 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
 
         while (remaining > 0) {
             const size_t toRead = std::min(remaining, chunkSize);
-            auto read_result = co_await session.read_at(offset, toRead);
+            auto read_result = co_await session->read_at(offset, toRead);
             if (!read_result.has_value()) {
                 HTTP_LOG_ERROR("[file] [read-await-fail] [range-multi]",
                                "path={} error={}",
                                filePath,
                                read_result.error().message());
+                co_await close_downstream_on_failure(conn, "range-multi-read-await-fail");
                 co_return;
             }
             StaticFileReadResult chunk_result = std::move(read_result.value());
@@ -2440,12 +2869,18 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
                                read_error.error_number,
                                read_error.expected_bytes,
                                read_error.actual_bytes);
-                break;
+                co_await close_downstream_on_failure(conn, "range-multi-read-fail");
+                co_return;
             }
 
             std::string chunk = std::move(chunk_result.value());
-            if (chunk.empty()) {
-                HTTP_LOG_ERROR("[file] [short-read] [range-multi]", "path={}", filePath);
+            if (chunk.size() != toRead) {
+                HTTP_LOG_ERROR("[file] [short-read] [range-multi]",
+                               "path={} expected={} actual={}",
+                               filePath,
+                               toRead,
+                               chunk.size());
+                co_await close_downstream_on_failure(conn, "range-multi-short-read");
                 co_return;
             }
             auto result = co_await writer.send(std::move(chunk));
@@ -2453,6 +2888,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
                 HTTP_LOG_ERROR("[send] [chunk-fail]",
                                "error={}",
                                result.error().message());
+                co_await close_downstream_on_failure(conn, "range-multi-chunk-send-fail");
                 co_return;
             }
 
@@ -2467,6 +2903,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
             HTTP_LOG_ERROR("[send] [newline-fail]",
                            "error={}",
                            newlineResult.error().message());
+            co_await close_downstream_on_failure(conn, "range-multi-newline-fail");
             co_return;
         }
     }
@@ -2478,6 +2915,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
         HTTP_LOG_ERROR("[send] [final-boundary-fail]",
                        "error={}",
                        finalResult.error().message());
+        co_await close_downstream_on_failure(conn, "range-multi-final-boundary-fail");
     }
 
     co_return;

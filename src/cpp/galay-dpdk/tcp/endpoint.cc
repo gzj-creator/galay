@@ -4,6 +4,7 @@
 #include "endpoint.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <rte_ethdev.h>
 #include <rte_lcore.h>
@@ -25,10 +26,13 @@ void release_dpdk_mbuf(void* raw) noexcept {
     }
     if (rte_lcore_id() == LCORE_ID_ANY && mbuf->nb_segs == 1) {
         if (rte_mbuf_refcnt_read(mbuf) > 1) {
-            if (rte_mbuf_refcnt_update(mbuf, -1) != 0) {
+            if (__rte_mbuf_refcnt_update(mbuf, -1) != 0) {
                 return;
             }
             rte_mbuf_refcnt_set(mbuf, 1);
+        } else {
+            // 与前序共享持有者的 acq_rel 引用计数递减建立 acquire 同步，确保载荷读取先于归还重用。
+            std::atomic_thread_fence(std::memory_order_acquire);
         }
         if (dpdk::detail::return_mbuf_async(mbuf, mbuf->port, mbuf->hash.txadapter.txq)) {
             return;

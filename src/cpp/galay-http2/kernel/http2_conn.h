@@ -796,6 +796,38 @@ parse_buffered_frame_view_batch(RingBuffer<Strategy, std::dynamic_extent>& ring_
     return frames;
 }
 
+template<RingBufferBackendStrategy Strategy>
+inline void grow_ring_buffer_preserving_unread(
+    RingBuffer<Strategy, std::dynamic_extent>& buffer,
+    size_t min_capacity) {
+    if (buffer.capacity() >= min_capacity) {
+        return;
+    }
+    RingBuffer<Strategy, std::dynamic_extent> new_buffer(min_capacity);
+    auto read_iovecs = borrow_read_iovecs(buffer);
+    for (const auto& iov : read_iovecs) {
+        size_t remaining = iov.iov_len;
+        const char* src = static_cast<const char*>(iov.iov_base);
+        while (remaining > 0) {
+            auto write_iovecs = borrow_write_iovecs(new_buffer);
+            if (write_iovecs.empty()) {
+                break;
+            }
+            for (const auto& wv : write_iovecs) {
+                if (remaining == 0) {
+                    break;
+                }
+                const size_t to_copy = std::min(remaining, wv.iov_len);
+                std::memcpy(wv.iov_base, src, to_copy);
+                new_buffer.produce(to_copy);
+                src += to_copy;
+                remaining -= to_copy;
+            }
+        }
+    }
+    buffer = std::move(new_buffer);
+}
+
 template<typename ValueT, RingBufferBackendStrategy Strategy>
 struct Http2ReadStateBase {
     using ResultType = std::expected<ValueT, Http2ErrorCode>;
@@ -839,9 +871,21 @@ struct Http2ReadStateBase {
 
     bool prepare_recv_window() {
         m_write_iovecs.capture_write(*m_ring_buffer);
-        const size_t compact_count =
+        size_t compact_count =
             compact_iovecs(m_write_iovecs.storage(), m_write_iovecs.size());
         m_write_iovecs.set_count(compact_count);
+        if (m_write_iovecs.empty() && m_local_settings != nullptr) {
+            const size_t required_cap = std::max<size_t>(
+                65536,
+                static_cast<size_t>(m_local_settings->max_frame_size) + kHttp2FrameHeaderLength + 64);
+            if (m_ring_buffer->capacity() < required_cap) {
+                grow_ring_buffer_preserving_unread(*m_ring_buffer, required_cap);
+                m_write_iovecs.capture_write(*m_ring_buffer);
+                compact_count =
+                    compact_iovecs(m_write_iovecs.storage(), m_write_iovecs.size());
+                m_write_iovecs.set_count(compact_count);
+            }
+        }
         if (m_write_iovecs.empty()) {
             set_protocol_error(Http2ErrorCode::kProtocolError, "RingBuffer is full");
             return false;
@@ -1689,6 +1733,15 @@ public:
         return frame;
     }
 
+    void ensure_ring_buffer_capacity_for_local_settings() {
+        const size_t required_cap = std::max<size_t>(
+            65536,
+            static_cast<size_t>(m_local_settings.max_frame_size) + kHttp2FrameHeaderLength + 64);
+        if (m_ring_buffer.capacity() < required_cap) {
+            detail::grow_ring_buffer_preserving_unread(m_ring_buffer, required_cap);
+        }
+    }
+
     /**
      * @brief 应用本地 SETTINGS 并同步接收侧 HPACK 限制。
      * @param frame 本端公布的 SETTINGS 帧；ACK 帧为无副作用成功。
@@ -1707,6 +1760,7 @@ public:
         if (settings_error != Http2ErrorCode::kNoError) {
             return settings_error;
         }
+        ensure_ring_buffer_capacity_for_local_settings();
         m_decoder.set_max_table_size(m_local_settings.header_table_size);
         m_decoder.set_max_header_list_size(m_local_settings.max_header_list_size);
         return Http2ErrorCode::kNoError;
@@ -1791,9 +1845,11 @@ public:
         if (conn_target == 0) {
             conn_target = kDefaultInitialWindowSize;
         }
+        conn_target = std::min<uint32_t>(conn_target, kMaxStreamId);
         uint32_t stream_target = m_local_settings.initial_window_size == 0
             ? kDefaultInitialWindowSize
             : m_local_settings.initial_window_size;
+        stream_target = std::min<uint32_t>(stream_target, kMaxStreamId);
 
         if (m_runtime_config.flow_control_strategy) {
             return m_runtime_config.flow_control_strategy(
@@ -1801,13 +1857,21 @@ public:
         }
 
         Http2FlowControlUpdate update;
-        const int32_t conn_low_watermark = static_cast<int32_t>((conn_target * 3) / 4);
-        const int32_t stream_low_watermark = static_cast<int32_t>((stream_target * 3) / 4);
-        if (m_conn_recv_window < conn_low_watermark) {
-            update.conn_increment = static_cast<uint32_t>(conn_target - m_conn_recv_window);
+        const int32_t conn_low_watermark =
+            static_cast<int32_t>((static_cast<uint64_t>(conn_target) * 3ULL) / 4ULL);
+        const int32_t stream_low_watermark =
+            static_cast<int32_t>((static_cast<uint64_t>(stream_target) * 3ULL) / 4ULL);
+        if (m_conn_recv_window < static_cast<int32_t>(conn_target) &&
+            m_conn_recv_window < conn_low_watermark) {
+            const int64_t delta =
+                static_cast<int64_t>(conn_target) - static_cast<int64_t>(m_conn_recv_window);
+            update.conn_increment = static_cast<uint32_t>(std::min<int64_t>(delta, kMaxStreamId));
         }
-        if (stream_recv_window < stream_low_watermark) {
-            update.stream_increment = static_cast<uint32_t>(stream_target - stream_recv_window);
+        if (stream_recv_window < static_cast<int32_t>(stream_target) &&
+            stream_recv_window < stream_low_watermark) {
+            const int64_t delta =
+                static_cast<int64_t>(stream_target) - static_cast<int64_t>(stream_recv_window);
+            update.stream_increment = static_cast<uint32_t>(std::min<int64_t>(delta, kMaxStreamId));
         }
         return update;
     }
@@ -2139,10 +2203,31 @@ public:
         bool end_headers = true)
     {
         std::string header_block = m_encoder.encode(headers);
-        auto bytes = Http2FrameBuilder::headers_bytes(stream_id,
-                                                     header_block,
-                                                     end_stream,
-                                                     end_headers);
+        const size_t max_frame = std::max<size_t>(m_peer_settings.max_frame_size, kMinFrameSize);
+        std::string bytes;
+        if (header_block.size() <= max_frame) {
+            bytes = Http2FrameBuilder::headers_bytes(
+                stream_id, header_block, end_stream, end_headers);
+        } else {
+            const size_t est_frames = (header_block.size() + max_frame - 1) / max_frame;
+            bytes.reserve(header_block.size() + est_frames * kHttp2FrameHeaderLength);
+            size_t offset = 0;
+            bool first = true;
+            while (offset < header_block.size()) {
+                const size_t chunk = std::min<size_t>(max_frame, header_block.size() - offset);
+                const bool final_chunk = (offset + chunk == header_block.size());
+                const std::string_view slice(header_block.data() + offset, chunk);
+                if (first) {
+                    bytes.append(Http2FrameBuilder::headers_bytes(
+                        stream_id, slice, end_stream, final_chunk && end_headers));
+                    first = false;
+                } else {
+                    bytes.append(Http2FrameBuilder::continuation_bytes(
+                        stream_id, slice, final_chunk && end_headers));
+                }
+                offset += chunk;
+            }
+        }
         
         auto stream = get_stream(stream_id);
         if (stream) {
@@ -2202,14 +2287,35 @@ public:
         const std::vector<Http2HeaderField>& headers)
     {
         std::string header_block = m_encoder.encode(headers);
-        
-        Http2PushPromiseFrame frame;
-        frame.header().stream_id = stream_id;
-        frame.set_promised_stream_id(promised_stream_id);
-        frame.set_header_block(std::move(header_block));
-        frame.set_end_headers(true);
-        
-        return write_frame(frame);
+        const size_t max_frame = std::max<size_t>(m_peer_settings.max_frame_size, kMinFrameSize);
+        const size_t first_cap = max_frame - 4;
+        if (header_block.size() <= first_cap) {
+            Http2PushPromiseFrame frame;
+            frame.header().stream_id = stream_id;
+            frame.set_promised_stream_id(promised_stream_id);
+            frame.set_header_block(std::move(header_block));
+            frame.set_end_headers(true);
+            return write_frame(frame);
+        }
+
+        Http2PushPromiseFrame first_frame;
+        first_frame.header().stream_id = stream_id;
+        first_frame.set_promised_stream_id(promised_stream_id);
+        first_frame.set_header_block(header_block.substr(0, first_cap));
+        first_frame.set_end_headers(false);
+
+        std::string bytes = first_frame.serialize();
+        size_t offset = first_cap;
+        while (offset < header_block.size()) {
+            const size_t chunk = std::min<size_t>(max_frame, header_block.size() - offset);
+            const bool final_chunk = (offset + chunk == header_block.size());
+            bytes.append(Http2FrameBuilder::continuation_bytes(
+                stream_id,
+                std::string_view(header_block.data() + offset, chunk),
+                final_chunk));
+            offset += chunk;
+        }
+        return write_raw(std::move(bytes));
     }
 
     struct PushPromisePrepareResult {
@@ -2301,6 +2407,8 @@ private:
     // StreamManager
     std::unique_ptr<Http2StreamManagerImpl<SocketType, Strategy>> m_stream_manager;
     std::unique_ptr<Http2ConnectionCore> m_connection_core;
+
+    void rebind_attached_state() noexcept;
 };
 
 using Http2Conn = Http2ConnImpl<galay::async::AsyncTcpSocket>;
@@ -2321,11 +2429,94 @@ template<typename SocketType, RingBufferBackendStrategy Strategy>
 Http2ConnImpl<SocketType, Strategy>::~Http2ConnImpl() = default;
 
 template<typename SocketType, RingBufferBackendStrategy Strategy>
-Http2ConnImpl<SocketType, Strategy>::Http2ConnImpl(Http2ConnImpl&&) noexcept = default;
+void Http2ConnImpl<SocketType, Strategy>::rebind_attached_state() noexcept
+{
+    m_streams.for_each([this](uint32_t, Http2Stream::ptr& stream) {
+        if (stream && stream->m_io_attached) {
+            stream->m_encoder = &m_encoder;
+            stream->m_decoder = &m_decoder;
+            stream->m_conn_send_window = &m_conn_send_window;
+        }
+    });
+    if (m_stream_manager) {
+        m_stream_manager->rebind_connection(*this);
+    }
+}
+
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+Http2ConnImpl<SocketType, Strategy>::Http2ConnImpl(Http2ConnImpl&& other) noexcept
+    : m_socket(std::move(other.m_socket))
+    , m_ring_buffer(std::move(other.m_ring_buffer))
+    , m_parse_buffer(std::move(other.m_parse_buffer))
+    , m_local_settings(std::move(other.m_local_settings))
+    , m_peer_settings(std::move(other.m_peer_settings))
+    , m_runtime_config(std::move(other.m_runtime_config))
+    , m_streams(std::move(other.m_streams))
+    , m_last_peer_stream_id(other.m_last_peer_stream_id)
+    , m_last_local_stream_id(other.m_last_local_stream_id)
+    , m_encoder(std::move(other.m_encoder))
+    , m_decoder(std::move(other.m_decoder))
+    , m_conn_send_window(other.m_conn_send_window)
+    , m_conn_recv_window(other.m_conn_recv_window)
+    , m_goaway_sent(other.m_goaway_sent)
+    , m_goaway_received(other.m_goaway_received)
+    , m_draining(other.m_draining)
+    , m_goaway_last_stream_id(other.m_goaway_last_stream_id)
+    , m_goaway_error_code(other.m_goaway_error_code)
+    , m_goaway_debug_data(std::move(other.m_goaway_debug_data))
+    , m_settings_ack_pending(other.m_settings_ack_pending)
+    , m_settings_sent_at(other.m_settings_sent_at)
+    , m_is_client(other.m_is_client)
+    , m_peer_closed(other.m_peer_closed)
+    , m_closing(other.m_closing)
+    , m_last_read_error(std::move(other.m_last_read_error))
+    , m_expecting_continuation(other.m_expecting_continuation)
+    , m_continuation_stream_id(other.m_continuation_stream_id)
+    , m_stream_manager(std::move(other.m_stream_manager))
+    , m_connection_core(std::move(other.m_connection_core))
+{
+    rebind_attached_state();
+}
 
 template<typename SocketType, RingBufferBackendStrategy Strategy>
 Http2ConnImpl<SocketType, Strategy>& Http2ConnImpl<SocketType, Strategy>::operator=(
-    Http2ConnImpl&&) noexcept = default;
+    Http2ConnImpl&& other) noexcept
+{
+    if (this == &other) {
+        return *this;
+    }
+    m_socket = std::move(other.m_socket);
+    m_ring_buffer = std::move(other.m_ring_buffer);
+    m_parse_buffer = std::move(other.m_parse_buffer);
+    m_local_settings = std::move(other.m_local_settings);
+    m_peer_settings = std::move(other.m_peer_settings);
+    m_runtime_config = std::move(other.m_runtime_config);
+    m_streams = std::move(other.m_streams);
+    m_last_peer_stream_id = other.m_last_peer_stream_id;
+    m_last_local_stream_id = other.m_last_local_stream_id;
+    m_encoder = std::move(other.m_encoder);
+    m_decoder = std::move(other.m_decoder);
+    m_conn_send_window = other.m_conn_send_window;
+    m_conn_recv_window = other.m_conn_recv_window;
+    m_goaway_sent = other.m_goaway_sent;
+    m_goaway_received = other.m_goaway_received;
+    m_draining = other.m_draining;
+    m_goaway_last_stream_id = other.m_goaway_last_stream_id;
+    m_goaway_error_code = other.m_goaway_error_code;
+    m_goaway_debug_data = std::move(other.m_goaway_debug_data);
+    m_settings_ack_pending = other.m_settings_ack_pending;
+    m_settings_sent_at = other.m_settings_sent_at;
+    m_is_client = other.m_is_client;
+    m_peer_closed = other.m_peer_closed;
+    m_closing = other.m_closing;
+    m_last_read_error = std::move(other.m_last_read_error);
+    m_expecting_continuation = other.m_expecting_continuation;
+    m_continuation_stream_id = other.m_continuation_stream_id;
+    m_stream_manager = std::move(other.m_stream_manager);
+    m_connection_core = std::move(other.m_connection_core);
+    rebind_attached_state();
+    return *this;
+}
 
 } // namespace galay::http2
 

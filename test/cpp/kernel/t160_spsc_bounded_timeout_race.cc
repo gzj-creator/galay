@@ -984,8 +984,8 @@ bool run_add_timer_failure(AwaitKind kind, bool completeOperation)
         : has_expected_timeout(state);
     const bool ringCorrect =
         ring_matches(channel, kind, completeOperation, completeOperation);
-    // timeout 在外层 DeferredWaker arm 前获胜时由当前栈同步继续，不会额外入队。
-    const int expectedScheduleCalls = completeOperation ? 1 : 0;
+    // 无论是 operation 还是 timeout 在外层 DeferredWaker arm 前获胜，均由当前栈同步继续，不会额外入队。
+    const int expectedScheduleCalls = 0;
 
     return started && state.completed.load(std::memory_order_acquire) &&
         state.resumeCount.load(std::memory_order_acquire) == 1 && resultCorrect &&

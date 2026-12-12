@@ -347,8 +347,8 @@ H2StaticFileLookup H2StaticFileCache::lookup(const H2StaticFileRequest& request)
                 lookup.body = nullptr;
                 lookup.body_cached = false;
             }
-            lookup.body_cache_slot = entry->body_cache_slot;
-            lookup.body_cacheable = entry->body_cacheable;
+            lookup.body_cache_slot = nullptr;
+            lookup.body_cacheable = false;
             return lookup;
         }
     }
@@ -674,15 +674,11 @@ std::filesystem::path H2StaticFileCache::normalize_request_path(
     if (!is_inside_root(candidate)) {
         return {};
     }
-    struct stat lstat_buf{};
-    if (::lstat(candidate.c_str(), &lstat_buf) != 0) {
+    auto canonical = std::filesystem::canonical(candidate, ec);
+    if (ec || !is_inside_root(canonical)) {
         return {};
     }
-    if (!S_ISLNK(lstat_buf.st_mode)) {
-        return S_ISREG(lstat_buf.st_mode) ? candidate : std::filesystem::path{};
-    }
-    auto canonical = std::filesystem::weakly_canonical(candidate, ec);
-    if (ec || !is_inside_root(canonical)) {
+    if (!std::filesystem::is_regular_file(canonical, ec) || ec) {
         return {};
     }
     return canonical;

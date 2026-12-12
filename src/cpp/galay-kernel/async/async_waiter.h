@@ -54,6 +54,13 @@ inline void waiter_spin_pause() noexcept
 #endif
 }
 
+enum class AsyncWaiterPrepareResult : uint8_t
+{
+    kRegistered = 0,
+    kAlreadyReady = 1,
+    kBusy = 2,
+};
+
 class AsyncWaiterCore
 {
 public:
@@ -123,7 +130,7 @@ public:
         }
     }
 
-    bool prepare_wait(Waker&& waker, TimeoutTimer::ptr timeout_timer) noexcept
+    AsyncWaiterPrepareResult prepare_wait(Waker&& waker, TimeoutTimer::ptr timeout_timer) noexcept
     {
         AsyncWaiterState state = m_state.load(std::memory_order_acquire);
         for (;;) {
@@ -132,10 +139,12 @@ public:
                 state = m_state.load(std::memory_order_acquire);
                 continue;
             }
-            if (state == AsyncWaiterState::kReady ||
-                state == AsyncWaiterState::kRegistering ||
+            if (state == AsyncWaiterState::kReady) {
+                return AsyncWaiterPrepareResult::kAlreadyReady;
+            }
+            if (state == AsyncWaiterState::kRegistering ||
                 state == AsyncWaiterState::kWaiting) {
-                return false;
+                return AsyncWaiterPrepareResult::kBusy;
             }
             if (m_state.compare_exchange_weak(state,
                                               AsyncWaiterState::kRegistering,
@@ -152,7 +161,7 @@ public:
             m_local_waker.~DeferredWaker();
             new (&m_local_waker) DeferredWaker(std::move(waker));
         }
-        return true;
+        return AsyncWaiterPrepareResult::kRegistered;
     }
 
     bool finish_wait_after_cas(bool cas_succeeded) noexcept
@@ -256,6 +265,7 @@ public:
         , m_timeout_timer(std::move(other.m_timeout_timer))
         , m_timed_out(std::exchange(other.m_timed_out, false))
         , m_registered(std::exchange(other.m_registered, false))
+        , m_rejected_busy(std::exchange(other.m_rejected_busy, false))
     {
     }
 
@@ -283,6 +293,7 @@ private:
     TimeoutTimer::ptr m_timeout_timer{};
     bool m_timed_out = false;
     bool m_registered = false;
+    bool m_rejected_busy = false;
 };
 
 /**
@@ -305,6 +316,7 @@ public:
         , m_timeout_timer(std::move(other.m_timeout_timer))
         , m_result(std::move(other.m_result))
         , m_registered(std::exchange(other.m_registered, false))
+        , m_rejected_busy(std::exchange(other.m_rejected_busy, false))
     {
     }
 
@@ -332,6 +344,7 @@ private:
     TimeoutTimer::ptr m_timeout_timer{};
     std::expected<void, IOError> m_result{};
     bool m_registered = false;
+    bool m_rejected_busy = false;
 };
 
 /**
@@ -422,6 +435,7 @@ AsyncWaiterAwaitable<T>& AsyncWaiterAwaitable<T>::operator=(AsyncWaiterAwaitable
         m_timeout_timer = std::move(other.m_timeout_timer);
         m_timed_out = std::exchange(other.m_timed_out, false);
         m_registered = std::exchange(other.m_registered, false);
+        m_rejected_busy = std::exchange(other.m_rejected_busy, false);
     }
     return *this;
 }
@@ -450,7 +464,12 @@ bool AsyncWaiterAwaitable<T>::await_suspend(std::coroutine_handle<Promise> handl
         m_timed_out = true;
         return false;
     }
-    if (!waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer))) {
+    const auto prep = waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer));
+    if (prep == detail::AsyncWaiterPrepareResult::kBusy) {
+        m_rejected_busy = true;
+        return false;
+    }
+    if (prep == detail::AsyncWaiterPrepareResult::kAlreadyReady) {
         return false;
     }
 
@@ -469,8 +488,8 @@ template <typename T>
 void AsyncWaiterAwaitable<T>::mark_timeout() noexcept
 {
     m_timed_out = true;
-    m_registered = false;
-    if (m_waiter != nullptr) {
+    const bool was_registered = std::exchange(m_registered, false);
+    if (was_registered && m_waiter != nullptr) {
         m_waiter->m_core.cancel_on_timeout();
     }
 }
@@ -482,8 +501,14 @@ std::expected<T, IOError> AsyncWaiterAwaitable<T>::await_resume() noexcept
     if (m_waiter == nullptr) {
         return std::unexpected(IOError(kParamInvalid, 0));
     }
+    if (m_rejected_busy) {
+        return std::unexpected(IOError(kNotReady, EBUSY));
+    }
     if (m_timed_out && !m_waiter->is_ready()) {
         return std::unexpected(IOError(kTimeout, 0));
+    }
+    if (!m_waiter->is_ready()) {
+        return std::unexpected(IOError(kNotReady, 0));
     }
     m_waiter->m_core.cleanup_after_ready_resume();
     if (m_waiter->m_result.has_value()) {
@@ -502,6 +527,7 @@ inline AsyncWaiterAwaitable<void>& AsyncWaiterAwaitable<void>::operator=(AsyncWa
         m_timeout_timer = std::move(other.m_timeout_timer);
         m_result = std::move(other.m_result);
         m_registered = std::exchange(other.m_registered, false);
+        m_rejected_busy = std::exchange(other.m_rejected_busy, false);
     }
     return *this;
 }
@@ -527,7 +553,13 @@ inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Prom
         m_result = std::unexpected(IOError(kParamInvalid, 0));
         return false;
     }
-    if (!waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer))) {
+    const auto prep = waiter->m_core.prepare_wait(Waker(handle), std::move(m_timeout_timer));
+    if (prep == detail::AsyncWaiterPrepareResult::kBusy) {
+        m_rejected_busy = true;
+        m_result = std::unexpected(IOError(kNotReady, EBUSY));
+        return false;
+    }
+    if (prep == detail::AsyncWaiterPrepareResult::kAlreadyReady) {
         return false;
     }
 
@@ -545,8 +577,8 @@ inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Prom
 inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept
 {
     m_result = std::unexpected(IOError(kTimeout, 0));
-    m_registered = false;
-    if (m_waiter != nullptr) {
+    const bool was_registered = std::exchange(m_registered, false);
+    if (was_registered && m_waiter != nullptr) {
         m_waiter->m_core.cancel_on_timeout();
     }
 }
@@ -557,8 +589,14 @@ inline std::expected<void, IOError> AsyncWaiterAwaitable<void>::await_resume() n
     if (m_waiter == nullptr) {
         return std::unexpected(IOError(kParamInvalid, 0));
     }
+    if (m_rejected_busy) {
+        return std::unexpected(IOError(kNotReady, EBUSY));
+    }
     if (!m_result.has_value() && !m_waiter->is_ready()) {
         return m_result;
+    }
+    if (!m_waiter->is_ready()) {
+        return std::unexpected(IOError(kNotReady, 0));
     }
     m_waiter->m_core.cleanup_after_ready_resume();
     return {};

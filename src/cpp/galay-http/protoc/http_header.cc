@@ -18,17 +18,45 @@ namespace galay::http
         return ch;
     }
 
+    // RFC 9110 §5.6.2 token character (tchar) lookup table for HTTP header field names.
+    constexpr std::array<bool, 256> make_http_tchar_table() noexcept
+    {
+        std::array<bool, 256> table{};
+        for (int c = '0'; c <= '9'; ++c) table[static_cast<size_t>(c)] = true;
+        for (int c = 'A'; c <= 'Z'; ++c) table[static_cast<size_t>(c)] = true;
+        for (int c = 'a'; c <= 'z'; ++c) table[static_cast<size_t>(c)] = true;
+        constexpr std::string_view kExtra = "!#$%&'*+-.^_`|~";
+        for (char c : kExtra) {
+            table[static_cast<unsigned char>(c)] = true;
+        }
+        return table;
+    }
+
+    constexpr auto kHttpTcharTable = make_http_tchar_table();
+
+    inline bool is_http_tchar(char ch) noexcept
+    {
+        return kHttpTcharTable[static_cast<unsigned char>(ch)];
+    }
+
+    inline bool is_illegal_header_value_char(char ch) noexcept
+    {
+        return ch == '\n' || ch == '\0';
+    }
+
     bool parse_http_status_code(std::string_view text, HttpStatusCode& code)
     {
-        if (text.empty()) {
+        if (text.size() != 3) {
             return false;
         }
+        for (const unsigned char ch : text) {
+            if (ch < '0' || ch > '9') {
+                return false;
+            }
+        }
 
-        int parsed = 0;
-        const char* begin = text.data();
-        const char* end = begin + text.size();
-        auto [ptr, ec] = std::from_chars(begin, end, parsed);
-        if (ec != std::errc{} || ptr != end) {
+        const int parsed = (text[0] - '0') * 100 + (text[1] - '0') * 10 + (text[2] - '0');
+        if (parsed < 100 || parsed > 999) {
             return false;
         }
 
@@ -1016,7 +1044,7 @@ namespace galay::http
             if (!parsed_length.has_value()) {
                 return kBadRequest;
             }
-            if (m_hasContentLength && m_contentLengthValue != parsed_length.value()) {
+            if (m_hasContentLength) {
                 return kBadRequest;
             }
             m_hasContentLength = true;
@@ -1049,9 +1077,9 @@ namespace galay::http
                 );
             }
         } else {
-            // Client 端：直接存 map，不转小写
+            // Client 端：保留原始大小写但按 RFC 9110 §5.3 合并同名 wire 头（Set-Cookie 除外）
             const HttpErrorCode add_err =
-                m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+                m_headerPairs.merge_wire_header_pair(m_parseHeaderKey, m_parseHeaderValue);
             if (add_err != kNoError) {
                 return add_err;
             }
@@ -1145,7 +1173,7 @@ namespace galay::http
         case RequestParseState::VersionLF:
             if (c == '\r') {
                 m_parseState = RequestParseState::HeaderEndCR;
-            } else if (c == '\n') {
+            } else if (!is_http_tchar(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
@@ -1155,7 +1183,7 @@ namespace galay::http
 
         case RequestParseState::HeaderKey:
             if (c == ':') {
-                if (m_parseHeaderKey.size() > 256) {
+                if (m_parseHeaderKey.empty() || m_parseHeaderKey.size() > 256) {
                     return kBadRequest;
                 }
                 // Server 端：尝试匹配常见 header
@@ -1163,7 +1191,7 @@ namespace galay::http
                     m_currentCommonHeaderIdx = match_common_header(m_parseHeaderKey);
                 }
                 m_parseState = RequestParseState::HeaderColon;
-            } else if (c == '\r' || c == '\n') {
+            } else if (!is_http_tchar(c)) {
                 return kBadRequest;
             } else {
                 if (m_parseHeaderKey.size() >= 256) {
@@ -1179,13 +1207,15 @@ namespace galay::http
             break;
 
         case RequestParseState::HeaderColon:
-            if (c == ' ') {
+            if (c == ' ' || c == '\t') {
                 m_parseState = RequestParseState::HeaderSpace;
             } else if (c == '\r') {
                 if (auto err = commit_parsed_header_pair(); err != kNoError) {
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
                 m_parseState = RequestParseState::HeaderValue;
@@ -1193,13 +1223,15 @@ namespace galay::http
             break;
 
         case RequestParseState::HeaderSpace:
-            if (c == ' ') {
-                // skip extra spaces
+            if (c == ' ' || c == '\t') {
+                // skip extra OWS
             } else if (c == '\r') {
                 if (auto err = commit_parsed_header_pair(); err != kNoError) {
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
                 m_parseState = RequestParseState::HeaderValue;
@@ -1208,10 +1240,16 @@ namespace galay::http
 
         case RequestParseState::HeaderValue:
             if (c == '\r') {
+                while (!m_parseHeaderValue.empty() &&
+                       (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
+                    m_parseHeaderValue.pop_back();
+                }
                 if (auto err = commit_parsed_header_pair(); err != kNoError) {
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
             }
@@ -1228,6 +1266,8 @@ namespace galay::http
         case RequestParseState::HeaderLF:
             if (c == '\r') {
                 m_parseState = RequestParseState::HeaderEndCR;
+            } else if (!is_http_tchar(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderKey += normalize_header_key_char(c, m_headerPairs.mode());
                 m_parseState = RequestParseState::HeaderKey;
@@ -1434,7 +1474,7 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderEndCR;
                         break;
                     }
-                    if (data[i] == '\n') {
+                    if (!is_http_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
@@ -1445,17 +1485,17 @@ namespace galay::http
 
                 case RequestParseState::HeaderKey: {
                     const size_t start = i;
-                    while (i < len && data[i] != ':' && data[i] != '\r' && data[i] != '\n') {
+                    while (i < len && is_http_tchar(data[i])) {
                         ++i;
+                    }
+                    if (m_parseHeaderKey.size() + (i - start) > 256) {
+                        return {kBadRequest, -1};
                     }
                     append_header_key_chunk(data + start, i - start);
                     if (i == len) {
                         break;
                     }
-                    if (data[i++] != ':') {
-                        return {kBadRequest, -1};
-                    }
-                    if (m_parseHeaderKey.size() > 256) {
+                    if (data[i++] != ':' || m_parseHeaderKey.empty()) {
                         return {kBadRequest, -1};
                     }
                     // Server 端：尝试匹配常见 header
@@ -1470,7 +1510,7 @@ namespace galay::http
                     if (i == len) {
                         break;
                     }
-                    if (data[i] == ' ') {
+                    if (data[i] == ' ' || data[i] == '\t') {
                         ++i;
                         m_parseState = RequestParseState::HeaderSpace;
                         break;
@@ -1483,6 +1523,9 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderCR;
                         break;
                     }
+                    if (is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
+                    }
                     reserve_if_unset(m_parseHeaderValue, 64);
                     m_parseHeaderValue.push_back(data[i]);
                     ++i;
@@ -1490,7 +1533,7 @@ namespace galay::http
                     break;
 
                 case RequestParseState::HeaderSpace:
-                    while (i < len && data[i] == ' ') {
+                    while (i < len && (data[i] == ' ' || data[i] == '\t')) {
                         ++i;
                     }
                     if (i == len) {
@@ -1504,6 +1547,9 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderCR;
                         break;
                     }
+                    if (is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
+                    }
                     reserve_if_unset(m_parseHeaderValue, 64);
                     m_parseHeaderValue.push_back(data[i]);
                     ++i;
@@ -1512,8 +1558,11 @@ namespace galay::http
 
                 case RequestParseState::HeaderValue: {
                     const size_t start = i;
-                    while (i < len && data[i] != '\r') {
+                    while (i < len && data[i] != '\r' && !is_illegal_header_value_char(data[i])) {
                         ++i;
+                    }
+                    if (i < len && is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     if (i > start) {
                         reserve_if_unset(m_parseHeaderValue, 64);
@@ -1523,6 +1572,10 @@ namespace galay::http
                         break;
                     }
                     ++i; // consume '\r'
+                    while (!m_parseHeaderValue.empty() &&
+                           (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
+                        m_parseHeaderValue.pop_back();
+                    }
                     if (auto err = commit_parsed_header_pair(); err != kNoError) {
                         return {err, -1};
                     }
@@ -1548,6 +1601,9 @@ namespace galay::http
                         ++i;
                         m_parseState = RequestParseState::HeaderEndCR;
                         break;
+                    }
+                    if (!is_http_tchar(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
                     m_parseHeaderKey.push_back(normalize_header_key_char(data[i], m_headerPairs.mode()));
@@ -1908,7 +1964,7 @@ namespace galay::http
         return copy;
     }
 
-    void HttpResponseHeader::commit_parsed_header_pair()
+    HttpErrorCode HttpResponseHeader::commit_parsed_header_pair()
     {
         const bool is_content_length =
             (m_headerPairs.mode() == HeaderPair::Mode::ServerSide)
@@ -1937,13 +1993,18 @@ namespace galay::http
                 );
             }
         } else {
-            // Client 端：直接存 map，不转小写
-            (void)m_headerPairs.add_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+            // Client 端：保留原始大小写但按 RFC 9110 §5.3 合并同名 wire 头（Set-Cookie 除外）
+            const HttpErrorCode merge_err =
+                m_headerPairs.merge_wire_header_pair(m_parseHeaderKey, m_parseHeaderValue);
+            if (merge_err != kNoError) {
+                return merge_err;
+            }
         }
 
         m_parseHeaderKey.clear();
         m_parseHeaderValue.clear();
         m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon;
+        return kNoError;
     }
 
     bool HttpResponseHeader::is_keep_alive() const
@@ -2094,7 +2155,7 @@ namespace galay::http
         case ResponseParseState::StatusLF:
             if (c == '\r') {
                 m_parseState = ResponseParseState::HeaderEndCR;
-            } else if (c == '\n') {
+            } else if (!is_http_tchar(c)) {
                 return kBadRequest;
             } else {
                 // Server 端：边解析边转小写
@@ -2109,7 +2170,7 @@ namespace galay::http
 
         case ResponseParseState::HeaderKey:
             if (c == ':') {
-                if (m_parseHeaderKey.size() > 256) {
+                if (m_parseHeaderKey.empty() || m_parseHeaderKey.size() > 256) {
                     return kBadRequest;
                 }
                 // Server 端：尝试匹配常见 header
@@ -2117,7 +2178,7 @@ namespace galay::http
                     m_currentCommonHeaderIdx = match_common_header(m_parseHeaderKey);
                 }
                 m_parseState = ResponseParseState::HeaderColon;
-            } else if (c == '\r' || c == '\n') {
+            } else if (!is_http_tchar(c)) {
                 return kBadRequest;
             } else {
                 if (m_parseHeaderKey.size() >= 256) {
@@ -2133,11 +2194,15 @@ namespace galay::http
             break;
 
         case ResponseParseState::HeaderColon:
-            if (c == ' ') {
+            if (c == ' ' || c == '\t') {
                 m_parseState = ResponseParseState::HeaderSpace;
             } else if (c == '\r') {
-                commit_parsed_header_pair();
+                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                    return err;
+                }
                 m_parseState = ResponseParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
                 m_parseState = ResponseParseState::HeaderValue;
@@ -2145,11 +2210,15 @@ namespace galay::http
             break;
 
         case ResponseParseState::HeaderSpace:
-            if (c == ' ') {
-                // skip extra spaces
+            if (c == ' ' || c == '\t') {
+                // skip extra OWS
             } else if (c == '\r') {
-                commit_parsed_header_pair();
+                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                    return err;
+                }
                 m_parseState = ResponseParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
                 m_parseState = ResponseParseState::HeaderValue;
@@ -2158,8 +2227,16 @@ namespace galay::http
 
         case ResponseParseState::HeaderValue:
             if (c == '\r') {
-                commit_parsed_header_pair();
+                while (!m_parseHeaderValue.empty() &&
+                       (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
+                    m_parseHeaderValue.pop_back();
+                }
+                if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                    return err;
+                }
                 m_parseState = ResponseParseState::HeaderCR;
+            } else if (is_illegal_header_value_char(c)) {
+                return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
             }
@@ -2176,6 +2253,8 @@ namespace galay::http
         case ResponseParseState::HeaderLF:
             if (c == '\r') {
                 m_parseState = ResponseParseState::HeaderEndCR;
+            } else if (!is_http_tchar(c)) {
+                return kBadRequest;
             } else {
                 // Server 端：边解析边转小写
                 if (m_headerPairs.mode() == HeaderPair::Mode::ServerSide) {
@@ -2243,20 +2322,7 @@ namespace galay::http
         };
 
         auto parse_status_code = [&]() -> bool {
-            if (m_parseCodeStr.empty()) {
-                return false;
-            }
-
-            int code = 0;
-            const char* begin = m_parseCodeStr.data();
-            const char* end = begin + m_parseCodeStr.size();
-            auto [ptr, ec] = std::from_chars(begin, end, code);
-            if (ec != std::errc{} || ptr != end) {
-                return false;
-            }
-
-            m_code = static_cast<HttpStatusCode>(code);
-            return true;
+            return parse_http_status_code(m_parseCodeStr, m_code);
         };
 
         // 调用方保证每次传入的buffer都是新数据（已consume过的）
@@ -2387,7 +2453,7 @@ namespace galay::http
                         m_parseState = ResponseParseState::HeaderEndCR;
                         break;
                     }
-                    if (data[i] == '\n') {
+                    if (!is_http_tchar(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
@@ -2403,17 +2469,17 @@ namespace galay::http
 
                 case ResponseParseState::HeaderKey: {
                     const size_t start = i;
-                    while (i < len && data[i] != ':' && data[i] != '\r' && data[i] != '\n') {
+                    while (i < len && is_http_tchar(data[i])) {
                         ++i;
+                    }
+                    if (m_parseHeaderKey.size() + (i - start) > 256) {
+                        return {kBadRequest, -1};
                     }
                     append_header_key_chunk(data + start, i - start);
                     if (i == len) {
                         break;
                     }
-                    if (data[i++] != ':') {
-                        return {kBadRequest, -1};
-                    }
-                    if (m_parseHeaderKey.size() > 256) {
+                    if (data[i++] != ':' || m_parseHeaderKey.empty()) {
                         return {kBadRequest, -1};
                     }
                     // Server 端：尝试匹配常见 header
@@ -2428,16 +2494,21 @@ namespace galay::http
                     if (i == len) {
                         break;
                     }
-                    if (data[i] == ' ') {
+                    if (data[i] == ' ' || data[i] == '\t') {
                         ++i;
                         m_parseState = ResponseParseState::HeaderSpace;
                         break;
                     }
                     if (data[i] == '\r') {
                         ++i;
-                        commit_parsed_header_pair();
+                        if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                            return {err, -1};
+                        }
                         m_parseState = ResponseParseState::HeaderCR;
                         break;
+                    }
+                    if (is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
                     m_parseHeaderValue.push_back(data[i]);
@@ -2446,7 +2517,7 @@ namespace galay::http
                     break;
 
                 case ResponseParseState::HeaderSpace:
-                    while (i < len && data[i] == ' ') {
+                    while (i < len && (data[i] == ' ' || data[i] == '\t')) {
                         ++i;
                     }
                     if (i == len) {
@@ -2454,9 +2525,14 @@ namespace galay::http
                     }
                     if (data[i] == '\r') {
                         ++i;
-                        commit_parsed_header_pair();
+                        if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                            return {err, -1};
+                        }
                         m_parseState = ResponseParseState::HeaderCR;
                         break;
+                    }
+                    if (is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
                     m_parseHeaderValue.push_back(data[i]);
@@ -2466,8 +2542,11 @@ namespace galay::http
 
                 case ResponseParseState::HeaderValue: {
                     const size_t start = i;
-                    while (i < len && data[i] != '\r') {
+                    while (i < len && data[i] != '\r' && !is_illegal_header_value_char(data[i])) {
                         ++i;
+                    }
+                    if (i < len && is_illegal_header_value_char(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     if (i > start) {
                         reserve_if_unset(m_parseHeaderValue, 64);
@@ -2477,7 +2556,13 @@ namespace galay::http
                         break;
                     }
                     ++i; // consume '\r'
-                    commit_parsed_header_pair();
+                    while (!m_parseHeaderValue.empty() &&
+                           (m_parseHeaderValue.back() == ' ' || m_parseHeaderValue.back() == '\t')) {
+                        m_parseHeaderValue.pop_back();
+                    }
+                    if (const auto err = commit_parsed_header_pair(); err != kNoError) {
+                        return {err, -1};
+                    }
                     m_parseState = ResponseParseState::HeaderCR;
                     break;
                 }
@@ -2500,6 +2585,9 @@ namespace galay::http
                         ++i;
                         m_parseState = ResponseParseState::HeaderEndCR;
                         break;
+                    }
+                    if (!is_http_tchar(data[i])) {
+                        return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderKey, 32);
                     // Server 端：边解析边转小写
@@ -2549,6 +2637,7 @@ namespace galay::http
         m_parseHeaderKey.clear();
         m_parseHeaderValue.clear();
         m_parsedBytes = 0;
+        m_currentCommonHeaderIdx = CommonHeaderIndex::NotCommon;
         m_hasContentLength = false;
         m_duplicateContentLength = false;
         m_forceClose = false;

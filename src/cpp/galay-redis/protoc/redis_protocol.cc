@@ -18,8 +18,6 @@ namespace galay::redis::protocol
     namespace
     {
         constexpr int64_t kMaxRespBulkLength = 512LL * 1024LL * 1024LL;
-        constexpr int64_t kMaxRespAggregateLength = 512LL * 1024LL * 1024LL;
-        constexpr int64_t kMaxRespMapPairs = kMaxRespAggregateLength / 2;
         constexpr size_t kMaxConsecutiveRespAttributes = 16;
         constexpr size_t kMaxIncrementalLineBytes = 1024U * 1024U;
         constexpr size_t kMaxEagerBulkReserve = 64U * 1024U;
@@ -548,18 +546,26 @@ namespace galay::redis::protocol
         return std::unexpected(ParseError::kInvalidFormat);
     }
 
-    bool RespParser::emit_incremental_reply(RedisReply&& reply, RedisReply* out)
+    ParseError RespParser::emit_incremental_reply(RedisReply&& reply,
+                                                  RedisReply* out,
+                                                  bool& completed)
     {
+        completed = false;
+        const size_t max_map_pairs = m_max_aggregate_elements / 2;
         while (!m_frames.empty()) {
             auto& top = m_frames.back();
             if (top.kind == AggregateKind::kArray || top.kind == AggregateKind::kStreamedArray) {
+                if (top.kind == AggregateKind::kStreamedArray &&
+                    top.elements.size() >= m_max_aggregate_elements) {
+                    return ParseError::kInvalidLength;
+                }
                 top.elements.push_back(std::move(reply));
                 if (top.kind == AggregateKind::kStreamedArray) {
-                    return false;
+                    return ParseError::kSuccess;
                 }
                 --top.remaining;
                 if (top.remaining > 0) {
-                    return false;
+                    return ParseError::kSuccess;
                 }
                 reply = RedisReply(top.type, std::move(top.elements));
                 m_frames.pop_back();
@@ -567,31 +573,40 @@ namespace galay::redis::protocol
             }
 
             if (!top.awaiting_map_value) {
+                if (top.kind == AggregateKind::kStreamedMap &&
+                    top.map_entries.size() >= max_map_pairs) {
+                    return ParseError::kInvalidLength;
+                }
                 top.pending_key = std::move(reply);
                 top.awaiting_map_value = true;
-                return false;
+                return ParseError::kSuccess;
             }
 
+            if (top.kind == AggregateKind::kStreamedMap &&
+                top.map_entries.size() >= max_map_pairs) {
+                return ParseError::kInvalidLength;
+            }
             top.map_entries.emplace_back(std::move(top.pending_key), std::move(reply));
             top.awaiting_map_value = false;
             if (top.kind == AggregateKind::kStreamedMap) {
-                return false;
+                return ParseError::kSuccess;
             }
             --top.remaining;
             if (top.remaining > 0) {
-                return false;
+                return ParseError::kSuccess;
             }
             if (top.is_attribute) {
                 m_consecutive_attrs = top.saved_attr_count + 1;
                 m_frames.pop_back();
-                return false;
+                return ParseError::kSuccess;
             }
             reply = RedisReply(top.type, std::move(top.map_entries));
             m_frames.pop_back();
         }
 
         *out = std::move(reply);
-        return true;
+        completed = true;
+        return ParseError::kSuccess;
     }
 
     ParseError RespParser::consume_streamed_bulk_header_line(
@@ -621,8 +636,7 @@ namespace galay::redis::protocol
             m_stream_state = StreamState::kReadLine;
             RedisReply reply(RespType::BulkString, std::move(m_bulk_buf));
             m_bulk_buf.clear();
-            completed = emit_incremental_reply(std::move(reply), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(std::move(reply), out, completed);
         }
         m_bulk_remaining = chunk_size;
         m_stream_state = StreamState::kBulkPayload;
@@ -654,14 +668,12 @@ namespace galay::redis::protocol
             if (top.kind == AggregateKind::kStreamedArray) {
                 RedisReply reply(top.type, std::move(top.elements));
                 m_frames.pop_back();
-                completed = emit_incremental_reply(std::move(reply), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(std::move(reply), out, completed);
             }
             if (top.kind == AggregateKind::kStreamedMap && !top.awaiting_map_value) {
                 RedisReply reply(top.type, std::move(top.map_entries));
                 m_frames.pop_back();
-                completed = emit_incremental_reply(std::move(reply), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(std::move(reply), out, completed);
             }
             return ParseError::kInvalidFormat;
         }
@@ -675,7 +687,7 @@ namespace galay::redis::protocol
                 return len_res.error();
             }
             const int64_t attr_pairs = *len_res;
-            if (attr_pairs < 0 || attr_pairs > kMaxRespMapPairs) {
+            if (attr_pairs < 0 || static_cast<uint64_t>(attr_pairs) > (m_max_aggregate_elements / 2)) {
                 return ParseError::kInvalidLength;
             }
             if (attr_pairs == 0) {
@@ -706,8 +718,7 @@ namespace galay::redis::protocol
             }
             RedisReply reply;
             reply.assign_string(RespType::SimpleString, payload, payload_len);
-            completed = emit_incremental_reply(std::move(reply), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(std::move(reply), out, completed);
         }
         case '-': {
             if (std::memchr(payload, '\r', payload_len) != nullptr ||
@@ -716,8 +727,7 @@ namespace galay::redis::protocol
             }
             RedisReply reply;
             reply.assign_string(RespType::Error, payload, payload_len);
-            completed = emit_incremental_reply(std::move(reply), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(std::move(reply), out, completed);
         }
         case '(': {
             if (!validate_big_number_payload(payload, payload_len)) {
@@ -725,38 +735,33 @@ namespace galay::redis::protocol
             }
             RedisReply reply;
             reply.assign_string(RespType::BigNumber, payload, payload_len);
-            completed = emit_incremental_reply(std::move(reply), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(std::move(reply), out, completed);
         }
         case ':': {
             auto int_res = parse_integer_value(payload, payload_len);
             if (!int_res) {
                 return int_res.error();
             }
-            completed = emit_incremental_reply(RedisReply(RespType::Integer, *int_res), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(RedisReply(RespType::Integer, *int_res), out, completed);
         }
         case '_': {
             if (payload_len != 0) {
                 return ParseError::kInvalidFormat;
             }
-            completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out, completed);
         }
         case '#': {
             if (payload_len != 1 || (payload[0] != 't' && payload[0] != 'f')) {
                 return ParseError::kInvalidFormat;
             }
-            completed = emit_incremental_reply(RedisReply(RespType::Boolean, payload[0] == 't'), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(RedisReply(RespType::Boolean, payload[0] == 't'), out, completed);
         }
         case ',': {
             auto dbl_res = parse_double_value(payload, payload_len);
             if (!dbl_res) {
                 return dbl_res.error();
             }
-            completed = emit_incremental_reply(RedisReply(RespType::Double, *dbl_res), out);
-            return ParseError::kSuccess;
+            return emit_incremental_reply(RedisReply(RespType::Double, *dbl_res), out, completed);
         }
         case '$':
         case '!':
@@ -777,8 +782,7 @@ namespace galay::redis::protocol
             }
             const int64_t str_len = *len_res;
             if (str_len == -1 && target_type == RespType::BulkString) {
-                completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out, completed);
             }
             if (str_len < 0 || str_len > kMaxRespBulkLength) {
                 return ParseError::kInvalidLength;
@@ -799,8 +803,7 @@ namespace galay::redis::protocol
                 RedisReply reply;
                 reply.assign_string(target_type, body, str_size);
                 chunk_pos += str_size + 2;
-                completed = emit_incremental_reply(std::move(reply), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(std::move(reply), out, completed);
             }
             m_pending_bulk_type = target_type;
             m_in_streamed_bulk = false;
@@ -832,16 +835,14 @@ namespace galay::redis::protocol
             }
             const int64_t arr_len = *len_res;
             if (arr_len == -1 && target_type == RespType::Array) {
-                completed = emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(RedisReply(RespType::Null, std::monostate{}), out, completed);
             }
-            if (arr_len < 0 || arr_len > kMaxRespAggregateLength) {
+            if (arr_len < 0 || static_cast<uint64_t>(arr_len) > m_max_aggregate_elements) {
                 return ParseError::kInvalidLength;
             }
             if (arr_len == 0) {
-                completed = emit_incremental_reply(
-                    RedisReply(target_type, std::vector<RedisReply>{}), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(
+                    RedisReply(target_type, std::vector<RedisReply>{}), out, completed);
             }
             AggregateFrame frame;
             frame.kind = AggregateKind::kArray;
@@ -869,13 +870,12 @@ namespace galay::redis::protocol
                 return len_res.error();
             }
             const int64_t map_len = *len_res;
-            if (map_len < 0 || map_len > kMaxRespMapPairs) {
+            if (map_len < 0 || static_cast<uint64_t>(map_len) > (m_max_aggregate_elements / 2)) {
                 return ParseError::kInvalidLength;
             }
             if (map_len == 0) {
-                completed = emit_incremental_reply(
-                    RedisReply(RespType::Map, std::vector<std::pair<RedisReply, RedisReply>>{}), out);
-                return ParseError::kSuccess;
+                return emit_incremental_reply(
+                    RedisReply(RespType::Map, std::vector<std::pair<RedisReply, RedisReply>>{}), out, completed);
             }
             AggregateFrame frame;
             frame.kind = AggregateKind::kMap;
@@ -1028,7 +1028,13 @@ namespace galay::redis::protocol
                 m_stream_state = StreamState::kReadLine;
                 RedisReply reply(m_pending_bulk_type, std::move(m_bulk_buf));
                 m_bulk_buf.clear();
-                if (emit_incremental_reply(std::move(reply), out)) {
+                bool completed = false;
+                const auto emit_err = emit_incremental_reply(std::move(reply), out, completed);
+                if (emit_err != ParseError::kSuccess) {
+                    reset();
+                    return IncrementalParseResult{pos, IncrementalParseState::kError, emit_err};
+                }
+                if (completed) {
                     return IncrementalParseResult{pos, IncrementalParseState::kComplete, ParseError::kSuccess};
                 }
                 break;
@@ -1334,7 +1340,7 @@ namespace galay::redis::protocol
                     *out = RedisReply(type, std::move(elements));
                     return offset + 3;
                 }
-                if (elements.size() >= static_cast<size_t>(kMaxRespAggregateLength)) {
+                if (elements.size() >= m_max_aggregate_elements) {
                     return std::unexpected(ParseError::kInvalidLength);
                 }
                 RedisReply element;
@@ -1357,7 +1363,7 @@ namespace galay::redis::protocol
             *out = RedisReply(RespType::Null, std::monostate{});
             return *crlf_pos + 2;
         }
-        if (array_len < 0 || array_len > kMaxRespAggregateLength) {
+        if (array_len < 0 || static_cast<uint64_t>(array_len) > m_max_aggregate_elements) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
@@ -1468,7 +1474,7 @@ namespace galay::redis::protocol
                     *out = RedisReply(type, std::move(map_data));
                     return offset + 3;
                 }
-                if (map_data.size() >= static_cast<size_t>(kMaxRespMapPairs)) {
+                if (map_data.size() >= (m_max_aggregate_elements / 2)) {
                     return std::unexpected(ParseError::kInvalidLength);
                 }
                 RedisReply key_reply;
@@ -1499,7 +1505,7 @@ namespace galay::redis::protocol
         }
 
         const int64_t map_size = *len_result;
-        if (map_size < 0 || map_size > kMaxRespMapPairs) {
+        if (map_size < 0 || static_cast<uint64_t>(map_size) > (m_max_aggregate_elements / 2)) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 
@@ -1563,7 +1569,7 @@ namespace galay::redis::protocol
                     *out = RedisReply(RespType::Set, std::move(set_data));
                     return offset + 3;
                 }
-                if (set_data.size() >= static_cast<size_t>(kMaxRespAggregateLength)) {
+                if (set_data.size() >= m_max_aggregate_elements) {
                     return std::unexpected(ParseError::kInvalidLength);
                 }
                 RedisReply element;
@@ -1582,7 +1588,7 @@ namespace galay::redis::protocol
         }
 
         const int64_t set_size = *len_result;
-        if (set_size < 0 || set_size > kMaxRespAggregateLength) {
+        if (set_size < 0 || static_cast<uint64_t>(set_size) > m_max_aggregate_elements) {
             return std::unexpected(ParseError::kInvalidLength);
         }
 

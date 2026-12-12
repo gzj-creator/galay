@@ -323,11 +323,8 @@ MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::reset_connection()
 template<RingBufferBackendStrategy Strategy>
 MysqlQueryAwaitable<Strategy> AsyncMysqlClient<Strategy>::use_database(std::string_view database)
 {
-    std::string sql;
-    sql.reserve(4 + database.size());
-    sql.append("USE ");
-    sql.append(database.data(), database.size());
-    return query(sql);
+    return MysqlQueryAwaitable<Strategy>::from_encoded(
+        *this, m_encoder.encode_init_db(database, 0), true);
 }
 
 template class details::MysqlConnectAwaitable<RingBufferBackendStrategy::Mmap>;

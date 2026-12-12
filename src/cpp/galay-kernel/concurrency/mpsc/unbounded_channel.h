@@ -1539,7 +1539,7 @@ private:
     }
 
     [[nodiscard]] TaskState* publish_stream(ProducerStream& stream,
-                                           size_t count) noexcept
+                                            size_t count) noexcept
     {
         ProducerCursor& producer = stream.producer;
         producer.localPublished += static_cast<uint64_t>(count);
@@ -2190,6 +2190,15 @@ private:
                     kernel::detail::TaskRefStorageAccess::adopt_state(waiterState);
             }
             return nullptr;
+        }
+        if (timeoutTimer != nullptr) {
+            Waker claimed = timeoutTimer->completion_waker().take_wake();
+            if (!claimed.is_valid()) {
+                [[maybe_unused]] TaskRef releasedRegistration =
+                    kernel::detail::TaskRefStorageAccess::adopt_state(waiterState);
+                return nullptr;
+            }
+            claimed.reset();
         }
         return waiterState;
     }

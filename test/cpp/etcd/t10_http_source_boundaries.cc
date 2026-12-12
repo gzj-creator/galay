@@ -78,13 +78,20 @@ int main()
              "chunk size overflows buffer bounds",
              "std::numeric_limits<size_t>::max() - 2",
          }) {
-        if (!contains(sync_client, required) || !contains(async_client, required)) {
+        if (!contains(internal_header, required)) {
             std::cerr << "etcd chunk decoder must guard overflow: " << required << "\n";
             return 1;
         }
     }
+    if (!contains(sync_client, "ChunkStreamDecoder") ||
+        !contains(async_client, "ChunkStreamDecoder") ||
+        contains(sync_client, "class SyncChunkStreamDecoder") ||
+        contains(async_client, "class AsyncChunkStreamDecoder")) {
+        std::cerr << "etcd sync/async clients must share ChunkStreamDecoder from etcd_internal.h\n";
+        return 1;
+    }
 
-    if (!contains(async_client, "kMaxWatchHeaderBytes") ||
+    if (!contains(internal_header, "kMaxWatchHeaderBytes") ||
         !contains(async_client, "watch response header too large")) {
         std::cerr << "etcd watch worker must enforce a hard response-header limit\n";
         return 1;
@@ -99,8 +106,9 @@ int main()
         std::cerr << "etcd HTTP parser token helper must not be duplicated in clients\n";
         return 1;
     }
-    if (!contains(sync_client, "contains_ascii_token_ignore_case") ||
-        !contains(async_client, "contains_ascii_token_ignore_case")) {
+    if (!contains(internal_header, "parse_http_headers") ||
+        !contains(sync_client, "parse_http_headers") ||
+        !contains(async_client, "parse_http_headers")) {
         std::cerr << "etcd HTTP parser must recognize comma-separated header tokens case-insensitively\n";
         return 1;
     }

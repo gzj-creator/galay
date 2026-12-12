@@ -366,6 +366,7 @@ public:
     void start(HttpRouter&& router) {
         if (m_running.load()) return;
         m_router = std::move(router);
+        m_router->apply_server_policy_if_unset(m_config.policy);
         m_use_fast_route_loop = true;
         m_handler = [this](HttpConnImpl<SocketType> conn) -> Task<void> {
             co_await handle_route_connection(std::move(conn.m_socket), std::nullopt);
@@ -408,10 +409,13 @@ public:
 
         m_running.store(false);
 
-        stop_started_plugins();
         server_detail::close_listeners(m_runtime, m_listeners);
         m_connections.stop(m_runtime);
+        if (m_router) {
+            m_router->close_proxy_pools(m_runtime);
+        }
         m_runtime.stop();
+        stop_started_plugins();
         m_listeners.clear();
 
     }
@@ -505,6 +509,9 @@ protected:
         size_t handled_requests = 0;
         bool keep_alive = true;
         bool partial_header_complete = false;
+        using SteadyClock = std::chrono::steady_clock;
+        std::optional<SteadyClock::time_point> active_phase_deadline;
+        bool deadline_is_body = false;
         static std::atomic<uint64_t> s_next_route_conn_id{1};
         const uint64_t conn_id = s_next_route_conn_id.fetch_add(1, std::memory_order_relaxed);
 
@@ -594,6 +601,8 @@ protected:
 
                 read_pos += consumed;
                 ++handled_requests;
+                active_phase_deadline.reset();
+                deadline_is_body = false;
                 keep_alive = ka_policy.enabled && req_view.is_keep_alive() && !req_view.is_connection_close();
                 if (ka_policy.max_requests_per_connection > 0 &&
                     handled_requests >= ka_policy.max_requests_per_connection) {
@@ -635,6 +644,9 @@ protected:
                         break;
                     }
                     auto response = std::move(**handled);
+                    if (response.header().is_connection_close()) {
+                        keep_alive = false;
+                    }
                     if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
                         static constexpr size_t kLargeResponseWritevThreshold = 16 * 1024;
                         if (!head && response.body_str().size() > kLargeResponseWritevThreshold) {
@@ -840,10 +852,19 @@ protected:
             }
 
             if (parse_cursor.header_parsed && !req_view.is_chunked() && req_view.content_length() > 0) {
-                const size_t total_needed = read_pos + parse_cursor.header_length + req_view.content_length();
-                if (total_needed > read_buf.size() && total_needed <= max_read_buf_size) {
-                    read_buf.resize(total_needed);
-                    parse_cursor.views_dirty = true;
+                // 限制凭 Content-Length 的首轮预分配上限，防止仅发送请求头即触发大内存 OOM DoS；
+                // 后续由 read_len == read_buf.size() 按真实到达字节倍增扩容。
+                static constexpr size_t kInitialBodyPreallocLimit = 64 * 1024;
+                const size_t body_prealloc =
+                    std::min<size_t>(req_view.content_length(), kInitialBodyPreallocLimit);
+                const size_t prefix_needed = read_pos + parse_cursor.header_length;
+                if (prefix_needed < max_read_buf_size) {
+                    const size_t total_needed = prefix_needed +
+                        std::min<size_t>(body_prealloc, max_read_buf_size - prefix_needed);
+                    if (total_needed > read_buf.size()) {
+                        read_buf.resize(total_needed);
+                        parse_cursor.views_dirty = true;
+                    }
                 }
             }
 
@@ -864,11 +885,38 @@ protected:
             }
 
             const bool waiting_for_initial_request = (handled_requests == 0);
-            const auto read_timeout = partial_header_complete
-                ? timeouts.request_body_timeout
-                : (waiting_for_initial_request
-                       ? timeouts.request_header_timeout
-                       : ka_policy.keep_alive_idle_timeout);
+            const bool request_in_progress =
+                waiting_for_initial_request || (read_len > read_pos) || partial_header_complete;
+            std::chrono::milliseconds read_timeout = ka_policy.keep_alive_idle_timeout;
+            if (request_in_progress) {
+                const auto phase_budget = partial_header_complete
+                    ? timeouts.request_body_timeout
+                    : (waiting_for_initial_request
+                           ? timeouts.request_header_timeout
+                           : ka_policy.keep_alive_idle_timeout);
+                if (!active_phase_deadline.has_value() ||
+                    deadline_is_body != partial_header_complete) {
+                    active_phase_deadline = SteadyClock::now() + phase_budget;
+                    deadline_is_body = partial_header_complete;
+                }
+                const auto now = SteadyClock::now();
+                if (now >= *active_phase_deadline) {
+                    if (waiting_for_initial_request) {
+                        auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
+                        append_http_response_to_buffer(write_buf, response, false, false);
+                        (void)co_await flush_write_buffer();
+                    }
+                    break;
+                }
+                read_timeout = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    *active_phase_deadline - now);
+                if (read_timeout <= std::chrono::milliseconds(0)) {
+                    read_timeout = std::chrono::milliseconds(1);
+                }
+            } else {
+                active_phase_deadline.reset();
+                deadline_is_body = false;
+            }
 
             // Uses socket.recv -> hits io_uring multishot recv on TCP, direct plaintext decrypt into read_buf on SSL!
             auto recv_result = co_await socket.recv(
@@ -979,6 +1027,9 @@ protected:
                                listener.error().message());
                 stop_started_plugins();
                 m_connections.stop(m_runtime);
+                if (m_router) {
+                    m_router->close_proxy_pools(m_runtime);
+                }
                 m_runtime.stop();
                 m_listeners.clear();
                 return false;
@@ -997,10 +1048,13 @@ protected:
                                    i);
                     m_running.store(false);
                     m_start_error = "failed to schedule server loop " + std::to_string(i);
-                    stop_started_plugins();
                     server_detail::close_listeners(m_runtime, m_listeners);
                     m_connections.stop(m_runtime);
+                    if (m_router) {
+                        m_router->close_proxy_pools(m_runtime);
+                    }
                     m_runtime.stop();
+                    stop_started_plugins();
                     m_listeners.clear();
                     return false;
                 }
@@ -1366,9 +1420,7 @@ protected:
 
         galay::ssl::SslSocket sock(&m_ssl_ctx, fd);
         if (sock.engine() == nullptr || !sock.engine()->is_valid()) {
-            if (fd.fd >= 0) {
-                (void)::close(fd.fd);
-            }
+            // sock 已接管 fd，析构时自动关闭，避免二次 close 导致 fd Double-Close
             return std::nullopt;
         }
         return sock;
@@ -1417,11 +1469,13 @@ protected:
             auto continuing_result = co_await this->run_accept_plugins(client_socket, client_host);
             bool continuing = continuing_result.value_or(false);
             if (!continuing) {
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail]",
-                                  "context=ssl-accept-plugin-stop error={}",
-                                  close_result.error().message());
+                if (client_socket.handle() != GHandle::invalid()) {
+                    auto close_result = co_await client_socket.close();
+                    if (!close_result && close_result.error().code() != kClosed) {
+                        HTTP_LOG_WARN("[socket] [close-fail]",
+                                      "context=ssl-accept-plugin-stop error={}",
+                                      close_result.error().message());
+                    }
                 }
                 continue;
             }
@@ -1463,7 +1517,10 @@ private:
             }
             connection_scope.emplace(std::move(*tracked));
         }
-        auto handshake_result = co_await socket.handshake();
+        const auto handshake_timeout = this->m_config.policy.timeouts.request_header_timeout;
+        auto handshake_result = handshake_timeout > std::chrono::milliseconds(0)
+            ? co_await socket.handshake().timeout(handshake_timeout)
+            : co_await socket.handshake();
         if (!handshake_result) {
             if (connection_scope) connection_scope->release_handle();
             HTTP_LOG_WARN("[ssl] [handshake] [fail]", "error={}", handshake_result.error().message());

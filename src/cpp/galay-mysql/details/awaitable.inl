@@ -934,6 +934,8 @@ MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(MysqlConnectAwaitable&& o
     : m_inner(std::move(other.m_inner))
     , m_pending_state(std::move(other.m_pending_state))
     , m_slow_bridge(std::move(other.m_slow_bridge))
+    , m_slow_target_client(std::exchange(other.m_slow_target_client, nullptr))
+    , m_explicit_timeout(std::exchange(other.m_explicit_timeout, std::nullopt))
     , m_bound_raw_timer(std::exchange(other.m_bound_raw_timer, nullptr))
     , m_cfg_timeout(std::move(other.m_cfg_timeout))
     , m_timed_out(std::exchange(other.m_timed_out, false))
@@ -949,6 +951,8 @@ MysqlConnectAwaitable<Strategy>::operator=(MysqlConnectAwaitable&& other) noexce
         m_inner = std::move(other.m_inner);
         m_pending_state = std::move(other.m_pending_state);
         m_slow_bridge = std::move(other.m_slow_bridge);
+        m_slow_target_client = std::exchange(other.m_slow_target_client, nullptr);
+        m_explicit_timeout = std::exchange(other.m_explicit_timeout, std::nullopt);
         m_bound_raw_timer = std::exchange(other.m_bound_raw_timer, nullptr);
         m_cfg_timeout = std::move(other.m_cfg_timeout);
         m_timed_out = std::exchange(other.m_timed_out, false);
@@ -965,10 +969,26 @@ MysqlConnectAwaitable<Strategy>::~MysqlConnectAwaitable() noexcept
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::cancel_slow_bridge() noexcept
 {
+    m_slow_target_client = nullptr;
     if (m_slow_bridge != nullptr) {
-        m_slow_bridge->cancelled.store(true, std::memory_order_release);
-        m_slow_bridge->waker.clear_waker();
-        m_slow_bridge.reset();
+        auto bridge = std::move(m_slow_bridge);
+        bridge->waker.clear_waker();
+        const uint8_t prev =
+            bridge->state.exchange(SlowDnsBridge::kCancelled, std::memory_order_acq_rel);
+        if (prev == SlowDnsBridge::kCompleted && bridge->connected_client != nullptr) {
+            auto orphan = std::move(bridge->connected_client);
+            if (auto* sched = orphan->scheduler(); sched != nullptr) {
+                auto close_task = [](std::unique_ptr<AsyncMysqlClient<Strategy>> c)
+                    -> galay::kernel::Task<void> {
+                    if (c != nullptr) {
+                        auto cl = co_await c->close();
+                        (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+                    }
+                    co_return;
+                };
+                (void)galay::kernel::schedule_task(sched, close_task(std::move(orphan)));
+            }
+        }
     }
 }
 
@@ -1015,7 +1035,11 @@ MysqlConnectAwaitable<Strategy>::await_resume()
         return m_inner->await_resume();
     }
     if (auto bridge = std::move(m_slow_bridge)) {
+        auto* target_client = std::exchange(m_slow_target_client, nullptr);
         bridge->waker.clear_waker();
+        if (bridge->connected_client != nullptr && target_client != nullptr) {
+            *target_client = std::move(*bridge->connected_client);
+        }
         if (bridge->result.has_value()) {
             return std::move(*bridge->result);
         }
@@ -1044,7 +1068,7 @@ bool MysqlConnectAwaitable<Strategy>::owns_io_registration() noexcept
         return galay::kernel::detail::awaitable_still_owns_io_registration(*m_inner);
     }
     if (m_slow_bridge != nullptr) {
-        return !m_slow_bridge->completed.load(std::memory_order_acquire);
+        return m_slow_bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kPending;
     }
     return false;
 }
@@ -1096,7 +1120,8 @@ void MysqlConnectAwaitable<Strategy>::cancel_bound_timeout_timer() noexcept
 template<RingBufferBackendStrategy Strategy>
 galay::kernel::Task<void> MysqlConnectAwaitable<Strategy>::run_slow_dns_connect(
     std::shared_ptr<SlowDnsBridge> bridge,
-    AsyncMysqlClient<Strategy>* client,
+    IOScheduler* client_scheduler,
+    AsyncMysqlConfig client_async_config,
     MysqlConfig config,
     std::chrono::milliseconds timeout_ms)
 {
@@ -1111,7 +1136,7 @@ galay::kernel::Task<void> MysqlConnectAwaitable<Strategy>::run_slow_dns_connect(
             config.host, config.port, IPType::AUTO);
     }
 
-    if (bridge->cancelled.load(std::memory_order_acquire)) {
+    if (bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kCancelled) {
         co_return;
     }
 
@@ -1122,13 +1147,21 @@ galay::kernel::Task<void> MysqlConnectAwaitable<Strategy>::run_slow_dns_connect(
                 : MysqlErrorType::kConnection;
         bridge->result = std::unexpected(
             MysqlError(err_type, "MySQL DNS resolve failed: " + resolved.error().message()));
-        bridge->completed.store(true, std::memory_order_release);
-        (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        uint8_t expected = SlowDnsBridge::kPending;
+        if (bridge->state.compare_exchange_strong(
+                expected,
+                SlowDnsBridge::kCompleted,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        }
         co_return;
     }
 
+    auto temp_client = std::make_unique<AsyncMysqlClient<Strategy>>(
+        client_scheduler, std::move(client_async_config));
     MysqlConnectAwaitable<Strategy> fast_connect(
-        *client, std::move(config), *resolved, PreResolvedTag{});
+        *temp_client, std::move(config), *resolved, PreResolvedTag{});
     Result conn_res{std::unexpected(MysqlError(MysqlErrorType::kInternal, "uninitialized"))};
     if (timeout_ms >= std::chrono::milliseconds::zero()) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1141,16 +1174,36 @@ galay::kernel::Task<void> MysqlConnectAwaitable<Strategy>::run_slow_dns_connect(
         conn_res = co_await std::move(fast_connect);
     }
 
-    if (bridge->cancelled.load(std::memory_order_acquire)) {
-        if (conn_res && conn_res->has_value()) {
-            client->set_closed(true);
+    if (conn_res && conn_res->has_value()) {
+        bridge->connected_client = std::move(temp_client);
+        bridge->result = std::move(conn_res);
+        uint8_t expected = SlowDnsBridge::kPending;
+        if (bridge->state.compare_exchange_strong(
+                expected,
+                SlowDnsBridge::kCompleted,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        } else if (auto reclaim = std::move(bridge->connected_client); reclaim != nullptr) {
+            auto cl = co_await reclaim->close();
+            (void)cl; // Cancelled slow-DNS connect cleanup
         }
         co_return;
     }
 
+    if (temp_client->has_in_flight_io() || !temp_client->is_closed()) {
+        auto cl = co_await temp_client->close();
+        (void)cl; // Failed slow-DNS connect cleanup
+    }
     bridge->result = std::move(conn_res);
-    bridge->completed.store(true, std::memory_order_release);
-    (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+    uint8_t expected = SlowDnsBridge::kPending;
+    if (bridge->state.compare_exchange_strong(
+            expected,
+            SlowDnsBridge::kCompleted,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+    }
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -2418,6 +2471,19 @@ MysqlPipelineAwaitable<Strategy>::SharedState::SharedState(
         if (cmd.encoded.empty()) {
             result = std::unexpected(
                 MysqlError(MysqlErrorType::kInvalidParam, "Pipeline command encoded payload is empty"));
+            phase = Phase::Invalid;
+            return;
+        }
+        const uint8_t raw_cmd = cmd.encoded.size() > protocol::MYSQL_PACKET_HEADER_SIZE
+            ? static_cast<uint8_t>(cmd.encoded[protocol::MYSQL_PACKET_HEADER_SIZE])
+            : 0;
+        if (cmd.kind == protocol::MysqlCommandKind::StmtPrepare ||
+            cmd.kind == protocol::MysqlCommandKind::Quit ||
+            raw_cmd == static_cast<uint8_t>(protocol::CommandType::COM_STMT_PREPARE) ||
+            raw_cmd == static_cast<uint8_t>(protocol::CommandType::COM_QUIT)) {
+            result = std::unexpected(MysqlError(
+                MysqlErrorType::kInvalidParam,
+                "Pipeline command kind is unsupported for text result-set batch()"));
             phase = Phase::Invalid;
             return;
         }

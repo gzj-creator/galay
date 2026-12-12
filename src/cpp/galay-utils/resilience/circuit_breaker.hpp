@@ -21,6 +21,7 @@
 #include <expected>
 #include <functional>
 #include <limits>
+#include <optional>
 #include <type_traits>
 #include <utility>
 
@@ -75,6 +76,13 @@ concept CircuitBreakerFallbackPair =
 
 } // namespace detail
 
+/// 熔断器单次请求许可（绑定代次与半开探针标记，防止跨代迟到回调污染新周期）
+struct CircuitBreakerPermit {
+    uint16_t epoch{0};
+    bool is_probe{false};
+    bool tracked{false};
+};
+
 /**
  * @brief 熔断器配置结构体
  * @details 定义熔断器的失败阈值、成功阈值和重置超时时间。
@@ -113,11 +121,32 @@ public:
     }
 
     /**
+     * @brief 申请带代次标记的请求许可（适用于异步/协程跨挂起调用）
+     * @return 允许请求时返回 CircuitBreakerPermit，熔断中返回 std::nullopt
+     */
+    std::optional<CircuitBreakerPermit> try_acquire_permit() {
+        uint16_t epoch = 0;
+        bool is_probe = false;
+        if (!try_acquire_request(epoch, is_probe)) {
+            return std::nullopt;
+        }
+        return CircuitBreakerPermit{.epoch = epoch, .is_probe = is_probe, .tracked = true};
+    }
+
+    /**
      * @brief 记录一次成功调用
      * @return 无返回值
      */
     void on_success() {
-        record_success(false, 0);
+        record_success(false, false, 0);
+    }
+
+    void on_success(CircuitBreakerPermit permit) noexcept {
+        if (!permit.tracked) {
+            record_success(false, false, 0);
+            return;
+        }
+        record_success(true, permit.is_probe, permit.epoch);
     }
 
     /**
@@ -125,7 +154,15 @@ public:
      * @return 无返回值
      */
     void on_failure() {
-        record_failure(false, 0);
+        record_failure(false, false, 0);
+    }
+
+    void on_failure(CircuitBreakerPermit permit) noexcept {
+        if (!permit.tracked) {
+            record_failure(false, false, 0);
+            return;
+        }
+        record_failure(true, permit.is_probe, permit.epoch);
     }
 
     /**
@@ -144,9 +181,9 @@ public:
 
         auto result = std::invoke(std::forward<F>(f));
         if (result.has_value()) {
-            record_success(is_probe, epoch);
+            record_success(true, is_probe, epoch);
         } else {
-            record_failure(is_probe, epoch);
+            record_failure(true, is_probe, epoch);
         }
         return result;
     }
@@ -165,11 +202,11 @@ public:
 
         auto result = std::invoke(std::forward<F>(f));
         if (result.has_value()) {
-            record_success(is_probe, epoch);
+            record_success(true, is_probe, epoch);
             return result;
         }
 
-        record_failure(is_probe, epoch);
+        record_failure(true, is_probe, epoch);
         return std::invoke(std::forward<Fallback>(fallback));
     }
 
@@ -201,6 +238,21 @@ public:
     size_t failure_count() const {
         const uint64_t word = m_packed.load(std::memory_order_acquire);
         return unpack_state(word) == CircuitState::Closed ? unpack_count(word) : 0;
+    }
+
+    /**
+     * @brief 获取当前状态代次（每次状态跃迁递增）
+     */
+    uint16_t current_epoch() const noexcept {
+        return unpack_epoch(m_packed.load(std::memory_order_acquire));
+    }
+
+    /**
+     * @brief 获取半开状态下当前在途探测请求数
+     */
+    size_t half_open_in_flight() const noexcept {
+        const uint64_t word = m_packed.load(std::memory_order_acquire);
+        return unpack_state(word) == CircuitState::HalfOpen ? unpack_in_flight(word) : 0;
     }
 
     /**
@@ -390,19 +442,23 @@ private:
         }
     }
 
-    void record_success(bool check_epoch, uint16_t expected_epoch) noexcept {
+    void record_success(bool check_epoch, bool is_probe, uint16_t expected_epoch) noexcept {
         uint64_t word = m_packed.load(std::memory_order_acquire);
         for (;;) {
             const CircuitState st = unpack_state(word);
             if (st == CircuitState::Open) {
                 return;
             }
+            const uint16_t epoch = unpack_epoch(word);
+            if (check_epoch && epoch != expected_epoch) {
+                return;
+            }
             if (st == CircuitState::Closed) {
-                if (check_epoch || unpack_count(word) == 0) {
+                if ((check_epoch && is_probe) || unpack_count(word) == 0) {
                     return;
                 }
                 const uint64_t desired = pack_word(
-                    CircuitState::Closed, unpack_epoch(word), 0, 0);
+                    CircuitState::Closed, epoch, 0, 0);
                 if (m_packed.compare_exchange_weak(word, desired,
                         std::memory_order_acq_rel, std::memory_order_acquire)) {
                     return;
@@ -411,8 +467,7 @@ private:
             }
 
             // HalfOpen
-            const uint16_t epoch = unpack_epoch(word);
-            if (check_epoch && epoch != expected_epoch) {
+            if (check_epoch && !is_probe) {
                 return;
             }
             const size_t in_flight = unpack_in_flight(word);
@@ -432,9 +487,7 @@ private:
         }
     }
 
-    void record_failure(bool check_epoch, uint16_t expected_epoch) noexcept {
-        store_monotonic_failure_time(now_ns());
-
+    void record_failure(bool check_epoch, bool is_probe, uint16_t expected_epoch) noexcept {
         uint64_t word = m_packed.load(std::memory_order_acquire);
         for (;;) {
             const CircuitState st = unpack_state(word);
@@ -447,9 +500,13 @@ private:
             }
 
             if (st == CircuitState::Closed) {
+                if (check_epoch && is_probe) {
+                    return;
+                }
                 const size_t next_failures = std::min(kMaxPackedCount, unpack_count(word) + 1);
                 uint64_t desired = 0;
                 if (next_failures >= m_config.failureThreshold) {
+                    store_monotonic_failure_time(now_ns());
                     const uint16_t next_epoch = static_cast<uint16_t>((epoch + 1U) & kEpochMask);
                     desired = pack_word(CircuitState::Open, next_epoch, 0, 0);
                 } else {
@@ -463,6 +520,10 @@ private:
             }
 
             // HalfOpen -> Open
+            if (check_epoch && !is_probe) {
+                return;
+            }
+            store_monotonic_failure_time(now_ns());
             const uint16_t next_epoch = static_cast<uint16_t>((epoch + 1U) & kEpochMask);
             const uint64_t desired = pack_word(CircuitState::Open, next_epoch, 0, 0);
             if (m_packed.compare_exchange_weak(word, desired,

@@ -426,6 +426,35 @@ int main(int argc, char** argv) {
                          "presence_object and raw wire_policy shapes");
         passed &= expect(schema_json(*tp_in).has_value() && schema_json(*tp_out).has_value(), "temporal and wire_policy schema JSON");
     }
+    // P2-17: build_field preserves description & item constraints on presence_object and raw fields
+    {
+        struct PresDesc {
+            std::string_view name = "presence_doc";
+            bool fixture::Box<bool>::*pointer = &fixture::Box<bool>::value;
+            reflect::field_options<bool> options{.description = "Presence marker object"};
+            json::FieldPolicy wire_policy{.presence_object = true};
+        };
+        const auto pres_schema = schema_for_field(PresDesc{}, SchemaUse::input);
+        passed &= expect(pres_schema && pres_schema->type == "object" &&
+                         pres_schema->description == "Presence marker object" &&
+                         schema_json(*pres_schema).has_value(),
+                         "P2-17 presence_object retains field description");
+
+        struct RawVecDesc {
+            std::string_view name = "raw_items";
+            std::vector<std::string> fixture::Box<std::vector<std::string>>::*pointer =
+                &fixture::Box<std::vector<std::string>>::value;
+            reflect::field_options<std::vector<std::string>> options{
+                .description = "Raw JSON fragments", .min_items = 1, .max_items = 5};
+            json::FieldPolicy wire_policy{.raw = true};
+        };
+        const auto raw_vec_schema = schema_for_field(RawVecDesc{}, SchemaUse::input);
+        passed &= expect(raw_vec_schema && raw_vec_schema->type == "array" &&
+                         raw_vec_schema->description == "Raw JSON fragments" &&
+                         raw_vec_schema->min_items == 1 && raw_vec_schema->max_items == 5 &&
+                         schema_json(*raw_vec_schema).has_value(),
+                         "P2-17 raw vector retains description and item bounds");
+    }
     if (passed) std::cout << "api schema contract passed\n";
     return passed ? 0 : 1;
 }

@@ -35,14 +35,46 @@ struct EtcdWatchDrainState
     galay::kernel::AsyncWaiter<void> waiter;
 };
 
+struct EtcdWatchWorkerState
+{
+    std::atomic<int> fd{-1};
+    std::atomic<bool> stop{false};
+    mutable std::atomic_flag drain_lock = ATOMIC_FLAG_INIT;
+    bool exited = false;
+    std::shared_ptr<EtcdWatchDrainState> drain;
+
+    [[nodiscard]] bool is_exited() const noexcept;
+};
+
 struct AsyncConnectWaitState
 {
+    EtcdWatchWorkerState worker;
     galay::kernel::AsyncWaiter<EtcdBoolResult> waiter;
+    galay::kernel::IOScheduler* scheduler = nullptr;
+    std::atomic_flag state_lock = ATOMIC_FLAG_INIT;
+    std::optional<galay::kernel::Host> resolved_host;
+    galay::kernel::IPType ip_type = galay::kernel::IPType::IPV4;
+    std::unique_ptr<galay::async::AsyncTcpSocket> socket;
+    std::unique_ptr<galay::http::HttpSession> http_session;
+    std::optional<EtcdError> error;
+    std::atomic<bool> cancelled{false};
 };
 
 struct AsyncPostAuthWaitState
 {
+    EtcdWatchWorkerState worker;
     galay::kernel::AsyncWaiter<std::expected<std::string, EtcdError>> waiter;
+    galay::kernel::IOScheduler* scheduler = nullptr;
+    std::string api_path;
+    std::string req_body;
+    std::optional<std::chrono::milliseconds> req_timeout;
+    std::atomic_flag state_lock = ATOMIC_FLAG_INIT;
+    std::optional<galay::kernel::Host> resolved_host;
+    galay::kernel::IPType ip_type = galay::kernel::IPType::IPV4;
+    std::unique_ptr<galay::async::AsyncTcpSocket> socket;
+    std::unique_ptr<galay::http::HttpSession> http_session;
+    uint64_t auth_refreshes_delta = 0;
+    std::atomic<bool> cancelled{false};
 };
 
 /**
@@ -103,8 +135,9 @@ public:
 
     ConnectAwaitable(const ConnectAwaitable&) = delete;
     ConnectAwaitable& operator=(const ConnectAwaitable&) = delete;
-    ConnectAwaitable(ConnectAwaitable&&) noexcept = default;
-    ConnectAwaitable& operator=(ConnectAwaitable&&) noexcept = default;
+    ConnectAwaitable(ConnectAwaitable&& other) noexcept;
+    ConnectAwaitable& operator=(ConnectAwaitable&& other) noexcept;
+    ~ConnectAwaitable() noexcept;
 
     bool await_ready() noexcept;
     template <typename Promise>
@@ -159,6 +192,7 @@ private:
     using AsyncWaitAwaitable = galay::kernel::AsyncWaiterAwaitable<EtcdBoolResult>;
 
     static InnerAwaitable build_inner(AsyncEtcdClient& client);
+    void cancel_async_state() noexcept;
 
     AsyncEtcdClient* m_client = nullptr;
     std::optional<InnerAwaitable> m_inner;
@@ -255,8 +289,9 @@ public:
 
     PostJsonAwaitable(const PostJsonAwaitable&) = delete;
     PostJsonAwaitable& operator=(const PostJsonAwaitable&) = delete;
-    PostJsonAwaitable(PostJsonAwaitable&&) noexcept = default;
-    PostJsonAwaitable& operator=(PostJsonAwaitable&&) noexcept = default;
+    PostJsonAwaitable(PostJsonAwaitable&& other) noexcept;
+    PostJsonAwaitable& operator=(PostJsonAwaitable&& other) noexcept;
+    ~PostJsonAwaitable() noexcept;
 
     bool await_ready() const noexcept;
     template <typename Promise>
@@ -295,6 +330,8 @@ private:
 
     using AuthWaitAwaitable =
         galay::kernel::AsyncWaiterAwaitable<std::expected<std::string, EtcdError>>;
+
+    void cancel_auth_wait_state() noexcept;
 
     AsyncEtcdClient* m_client = nullptr;
     std::optional<Context> m_ctx;

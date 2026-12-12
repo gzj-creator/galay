@@ -5,6 +5,8 @@
 #include "../../../galay-http/builder/http_builder.h"
 #include "../../../galay-kernel/core/runtime.h"
 
+#include <array>
+#include <charconv>
 #include <map>
 #include <thread>
 
@@ -258,6 +260,25 @@ kernel::Task<void> send_and_consume_sse_stream(
             break;
         }
 
+        const bool is_chunked = response_header.is_chunked();
+        std::optional<std::size_t> remaining_content_length;
+        if (!is_chunked) {
+            auto cl_str = response_header.header_pairs().get_value("Content-Length");
+            if (cl_str.empty()) {
+                cl_str = response_header.header_pairs().get_value("content-length");
+            }
+            if (!cl_str.empty()) {
+                std::size_t parsed_cl = 0;
+                const auto [ptr, ec] = std::from_chars(
+                    cl_str.data(), cl_str.data() + cl_str.size(), parsed_cl);
+                if (ec != std::errc{} || ptr != cl_str.data() + cl_str.size()) {
+                    result = std::unexpected(McpError::invalid_response("invalid SSE Content-Length"));
+                    break;
+                }
+                remaining_content_length = parsed_cl;
+            }
+        }
+
         http::ChunkParser chunk_parser;
         std::string chunk;
         std::string sse_buffer;
@@ -266,12 +287,72 @@ kernel::Task<void> send_and_consume_sse_stream(
         bool stream_failed = false;
         while (!completed && !stream_failed) {
             chunk.clear();
-            auto chunk_result = co_await http_session->get_next_chunk(chunk, chunk_parser);
-            if (!chunk_result) {
-                result = std::unexpected(McpError::connection_closed(chunk_result.error().message()));
-                break;
+            bool is_last_chunk = false;
+            if (is_chunked) {
+                auto chunk_result = co_await http_session->get_next_chunk(chunk, chunk_parser);
+                if (!chunk_result) {
+                    result = std::unexpected(McpError::connection_closed(chunk_result.error().message()));
+                    break;
+                }
+                is_last_chunk = chunk_result.value();
+            } else {
+                auto& rb = http_session->get_ring_buffer();
+                if (rb.readable() > 0 &&
+                    (!remaining_content_length.has_value() || *remaining_content_length > 0)) {
+                    std::array<struct iovec, 2> iov{};
+                    const std::size_t iov_cnt = rb.get_read_iovecs(iov);
+                    std::size_t to_take = rb.readable();
+                    if (remaining_content_length.has_value()) {
+                        to_take = std::min(to_take, *remaining_content_length);
+                    }
+                    chunk.reserve(to_take);
+                    std::size_t copied = 0;
+                    for (std::size_t idx = 0; idx < iov_cnt && copied < to_take; ++idx) {
+                        const std::size_t seg = std::min(iov[idx].iov_len, to_take - copied);
+                        chunk.append(static_cast<const char*>(iov[idx].iov_base), seg);
+                        copied += seg;
+                    }
+                    rb.consume(copied);
+                    if (remaining_content_length.has_value()) {
+                        *remaining_content_length -= copied;
+                        is_last_chunk = (*remaining_content_length == 0);
+                    }
+                } else if (remaining_content_length.has_value() && *remaining_content_length == 0) {
+                    is_last_chunk = true;
+                } else {
+                    char raw_buf[4096];
+                    std::size_t max_read = sizeof(raw_buf);
+                    if (remaining_content_length.has_value()) {
+                        max_read = std::min(max_read, *remaining_content_length);
+                    }
+                    auto recv_res = co_await http_session->get_socket().recv(raw_buf, max_read);
+                    if (!recv_res) {
+                        bool is_eof = false;
+                        using ErrT = std::remove_cvref_t<decltype(recv_res.error())>;
+                        if constexpr (std::is_same_v<ErrT, kernel::IOError>) {
+                            is_eof = kernel::IOError::contains(recv_res.error().code(), kernel::kDisconnectError);
+                        }
+#ifdef GALAY_SSL_FEATURE_ENABLED
+                        else if constexpr (std::is_same_v<ErrT, galay::ssl::SslError>) {
+                            is_eof = (recv_res.error().code() == galay::ssl::SslErrorCode::kPeerClosed);
+                        }
+#endif
+                        if (!is_eof) {
+                            result = std::unexpected(McpError::connection_closed(recv_res.error().message()));
+                            break;
+                        }
+                        is_last_chunk = true;
+                    } else if (*recv_res == 0) {
+                        is_last_chunk = true;
+                    } else {
+                        chunk.assign(raw_buf, *recv_res);
+                        if (remaining_content_length.has_value()) {
+                            *remaining_content_length -= *recv_res;
+                            is_last_chunk = (*remaining_content_length == 0);
+                        }
+                    }
+                }
             }
-            const bool is_last_chunk = chunk_result.value();
             if (max_sse_event_bytes > 0 &&
                 chunk.size() > max_sse_event_bytes - std::min(sse_buffer.size(), max_sse_event_bytes)) {
                 result = std::unexpected(McpError::payload_too_large("SSE event exceeds configured limit"));
@@ -427,6 +508,10 @@ std::expected<std::string, McpError> McpStdioClient::request(std::string_view me
     while (true) {
         auto line = read();
         if (!line) return std::unexpected(line.error());
+        if (auto doc = json::parse_borrowed(*line);
+            doc && doc->is_object() && doc->at("method").valid() && !doc->at("id").valid()) {
+            continue;
+        }
         auto response = parse_response(*line);
         if (!response) return std::unexpected(response.error());
         if (response->response.hasError) {
@@ -844,7 +929,11 @@ kernel::Task<void> McpHttpClient::request(std::string method,
 kernel::Task<void> McpHttpClient::discover(std::expected<DiscoverResult, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    co_await request(Methods::SERVER_DISCOVER, "{}", value);
+    auto req_status = co_await request(Methods::SERVER_DISCOVER, "{}", value);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
     if (!value) { result = std::unexpected(value.error()); co_return; }
     result = json::deserialize<DiscoverResult>(*value)
         .transform_error([](const std::string& message) { return McpError::invalid_response(message); });
@@ -853,7 +942,11 @@ kernel::Task<void> McpHttpClient::discover(std::expected<DiscoverResult, McpErro
 kernel::Task<void> McpHttpClient::list_tools(std::expected<std::vector<Tool>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    co_await request(Methods::TOOLS_LIST, "{}", value);
+    auto req_status = co_await request(Methods::TOOLS_LIST, "{}", value);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
     if (!value) { result = std::unexpected(value.error()); co_return; }
     auto parsed = parse_items<Tool>(value.value(), "tools");
     if (!parsed) { result = std::unexpected(parsed.error()); co_return; }
@@ -881,13 +974,21 @@ kernel::Task<void> McpHttpClient::call_tool(std::string name, std::string argume
             "failed to encode JSON: " + finished.error()));
         co_return;
     }
-    co_await request(Methods::TOOLS_CALL, std::move(*finished), result);
+    auto req_status = co_await request(Methods::TOOLS_CALL, std::move(*finished), result);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
 }
 
 kernel::Task<void> McpHttpClient::list_resources(std::expected<std::vector<Resource>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    co_await request(Methods::RESOURCES_LIST, "{}", value);
+    auto req_status = co_await request(Methods::RESOURCES_LIST, "{}", value);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
     if (!value) { result = std::unexpected(value.error()); co_return; }
     result = parse_items<Resource>(value.value(), "resources");
 }
@@ -902,7 +1003,11 @@ kernel::Task<void> McpHttpClient::read_resource(std::string uri,
         co_return;
     }
     std::expected<std::string, McpError> value;
-    co_await request(Methods::RESOURCES_READ, std::move(*finished), value);
+    auto req_status = co_await request(Methods::RESOURCES_READ, std::move(*finished), value);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
     if (!value) { result = std::unexpected(value.error()); co_return; }
     result = first_text(value.value());
 }
@@ -910,7 +1015,11 @@ kernel::Task<void> McpHttpClient::read_resource(std::string uri,
 kernel::Task<void> McpHttpClient::list_prompts(std::expected<std::vector<Prompt>, McpError>& result)
 {
     std::expected<std::string, McpError> value;
-    co_await request(Methods::PROMPTS_LIST, "{}", value);
+    auto req_status = co_await request(Methods::PROMPTS_LIST, "{}", value);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
     if (!value) { result = std::unexpected(value.error()); co_return; }
     result = parse_items<Prompt>(value.value(), "prompts");
 }
@@ -925,7 +1034,11 @@ kernel::Task<void> McpHttpClient::get_prompt(std::string name, std::string argum
             "failed to encode JSON: " + finished.error()));
         co_return;
     }
-    co_await request(Methods::PROMPTS_GET, std::move(*finished), result);
+    auto req_status = co_await request(Methods::PROMPTS_GET, std::move(*finished), result);
+    if (!req_status) {
+        result = std::unexpected(McpError::internal_error(std::string(req_status.error().message())));
+        co_return;
+    }
 }
 
 kernel::Task<void> McpHttpClient::listen(

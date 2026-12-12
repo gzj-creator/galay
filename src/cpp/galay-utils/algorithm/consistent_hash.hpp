@@ -29,18 +29,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__linux__)
-#include <linux/membarrier.h>
-#include <sys/syscall.h>
-#include <unistd.h>
-#endif
-
-#if defined(_MSC_VER)
-#include <intrin.h>
-#elif defined(__x86_64__) || defined(__i386__)
-#include <emmintrin.h>
-#endif
-
 namespace galay::utils {
 
 /**
@@ -112,98 +100,6 @@ struct PhysicalNode {
     explicit PhysicalNode(NodeConfig cfg) : config(std::move(cfg)) {}
 };
 
-namespace detail {
-
-inline void consistent_hash_cpu_pause() noexcept {
-#if defined(_MSC_VER)
-    YieldProcessor();
-#elif defined(__x86_64__) || defined(__i386__)
-    _mm_pause();
-#elif defined(__APPLE__) && defined(__aarch64__)
-    __asm__ __volatile__("isb" ::: "memory");
-#elif defined(__aarch64__) || defined(__arm__)
-    __asm__ __volatile__("yield" ::: "memory");
-#endif
-}
-
-struct ConsistentHashHazardSlot {
-    std::atomic<const void*> protected_ptr{nullptr};
-    std::atomic<bool> active{true};
-    ConsistentHashHazardSlot* next{nullptr};
-};
-
-inline std::atomic<ConsistentHashHazardSlot*>& consistent_hash_hazard_head() noexcept {
-    static std::atomic<ConsistentHashHazardSlot*> head{nullptr};
-    return head;
-}
-
-inline ConsistentHashHazardSlot* acquire_thread_hazard_slot() {
-    struct ThreadSlotHolder {
-        ConsistentHashHazardSlot* slot = nullptr;
-
-        ThreadSlotHolder() {
-            auto& head = consistent_hash_hazard_head();
-            for (ConsistentHashHazardSlot* cur = head.load(std::memory_order_acquire);
-                 cur != nullptr;
-                 cur = cur->next) {
-                bool expected = false;
-                if (cur->active.compare_exchange_strong(
-                        expected, true, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    slot = cur;
-                    return;
-                }
-            }
-
-            auto* created = new ConsistentHashHazardSlot{};
-            ConsistentHashHazardSlot* observed = head.load(std::memory_order_relaxed);
-            do {
-                created->next = observed;
-            } while (!head.compare_exchange_weak(
-                observed, created, std::memory_order_release, std::memory_order_relaxed));
-            slot = created;
-        }
-
-        ~ThreadSlotHolder() {
-            if (slot != nullptr) {
-                slot->protected_ptr.store(nullptr, std::memory_order_release);
-                slot->active.store(false, std::memory_order_release);
-            }
-        }
-    };
-
-    thread_local ThreadSlotHolder holder;
-    return holder.slot;
-}
-
-inline bool consistent_hash_expedited_fence() noexcept {
-#if defined(__linux__) && defined(SYS_membarrier)
-    static const bool supported =
-        (::syscall(SYS_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0) == 0);
-    if (!supported) {
-        return false;
-    }
-    return ::syscall(SYS_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0) == 0;
-#else
-    return false;
-#endif
-}
-
-inline bool is_pointer_hazard_protected(const void* candidate) noexcept {
-    for (ConsistentHashHazardSlot* cur = consistent_hash_hazard_head().load(std::memory_order_acquire);
-         cur != nullptr;
-         cur = cur->next) {
-        if (!cur->active.load(std::memory_order_acquire)) {
-            continue;
-        }
-        if (cur->protected_ptr.load(std::memory_order_acquire) == candidate) {
-            return true;
-        }
-    }
-    return false;
-}
-
-} // namespace detail
-
 /**
  * @brief 一致性哈希环
  */
@@ -223,26 +119,26 @@ class ConsistentHash {
     struct RingSnapshot {
         std::vector<RingEntry> ring;
         std::unordered_map<std::string, std::shared_ptr<PhysicalNode>> nodes;
-        RingSnapshot* next_retired = nullptr;
+        mutable std::atomic<uint32_t> refs{1};
     };
 
     class SnapshotGuard {
     public:
-        explicit SnapshotGuard(const std::atomic<const RingSnapshot*>& state)
-            : m_slot(detail::acquire_thread_hazard_slot()) {
-            for (;;) {
-                const RingSnapshot* snap = state.load(std::memory_order_acquire);
-                m_slot->protected_ptr.store(snap, std::memory_order_release);
-                std::atomic_signal_fence(std::memory_order_acq_rel);
-                if (state.load(std::memory_order_acquire) == snap) {
-                    m_snap = snap;
-                    break;
-                }
+        SnapshotGuard(const std::atomic<const RingSnapshot*>& m_state,
+                      std::atomic<uint32_t>& pin_count) noexcept {
+            pin_count.fetch_add(1, std::memory_order_acq_rel);
+            m_snap = m_state.load(std::memory_order_acquire);
+            if (m_snap != nullptr) {
+                m_snap->refs.fetch_add(1, std::memory_order_relaxed);
             }
+            pin_count.fetch_sub(1, std::memory_order_release);
         }
 
         ~SnapshotGuard() {
-            m_slot->protected_ptr.store(nullptr, std::memory_order_release);
+            if (m_snap != nullptr &&
+                m_snap->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                delete m_snap;
+            }
         }
 
         SnapshotGuard(const SnapshotGuard&) = delete;
@@ -252,7 +148,6 @@ class ConsistentHash {
         const RingSnapshot& operator*() const noexcept { return *m_snap; }
 
     private:
-        detail::ConsistentHashHazardSlot* m_slot;
         const RingSnapshot* m_snap = nullptr;
     };
 
@@ -261,7 +156,6 @@ class ConsistentHash {
         explicit UpdateLockGuard(std::atomic_flag& flag) noexcept : m_flag(flag) {
             uint32_t spins = 0;
             while (m_flag.test_and_set(std::memory_order_acquire)) {
-                detail::consistent_hash_cpu_pause();
                 if ((++spins & 0x3fU) == 0U) {
                     std::this_thread::yield();
                 }
@@ -292,15 +186,7 @@ public:
     }
 
     ~ConsistentHash() {
-        const RingSnapshot* active = m_state.exchange(nullptr, std::memory_order_acq_rel);
-        delete active;
-        RingSnapshot* cur = m_retired;
-        m_retired = nullptr;
-        while (cur != nullptr) {
-            RingSnapshot* next = cur->next_retired;
-            delete cur;
-            cur = next;
-        }
+        publish_and_retire(nullptr);
     }
 
     ConsistentHash(const ConsistentHash&) = delete;
@@ -357,7 +243,7 @@ public:
      * @brief 根据 key 获取对应的节点
      */
     std::optional<NodeConfig> get_node(const std::string& key) const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         if (state->ring.empty()) {
             return std::nullopt;
         }
@@ -377,7 +263,7 @@ public:
             return std::nullopt;
         }
 
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         if (state->ring.empty()) {
             return std::nullopt;
         }
@@ -439,7 +325,7 @@ public:
      * @brief 获取多个不同的物理节点（用于多副本）
      */
     std::vector<NodeConfig> get_nodes(const std::string& key, size_t count) const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
 
         std::vector<NodeConfig> result;
         if (state->ring.empty() || count == 0) {
@@ -469,7 +355,7 @@ public:
     }
 
     void mark_unhealthy(const std::string& nodeId) {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.record_failure();
@@ -477,7 +363,7 @@ public:
     }
 
     void mark_healthy(const std::string& nodeId) {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         auto it = state->nodes.find(nodeId);
         if (it != state->nodes.end()) {
             it->second->status.mark_healthy();
@@ -485,7 +371,7 @@ public:
     }
 
     std::vector<NodeConfig> get_all_nodes() const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         std::vector<NodeConfig> result;
         result.reserve(state->nodes.size());
         for (const auto& entry : state->nodes) {
@@ -495,17 +381,17 @@ public:
     }
 
     size_t node_count() const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         return state->nodes.size();
     }
 
     size_t virtual_node_count() const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         return state->ring.size();
     }
 
     bool empty() const {
-        SnapshotGuard state(m_state);
+        SnapshotGuard state(m_state, m_pin_count);
         return state->nodes.empty();
     }
 
@@ -557,43 +443,21 @@ private:
     }
 
     void publish_and_retire(RingSnapshot* next) noexcept {
-        auto* old = const_cast<RingSnapshot*>(m_state.load(std::memory_order_acquire));
-        m_state.store(next, std::memory_order_release);
-        if (old != nullptr) {
-            old->next_retired = m_retired;
-            m_retired = old;
+        const RingSnapshot* old = m_state.exchange(next, std::memory_order_acq_rel);
+        while (m_pin_count.fetch_add(0, std::memory_order_acq_rel) != 0) {
+            std::this_thread::yield();
         }
-        reclaim_retired();
-    }
-
-    void reclaim_retired() noexcept {
-        if (m_retired == nullptr) {
-            return;
+        if (old != nullptr &&
+            old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            delete old;
         }
-        if (!detail::consistent_hash_expedited_fence()) {
-            return;
-        }
-
-        RingSnapshot* remaining = nullptr;
-        RingSnapshot* cur = m_retired;
-        while (cur != nullptr) {
-            RingSnapshot* next = cur->next_retired;
-            if (detail::is_pointer_hazard_protected(cur)) {
-                cur->next_retired = remaining;
-                remaining = cur;
-            } else {
-                delete cur;
-            }
-            cur = next;
-        }
-        m_retired = remaining;
     }
 
     size_t m_virtualNodes;
     HashFunc m_hash_func;
     std::atomic<const RingSnapshot*> m_state;
+    mutable std::atomic<uint32_t> m_pin_count{0};
     std::atomic_flag m_update_lock = ATOMIC_FLAG_INIT;
-    RingSnapshot* m_retired = nullptr;
 };
 
 } // namespace galay::utils

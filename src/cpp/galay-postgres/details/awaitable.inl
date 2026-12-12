@@ -440,6 +440,20 @@ peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch)
             return;
         }
         size_t remaining = client.m_large_frame_expected - client.m_large_frame_buf.size();
+        size_t avail_to_take = 0;
+        for (size_t i = 0; i < count && avail_to_take < remaining; ++i) {
+            avail_to_take += std::min(iovecs[i].iov_len, remaining - avail_to_take);
+        }
+        if (avail_to_take > 0) {
+            const size_t needed = client.m_large_frame_buf.size() + avail_to_take;
+            if (needed > client.m_large_frame_buf.capacity()) {
+                const size_t doubled = client.m_large_frame_buf.capacity() > (client.m_large_frame_expected / 2)
+                    ? client.m_large_frame_expected
+                    : std::max<size_t>(1ULL << 20, client.m_large_frame_buf.capacity() * 2);
+                client.m_large_frame_buf.reserve(
+                    std::min(client.m_large_frame_expected, std::max(needed, doubled)));
+            }
+        }
         size_t consumed = 0;
         for (size_t i = 0; i < count && remaining > 0; ++i) {
             const size_t take = std::min(iovecs[i].iov_len, remaining);
@@ -510,7 +524,7 @@ peek_message(AsyncPostgresClient<Strategy>& client, std::string& scratch)
     if (total_length > client.ring_buffer().capacity()) {
         client.m_large_frame_expected = total_length;
         client.m_large_frame_buf.clear();
-        client.m_large_frame_buf.reserve(total_length);
+        client.m_large_frame_buf.reserve(std::min<size_t>(total_length, 1ULL << 20));
         drain_ring_into_large_frame();
         if (client.m_large_frame_buf.size() < total_length) {
             return std::optional<protocol::MessageView>{};
@@ -1059,6 +1073,8 @@ PostgresConnectAwaitable<Strategy>::PostgresConnectAwaitable(
     : m_inner(std::move(other.m_inner))
     , m_pending_state(std::move(other.m_pending_state))
     , m_slow_bridge(std::move(other.m_slow_bridge))
+    , m_slow_target_client(std::exchange(other.m_slow_target_client, nullptr))
+    , m_explicit_timeout(std::exchange(other.m_explicit_timeout, std::nullopt))
     , m_bound_raw_timer(std::exchange(other.m_bound_raw_timer, nullptr))
     , m_cfg_timeout(std::move(other.m_cfg_timeout))
     , m_timed_out(std::exchange(other.m_timed_out, false))
@@ -1074,6 +1090,8 @@ PostgresConnectAwaitable<Strategy>::operator=(PostgresConnectAwaitable&& other) 
         m_inner = std::move(other.m_inner);
         m_pending_state = std::move(other.m_pending_state);
         m_slow_bridge = std::move(other.m_slow_bridge);
+        m_slow_target_client = std::exchange(other.m_slow_target_client, nullptr);
+        m_explicit_timeout = std::exchange(other.m_explicit_timeout, std::nullopt);
         m_bound_raw_timer = std::exchange(other.m_bound_raw_timer, nullptr);
         m_cfg_timeout = std::move(other.m_cfg_timeout);
         m_timed_out = std::exchange(other.m_timed_out, false);
@@ -1090,10 +1108,26 @@ PostgresConnectAwaitable<Strategy>::~PostgresConnectAwaitable() noexcept
 template<RingBufferBackendStrategy Strategy>
 void PostgresConnectAwaitable<Strategy>::cancel_slow_bridge() noexcept
 {
+    m_slow_target_client = nullptr;
     if (m_slow_bridge != nullptr) {
-        m_slow_bridge->cancelled.store(true, std::memory_order_release);
-        m_slow_bridge->waker.clear_waker();
-        m_slow_bridge.reset();
+        auto bridge = std::move(m_slow_bridge);
+        bridge->waker.clear_waker();
+        const uint8_t prev =
+            bridge->state.exchange(SlowDnsBridge::kCancelled, std::memory_order_acq_rel);
+        if (prev == SlowDnsBridge::kCompleted && bridge->connected_client != nullptr) {
+            auto orphan = std::move(bridge->connected_client);
+            if (auto* sched = orphan->scheduler(); sched != nullptr) {
+                auto close_task = [](std::unique_ptr<AsyncPostgresClient<Strategy>> c)
+                    -> galay::kernel::Task<void> {
+                    if (c != nullptr) {
+                        auto cl = co_await c->close();
+                        (void)cl; // Best-effort cleanup of cancelled slow-DNS client
+                    }
+                    co_return;
+                };
+                (void)galay::kernel::schedule_task(sched, close_task(std::move(orphan)));
+            }
+        }
     }
 }
 
@@ -1141,7 +1175,11 @@ PostgresConnectAwaitable<Strategy>::await_resume()
         return m_inner->await_resume();
     }
     if (auto bridge = std::move(m_slow_bridge)) {
+        auto* target_client = std::exchange(m_slow_target_client, nullptr);
         bridge->waker.clear_waker();
+        if (bridge->connected_client != nullptr && target_client != nullptr) {
+            *target_client = std::move(*bridge->connected_client);
+        }
         if (bridge->result.has_value()) {
             return std::move(*bridge->result);
         }
@@ -1172,7 +1210,7 @@ bool PostgresConnectAwaitable<Strategy>::owns_io_registration() noexcept
         return galay::kernel::detail::awaitable_still_owns_io_registration(*m_inner);
     }
     if (m_slow_bridge != nullptr) {
-        return !m_slow_bridge->completed.load(std::memory_order_acquire);
+        return m_slow_bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kPending;
     }
     return false;
 }
@@ -1226,7 +1264,8 @@ void PostgresConnectAwaitable<Strategy>::cancel_bound_timeout_timer() noexcept
 template<RingBufferBackendStrategy Strategy>
 galay::kernel::Task<void> PostgresConnectAwaitable<Strategy>::run_slow_dns_connect(
     std::shared_ptr<SlowDnsBridge> bridge,
-    AsyncPostgresClient<Strategy>* client,
+    galay::kernel::IOScheduler* client_scheduler,
+    AsyncPostgresConfig client_async_config,
     PostgresConfig config,
     std::chrono::milliseconds timeout_ms)
 {
@@ -1242,7 +1281,7 @@ galay::kernel::Task<void> PostgresConnectAwaitable<Strategy>::run_slow_dns_conne
             config.host, config.port, galay::kernel::IPType::AUTO);
     }
 
-    if (bridge->cancelled.load(std::memory_order_acquire)) {
+    if (bridge->state.load(std::memory_order_acquire) == SlowDnsBridge::kCancelled) {
         co_return;
     }
 
@@ -1253,13 +1292,21 @@ galay::kernel::Task<void> PostgresConnectAwaitable<Strategy>::run_slow_dns_conne
                 : PostgresErrorType::kConnection;
         bridge->result = std::unexpected(
             PostgresError(err_type, "PostgreSQL DNS resolve failed: " + resolved.error().message()));
-        bridge->completed.store(true, std::memory_order_release);
-        (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        uint8_t expected = SlowDnsBridge::kPending;
+        if (bridge->state.compare_exchange_strong(
+                expected,
+                SlowDnsBridge::kCompleted,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        }
         co_return;
     }
 
+    auto temp_client = std::make_unique<AsyncPostgresClient<Strategy>>(
+        client_scheduler, std::move(client_async_config));
     PostgresConnectAwaitable<Strategy> fast_connect(
-        *client, std::move(config), *resolved, PreResolvedTag{});
+        *temp_client, std::move(config), *resolved, PreResolvedTag{});
     Result conn_res{std::unexpected(PostgresError(PostgresErrorType::kInternal, "uninitialized"))};
     if (timeout_ms >= std::chrono::milliseconds::zero()) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1272,16 +1319,36 @@ galay::kernel::Task<void> PostgresConnectAwaitable<Strategy>::run_slow_dns_conne
         conn_res = co_await std::move(fast_connect);
     }
 
-    if (bridge->cancelled.load(std::memory_order_acquire)) {
-        if (conn_res && conn_res->has_value()) {
-            client->set_closed(true);
+    if (conn_res && conn_res->has_value()) {
+        bridge->connected_client = std::move(temp_client);
+        bridge->result = std::move(conn_res);
+        uint8_t expected = SlowDnsBridge::kPending;
+        if (bridge->state.compare_exchange_strong(
+                expected,
+                SlowDnsBridge::kCompleted,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+        } else if (auto reclaim = std::move(bridge->connected_client); reclaim != nullptr) {
+            auto cl = co_await reclaim->close();
+            (void)cl; // Cancelled slow-DNS connect cleanup
         }
         co_return;
     }
 
+    if (temp_client->has_in_flight_io() || !temp_client->is_closed()) {
+        auto cl = co_await temp_client->close();
+        (void)cl; // Failed slow-DNS connect cleanup
+    }
     bridge->result = std::move(conn_res);
-    bridge->completed.store(true, std::memory_order_release);
-    (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+    uint8_t expected = SlowDnsBridge::kPending;
+    if (bridge->state.compare_exchange_strong(
+            expected,
+            SlowDnsBridge::kCompleted,
+            std::memory_order_acq_rel,
+            std::memory_order_acquire)) {
+        (void)bridge->waker.request_wake(); // Caller may have cancelled concurrently
+    }
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -2306,11 +2373,13 @@ PostgresPipelineAwaitable<Strategy>::SharedState::SharedState(
             invalidates_prepared_cache = true;
         }
     }
-    if (expected_ready == 0) {
+    if (expected_ready == 0 ||
+        (commands.back().kind != protocol::PostgresCommandKind::Query &&
+         commands.back().kind != protocol::PostgresCommandKind::Sync)) {
         phase = Phase::Invalid;
         result = std::unexpected(PostgresError(
             PostgresErrorType::kInvalidParam,
-            "PostgreSQL pipeline must contain Query or Sync boundaries"));
+            "PostgreSQL pipeline must terminate with a Query or Sync boundary"));
         return;
     }
     if (invalidates_prepared_cache) {
@@ -2445,6 +2514,13 @@ PostgresPipelineAwaitable<Strategy>::Machine::parse_from_ring_buffer()
         case protocol::kMsgCloseComplete:
             m_state.client->clear_prepared_fields();
             break;
+        case protocol::kMsgParameterDescription: {
+            if (!m_state.client->parser().parse_parameter_description(
+                    message.payload, message.payload_len)) {
+                return std::unexpected(detail::protocol_error("Malformed ParameterDescription"));
+            }
+            break;
+        }
         case protocol::kMsgBindComplete:
         case protocol::kMsgNoData:
         case protocol::kMsgPortalSuspended:

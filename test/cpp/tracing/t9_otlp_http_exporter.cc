@@ -1,4 +1,6 @@
 #include <galay/cpp/galay-tracing/kernel/otlp_http_exporter.h>
+#include <galay/cpp/galay-tracing/log/logger.h>
+#include <thread>
 
 #include <cassert>
 #include <chrono>
@@ -350,6 +352,122 @@ void builtin_transport_enforces_single_request_deadline() {
 
 } // namespace
 
+namespace {
+
+class CountingProbeSink final : public galay::tracing::LogSink {
+public:
+    void write(const galay::tracing::LogRecord&) override {}
+};
+
+void p1_logger_clear_sinks_and_concurrent_exporter_regressions() {
+    // P1-82: Logger::clear_sinks() must release old SinkSnapshot references immediately
+    {
+        galay::tracing::Logger logger;
+        std::weak_ptr<galay::tracing::LogSink> weak_sink;
+        {
+            auto sink = std::make_shared<CountingProbeSink>();
+            weak_sink = sink;
+            logger.add_sink(std::move(sink));
+        }
+        assert(!weak_sink.expired());
+        logger.clear_sinks();
+        assert(weak_sink.expired());
+    }
+
+    // P1-81 (part 1): Concurrent export_spans() on custom transport exercises atomic m_body_capacity_hint race-freely
+    {
+        galay::tracing::OtlpHttpExporterConfig cfg;
+        galay::tracing::OtlpHttpExporter exporter(
+            cfg,
+            [](galay::tracing::OtlpHttpRequest) {
+                return galay::tracing::OtlpHttpResponse{.status_code = 200};
+            });
+        std::vector<std::thread> workers;
+        for (int t = 0; t < 4; ++t) {
+            workers.emplace_back([&exporter, t]() {
+                for (int i = 0; i < 20; ++i) {
+                    std::vector<galay::tracing::Span> batch;
+                    batch.push_back(make_span("concurrent-" + std::to_string(t) + "-" + std::to_string(i)));
+                    assert(exporter.export_spans(batch) == galay::tracing::ExportResult::kSuccess);
+                }
+            });
+        }
+        for (auto& w : workers) {
+            w.join();
+        }
+        assert(exporter.shutdown(std::chrono::milliseconds(50)));
+        std::vector<galay::tracing::Span> post_shutdown_batch;
+        post_shutdown_batch.push_back(make_span("after-shutdown"));
+        assert(exporter.export_spans(post_shutdown_batch) == galay::tracing::ExportResult::kFailure);
+    }
+
+#if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
+    // P1-81 (part 2): shutdown(timeout) must honor timeout budget instead of blocking behind in-flight send()
+    {
+        const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        assert(listen_fd >= 0);
+        int reuse = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        assert(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0);
+        assert(::listen(listen_fd, 4) == 0);
+        socklen_t len = sizeof(addr);
+        assert(::getsockname(listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0);
+        const uint16_t port = ntohs(addr.sin_port);
+
+        std::atomic<bool> accepted{false};
+        std::atomic<bool> release_server{false};
+        std::thread blackhole([&]() {
+            const int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd >= 0) {
+                accepted.store(true, std::memory_order_release);
+                while (!release_server.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
+                ::close(cfd);
+            }
+            ::close(listen_fd);
+        });
+
+        galay::tracing::OtlpHttpExporterConfig cfg;
+        cfg.endpoint = "http://127.0.0.1:" + std::to_string(port) + "/v1/traces";
+        cfg.timeout = std::chrono::milliseconds(800);
+        galay::tracing::OtlpHttpExporter exporter(std::move(cfg));
+
+        std::thread sender([&]() {
+            std::vector<galay::tracing::Span> batch;
+            batch.push_back(make_span("in-flight-export"));
+            (void)exporter.export_spans(batch);
+        });
+
+        const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (!accepted.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < wait_deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        assert(accepted.load(std::memory_order_acquire));
+
+        const auto shutdown_start = std::chrono::steady_clock::now();
+        const bool clean = exporter.shutdown(std::chrono::milliseconds(40));
+        const auto shutdown_elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - shutdown_start);
+        assert(!clean);
+        assert(shutdown_elapsed < std::chrono::milliseconds(300));
+
+        release_server.store(true, std::memory_order_release);
+        sender.join();
+        blackhole.join();
+        // After timed-out shutdown(40ms) returned false, a retry shutdown(500ms) must actually tear down and succeed!
+        assert(exporter.shutdown(std::chrono::milliseconds(500)));
+    }
+#endif
+}
+
+} // namespace
+
 int main() {
     configurable_endpoint_headers_and_body_are_sent();
     empty_batch_does_not_send_request();
@@ -361,4 +479,5 @@ int main() {
 #if defined(GALAY_TRACING_ENABLE_OTLP_HTTP) && (defined(__unix__) || defined(__APPLE__))
     builtin_transport_enforces_single_request_deadline();
 #endif
+    p1_logger_clear_sinks_and_concurrent_exporter_regressions();
 }

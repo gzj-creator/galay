@@ -83,6 +83,28 @@ void TracingCoroutineContext::destroy_self(CoroutineContextBase* base) noexcept 
     t_contextPool.release(static_cast<TracingCoroutineContext*>(base));
 }
 
+uint32_t next_context_owner_epoch() noexcept {
+    static std::atomic<uint32_t> s_next_thread_tag{1};
+    struct ThreadEpochCursor {
+        uint32_t tag_prefix;
+        uint32_t seq{0};
+
+        ThreadEpochCursor() noexcept
+            : tag_prefix((s_next_thread_tag.fetch_add(1, std::memory_order_relaxed) & 0xFFFu) << 20) {
+        }
+
+        uint32_t next() noexcept {
+            seq = (seq + 1u) & 0xFFFFFu;
+            if ((tag_prefix | seq) == 0u) [[unlikely]] {
+                seq = 1u;
+            }
+            return tag_prefix | seq;
+        }
+    };
+    thread_local ThreadEpochCursor t_cursor;
+    return t_cursor.next();
+}
+
 const detail::CurrentContextState* active_coroutine_state() noexcept {
     auto* task_state = galay::kernel::detail::current_task_state();
     if (task_state == nullptr || task_state->m_context == nullptr) {
@@ -102,6 +124,45 @@ const CurrentContextState* peek_current_context_state() noexcept {
     return t_currentContext.spanContext.has_value() ? &t_currentContext : nullptr;
 }
 
+SavedContextToken::~SavedContextToken() noexcept {
+    if (engaged) {
+        pop_context_state(*this);
+    } else if (saved_node != nullptr) {
+        static_cast<galay::kernel::detail::CoroutineContextBase*>(saved_node)->release();
+        saved_node = nullptr;
+    }
+    owner_task = nullptr;
+    owner_epoch = 0;
+}
+
+SavedContextToken::SavedContextToken(SavedContextToken&& other) noexcept
+    : saved_node(std::exchange(other.saved_node, nullptr)),
+      owner_task(std::exchange(other.owner_task, nullptr)),
+      previous_tracestate(std::move(other.previous_tracestate)),
+      previous_context(std::move(other.previous_context)),
+      owner_epoch(std::exchange(other.owner_epoch, 0u)),
+      from_coroutine(std::exchange(other.from_coroutine, false)),
+      engaged(std::exchange(other.engaged, false)) {
+}
+
+SavedContextToken& SavedContextToken::operator=(SavedContextToken&& other) noexcept {
+    if (this != &other) {
+        if (engaged) {
+            pop_context_state(*this);
+        } else if (saved_node != nullptr) {
+            static_cast<galay::kernel::detail::CoroutineContextBase*>(saved_node)->release();
+        }
+        saved_node = std::exchange(other.saved_node, nullptr);
+        owner_task = std::exchange(other.owner_task, nullptr);
+        previous_tracestate = std::move(other.previous_tracestate);
+        previous_context = std::move(other.previous_context);
+        owner_epoch = std::exchange(other.owner_epoch, 0u);
+        from_coroutine = std::exchange(other.from_coroutine, false);
+        engaged = std::exchange(other.engaged, false);
+    }
+    return *this;
+}
+
 SavedContextToken push_context_state(CurrentContextState next) noexcept {
     if (!next.spanContext.has_value()) {
         next.tracestate.clear();
@@ -117,9 +178,15 @@ SavedContextToken push_context_state(CurrentContextState next) noexcept {
             auto* node = t_contextPool.acquire(std::move(next));
             galay::kernel::detail::adopt_task_context(task_state, node);
         }
+        uint32_t epoch = task_state->m_context_owner_epoch;
+        if (epoch == 0u) {
+            epoch = next_context_owner_epoch();
+            task_state->m_context_owner_epoch = epoch;
+        }
         SavedContextToken token;
         token.saved_node = prev;
         token.owner_task = task_state;
+        token.owner_epoch = epoch;
         token.from_coroutine = true;
         token.engaged = true;
         return token;
@@ -140,11 +207,18 @@ void pop_context_state(SavedContextToken& token) noexcept {
     }
     token.engaged = false;
     if (token.from_coroutine) {
-        auto* prev = static_cast<galay::kernel::detail::CoroutineContextBase*>(token.saved_node);
-        auto* owner = token.owner_task;
-        token.saved_node = nullptr;
-        token.owner_task = nullptr;
-        galay::kernel::detail::adopt_task_context(owner, prev);
+        auto* prev = static_cast<galay::kernel::detail::CoroutineContextBase*>(
+            std::exchange(token.saved_node, nullptr));
+        auto* owner = std::exchange(token.owner_task, nullptr);
+        const uint32_t owner_epoch = std::exchange(token.owner_epoch, 0u);
+        token.from_coroutine = false;
+        auto* current = galay::kernel::detail::current_task_state();
+        if (owner != nullptr && current == owner &&
+            owner_epoch != 0u && current->m_context_owner_epoch == owner_epoch) {
+            galay::kernel::detail::adopt_task_context(current, prev);
+        } else if (prev != nullptr) {
+            prev->release();
+        }
         return;
     }
 
@@ -201,7 +275,7 @@ void set_current_context_state(CurrentContextState state) {
 
 } // namespace detail
 
-std::optional<TraceContext> current_context() noexcept {
+std::optional<TraceContext> current_context() {
     if (galay::kernel::detail::current_task_state() != nullptr) {
         const auto* state = active_coroutine_state();
         if (state == nullptr || !state->spanContext.has_value()) {

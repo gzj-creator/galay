@@ -17,6 +17,7 @@
 #include "../utils/runtime_compat.h"
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/common/sleep.hpp"
 #include "../../galay-kernel/core/runtime.h"
 #include <array>
 #include <atomic>
@@ -517,11 +518,18 @@ private:
                 if (!m_running.load(std::memory_order_acquire)) {
                     break;
                 }
+                const uint32_t sys_err = static_cast<uint32_t>(accept_result.error().code() >> 32);
                 const RpcError accept_err = RpcError::from(accept_result.error());
                 record_last_error(accept_err);
                 RPC_LOG_WARN("[stream-server] [accept] [fail]",
                              "error={}",
                              accept_err.message());
+                if (sys_err == EBADF || sys_err == EINVAL || sys_err == ENOTSOCK) {
+                    break;
+                }
+                if (sys_err == EMFILE || sys_err == ENFILE || sys_err == ENOMEM || sys_err == ENOBUFS) {
+                    co_await galay::kernel::sleep(std::chrono::milliseconds(10));
+                }
                 continue;
             }
             if (!m_running.load(std::memory_order_acquire)) {
@@ -620,7 +628,7 @@ private:
             }
 
             const uint32_t stream_id = init_frame.stream_id();
-            RpcStream stream(socket, ring_buffer, stream_id);
+            RpcStream stream(socket, ring_buffer, stream_id, m_config.stream_limits);
 
             if (init_frame.message_type() != RpcMessageType::STREAM_INIT) {
                 record_last_error(RpcErrorCode::kInvalidRequest);

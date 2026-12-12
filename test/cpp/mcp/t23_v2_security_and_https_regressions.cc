@@ -27,12 +27,50 @@
 #include <galay/cpp/galay-kernel/common/sleep.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-mcp/v2/client/client.h>
+#include <galay/cpp/galay-mcp/v2/common/http_headers.h>
 #include <galay/cpp/galay-mcp/v2/server/http_server.h>
 #include <galay/cpp/galay-mcp/v2/server/stdio_server.h>
 
 #ifndef GALAY_PROJECT_SOURCE_DIR
 #define GALAY_PROJECT_SOURCE_DIR "."
 #endif
+
+namespace galay::mcp::v2 {
+struct McpHttpServerTestAccess {
+    static bool test_subscription_fd_sync() {
+        int fds_a[2]{-1, -1};
+        int fds_b[2]{-1, -1};
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_a) != 0) {
+            return false;
+        }
+        if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds_b) != 0) {
+            ::close(fds_a[0]);
+            ::close(fds_a[1]);
+            return false;
+        }
+
+        McpHttpServer::Subscription sub{std::int64_t{1}, SubscriptionFilter{}};
+        sub.attach_socket_fd(fds_a[0]);
+        sub.detach_socket_fd();
+        ::close(fds_a[0]);
+
+        // After detach_socket_fd(), abort_socket_fd() must be a no-op and return false
+        const bool aborted_after_detach = sub.abort_socket_fd();
+
+        // While attached, abort_socket_fd() must shut down the active socket and return true
+        sub.attach_socket_fd(fds_b[0]);
+        const bool aborted_attached = sub.abort_socket_fd();
+        char c = 0;
+        const ssize_t n = ::recv(fds_b[1], &c, 1, MSG_DONTWAIT);
+        sub.detach_socket_fd();
+
+        ::close(fds_a[1]);
+        ::close(fds_b[0]);
+        ::close(fds_b[1]);
+        return !aborted_after_detach && aborted_attached && n == 0;
+    }
+};
+} // namespace galay::mcp::v2
 
 using namespace galay::mcp;
 using namespace std::chrono_literals;
@@ -355,6 +393,132 @@ void test_auth_bearer_sse_cap_and_https_client()
 #endif
 }
 
+void test_p1_mcp_header_bijection_and_subscription_fd_sync()
+{
+    // P1-49: encode_header_value / decode_header_value bijection for empty string and "?=" / "=?base64?" literals
+    const std::string samples[] = {
+        "",
+        "foo?=",
+        "=?base64?not-valid",
+        "=?base64?YWJj?=",
+        "normal-ascii_123",
+        "leading-and-trailing ",
+    };
+    for (const auto& s : samples) {
+        const std::string encoded = v2::encode_header_value(s);
+        auto decoded = v2::decode_header_value(encoded);
+        check(decoded.has_value() && *decoded == s,
+              "P1-49: encode_header_value/decode_header_value round-trip failed");
+    }
+
+    // P1-45: synchronized Subscription socket_fd attach/detach/abort prevents post-close FD reuse shutdown
+    check(v2::McpHttpServerTestAccess::test_subscription_fd_sync(),
+          "P1-45: Subscription socket_fd attach/detach/abort synchronization failed");
+}
+
+void test_p2_stdio_notifications_and_non_chunked_sse()
+{
+    // P2-30: McpStdioClient skips interleaved server JSON-RPC notifications before matching response
+    {
+        v2::DiscoverResult expected_disc;
+        expected_disc.serverInfo = v2::Implementation{.name = "stdio-p2", .version = "2.0"};
+        auto disc_json = expected_disc.encode();
+        check(disc_json.has_value(), "P2-30: encode discover failed");
+        auto resp_wire = v2::make_result_response(std::int64_t{1}, *disc_json);
+        check(resp_wire.has_value(), "P2-30: make_result_response failed");
+
+        std::stringstream in_stream;
+        in_stream << R"({"jsonrpc":"2.0","method":"notifications/tools/list_changed","params":{}})" << "\n"
+                  << *resp_wire << "\n";
+        std::ostringstream out_stream;
+
+        v2::McpStdioClient stdio_client(in_stream, out_stream);
+        auto disc = stdio_client.discover();
+        check(disc.has_value() && disc->serverInfo && disc->serverInfo->name == "stdio-p2",
+              "P2-30: McpStdioClient failed when interleaved notification preceded response");
+    }
+
+    // P2-31: McpHttpClient::listen supports non-chunked Content-Length / close-delimited text/event-stream
+    {
+        const uint16_t port = pick_port();
+        check(port != 0, "P2-31: pick_port failed");
+        int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+        check(listen_fd >= 0, "P2-31: socket failed");
+        int opt = 1;
+        (void)::setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        check(::bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0 &&
+                  ::listen(listen_fd, 4) == 0,
+              "P2-31: bind/listen failed");
+
+        std::thread raw_sse_srv([listen_fd] {
+            int cfd = ::accept(listen_fd, nullptr, nullptr);
+            if (cfd >= 0) {
+                std::string req_buf;
+                char tmp[1024];
+                while (req_buf.find("\r\n\r\n") == std::string::npos) {
+                    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    req_buf.append(tmp, static_cast<size_t>(n));
+                }
+                const auto hdr_end = req_buf.find("\r\n\r\n");
+                std::string body = (hdr_end != std::string::npos) ? req_buf.substr(hdr_end + 4) : std::string{};
+                while (body.find('}') == std::string::npos) {
+                    const ssize_t n = ::recv(cfd, tmp, sizeof(tmp), 0);
+                    if (n <= 0) break;
+                    body.append(tmp, static_cast<size_t>(n));
+                }
+                auto parsed = v2::parse_request(body);
+                const v2::RequestId rid = parsed ? parsed->request.id : v2::RequestId{std::int64_t{1}};
+                v2::SubscriptionFilter ack_filter;
+                ack_filter.toolsListChanged = true;
+                auto ack_notif = v2::make_subscription_acknowledged_notification(rid, ack_filter);
+                auto upd_notif = v2::make_subscription_notification(
+                    v2::NotificationMethods::TOOLS_LIST_CHANGED, rid);
+                auto done_resp = v2::make_subscription_complete_response(rid);
+                const std::string sse_body =
+                    "data: " + *ack_notif + "\n\n" +
+                    "data: " + *upd_notif + "\n\n" +
+                    "data: " + *done_resp + "\n\n";
+                const std::string raw_http =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream; charset=utf-8\r\n"
+                    "Content-Length: " + std::to_string(sse_body.size()) + "\r\n"
+                    "Connection: close\r\n\r\n" + sse_body;
+                (void)::send(cfd, raw_http.data(), raw_http.size(), 0);
+                ::close(cfd);
+            }
+            ::close(listen_fd);
+        });
+
+        galay::kernel::Runtime rt =
+            galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        check(rt.start().has_value(), "P2-31: rt start failed");
+
+        v2::McpHttpClient cli(rt, "http://127.0.0.1:" + std::to_string(port) + "/mcp");
+        std::atomic<int> events{0};
+        std::expected<v2::SubscriptionFilter, McpError> listen_res;
+        auto j = rt.spawn_io([&]() -> galay::kernel::Task<void> {
+            v2::SubscriptionFilter f;
+            f.toolsListChanged = true;
+            co_await cli.listen(f, [&](std::string) {
+                events.fetch_add(1, std::memory_order_acq_rel);
+                return true;
+            }, listen_res);
+        }());
+        if (j) (void)j->join();
+        rt.stop();
+        raw_sse_srv.join();
+
+        check(listen_res.has_value() && listen_res->toolsListChanged &&
+                  events.load(std::memory_order_acquire) == 1,
+              "P2-31: non-chunked Content-Length SSE subscription failed");
+    }
+}
+
 } // namespace
 
 int main()
@@ -362,6 +526,8 @@ int main()
     test_encode_errors_null_id_and_echoed_id();
     test_max_subscriptions_slow_overflow_and_wedged_shutdown();
     test_auth_bearer_sse_cap_and_https_client();
+    test_p1_mcp_header_bijection_and_subscription_fd_sync();
+    test_p2_stdio_notifications_and_non_chunked_sse();
     std::cout << "T23-V2SecurityAndHttpsRegressions PASS\n";
     return 0;
 }

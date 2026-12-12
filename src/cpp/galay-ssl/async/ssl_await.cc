@@ -39,6 +39,26 @@ struct CipherReadPool {
 
 thread_local CipherReadPool t_cipher_read_pool;
 
+bool flush_pending_post_handshake_control(SslEngine& engine)
+{
+    SSL* raw = engine.native();
+    if (raw == nullptr || engine.is_write_corrupted() ||
+        SSL_get_key_update_type(raw) == SSL_KEY_UPDATE_NONE) {
+        return true;
+    }
+    size_t written = 0;
+    ERR_clear_error();
+    if (SSL_write_ex(raw, "", 0, &written) == 1) {
+        return true;
+    }
+    const int err = SSL_get_error(raw, 0);
+    if (err == SSL_ERROR_WANT_READ || err == SSL_ERROR_WANT_WRITE) {
+        ERR_clear_error();
+        return true;
+    }
+    return false;
+}
+
 } // namespace
 
 SslOperationDriver::SslOperationDriver(SslSocket* socket)
@@ -226,6 +246,7 @@ void SslOperationDriver::set_recv_failure(SslError error)
 {
     m_recv.result = std::unexpected(std::move(error));
     m_recv.result_set = true;
+    m_recv.flush_success = false;
     reset_contexts();
 }
 
@@ -334,10 +355,19 @@ bool SslOperationDriver::prepare_read_buffer()
     return true;
 }
 
+void SslOperationDriver::mark_send_timed_out() noexcept
+{
+    if (m_socket != nullptr) {
+        m_socket->m_engine.mark_write_corrupted();
+    }
+    m_send_context.m_buffer = nullptr;
+    m_send_context.m_length = 0;
+}
+
 bool SslOperationDriver::prepare_write_from_pending(size_t pending, SslErrorCode error_code)
 {
     (void)error_code;
-    if (pending == 0 || m_socket == nullptr) {
+    if (pending == 0 || m_socket == nullptr || m_socket->m_engine.is_write_corrupted()) {
         return false;
     }
 
@@ -353,6 +383,31 @@ bool SslOperationDriver::prepare_write_from_pending(size_t pending, SslErrorCode
 
 SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
 {
+    if (auto deferred = m_socket->m_engine.take_deferred_read_error(); deferred.has_value()) {
+        set_recv_failure(std::move(*deferred));
+        return RecvPollAction::kCompleted;
+    }
+
+    auto complete_or_flush_control = [this](size_t plain_bytes) -> RecvPollAction {
+        if (!flush_pending_post_handshake_control(m_socket->m_engine)) {
+            if (plain_bytes == 0) {
+                set_recv_failure(SslError::from_open_ssl(SslErrorCode::kReadFailed));
+                return RecvPollAction::kCompleted;
+            }
+            m_socket->m_engine.set_deferred_read_error(
+                SslError::from_open_ssl(SslErrorCode::kReadFailed));
+        }
+        if (!m_socket->m_engine.is_write_corrupted() &&
+            m_socket->m_engine.pending_encrypted_output() > 0) {
+            m_recv.result = plain_bytes;
+            m_recv.flush_success = true;
+            return RecvPollAction::kNeedSend;
+        }
+        m_recv.result = plain_bytes;
+        m_recv.result_set = true;
+        return RecvPollAction::kCompleted;
+    };
+
     size_t total_read = 0;
     while (total_read < m_recv.plain_length) {
         size_t bytes_read = 0;
@@ -373,22 +428,19 @@ SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
 
         if (ssl_ret == SslIOResult::WantWrite) {
             if (total_read > 0) {
-                m_recv.result = total_read;
-                m_recv.result_set = true;
-                return RecvPollAction::kCompleted;
+                return complete_or_flush_control(total_read);
             }
             return RecvPollAction::kNeedSend;
         }
 
         if (ssl_ret == SslIOResult::ZeroReturn) {
-            m_recv.result = total_read;
-            m_recv.result_set = true;
-            return RecvPollAction::kCompleted;
+            return complete_or_flush_control(total_read);
         }
 
         if (total_read > 0) {
-            // Drain any already-decrypted plaintext first; next recv() will report the TLS error.
-            ERR_clear_error();
+            // Preserve the OpenSSL error for the subsequent recv() after delivering already-decrypted plaintext.
+            m_socket->m_engine.set_deferred_read_error(
+                SslError::from_open_ssl(SslErrorCode::kReadFailed));
             m_recv.result = total_read;
             m_recv.result_set = true;
         } else {
@@ -398,8 +450,11 @@ SslOperationDriver::RecvPollAction SslOperationDriver::drain_recv_plaintext()
     }
 
     if (total_read > 0) {
-        m_recv.result = total_read;
-        m_recv.result_set = true;
+        return complete_or_flush_control(total_read);
+    }
+
+    if (!flush_pending_post_handshake_control(m_socket->m_engine)) {
+        set_recv_failure(SslError::from_open_ssl(SslErrorCode::kReadFailed));
         return RecvPollAction::kCompleted;
     }
 
@@ -416,11 +471,22 @@ bool SslOperationDriver::prepare_recv_send_chunk(size_t pending)
         pending = m_socket->m_engine.pending_encrypted_output();
     }
     if (pending == 0) {
+        if (m_recv.flush_success) {
+            m_recv.flush_success = false;
+            m_recv.result_set = true;
+            return false;
+        }
         set_recv_failure(SslError(SslErrorCode::kReadFailed));
         return false;
     }
 
     if (!prepare_write_from_pending(pending, SslErrorCode::kReadFailed)) {
+        if (m_recv.flush_success) {
+            m_socket->m_engine.mark_write_corrupted();
+            m_recv.flush_success = false;
+            m_recv.result_set = true;
+            return false;
+        }
         set_recv_failure(SslError(SslErrorCode::kReadFailed));
         return false;
     }
@@ -638,6 +704,14 @@ SslOperationDriver::WaitAction SslOperationDriver::poll_send()
     if (fill_send_chunk()) {
         return {&m_send_context, WaitKind::kWrite};
     }
+    if (m_send.read_pending) {
+        if (!prepare_read_buffer()) {
+            set_send_failure(SslError(SslErrorCode::kWriteFailed));
+            return {};
+        }
+        m_send.read_pending = false;
+        return {&m_recv_context, WaitKind::kRead};
+    }
     return {};
 }
 
@@ -850,6 +924,12 @@ void SslOperationDriver::on_recv_read(std::expected<size_t, IOError> result)
 void SslOperationDriver::on_recv_write(std::expected<size_t, IOError> result)
 {
     if (!result || result.value() == 0) {
+        m_socket->m_engine.mark_write_corrupted();
+        if (m_recv.flush_success) {
+            m_recv.flush_success = false;
+            m_recv.result_set = true;
+            return;
+        }
         set_recv_failure(SslError(SslErrorCode::kReadFailed));
         return;
     }
@@ -862,6 +942,11 @@ void SslOperationDriver::on_recv_write(std::expected<size_t, IOError> result)
     const size_t pending = m_socket->m_engine.pending_encrypted_output();
     if (pending > 0) {
         prepare_recv_send_chunk(pending);
+        return;
+    }
+    if (m_recv.flush_success) {
+        m_recv.flush_success = false;
+        m_recv.result_set = true;
     }
 }
 
@@ -935,10 +1020,10 @@ void SslOperationDriver::on_shutdown_write(std::expected<size_t, IOError> result
         return;
     }
 
-    if (m_shutdown.wait_read_after_write) {
-        m_shutdown.wait_read_after_write = false;
-        m_shutdown.read_pending = true;
-    }
+    // Do not set read_pending here: after flushing our outbound close_notify, poll_shutdown()
+    // must invoke SSL_shutdown() a second time so any already-buffered peer close_notify in
+    // m_rbio completes immediately without blocking on a redundant socket read.
+    m_shutdown.wait_read_after_write = false;
 }
 
 } // namespace galay::ssl

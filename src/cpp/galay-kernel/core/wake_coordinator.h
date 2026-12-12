@@ -47,7 +47,7 @@ public:
      */
     template <typename NotifyFn>
     bool request_wake(bool queue_was_empty, NotifyFn&& notify_fn) {
-        if (!(queue_was_empty || m_sleeping.load(std::memory_order_acquire))) {
+        if (!(queue_was_empty || m_sleeping.load(std::memory_order_seq_cst))) {
             return false;
         }
         if (m_wakeup_pending.exchange(true, std::memory_order_acq_rel)) {
@@ -74,7 +74,7 @@ public:
      * @return 无返回值
      */
     void mark_sleeping() noexcept {
-        m_sleeping.store(true, std::memory_order_release);
+        m_sleeping.store(true, std::memory_order_seq_cst);
     }
 
     /**

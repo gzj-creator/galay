@@ -367,12 +367,10 @@ void McpHttpServer::publish(CommandKind notification, const std::string& uri)
             continue;
         }
         if (!subscription->events.try_send(std::move(*message))) {
-            const int fd = subscription->socket_fd.load(std::memory_order_acquire);
-            if (fd >= 0) {
-                // Slow SSE subscriber buffer overflow: abort socket so client sees disconnect rather than silent event loss.
+            // Slow SSE subscriber buffer overflow: abort socket synchronized with conn.close() so FD reuse cannot hit unrelated sockets.
+            if (subscription->abort_socket_fd()) {
                 subscription->overflowed.store(true, std::memory_order_release);
                 subscription->events.close();
-                (void)::shutdown(fd, SHUT_RDWR);
             }
         }
     }
@@ -611,6 +609,49 @@ void McpHttpServer::reap_subscriptions()
     }
 }
 
+void McpHttpServer::Subscription::attach_socket_fd(int fd) noexcept
+{
+    while (socket_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    socket_fd = fd;
+    socket_lock.clear(std::memory_order_release);
+}
+
+void McpHttpServer::Subscription::detach_socket_fd() noexcept
+{
+    while (socket_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    socket_fd = -1;
+    socket_lock.clear(std::memory_order_release);
+}
+
+bool McpHttpServer::Subscription::abort_socket_fd() noexcept
+{
+    while (socket_lock.test_and_set(std::memory_order_acquire)) {
+#if defined(__x86_64__) || defined(__i386__)
+        __builtin_ia32_pause();
+#elif defined(__aarch64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#endif
+    }
+    const int fd = socket_fd;
+    if (fd >= 0) {
+        (void)::shutdown(fd, SHUT_RDWR);
+    }
+    socket_lock.clear(std::memory_order_release);
+    return fd >= 0;
+}
+
 void McpHttpServer::close_subscriptions()
 {
     for (auto* subscription = m_subscriptions.get(); subscription; subscription = subscription->next.get()) {
@@ -622,11 +663,8 @@ void McpHttpServer::shutdown_subscription_sockets() noexcept
 {
     for (auto* subscription = m_subscriptions.get(); subscription; subscription = subscription->next.get()) {
         subscription->events.close();
-        const int fd = subscription->socket_fd.load(std::memory_order_acquire);
-        if (fd >= 0) {
-            // Wake any wedged SSE socket write/read during server shutdown.
-            (void)::shutdown(fd, SHUT_RDWR);
-        }
+        // Wake any wedged SSE socket write/read during server shutdown while synchronized against conn.close().
+        (void)subscription->abort_socket_fd();
     }
 }
 
@@ -685,7 +723,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
             "send_response");
         co_return;
     }
-    state->socket_fd.store(conn.get_socket().handle().fd, std::memory_order_release);
+    state->attach_socket_fd(conn.get_socket().handle().fd);
     auto* subscription = state.get();
     auto submitted = submit_registration(std::move(state));
     if (!submitted) {
@@ -700,7 +738,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
     }
     const auto registered = co_await subscription->registered.wait();
     if (!registered || !*registered) {
-        subscription->socket_fd.store(-1, std::memory_order_release);
+        subscription->detach_socket_fd();
         subscription->finished.store(true, std::memory_order_release);
         wake_owner();
         detail::log_task_status(
@@ -772,7 +810,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
         }
     } while (false);
 
-    subscription->socket_fd.store(-1, std::memory_order_release);
+    subscription->detach_socket_fd();
     auto closeResult = co_await conn.close();
     if (!closeResult) {
         MCP_LOG_DEBUG("[v2_http_server]", "SSE connection close failed error={}",

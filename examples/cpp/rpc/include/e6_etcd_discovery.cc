@@ -16,16 +16,20 @@ int main()
 
     RpcEndpointCache cache;
     FakeEtcdServiceRegistry registry("/galay/rpc/examples");
-    auto watched = registry.watch("ExampleEcho", cache);
+    auto watched = registry.watch("ExampleEcho", [&](const RpcEndpointEvent& event) {
+        cache.apply(event);
+    });
     if (!watched.has_value()) {
         std::cerr << watched.error().message() << "\n";
         return 1;
     }
     auto registered = registry.register_endpoint(endpoint);
     if (!registered.has_value()) {
+        registry.unwatch("ExampleEcho", *watched);
         std::cerr << registered.error().message() << "\n";
         return 1;
     }
+    registry.unwatch("ExampleEcho", *watched);
 
     auto endpoints = cache.selectable("ExampleEcho");
     if (endpoints.empty()) {

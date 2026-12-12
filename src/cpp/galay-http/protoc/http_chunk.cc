@@ -91,6 +91,147 @@ bool would_exceed_body_limit(size_t body_size, size_t append_size, size_t max_bo
     return append_size > max_body_size - body_size;
 }
 
+enum class ChunkLineScanResult
+{
+    kFound,
+    kIncomplete,
+    kInvalidFormat,
+    kLineTooLong,
+};
+
+void skip_empty_iovecs(const std::vector<iovec>& iovecs, size_t& iov_idx, size_t& byte_idx) noexcept
+{
+    while (iov_idx < iovecs.size() && byte_idx >= iovecs[iov_idx].iov_len) {
+        ++iov_idx;
+        byte_idx = 0;
+    }
+}
+
+void advance_iovec_cursor(const std::vector<iovec>& iovecs,
+                          size_t& iov_idx,
+                          size_t& byte_idx,
+                          size_t bytes) noexcept
+{
+    size_t remaining = bytes;
+    while (remaining > 0 && iov_idx < iovecs.size()) {
+        skip_empty_iovecs(iovecs, iov_idx, byte_idx);
+        if (iov_idx >= iovecs.size()) {
+            break;
+        }
+        const size_t available = iovecs[iov_idx].iov_len - byte_idx;
+        if (available <= remaining) {
+            remaining -= available;
+            ++iov_idx;
+            byte_idx = 0;
+        } else {
+            byte_idx += remaining;
+            remaining = 0;
+        }
+    }
+    skip_empty_iovecs(iovecs, iov_idx, byte_idx);
+}
+
+ChunkLineScanResult scan_chunk_line_crlf(const std::vector<iovec>& iovecs,
+                                         size_t start_iov,
+                                         size_t start_byte,
+                                         std::string& buffer,
+                                         size_t& consumed)
+{
+    buffer.clear();
+    consumed = 0;
+    size_t iov_idx = start_iov;
+    size_t byte_idx = start_byte;
+    skip_empty_iovecs(iovecs, iov_idx, byte_idx);
+
+    while (iov_idx < iovecs.size()) {
+        const char* data = static_cast<const char*>(iovecs[iov_idx].iov_base);
+        const size_t len = iovecs[iov_idx].iov_len;
+        size_t i = byte_idx;
+
+#if defined(GALAY_HTTP_SIMD_NEON)
+        if (len - i >= 16) {
+            const uint8x16_t cr_vec = vdupq_n_u8('\r');
+            const uint8x16_t lf_vec = vdupq_n_u8('\n');
+
+            for (; i + 16 <= len; i += 16) {
+                if (buffer.size() + 16 > kMaxChunkLineSize) {
+                    break;
+                }
+                const uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t*>(data + i));
+                const uint8x16_t cmp = vorrq_u8(vceqq_u8(chunk, cr_vec), vceqq_u8(chunk, lf_vec));
+                const uint64x2_t result = vreinterpretq_u64_u8(cmp);
+                if (vgetq_lane_u64(result, 0) != 0 || vgetq_lane_u64(result, 1) != 0) {
+                    break;
+                }
+
+                buffer.append(data + i, 16);
+                consumed += 16;
+            }
+        }
+#elif defined(GALAY_HTTP_SIMD_X86)
+        if (len - i >= 16) {
+            const __m128i cr_vec = _mm_set1_epi8('\r');
+            const __m128i lf_vec = _mm_set1_epi8('\n');
+
+            for (; i + 16 <= len; i += 16) {
+                if (buffer.size() + 16 > kMaxChunkLineSize) {
+                    break;
+                }
+                const __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
+                const __m128i cmp = _mm_or_si128(_mm_cmpeq_epi8(chunk, cr_vec),
+                                                 _mm_cmpeq_epi8(chunk, lf_vec));
+                if (_mm_movemask_epi8(cmp) != 0) {
+                    break;
+                }
+
+                buffer.append(data + i, 16);
+                consumed += 16;
+            }
+        }
+#endif
+
+        for (; i < len; ++i) {
+            const char c = data[i];
+            ++consumed;
+
+            if (c == '\r') {
+                if (i + 1 < len) {
+                    if (data[i + 1] == '\n') {
+                        ++consumed;
+                        return ChunkLineScanResult::kFound;
+                    }
+                    return ChunkLineScanResult::kInvalidFormat;
+                }
+                size_t next_iov = iov_idx + 1;
+                size_t next_byte = 0;
+                skip_empty_iovecs(iovecs, next_iov, next_byte);
+                if (next_iov < iovecs.size()) {
+                    const char* next_data = static_cast<const char*>(iovecs[next_iov].iov_base);
+                    if (next_data[next_byte] == '\n') {
+                        ++consumed;
+                        return ChunkLineScanResult::kFound;
+                    }
+                    return ChunkLineScanResult::kInvalidFormat;
+                }
+                return ChunkLineScanResult::kIncomplete;
+            }
+            if (c == '\n') {
+                return ChunkLineScanResult::kInvalidFormat;
+            }
+            if (buffer.size() >= kMaxChunkLineSize) {
+                return ChunkLineScanResult::kLineTooLong;
+            }
+            buffer.push_back(c);
+        }
+
+        ++iov_idx;
+        byte_idx = 0;
+        skip_empty_iovecs(iovecs, iov_idx, byte_idx);
+    }
+
+    return ChunkLineScanResult::kIncomplete;
+}
+
 } // namespace
 
 std::expected<std::pair<bool, size_t>, HttpError>
@@ -100,44 +241,37 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
     size_t iov_idx = 0;
     size_t byte_idx = 0;
     bool has_parsed_chunk = false;
+    skip_empty_iovecs(iovecs, iov_idx, byte_idx);
 
     // 循环解析所有可用的完整chunk
     while (iov_idx < iovecs.size()) {
         // 解析chunk size行：HEX\r\n
         std::string size_buffer;
-        size_t consumed = 0;
+        size_t size_line_consumed = 0;
 
-        if (!find_crlf(iovecs, iov_idx, byte_idx, size_buffer, consumed)) {
-            // 没有找到完整的size行，数据不完整
+        const ChunkLineScanResult scan_res =
+            scan_chunk_line_crlf(iovecs, iov_idx, byte_idx, size_buffer, size_line_consumed);
+        if (scan_res == ChunkLineScanResult::kIncomplete) {
             if (has_parsed_chunk) {
-                // 已经解析了至少一个chunk，返回已消费的字节数
                 return std::pair<bool, size_t>{false, total_consumed};
             }
             return std::unexpected(HttpError(kIncomplete));
         }
-
-        // 更新位置
-        total_consumed += consumed;
-        size_t remaining = consumed;
-        while (remaining > 0 && iov_idx < iovecs.size()) {
-            size_t available = iovecs[iov_idx].iov_len - byte_idx;
-            if (available <= remaining) {
-                remaining -= available;
-                iov_idx++;
-                byte_idx = 0;
-            } else {
-                byte_idx += remaining;
-                remaining = 0;
-            }
+        if (scan_res == ChunkLineScanResult::kLineTooLong) {
+            return std::unexpected(HttpError(kInvalidChunkLength));
+        }
+        if (scan_res != ChunkLineScanResult::kFound) {
+            return std::unexpected(HttpError(kInvalidChunkFormat));
         }
 
+        advance_iovec_cursor(iovecs, iov_idx, byte_idx, size_line_consumed);
+
         // 解析chunk size（十六进制）
-        size_t chunk_size = 0;
         auto parsed_chunk_size = parse_chunk_size_line(size_buffer);
         if (!parsed_chunk_size) {
             return std::unexpected(parsed_chunk_size.error());
         }
-        chunk_size = *parsed_chunk_size;
+        const size_t chunk_size = *parsed_chunk_size;
 
         // 检查是否是最后一个chunk
         if (chunk_size == 0) {
@@ -147,28 +281,26 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
             while (true) {
                 std::string trailing_buffer;
                 size_t trailing_consumed = 0;
-                if (!find_crlf(iovecs, iov_idx, byte_idx, trailing_buffer, trailing_consumed)) {
+                const ChunkLineScanResult tr_scan =
+                    scan_chunk_line_crlf(iovecs, iov_idx, byte_idx, trailing_buffer, trailing_consumed);
+                if (tr_scan == ChunkLineScanResult::kIncomplete) {
                     if (has_parsed_chunk) {
-                        return std::pair<bool, size_t>{false, total_consumed - consumed};
+                        return std::pair<bool, size_t>{false, total_consumed};
                     }
                     return std::unexpected(HttpError(kIncomplete));
                 }
-                trailers_consumed_total += trailing_consumed;
-                size_t adv = trailing_consumed;
-                while (adv > 0 && iov_idx < iovecs.size()) {
-                    const size_t avail = iovecs[iov_idx].iov_len - byte_idx;
-                    if (avail <= adv) {
-                        adv -= avail;
-                        iov_idx++;
-                        byte_idx = 0;
-                    } else {
-                        byte_idx += adv;
-                        adv = 0;
-                    }
+                if (tr_scan == ChunkLineScanResult::kLineTooLong) {
+                    return std::unexpected(HttpError(kInvalidChunkLength));
+                }
+                if (tr_scan != ChunkLineScanResult::kFound) {
+                    return std::unexpected(HttpError(kInvalidChunkFormat));
                 }
 
+                trailers_consumed_total += trailing_consumed;
+                advance_iovec_cursor(iovecs, iov_idx, byte_idx, trailing_consumed);
+
                 if (trailing_buffer.empty()) {
-                    total_consumed += trailers_consumed_total;
+                    total_consumed += size_line_consumed + trailers_consumed_total;
                     return std::pair<bool, size_t>{true, total_consumed};
                 }
                 if (++trailer_lines > kMaxChunkTrailerLines ||
@@ -193,7 +325,6 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
             return std::unexpected(HttpError(kInvalidChunkLength));
         }
         if (available < chunk_size + 2) {
-            // 数据不完整
             if (has_parsed_chunk) {
                 return std::pair<bool, size_t>{false, total_consumed};
             }
@@ -201,58 +332,33 @@ Chunk::from_io_vec(const std::vector<iovec>& iovecs, std::string& chunk_data)
         }
 
         // 读取chunk data
-        size_t read_bytes = read_data(iovecs, iov_idx, byte_idx, chunk_size, chunk_data);
+        const size_t read_bytes = read_data(iovecs, iov_idx, byte_idx, chunk_size, chunk_data);
         if (read_bytes != chunk_size) {
             return std::unexpected(HttpError(kInvalidChunkFormat));
         }
 
-        total_consumed += chunk_size;
+        advance_iovec_cursor(iovecs, iov_idx, byte_idx, chunk_size);
 
-        // 更新位置
-        remaining = chunk_size;
-        while (remaining > 0 && iov_idx < iovecs.size()) {
-            size_t available_in_iov = iovecs[iov_idx].iov_len - byte_idx;
-            if (available_in_iov <= remaining) {
-                remaining -= available_in_iov;
-                iov_idx++;
-                byte_idx = 0;
-            } else {
-                byte_idx += remaining;
-                remaining = 0;
-            }
-        }
-
-        // 验证并消费trailing \r\n
+        // 验证并消费trailing \r\n（安全跳过空 iovec 段）
         if (iov_idx >= iovecs.size()) {
             return std::unexpected(HttpError(kInvalidChunkFormat));
         }
-
-        const char* data = static_cast<const char*>(iovecs[iov_idx].iov_base);
-        size_t len = iovecs[iov_idx].iov_len;
-
-        if (byte_idx + 2 <= len) {
-            if (data[byte_idx] != '\r' || data[byte_idx + 1] != '\n') {
-                return std::unexpected(HttpError(kInvalidChunkFormat));
-            }
-            byte_idx += 2;
-        } else if (byte_idx + 1 == len && data[byte_idx] == '\r') {
-            if (iov_idx + 1 >= iovecs.size()) {
-                return std::unexpected(HttpError(kInvalidChunkFormat));
-            }
-            const char* next_data = static_cast<const char*>(iovecs[iov_idx + 1].iov_base);
-            if (next_data[0] != '\n') {
-                return std::unexpected(HttpError(kInvalidChunkFormat));
-            }
-            iov_idx++;
-            byte_idx = 1;
-        } else {
+        const char first_crlf = static_cast<const char*>(iovecs[iov_idx].iov_base)[byte_idx];
+        if (first_crlf != '\r') {
             return std::unexpected(HttpError(kInvalidChunkFormat));
         }
+        advance_iovec_cursor(iovecs, iov_idx, byte_idx, 1);
+        if (iov_idx >= iovecs.size()) {
+            return std::unexpected(HttpError(kInvalidChunkFormat));
+        }
+        const char second_crlf = static_cast<const char*>(iovecs[iov_idx].iov_base)[byte_idx];
+        if (second_crlf != '\n') {
+            return std::unexpected(HttpError(kInvalidChunkFormat));
+        }
+        advance_iovec_cursor(iovecs, iov_idx, byte_idx, 1);
 
-        total_consumed += 2;
+        total_consumed += size_line_consumed + chunk_size + 2;
         has_parsed_chunk = true;
-
-        // 继续循环，尝试解析更多chunk
     }
 
     // 如果解析了至少一个chunk，返回false表示还有更多chunk
@@ -304,7 +410,8 @@ ChunkParser::parse(const std::vector<iovec>& iovecs,
                     if (m_current_chunk_size == 0) {
                         m_phase = Phase::kLastTrailerLine;
                     } else {
-                        if (would_exceed_body_limit(chunk_data.size(), m_current_chunk_size, max_body_size)) {
+                        const size_t current_body_bytes = std::max(m_total_body_bytes, chunk_data.size());
+                        if (would_exceed_body_limit(current_body_bytes, m_current_chunk_size, max_body_size)) {
                             return std::unexpected(HttpError(
                                 kRequestEntityTooLarge,
                                 "chunked body exceeds max body size"));
@@ -337,6 +444,7 @@ ChunkParser::parse(const std::vector<iovec>& iovecs,
                     pos += to_read;
                     consumed += to_read;
                     m_current_chunk_read += to_read;
+                    m_total_body_bytes += to_read;
                 }
                 if (m_current_chunk_read == m_current_chunk_size) {
                     m_phase = Phase::kDataCrlf;
@@ -416,6 +524,7 @@ ChunkParser ChunkParser::clone() const
     copy.m_line_buffer = m_line_buffer;
     copy.m_current_chunk_size = m_current_chunk_size;
     copy.m_current_chunk_read = m_current_chunk_read;
+    copy.m_total_body_bytes = m_total_body_bytes;
     copy.m_phase = m_phase;
     copy.m_pending_cr = m_pending_cr;
     copy.m_last_consumed = m_last_consumed;
@@ -430,6 +539,7 @@ void ChunkParser::reset()
     m_line_buffer.clear();
     m_current_chunk_size = 0;
     m_current_chunk_read = 0;
+    m_total_body_bytes = 0;
     m_pending_cr = false;
     m_last_consumed = 0;
     m_trailer_count = 0;
@@ -445,6 +555,9 @@ std::string Chunk::to_chunk(const char* data, size_t length, bool is_last)
 {
     if (is_last) {
         return "0\r\n\r\n";
+    }
+    if (length == 0) {
+        return {};
     }
 
     // hex 前缀写入栈缓冲，避免每 chunk 构造 ostringstream（stringbuf 分配 + locale + vtable），
@@ -475,98 +588,8 @@ bool Chunk::find_crlf(const std::vector<iovec>& iovecs,
                      std::string& buffer,
                      size_t& consumed)
 {
-    buffer.clear();
-    consumed = 0;
-    size_t iov_idx = start_iov;
-    size_t byte_idx = start_byte;
-
-    while (iov_idx < iovecs.size()) {
-        const char* data = static_cast<const char*>(iovecs[iov_idx].iov_base);
-        size_t len = iovecs[iov_idx].iov_len;
-        size_t i = byte_idx;
-
-#if defined(GALAY_HTTP_SIMD_NEON)
-        // ARM NEON 优化：一次扫描 16 字节查找 \r
-        if (len - i >= 16) {
-            uint8x16_t cr_vec = vdupq_n_u8('\r');
-
-            for (; i + 16 <= len; i += 16) {
-                uint8x16_t chunk = vld1q_u8(reinterpret_cast<const uint8_t*>(data + i));
-                uint8x16_t cmp = vceqq_u8(chunk, cr_vec);
-
-                // 检查是否有匹配
-                uint64x2_t result = vreinterpretq_u64_u8(cmp);
-                uint64_t low = vgetq_lane_u64(result, 0);
-                uint64_t high = vgetq_lane_u64(result, 1);
-
-                if (low != 0 || high != 0) {
-                    // 找到 \r，回退到标量处理
-                    break;
-                }
-
-                // 没有 \r，批量添加到 buffer
-                buffer.append(data + i, 16);
-                consumed += 16;
-            }
-        }
-#elif defined(GALAY_HTTP_SIMD_X86)
-        // x86 SSE2 优化：一次扫描 16 字节查找 \r
-        if (len - i >= 16) {
-            __m128i cr_vec = _mm_set1_epi8('\r');
-
-            for (; i + 16 <= len; i += 16) {
-                __m128i chunk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + i));
-                __m128i cmp = _mm_cmpeq_epi8(chunk, cr_vec);
-                int mask = _mm_movemask_epi8(cmp);
-
-                if (mask != 0) {
-                    // 找到 \r，回退到标量处理
-                    break;
-                }
-
-                // 没有 \r，批量添加到 buffer
-                buffer.append(data + i, 16);
-                consumed += 16;
-            }
-        }
-#endif
-
-        // 标量处理剩余字节和 \r\n 验证
-        for (; i < len; ++i) {
-            char c = data[i];
-            consumed++;
-
-            if (c == '\r') {
-                // 检查下一个字符是否是\n
-                if (i + 1 < len) {
-                    if (data[i + 1] == '\n') {
-                        consumed++;
-                        return true;
-                    }
-                } else if (iov_idx + 1 < iovecs.size()) {
-                    // \n在下一个iovec中
-                    const char* next_data = static_cast<const char*>(iovecs[iov_idx + 1].iov_base);
-                    if (next_data[0] == '\n') {
-                        consumed++;
-                        return true;
-                    }
-                } else {
-                    // 数据不完整
-                    return false;
-                }
-            } else if (c == '\n') {
-                // 错误：没有\r直接\n
-                return false;
-            } else {
-                buffer.push_back(c);
-            }
-        }
-
-        iov_idx++;
-        byte_idx = 0;
-    }
-
-    return false;
+    return scan_chunk_line_crlf(iovecs, start_iov, start_byte, buffer, consumed) ==
+           ChunkLineScanResult::kFound;
 }
 
 size_t Chunk::read_data(const std::vector<iovec>& iovecs,

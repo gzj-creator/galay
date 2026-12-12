@@ -58,10 +58,14 @@ int main()
     }
 
     bool watched = false;
-    auto watch = fake.watch("Echo", cache, [&] { watched = true; });
-    if (auto rc = expect(watch.has_value(), "fake registry watch failed")) {
+    auto watch = fake.watch("Echo", [&](const RpcEndpointEvent& event) {
+        cache.apply(event);
+        watched = true;
+    });
+    if (auto rc = expect(watch.has_value() && *watch != 0, "fake registry watch failed")) {
         return rc;
     }
+    watched = false;
     auto updated = endpoint();
     updated.port = 7011;
     if (auto rc = expect(fake.register_endpoint(updated).has_value(),
@@ -84,6 +88,7 @@ int main()
                          "fake registry did not remove endpoint from cache")) {
         return rc;
     }
+    fake.unwatch("Echo", *watch);
 
     const char* endpoint_env = std::getenv("GALAY_ETCD_ENDPOINT");
     if (endpoint_env == nullptr || endpoint_env[0] == '\0' || !integration_enabled()) {

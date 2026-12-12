@@ -513,6 +513,127 @@ int test_ring_bound_sack_piggyback_sws_tw_reuse_sim_open() {
     return 0;
 }
 
+// P1-77: Premature ACK == ISN arriving before pending_syn / pending_syn_ack is emitted must be rejected!
+int test_p1_unemitted_syn_rejects_premature_isn_ack() {
+    // 1) Active kSynSent: connect() sets pending_syn = true, send_next = ISN before drain().
+    auto cli_cfg = fixture::tcp_config(fixture::kClientIp);
+    cli_cfg.timestamps = false;
+    auto probe_cli = tcp::TcpStack::create(cli_cfg, 100);
+    auto real_cli = tcp::TcpStack::create(cli_cfg, 100);
+    CHECK(probe_cli && real_cli);
+
+    const auto probe_id = probe_cli->connect(fixture::kServerIp, fixture::kServerPort, fixture::kClientPort);
+    CHECK(probe_id.has_value());
+    fixture::Sink probe_sink;
+    probe_cli->drain(probe_sink);
+    CHECK(probe_sink.segments.size() == 1 && probe_sink.segments[0].flags.syn);
+    const uint32_t cli_isn = probe_sink.segments[0].sequence;
+
+    const auto real_id = real_cli->connect(fixture::kServerIp, fixture::kServerPort, fixture::kClientPort);
+    CHECK(real_id.has_value());
+    // Inject spoofed <SYN+ACK, ack = cli_isn> BEFORE real_cli->drain() emits its SYN!
+    real_cli->input(tcp::TcpSegment{
+        .flow = {fixture::kClientIp, fixture::kServerIp, fixture::kClientPort, fixture::kServerPort},
+        .sequence = 7000,
+        .acknowledgement = cli_isn,
+        .window = 32768,
+        .flags = {.syn = true, .ack = true},
+    });
+    const auto info_after_spoof = real_cli->connection_info(*real_id);
+    CHECK(info_after_spoof && info_after_spoof->state == tcp::TcpState::kSynSent);
+
+    fixture::Sink cli_sink;
+    real_cli->drain(cli_sink);
+    // Must emit stateless RST for the bogus ACK + the real initial SYN, and zero kConnected events!
+    bool saw_rst = false;
+    bool saw_syn = false;
+    for (const auto& seg : cli_sink.segments) {
+        if (seg.flags.rst) saw_rst = true;
+        if (seg.flags.syn && !seg.flags.ack && seg.sequence == cli_isn) saw_syn = true;
+    }
+    CHECK(saw_rst && saw_syn && cli_sink.events.empty());
+    cli_sink = {};
+
+    // Now complete valid handshake with ack = cli_isn + 1 and ensure send + shutdown_write has no underflow!
+    real_cli->input(tcp::TcpSegment{
+        .flow = {fixture::kClientIp, fixture::kServerIp, fixture::kClientPort, fixture::kServerPort},
+        .sequence = 7000,
+        .acknowledgement = cli_isn + 1,
+        .window = 32768,
+        .flags = {.syn = true, .ack = true},
+    });
+    real_cli->drain(cli_sink);
+    CHECK(cli_sink.events.size() == 1 && cli_sink.events[0].type == tcp::TcpEventType::kConnected);
+    cli_sink = {};
+
+    const std::array<std::byte, 16> msg{std::byte{0x5a}};
+    CHECK(real_cli->send(*real_id, msg) == msg.size());
+    CHECK(real_cli->shutdown_write(*real_id));
+    real_cli->drain(cli_sink);
+    size_t sent_payload = 0;
+    bool sent_fin = false;
+    for (const auto& seg : cli_sink.segments) {
+        sent_payload += seg.payload.size();
+        sent_fin |= seg.flags.fin;
+    }
+    CHECK(sent_payload == msg.size() && sent_fin);
+
+    // 2) Passive kSynReceived: input(SYN) sets pending_syn_ack = true, send_next = srv_isn before drain().
+    auto srv_cfg = fixture::tcp_config();
+    srv_cfg.timestamps = false;
+    auto probe_srv = tcp::TcpStack::create(srv_cfg, 100);
+    auto real_srv = tcp::TcpStack::create(srv_cfg, 100);
+    CHECK(probe_srv && real_srv);
+    CHECK(probe_srv->listen({.port = fixture::kServerPort}) &&
+          real_srv->listen({.port = fixture::kServerPort}));
+
+    const tcp::TcpSegment client_syn{
+        .flow = {fixture::kServerIp, fixture::kClientIp, fixture::kServerPort, fixture::kClientPort},
+        .sequence = 2000,
+        .window = 32768,
+        .flags = {.syn = true},
+    };
+    probe_srv->input(client_syn);
+    probe_sink = {};
+    probe_srv->drain(probe_sink);
+    CHECK(probe_sink.segments.size() == 1 && probe_sink.segments[0].flags.syn && probe_sink.segments[0].flags.ack);
+    const uint32_t srv_isn = probe_sink.segments[0].sequence;
+
+    // Deliver SYN + premature <ACK, ack = srv_isn> in the SAME RX burst before real_srv->drain()!
+    real_srv->input(client_syn);
+    real_srv->input(tcp::TcpSegment{
+        .flow = client_syn.flow,
+        .sequence = 2001,
+        .acknowledgement = srv_isn,
+        .window = 32768,
+        .flags = {.ack = true},
+    });
+    fixture::Sink srv_sink;
+    real_srv->drain(srv_sink);
+    // Must NOT emit kConnected yet; must emit stateless RST + real SYN+ACK!
+    CHECK(srv_sink.events.empty());
+    bool saw_srv_rst = false;
+    bool saw_synack = false;
+    for (const auto& seg : srv_sink.segments) {
+        if (seg.flags.rst) saw_srv_rst = true;
+        if (seg.flags.syn && seg.flags.ack && seg.sequence == srv_isn) saw_synack = true;
+    }
+    CHECK(saw_srv_rst && saw_synack);
+    srv_sink = {};
+
+    // Valid <ACK, ack = srv_isn + 1> now transitions to kEstablished cleanly.
+    real_srv->input(tcp::TcpSegment{
+        .flow = client_syn.flow,
+        .sequence = 2001,
+        .acknowledgement = srv_isn + 1,
+        .window = 32768,
+        .flags = {.ack = true},
+    });
+    real_srv->drain(srv_sink);
+    CHECK(srv_sink.events.size() == 1 && srv_sink.events[0].type == tcp::TcpEventType::kConnected);
+    return 0;
+}
+
 } // namespace
 
 int main() {
@@ -522,5 +643,6 @@ int main() {
            test_sack_no_retransmit_storm() ||
            test_ooo_large_external_buffer_detach() ||
            test_partial_retransmit_split_and_zwp_cumulative_reopen() ||
-           test_ring_bound_sack_piggyback_sws_tw_reuse_sim_open();
+           test_ring_bound_sack_piggyback_sws_tw_reuse_sim_open() ||
+           test_p1_unemitted_syn_rejects_premature_isn_ack();
 }

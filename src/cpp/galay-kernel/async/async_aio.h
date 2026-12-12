@@ -21,9 +21,11 @@
 #include "../core/waker.h"
 #include "../common/error.h"
 #include <cerrno>
+#include <cstdint>
 #include <expected>
 #include <memory>
 #include <string>
+#include <unistd.h>
 #include <vector>
 #include <fcntl.h>
 #include <libaio.h>
@@ -36,14 +38,55 @@ struct AioBatchState {
     galay::kernel::Scheduler* m_scheduler = nullptr;
     io_context_t m_aio_ctx = nullptr;
     int m_event_fd = -1;
+    uint32_t m_batch_gen = 0;
     std::vector<struct iocb> m_pending_cbs;
     std::vector<struct iocb*> m_pending_ptrs;
     size_t m_pending_count = 0;
+    size_t m_submitted_count = 0;
     size_t m_completed_count = 0;
     galay::kernel::Waker m_waker;
     std::vector<ssize_t> m_results;
     std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;
     bool m_registered = false;
+
+    int submit_remaining() noexcept {
+        while (m_submitted_count < m_pending_count) {
+            const long left = static_cast<long>(m_pending_count - m_submitted_count);
+            const int ret = io_submit(m_aio_ctx, left, m_pending_ptrs.data() + m_submitted_count);
+            if (ret > 0) {
+                m_submitted_count += static_cast<size_t>(ret);
+                continue;
+            }
+            if (ret == -EINTR) {
+                continue;
+            }
+            if (ret == -EAGAIN && m_submitted_count > 0) {
+                return 0;
+            }
+            return ret < 0 ? ret : -EAGAIN;
+        }
+        return 0;
+    }
+
+    void cancel_in_flight() noexcept {
+        if (m_aio_ctx == nullptr || m_completed_count >= m_submitted_count) {
+            return;
+        }
+        for (size_t i = 0; i < m_submitted_count; ++i) {
+            struct io_event ev{};
+            (void)io_cancel(m_aio_ctx, &m_pending_cbs[i], &ev);
+        }
+        struct io_event drain_evs[32];
+        timespec zero_ts{0, 0};
+        while (io_getevents(m_aio_ctx, 0, 32, drain_evs, &zero_ts) > 0) {
+        }
+        if (m_event_fd >= 0) {
+            uint64_t counter = 0;
+            // Best-effort nonblocking drain of stale eventfd notifications after cancellation.
+            const ssize_t drained = ::read(m_event_fd, &counter, sizeof(counter));
+            (void)drained;
+        }
+    }
 
     void unregister_if_needed() noexcept {
         if (!m_registered || m_controller == nullptr) {
@@ -64,6 +107,7 @@ struct AioBatchState {
             }
             m_controller->remove_awaitable(::IOEventType::AIO);
         }
+        cancel_in_flight();
         m_waker.reset();
     }
 };
@@ -386,9 +430,22 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
         return remove_ret;
     };
 
-    const int ret = io_submit(
-        m_aio_ctx, static_cast<long>(batch_state->m_pending_count), batch_state->m_pending_ptrs.data());
+    // Purge any stale events left in shared aio_ctx from an earlier cancelled commit.
+    {
+        struct io_event stale_evs[32];
+        timespec zero_ts{0, 0};
+        while (io_getevents(m_aio_ctx, 0, 32, stale_evs, &zero_ts) > 0) {
+        }
+        uint64_t stale_cnt = 0;
+        const ssize_t drained = ::read(m_event_fd, &stale_cnt, sizeof(stale_cnt));
+        (void)drained;
+    }
+
+    batch_state->m_submitted_count = 0;
+    batch_state->m_results.assign(batch_state->m_pending_count, 0);
+    const int ret = batch_state->submit_remaining();
     if (ret < 0) {
+        batch_state->cancel_in_flight();
         const int remove_ret = rollback_registration();
         const uint32_t submit_sys_code = static_cast<uint32_t>(-ret);
         const uint32_t sys_code = (submit_sys_code != 0 || remove_ret >= 0)
@@ -398,26 +455,6 @@ inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> han
             galay::kernel::IOError(galay::kernel::kWriteFailed, sys_code));
         return false;
     }
-    if (ret == 0) {
-        const int remove_ret = rollback_registration();
-        m_pending_count = 0;
-        batch_state->m_pending_count = 0;
-        if (remove_ret < 0) {
-            const uint32_t sys_code = (remove_ret != -1)
-                ? static_cast<uint32_t>(-remove_ret)
-                : static_cast<uint32_t>(errno);
-            m_result = std::unexpected(
-                galay::kernel::IOError(galay::kernel::kReadFailed, sys_code));
-            return false;
-        }
-        m_result = std::vector<ssize_t>{};
-        return false;
-    }
-    if (static_cast<size_t>(ret) < batch_state->m_pending_count) {
-        batch_state->m_pending_count = static_cast<size_t>(ret);
-        m_pending_count = static_cast<size_t>(ret);
-    }
-    batch_state->m_results.assign(batch_state->m_pending_count, 0);
     return true;
 }
 

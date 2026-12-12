@@ -583,7 +583,7 @@ public:
           m_parent(std::move(parent)),
           m_runtime(runtime),
           m_parent_scheduler(parent_scheduler),
-          m_remaining(m_graph.size())
+          m_remaining(m_graph.size() + 1)
     {
         m_graph.m_sealed = true;
         for (auto* node : m_graph.m_nodes) {
@@ -607,13 +607,21 @@ public:
         }
     }
 
-    void start() noexcept
+    [[nodiscard]] bool start_and_arm() noexcept
     {
         for (ParallelNodeId id = 0; id < m_graph.m_nodes.size(); ++id) {
             if (m_graph.m_nodes[id]->predecessor_count == 0) {
                 submit_node(id);
             }
         }
+        // Release the arming guard token (+1). If all nodes already completed before
+        // await_suspend finishes, complete inline without waking parent prematurely.
+        if (m_remaining.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+            m_completed.store(true, std::memory_order_release);
+            m_parent = TaskRef{};
+            return false;
+        }
+        return true;
     }
 
     bool completed() const noexcept
@@ -923,9 +931,11 @@ public:
             m_inline_error = ParallelError(ParallelErrorCode::kAllocationFailed);
             return false;
         }
+        state->retain();
         m_state = state;
-        m_state->start();
-        return true;
+        const bool should_suspend = state->start_and_arm();
+        state->release();
+        return should_suspend;
     }
 
     std::expected<void, ParallelError> await_resume() const noexcept

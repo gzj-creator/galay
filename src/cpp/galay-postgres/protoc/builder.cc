@@ -344,6 +344,11 @@ bool PostgresCommandBuilder::has_invalid_command() const noexcept
             return true;
         }
     }
+    if (!m_commands.empty() &&
+        m_commands.back().kind != PostgresCommandKind::Query &&
+        m_commands.back().kind != PostgresCommandKind::Sync) {
+        return true;
+    }
     return false;
 }
 

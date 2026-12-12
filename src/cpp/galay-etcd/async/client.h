@@ -64,7 +64,9 @@ class PipelineAwaitable;
 struct AsyncEtcdClientPoolState;
 struct EtcdWatchDrainState;
 struct EtcdWatchWorkerState;
+struct EtcdWatchRegistry;
 struct SharedEtcdAuthTokenState;
+struct EtcdClientSharedConfig;
 struct AsyncConnectWaitState;
 struct AsyncPostAuthWaitState;
 
@@ -224,8 +226,7 @@ private:
                                       EtcdWatchOptions options,
                                       std::function<void(EtcdWatchResponse)> dispatch);
     [[nodiscard]] bool has_active_watch_workers() noexcept;
-    void prune_exited_watch_workers_locked();
-    void register_watch_worker(std::shared_ptr<WatchWorkerState> worker);
+    bool register_watch_worker(std::shared_ptr<WatchWorkerState> worker);
     void disable_watch_callbacks() noexcept;
     std::shared_ptr<std::atomic<bool>> ensure_watch_alive_gate();
     void stop_watch_workers();
@@ -241,6 +242,8 @@ private:
     std::string m_serialized_request_prefix;                               ///< 序列化请求前缀缓存
     std::string m_serialized_request_headers;                              ///< 序列化请求头缓存
     std::shared_ptr<details::SharedEtcdAuthTokenState> m_auth_state;       ///< 共享鉴权 token 状态
+    std::shared_ptr<const details::EtcdClientSharedConfig> m_shared_config;///< 异步协程共享只读配置快照
+    std::shared_ptr<details::EtcdWatchRegistry> m_watch_registry;          ///< 共享协程与 Watch 注册表
     std::optional<galay::kernel::Host> m_server_host;                      ///< 解析后的服务端主机地址
     std::string m_endpoint_error;                                          ///< 端点解析错误信息
 
@@ -249,11 +252,6 @@ private:
 
     EtcdError m_last_error;                                                ///< 最后一次错误
     EtcdClientStats m_stats{};                                             ///< 统计快照
-    mutable std::atomic_flag m_watch_workers_lock = ATOMIC_FLAG_INIT;      ///< Watch 列表自旋保护
-    std::vector<std::shared_ptr<WatchWorkerState>> m_watch_workers;        ///< 纯协程 Watch 状态列表
-    std::shared_ptr<std::atomic<bool>> m_watch_alive;                      ///< Watch 回调存活门控
-    std::atomic<bool> m_has_watch_workers{false};                          ///< 无锁快速路径标记
-    std::atomic<bool> m_destroying{false};                                 ///< 析构阶段门控
     galay::kernel::IPType m_ip_type = galay::kernel::IPType::IPV4;         ///< IP 协议类型
     uint16_t m_endpoint_port = 0;                                          ///< 端点端口
     bool m_endpoint_ipv6 = false;                                          ///< 端点是否为显式 IPv6

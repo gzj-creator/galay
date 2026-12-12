@@ -44,6 +44,7 @@ export module galay.tracing;
 export namespace galay::tracing {
 using ::galay::tracing::AlwaysOffSampler;
 using ::galay::tracing::AlwaysOnSampler;
+using ::galay::tracing::AsyncLogSink;
 using ::galay::tracing::BatchSpanProcessor;
 using ::galay::tracing::BatchSpanProcessorConfig;
 using ::galay::tracing::BatchSpanScheduleMode;

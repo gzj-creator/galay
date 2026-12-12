@@ -109,6 +109,57 @@ inline bool header_value_contains_token(std::string_view value, std::string_view
 }
 
 /**
+ * @brief 校验 HTTP 响应 Transfer-Encoding 编码链（RFC 9112 §6.1 / §6.3）
+ * @details chunked 最多只能出现一次；若出现 chunked，必须是最后一个编码 token。
+ */
+inline bool validate_response_transfer_encoding(std::string_view value, bool& is_chunked_out) noexcept
+{
+    is_chunked_out = false;
+    size_t chunked_count = 0;
+    size_t token_count = 0;
+    bool last_is_chunked = false;
+
+    size_t start = 0;
+    while (start <= value.size()) {
+        size_t end = value.find(',', start);
+        if (end == std::string_view::npos) {
+            end = value.size();
+        }
+        size_t left = start;
+        while (left < end && (value[left] == ' ' || value[left] == '\t')) {
+            ++left;
+        }
+        size_t right = end;
+        while (right > left && (value[right - 1] == ' ' || value[right - 1] == '\t')) {
+            --right;
+        }
+        if (right > left) {
+            ++token_count;
+            const std::string_view tok = value.substr(left, right - left);
+            if (equals_ignore_case_ascii(tok, "chunked")) {
+                ++chunked_count;
+                last_is_chunked = true;
+            } else {
+                last_is_chunked = false;
+            }
+        }
+        if (end == value.size()) {
+            break;
+        }
+        start = end + 1;
+    }
+
+    if (token_count == 0 || chunked_count > 1) {
+        return false;
+    }
+    if (chunked_count == 1 && !last_is_chunked) {
+        return false;
+    }
+    is_chunked_out = (chunked_count == 1);
+    return true;
+}
+
+/**
  * @brief 宽松模式获取 Header 值指针
  * @param headers HeaderPair 对象
  * @param key 头部键名

@@ -61,8 +61,8 @@ inline std::coroutine_handle<> resume_parent_from_combinator(TaskRef&& parent,
         parent_state->m_handle != nullptr &&
         (parent_state->m_runtime == nullptr || parent_state->m_runtime == current_runtime())) {
         const std::coroutine_handle<> handle = parent_state->m_handle;
-        parent_state->m_queued.store(false, std::memory_order_relaxed);
-        parent_state->m_resume_queue_claimed.store(false, std::memory_order_release);
+        parent_state->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
+        parent_state->m_queued.store(false, std::memory_order_release);
         *keepalive_slot = std::move(parent);
         swap_current_task_state(parent_state);
         return handle;
@@ -264,8 +264,8 @@ private:
         m_remaining.fetch_add(1, std::memory_order_relaxed);
 
         if (same_scheduler_thread && direct_first == std::noop_coroutine()) {
-            child_state->m_queued.store(false, std::memory_order_relaxed);
-            child_state->m_resume_queue_claimed.store(false, std::memory_order_release);
+            child_state->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
+            child_state->m_queued.store(false, std::memory_order_release);
             direct_first = child_state->m_handle;
             direct_first_state = child_state;
             return;
@@ -389,8 +389,8 @@ public:
             m_remaining.fetch_add(1, std::memory_order_relaxed);
 
             if (same_scheduler_thread && direct_first == std::noop_coroutine()) {
-                child_state->m_queued.store(false, std::memory_order_relaxed);
-                child_state->m_resume_queue_claimed.store(false, std::memory_order_release);
+                child_state->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
+                child_state->m_queued.store(false, std::memory_order_release);
                 direct_first = child_state->m_handle;
                 direct_first_state = child_state;
                 continue;

@@ -360,16 +360,17 @@ public:
      * @return RAII 包装的对象指针
      */
     Ptr acquire() {
-        std::unique_lock<std::mutex> lock(m_state->mutex);
-        m_state->cv.wait(lock, [this] { return m_state->closed || !m_state->pool.empty(); });
-        if (m_state->pool.empty()) {
+        auto state = m_state;
+        std::unique_lock<std::mutex> lock(state->mutex);
+        state->cv.wait(lock, [&state] { return state->closed || !state->pool.empty(); });
+        if (state->pool.empty()) {
             return nullptr;
         }
 
-        T* obj = m_state->pool.back();
-        m_state->pool.pop_back();
+        T* obj = state->pool.back();
+        state->pool.pop_back();
 
-        return Ptr(obj, Deleter{m_state});
+        return Ptr(obj, Deleter{std::move(state)});
     }
 
     /**
@@ -378,27 +379,29 @@ public:
      */
     template<typename Rep, typename Period>
     Ptr try_acquire_for(const std::chrono::duration<Rep, Period>& timeout) {
-        std::unique_lock<std::mutex> lock(m_state->mutex);
-        if (!m_state->cv.wait_for(lock, timeout,
-                                  [this] { return m_state->closed || !m_state->pool.empty(); })) {
+        auto state = m_state;
+        std::unique_lock<std::mutex> lock(state->mutex);
+        if (!state->cv.wait_for(lock, timeout,
+                                [&state] { return state->closed || !state->pool.empty(); })) {
             return nullptr;
         }
-        if (m_state->pool.empty()) {
+        if (state->pool.empty()) {
             return nullptr;
         }
 
-        T* obj = m_state->pool.back();
-        m_state->pool.pop_back();
+        T* obj = state->pool.back();
+        state->pool.pop_back();
 
-        return Ptr(obj, Deleter{m_state});
+        return Ptr(obj, Deleter{std::move(state)});
     }
 
     /**
      * @brief 获取可用对象数量
      */
     size_t available() const {
-        std::lock_guard<std::mutex> lock(m_state->mutex);
-        return m_state->pool.size();
+        auto state = m_state;
+        std::lock_guard<std::mutex> lock(state->mutex);
+        return state->pool.size();
     }
 
 private:

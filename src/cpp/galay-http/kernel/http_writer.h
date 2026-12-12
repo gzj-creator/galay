@@ -139,6 +139,11 @@ struct HttpTcpWriteMachine {
                 iov_data,
                 std::min<size_t>(iov_count, kHttpMaxWritevIovecs));
         } else {
+            if (m_writer->get_remaining_bytes() > m_writer->buffer_size()) {
+                m_writer->reset_pending_write_state();
+                fail_with_message("Writer buffer state inconsistent");
+                return MachineAction<result_type>::complete(std::move(*m_result));
+            }
             return MachineAction<result_type>::wait_write(
                 m_writer->buffer_data() + m_writer->sent_bytes(),
                 m_writer->get_remaining_bytes());
@@ -149,17 +154,21 @@ struct HttpTcpWriteMachine {
 
     void on_write(std::expected<size_t, IOError> result) {
         if (!result) {
+            m_writer->reset_pending_write_state();
             fail_with_io(result.error(), UseWritev ? "writev" : "send");
             return;
         }
 
         const size_t written = result.value();
-        if (written > 0) {
-            if constexpr (UseWritev) {
-                m_writer->update_remaining_writev(written);
-            } else {
-                m_writer->update_remaining(written);
-            }
+        if (written == 0) {
+            m_writer->reset_pending_write_state();
+            fail_with_message("TCP send returned zero bytes");
+            return;
+        }
+        if constexpr (UseWritev) {
+            m_writer->update_remaining_writev(written);
+        } else {
+            m_writer->update_remaining(written);
         }
 
         if (m_writer->get_remaining_bytes() == 0) {
@@ -169,6 +178,7 @@ struct HttpTcpWriteMachine {
 
         if constexpr (UseWritev) {
             if (m_writer->get_iovecs_data() == nullptr || m_writer->get_iovecs_count() == 0) {
+                m_writer->reset_pending_write_state();
                 fail_with_message("No remaining iovec to write");
             }
         }
@@ -486,6 +496,8 @@ public:
         if (m_remaining_bytes == 0) {
             log_response_status(header.code());
             clear_external_buffer();
+            m_body_buffer.clear();
+            m_writev_cursor.clear();
             m_buffer.clear();
             header.append_to(m_buffer);
             m_remaining_bytes = m_buffer.size();
@@ -514,6 +526,8 @@ public:
     auto send_header(HttpRequestHeader& header) {
         if (m_remaining_bytes == 0) {
             clear_external_buffer();
+            m_body_buffer.clear();
+            m_writev_cursor.clear();
             m_buffer.clear();
             header.append_to(m_buffer);
             m_remaining_bytes = m_buffer.size();
@@ -650,7 +664,7 @@ public:
             if (is_last) {
                 m_buffer.assign("0\r\n\r\n", 5);
                 m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
-            } else {
+            } else if (!data.empty()) {
                 const size_t threshold = m_setting.get_writev_coalesce_threshold();
                 if (threshold > 0 && data.size() + 24 <= threshold) {
                     append_encoded_chunk(m_buffer, data);
@@ -679,7 +693,7 @@ public:
             if (is_last) {
                 m_buffer.assign("0\r\n\r\n", 5);
                 m_writev_cursor.append({const_cast<char*>(m_buffer.data()), m_buffer.size()});
-            } else {
+            } else if (!data.empty()) {
                 prepare_single_chunk_writev(data);
             }
             m_remaining_bytes = m_writev_cursor.remaining_bytes();
@@ -725,6 +739,14 @@ public:
         }
     }
 
+    void reset_pending_write_state() noexcept {
+        m_remaining_bytes = 0;
+        m_buffer.clear();
+        m_body_buffer.clear();
+        clear_external_buffer();
+        m_writev_cursor.clear();
+    }
+
     size_t get_remaining_bytes() const {
         return m_remaining_bytes;
     }
@@ -733,8 +755,13 @@ public:
         return m_external_buffer != nullptr ? m_external_buffer : m_buffer.data();
     }
 
+    size_t buffer_size() const {
+        return current_buffer_size();
+    }
+
     size_t sent_bytes() const {
-        return current_buffer_size() - m_remaining_bytes;
+        const size_t total = current_buffer_size();
+        return m_remaining_bytes <= total ? (total - m_remaining_bytes) : total;
     }
 
     std::vector<iovec> get_iovecs_copy() const {

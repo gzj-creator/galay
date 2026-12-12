@@ -717,6 +717,67 @@
     }
 
     template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeOperation<Strategy, ResultT>::RedisExchangeOperation(
+        RedisExchangeOperation&& other) noexcept
+        : m_op([&other]() noexcept -> StateMachineOp&& {
+              if (other.m_using_config_inline_timer) {
+                  other.m_op.cancel_bound_timeout_timer();
+                  other.m_config_inline_timer.cancel_on_owner();
+                  other.m_using_config_inline_timer = false;
+              }
+              return std::move(other.m_op);
+          }())
+        , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
+        , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
+        , m_config_waiter_state(std::exchange(other.m_config_waiter_state, nullptr))
+        , m_send_timeout(other.m_send_timeout)
+        , m_recv_timeout(other.m_recv_timeout)
+        , m_use_config_timeout(std::exchange(other.m_use_config_timeout, false))
+        , m_using_config_inline_timer(false)
+    {
+        m_op.machine().rebind_phase_timer_hook(&other, this);
+        if (m_config_fallback_timer != nullptr) {
+            m_op.bind_timeout_timer(m_config_fallback_timer.get());
+        }
+    }
+
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeOperation<Strategy, ResultT>&
+    detail::RedisExchangeOperation<Strategy, ResultT>::operator=(
+        RedisExchangeOperation&& other) noexcept
+    {
+        if (this != &other) {
+            cancel_config_timer();
+            m_op.cancel_bound_timeout_timer();
+            if (other.m_using_config_inline_timer) {
+                other.m_op.cancel_bound_timeout_timer();
+                other.m_config_inline_timer.cancel_on_owner();
+                other.m_using_config_inline_timer = false;
+            }
+            m_op = std::move(other.m_op);
+            m_config_fallback_timer = std::move(other.m_config_fallback_timer);
+            m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
+            m_config_waiter_state = std::exchange(other.m_config_waiter_state, nullptr);
+            m_send_timeout = other.m_send_timeout;
+            m_recv_timeout = other.m_recv_timeout;
+            m_use_config_timeout = std::exchange(other.m_use_config_timeout, false);
+            m_using_config_inline_timer = false;
+            m_op.machine().rebind_phase_timer_hook(&other, this);
+            if (m_config_fallback_timer != nullptr) {
+                m_op.bind_timeout_timer(m_config_fallback_timer.get());
+            }
+        }
+        return *this;
+    }
+
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
+    detail::RedisExchangeOperation<Strategy, ResultT>::~RedisExchangeOperation() noexcept
+    {
+        cancel_config_timer();
+        m_op.cancel_bound_timeout_timer();
+    }
+
+    template<RingBufferBackendStrategy Strategy, typename ResultT>
     void detail::RedisExchangeOperation<Strategy, ResultT>::on_enter_recv_trampoline(void* ctx) noexcept
     {
         if (ctx != nullptr) {

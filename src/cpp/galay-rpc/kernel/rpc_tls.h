@@ -32,7 +32,9 @@
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_mutex.h"
 #include "../../galay-kernel/async/async_tcp.h"
+#include "../../galay-kernel/common/sleep.hpp"
 #include "../../galay-kernel/core/runtime.h"
+#include <cerrno>
 #include "../../galay-ssl/async/ssl_socket.h"
 #include "../../galay-ssl/ssl/ssl_context.h"
 
@@ -633,7 +635,7 @@ public:
     }
 
     [[nodiscard]] bool is_connected() const noexcept {
-        return m_connected.load(std::memory_order_acquire) && m_socket != nullptr;
+        return m_connected.load(std::memory_order_acquire);
     }
     [[nodiscard]] const galay::ssl::SslSocket* socket() const noexcept { return m_socket.get(); }
 
@@ -1155,6 +1157,13 @@ private:
             if (!acc) {
                 if (!m_running.load(std::memory_order_acquire)) {
                     break;
+                }
+                const uint32_t sys_err = static_cast<uint32_t>(acc.error().code() >> 32);
+                if (sys_err == EBADF || sys_err == EINVAL || sys_err == ENOTSOCK) {
+                    break;
+                }
+                if (sys_err == EMFILE || sys_err == ENFILE || sys_err == ENOMEM || sys_err == ENOBUFS) {
+                    co_await galay::kernel::sleep(std::chrono::milliseconds(10));
                 }
                 continue;
             }

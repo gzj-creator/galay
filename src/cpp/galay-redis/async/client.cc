@@ -1010,7 +1010,7 @@ namespace galay::redis
                 , config(std::move(config_in))
                 , tls_config(std::move(tls_config_in))
                 , ring_buffer(config.buffer_size)
-                , ready_socket(IPType::IPV4)
+                , ready_socket(GHandle::invalid())
                 , ssl_context(galay::ssl::SslMethod::TLS_Client)
             {
                 if (!ssl_context.is_valid()) {
@@ -1064,6 +1064,10 @@ namespace galay::redis
                 }
                 if (!server_name.empty()) {
                     if (const auto sni_result = socket->set_hostname(std::string(server_name)); !sni_result) {
+                        if (tls_config.verify_peer) {
+                            socket.reset();
+                            return std::unexpected(RedisError(sni_result.error()));
+                        }
                         REDIS_LOG_WARN("[client]", "Failed to set TLS SNI to {}: {}",
                                        server_name, sni_result.error().message());
                     }
@@ -1093,6 +1097,7 @@ namespace galay::redis
             RedisConnectionStateTracker state_tracker;
             ExchangePhaseTimerHook active_phase_timer_hook{};
             protocol::RespParser parser;
+            bool active_exchange_in_send = false;
             bool is_closed = true;
         };
 
@@ -1338,12 +1343,21 @@ namespace galay::redis
                 if (!m_state.recv_only && !encoded_view.empty()) {
                     apply_command_state_on_send();
                     m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Send;
+                    if (m_state.impl != nullptr) {
+                        m_state.impl->active_exchange_in_send = true;
+                    }
                 } else {
                     m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
+                    if (m_state.impl != nullptr) {
+                        m_state.impl->active_exchange_in_send = false;
+                    }
                 }
                 return Action::continue_();
             case RedissExchangeSharedStateT<ResultT>::Phase::Send:
                 if (m_state.sent >= encoded_view.size()) {
+                    if (m_state.impl != nullptr) {
+                        m_state.impl->active_exchange_in_send = false;
+                    }
                     if (m_state.expected_replies == 0) {
                         apply_command_state_on_complete();
                         complete_empty();
@@ -1352,9 +1366,15 @@ namespace galay::redis
                     m_state.phase = RedissExchangeSharedStateT<ResultT>::Phase::Parse;
                     return Action::continue_();
                 }
+                if (m_state.impl != nullptr) {
+                    m_state.impl->active_exchange_in_send = true;
+                }
                 return Action::send(encoded_view.data() + m_state.sent,
                                     encoded_view.size() - m_state.sent);
             case RedissExchangeSharedStateT<ResultT>::Phase::Parse: {
+                if (m_state.impl != nullptr) {
+                    m_state.impl->active_exchange_in_send = false;
+                }
                 auto parsed = try_parse_replies();
                 if (!parsed.has_value()) {
                     set_error(std::move(parsed.error()));
@@ -1415,6 +1435,9 @@ namespace galay::redis
             }
             m_state.sent += result.value();
             if (m_state.sent >= m_state.active_encoded_view().size()) {
+                if (m_state.impl != nullptr) {
+                    m_state.impl->active_exchange_in_send = false;
+                }
                 if (m_state.expected_replies == 0) {
                     apply_command_state_on_complete();
                     complete_empty();
@@ -1778,9 +1801,86 @@ namespace galay::redis
         }
 
         template<typename ResultT>
-        RedissExchangeOperationT<ResultT>::~RedissExchangeOperationT()
+        RedissExchangeOperationT<ResultT>::RedissExchangeOperationT(
+            RedissExchangeOperationT&& other) noexcept
+            : m_op([&other]() noexcept -> StateMachineOp&& {
+                  if (other.m_using_config_inline_timer) {
+                      other.m_op.cancel_bound_timeout_timer();
+                      other.m_config_inline_timer.cancel_on_owner();
+                      other.m_using_config_inline_timer = false;
+                  }
+                  return std::move(other.m_op);
+              }())
+            , m_impl(std::exchange(other.m_impl, nullptr))
+            , m_config_fallback_timer(std::move(other.m_config_fallback_timer))
+            , m_config_scheduler(std::exchange(other.m_config_scheduler, nullptr))
+            , m_config_waiter_state(std::exchange(other.m_config_waiter_state, nullptr))
+            , m_send_timeout(other.m_send_timeout)
+            , m_recv_timeout(other.m_recv_timeout)
+            , m_has_send_payload(other.m_has_send_payload)
+            , m_use_config_timeout(std::exchange(other.m_use_config_timeout, false))
+            , m_using_config_inline_timer(false)
+        {
+            if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == &other) {
+                m_impl->active_phase_timer_hook.ctx = this;
+            }
+            if (m_config_fallback_timer != nullptr) {
+                m_op.bind_timeout_timer(m_config_fallback_timer.get());
+            }
+        }
+
+        template<typename ResultT>
+        RedissExchangeOperationT<ResultT>& RedissExchangeOperationT<ResultT>::operator=(
+            RedissExchangeOperationT&& other) noexcept
+        {
+            if (this != &other) {
+                cancel_config_timer();
+                m_op.cancel_bound_timeout_timer();
+                if (other.m_using_config_inline_timer) {
+                    other.m_op.cancel_bound_timeout_timer();
+                    other.m_config_inline_timer.cancel_on_owner();
+                    other.m_using_config_inline_timer = false;
+                }
+                m_op = std::move(other.m_op);
+                m_impl = std::exchange(other.m_impl, nullptr);
+                m_config_fallback_timer = std::move(other.m_config_fallback_timer);
+                m_config_scheduler = std::exchange(other.m_config_scheduler, nullptr);
+                m_config_waiter_state = std::exchange(other.m_config_waiter_state, nullptr);
+                m_send_timeout = other.m_send_timeout;
+                m_recv_timeout = other.m_recv_timeout;
+                m_has_send_payload = other.m_has_send_payload;
+                m_use_config_timeout = std::exchange(other.m_use_config_timeout, false);
+                m_using_config_inline_timer = false;
+                if (m_impl != nullptr && m_impl->active_phase_timer_hook.ctx == &other) {
+                    m_impl->active_phase_timer_hook.ctx = this;
+                }
+                if (m_config_fallback_timer != nullptr) {
+                    m_op.bind_timeout_timer(m_config_fallback_timer.get());
+                }
+            }
+            return *this;
+        }
+
+        template<typename ResultT>
+        RedissExchangeOperationT<ResultT>::~RedissExchangeOperationT() noexcept
+        {
+            cancel_config_timer();
+            m_op.cancel_bound_timeout_timer();
+        }
+
+        template<typename ResultT>
+        void RedissExchangeOperationT<ResultT>::cancel_config_timer() noexcept
         {
             detach_impl_hook();
+            if (m_using_config_inline_timer) {
+                m_using_config_inline_timer = false;
+                m_config_inline_timer.cancel_on_owner();
+            }
+            if (m_config_fallback_timer != nullptr) {
+                m_config_fallback_timer->clear_waker();
+                m_config_fallback_timer->cancel();
+                m_config_fallback_timer.reset();
+            }
         }
 
         template<typename ResultT>
@@ -1867,12 +1967,14 @@ namespace galay::redis
 
             m_config_scheduler = scheduler;
             m_config_waiter_state = waiter_state;
+            const bool in_send =
+                m_has_send_payload && (m_impl == nullptr || m_impl->active_exchange_in_send);
             const std::chrono::milliseconds initial_duration =
-                m_has_send_payload ? m_send_timeout : m_recv_timeout;
+                in_send ? m_send_timeout : m_recv_timeout;
 
             if (scheduler->type() == galay::kernel::kIOScheduler &&
                 galay::kernel::detail::current_scheduler() == scheduler) {
-                if (m_has_send_payload && m_impl != nullptr) {
+                if (in_send && m_impl != nullptr) {
                     m_impl->active_phase_timer_hook =
                         ExchangePhaseTimerHook{&on_enter_recv_trampoline, this};
                 }
@@ -2665,11 +2767,7 @@ namespace galay::redis
         m_impl->is_closed = true;
         m_impl->reset_protocol_state();
         if (!m_impl->socket.has_value()) {
-            if (const auto reset = m_impl->reset_socket(IPType::IPV4, std::string_view{}); !reset) {
-                REDIS_LOG_DEBUG("[client]", "Fallback TLS socket init on close failed: {}",
-                                reset.error().message());
-                return m_impl->ready_socket.close();
-            }
+            return galay::kernel::CloseAwaitable(std::shared_ptr<galay::kernel::IOController>{});
         }
         return m_impl->socket_ref().close();
     }

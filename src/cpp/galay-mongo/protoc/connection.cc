@@ -33,6 +33,45 @@ int32_t read_int32_le(const char* p)
         (static_cast<uint32_t>(static_cast<uint8_t>(p[3])) << 24));
 }
 
+std::expected<void, MongoError> wait_for_socket_ready(int fd,
+                                                      short events,
+                                                      uint32_t timeout_ms,
+                                                      MongoErrorType io_error_type,
+                                                      const char* timeout_msg)
+{
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+    while (true) {
+        int wait_ms = -1;
+        if (timeout_ms > 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
+                return std::unexpected(MongoError(MongoErrorType::kTimeout, timeout_msg));
+            }
+            const auto rem =
+                std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+            wait_ms = static_cast<int>(std::min<long long>(std::max<long long>(1, rem), INT_MAX));
+        }
+
+        struct pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = events;
+        const int poll_ret = ::poll(&pfd, 1, wait_ms);
+        if (poll_ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return std::unexpected(MongoError(
+                io_error_type,
+                "Poll failed: " + std::string(std::strerror(errno))));
+        }
+        if (poll_ret == 0) {
+            return std::unexpected(MongoError(MongoErrorType::kTimeout, timeout_msg));
+        }
+        return {};
+    }
+}
+
 } // namespace
 
 Connection::ConnectOptions::ConnectOptions()
@@ -71,9 +110,11 @@ Connection::~Connection()
 Connection::Connection(Connection&& other) noexcept
     : m_recv_ring(std::move(other.m_recv_ring))
     , m_decode_buffer(std::move(other.m_decode_buffer))
+    , m_op_timeout_ms(other.m_op_timeout_ms)
     , m_socket_fd(other.m_socket_fd)
     , m_connected(other.m_connected)
 {
+    other.m_op_timeout_ms = 0;
     other.m_socket_fd = -1;
     other.m_connected = false;
 }
@@ -82,11 +123,13 @@ Connection& Connection::operator=(Connection&& other) noexcept
 {
     if (this != &other) {
         disconnect();
+        m_op_timeout_ms = other.m_op_timeout_ms;
         m_socket_fd = other.m_socket_fd;
         m_connected = other.m_connected;
         m_recv_ring = std::move(other.m_recv_ring);
         m_decode_buffer = std::move(other.m_decode_buffer);
 
+        other.m_op_timeout_ms = 0;
         other.m_socket_fd = -1;
         other.m_connected = false;
     }
@@ -151,40 +194,16 @@ Connection::connect(const ConnectOptions& options)
     }
 
     if (ret < 0) {
-        const auto deadline =
-            std::chrono::steady_clock::now() + std::chrono::milliseconds(options.timeout_ms);
-        int poll_ret = 0;
-        while (true) {
-            int wait_ms = 0;
-            if (options.timeout_ms > 0) {
-                const auto now = std::chrono::steady_clock::now();
-                if (now >= deadline) {
-                    poll_ret = 0;
-                    break;
-                }
-                const auto rem = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-                wait_ms = static_cast<int>(std::min<long long>(std::max<long long>(1, rem), INT_MAX));
-            }
-            struct pollfd pfd{};
-            pfd.fd = m_socket_fd;
-            pfd.events = POLLOUT;
-            poll_ret = ::poll(&pfd, 1, wait_ms);
-            if (poll_ret < 0 && errno == EINTR) {
-                continue;
-            }
-            break;
-        }
-        if (poll_ret == 0) {
+        auto ready = wait_for_socket_ready(
+            m_socket_fd,
+            POLLOUT,
+            options.timeout_ms,
+            MongoErrorType::kConnection,
+            "Connection timeout");
+        if (!ready.has_value()) {
             ::close(m_socket_fd);
             m_socket_fd = -1;
-            return std::unexpected(MongoError(MongoErrorType::kTimeout, "Connection timeout"));
-        }
-        if (poll_ret < 0) {
-            const int err = errno;
-            ::close(m_socket_fd);
-            m_socket_fd = -1;
-            return std::unexpected(MongoError(MongoErrorType::kConnection,
-                                              "Poll connect failed: " + std::string(std::strerror(err))));
+            return std::unexpected(ready.error());
         }
 
         int error = 0;
@@ -205,14 +224,6 @@ Connection::connect(const ConnectOptions& options)
         }
     }
 
-    if (::fcntl(m_socket_fd, F_SETFL, flags) < 0) {
-        ::close(m_socket_fd);
-        m_socket_fd = -1;
-        return std::unexpected(MongoError(MongoErrorType::kConnection,
-                                          "Failed to restore blocking mode: " +
-                                          std::string(std::strerror(errno))));
-    }
-
     if (options.tcp_nodelay) {
         auto nodelay_result =
             ::galay::kernel::HandleOption(::GHandle{m_socket_fd}).handle_tcp_no_delay();
@@ -225,6 +236,7 @@ Connection::connect(const ConnectOptions& options)
         }
     }
 
+    m_op_timeout_ms = options.timeout_ms;
     m_connected = true;
     if (options.recv_buffer_size > 0 && m_recv_ring.capacity() != options.recv_buffer_size) {
         m_recv_ring = galay::utils::RingBuffer(options.recv_buffer_size);
@@ -265,6 +277,15 @@ std::expected<void, MongoError> Connection::send(const std::string& data)
                                  kSendFlags);
         if (n < 0) {
             if (errno == EINTR) {
+                continue;
+            }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                auto ready = wait_for_socket_ready(
+                    m_socket_fd, POLLOUT, m_op_timeout_ms, MongoErrorType::kSend, "Send timeout");
+                if (!ready.has_value()) {
+                    m_connected = false;
+                    return std::unexpected(ready.error());
+                }
                 continue;
             }
             m_connected = false;
@@ -311,11 +332,17 @@ std::expected<void, MongoError> Connection::ensure_data(size_t n)
             if (errno == EINTR) {
                 continue;
             }
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                auto ready = wait_for_socket_ready(
+                    m_socket_fd, POLLIN, m_op_timeout_ms, MongoErrorType::kRecv, "Recv timeout");
+                if (!ready.has_value()) {
+                    m_connected = false;
+                    return std::unexpected(ready.error());
+                }
+                continue;
+            }
 
             m_connected = false;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
-            }
             return std::unexpected(MongoError(MongoErrorType::kRecv,
                                               "Recv failed: " + std::string(std::strerror(errno))));
         }
@@ -418,10 +445,16 @@ std::expected<std::string, MongoError> Connection::recv_bytes(size_t expected_le
             if (errno == EINTR) {
                 continue;
             }
-            m_connected = false;
             if (errno == EAGAIN || errno == EWOULDBLOCK) {
-                return std::unexpected(MongoError(MongoErrorType::kTimeout, "Recv timeout"));
+                auto ready = wait_for_socket_ready(
+                    m_socket_fd, POLLIN, m_op_timeout_ms, MongoErrorType::kRecv, "Recv timeout");
+                if (!ready.has_value()) {
+                    m_connected = false;
+                    return std::unexpected(ready.error());
+                }
+                continue;
             }
+            m_connected = false;
             return std::unexpected(MongoError(MongoErrorType::kRecv,
                                               "Recv failed: " + std::string(std::strerror(errno))));
         }

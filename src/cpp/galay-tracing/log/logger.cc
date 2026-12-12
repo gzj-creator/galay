@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -133,11 +134,11 @@ void ErasedLogWriter::write_structured_fallback(StructuredLogRecord record) cons
     }
 }
 
-const ErasedLogWriter* built_in_default_log_writer_ptr() noexcept {
+const ErasedLogWriter* built_in_default_log_writer_ptr() {
     return &built_in_default_writer_snapshot().writer;
 }
 
-void set_default_log_writer_ref(ErasedLogWriter writer) noexcept {
+void set_default_log_writer_ref(ErasedLogWriter writer) {
     if (writer.object == nullptr) {
         g_defaultLogWriterPtr.store(nullptr, std::memory_order_release);
         return;
@@ -154,11 +155,11 @@ void set_default_log_writer_ref(ErasedLogWriter writer) noexcept {
     g_defaultLogWriterPtr.store(&snapshot->writer, std::memory_order_release);
 }
 
-ErasedLogWriter default_log_writer_ref() noexcept {
+ErasedLogWriter default_log_writer_ref() {
     return *default_log_writer_ptr();
 }
 
-DefaultLogWriter default_log_writer() noexcept {
+DefaultLogWriter default_log_writer() {
     return DefaultLogWriter(default_log_writer_ptr());
 }
 
@@ -166,10 +167,23 @@ DefaultLogWriter default_log_writer() noexcept {
 
 Logger::Logger(LogLevel level) noexcept
     : m_level(level) {
-    auto snapshot = std::make_unique<SinkSnapshot>();
-    auto* snapshotPtr = snapshot.get();
-    m_sinkSnapshots.push_back(std::move(snapshot));
-    m_sinkSnapshot.store(snapshotPtr, std::memory_order_release);
+    static_assert(std::atomic<const SinkSnapshot*>::is_always_lock_free,
+                  "Logger requires lock-free pointer atomics");
+}
+
+Logger::~Logger() {
+    replace_sink_snapshot(nullptr);
+}
+
+void Logger::replace_sink_snapshot(const SinkSnapshot* next) noexcept {
+    const SinkSnapshot* old = m_sink_snapshot.exchange(next, std::memory_order_acq_rel);
+    while (m_snapshot_pin_count.fetch_add(0, std::memory_order_acq_rel) != 0) {
+        std::this_thread::yield();
+    }
+    if (old != nullptr &&
+        old->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        delete old;
+    }
 }
 
 void Logger::set_level(LogLevel level) noexcept {
@@ -191,24 +205,15 @@ void Logger::add_sink(std::shared_ptr<LogSink> sink) {
     }
 
     std::lock_guard lock(m_mutex);
-    auto* current = m_sinkSnapshot.load(std::memory_order_acquire);
-    auto next = current != nullptr
-        ? std::make_unique<SinkSnapshot>(current->clone())
-        : std::make_unique<SinkSnapshot>();
+    const SinkSnapshot* current = m_sink_snapshot.load(std::memory_order_acquire);
+    auto next = std::make_unique<SinkSnapshot>(current != nullptr ? current->clone() : SinkSnapshot{});
     next->sinks.push_back(std::move(sink));
-    auto* snapshotPtr = next.get();
-    m_sinkSnapshots.push_back(std::move(next));
-    m_sinkSnapshot.store(snapshotPtr, std::memory_order_release);
+    replace_sink_snapshot(next.release());
 }
 
 void Logger::clear_sinks() {
     std::lock_guard lock(m_mutex);
-    auto next = std::make_unique<SinkSnapshot>();
-    auto* snapshotPtr = next.get();
-    // Old snapshots stay owned by the logger so lock-free readers that already
-    // loaded a previous pointer can finish without taking the configuration lock.
-    m_sinkSnapshots.push_back(std::move(next));
-    m_sinkSnapshot.store(snapshotPtr, std::memory_order_release);
+    replace_sink_snapshot(nullptr);
 }
 
 void Logger::write(LogRecord record) {
@@ -220,29 +225,43 @@ void Logger::write(StructuredLogRecord record) {
 }
 
 void Logger::publish(LogRecord record) {
-    const auto* snapshot = m_sinkSnapshot.load(std::memory_order_acquire);
+    m_snapshot_pin_count.fetch_add(1, std::memory_order_acq_rel);
+    const SinkSnapshot* snapshot = m_sink_snapshot.load(std::memory_order_acquire);
+    if (snapshot != nullptr) {
+        snapshot->refs.fetch_add(1, std::memory_order_relaxed);
+    }
+    m_snapshot_pin_count.fetch_sub(1, std::memory_order_release);
     if (snapshot == nullptr) {
         return;
     }
+
+    struct SnapshotReleaseGuard {
+        const SinkSnapshot* snap;
+        ~SnapshotReleaseGuard() {
+            if (snap->refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                delete snap;
+            }
+        }
+    } guard{snapshot};
 
     for (const auto& sink : snapshot->sinks) {
         sink->write(record);
     }
 }
 
-Logger& default_logger() noexcept {
+Logger& default_logger() {
     if (auto* logger = g_defaultLogger.load(std::memory_order_acquire); logger != nullptr) {
         return *logger;
     }
     return built_in_default_logger();
 }
 
-void set_default_logger(Logger* logger) noexcept {
+void set_default_logger(Logger* logger) {
     g_defaultLogger.store(logger, std::memory_order_release);
     set_default_log_writer(logger);
 }
 
-void set_default_log_writer(std::nullptr_t) noexcept {
+void set_default_log_writer(std::nullptr_t) {
     detail::set_default_log_writer_ref({});
 }
 

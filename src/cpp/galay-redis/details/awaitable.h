@@ -170,6 +170,13 @@
                 m_state.phase_timer_hook = hook;
             }
 
+            void rebind_phase_timer_hook(const void* old_ctx, void* new_ctx) noexcept
+            {
+                if (m_state.phase_timer_hook.ctx == old_ctx) {
+                    m_state.phase_timer_hook.ctx = new_ctx;
+                }
+            }
+
         private:
             bool prepare_read_window();
             std::expected<bool, RedisError> try_parse_replies();
@@ -285,9 +292,9 @@
 
             RedisExchangeOperation(const RedisExchangeOperation&) = delete;
             RedisExchangeOperation& operator=(const RedisExchangeOperation&) = delete;
-            RedisExchangeOperation(RedisExchangeOperation&& other) noexcept = default;
-            RedisExchangeOperation& operator=(RedisExchangeOperation&& other) noexcept = default;
-            ~RedisExchangeOperation() = default;
+            RedisExchangeOperation(RedisExchangeOperation&& other) noexcept;
+            RedisExchangeOperation& operator=(RedisExchangeOperation&& other) noexcept;
+            ~RedisExchangeOperation() noexcept;
 
             [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
             auto timeout(std::chrono::milliseconds t) &&
@@ -656,9 +663,9 @@
 
             RedissExchangeOperationT(const RedissExchangeOperationT&) = delete;
             RedissExchangeOperationT& operator=(const RedissExchangeOperationT&) = delete;
-            RedissExchangeOperationT(RedissExchangeOperationT&& other) noexcept = default;
-            RedissExchangeOperationT& operator=(RedissExchangeOperationT&& other) noexcept = default;
-            ~RedissExchangeOperationT();
+            RedissExchangeOperationT(RedissExchangeOperationT&& other) noexcept;
+            RedissExchangeOperationT& operator=(RedissExchangeOperationT&& other) noexcept;
+            ~RedissExchangeOperationT() noexcept;
 
             [[nodiscard("timeout() moves the awaitable into a returned WithTimeout wrapper")]]
             auto timeout(std::chrono::milliseconds t) &&

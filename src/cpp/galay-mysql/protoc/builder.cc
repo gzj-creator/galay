@@ -212,7 +212,9 @@ void MysqlCommandBuilder::append_invalid(MysqlCommandKind kind, uint8_t sequence
 bool MysqlCommandBuilder::has_invalid_command() const noexcept
 {
     for (const auto& command : m_commands) {
-        if (command.encoded.length == 0) {
+        if (command.encoded.length == 0 ||
+            command.kind == MysqlCommandKind::StmtPrepare ||
+            command.kind == MysqlCommandKind::Quit) {
             return true;
         }
     }

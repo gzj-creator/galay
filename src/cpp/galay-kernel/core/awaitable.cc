@@ -561,7 +561,21 @@ bool SendToAwaitable::await_ready() {
         return false;
     }
 #ifdef USE_IOURING
-    return false;
+    const ssize_t sent = ::sendto(m_controller->m_handle.fd,
+                                  m_buffer,
+                                  m_length,
+                                  MSG_NOSIGNAL | MSG_DONTWAIT,
+                                  m_to.sock_addr(),
+                                  *m_to.addr_len());
+    if (sent >= 0) {
+        m_result = static_cast<size_t>(sent);
+        return true;
+    }
+    if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        return false;
+    }
+    m_result = std::unexpected(IOError(kSendFailed, static_cast<uint32_t>(errno)));
+    return true;
 #else
     if (handle_complete(m_controller->m_handle)) {
         return true;

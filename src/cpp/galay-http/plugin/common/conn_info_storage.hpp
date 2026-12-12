@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstring>
 #include <functional>
+#include <list>
 #include <netinet/in.h>
 #include <optional>
 #include <unordered_map>
@@ -90,10 +91,29 @@ private:
     };
 
 public:
+    static constexpr std::size_t kDefaultMaxEntries = 65536;
+
     ConnInfoStorage() = default;
 
     ConnInfoStorage(const ConnInfoStorage&) = delete;
     ConnInfoStorage& operator=(const ConnInfoStorage&) = delete;
+
+    /**
+     * @brief 设置最大缓存条目数；0 表示不限制。
+     * @details 超出新上限时将按 LRU（优先淘汰未处于封禁期的条目）回收旧记录。
+     */
+    void set_max_entries(std::size_t max_entries) {
+        m_max_entries = max_entries;
+        if (m_max_entries > 0) {
+            while (m_conn_info.size() > m_max_entries) {
+                evict_one();
+            }
+        }
+    }
+
+    std::size_t max_entries() const noexcept {
+        return m_max_entries;
+    }
     
     /**
      * @brief 查询连接信息引用；不存在时不创建记录。
@@ -108,7 +128,8 @@ public:
         if (iter == m_conn_info.end()) {
             return std::nullopt;
         }
-        return std::ref(iter->second);
+        touch_entry(iter->second);
+        return std::ref(iter->second.info);
     }
 
     /**
@@ -119,9 +140,20 @@ public:
      * @note 返回的引用在对应元素删除或 clear 后失效。
      */
     ConnInfo& get_or_create_conn_info(const kernel::Host& host, bool include_port = true) {
-        auto [iter, inserted] = m_conn_info.try_emplace(HostKey::from_host(host, include_port));
-        (void)inserted;
-        return iter->second;
+        const HostKey key = HostKey::from_host(host, include_port);
+        auto iter = m_conn_info.find(key);
+        if (iter != m_conn_info.end()) {
+            touch_entry(iter->second);
+            return iter->second.info;
+        }
+        ensure_capacity_for_insert();
+        m_lru.push_front(key);
+        auto [inserted_it, inserted] = m_conn_info.emplace(key, Entry{ConnInfo{}, m_lru.begin()});
+        if (!inserted) {
+            m_lru.pop_front();
+            touch_entry(inserted_it->second);
+        }
+        return inserted_it->second.info;
     }
 
     /**
@@ -136,7 +168,7 @@ public:
         if (iter == m_conn_info.end()) {
             return std::nullopt;
         }
-        return iter->second;
+        return iter->second.info;
     }
 
     /**
@@ -149,9 +181,18 @@ public:
     bool add_conn_info(const kernel::Host& host,
                      ConnInfo conn_info = ConnInfo{},
                      bool include_port = true) {
-        auto [iter, inserted] = m_conn_info.try_emplace(HostKey::from_host(host, include_port),
-                                                        std::move(conn_info));
+        const HostKey key = HostKey::from_host(host, include_port);
+        if (m_conn_info.contains(key)) {
+            return false;
+        }
+        ensure_capacity_for_insert();
+        m_lru.push_front(key);
+        auto [iter, inserted] = m_conn_info.emplace(
+            key, Entry{std::move(conn_info), m_lru.begin()});
         (void)iter;
+        if (!inserted) {
+            m_lru.pop_front();
+        }
         return inserted;
     }
 
@@ -170,7 +211,8 @@ public:
             return false;
         }
 
-        iter->second = std::move(conn_info);
+        iter->second.info = std::move(conn_info);
+        touch_entry(iter->second);
         return true;
     }
 
@@ -181,7 +223,13 @@ public:
      * @return 删除成功返回 true；host 不存在时返回 false。
      */
     bool delete_conn_info(const kernel::Host& host, bool include_port = true) {
-        return m_conn_info.erase(HostKey::from_host(host, include_port)) > 0;
+        auto iter = m_conn_info.find(HostKey::from_host(host, include_port));
+        if (iter == m_conn_info.end()) {
+            return false;
+        }
+        m_lru.erase(iter->second.lru_it);
+        m_conn_info.erase(iter);
+        return true;
     }
 
     /**
@@ -210,6 +258,7 @@ public:
      */
     void clear_conn_info() {
         m_conn_info.clear();
+        m_lru.clear();
     }
 
     /**
@@ -229,7 +278,53 @@ public:
     }
 
 private:
-    std::unordered_map<HostKey, ConnInfo, HostKeyHash> m_conn_info;
+    struct Entry {
+        ConnInfo info;
+        std::list<HostKey>::iterator lru_it;
+    };
+
+    void touch_entry(Entry& entry) noexcept {
+        m_lru.splice(m_lru.begin(), m_lru, entry.lru_it);
+    }
+
+    void ensure_capacity_for_insert() {
+        if (m_max_entries == 0) {
+            return;
+        }
+        while (m_conn_info.size() >= m_max_entries && !m_lru.empty()) {
+            evict_one();
+        }
+    }
+
+    void evict_one() {
+        if (m_lru.empty()) {
+            return;
+        }
+        static constexpr std::size_t kMaxBlockedProbeSteps = 16;
+        const auto now = std::chrono::steady_clock::now();
+        auto candidate_rit = m_lru.rbegin();
+        std::size_t steps = 0;
+        while (candidate_rit != m_lru.rend() && steps < kMaxBlockedProbeSteps) {
+            auto map_it = m_conn_info.find(*candidate_rit);
+            if (map_it != m_conn_info.end() &&
+                (map_it->second.info.blocked_until == std::chrono::steady_clock::time_point{} ||
+                 map_it->second.info.blocked_until <= now)) {
+                auto erase_list_it = std::next(candidate_rit).base();
+                m_conn_info.erase(map_it);
+                m_lru.erase(erase_list_it);
+                return;
+            }
+            ++candidate_rit;
+            ++steps;
+        }
+        const HostKey oldest_key = m_lru.back();
+        m_lru.pop_back();
+        m_conn_info.erase(oldest_key);
+    }
+
+    std::size_t m_max_entries = kDefaultMaxEntries;
+    std::list<HostKey> m_lru;
+    std::unordered_map<HostKey, Entry, HostKeyHash> m_conn_info;
 };
 
 

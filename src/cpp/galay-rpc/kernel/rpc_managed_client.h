@@ -434,18 +434,19 @@ private:
                                          std::string method,
                                          std::vector<char> payload,
                                          RpcCallOptions options) {
-        auto guarded = m_governance.try_acquire();
+        auto guarded = m_governance.try_acquire_permit();
         if (!guarded.has_value()) {
             co_return RpcManagedCallResult(std::unexpected(guarded.error()));
         }
+        auto permit = *guarded;
 
         RpcManagedCallResult result = std::unexpected(
             RpcError(RpcErrorCode::kUnavailable, "RPC call not attempted"));
         if (RpcRetryController::max_attempts(m_config.retry, options) <= 1) {
             auto deadline = options.effective_deadline(RpcClock::now());
             if (deadline.has_value() && *deadline <= RpcClock::now()) {
-                m_governance.on_failure();
-                m_governance.release();
+                m_governance.on_failure(permit);
+                m_governance.release(permit);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kDeadlineExceeded, "RPC retry deadline exceeded")));
             }
@@ -455,8 +456,8 @@ private:
                 std::move(payload),
                 std::move(options));
             if (!once_task_result.has_value()) {
-                m_governance.on_failure();
-                m_governance.release();
+                m_governance.on_failure(permit);
+                m_governance.release(permit);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, once_task_result.error().message())));
             }
@@ -475,8 +476,8 @@ private:
                 retry_options,
                 operation);
             if (!retry_task_result.has_value()) {
-                m_governance.on_failure();
-                m_governance.release();
+                m_governance.on_failure(permit);
+                m_governance.release(permit);
                 co_return RpcManagedCallResult(std::unexpected(
                     RpcError(RpcErrorCode::kInternalError, retry_task_result.error().message())));
             }
@@ -484,11 +485,11 @@ private:
         }
 
         if (result.has_value()) {
-            m_governance.on_success();
+            m_governance.on_success(permit);
         } else {
-            m_governance.on_failure();
+            m_governance.on_failure(permit);
         }
-        m_governance.release();
+        m_governance.release(permit);
         co_return std::move(result);
     }
 

@@ -425,17 +425,22 @@ size_t TcpStack::emit_for_connection(Control& connection, size_t quota, Sink& si
 
     // 1. 主动握手 SYN / 被动握手 SYN+ACK 首次发射
     if (emitted < quota && (connection.pending_syn || connection.pending_syn_ack)) {
-        const TcpFlags flags{.syn = true, .ack = connection.pending_syn_ack};
-        const auto seg = build_segment(connection, connection.send_next, flags, {});
-        if (!try_send(seg)) {
-            return emitted;
-        }
-        connection.pending_syn = false;
-        connection.pending_syn_ack = false;
-        connection.flight.emplace_back(detail::TcpTransmission{connection.send_next, flags, {}, m_now});
-        connection.send_next += 1;
-        if (connection.rto_at == detail::kNoDeadline) {
-            connection.rto_at = m_now + connection.rto;
+        if (connection.state != TcpState::kSynSent && connection.state != TcpState::kSynReceived) {
+            connection.pending_syn = false;
+            connection.pending_syn_ack = false;
+        } else {
+            const TcpFlags flags{.syn = true, .ack = connection.pending_syn_ack};
+            const auto seg = build_segment(connection, connection.send_next, flags, {});
+            if (!try_send(seg)) {
+                return emitted;
+            }
+            connection.pending_syn = false;
+            connection.pending_syn_ack = false;
+            connection.flight.emplace_back(detail::TcpTransmission{connection.send_next, flags, {}, m_now});
+            connection.send_next += 1;
+            if (connection.rto_at == detail::kNoDeadline) {
+                connection.rto_at = m_now + connection.rto;
+            }
         }
     }
 

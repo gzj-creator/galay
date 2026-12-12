@@ -525,7 +525,96 @@ private:
         if (value.front() == '\'') {
             return value.substr(1, value.length() - 2);
         }
-        return parser_detail::process_escapes(value.substr(1, value.length() - 2));
+        return decode_toml_basic_escapes(value.substr(1, value.length() - 2));
+    }
+
+    static bool parse_hex_codepoint(const std::string& value,
+                                    size_t start,
+                                    size_t count,
+                                    uint32_t& codepoint) noexcept {
+        if (start + count > value.length()) {
+            return false;
+        }
+        uint32_t acc = 0;
+        for (size_t i = 0; i < count; ++i) {
+            const unsigned char ch = static_cast<unsigned char>(value[start + i]);
+            uint32_t digit = 0;
+            if (ch >= '0' && ch <= '9') {
+                digit = static_cast<uint32_t>(ch - '0');
+            } else if (ch >= 'a' && ch <= 'f') {
+                digit = static_cast<uint32_t>(ch - 'a' + 10);
+            } else if (ch >= 'A' && ch <= 'F') {
+                digit = static_cast<uint32_t>(ch - 'A' + 10);
+            } else {
+                return false;
+            }
+            acc = (acc << 4U) | digit;
+        }
+        if (acc > 0x10FFFFU || (acc >= 0xD800U && acc <= 0xDFFFU)) {
+            return false;
+        }
+        codepoint = acc;
+        return true;
+    }
+
+    static void append_utf8_codepoint(std::string& out, uint32_t cp) {
+        if (cp <= 0x7FU) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFU) {
+            out.push_back(static_cast<char>(0xC0U | (cp >> 6U)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else if (cp <= 0xFFFFU) {
+            out.push_back(static_cast<char>(0xE0U | (cp >> 12U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        } else {
+            out.push_back(static_cast<char>(0xF0U | (cp >> 18U)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 12U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | ((cp >> 6U) & 0x3FU)));
+            out.push_back(static_cast<char>(0x80U | (cp & 0x3FU)));
+        }
+    }
+
+    static std::string decode_toml_basic_escapes(const std::string& text) {
+        std::string result;
+        result.reserve(text.length());
+        for (size_t index = 0; index < text.length(); ++index) {
+            if (text[index] != '\\' || index + 1 >= text.length()) {
+                result.push_back(text[index]);
+                continue;
+            }
+            const char escaped = text[++index];
+            switch (escaped) {
+                case 'b': result.push_back('\b'); break;
+                case 't': result.push_back('\t'); break;
+                case 'n': result.push_back('\n'); break;
+                case 'f': result.push_back('\f'); break;
+                case 'r': result.push_back('\r'); break;
+                case '"': result.push_back('"'); break;
+                case '\\': result.push_back('\\'); break;
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (parse_hex_codepoint(text, index + 1, 4, cp)) {
+                        append_utf8_codepoint(result, cp);
+                        index += 4;
+                    }
+                    break;
+                }
+                case 'U': {
+                    uint32_t cp = 0;
+                    if (parse_hex_codepoint(text, index + 1, 8, cp)) {
+                        append_utf8_codepoint(result, cp);
+                        index += 8;
+                    }
+                    break;
+                }
+                default:
+                    result.push_back('\\');
+                    result.push_back(escaped);
+                    break;
+            }
+        }
+        return result;
     }
 
     static bool has_valid_escapes(const std::string& value) {
@@ -544,18 +633,24 @@ private:
                 case '"':
                 case '\\':
                     break;
-                case 'u':
-                    if (!has_hex_digits(value, index + 1, 4)) {
+                case 'u': {
+                    uint32_t cp = 0;
+                    if (!has_hex_digits(value, index + 1, 4) ||
+                        !parse_hex_codepoint(value, index + 1, 4, cp)) {
                         return false;
                     }
                     index += 4;
                     break;
-                case 'U':
-                    if (!has_hex_digits(value, index + 1, 8)) {
+                }
+                case 'U': {
+                    uint32_t cp = 0;
+                    if (!has_hex_digits(value, index + 1, 8) ||
+                        !parse_hex_codepoint(value, index + 1, 8, cp)) {
                         return false;
                     }
                     index += 8;
                     break;
+                }
                 default:
                     return false;
             }

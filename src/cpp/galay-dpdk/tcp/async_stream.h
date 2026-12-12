@@ -173,6 +173,10 @@ public:
         }
     };
 
+private:
+    struct ChannelPool;
+
+public:
     struct alignas(64) Channel {
         struct RxHeadLock {
             std::atomic_flag& flag;
@@ -184,9 +188,13 @@ public:
             ~RxHeadLock() { flag.clear(std::memory_order_release); }
         };
 
-        explicit Channel(galay::tcp::ConnectionId conn_id) noexcept : id(conn_id) {}
+        explicit Channel(galay::tcp::ConnectionId conn_id,
+                         std::shared_ptr<ChannelPool> pool = {}) noexcept
+            : id(conn_id), owner_pool(std::move(pool)) {}
 
         galay::tcp::ConnectionId id{};
+        std::atomic<uint32_t> intrusive_refs{0};
+        std::shared_ptr<ChannelPool> owner_pool{};
 
         alignas(64) moodycamel::ConcurrentQueue<galay::tcp::TcpPayload> rx_queue{};
         std::atomic_flag rx_head_busy = ATOMIC_FLAG_INIT;
@@ -318,6 +326,70 @@ public:
                 ? detail::map_tcp_error(err)
                 : IOError(galay::kernel::kDisconnectError, EPIPE);
         }
+    };
+
+    class ChannelPtr {
+    public:
+        constexpr ChannelPtr() noexcept = default;
+        constexpr ChannelPtr(std::nullptr_t) noexcept {}
+
+        static ChannelPtr adopt(Channel* raw) noexcept {
+            ChannelPtr out;
+            if (raw != nullptr) {
+                raw->intrusive_refs.store(1, std::memory_order_relaxed);
+                out.m_ptr = raw;
+            }
+            return out;
+        }
+
+        ChannelPtr(const ChannelPtr& other) noexcept : m_ptr(other.m_ptr) {
+            if (m_ptr != nullptr) {
+                m_ptr->intrusive_refs.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+
+        ChannelPtr(ChannelPtr&& other) noexcept : m_ptr(std::exchange(other.m_ptr, nullptr)) {}
+
+        ChannelPtr& operator=(const ChannelPtr& other) noexcept {
+            if (m_ptr != other.m_ptr) {
+                Channel* next = other.m_ptr;
+                if (next != nullptr) {
+                    next->intrusive_refs.fetch_add(1, std::memory_order_relaxed);
+                }
+                reset();
+                m_ptr = next;
+            }
+            return *this;
+        }
+
+        ChannelPtr& operator=(ChannelPtr&& other) noexcept {
+            if (this != &other) {
+                reset();
+                m_ptr = std::exchange(other.m_ptr, nullptr);
+            }
+            return *this;
+        }
+
+        ~ChannelPtr() noexcept { reset(); }
+
+        void reset() noexcept {
+            if (Channel* old = std::exchange(m_ptr, nullptr)) {
+                if (old->intrusive_refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                    recycle_channel(old);
+                }
+            }
+        }
+
+        [[nodiscard]] Channel* get() const noexcept { return m_ptr; }
+        [[nodiscard]] Channel& operator*() const noexcept { return *m_ptr; }
+        [[nodiscard]] Channel* operator->() const noexcept { return m_ptr; }
+        [[nodiscard]] explicit operator bool() const noexcept { return m_ptr != nullptr; }
+
+        friend bool operator==(const ChannelPtr& a, std::nullptr_t) noexcept { return a.m_ptr == nullptr; }
+        friend bool operator!=(const ChannelPtr& a, std::nullptr_t) noexcept { return a.m_ptr != nullptr; }
+
+    private:
+        Channel* m_ptr = nullptr;
     };
 
     enum class CommandType : uint8_t { kWrite, kConsume, kClose, kReset };
@@ -632,7 +704,10 @@ private:
         ~ChannelPool() {
             Channel* raw = nullptr;
             while (free_list.try_dequeue(raw)) {
-                delete raw;
+                if (raw != nullptr) {
+                    raw->owner_pool.reset();
+                    delete raw;
+                }
             }
         }
         const size_t capacity;
@@ -640,53 +715,51 @@ private:
         moodycamel::ConcurrentQueue<Channel*> free_list{};
     };
 
-    struct ChannelDeleter {
-        std::shared_ptr<ChannelPool> pool;
-
-        void operator()(Channel* ch) const noexcept {
-            if (!ch) {
-                return;
-            }
-            ch->rx_current.reset();
-            galay::tcp::TcpPayload stale;
-            while (ch->rx_queue.try_dequeue(stale)) {
-                stale = galay::tcp::TcpPayload{};
-            }
-            if (pool && pool->capacity > 0) {
-                size_t cur = pool->cached.load(std::memory_order_relaxed);
-                while (cur < pool->capacity) {
-                    if (pool->cached.compare_exchange_weak(
-                            cur, cur + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
-                        if (pool->free_list.enqueue(ch)) {
-                            return;
-                        }
-                        pool->cached.fetch_sub(1, std::memory_order_relaxed);
-                        break;
+    static void recycle_channel(Channel* ch) noexcept {
+        if (!ch) {
+            return;
+        }
+        ch->rx_current.reset();
+        galay::tcp::TcpPayload stale;
+        while (ch->rx_queue.try_dequeue(stale)) {
+            stale = galay::tcp::TcpPayload{};
+        }
+        auto& pool = ch->owner_pool;
+        if (pool && pool->capacity > 0) {
+            size_t cur = pool->cached.load(std::memory_order_relaxed);
+            while (cur < pool->capacity) {
+                if (pool->cached.compare_exchange_weak(
+                        cur, cur + 1, std::memory_order_relaxed, std::memory_order_relaxed)) {
+                    if (pool->free_list.enqueue(ch)) {
+                        return;
                     }
+                    pool->cached.fetch_sub(1, std::memory_order_relaxed);
+                    break;
                 }
             }
-            delete ch;
         }
-    };
+        ch->owner_pool.reset();
+        delete ch;
+    }
 
-    std::shared_ptr<Channel> acquire_channel(galay::tcp::ConnectionId conn_id) noexcept {
+    ChannelPtr acquire_channel(galay::tcp::ConnectionId conn_id) noexcept {
         Channel* raw = nullptr;
         if (m_channel_pool && m_channel_pool->free_list.try_dequeue(raw)) {
             m_channel_pool->cached.fetch_sub(1, std::memory_order_relaxed);
             raw->reinit(conn_id);
             ++m_stats.channels_reused;
         } else {
-            raw = new (std::nothrow) Channel(conn_id);
+            raw = new (std::nothrow) Channel(conn_id, m_channel_pool);
             if (!raw) {
                 return nullptr;
             }
         }
-        return std::shared_ptr<Channel>(raw, ChannelDeleter{m_channel_pool});
+        return ChannelPtr::adopt(raw);
     }
 
-    std::vector<std::shared_ptr<Channel>> m_slots;
+    std::vector<ChannelPtr> m_slots;
     std::shared_ptr<ChannelPool> m_channel_pool;
-    moodycamel::ConcurrentQueue<std::shared_ptr<Channel>> m_accepted{};
+    moodycamel::ConcurrentQueue<ChannelPtr> m_accepted{};
     moodycamel::ConcurrentQueue<Command> m_commands{};
     WaitSlot m_accept_slot{};
     std::atomic<bool> m_has_deferred_consume{false};
@@ -770,9 +843,9 @@ private:
 // ChannelHolder (base #1) outlives SlotOwner (base #2), so ~SlotOwner() releases the slot while m_channel is alive.
 struct ChannelHolder {
     DpdkStreamHub* m_hub = nullptr;
-    std::shared_ptr<DpdkStreamHub::Channel> m_channel;
+    DpdkStreamHub::ChannelPtr m_channel;
 
-    ChannelHolder(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> ch) noexcept
+    ChannelHolder(DpdkStreamHub* hub, DpdkStreamHub::ChannelPtr ch) noexcept
         : m_hub(hub), m_channel(std::move(ch)) {}
     ChannelHolder(ChannelHolder&& other) noexcept
         : m_hub(std::exchange(other.m_hub, nullptr)), m_channel(std::move(other.m_channel)) {}
@@ -780,7 +853,7 @@ struct ChannelHolder {
 
 class ChannelAwaitableBase : protected ChannelHolder, public SlotOwner {
 public:
-    ChannelAwaitableBase(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
+    ChannelAwaitableBase(DpdkStreamHub* hub, DpdkStreamHub::ChannelPtr channel) noexcept
         : ChannelHolder(hub, std::move(channel)) {}
     ChannelAwaitableBase(ChannelAwaitableBase&&) noexcept = default;
     ~ChannelAwaitableBase() = default;
@@ -819,7 +892,7 @@ public:
     class RecvAwaitable : public detail::ChannelAwaitableBase {
     public:
         RecvAwaitable(DpdkStreamHub* hub,
-                      std::shared_ptr<DpdkStreamHub::Channel> channel,
+                      DpdkStreamHub::ChannelPtr channel,
                       char* buffer,
                       size_t length) noexcept
             : ChannelAwaitableBase(hub, std::move(channel)), m_buffer(buffer), m_length(length) {}
@@ -908,7 +981,7 @@ public:
     class SendAwaitable : public detail::ChannelAwaitableBase {
     public:
         SendAwaitable(DpdkStreamHub* hub,
-                      std::shared_ptr<DpdkStreamHub::Channel> channel,
+                      DpdkStreamHub::ChannelPtr channel,
                       const char* buffer,
                       size_t length) noexcept
             : ChannelAwaitableBase(hub, std::move(channel)), m_buffer(buffer), m_length(length) {}
@@ -977,7 +1050,7 @@ public:
 
     class CloseAwaitable : public detail::ChannelAwaitableBase {
     public:
-        CloseAwaitable(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
+        CloseAwaitable(DpdkStreamHub* hub, DpdkStreamHub::ChannelPtr channel) noexcept
             : ChannelAwaitableBase(hub, std::move(channel)) {}
         CloseAwaitable(CloseAwaitable&&) noexcept = default;
         ~CloseAwaitable() = default;
@@ -1045,7 +1118,7 @@ public:
     };
 
     DpdkAsyncByteStream() noexcept = default;
-    DpdkAsyncByteStream(DpdkStreamHub* hub, std::shared_ptr<DpdkStreamHub::Channel> channel) noexcept
+    DpdkAsyncByteStream(DpdkStreamHub* hub, DpdkStreamHub::ChannelPtr channel) noexcept
         : m_hub(hub), m_channel(std::move(channel)), m_owner_closed(m_hub == nullptr || m_channel == nullptr) {}
 
     DpdkAsyncByteStream(const DpdkAsyncByteStream&) = delete;
@@ -1102,7 +1175,7 @@ private:
     }
 
     DpdkStreamHub* m_hub = nullptr;
-    std::shared_ptr<DpdkStreamHub::Channel> m_channel;
+    DpdkStreamHub::ChannelPtr m_channel;
     bool m_owner_closed = true;
 };
 
@@ -1153,7 +1226,7 @@ public:
 
 private:
     bool try_take() noexcept {
-        std::shared_ptr<Channel> ch;
+        ChannelPtr ch;
         if (m_hub != nullptr && m_hub->m_accepted.try_dequeue(ch)) {
             m_stream.emplace(m_hub, std::move(ch));
             return true;
@@ -1167,7 +1240,7 @@ private:
 };
 
 inline std::optional<DpdkAsyncByteStream> DpdkStreamHub::try_take_stream() {
-    std::shared_ptr<Channel> ch;
+    ChannelPtr ch;
     if (!m_accepted.try_dequeue(ch)) {
         return std::nullopt;
     }

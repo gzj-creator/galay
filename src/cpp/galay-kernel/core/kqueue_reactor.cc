@@ -39,6 +39,23 @@ inline uint8_t simple_event_mask(IOEventType type) {
     return mask;
 }
 
+inline unsigned int to_kqueue_vnode_fflags(uint32_t events) {
+    unsigned int fflags = 0;
+    if (events & static_cast<uint32_t>(FileWatchEvent::Modify)) {
+        fflags |= (NOTE_WRITE | NOTE_EXTEND);
+    }
+    if (events & static_cast<uint32_t>(FileWatchEvent::DeleteSelf)) {
+        fflags |= NOTE_DELETE;
+    }
+    if (events & static_cast<uint32_t>(FileWatchEvent::MoveSelf)) {
+        fflags |= NOTE_RENAME;
+    }
+    if (events & static_cast<uint32_t>(FileWatchEvent::Attrib)) {
+        fflags |= NOTE_ATTRIB;
+    }
+    return fflags;
+}
+
 }  // namespace
 
 KqueueReactor::RegistrationEntry* KqueueReactor::find_entry(int fd) noexcept {
@@ -409,33 +426,60 @@ int KqueueReactor::add_close(IOController* controller) {
         if (auto* awaitable = controller->get_awaitable<AcceptAwaitable>(); awaitable != nullptr) {
             awaitable->m_result = std::unexpected(IOError(kClosed, 0));
             awaitable->cancel_bound_timeout_timer();
+            controller->remove_awaitable(ACCEPT);
             awaitable->m_controller = nullptr;
             accept_waker = std::move(awaitable->m_waker);
         }
     }
+
+    const bool has_filewatch = (static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0;
+    const auto* filewatch_awaitable =
+        has_filewatch ? controller->get_awaitable<FileWatchAwaitable>() : nullptr;
+
     retire_registration_entry(controller);
     const uint8_t armed_mask = static_cast<uint8_t>(
         controller->m_simple_armed_mask |
         controller->m_sequence_armed_mask |
         simple_event_mask(controller->m_type));
-    struct kevent evs[3];
-    int ev_count = 0;
+    std::vector<struct kevent> evs;
+    evs.reserve(4);
     if (sequence_mask_uses_slot(armed_mask, IOController::READ)) {
-        EV_SET(&evs[ev_count++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+        struct kevent ev{};
+        EV_SET(&ev, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+        evs.push_back(ev);
     }
     if (sequence_mask_uses_slot(armed_mask, IOController::WRITE)) {
-        EV_SET(&evs[ev_count++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+        struct kevent ev{};
+        EV_SET(&ev, fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+        evs.push_back(ev);
     }
-    if ((static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0) {
-        EV_SET(&evs[ev_count++], fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
-    }
-    if (ev_count > 0) {
-        const int delete_result = kevent(m_kqueue_fd, evs, ev_count, nullptr, 0, nullptr);
-        if (delete_result < 0 && errno != ENOENT) {
-            detail::store_backend_error(
-                m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
+    if (has_filewatch) {
+        if (filewatch_awaitable != nullptr &&
+            filewatch_awaitable->m_watch_events != nullptr &&
+            !filewatch_awaitable->m_watch_events->empty()) {
+            for (const auto& [watch_fd, _] : *filewatch_awaitable->m_watch_events) {
+                struct kevent ev{};
+                EV_SET(&ev, watch_fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
+                evs.push_back(ev);
+            }
+        } else {
+            struct kevent ev{};
+            EV_SET(&ev, fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
+            evs.push_back(ev);
         }
     }
+    if (!evs.empty()) {
+        for (const auto& ev : evs) {
+            const int delete_result = kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
+            if (delete_result < 0 && errno != ENOENT) {
+                detail::store_backend_error(
+                    m_last_error_code, kNotReady, static_cast<uint32_t>(errno));
+            }
+        }
+    }
+
+    std::vector<Waker> non_accept_wakers;
+    detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
 
     controller->m_type = IOEventType::INVALID;
     controller->m_awaitable[IOController::READ] = nullptr;
@@ -449,11 +493,13 @@ int KqueueReactor::add_close(IOController* controller) {
     const uint32_t close_errno = close_result == 0 ? 0 : static_cast<uint32_t>(errno);
     if (close_result != 0) {
         detail::store_backend_error(m_last_error_code, kDisconnectError, close_errno);
-        return -static_cast<int>(close_errno);
     }
     controller->m_handle = GHandle::invalid();
     accept_waker.wake_up();
-    return 0;
+    for (auto& waker : non_accept_wakers) {
+        waker.wake_up();
+    }
+    return close_result == 0 ? 0 : -static_cast<int>(close_errno);
 }
 
 int KqueueReactor::add_file_read(IOController* controller) {
@@ -510,17 +556,28 @@ int KqueueReactor::add_file_watch(IOController* controller) {
     auto* entry = registration_entry_for_controller(controller);
     if (entry == nullptr) return -1;
 
-    unsigned int fflags = 0;
-    const uint32_t events = static_cast<uint32_t>(awaitable->m_events);
-    if (events & static_cast<uint32_t>(FileWatchEvent::Modify)) fflags |= NOTE_WRITE;
-    if (events & static_cast<uint32_t>(FileWatchEvent::DeleteSelf)) fflags |= NOTE_DELETE;
-    if (events & static_cast<uint32_t>(FileWatchEvent::MoveSelf)) fflags |= NOTE_RENAME;
-    if (events & static_cast<uint32_t>(FileWatchEvent::Attrib)) fflags |= NOTE_ATTRIB;
-    if (events & static_cast<uint32_t>(FileWatchEvent::Modify)) fflags |= NOTE_EXTEND;
+    void* udata = encode_event_token(controller->m_handle.fd, entry->generation);
+    if (awaitable->m_watch_events != nullptr && !awaitable->m_watch_events->empty()) {
+        std::vector<struct kevent> evs;
+        evs.reserve(awaitable->m_watch_events->size());
+        for (const auto& [watch_fd, watch_ev] : *awaitable->m_watch_events) {
+            struct kevent ev{};
+            EV_SET(&ev,
+                   watch_fd,
+                   EVFILT_VNODE,
+                   EV_ADD | EV_CLEAR,
+                   to_kqueue_vnode_fflags(static_cast<uint32_t>(watch_ev)),
+                   0,
+                   udata);
+            evs.push_back(ev);
+        }
+        return kevent(m_kqueue_fd, evs.data(), static_cast<int>(evs.size()), nullptr, 0, nullptr);
+    }
 
+    const unsigned int fflags =
+        to_kqueue_vnode_fflags(static_cast<uint32_t>(awaitable->m_events));
     struct kevent ev;
-    EV_SET(&ev, controller->m_handle.fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0,
-           encode_event_token(controller->m_handle.fd, entry->generation));
+    EV_SET(&ev, controller->m_handle.fd, EVFILT_VNODE, EV_ADD | EV_CLEAR, fflags, 0, udata);
     return kevent(m_kqueue_fd, &ev, 1, nullptr, 0, nullptr);
 }
 
@@ -561,7 +618,16 @@ int KqueueReactor::remove(IOController* controller, IOController::Index slot) {
     if (slot == IOController::READ &&
         (static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0) {
         discard_pending_changes(controller, EVFILT_VNODE);
-        EV_SET(&evs[ev_count++], fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
+        const auto* awaitable = controller->get_awaitable<FileWatchAwaitable>();
+        if (awaitable != nullptr &&
+            awaitable->m_watch_events != nullptr &&
+            !awaitable->m_watch_events->empty()) {
+            for (const auto& [watch_fd, _] : *awaitable->m_watch_events) {
+                delete_one_shot_registration(watch_fd, EVFILT_VNODE);
+            }
+        } else {
+            EV_SET(&evs[ev_count++], fd, EVFILT_VNODE, EV_DELETE, 0, 0, nullptr);
+        }
     }
     controller->m_simple_armed_mask &= static_cast<uint8_t>(~slot_bit);
     controller->m_sequence_armed_mask &= static_cast<uint8_t>(~slot_bit);
@@ -729,7 +795,13 @@ void KqueueReactor::process_event(struct kevent& ev) {
         : nullptr;
     if (!controller || controller->m_type == IOEventType::INVALID ||
         controller->m_handle == GHandle::invalid() ||
-        controller->m_handle.fd != token_fd ||
+        controller->m_handle.fd != token_fd) {
+        return;
+    }
+    const bool is_multi_vnode_watch =
+        ev.filter == EVFILT_VNODE &&
+        (static_cast<uint32_t>(controller->m_type) & FILEWATCH) != 0;
+    if (!is_multi_vnode_watch &&
         static_cast<uintptr_t>(controller->m_handle.fd) != ev.ident) {
         return;
     }
@@ -790,8 +862,20 @@ void KqueueReactor::process_event(struct kevent& ev) {
         if (t & FILEWATCH) {
             auto* awaitable = controller->get_awaitable<FileWatchAwaitable>();
             if (awaitable) {
+                const int fired_fd = static_cast<int>(ev.ident);
+                if (awaitable->m_watch_events != nullptr &&
+                    !awaitable->m_watch_events->empty() &&
+                    awaitable->m_watch_events->find(fired_fd) == awaitable->m_watch_events->end()) {
+                    return;
+                }
                 FileWatchResult result;
                 result.isDir = false;
+                if (awaitable->m_watch_paths != nullptr) {
+                    if (auto path_it = awaitable->m_watch_paths->find(fired_fd);
+                        path_it != awaitable->m_watch_paths->end()) {
+                        result.name = path_it->second;
+                    }
+                }
 
                 uint32_t mask = 0;
                 if (ev.fflags & NOTE_WRITE) mask |= static_cast<uint32_t>(FileWatchEvent::Modify);
@@ -804,7 +888,13 @@ void KqueueReactor::process_event(struct kevent& ev) {
                 awaitable->m_result = std::move(result);
                 const bool completed = awaitable->handle_complete(controller->m_handle);
                 controller->remove_awaitable(FILEWATCH);
-                delete_one_shot_registration(controller->m_handle.fd, EVFILT_VNODE);
+                if (awaitable->m_watch_events != nullptr && !awaitable->m_watch_events->empty()) {
+                    for (const auto& [watch_fd, _] : *awaitable->m_watch_events) {
+                        delete_one_shot_registration(watch_fd, EVFILT_VNODE);
+                    }
+                } else {
+                    delete_one_shot_registration(controller->m_handle.fd, EVFILT_VNODE);
+                }
                 if (controller->m_type == IOEventType::INVALID) {
                     retire_registration_entry(controller);
                 }

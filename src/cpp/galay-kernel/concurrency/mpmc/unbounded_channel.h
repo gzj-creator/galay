@@ -264,7 +264,7 @@ public:
      * @brief 已取得批次或通道已关闭时返回 true。
      * @return 无需挂起时返回 true，否则返回 false
      */
-    bool await_ready() noexcept;
+    bool await_ready();
 
     /**
      * @brief 注册当前协程为接收等待者。
@@ -273,13 +273,13 @@ public:
      * @note 该函数只挂起协程，不阻塞调度器线程。
      */
     template <typename Promise>
-    bool await_suspend(std::coroutine_handle<Promise> handle) noexcept;
+    bool await_suspend(std::coroutine_handle<Promise> handle);
 
     /**
      * @brief 返回消息批次；关闭、超时或等待队列失败通过 IOError 返回。
      * @return 成功时返回 std::vector<T>，失败时返回 IOError 错误
      */
-    std::expected<std::vector<T>, IOError> await_resume() noexcept;
+    std::expected<std::vector<T>, IOError> await_resume();
 
     /**
      * @brief 尝试取消尚未被发送或关闭路径认领的等待者。
@@ -1602,11 +1602,19 @@ private:
             if (block->base.load(std::memory_order_acquire) != expectedBase) {
                 block = block->next.load(std::memory_order_acquire);
             }
+            const bool isLastInBlock =
+                (position & (kSlotsPerBlock - 1)) == (kSlotsPerBlock - 1);
+            Block* nextBlock = (isLastInBlock && (index + 1) < count)
+                ? block->next.load(std::memory_order_acquire)
+                : nullptr;
             T value = *first;
             Slot& slot = block->slots[static_cast<size_t>(
                 position & (kSlotsPerBlock - 1))];
             std::construct_at(slot.value(), std::move(value));
             slot.sequence.store(position + 1, std::memory_order_release);
+            if (nextBlock != nullptr) {
+                block = nextBlock;
+            }
         }
         release_send_publication();
         return true;
@@ -2144,18 +2152,21 @@ inline void UnboundedRecvAwaitable<T>::cancel_pending_on_destroy() noexcept
     if (!m_waiter) {
         return;
     }
-    channel_detail::ChannelWaiterState expected =
-        channel_detail::ChannelWaiterState::kWaiting;
-    if (m_waiter->state.compare_exchange_strong(
-            expected,
-            channel_detail::ChannelWaiterState::kCancelled,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-        m_waiter->completionWaker->clear_waker();
-        m_channel->request_recv_cleanup();
-    } else {
+    for (;;) {
+        channel_detail::ChannelWaiterState expected =
+            channel_detail::ChannelWaiterState::kWaiting;
+        if (m_waiter->state.compare_exchange_strong(
+                expected,
+                channel_detail::ChannelWaiterState::kCancelled,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            m_waiter->completionWaker->clear_waker();
+            m_channel->request_recv_cleanup();
+            break;
+        }
         if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
             detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
+            continue;
         }
         m_waiter->completionWaker->clear_waker();
         if (m_waiter->state.load(std::memory_order_acquire) ==
@@ -2164,6 +2175,7 @@ inline void UnboundedRecvAwaitable<T>::cancel_pending_on_destroy() noexcept
             m_channel->requeue_unconsumed_value(std::move(*m_waiter->value));
             m_waiter->value.reset();
         }
+        break;
     }
     m_waiter.reset();
 }
@@ -2188,7 +2200,7 @@ inline void UnboundedRecvAwaitable<T>::mark_timeout() noexcept
 }
 
 template <UnboundedValue T>
-inline bool UnboundedRecvBatchAwaitable<T>::await_ready() noexcept
+inline bool UnboundedRecvBatchAwaitable<T>::await_ready()
 {
     if (auto values = m_channel->try_recv_batch(m_count); values.has_value()) {
         m_ready.emplace(std::move(*values));
@@ -2206,7 +2218,7 @@ inline bool UnboundedRecvBatchAwaitable<T>::await_ready() noexcept
 template <UnboundedValue T>
 template <typename Promise>
 inline bool UnboundedRecvBatchAwaitable<T>::await_suspend(
-    std::coroutine_handle<Promise> handle) noexcept
+    std::coroutine_handle<Promise> handle)
 {
     auto* channel = m_channel;
     if (auto values = channel->try_recv_batch(m_count); values.has_value()) {
@@ -2234,7 +2246,7 @@ inline bool UnboundedRecvBatchAwaitable<T>::await_suspend(
 
 template <UnboundedValue T>
 inline std::expected<std::vector<T>, IOError>
-UnboundedRecvBatchAwaitable<T>::await_resume() noexcept
+UnboundedRecvBatchAwaitable<T>::await_resume()
 {
     m_resumed = true;
     if (m_ready.has_value()) {
@@ -2249,7 +2261,7 @@ UnboundedRecvBatchAwaitable<T>::await_resume() noexcept
         m_waiter->completionWaker->clear_waker();
         if (state == channel_detail::ChannelWaiterState::kFulfilled && m_waiter->value.has_value()) {
             std::vector<T> values;
-            values.reserve(m_count);
+            values.reserve(std::min<size_t>(m_count, 256));
             values.push_back(std::move(*m_waiter->value));
             m_waiter->value.reset();
             while (values.size() < m_count) {
@@ -2298,18 +2310,21 @@ inline void UnboundedRecvBatchAwaitable<T>::cancel_pending_on_destroy() noexcept
     if (!m_waiter) {
         return;
     }
-    channel_detail::ChannelWaiterState expected =
-        channel_detail::ChannelWaiterState::kWaiting;
-    if (m_waiter->state.compare_exchange_strong(
-            expected,
-            channel_detail::ChannelWaiterState::kCancelled,
-            std::memory_order_acq_rel,
-            std::memory_order_acquire)) {
-        m_waiter->completionWaker->clear_waker();
-        m_channel->request_recv_cleanup();
-    } else {
+    for (;;) {
+        channel_detail::ChannelWaiterState expected =
+            channel_detail::ChannelWaiterState::kWaiting;
+        if (m_waiter->state.compare_exchange_strong(
+                expected,
+                channel_detail::ChannelWaiterState::kCancelled,
+                std::memory_order_acq_rel,
+                std::memory_order_acquire)) {
+            m_waiter->completionWaker->clear_waker();
+            m_channel->request_recv_cleanup();
+            break;
+        }
         if (expected == channel_detail::ChannelWaiterState::kFulfilling) {
             detail::wait_for_unbounded_channel_fulfillment(*m_waiter);
+            continue;
         }
         m_waiter->completionWaker->clear_waker();
         if (m_waiter->state.load(std::memory_order_acquire) ==
@@ -2318,6 +2333,7 @@ inline void UnboundedRecvBatchAwaitable<T>::cancel_pending_on_destroy() noexcept
             m_channel->requeue_unconsumed_value(std::move(*m_waiter->value));
             m_waiter->value.reset();
         }
+        break;
     }
     m_waiter.reset();
 }

@@ -32,100 +32,97 @@ namespace detail
 {
 
 struct PostgresPoolAwaitableTraits;
-class PostgresPoolSharedState;
 
-struct PostgresPoolWaiter
+struct PostgresSlotPoolPolicy
 {
-    PostgresPoolWaiter(std::shared_ptr<PostgresPoolSharedState> state,
-                       galay::kernel::Waker waiter_waker,
-                       galay::kernel::IOScheduler* fallback_sched = nullptr) noexcept
-        : pool_state(std::move(state))
-        , waker(std::move(waiter_waker))
-        , fallback_io_scheduler(fallback_sched)
+    using Client = AsyncPostgresClient<>;
+    using ConnectConfig = PostgresConfig;
+    using AsyncConfig = AsyncPostgresConfig;
+    using PoolConfig = PostgresConnectionPoolConfig;
+    using Error = PostgresError;
+    using IOScheduler = galay::kernel::IOScheduler;
+    using Waker = galay::kernel::Waker;
+    using DeferredWaker = galay::kernel::detail::DeferredWaker;
+    using TaskVoid = galay::kernel::Task<void>;
+    using TaskRef = galay::kernel::TaskRef;
+
+    static constexpr bool kPreallocateMinConnections = true;
+
+    static ConnectConfig move_connect_config(PoolConfig& cfg) noexcept
     {
+        return std::move(cfg.postgres_config);
+    }
+    static AsyncConfig move_async_config(PoolConfig& cfg) noexcept
+    {
+        return std::move(cfg.async_config);
+    }
+    static size_t min_connections(const PoolConfig& cfg) noexcept { return cfg.min_connections; }
+    static size_t max_connections(const PoolConfig& cfg) noexcept { return cfg.max_connections; }
+
+    static bool is_current_io_scheduler() noexcept
+    {
+        auto* cur = galay::kernel::detail::current_scheduler();
+        return cur != nullptr && cur->type() == galay::kernel::kIOScheduler;
+    }
+    static IOScheduler* current_io_scheduler_or(IOScheduler* fallback) noexcept
+    {
+        auto* cur = galay::kernel::detail::current_scheduler();
+        return (cur != nullptr && cur->type() == galay::kernel::kIOScheduler)
+            ? static_cast<IOScheduler*>(cur)
+            : fallback;
+    }
+    static bool is_current_scheduler(const IOScheduler* target) noexcept
+    {
+        return galay::kernel::detail::current_scheduler() ==
+               static_cast<const galay::kernel::Scheduler*>(target);
+    }
+    static IOScheduler* as_io_scheduler(galay::kernel::Scheduler* sched) noexcept
+    {
+        return (sched != nullptr && sched->type() == galay::kernel::kIOScheduler)
+            ? static_cast<IOScheduler*>(sched)
+            : nullptr;
+    }
+    static bool schedule_task(IOScheduler* target, TaskVoid task)
+    {
+        return galay::kernel::schedule_task(target, std::move(task));
     }
 
-    ~PostgresPoolWaiter();
+    static bool is_reusable_idle(Client& client) noexcept
+    {
+        return !client.is_closed() &&
+               client.transaction_status() == 'I' &&
+               client.ring_buffer().readable() == 0 &&
+               !client.has_pending_large_frame() &&
+               !client.has_in_flight_io();
+    }
 
-    PostgresPoolWaiter(const PostgresPoolWaiter&) = delete;
-    PostgresPoolWaiter& operator=(const PostgresPoolWaiter&) = delete;
-
-    std::shared_ptr<PostgresPoolSharedState> pool_state;
-    galay::kernel::detail::DeferredWaker waker;
-    galay::kernel::IOScheduler* fallback_io_scheduler = nullptr;
-    std::atomic<AsyncPostgresClient<>*> client{nullptr};
-    std::optional<PostgresError> connect_error;
-    std::atomic<bool> needs_reconnect{false};
-    std::atomic<galay::utils::detail::PoolWaiterPhase> phase{
-        galay::utils::detail::PoolWaiterPhase::kSuspending};
-    std::atomic<bool> claimed{false};
+    static Error make_missing_slot_error()
+    {
+        return PostgresError(PostgresErrorType::kInternal, "Missing PostgreSQL pool slot");
+    }
+    static Error make_pool_closed_error(bool during_connect)
+    {
+        return PostgresError(
+            PostgresErrorType::kConnectionClosed,
+            during_connect
+                ? "PostgreSQL connection pool closed during connect"
+                : "PostgreSQL connection pool is closed");
+    }
+    static Error make_connect_without_value_error()
+    {
+        return PostgresError(
+            PostgresErrorType::kInternal, "Connect awaitable resumed without a final value");
+    }
+    static Error make_schedule_reconnect_error()
+    {
+        return PostgresError(
+            PostgresErrorType::kInternal, "Failed to schedule PostgreSQL pool reconnect");
+    }
 };
 
-class PostgresPoolSharedState : public std::enable_shared_from_this<PostgresPoolSharedState>
-{
-public:
-    PostgresPoolSharedState(galay::kernel::IOScheduler* scheduler,
-                            PostgresConnectionPoolConfig config);
-    ~PostgresPoolSharedState();
-
-    PostgresPoolSharedState(const PostgresPoolSharedState&) = delete;
-    PostgresPoolSharedState& operator=(const PostgresPoolSharedState&) = delete;
-
-    void shutdown() noexcept;
-
-    [[nodiscard]] size_t max_connections() const noexcept { return m_max_connections; }
-    [[nodiscard]] size_t size() const noexcept
-    {
-        return m_total_connections.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] size_t idle_count() const noexcept
-    {
-        return m_idle_connections.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool is_closed() const noexcept
-    {
-        return m_closed.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool is_on_owner_scheduler() const noexcept;
-    [[nodiscard]] const PostgresConfig& postgres_config() const noexcept
-    {
-        return m_postgres_config;
-    }
-    [[nodiscard]] galay::kernel::IOScheduler* scheduler() const noexcept { return m_scheduler; }
-
-    void prepare_slot_for_connect_on_owner(AsyncPostgresClient<>* client);
-    AsyncPostgresClient<>* try_acquire();
-    AsyncPostgresClient<>* create_client();
-    void recycle_disconnected(AsyncPostgresClient<>* client);
-    void return_disconnected_slot(AsyncPostgresClient<>* client);
-    [[nodiscard]] bool has_available_slot() const noexcept;
-    bool enqueue_waiter(std::shared_ptr<PostgresPoolWaiter> waiter);
-    bool wake_one_waiter();
-    bool fail_one_waiter();
-    void release(AsyncPostgresClient<>* client);
-    bool dispatch_waiter_reconnect(std::shared_ptr<PostgresPoolWaiter> waiter);
-
-private:
-    size_t find_slot_index(const AsyncPostgresClient<>* client) const noexcept;
-
-    galay::kernel::IOScheduler* m_scheduler = nullptr;
-    PostgresConfig m_postgres_config;
-    AsyncPostgresConfig m_async_config;
-    size_t m_min_connections = 0;
-    size_t m_max_connections = 0;
-    std::atomic<bool> m_closed{false};
-
-    moodycamel::ConcurrentQueue<AsyncPostgresClient<>*> m_idle_clients;
-    moodycamel::ConcurrentQueue<AsyncPostgresClient<>*> m_disconnected_clients;
-    moodycamel::ConcurrentQueue<std::shared_ptr<PostgresPoolWaiter>> m_waiters;
-    std::vector<std::unique_ptr<AsyncPostgresClient<>>> m_all_clients;
-    std::unique_ptr<std::atomic<AsyncPostgresClient<>*>[]> m_slot_ptrs;
-    std::unique_ptr<std::atomic<bool>[]> m_slot_dirty;
-    std::atomic<size_t> m_total_connections{0};
-    std::atomic<size_t> m_idle_connections{0};
-    std::atomic<size_t> m_disconnected_connections{0};
-    std::atomic<size_t> m_waiter_count{0};
-};
+using PostgresPoolWaiter = galay::utils::detail::AsyncSlotPoolWaiter<PostgresSlotPoolPolicy>;
+using PostgresPoolSharedState =
+    galay::utils::detail::AsyncSlotPoolSharedState<PostgresSlotPoolPolicy>;
 
 } // namespace detail
 

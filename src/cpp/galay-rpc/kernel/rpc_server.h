@@ -37,9 +37,12 @@
 #include "../../galay-kernel/async/async_dns.h"
 #include "../../galay-kernel/async/async_tcp.h"
 #include "../../galay-kernel/async/async_waiter.h"
+#include "../../galay-kernel/common/sleep.hpp"
+#include <cerrno>
 #include <sys/socket.h>
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <expected>
 #include <limits>
 #include <memory>
@@ -677,7 +680,7 @@ private:
             }
 
             const uint32_t stream_id = init_frame.stream_id();
-            RpcStream stream(socket, ring_buffer, stream_id);
+            RpcStream stream(socket, ring_buffer, stream_id, m_config.stream_limits);
 
             if (init_frame.message_type() != RpcMessageType::STREAM_INIT) {
                 record_last_error(RpcErrorCode::kInvalidRequest);
@@ -821,11 +824,18 @@ private:
                 if (!m_running.load(std::memory_order_acquire)) {
                     break;
                 }
+                const uint32_t sys_err = static_cast<uint32_t>(accept_result.error().code() >> 32);
                 const RpcError accept_err = RpcError::from(accept_result.error());
                 record_last_error(accept_err);
                 RPC_LOG_WARN("[server] [accept] [fail]",
                              "error={}",
                              accept_err.message());
+                if (sys_err == EBADF || sys_err == EINVAL || sys_err == ENOTSOCK) {
+                    break;
+                }
+                if (sys_err == EMFILE || sys_err == ENFILE || sys_err == ENOMEM || sys_err == ENOBUFS) {
+                    co_await galay::kernel::sleep(std::chrono::milliseconds(10));
+                }
                 continue;
             }
             if (!m_running.load(std::memory_order_acquire)) {
@@ -878,13 +888,21 @@ private:
         std::optional<RpcContext> ctx;
     };
 
+    struct PendingInFlightHandoff {
+        std::unique_ptr<InFlightSlot> slot;
+        JoinHandle<void> handle;
+    };
+
     struct ConnPipelineState {
+        static constexpr size_t kMaxRetainedSlotBufferCapacity = 64 * 1024;
+
         RpcServer* server = nullptr;
         RpcConn* conn = nullptr;
         Scheduler* scheduler = nullptr;
         std::vector<char> write_buf;
         std::vector<char> sending_buf;
         std::vector<std::unique_ptr<InFlightSlot>> free_slots;
+        std::deque<PendingInFlightHandoff> pending_handoffs;
         AsyncWaiter<void>* capacity_waiter = nullptr;
         AsyncWaiter<void>* drained_waiter = nullptr;
         AsyncWaiter<void>* write_idle_waiter = nullptr;
@@ -903,6 +921,17 @@ private:
         }
 
         void recycle_slot(std::unique_ptr<InFlightSlot> slot) {
+            if (!slot) {
+                return;
+            }
+            slot->ctx.reset();
+            if (slot->body_storage.capacity() > kMaxRetainedSlotBufferCapacity) {
+                std::vector<char>().swap(slot->body_storage);
+            } else {
+                slot->body_storage.clear();
+            }
+            slot->request.shrink_payload_if_oversized(kMaxRetainedSlotBufferCapacity);
+            slot->response.shrink_payload_if_oversized(kMaxRetainedSlotBufferCapacity);
             if (free_slots.size() < 64) {
                 free_slots.push_back(std::move(slot));
             }
@@ -1006,9 +1035,15 @@ private:
         co_return;
     }
 
-    Task<void> complete_inflight_request(ConnPipelineState* state,
-                                         std::unique_ptr<InFlightSlot> slot,
-                                         JoinHandle<void> handle) {
+    Task<void> complete_inflight_request(ConnPipelineState* state) {
+        if (state == nullptr || state->pending_handoffs.empty()) {
+            co_return;
+        }
+        PendingInFlightHandoff handoff = std::move(state->pending_handoffs.front());
+        state->pending_handoffs.pop_front();
+        std::unique_ptr<InFlightSlot> slot = std::move(handoff.slot);
+        JoinHandle<void> handle = std::move(handoff.handle);
+
         auto join_res = co_await std::move(handle);
         if (!join_res.has_value()) {
             record_last_error(RpcError(RpcErrorCode::kInternalError, join_res.error().message()));
@@ -1247,9 +1282,10 @@ private:
                         }
                     }
                     rb.consume(RPC_HEADER_SIZE);
-                    slot->body_storage.resize(header.m_body_length);
+                    const size_t body_len = static_cast<size_t>(header.m_body_length);
+                    const size_t avail = std::min(body_len, rb.readable());
+                    detail::prepare_progressive_oversized_buffer(slot->body_storage, body_len, avail);
                     size_t filled = 0;
-                    const size_t avail = std::min(static_cast<size_t>(header.m_body_length), rb.readable());
                     if (avail > 0) {
                         std::array<struct iovec, 2> rem_iovs{};
                         const size_t rem_cnt = rb.get_read_iovecs(rem_iovs);
@@ -1262,10 +1298,16 @@ private:
                         filled = avail;
                     }
                     state.reading_batch = false;
-                    while (filled < header.m_body_length && m_running.load(std::memory_order_acquire)) {
+                    while (filled < body_len && m_running.load(std::memory_order_acquire)) {
+                        if (filled == slot->body_storage.size()) {
+                            const size_t next_cap = std::min(
+                                body_len,
+                                std::max(detail::kRpcOversizedInitialAlloc, slot->body_storage.size() * 2));
+                            slot->body_storage.resize(next_cap);
+                        }
                         auto r = co_await conn.socket().recv(
                             slot->body_storage.data() + filled,
-                            header.m_body_length - filled);
+                            slot->body_storage.size() - filled);
                         if (!r.has_value()) {
                             record_last_error(detail::map_rpc_read_error(r.error()));
                             state.conn_failed = true;
@@ -1377,9 +1419,19 @@ private:
                         }
                     } else {
                         ++state.in_flight;
-                        if (!schedule_task_immediately(
-                                scheduler,
-                                complete_inflight_request(&state, std::move(slot), std::move(handle)))) {
+                        Task<void> completion_task = complete_inflight_request(&state);
+                        state.pending_handoffs.push_back(
+                            PendingInFlightHandoff{std::move(slot), std::move(handle)});
+                        if (!schedule_task_immediately(scheduler, std::move(completion_task))) {
+                            PendingInFlightHandoff failed_handoff =
+                                std::move(state.pending_handoffs.back());
+                            state.pending_handoffs.pop_back();
+                            state.reading_batch = false;
+                            // handler_task 已被调度并持有 *slot->ctx 引用；必须等待其结束后再释放 slot，杜绝 UAF。
+                            auto join_res = co_await std::move(failed_handoff.handle);
+                            (void)join_res;
+                            failed_handoff.slot->ctx.reset();
+                            state.recycle_slot(std::move(failed_handoff.slot));
                             --state.in_flight;
                             record_last_error(
                                 RpcError(RpcErrorCode::kInternalError, "Failed to dispatch RPC handler"));

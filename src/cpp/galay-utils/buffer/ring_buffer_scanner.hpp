@@ -159,7 +159,8 @@ inline size_t scan_contiguous_slice(
     size_t total_len,
     bool is_contiguous_all,
     StepFn& step_fn,
-    RingScanOutcome<ErrorT>& outcome) {
+    RingScanOutcome<ErrorT>& outcome,
+    bool* deferred_error = nullptr) {
     size_t cursor = 0;
     while (cursor < total_len) {
         auto step = invoke_ring_scan_step<ErrorT>(
@@ -182,6 +183,8 @@ inline size_t scan_contiguous_slice(
         }
         if (outcome.delivered == 0) {
             outcome.error = std::move(step.error);
+        } else if (deferred_error != nullptr) {
+            *deferred_error = true;
         }
         break;
     }
@@ -218,15 +221,16 @@ inline RingScanOutcome<ErrorT> scan_ring_buffer_frames(
         }
 
         const size_t len0 = segs[0].size();
+        bool deferred_error = false;
         const size_t cursor = detail::scan_contiguous_slice<ErrorT>(
-            segs[0].data(), len0, seg_count == 1, step_fn, outcome);
+            segs[0].data(), len0, seg_count == 1, step_fn, outcome, &deferred_error);
         if (outcome.error.has_value()) {
             return outcome;
         }
         if (cursor > 0) {
             ring_buffer.consume(cursor);
         }
-        if (outcome.stopped) {
+        if (outcome.stopped || deferred_error) {
             return outcome;
         }
         if (cursor == len0 && seg_count == 2) {

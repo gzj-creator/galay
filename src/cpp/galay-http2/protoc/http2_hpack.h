@@ -201,6 +201,8 @@ public:
 
     // 设置动态表最大大小
     void set_max_table_size(size_t size);
+    bool has_pending_table_size_update() const noexcept { return m_table_size_update_pending; }
+    std::string take_pending_table_size_update();
 
     // 控制字面字符串是否启用长度守卫的 Huffman 编码（默认启用）
     void set_use_huffman(bool enable) noexcept { m_use_huffman = enable; }

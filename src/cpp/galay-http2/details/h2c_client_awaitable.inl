@@ -146,25 +146,8 @@ void H2cUpgradeAwaitable<Strategy>::cleanup_inner_if_armed()
 template<RingBufferBackendStrategy Strategy>
 void H2cUpgradeAwaitable<Strategy>::discard_transport(H2cClient<Strategy>& client)
 {
-    if (client.m_conn != nullptr) {
-        if (client.m_conn->socket().handle().fd >= 0) {
-            const int close_result = ::close(client.m_conn->socket().handle().fd);
-            if (close_result != 0) {
-                client.m_upgrade_result = std::unexpected(Http2Error(
-                    Http2ErrorCode::kConnectError,
-                    "failed to close upgraded h2c connection fd"));
-            }
-        }
-        client.m_conn.reset();
-    }
-    if (client.m_socket != nullptr && client.m_socket->handle().fd >= 0) {
-        const int close_result = ::close(client.m_socket->handle().fd);
-        if (close_result != 0) {
-            client.m_upgrade_result = std::unexpected(Http2Error(
-                Http2ErrorCode::kConnectError,
-                "failed to close h2c socket fd"));
-        }
-    }
+    // AsyncTcpSocket 析构函数自动单次关闭 fd 并置 invalid，避免手工 ::close 触发 Double-Close
+    client.m_conn.reset();
     client.m_socket.reset();
     client.m_ring_buffer.reset();
     client.m_upgraded = false;
@@ -175,6 +158,9 @@ bool H2cUpgradeAwaitable<Strategy>::finalize_transport(
     H2cClient<Strategy>& client,
     Scheduler* scheduler)
 {
+    if (scheduler == nullptr) {
+        scheduler = client.m_scheduler;
+    }
     if (scheduler == nullptr || client.m_socket == nullptr || client.m_ring_buffer == nullptr) {
         return false;
     }

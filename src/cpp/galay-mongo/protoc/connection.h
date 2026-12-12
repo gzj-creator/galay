@@ -134,6 +134,18 @@ public:
      */
     int fd() const { return m_socket_fd; }
 
+    /**
+     * @brief 更新后续读写操作的轮询等待超时（毫秒，0 表示无限等待）
+     * @param timeout_ms 超时时间（毫秒）
+     */
+    void set_op_timeout_ms(uint32_t timeout_ms) noexcept { m_op_timeout_ms = timeout_ms; }
+
+    /**
+     * @brief 获取当前读写操作的轮询等待超时（毫秒）
+     * @return 超时时间（毫秒）
+     */
+    uint32_t op_timeout_ms() const noexcept { return m_op_timeout_ms; }
+
 private:
     /**
      * @brief 确保缓冲区中至少有 n 字节数据
@@ -158,6 +170,7 @@ private:
 
     galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> m_recv_ring;         ///< 接收环形缓冲区
     std::string m_decode_buffer;                    ///< 解码用的临时缓冲区
+    uint32_t m_op_timeout_ms = 0;                   ///< 单次读写等待超时（毫秒）
     int m_socket_fd;                                ///< 底层 socket 文件描述符
     bool m_connected;                               ///< 连接状态标志
 

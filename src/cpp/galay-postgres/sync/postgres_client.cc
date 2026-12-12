@@ -713,6 +713,20 @@ PostgresClient::try_extract_message()
             return;
         }
         size_t remaining = m_large_frame_expected - m_large_frame_buf.size();
+        size_t avail_to_take = 0;
+        for (size_t i = 0; i < count && avail_to_take < remaining; ++i) {
+            avail_to_take += std::min(iovecs[i].iov_len, remaining - avail_to_take);
+        }
+        if (avail_to_take > 0) {
+            const size_t needed = m_large_frame_buf.size() + avail_to_take;
+            if (needed > m_large_frame_buf.capacity()) {
+                const size_t doubled = m_large_frame_buf.capacity() > (m_large_frame_expected / 2)
+                    ? m_large_frame_expected
+                    : std::max<size_t>(1ULL << 20, m_large_frame_buf.capacity() * 2);
+                m_large_frame_buf.reserve(
+                    std::min(m_large_frame_expected, std::max(needed, doubled)));
+            }
+        }
         size_t consumed = 0;
         for (size_t i = 0; i < count && remaining > 0; ++i) {
             const size_t take = std::min(iovecs[i].iov_len, remaining);
@@ -788,7 +802,7 @@ PostgresClient::try_extract_message()
     if (total_length > m_recv_ring_buffer.capacity()) {
         m_large_frame_expected = total_length;
         m_large_frame_buf.clear();
-        m_large_frame_buf.reserve(total_length);
+        m_large_frame_buf.reserve(std::min<size_t>(total_length, 1ULL << 20));
         drain_into_large();
         if (m_large_frame_buf.size() < total_length) {
             return std::optional<Message>{};
@@ -916,6 +930,13 @@ PostgresResult PostgresClient::receive_result_until_ready()
             }
             command_completed = true;
             break;
+        case protocol::kMsgParameterDescription: {
+            if (!m_parser.parse_parameter_description(message.payload.data(), message.payload.size())) {
+                close_socket();
+                return std::unexpected(protocol_error("Malformed ParameterDescription"));
+            }
+            break;
+        }
         case protocol::kMsgParseComplete:
         case protocol::kMsgBindComplete:
         case protocol::kMsgNoData:
@@ -996,10 +1017,12 @@ PostgresBatchResult PostgresClient::batch(std::span<const protocol::PostgresComm
         iovecs.push_back({.iov_base = const_cast<char*>(command.encoded.data()),
                           .iov_len = command.encoded.size()});
     }
-    if (expected_ready == 0) {
+    if (expected_ready == 0 ||
+        (commands.back().kind != protocol::PostgresCommandKind::Query &&
+         commands.back().kind != protocol::PostgresCommandKind::Sync)) {
         return std::unexpected(PostgresError(
             PostgresErrorType::kInvalidParam,
-            "Batch must contain a Query or Sync ReadyForQuery boundary"));
+            "Batch must terminate with a Query or Sync ReadyForQuery boundary"));
     }
     auto sent = send_allv(iovecs);
     if (!sent) {

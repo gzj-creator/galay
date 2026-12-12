@@ -5343,6 +5343,21 @@ void HpackEncoder::encode_field_stateless(const Http2HeaderField& field, std::st
     encode_literal(static_idx, field.name, field.value, 4, 0x00, output);
 }
 
+std::string HpackEncoder::take_pending_table_size_update()
+{
+    std::string output;
+    if (!m_table_size_update_pending) {
+        return output;
+    }
+    if (m_min_pending_table_size < m_pending_table_size) {
+        encode_integer(static_cast<uint32_t>(m_min_pending_table_size), 5, 0x20, output);
+    }
+    encode_integer(static_cast<uint32_t>(m_pending_table_size), 5, 0x20, output);
+    m_table_size_update_pending = false;
+    m_min_pending_table_size = SIZE_MAX;
+    return output;
+}
+
 std::string HpackEncoder::encode(const std::vector<Http2HeaderField>& headers)
 {
     std::string output;
@@ -5350,12 +5365,7 @@ std::string HpackEncoder::encode(const std::vector<Http2HeaderField>& headers)
     
     // 如果有待处理的表大小更新（RFC 7541 §4.1：若期间出现更小中间值，需先编码最小水线再编码终值）
     if (m_table_size_update_pending) {
-        if (m_min_pending_table_size < m_pending_table_size) {
-            encode_integer(static_cast<uint32_t>(m_min_pending_table_size), 5, 0x20, output);
-        }
-        encode_integer(static_cast<uint32_t>(m_pending_table_size), 5, 0x20, output);
-        m_table_size_update_pending = false;
-        m_min_pending_table_size = SIZE_MAX;
+        output.append(take_pending_table_size_update());
     }
     
     for (const auto& field : headers) {
@@ -5676,7 +5686,14 @@ HpackDecoder::decode_request_target(const uint8_t* data, size_t length)
     if (!status) {
         return std::unexpected(status.error());
     }
-    if (header_invalid) {
+    if (header_invalid || !seen_method) {
+        return std::unexpected(Http2ErrorCode::kProtocolError);
+    }
+    if (target.method == "CONNECT") {
+        if (!seen_authority || seen_scheme || seen_path) {
+            return std::unexpected(Http2ErrorCode::kProtocolError);
+        }
+    } else if (!seen_scheme || !seen_path) {
         return std::unexpected(Http2ErrorCode::kProtocolError);
     }
     return target;

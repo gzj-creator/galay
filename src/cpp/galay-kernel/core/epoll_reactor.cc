@@ -367,6 +367,7 @@ int EpollReactor::update_registration(IOController* controller, uint32_t events)
 int EpollReactor::flush_pending_changes() {
     // FIX: 收集所有需要执行的恢复能力，避免在遍历期间修改状态
     std::vector<ResumeCapability> resumes_to_execute;
+    std::vector<Waker> wakers_to_wake;
     int first_error = 0;
 
     size_t index = 0;
@@ -397,11 +398,10 @@ int EpollReactor::flush_pending_changes() {
         }
         detail::store_backend_error(m_last_error_code, kNotReady, error);
         if (events == EPOLLET) {
-            // FIX: 安全执行所有收集的恢复
-            for (auto& resume : resumes_to_execute) {
-                std::move(resume).resume();
-            }
-            return ret;
+            controller->m_registered_events = 0;
+            erase_pending_change(index);
+            retire_registration_entry(controller);
+            continue;
         }
         if ((static_cast<uint32_t>(controller->m_type) & ACCEPT) != 0) {
             auto* awaitable = controller->get_awaitable<AcceptAwaitable>();
@@ -418,18 +418,22 @@ int EpollReactor::flush_pending_changes() {
                     continue;
                 }
                 detail::store_backend_error(m_last_error_code, kNotReady, EINVAL);
+                continue;
             }
         }
-        // FIX: 安全执行所有收集的恢复
-        for (auto& resume : resumes_to_execute) {
-            std::move(resume).resume();
-        }
-        return -static_cast<int>(error);
+        // 非 ACCEPT 注册失败（或 ACCEPT 已被其他路径完成）：必须移除坏条目，
+        // 避免 m_pending_changes 头部永久卡死导致 100% CPU 死循环并饿死同线程健康连接。
+        erase_pending_change(index);
+        fail_parked_controller_awaitables(controller, wakers_to_wake);
+        retire_registration_entry(controller);
     }
 
     // FIX: 安全执行所有恢复（此时不再遍历 m_pending_changes）
     for (auto& resume : resumes_to_execute) {
         std::move(resume).resume();
+    }
+    for (auto& waker : wakers_to_wake) {
+        waker.wake_up();
     }
     return first_error;
 }
@@ -703,6 +707,9 @@ int EpollReactor::add_close(IOController* controller) {
         }
     }
 
+    std::vector<Waker> non_accept_wakers;
+    detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
+
     controller->m_type = IOEventType::INVALID;
     controller->m_awaitable[IOController::READ] = nullptr;
     controller->m_awaitable[IOController::WRITE] = nullptr;
@@ -717,6 +724,9 @@ int EpollReactor::add_close(IOController* controller) {
     const int close_error = close_result == 0 ? 0 : (errno == 0 ? -1 : -errno);
     controller->m_handle = GHandle::invalid();
     if (accept_resume) { std::move(*accept_resume).resume(); }
+    for (auto& waker : non_accept_wakers) {
+        waker.wake_up();
+    }
     return close_error;
 }
 
@@ -921,16 +931,18 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                         aio_awaitable->m_results.assign(expected_events, 0);
                     }
 
-                    while (aio_awaitable->m_completed_count < expected_events) {
-                        const size_t remaining = expected_events - aio_awaitable->m_completed_count;
-                        std::vector<struct io_event> events(remaining);
+                    struct io_event events[64];
+                    for (;;) {
                         timespec timeout{0, 0};
                         const int num_events = io_getevents(aio_awaitable->m_aio_ctx,
                                                             0,
-                                                            static_cast<long>(events.size()),
-                                                            events.data(),
+                                                            64,
+                                                            events,
                                                             &timeout);
                         if (num_events < 0) {
+                            if (num_events == -EINTR) {
+                                continue;
+                            }
                             aio_awaitable->m_result = std::unexpected(
                                 IOError(kReadFailed, static_cast<uint32_t>(-num_events)));
                             should_wake = true;
@@ -941,11 +953,25 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                         }
                         for (int i = 0; i < num_events; ++i) {
                             const auto& io_ev = events[static_cast<size_t>(i)];
-                            const size_t idx = static_cast<size_t>(reinterpret_cast<uintptr_t>(io_ev.data));
+                            const uintptr_t raw = reinterpret_cast<uintptr_t>(io_ev.data);
+                            const uint32_t ev_gen = static_cast<uint32_t>(raw >> 32);
+                            const size_t idx = static_cast<size_t>(raw & 0xFFFFFFFFu);
+                            if (ev_gen != aio_awaitable->m_batch_gen) {
+                                continue;
+                            }
                             if (idx < expected_events) {
                                 aio_awaitable->m_results[idx] = static_cast<ssize_t>(io_ev.res);
                             }
                             ++aio_awaitable->m_completed_count;
+                        }
+                    }
+
+                    if (!should_wake && aio_awaitable->m_submitted_count < expected_events) {
+                        const int sub_ret = aio_awaitable->submit_remaining();
+                        if (sub_ret < 0) {
+                            aio_awaitable->m_result = std::unexpected(
+                                IOError(kWriteFailed, static_cast<uint32_t>(-sub_ret)));
+                            should_wake = true;
                         }
                     }
 

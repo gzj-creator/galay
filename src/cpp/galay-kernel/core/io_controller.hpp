@@ -324,13 +324,18 @@ struct SqeRequestHandle {
     struct io_uring_sqe* sqe_ptr = nullptr;  ///< 当前提交周期尚未入核的 SQE 槽位（仅提交前有效）
     uint64_t submit_epoch = 0;  ///< 挂载 SQE 时的 reactor 提交纪元
     uint64_t generation = 0;  ///< 本次提交时观测到的 generation
-    IOEventType multishot_type = IOEventType::INVALID;  ///< 持久请求的结果类型；owner 失效后仍可识别 accepted fd。
+    IOEventType multishot_type = IOEventType::INVALID;  ///< 持久请求或托管 accept 的结果类型；owner 失效后仍可识别 accepted fd。
     bool persistent = false;  ///< 是否绑定到会产生多次 CQE 的持久请求
+    bool cancelled = false;  ///< 是否已被 remove() 取消，晚到 CQE 仅回收资源不再唤醒 awaitable
+    bool poll_mode = false;  ///< 是否通过 POLL_ADD 就绪驱动并在 CQE 到达后非阻塞执行系统调用
+    bool borrowed_dma = false;  ///< 是否向内核传递了借用的文件 DMA 缓冲区（仅 FILEREAD/FILEWRITE 需要同步排空）
     bool notify_expected = false;  ///< 当前请求是否还在等待 zero-copy notification CQE
     bool notify_received = false;  ///< 是否已经收到 zero-copy notification CQE
     bool result_completed = false;  ///< 是否已收到业务结果 CQE
     int result_value = 0;  ///< 延迟到 notification 后交付的业务结果
     unsigned result_flags = 0;  ///< 延迟结果的 CQE flags（不含 notification 标记）
+    socklen_t addr_len = 0;  ///< 托管 connect/accept 地址长度（生命周期与 handle 绑定）
+    sockaddr_storage addr_storage{};  ///< 托管 connect/accept 地址存储，避免借用协程帧内存
 
     /**
      * @brief 将请求句柄归还到所属池
@@ -418,11 +423,15 @@ struct SqeHandleArena {
         handle->generation = 0;
         handle->multishot_type = IOEventType::INVALID;
         handle->persistent = false;
+        handle->cancelled = false;
+        handle->poll_mode = false;
+        handle->borrowed_dma = false;
         handle->notify_expected = false;
         handle->notify_received = false;
         handle->result_completed = false;
         handle->result_value = 0;
         handle->result_flags = 0;
+        handle->addr_len = 0;
         handle->next_free = m_free;
         m_free = handle;
     }
@@ -774,6 +783,7 @@ struct IOController {
         m_accept_multishot_handle = nullptr;
         m_recv_multishot_handle = nullptr;
         m_recvfrom_multishot_handle = nullptr;
+        m_uring_multishot_scheduler = nullptr;
         m_accept_multishot_armed = false;
         m_recv_multishot_armed = false;
         m_recvfrom_multishot_armed = false;
@@ -1130,6 +1140,7 @@ struct IOController {
     SqeRequestHandle* m_accept_multishot_handle = nullptr;  ///< 当前 listener 持有的 multishot accept handle
     SqeRequestHandle* m_recv_multishot_handle = nullptr;  ///< 当前 socket 持有的 multishot recv handle
     SqeRequestHandle* m_recvfrom_multishot_handle = nullptr;  ///< 当前 UDP socket 持有的 multishot recvmsg handle
+    Scheduler* m_uring_multishot_scheduler = nullptr;  ///< 挂载 multishot 请求的所属 IO 调度器
     bool m_accept_multishot_armed = false;  ///< listener 当前是否已挂上 multishot accept SQE
     bool m_recv_multishot_armed = false;  ///< socket 当前是否已挂上 multishot recv SQE
     bool m_recvfrom_multishot_armed = false;  ///< UDP socket 当前是否已挂上 multishot recvmsg SQE
@@ -1156,6 +1167,7 @@ private:
         m_accept_multishot_handle = nullptr;
         m_recv_multishot_handle = nullptr;
         m_recvfrom_multishot_handle = nullptr;
+        m_uring_multishot_scheduler = nullptr;
         m_accept_multishot_armed = false;
         m_recv_multishot_armed = false;
         m_recvfrom_multishot_armed = false;

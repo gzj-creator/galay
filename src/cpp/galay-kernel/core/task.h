@@ -725,8 +725,8 @@ public:
             }
             childState->m_next = TaskRef(parentState, true);
             childState->m_symmetric_continuation = true;
-            childState->m_queued.store(false, std::memory_order_relaxed);
-            childState->m_resume_queue_claimed.store(false, std::memory_order_release);
+            childState->m_resume_queue_claimed.store(false, std::memory_order_relaxed);
+            childState->m_queued.store(false, std::memory_order_release);
             detail::swap_current_task_state(childState);
             return childState->m_handle;
         }

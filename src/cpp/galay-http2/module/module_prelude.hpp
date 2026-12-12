@@ -178,6 +178,9 @@
 #if __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
 #include "../../galay-kernel/common/timer_wheel_core.hpp"
 #endif
+#if __has_include("../../galay-kernel/concurrency/detail/asymmetric_memory_barrier.h")
+#include "../../galay-kernel/concurrency/detail/asymmetric_memory_barrier.h"
+#endif
 #if __has_include("../../galay-kernel/concurrency/detail/channel_cpu_pause.h")
 #include "../../galay-kernel/concurrency/detail/channel_cpu_pause.h"
 #endif
@@ -453,6 +456,9 @@
 #endif
 #if __has_include(<limits>)
 #include <limits>
+#endif
+#if __has_include(<linux/membarrier.h>)
+#include <linux/membarrier.h>
 #endif
 #if __has_include(<linux/time_types.h>)
 #include <linux/time_types.h>

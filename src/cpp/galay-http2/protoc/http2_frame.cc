@@ -643,8 +643,8 @@ std::expected<Http2Frame::uptr, Http2ErrorCode> Http2FrameParser::parse_frame(co
 
     auto frame = create_frame(header.type);
     if (!frame) {
-        // 未知帧类型，忽略
-        return std::unexpected(Http2ErrorCode::kProtocolError);
+        // RFC 9113 §5.5: 未知扩展帧类型必须安全忽略
+        return Http2Frame::uptr{};
     }
 
     frame->header() = header;

@@ -63,7 +63,8 @@ struct HttpSessionState {
     HttpSessionState(HttpSessionImpl<SocketType>& session, HttpRequest&& request)
         : m_session(&session)
         , m_request(std::move(request))
-        , m_send_buffer(m_request.to_string()) {}
+        , m_send_buffer(m_request.to_string())
+        , m_total_received(session.get_ring_buffer().readable()) {}
 
     /**
      * @brief 从已序列化的请求字符串构造
@@ -72,7 +73,8 @@ struct HttpSessionState {
      */
     HttpSessionState(HttpSessionImpl<SocketType>& session, std::string&& serialized_request)
         : m_session(&session)
-        , m_send_buffer(std::move(serialized_request)) {
+        , m_send_buffer(std::move(serialized_request))
+        , m_total_received(session.get_ring_buffer().readable()) {
         const std::string_view request_line(m_send_buffer);
         m_request.header().method() = string_to_http_method(
             request_line.substr(0, request_line.find(' ')));
@@ -108,6 +110,7 @@ struct HttpSessionState {
             // Fast contiguous single-pass response parser on fresh responses (skips iovec build + char FSM).
             // Never switch back to the fast parser once the incremental slow parser has already consumed
             // partial header bytes for the current response (e.g. across a ring-buffer wrap).
+            const size_t max_header_size = m_session->get_reader_setting().get_max_header_size();
             if (!m_response.is_header_parsed() && !m_slow_header_started &&
                 read_iovecs.size() == 1 && read_iovecs[0].iov_len > 0) {
                 auto [error_code, consumed] = parse_http1_response_fast(
@@ -116,39 +119,46 @@ struct HttpSessionState {
                     m_session->get_reader_setting().get_max_body_size(),
                     m_request.header().method(),
                     m_response,
-                    m_session->get_reader_setting().get_max_header_size());
+                    max_header_size);
                 if (consumed > 0) {
                     m_session->get_ring_buffer().consume(consumed);
                 }
 
                 if (error_code == kHeaderInComplete || error_code == kIncomplete) {
-                    if (m_total_received >= m_session->get_reader_setting().get_max_header_size() &&
+                    if (max_header_size > 0 &&
+                        m_total_received >= max_header_size &&
                         !m_response.is_complete()) {
                         set_parse_error(HttpError(kHeaderTooLarge));
                         return true;
                     }
-                    return false;
-                }
+                    if (m_session->get_ring_buffer().writable() == 0 &&
+                        (max_header_size == 0 || max_header_size > m_session->get_ring_buffer().capacity())) {
+                        // RingBuffer 已满但尚未达到 max_header_size：切换到增量慢路径消费当前头部字节腾出接收窗口
+                        m_slow_header_started = true;
+                    } else {
+                        return false;
+                    }
+                } else {
+                    if (error_code != kNoError) {
+                        set_parse_error(HttpError(error_code));
+                        return true;
+                    }
 
-                if (error_code != kNoError) {
-                    set_parse_error(HttpError(error_code));
+                    if (!m_response.is_complete()) {
+                        return false;
+                    }
+
+                    const int status_int = static_cast<int>(m_response.header().code());
+                    if (status_int >= 100 && status_int < 200 && status_int != 101) {
+                        m_response.reset();
+                        m_slow_header_started = false;
+                        m_total_received = m_session->get_ring_buffer().readable();
+                        continue;
+                    }
+
+                    m_response_value = std::optional<HttpResponse>(std::move(m_response));
                     return true;
                 }
-
-                if (!m_response.is_complete()) {
-                    return false;
-                }
-
-                const int status_int = static_cast<int>(m_response.header().code());
-                if (status_int >= 100 && status_int < 200 && status_int != 101) {
-                    m_response.reset();
-                    m_slow_header_started = false;
-                    m_total_received = m_session->get_ring_buffer().readable();
-                    continue;
-                }
-
-                m_response_value = std::optional<HttpResponse>(std::move(m_response));
-                return true;
             }
 
             if (IoVecWindow::build_window(read_iovecs, m_parse_iovecs) == 0) {
@@ -167,7 +177,9 @@ struct HttpSessionState {
             }
 
             if (error_code == kHeaderInComplete || error_code == kIncomplete) {
-                if (m_total_received >= m_session->get_reader_setting().get_max_header_size() &&
+                if (max_header_size > 0 &&
+                    (m_response.header().parsed_bytes() >= max_header_size ||
+                     m_total_received >= max_header_size) &&
                     !m_response.is_complete()) {
                     set_parse_error(HttpError(kHeaderTooLarge));
                     return true;
@@ -177,6 +189,19 @@ struct HttpSessionState {
 
             if (error_code != kNoError) {
                 set_parse_error(HttpError(error_code));
+                return true;
+            }
+
+            if (!m_response.is_header_parsed()) {
+                if (max_header_size > 0 &&
+                    (m_response.header().parsed_bytes() >= max_header_size ||
+                     m_total_received >= max_header_size)) {
+                    set_parse_error(HttpError(kHeaderTooLarge));
+                    return true;
+                }
+                return false;
+            } else if (max_header_size > 0 && m_response.header().parsed_bytes() > max_header_size) {
+                set_parse_error(HttpError(kHeaderTooLarge));
                 return true;
             }
 
@@ -362,6 +387,11 @@ struct HttpSessionTcpMachine {
             m_result = m_state.take_result();
             return;
         }
+        if (result.value() == 0 && m_state.send_remaining() > 0) {
+            m_state.set_parse_error(HttpError(kSendError, "TCP send returned zero bytes"));
+            m_result = m_state.take_result();
+            return;
+        }
 
         m_state.on_bytes_sent(result.value());
     }
@@ -431,6 +461,11 @@ struct HttpSessionSslMachine {
     void on_send(std::expected<size_t, galay::ssl::SslError> result) {
         if (!result) {
             m_state.set_ssl_send_error(result.error());
+            m_result = m_state.take_result();
+            return;
+        }
+        if (result.value() == 0 && m_state.send_remaining() > 0) {
+            m_state.set_parse_error(HttpError(kSendError, "SSL send returned zero bytes"));
             m_result = m_state.take_result();
             return;
         }

@@ -15,6 +15,8 @@
 #include "../common/error.h"
 #include "ssl_context.h"
 #include <expected>
+#include <optional>
+#include <utility>
 #include <string>
 #include <string_view>
 
@@ -289,13 +291,39 @@ public:
      */
     bool is_ktls_recv_enabled() const noexcept;
 
+    /**
+     * @brief 标记写方向密文流已因中断/取消而损坏，禁止继续复用写路径
+     */
+    void mark_write_corrupted() noexcept { m_write_corrupted = true; }
+
+    /**
+     * @brief 查询写方向密文流是否已损坏
+     */
+    bool is_write_corrupted() const noexcept { return m_write_corrupted; }
+
+    /**
+     * @brief 暂存部分明文交付后延迟上报的读错误
+     */
+    void set_deferred_read_error(SslError error) noexcept { m_deferred_read_error = std::move(error); }
+
+    /**
+     * @brief 取出并清空延迟上报的读错误
+     */
+    std::optional<SslError> take_deferred_read_error() noexcept {
+        std::optional<SslError> out = std::move(m_deferred_read_error);
+        m_deferred_read_error.reset();
+        return out;
+    }
+
 private:
     SSL* m_ssl;                         ///< OpenSSL SSL 对象
     SslContext* m_ctx;                  ///< SSL 上下文（不拥有）
     BIO* m_rbio = nullptr;             ///< read BIO（网络密文 → SSL）
     BIO* m_wbio = nullptr;             ///< write BIO（SSL → 网络密文）
     SslHandshakeState m_handshakeState; ///< 握手状态
+    std::optional<SslError> m_deferred_read_error; ///< 已交付部分明文后待下次 recv 上报的错误
     bool m_input_eof = false;           ///< 底层网络是否已到达读方向 EOF
+    bool m_write_corrupted = false;     ///< 写路径超时取消后禁止续写以防密文重复破坏 TLS 记录流
 };
 
 } // namespace galay::ssl

@@ -1362,7 +1362,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
             if (!parsed.has_value()) {
                 return {kBadRequest, 0};
             }
-            if (out.m_has_content_length && out.m_content_length != *parsed) {
+            if (out.m_has_content_length) {
                 return {kBadRequest, 0};
             }
             out.m_has_content_length = true;
@@ -1375,6 +1375,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
                 saw_conn_keepalive = true;
             }
         } else if (key_len == 17 && fast_detail::equals_lower_literal(key_sv, "transfer-encoding")) {
+            if (has_transfer_encoding) {
+                return {kBadRequest, 0};
+            }
             has_transfer_encoding = true;
             const std::string_view trimmed_te = fast_detail::trim_ascii(val_sv);
             if (trimmed_te.find(',') != std::string_view::npos ||
@@ -1536,6 +1539,9 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
     size_t header_count = 0;
 
     bool has_transfer_encoding = false;
+    size_t te_token_count = 0;
+    size_t te_chunked_count = 0;
+    bool te_last_is_chunked = false;
     bool is_chunked = false;
     bool has_content_length = false;
     bool duplicate_content_length = false;
@@ -1620,8 +1626,31 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
             }
         } else if (key_len == 17 && fast_detail::equals_lower_literal(key_sv, "transfer-encoding")) {
             has_transfer_encoding = true;
-            if (fast_detail::contains_token_icase(val_sv, "chunked")) {
-                is_chunked = true;
+            size_t local_tokens = 0;
+            size_t start = 0;
+            while (start <= val_sv.size()) {
+                size_t comma = val_sv.find(',', start);
+                if (comma == std::string_view::npos) {
+                    comma = val_sv.size();
+                }
+                const std::string_view tok = fast_detail::trim_ascii(val_sv.substr(start, comma - start));
+                if (!tok.empty()) {
+                    ++local_tokens;
+                    ++te_token_count;
+                    if (fast_detail::equals_lower_literal(tok, "chunked")) {
+                        ++te_chunked_count;
+                        te_last_is_chunked = true;
+                    } else {
+                        te_last_is_chunked = false;
+                    }
+                }
+                if (comma == val_sv.size()) {
+                    break;
+                }
+                start = comma + 1;
+            }
+            if (local_tokens == 0) {
+                return {kBadRequest, 0};
             }
         }
 
@@ -1639,8 +1668,12 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         return {kHeaderTooLarge, 0};
     }
 
-    if (has_transfer_encoding && has_content_length) {
-        return {kBadRequest, 0};
+    if (has_transfer_encoding) {
+        if (has_content_length || te_token_count == 0 || te_chunked_count > 1 ||
+            (te_chunked_count == 1 && !te_last_is_chunked)) {
+            return {kBadRequest, 0};
+        }
+        is_chunked = (te_chunked_count == 1);
     }
 
     const bool body_suppressed =
@@ -1685,7 +1718,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
             pairs.set_common_header_view(h.common, h.value);
             return kNoError;
         }
-        return pairs.add_header_pair(h.key, h.value);
+        return pairs.merge_wire_header_pair(h.key, h.value);
     };
     for (size_t i = 0; i < inline_count; ++i) {
         if (const HttpErrorCode hdr_err = store_header(inline_headers[i]); hdr_err != kNoError) {
@@ -2060,7 +2093,6 @@ inline void append_http_response_headers_to_buffer(std::string& out,
     const bool is_1xx = (status_int >= 100 && status_int < 200);
     const bool is_1xx_or_204 = is_1xx || status_int == 204;
     const bool bodiless_status = is_1xx_or_204 || status_int == 205 || status_int == 304;
-    suppress_body_out = head_only || bodiless_status;
     const std::string& body_str = response.body_str();
 
     if (is_1xx_or_204) {
@@ -2078,6 +2110,7 @@ inline void append_http_response_headers_to_buffer(std::string& out,
             return;
         }
     }
+    suppress_body_out = head_only || bodiless_status || header.is_chunked();
 
     const HttpErrorCode conn_err =
         pairs.set_header_pair("Connection", keep_alive ? "keep-alive" : "close");
