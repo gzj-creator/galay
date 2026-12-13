@@ -11,6 +11,10 @@
 
 ## [Unreleased]
 
+### Docs
+
+- 新增 [Benchmark 压测报告](docs/benchmark/bench.md)，集中维护双后端和竞品实测结果，记录各批次的测量条件、校验结果与复现方法。
+
 ### Added
 
 - `galay-kernel`、`galay-ssl`、`galay-http`、`galay-ws`、`galay-rpc`：新增批量与借用视图收发接口，共用环形缓冲区切帧扫描和分段写入原语。

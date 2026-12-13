@@ -140,6 +140,8 @@ galay/
 
 ## 文档
 
+[Benchmark 压测报告](docs/benchmark/bench.md) 汇总 epoll、io_uring 与 Boost.Asio 协程的对比，包含协议、文件 I/O、调度和数据库测试。每次更新压测数据时同步维护此页。
+
 每个模块的完整文档位于 [`docs/cpp/modules/`](docs/cpp/modules/)，覆盖快速开始、架构设计、API 参考、使用指南、示例代码、性能测试、高级主题与常见问题。
 
 版本与发版记录见 [CHANGELOG.md](CHANGELOG.md) 与 [docs/release_note.md](docs/release_note.md)。
