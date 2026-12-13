@@ -273,48 +273,45 @@ awaitable<bool> write_all(tcp::socket& socket, asio::const_buffer buffer)
     co_return !error && bytes == buffer.size();
 }
 
-struct ExactReadOutcome {
-    bool ok = false;
-    bool timed_out = false;
-};
-
-// Same race shape as receive_with_timeout in the UDP baseline: a steady_timer
-// armed per read; wait_for_one() cancels the loser and operation_aborted is
-// the timeout representation.
-awaitable<ExactReadOutcome> read_exact_with_timeout(tcp::socket& socket,
-                                                 asio::mutable_buffer buffer)
+// Timeout cancels the pending read, but any bytes already consumed belong
+// to this frame. Finish it before the caller starts the next request.
+awaitable<bool> read_exact_with_timeout(BenchmarkState& state, tcp::socket& socket,
+                                        asio::mutable_buffer buffer)
 {
-    asio::steady_timer timer(co_await asio::this_coro::executor);
-    timer.expires_after(kRecvTimeout);
-    boost::system::error_code read_error;
-    boost::system::error_code timer_error;
-    const auto [order, bytes] = co_await asio_experimental::make_parallel_group(
-        [&socket, buffer, &read_error](auto token) {
-            return asio::async_read(socket, buffer,
-                                    redirect_error(token, read_error));
-        },
-        [&timer, &timer_error](auto token) {
-            return timer.async_wait(redirect_error(token, timer_error));
-        }).async_wait(asio_experimental::wait_for_one(), use_awaitable);
+    while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
+        asio::steady_timer timer(co_await asio::this_coro::executor);
+        timer.expires_after(kRecvTimeout);
+        boost::system::error_code read_error;
+        boost::system::error_code timer_error;
+        const auto [order, bytes] = co_await asio_experimental::make_parallel_group(
+            [&socket, buffer, &read_error](auto token) {
+                return asio::async_read(socket, buffer,
+                                        redirect_error(token, read_error));
+            },
+            [&timer, &timer_error](auto token) {
+                return timer.async_wait(redirect_error(token, timer_error));
+            }).async_wait(asio_experimental::wait_for_one(), use_awaitable);
 
-    if (order[0] == 1 && !timer_error) {
-        co_return ExactReadOutcome{.ok = false, .timed_out = true};
+        buffer += bytes;
+        if (buffer.size() == 0) {
+            co_return !read_error || read_error == asio::error::operation_aborted;
+        }
+        if (order[0] != 1 || timer_error ||
+            (read_error && read_error != asio::error::operation_aborted)) {
+            co_return false;
+        }
+        add_counter(state.counters.recv_timeouts);
     }
-    co_return ExactReadOutcome{.ok = !read_error && bytes == buffer.size(),
-                               .timed_out = false};
+    co_return false;
 }
 
 awaitable<void> server_connection(BenchmarkState& state, tcp::socket& socket)
 {
     std::vector<char> buffer(state.config.payload_bytes);
     while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
-        const ExactReadOutcome read_outcome = co_await read_exact_with_timeout(
-            socket, asio::buffer(buffer.data(), buffer.size()));
-        if (read_outcome.timed_out) {
-            state.counters.recv_timeouts.fetch_add(1, std::memory_order_relaxed);
-            continue;
+        if (!co_await read_exact_with_timeout(state, socket, asio::buffer(buffer))) {
+            break;
         }
-        if (!read_outcome.ok) break;
 
         const bool measured_frame = buffer[0] == kMeasuredMarker;
         if (measured_frame && count_traffic(state.phase.load(std::memory_order_acquire))) {
@@ -389,32 +386,10 @@ awaitable<void> client(BenchmarkState& state, std::size_t client_id)
     std::vector<char> response(state.config.payload_bytes);
     std::fill(payload.begin(), payload.end(), static_cast<char>('a' + client_id % 26));
     state.counters.clients_ready.fetch_add(1, std::memory_order_release);
-    std::size_t measured_sent = 0;
-    std::size_t measured_received = 0;
 
     while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
         const Phase phase = state.phase.load(std::memory_order_acquire);
-        if (phase == Phase::drain) {
-            while (measured_received < measured_sent &&
-                   state.phase.load(std::memory_order_acquire) != Phase::stopped) {
-                const ExactReadOutcome outcome = co_await read_exact_with_timeout(
-                    client_socket,
-                    asio::buffer(response.data(), response.size()));
-                if (outcome.timed_out) {
-                    state.counters.recv_timeouts.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                if (!outcome.ok) {
-                    break;
-                }
-                if (response[0] == kMeasuredMarker) {
-                    ++measured_received;
-                    add_counter(state.counters.client_received);
-                    add_counter(state.counters.client_bytes_received, response.size());
-                }
-            }
-            break;
-        }
+        if (phase >= Phase::drain) break;
         const bool measured_frame = phase == Phase::measured;
         payload[0] = measured_frame ? kMeasuredMarker : kWarmupMarker;
 
@@ -425,26 +400,21 @@ awaitable<void> client(BenchmarkState& state, std::size_t client_id)
             break;
         }
         if (measured_frame) {
-            ++measured_sent;
             add_counter(state.counters.client_sent);
             add_counter(state.counters.client_bytes_sent, payload.size());
         }
 
-        const ExactReadOutcome outcome = co_await read_exact_with_timeout(
-            client_socket, asio::buffer(response.data(), response.size()));
-        if (outcome.timed_out) {
-            state.counters.recv_timeouts.fetch_add(1, std::memory_order_relaxed);
-            continue;
-        }
-        if (!outcome.ok) {
+        if (!co_await read_exact_with_timeout(state, client_socket, asio::buffer(response))) {
             if (state.phase.load(std::memory_order_acquire) < Phase::drain) {
                 add_counter(state.counters.runtime_errors);
             }
             break;
         }
-        if (measured_frame && response[0] == kMeasuredMarker &&
-            count_traffic(state.phase.load(std::memory_order_acquire))) {
-            ++measured_received;
+        if (response != payload) {
+            add_counter(state.counters.runtime_errors);
+            break;
+        }
+        if (measured_frame) {
             add_counter(state.counters.client_received);
             add_counter(state.counters.client_bytes_received, response.size());
         }

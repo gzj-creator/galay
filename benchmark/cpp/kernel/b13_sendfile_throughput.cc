@@ -8,7 +8,9 @@
 #include "../common/benchmark_environment.h"
 
 #include <iostream>
-#include <fstream>
+#include <cerrno>
+#include <cstdlib>
+#include <cstdio>
 #include <atomic>
 #include <cstring>
 #include <fcntl.h>
@@ -41,14 +43,14 @@ using namespace galay::async;
 using namespace galay::kernel;
 using namespace std::chrono;
 
-const char* TEST_FILE = "/tmp/galay_benchmark_test.dat";
+std::string test_file;
 const uint16_t TEST_PORT = 9091;
 
-std::atomic<bool> g_server_ready{false};
-std::atomic<bool> g_test_done{false};
+galay::benchmark::CompletionLatch completion;
 std::atomic<size_t> g_bytes_received{0};
+std::atomic<bool> server_ok{false};
 
-constexpr auto SERVER_READY_TIMEOUT = std::chrono::seconds(5);
+constexpr auto SERVER_ACCEPT_TIMEOUT = std::chrono::seconds(5);
 constexpr auto BENCHMARK_COMPLETION_TIMEOUT = std::chrono::seconds(30);
 
 struct BenchmarkResult {
@@ -62,11 +64,13 @@ struct BenchmarkResult {
 std::vector<BenchmarkResult> g_results;
 
 // 创建测试文件
-void create_benchmark_file(size_t size) {
-    int fd = open(TEST_FILE, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+bool create_benchmark_file(size_t size) {
+    test_file = "/tmp/galay_sendfile_XXXXXX";
+    int fd = ::mkstemp(test_file.data());
     if (fd < 0) {
-        LogError("Failed to create test file");
-        return;
+        const int error = errno;
+        LogError("Failed to create test file", std::strerror(error));
+        return false;
     }
 
     char buffer[4096];
@@ -76,121 +80,118 @@ void create_benchmark_file(size_t size) {
     while (written < size) {
         size_t to_write = std::min(sizeof(buffer), size - written);
         ssize_t n = write(fd, buffer, to_write);
-        if (n <= 0) break;
+        if (n <= 0) {
+            const int error = n < 0 ? errno : EIO;
+            LogError("Failed to write test file", std::strerror(error));
+            break;
+        }
         written += n;
     }
 
-    close(fd);
+    const int close_error = ::close(fd) != 0 ? errno : 0;
+    if (close_error) LogError("Failed to close test file", std::strerror(close_error));
+    if (close_error || written != size) {
+        if (std::remove(test_file.c_str()) != 0) {
+            const int error = errno;
+            LogError("Failed to remove test file", std::strerror(error));
+        }
+        return false;
+    }
     LogInfo("Created benchmark file: {} bytes", size);
+    return true;
 }
 
-// 方法1: 使用 sendfile
-Task<void> server_send_file(AsyncTcpSocket client, size_t file_size) {
-    int file_fd = open(TEST_FILE, O_RDONLY);
-    if (file_fd < 0) {
-        co_await client.close();
-        co_return;
+Task<bool> server_send_file(AsyncTcpSocket& client, int fd, size_t file_size) {
+    size_t total = 0;
+    while (total < file_size) {
+        const auto chunk = std::min(file_size - total, size_t(1024 * 1024));
+        const auto sent = co_await client.sendfile(fd, total, chunk);
+        if (!sent || *sent == 0) {
+            LogError("sendfile failed", sent ? "unexpected EOF" : sent.error().message());
+            co_return false;
+        }
+        total += *sent;
     }
-
-    size_t total_sent = 0;
-    off_t offset = 0;
-
-    while (total_sent < file_size) {
-        size_t chunk = std::min(file_size - total_sent, size_t(1024 * 1024));
-        auto result = co_await client.sendfile(file_fd, offset, chunk);
-
-        if (!result || result.value() == 0) break;
-
-        total_sent += result.value();
-        offset += result.value();
-    }
-
-    close(file_fd);
-    co_await client.close();
+    co_return total == file_size;
 }
 
-// 方法2: 使用传统 read + send
-Task<void> server_read_send(AsyncTcpSocket client, size_t file_size) {
-    int file_fd = open(TEST_FILE, O_RDONLY);
-    if (file_fd < 0) {
-        co_await client.close();
-        co_return;
-    }
-
+Task<bool> server_read_send(AsyncTcpSocket& client, int fd, size_t file_size) {
     char buffer[8192];
-    size_t total_sent = 0;
-
-    while (total_sent < file_size) {
-        // 从文件读取
-        ssize_t n = read(file_fd, buffer, sizeof(buffer));
-        if (n <= 0) break;
-
-        // 发送到 socket
+    size_t total = 0;
+    while (total < file_size) {
+        const ssize_t n = ::read(fd, buffer, sizeof(buffer));
+        if (n <= 0) {
+            const int error = n < 0 ? errno : EIO;
+            LogError("read failed", std::strerror(error));
+            co_return false;
+        }
         size_t sent = 0;
         while (sent < static_cast<size_t>(n)) {
-            auto result = co_await client.send(buffer + sent, n - sent);
-            if (!result || result.value() == 0) break;
-            sent += result.value();
+            const auto result = co_await client.send(buffer + sent, n - sent);
+            if (!result || *result == 0) {
+                LogError("send failed", result ? "no progress" : result.error().message());
+                co_return false;
+            }
+            sent += *result;
         }
-
-        total_sent += sent;
+        total += sent;
     }
-
-    close(file_fd);
-    co_await client.close();
+    co_return total == file_size;
 }
 
-// 服务器
-Task<void> benchmark_server(bool use_sendfile, size_t file_size) {
-    AsyncTcpSocket listener;
-    listener.option().handle_reuse_addr();
-    listener.option().handle_non_block();
-    listener.option().handle_tcp_defer_accept();
-
-    Host bindHost(IPType::IPV4, "127.0.0.1", TEST_PORT);
-    listener.bind(bindHost);
-    listener.listen(128);
-
-    g_server_ready = true;
-
+// 两端在同一调度线程运行，完成信号由各自的协程退出路径发出。
+Task<void> benchmark_server(AsyncTcpSocket listener, bool use_sendfile, size_t file_size) {
     Host clientHost;
-    auto acceptResult = co_await listener.accept(&clientHost);
+    auto acceptResult = co_await listener.accept(&clientHost).timeout(SERVER_ACCEPT_TIMEOUT);
     if (!acceptResult) {
-        g_test_done = true;
+        LogError("Accept failed", acceptResult.error().message());
+        completion.arrive();
         co_return;
     }
 
     AsyncTcpSocket client(acceptResult.value());
-    client.option().handle_non_block();
-
-    if (use_sendfile) {
-        co_await server_send_file(std::move(client), file_size);
-    } else {
-        co_await server_read_send(std::move(client), file_size);
-    }
-
-    co_await listener.close();
-    g_test_done = true;
-}
-
-// 客户端
-Task<void> benchmark_client(size_t file_size) {
-    if (!galay::benchmark::wait_for_flag(g_server_ready,
-                                       SERVER_READY_TIMEOUT,
-                                       std::chrono::milliseconds(10))) {
-        LogError("Client timed out waiting for benchmark server readiness");
-        g_test_done = true;
+    if (const auto result = client.option().handle_non_block(); !result) {
+        LogError("Failed to configure accepted socket", result.error().message());
+        completion.arrive();
         co_return;
     }
 
-    AsyncTcpSocket socket;
-    socket.option().handle_non_block();
+    const int fd = ::open(test_file.c_str(), O_RDONLY);
+    if (fd < 0) {
+        const int error = errno;
+        LogError("Open failed", std::strerror(error));
+        completion.arrive();
+        co_return;
+    }
+    auto transfer = use_sendfile ? server_send_file(client, fd, file_size)
+                                 : server_read_send(client, fd, file_size);
+    const auto result = co_await std::move(transfer);
+    bool ok = result && *result;
+    if (!result) LogError("Transfer failed", result.error().message());
+    if (::close(fd) != 0) {
+        const int error = errno;
+        LogError("File close failed", std::strerror(error));
+        ok = false;
+    }
+    if (const auto closed = co_await client.close(); !closed) {
+        LogError("Peer close failed", closed.error().message());
+        ok = false;
+    }
+    if (const auto closed = co_await listener.close(); !closed) {
+        LogError("Listener close failed", closed.error().message());
+        ok = false;
+    }
+    server_ok = ok;
+    completion.arrive();
+}
 
+// 客户端
+Task<void> benchmark_client(AsyncTcpSocket socket, size_t file_size) {
     Host serverHost(IPType::IPV4, "127.0.0.1", TEST_PORT);
     auto connectResult = co_await socket.connect(serverHost);
     if (!connectResult) {
-        LogError("Client failed to connect to benchmark server");
-        g_test_done = true;
+        LogError("Client failed to connect to benchmark server", connectResult.error().message());
+        completion.arrive();
         co_return;
     }
 
@@ -203,42 +204,56 @@ Task<void> benchmark_client(size_t file_size) {
         total_received += result.value();
     }
 
-    g_bytes_received = total_received;
-    co_await socket.close();
+    if (const auto closed = co_await socket.close(); !closed) {
+        LogError("Client close failed", closed.error().message());
+    } else {
+        g_bytes_received = total_received;
+    }
+    completion.arrive();
 }
 
 // 运行基准测试
 BenchmarkResult run_benchmark(bool use_sendfile, size_t file_size, const char* method_name) {
     LogInfo("\n=== Benchmark: {} ({} MB) ===", method_name, file_size / (1024.0 * 1024.0));
 
-    g_server_ready = false;
-    g_test_done = false;
+    completion.reset(2);
     g_bytes_received = 0;
+    server_ok = false;
 
+    auto listener = AsyncTcpSocket::create();
+    auto client = AsyncTcpSocket::create();
+    if (!listener || !client) {
+        LogError("Socket creation failed", (!listener ? listener.error() : client.error()).message());
+        return {};
+    }
+    // 服务端先发数据，TCP_DEFER_ACCEPT 在这里会等到超时才交付连接。
+    const Host endpoint(IPType::IPV4, "127.0.0.1", TEST_PORT);
+    auto ready = listener->option().handle_reuse_addr();
+    if (ready) ready = listener->bind(endpoint);
+    if (ready) ready = listener->listen(128);
+    if (!ready) {
+        LogError("Server setup failed", ready.error().message());
+        return {};
+    }
     IOSchedulerType scheduler;
-    scheduler.start();
-
-    auto start_time = high_resolution_clock::now();
-
-    schedule_task(scheduler, benchmark_server(use_sendfile, file_size));
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    schedule_task(scheduler, benchmark_client(file_size));
-
-    const bool completed = galay::benchmark::wait_for_flag(g_test_done,
-                                                         BENCHMARK_COMPLETION_TIMEOUT,
-                                                         std::chrono::milliseconds(10));
-    if (!completed) {
-        LogError("Benchmark {} timed out waiting for completion", method_name);
+    if (const auto started = scheduler.start(); !started) {
+        LogError("Scheduler start failed", started.error().message());
+        return {};
     }
-
-    auto end_time = high_resolution_clock::now();
+    const auto start_time = steady_clock::now();
+    const bool submitted = schedule_task(scheduler, benchmark_server(std::move(*listener), use_sendfile, file_size)) &&
+                           schedule_task(scheduler, benchmark_client(std::move(*client), file_size));
+    const bool completed = submitted && completion.wait_for(BENCHMARK_COMPLETION_TIMEOUT);
+    const auto end_time = steady_clock::now();
     scheduler.stop();
-
-    double duration_ms = duration_cast<milliseconds>(end_time - start_time).count();
-    double throughput_mbps = 0.0;
-    if (completed && duration_ms > 0.0) {
-        throughput_mbps = (file_size / (1024.0 * 1024.0)) / (duration_ms / 1000.0);
+    if (!completed || !server_ok.load() || g_bytes_received.load() != file_size) {
+        LogError("Transfer incomplete", method_name, submitted, completed, g_bytes_received.load(), file_size);
+        return {};
     }
+
+    const double duration_ms = duration<double, std::milli>(end_time - start_time).count();
+    if (duration_ms <= 0) return {};
+    const double throughput_mbps = (file_size / (1024.0 * 1024.0)) / (duration_ms / 1000.0);
 
     BenchmarkResult result;
     result.method = method_name;
@@ -300,7 +315,7 @@ int main() {
     };
 
     for (size_t size : test_sizes) {
-        create_benchmark_file(size);
+        if (!create_benchmark_file(size)) return 1;
 
         // 测试 sendfile
         auto result1 = run_benchmark(true, size, "sendfile");
@@ -311,11 +326,15 @@ int main() {
         // 测试 read+send
         auto result2 = run_benchmark(false, size, "read+send");
         g_results.push_back(result2);
+        if (std::remove(test_file.c_str()) != 0) {
+            const int error = errno;
+            LogError("Failed to remove test file", std::strerror(error));
+            return 1;
+        }
+        if (result1.file_size != size || result2.file_size != size) return 1;
 
         std::this_thread::sleep_for(std::chrono::milliseconds(500));
     }
-
-    std::remove(TEST_FILE);
 
     print_results();
 

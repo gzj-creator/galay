@@ -17,7 +17,9 @@
 #include <boost/asio.hpp>
 #include <boost/asio/experimental/parallel_group.hpp>
 
+#include <algorithm>
 #include <atomic>
+#include <cstring>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -161,7 +163,8 @@ bool parse_config(int argc, char** argv, Config& config) noexcept
             return false;
         }
     }
-    return config.clients > 0 && config.workers > 0 && config.payload_bytes > 0;
+    return config.clients > 0 && config.clients <= std::numeric_limits<std::uint32_t>::max() &&
+           config.workers > 0 && config.payload_bytes >= 1 + sizeof(std::uint32_t);
 }
 
 void print_usage(const char* program)
@@ -289,7 +292,7 @@ awaitable<ReceiveResult> receive_with_timeout(
     co_return ReceiveResult{
         .bytes = received,
         .error = receive_error,
-        .timed_out = order[0] == 1 && !timer_error,
+        .timed_out = order[0] == 1 && !timer_error && receive_error == asio::error::operation_aborted,
         .peer = peer,
     };
 }
@@ -313,11 +316,27 @@ void finish_server(BenchmarkState& state) noexcept
     state.counters.servers_done.fetch_add(1, std::memory_order_release);
 }
 
+bool valid_payload(const char* data, std::size_t length, const Config& config)
+{
+    if (length != config.payload_bytes ||
+        (data[0] != kMeasuredMarker && data[0] != kWarmupMarker)) {
+        return false;
+    }
+    std::uint32_t client_id = 0;
+    std::memcpy(&client_id, data + 1, sizeof(client_id));
+    if (client_id >= config.clients) {
+        return false;
+    }
+    return std::all_of(data + 1 + sizeof(client_id), data + length,
+        [client_id](char byte) { return byte == static_cast<char>('a' + client_id % 26); });
+}
+
 awaitable<void> server_worker(BenchmarkState& state,
                              udp::socket& socket)
 {
     std::vector<char> buffer(state.config.payload_bytes);
-    for (;;) {
+    // A timeout can complete after the controller has closed the socket.
+    while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
         const ReceiveResult result = co_await receive_with_timeout(
             socket, asio::buffer(buffer.data(), state.config.payload_bytes),
             kServerReceiveTimeout);
@@ -329,7 +348,7 @@ awaitable<void> server_worker(BenchmarkState& state,
             break;
         }
         const std::size_t received = result.bytes;
-        if (received != state.config.payload_bytes) {
+        if (!valid_payload(buffer.data(), received, state.config)) {
             state.counters.runtime_errors.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
@@ -379,84 +398,46 @@ awaitable<void> client(BenchmarkState& state, std::size_t client_id)
     }
     std::vector<char> payload(state.config.payload_bytes);
     std::vector<char> response(state.config.payload_bytes);
-    for (std::size_t index = 0; index < state.config.payload_bytes; ++index) {
-        payload[index] = static_cast<char>('a' + ((client_id + index) % 26));
-    }
+    std::fill(payload.begin(), payload.end(), static_cast<char>('a' + client_id % 26));
+    const auto id = static_cast<std::uint32_t>(client_id);
+    std::memcpy(payload.data() + 1, &id, sizeof(id));
 
     state.counters.clients_ready.fetch_add(1, std::memory_order_release);
-    std::size_t measured_sent = 0;
-    std::size_t measured_received = 0;
-    bool failed = false;
-    while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
+    for (;;) {
         const Phase phase = state.phase.load(std::memory_order_acquire);
-        if (phase == Phase::drain) {
-            if (measured_received >= measured_sent) break;
+        if (phase >= Phase::drain) break;
+
+        payload[0] = phase == Phase::measured ? kMeasuredMarker : kWarmupMarker;
+        boost::system::error_code send_error;
+        const std::size_t sent = co_await socket.async_send_to(
+            asio::buffer(payload), state.endpoint, redirect_error(use_awaitable, send_error));
+        if (send_error || sent != payload.size()) {
+            if (send_error) record_error(state, send_error);
+            else add_counter(state.counters.runtime_errors);
+            break;
+        }
+        if (phase == Phase::measured) {
+            add_counter(state.counters.client_sent);
+            add_counter(state.counters.client_bytes_sent, sent);
+        }
+
+        // Keep the same request outstanding across receive timeouts and drain.
+        while (state.phase.load(std::memory_order_acquire) != Phase::stopped) {
             const ReceiveResult result = co_await receive_with_timeout(
-                socket, asio::buffer(response.data(), state.config.payload_bytes),
-                kClientReceiveTimeout);
+                socket, asio::buffer(response), kClientReceiveTimeout);
             if (result.timed_out) continue;
-            if (result.error) {
-                record_error(state, result.error);
-                continue;
-            }
-            if (result.bytes == state.config.payload_bytes &&
-                response[0] == kMeasuredMarker &&
-                count_traffic(state.phase.load(std::memory_order_acquire))) {
-                ++measured_received;
-                add_counter(state.counters.client_received);
-                add_counter(state.counters.client_bytes_received, result.bytes);
-            }
-            continue;
-        }
-        for (std::size_t index = 0; index < kPipeline; ++index) {
-            if (state.phase.load(std::memory_order_acquire) >= Phase::drain) break;
-            payload[0] = phase == Phase::measured ? kMeasuredMarker : kWarmupMarker;
-            boost::system::error_code send_error;
-            const std::size_t sent = co_await socket.async_send_to(
-                asio::buffer(payload.data(), state.config.payload_bytes),
-                state.endpoint,
-                redirect_error(use_awaitable, send_error));
-            if (send_error || sent != state.config.payload_bytes) {
-                if (send_error) record_error(state, send_error);
-                else state.counters.runtime_errors.fetch_add(1, std::memory_order_relaxed);
-                failed = state.phase.load(std::memory_order_acquire) < Phase::drain;
-                break;
-            }
-            const bool measured_send = phase == Phase::measured;
-            if (measured_send) {
-                ++measured_sent;
-                add_counter(state.counters.client_sent);
-                add_counter(state.counters.client_bytes_sent, sent);
-            }
-
-            const ReceiveResult result = co_await receive_with_timeout(
-                socket, asio::buffer(response.data(), state.config.payload_bytes),
-                kClientReceiveTimeout);
-            // parallel_group cancels the receive when its timer wins. That
-            // operation_aborted is the expected representation of a timeout,
-            // not a benchmark shutdown error.
-            if (result.timed_out) {
-                continue;
-            }
-            if (result.error || result.bytes != state.config.payload_bytes) {
+            if (result.error || result.bytes != payload.size() ||
+                result.peer.port() != kServerPort || response != payload) {
                 if (result.error) record_error(state, result.error);
-                else state.counters.runtime_errors.fetch_add(1, std::memory_order_relaxed);
-                failed = !result.timed_out &&
-                         state.phase.load(std::memory_order_acquire) < Phase::drain;
+                else add_counter(state.counters.runtime_errors);
                 break;
             }
-            if (measured_send && response[0] == kMeasuredMarker &&
-                count_traffic(state.phase.load(std::memory_order_acquire))) {
-                ++measured_received;
+            if (phase == Phase::measured) {
                 add_counter(state.counters.client_received);
                 add_counter(state.counters.client_bytes_received, result.bytes);
             }
+            break;
         }
-        if (failed) break;
-    }
-
-    if (failed) {
-        state.counters.clients_failed.fetch_add(1, std::memory_order_release);
     }
     boost::system::error_code close_error;
     socket.close(close_error);
@@ -514,7 +495,8 @@ awaitable<void> controller(BenchmarkState& state)
     co_await timer.async_wait(redirect_error(use_awaitable, timer_error));
     if (timer_error) co_return;
 
-    if (state.counters.clients_done.load(std::memory_order_acquire) != 0 ||
+    if (state.counters.runtime_errors.load(std::memory_order_acquire) != 0 ||
+        state.counters.clients_done.load(std::memory_order_acquire) != 0 ||
         state.counters.servers_done.load(std::memory_order_acquire) != 0) {
         state.phase.store(Phase::stopped, std::memory_order_release);
         stop_sockets(state);

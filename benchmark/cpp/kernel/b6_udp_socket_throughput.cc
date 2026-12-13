@@ -109,20 +109,19 @@ UdpStatsSnapshot snapshot_stats() {
     };
 }
 
-// UDP may drop requests or replies under pressure. Validate conservation and
-// exact payload lengths while reporting loss separately from runtime errors.
+// Rank only complete runs. Print loss counters even if a packet was lost.
 bool settled_counters_match(const UdpStatsSnapshot& values) noexcept {
     return values.client_sent > 0 && values.client_received > 0 &&
-           values.client_sent >= values.server_received &&
+           values.client_sent == values.server_received &&
            values.server_received == values.server_sent &&
-           values.server_sent >= values.client_received &&
+           values.server_sent == values.client_received &&
            values.client_bytes_sent == values.client_sent * MESSAGE_SIZE &&
            values.client_bytes_received == values.client_received * MESSAGE_SIZE &&
            values.server_bytes_received == values.server_received * MESSAGE_SIZE &&
            values.server_bytes_sent == values.server_sent * MESSAGE_SIZE;
 }
 
-bool valid_payload(const char* data, size_t length, int expected_client = -1)
+bool valid_payload(const char* data, size_t length)
 {
     if (length != MESSAGE_SIZE ||
         (data[0] != kMeasuredMarker && data[0] != kWarmupMarker)) {
@@ -130,8 +129,7 @@ bool valid_payload(const char* data, size_t length, int expected_client = -1)
     }
     uint32_t client_id = 0;
     std::memcpy(&client_id, data + 1, sizeof(client_id));
-    if (client_id >= NUM_CLIENTS ||
-        (expected_client >= 0 && client_id != static_cast<uint32_t>(expected_client))) {
+    if (client_id >= NUM_CLIENTS) {
         return false;
     }
     return std::all_of(data + 1 + sizeof(client_id), data + length,
@@ -270,7 +268,7 @@ Task<void> udp_server_worker(int worker_id) {
     co_return;
 }
 
-// UDP客户端协程 - 流水线模式
+// UDP 客户端，每个 socket 同时只允许一个请求在途。
 Task<void> udp_benchmark_client(int client_id) {
     auto socket_result = AsyncUdpSocket::create();
     if (!socket_result) {
@@ -313,89 +311,42 @@ Task<void> udp_benchmark_client(int client_id) {
     std::memcpy(message.data() + 1, &payload_client_id, sizeof(payload_client_id));
 
     char recv_buffer[MESSAGE_SIZE];
-    uint64_t measured_sent = 0;
-    uint64_t measured_received = 0;
-
-    // 与 Boost.Asio coroutine baseline 保持单请求在途，避免单线程 loopback
-    // 把短时 UDP burst 误当作调度吞吐。
-    constexpr int PIPELINE_SIZE = 1;
-
     g_client_workers_ready.fetch_add(1, std::memory_order_release);
-
-    while (g_phase.load(std::memory_order_acquire) != Phase::stopped) {
+    for (;;) {
         const Phase phase = g_phase.load(std::memory_order_acquire);
-        if (phase == Phase::drain) {
+        if (phase >= Phase::drain) break;
+
+        message[0] = phase == Phase::measured ? kMeasuredMarker : kWarmupMarker;
+        const auto sent = co_await socket.sendto(message.data(), MESSAGE_SIZE, serverHost);
+        if (!sent || *sent != MESSAGE_SIZE) {
+            add_counter(g_errors);
             break;
         }
-        message[0] = phase == Phase::measured ? kMeasuredMarker : kWarmupMarker;
-        // 批量发送。
-        for (int i = 0; i < PIPELINE_SIZE; ++i) {
-            if (g_phase.load(std::memory_order_acquire) >= Phase::drain) {
+        if (phase == Phase::measured) {
+            add_counter(g_client_sent);
+            add_counter(g_client_bytes_sent, *sent);
+        }
+
+        // 超时只重试接收。旧请求尚未回包时不能继续发送，否则实际在途数会增长。
+        while (g_phase.load(std::memory_order_acquire) != Phase::stopped) {
+            Host from;
+            const auto received = co_await socket.recvfrom(recv_buffer, sizeof(recv_buffer), &from)
+                                           .timeout(CLIENT_RECV_TIMEOUT);
+            if (!received) {
+                if (IOError::contains(received.error().code(), kTimeout)) continue;
+                add_counter(g_errors);
                 break;
             }
-            auto sendResult = co_await socket.sendto(message.data(), MESSAGE_SIZE, serverHost);
-            if (!sendResult || sendResult.value() != MESSAGE_SIZE) {
+            if (*received != MESSAGE_SIZE || from.port() != 9090 ||
+                std::memcmp(recv_buffer, message.data(), MESSAGE_SIZE) != 0) {
                 add_counter(g_errors);
-                continue;
+                break;
             }
             if (phase == Phase::measured) {
-                ++measured_sent;
-                add_counter(g_client_sent);
-                add_counter(g_client_bytes_sent, sendResult.value());
+                add_counter(g_client_received);
+                add_counter(g_client_bytes_received, *received);
             }
-        }
-
-        // 批量接收。UDP 丢包时也要保证 benchmark 可以收敛退出，不能永久卡在 recvfrom。
-        for (int i = 0; i < PIPELINE_SIZE; ++i) {
-            if (g_phase.load(std::memory_order_acquire) == Phase::stopped) {
-                break;
-            }
-            Host from;
-            auto recvResult = co_await socket.recvfrom(recv_buffer, sizeof(recv_buffer), &from)
-                                    .timeout(CLIENT_RECV_TIMEOUT);
-            if (recvResult) {
-                const size_t bytes = recvResult.value();
-                if (!valid_payload(recv_buffer, bytes, client_id) || from.port() != 9090) {
-                    add_counter(g_errors);
-                    continue;
-                }
-                if (bytes == MESSAGE_SIZE && recv_buffer[0] == kMeasuredMarker &&
-                    count_traffic(g_phase.load(std::memory_order_acquire))) {
-                    ++measured_received;
-                    add_counter(g_client_received);
-                    add_counter(g_client_bytes_received, bytes);
-                }
-            } else if (!IOError::contains(recvResult.error().code(), kTimeout)) {
-                if (g_phase.load(std::memory_order_acquire) != Phase::stopped) {
-                    add_counter(g_errors);
-                }
-            }
-        }
-    }
-
-    // 测量窗口结束后停止发新包，只回收带 measured marker 的尾部回包。
-    while (measured_received < measured_sent &&
-           g_phase.load(std::memory_order_acquire) != Phase::stopped) {
-        Host from;
-        auto recvResult = co_await socket.recvfrom(recv_buffer, sizeof(recv_buffer), &from)
-                                .timeout(CLIENT_RECV_TIMEOUT);
-        if (!recvResult) {
-            if (!IOError::contains(recvResult.error().code(), kTimeout) &&
-                g_phase.load(std::memory_order_acquire) != Phase::stopped) {
-                add_counter(g_errors);
-            }
-            continue;
-        }
-        const size_t bytes = recvResult.value();
-        if (!valid_payload(recv_buffer, bytes, client_id) || from.port() != 9090) {
-            add_counter(g_errors);
-            continue;
-        }
-        if (bytes == MESSAGE_SIZE && recv_buffer[0] == kMeasuredMarker &&
-            count_traffic(g_phase.load(std::memory_order_acquire))) {
-            ++measured_received;
-            add_counter(g_client_received);
-            add_counter(g_client_bytes_received, bytes);
+            break;
         }
     }
 
