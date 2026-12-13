@@ -11,17 +11,24 @@
 
 ## [Unreleased]
 
+## [v11.0.0-rc.1] - 2026-12-13
+
+这是 v11 的首个候选版。公开 TOML 接口和部分连接池类型有破坏性变更，升级前请阅读[迁移说明](docs/release_note.md#v1100-rc1---2026-12-13)。
+
 ### Docs
 
+- 补充 [DPDK 回显测试](docs/cpp/modules/dpdk/05-性能测试.md)，区分软件回环、虚拟链路与原生网卡，记录客户端轮询和 RX 批量对尾延迟的影响。
 - 新增 [Benchmark 压测报告](docs/benchmark/bench.md)，集中维护双后端和竞品实测结果，记录各批次的测量条件、校验结果与复现方法。
 
 ### Added
 
+- 新增 `benchmark_dpdk_echo_roundtrip` 和四项 CTest，用两个 `net_ring` 端口验证 100 路、256 B 的 TCP/UDP 回显吞吐及 RTT P10、P50、P95、P99。
 - `galay-kernel`、`galay-ssl`、`galay-http`、`galay-ws`、`galay-rpc`：新增批量与借用视图收发接口，共用环形缓冲区切帧扫描和分段写入原语。
 - `RpcServer` 和 `RpcStreamServer` 新增 `bound_port()`，配合 `.port(0)` 获取系统分配的监听端口。
 
 ### Changed
 
+- Redis 与 Rediss 的连接池和拓扑客户端改为模板特化的类型别名。MySQL 与 PostgreSQL 连接池共用槽位管理逻辑。
 - `galay-rpc` 的 `load_rpc_config` 改用 serde 解析 TOML，保留原有配置键和缺省值，支持点分键与内联表。构建 RPC 需启用 `GALAY_BUILD_SERDE`，调用方链接 `galay::rpc`。
 - `galay-serde`：将 `thirdparty/serde` 固定到上游 `v1.0.0`（`eb869b6f`）。JSON 映射解码统一重复键策略；复用解析器时，即使新输入超限，旧文档和子节点也会失效。
 - `galay-kernel`、`galay-http2`：MPSC 批量接收按已发布的消息数预留空间并分块搬运；MPMC 回收链表在锁外扫描；HTTP/2 流归还时统一清理状态，复用时不再重复构造帧通道。
@@ -33,6 +40,7 @@
 
 ### Fixed
 
+- 修复 io_uring 重入时重复处理完成事件、AIO 批次取消后残留事件、通道超时唤醒竞态和 MongoDB 异步关闭时的会话生命周期问题。
 - 修复 Bazel 9 构建 utils 时遇到空头文件匹配，以及 RPC 配置消费者通过相对路径找不到 kernel 和 utils 头文件的问题。新增 `//test/cpp/rpc:config` 回归测试。
 - RPC 配置拒绝重复键和未知表，修复 `retry.max_attempts` 超出 32 位上限后回绕及读取失败时误用默认配置的问题。
 - 修正网络回显压测的在途请求、超时续读和停止逻辑，文件压测按实际传输与回读结果计时、校验并报告失败。

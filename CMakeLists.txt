@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.28)
 
-project(galay VERSION 10.1.0 LANGUAGES CXX)
+project(galay VERSION 11.0.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -370,7 +370,7 @@ configure_package_config_file(
 )
 write_basic_package_version_file(
     ${CMAKE_CURRENT_BINARY_DIR}/galayConfigVersion.cmake
-    VERSION ${PROJECT_VERSION}
+    VERSION "${PROJECT_VERSION}-rc.1"
     COMPATIBILITY SameMajorVersion
 )
 

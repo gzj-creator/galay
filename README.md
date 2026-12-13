@@ -2,6 +2,12 @@
 
 galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提供从运行时内核到各类协议客户端/服务端的一站式异步能力。
 
+**v11.0.0-rc.1 是候选版。** 从 v10 升级时请先阅读[迁移说明](docs/release_note.md#v1100-rc1---2026-12-13)，重新编译依赖 Galay 的程序。可通过 Git 获取候选源码和锁定的 serde 子模块。
+
+```bash
+git clone --branch v11.0.0-rc.1 --recurse-submodules https://github.com/gzj-creator/galay.git
+```
+
 ## 特性
 
 - **C++23 协程运行时**：统一调度器、reactor（io_uring / epoll / kqueue）、task、channel、定时器。
@@ -75,11 +81,11 @@ ctest --test-dir build --output-on-failure
 
 Galay 和 serde 分别在 `mcpp.toml` 中固定声明 `namespace = "gzj-creator"`，
 包身份为 `gzj-creator.galay` 和 `gzj-creator.serde`，不随机器或安装目录改变。
-消费者通过包名和版本使用依赖：
+以下示例仅适用于已收录候选包的索引。本次只发布 Git 候选标签。
 
 ```toml
 [dependencies]
-"gzj-creator.galay" = "10.1.0"
+"gzj-creator.galay" = "11.0.0-rc.1"
 ```
 
 默认只启用 utils。需要 `import galay.kernel;` 时显式启用 `kernel` feature；
@@ -87,20 +93,20 @@ HTTP、SSL、Redis、数据库、RPC 与 tracing feature 会自动带上它：
 
 ```toml
 [dependencies]
-"gzj-creator.galay" = { version = "10.1.0", features = ["kernel"] }
+"gzj-creator.galay" = { version = "11.0.0-rc.1", features = ["kernel"] }
 ```
 
 配置的索引提供对应版本后，在消费者仓库中执行：
 
 ```bash
-mcpp add gzj-creator.galay@10.1.0
+mcpp add gzj-creator.galay@11.0.0-rc.1
 mcpp build
 ```
 
 首次构建生成锁文件，依赖已安装后可使用 `mcpp build --offline --locked`。
 包位于 `~/.mcpp/registry/data/xpkgs/`，
 所有使用同一 `MCPP_HOME` 的仓库共用它；消费者不声明 `path` 或 Git 依赖。
-清单中的命名空间声明不等于发布；新机器使用 `10.1.0` 前，官方或自建索引必须
+清单中的命名空间声明不等于发布；新机器使用 `11.0.0-rc.1` 前，官方或自建索引必须
 提供该版本及可下载的包资源。
 
 mcpp 通过 `--features dpdk` 启用 Linux 网卡收发。只用协议时可分别选择
@@ -140,7 +146,7 @@ galay/
 
 ## 文档
 
-[Benchmark 压测报告](docs/benchmark/bench.md) 汇总 epoll、io_uring 与 Boost.Asio 协程的对比，包含协议、文件 I/O、调度和数据库测试。每次更新压测数据时同步维护此页。
+[Benchmark 压测报告](docs/benchmark/bench.md) 汇总 epoll、io_uring、Boost.Asio 协程与 DPDK 的对比，包含协议、文件 I/O、调度和数据库测试。每次更新压测数据时同步维护此页。
 
 每个模块的完整文档位于 [`docs/cpp/modules/`](docs/cpp/modules/)，覆盖快速开始、架构设计、API 参考、使用指南、示例代码、性能测试、高级主题与常见问题。
 

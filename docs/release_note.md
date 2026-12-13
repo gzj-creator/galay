@@ -764,3 +764,18 @@ MCP/serde 迁移后的 C++ MCP 21/21、serde unit 13/13、安装消费 1/1、C M
 - Linux x86_64 / GCC 14：`consumer-minimal` 核心构建未启用 C，全部 7 个 `config.*` CTest 通过，包括安装布局和导出目标检查。
 - LLVM 22.1.8 / mcpp 2026.10.11.1：`full` 特性的离线锁定严格配置通过；`serde` 特性的 Release 构建、双格式回归、模块导入回归和免注册双格式示例通过。
 - 未运行全量测试矩阵或 Bazel 构建，未更新公共 mcpp 索引。
+
+## v11.0.0-rc.1 - 2026-12-13
+
+本次发布 Git 候选标签，基线为 `v10.1.0`。正式版仍需完成跨平台、集成、长稳和性能验收。mcpp 索引及二进制包未随标签发布。
+
+### 从 v10 迁移
+
+- **配置文件**　移除 `galay-utils/config/toml.hpp` 和 `TomlParser`。`ParserManager` 默认支持 `.conf`、`.ini` 和 `.env`。解析 TOML 时启用 `GALAY_BUILD_SERDE=ON`，链接 `galay::serde`，包含 `<serde/toml/toml.hpp>`，调用 `toml::deserialize<ServerConfig>(text)` 并检查返回值。参见[结构体示例](../examples/cpp/serde/e1_struct_formats.cc)。
+- **RPC**　保留 `galay::rpc::load_rpc_config(path)` 调用，启用 serde 并链接 `galay::rpc`。检查重复键、未知表和越界的 `retry.max_attempts`。详见[本地配置](cpp/modules/rpc/02-API参考.md#本地配置)。
+- **连接池**　Redis 和 Rediss 的连接池、主从及集群客户端改为类型别名。移除应用中的同名类前置声明，直接包含 `galay-redis/async/conn_pool.h` 或 `galay-redis/async/topology_client.h`。重新编译应用和依赖库，避免混用 v10 二进制文件。
+- **异步 I/O**　TCP 批量写入支持 `write_all(std::span<const std::string_view>)`。调用方应持有视图数组和底层字节，直到 `co_await` 完成。更多接口和修复见[变更记录](../CHANGELOG.md)。
+
+### 验证 DPDK 回显
+
+按[软件回环复现步骤](cpp/modules/dpdk/05-性能测试.md#单核-dpdk-软件回环复现)构建 `benchmark_dpdk_echo_roundtrip`。吞吐和延迟分开测量，客户端核对完整回包。[独立发包端实验](benchmark/bench.md#独立发包端)在 VMware 内通过 veth 和 AF_PACKET 测量，记录的是此前开发提交的结果。原生 PMD 与物理链路的增益仍待验证。
