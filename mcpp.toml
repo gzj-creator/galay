@@ -123,6 +123,11 @@ main = "test/cpp/serde/t10_import_smoke.cc"
 required_features = ["serde"]
 cxxflags = ["-UNDEBUG"]
 
+[targets.test_rpc_config]
+kind = "bin"
+main = "test/cpp/rpc/t60_config.cc"
+required_features = ["rpc"]
+
 [targets.test_ssl_socket_move]
 kind = "bin"
 main = "test/cpp/ssl/t16_socket_move.cc"
@@ -446,7 +451,7 @@ sources = [
 ]
 implies = ["kernel"]
 
-# Struct serialization and MCP/etcd share the dependency's single backend.
+# Struct serialization, RPC and MCP/etcd share the dependency's single backend.
 [features.serde]
 defines = [
     "GALAY_SERDE_ENABLED=1",
@@ -483,9 +488,10 @@ implies = ["kernel"]
 [features.rpc]
 sources = [
     "src/cpp/galay-rpc/common/*.cc",
+    "src/cpp/galay-rpc/config/*.cc",
     "src/cpp/galay-rpc/module/galay_rpc.cppm",
 ]
-implies = ["kernel"]
+implies = ["kernel", "serde"]
 
 [features.rpc-etcd]
 sources = ["src/cpp/galay-rpc/module/galay_rpc_etcd.cppm"]

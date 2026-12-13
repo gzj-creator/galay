@@ -1,5 +1,5 @@
 file(GLOB GALAY_RPC_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/common/*.cc")
-add_library(galay-rpc ${GALAY_RPC_SOURCES})
+add_library(galay-rpc ${GALAY_RPC_SOURCES} config/rpc_config_loader.cc)
 add_library(galay::rpc ALIAS galay-rpc)
 
 target_compile_features(galay-rpc PUBLIC cxx_std_23)
@@ -12,6 +12,8 @@ target_link_libraries(galay-rpc
     PUBLIC
         galay::kernel
         galay::utils
+    PRIVATE
+        serde::serde
 )
 
 if(GALAY_SSL_FEATURE_ENABLED)

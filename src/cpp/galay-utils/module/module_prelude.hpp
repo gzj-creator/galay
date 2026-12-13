@@ -117,6 +117,9 @@
 #if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>)
 #include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
 #endif
+#if __has_include(<galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>)
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
+#endif
 #if defined(_MSC_VER) && __has_include(<intrin.h>)
 #include <intrin.h>
 #endif
@@ -128,9 +131,6 @@
 #endif
 #if __has_include(<limits>)
 #include <limits>
-#endif
-#if __has_include(<linux/membarrier.h>)
-#include <linux/membarrier.h>
 #endif
 #if __has_include(<linux/mempolicy.h>)
 #include <linux/mempolicy.h>
@@ -233,9 +233,6 @@
 #endif
 #if __has_include(<unordered_map>)
 #include <unordered_map>
-#endif
-#if __has_include(<unordered_set>)
-#include <unordered_set>
 #endif
 #if __has_include(<utility>)
 #include <utility>

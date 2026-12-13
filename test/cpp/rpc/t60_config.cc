@@ -1,10 +1,14 @@
 #include <galay/cpp/galay-rpc/config/rpc_config_loader.h>
 
 #include <chrono>
+#include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <string_view>
+#include <system_error>
 #include <unistd.h>
 
 using namespace galay::rpc;
@@ -26,10 +30,23 @@ std::filesystem::path temp_path(const std::string& name)
     return dir / ("galay_rpc_" + name + "_" + std::to_string(::getpid()) + ".toml");
 }
 
-void write_file(const std::filesystem::path& path, const std::string& content)
+auto load_text(std::string_view text)
 {
-    std::ofstream out(path);
-    out << content;
+    const auto path = temp_path("settings");
+    std::ofstream out(path, std::ios::binary);
+    out << text;
+    out.close();
+    if (!out) {
+        std::cerr << "cannot write test config\n";
+        std::exit(1);
+    }
+    auto result = load_rpc_config(path);
+    std::error_code error;
+    if (!std::filesystem::remove(path, error)) {
+        std::cerr << "cannot remove test config: " << error.message() << '\n';
+        std::exit(1);
+    }
+    return result;
 }
 
 } // namespace
@@ -66,61 +83,101 @@ int main()
         return rc;
     }
 
-    auto malformed_path = temp_path("malformed");
-    write_file(malformed_path, "[server\nport = 12\n");
-    auto malformed = load_rpc_config(malformed_path);
-    std::filesystem::remove(malformed_path);
-    if (auto rc = expect(!malformed.has_value() &&
-                             malformed.error().code == RpcConfigErrorCode::kMalformed,
-                         "malformed config did not return kMalformed")) {
+    const auto directory = load_rpc_config(std::filesystem::temp_directory_path());
+    if (auto rc = expect(!directory && directory.error().code == RpcConfigErrorCode::kMalformed &&
+                         !directory.error().message.empty(),
+                         "unreadable input must not load default settings")) {
+        return rc;
+    }
+    const auto large = load_text("#" + std::string(16384, 'x') + "\nserver.port = 0x1234\n");
+    if (auto rc = expect(large && large->server.port == 0x1234,
+                         "failed to load config across read boundaries")) {
         return rc;
     }
 
-    auto invalid_path = temp_path("invalid");
-    write_file(invalid_path,
-              "[server]\n"
-              "port = 0\n");
-    auto invalid = load_rpc_config(invalid_path);
-    std::filesystem::remove(invalid_path);
-    if (auto rc = expect(!invalid.has_value() &&
-                             invalid.error().code == RpcConfigErrorCode::kInvalidValue,
-                         "invalid port did not return kInvalidValue")) {
+    const auto overflow = load_text("[retry]\nmax_attempts = 4294967296\n");
+    if (auto rc = expect(!overflow && overflow.error().code == RpcConfigErrorCode::kInvalidValue &&
+                         overflow.error().message == "retry.max_attempts",
+                         "retry.max_attempts must not wrap to zero")) {
+        return rc;
+    }
+    for (const auto text : {"[server\nport = 12\n", "server.port = '7000'",
+                            "server.port = 1\nserver.port = 2", "server.unknown = true",
+                            "[server]\nport = 1\nport = 2", "server.backlog = 1",
+                            "server.port = 12.0", "server = true", "'' = 1",
+                            "governance.rate_limit.invalid = 1", "[unknown]\nvalue = 1",
+                            "[unknown]", "server.host = \"\\U00110000\"",
+                            "retry.require_idempotent = 1", "server.host = \"\\uD800\""}) {
+        const auto malformed = load_text(text);
+        if (malformed || malformed.error().code != RpcConfigErrorCode::kMalformed ||
+            malformed.error().message.empty()) {
+            std::cerr << "expected malformed config for " << text << '\n';
+            return 1;
+        }
+    }
+    for (const auto text : {"[server]\nport = 0\n", "server.port = 65536",
+                            "server.max_in_flight_per_connection = 0", "client.default_timeout_ms = -1",
+                            "pool.max_in_flight_per_connection = -1", "retry.max_attempts = 0",
+                            "pool.max_connections_per_endpoint = 0", "discovery.kind = 'other'",
+                            "governance.rate_limit.capacity = 0", "stream.max_frame_bytes = 0",
+                            "benchmark.requests = 0"}) {
+        const auto invalid = load_text(text);
+        if (invalid || invalid.error().code != RpcConfigErrorCode::kInvalidValue ||
+            invalid.error().message.empty()) {
+            std::cerr << "expected invalid value for " << text << '\n';
+            return 1;
+        }
+    }
+    const auto empty = load_text("");
+    if (auto rc = expect(empty && empty->server.port == defaults.server.port &&
+                         empty->pool.max_connections_per_endpoint == defaults.pool.max_connections_per_endpoint,
+                         "empty config changed defaults")) {
+        return rc;
+    }
+    const auto dotted = load_text(
+        "server.host = 'local#host' # comment\r\n"
+        "server.port = 65_535\r\n"
+        "discovery = { prefix = \"/\\u4E2D\" }\r\n"
+        "retry.max_attempts = 4_294_967_295\r\n");
+    if (auto rc = expect(dotted && dotted->server.host == "local#host" &&
+                         dotted->server.port == 65535 && dotted->discovery.prefix == "/中" &&
+                         dotted->retry.max_attempts == UINT32_MAX &&
+                         dotted->retry.require_idempotent == defaults.retry.require_idempotent &&
+                         dotted->client.default_timeout == defaults.client.default_timeout,
+                         "TOML syntax or partial defaults mismatch")) {
         return rc;
     }
 
-    auto partial_path = temp_path("partial");
-    write_file(partial_path,
-              "[server]\n"
-              "host = \"127.0.0.1\"\n"
-              "port = 7000\n"
-              "max_in_flight_per_connection = 128\n"
-              "\n"
-              "[client]\n"
-              "default_timeout_ms = 250\n"
-              "\n"
-              "[pool]\n"
-              "max_connections_per_endpoint = 8\n"
-              "max_in_flight_per_connection = 96\n"
-              "\n"
-              "[retry]\n"
-              "max_attempts = 3\n"
-              "require_idempotent = false\n"
-              "\n"
-              "[governance.rate_limit]\n"
-              "enabled = true\n"
-              "capacity = 10\n"
-              "\n"
-              "[discovery]\n"
-              "kind = \"etcd\"\n"
-              "prefix = \"/galay/rpc\"\n"
-              "\n"
-              "[stream]\n"
-              "max_frame_bytes = 4096\n"
-              "\n"
-              "[benchmark]\n"
-              "requests = 1000\n");
-    auto partial = load_rpc_config(partial_path);
-    std::filesystem::remove(partial_path);
+    auto partial = load_text(
+        "[server]\n"
+        "host = \"127.0.0.1\"\n"
+        "port = 7000\n"
+        "max_in_flight_per_connection = 128\n"
+        "\n"
+        "[client]\n"
+        "default_timeout_ms = 250\n"
+        "\n"
+        "[pool]\n"
+        "max_connections_per_endpoint = 8\n"
+        "max_in_flight_per_connection = 96\n"
+        "\n"
+        "[retry]\n"
+        "max_attempts = 3\n"
+        "require_idempotent = false\n"
+        "\n"
+        "[governance.rate_limit]\n"
+        "enabled = true\n"
+        "capacity = 10\n"
+        "\n"
+        "[discovery]\n"
+        "kind = \"etcd\"\n"
+        "prefix = \"/galay/rpc\"\n"
+        "\n"
+        "[stream]\n"
+        "max_frame_bytes = 4096\n"
+        "\n"
+        "[benchmark]\n"
+        "requests = 1000\n");
     if (auto rc = expect(partial.has_value(), "partial config did not load")) {
         return rc;
     }

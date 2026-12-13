@@ -111,13 +111,13 @@ int main() {
 
 ## 构建与复测
 
-从仓库根目录运行，要求 GCC/Clang、CMake 与 Ninja。该配置仅启用 utils、kernel 和本地 RPC benchmark，使用 epoll，不启动外部服务。Linux 示例假设 CPU 0/1 位于允许集合；先执行 `taskset -pc $$` 核对。
+从仓库根目录运行，要求 GCC/Clang、CMake 与 Ninja。该配置启用 utils、kernel、serde 和本地 RPC benchmark，使用 epoll，不启动外部服务。Linux 示例假设 CPU 0/1 位于允许集合；先执行 `taskset -pc $$` 核对。
 
 ```bash
 cmake --preset consumer-minimal -B build/rdtsc-eval -G Ninja \
   -DCMAKE_BUILD_TYPE=Release -DGALAY_BUILD_DEBUG=OFF \
   -DBUILD_TESTING=ON -DGALAY_BUILD_BENCHMARKS=ON \
-  -DGALAY_BUILD_RPC=ON -DGALAY_BUILD_SERDE=OFF \
+  -DGALAY_BUILD_RPC=ON -DGALAY_BUILD_SERDE=ON \
   -DGALAY_DISABLE_IOURING=ON -DGALAY_INSTALL_CPP23_MODULE_INTERFACES=OFF
 cmake --build build/rdtsc-eval --target t27_rdtsc \
   benchmark_utils_time_sources benchmark_rpc_unary_mode_route_cache

@@ -319,6 +319,24 @@ int main() {
         "values = { values = [\n1,\n2,\n] }\n");
     passed &= expect(inline_array && inline_array->values.values == std::vector<int>{1, 2},
                      "inline tables allow newlines inside nested arrays");
+    const auto escaped = toml::deserialize<MultiQuote>(
+        R"(value = "a\bb\fc\u0041\u4E2D\U0001F600")");
+    passed &= expect(escaped && escaped->value == "a\bb\fcA中😀",
+                     "basic strings decode control and Unicode escapes");
+    for (const auto input : {R"(value = "\uD800")", R"(value = "\U00110000")"}) {
+        passed &= expect(!toml::deserialize<MultiQuote>(input),
+                         "invalid Unicode scalar rejected");
+    }
+    const auto tags = toml::deserialize<std::map<std::string, std::vector<std::string>>>(R"(
+tags = [ # comments and a trailing comma
+    "literal ] # not comment",
+    "a,b",
+    'C:\tmp\',
+]
+)");
+    passed &= expect(tags && tags->contains("tags") && tags->at("tags") ==
+                         std::vector<std::string>{"literal ] # not comment", "a,b", R"(C:\tmp\)"},
+                     "multiline arrays preserve quoted delimiters and literal backslashes");
     const auto multi_quote = toml::deserialize<MultiQuote>(
         "value = \"\"\"two \"\" quotes\"\"\"\n");
     passed &= expect(multi_quote && multi_quote->value == "two \"\" quotes",

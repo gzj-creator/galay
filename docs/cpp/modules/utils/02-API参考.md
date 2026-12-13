@@ -596,7 +596,7 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
 | 模块 | 头文件 | 主要类型 |
 |---|---|---|
 | App | `galay-utils/app/app.hpp` | `CliErrorCode`、`CliError`、`CliValue<T>`、`Opt<T>`、`Positional<T>`、`Cmd`、`App` |
-| Parser | `galay-utils/config/parser_manager.hpp` | `ParserBase`、`ConfigParser`、`IniParser`、`EnvParser`、`TomlParser`、`ParserManager` |
+| Parser | `galay-utils/config/parser_manager.hpp` | `ParserBase`、`ConfigParser`、`IniParser`、`EnvParser`、`ParserManager` |
 | Process | `galay-utils/system/process.hpp` | `ProcessId`、`ExitStatus`、`ProcessPriorityError`、`ProcessAffinityError`、`Process` |
 
 ### `App`
@@ -652,15 +652,11 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
   - 继承 `ConfigParser`
 - `EnvParser`
   - 继承 `ParserBase`
-- `TomlParser`
-  - 继承 `ParserBase`
-  - 支持基础 key-value、section、dotted key、字符串、数字、布尔值和数组
-  - `get_array`
 - `ParserManager`
   - `instance()`
   - `register_parser(extension, creator)`
   - `create_parser(path)`
-  - 默认注册：`.conf` → `ConfigParser`，`.ini` → `IniParser`，`.env` → `EnvParser`，`.toml` → `TomlParser`
+  - 默认使用 `ConfigParser` 解析 `.conf`、`IniParser` 解析 `.ini`、`EnvParser` 解析 `.env`。未注册的扩展名返回 `nullptr`。
 
 ### `Process`
 
@@ -802,7 +798,7 @@ Linux 的进程亲和性接口操作传入 pid/tid 对应线程，默认使用�
 
 ## 8. 已知 API 边界
 
-- `.ini` 使用独立公开类型 `IniParser`；`.toml` 使用 `TomlParser`
+- TOML 使用 [serde](../serde/00-快速开始.md) 的 `toml::deserialize<T>(text)`。仅使用上述三种解析器时，`galay::utils` 可独立构建。
 - 文档中不再使用“API 索引”旧名；本页 canonical 标题为“API参考”
 - benchmark target 通过 `BUILD_BENCHMARKS=ON` 显式构建，默认不进入普通构建或 CTest
 - GCC 14 / libstdc++ 的 `import galay.utils;` 消费端仍存在仓库原有的 named-module 与标准头重复声明问题（如 `__cxa_init_primary_exception`、`std::nothrow`）；`galay_utils.cppm` 接口单元可独立编译。本轮系统接口验证不将该消费端问题当作接口错误。

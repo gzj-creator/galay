@@ -18,6 +18,7 @@
   - `galay-rpc/kernel/rpc_stream.h`
   - `galay-rpc/kernel/streamsvc.h`
   - `galay-rpc/kernel/rpc_discovery.h`
+- 本地配置使用 `galay-rpc/config/rpc_config_loader.h` 和 `galay-rpc/kernel/rpc_config.h`。
 - 模块入口：
   - `galay-rpc/module/module_prelude.hpp`
   - `galay-rpc/module/galay_rpc.cppm`
@@ -47,6 +48,7 @@
    - [rpc_stream.h - 双向流](#rpcstreamh)
    - [streamsvc.h - 流式服务器](#streamsvch)
    - [rpc_discovery.h - 服务发现](#rpcdiscoveryh)
+3. [本地配置](#本地配置)
 
 ---
 
@@ -1312,6 +1314,33 @@ if (result) {
 // 使用加权随机负载均衡
 ServiceDiscoveryClient<LocalServiceRegistry, WeightedRandomSelector> client2(registry);
 ```
+
+## 本地配置
+
+包含 `<galay/cpp/galay-rpc/config/rpc_config_loader.h>` 或导入 `galay.rpc`，链接 `galay::rpc`。
+`galay::rpc::load_rpc_config(path)` 同步读取 TOML 文件，返回 `std::expected<RpcConfig, RpcConfigError>`。建议在启动调度器前读取。未指定的字段沿用 `RpcConfig` 默认值，空文件也有效。
+
+```toml
+server.port = 7_000
+client.default_timeout_ms = 250
+
+[retry]
+max_attempts = 3
+require_idempotent = true
+```
+
+| 表 | 可配置字段 |
+|---|---|
+| `server` | `host`、`port`、`max_in_flight_per_connection` |
+| `client` | `default_timeout_ms` |
+| `pool` | `max_connections_per_endpoint`、`max_in_flight_per_connection` |
+| `retry` | `max_attempts`、`require_idempotent` |
+| `governance.rate_limit` | `enabled`、`capacity` |
+| `discovery` | `kind`（`"local"` 或 `"etcd"`）、`prefix` |
+| `stream` | `max_frame_bytes` |
+| `benchmark` | `requests` |
+
+打开文件失败返回 `kMissingFile`。读取失败、TOML 语法错误、重复键、未知字段或类型错误返回 `kMalformed`。整数必须为正且能放入目标类型，端口最大为 65535，重试次数最大为 4294967295。数值不符合这些约束或服务发现类型无效时返回 `kInvalidValue`，`message` 标明字段名。完整测试见 [t60_config.cc](../../../../test/cpp/rpc/t60_config.cc)。
 
 ## 统一返回、协程与生命周期语义
 

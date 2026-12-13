@@ -73,7 +73,7 @@ Task<void> echo_server() {
   - 负载均衡（`algorithm/balancer.hpp`）— `RoundRobinLoadBalancer<T>` / `WeightRoundRobinLoadBalancer<T>` / `RandomLoadBalancer<T>` / `WeightedRandomLoadBalancer<T>`：`std::optional<T> select()`、`void append(T[, uint32_t weight])`、`size_t size()`
   - `ConsistentHash`、`BloomFilter`、`Trie`、`MVCC`（`algorithm/`）；Huffman 编解码（`encoding/huffman.hpp`）
   - `ThreadPool`、`TaskWaiter`（`thread/thread.hpp`）与 `ObjectPool`、`BlockingObjectPool`（`common/pool.hpp`）
-  - 配置（`config/parser_manager.hpp`）— `ParserManager::instance().create_parser(const std::string& path)`（按 `.conf/.ini/.env/.toml` 分发）；解析器 `bool parse_file(...)`、`std::optional<std::string> get_value(key)`、`get<T>(key)`
+  - 配置（`config/parser_manager.hpp`）— `ParserManager::instance().create_parser(const std::string& path)`（默认支持 `.conf/.ini/.env`）。解析器提供 `bool parse_file(...)`、`std::optional<std::string> get_value(key)` 和 `get_value_as<T>(key)`。TOML 使用 serde 的 `toml::deserialize<T>(text)`。
   - `CPU` / `Numa` / `Memory`（`system/cpu.hpp`、`system/numa.hpp`、`system/memory.hpp`）— 当前线程 CPU 绑定、NUMA 节点查询与内存策略
   - `System`（`system/system.hpp`）— 文件、目录、主机和网络工具
 - **最小示例**:

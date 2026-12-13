@@ -52,8 +52,9 @@ macOS 浮点文本转换使用随仓库分发的 `thirdparty/fast_float`（v8.0.
 Apple libc++ 缺少浮点 `std::from_chars` 的问题。其他平台直接使用标准库，
 不会引用或安装 fast_float；Bazel 仅在 macOS 目标上启用此依赖。
 
-serde 通过 `thirdparty/serde` Git submodule 获取，MCP/etcd 共用其 JSON 后端。结构体转换示例与
-三套构建说明见 [galay-serde](docs/cpp/modules/serde/00-快速开始.md)。
+serde 通过 `thirdparty/serde` Git submodule 获取，MCP/etcd 共用其 JSON 后端。
+RPC 使用 serde 的 TOML 解码器读取[本地配置](docs/cpp/modules/rpc/02-API参考.md#本地配置)。
+结构体转换示例与三套构建说明见 [galay-serde](docs/cpp/modules/serde/00-快速开始.md)。
 
 API 文档生成模块使用 `GALAY_BUILD_DOC=ON`（默认关闭），要求 HTTP 和 serde
 同时开启。它通过类型化路由和 serde 契约生成 OpenAPI 文档。使用规则与范围见

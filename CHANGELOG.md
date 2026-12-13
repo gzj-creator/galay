@@ -18,12 +18,18 @@
 
 ### Changed
 
+- `galay-rpc` 的 `load_rpc_config` 改用 serde 解析 TOML，保留原有配置键和缺省值，支持点分键与内联表。构建 RPC 需启用 `GALAY_BUILD_SERDE`，调用方链接 `galay::rpc`。
 - `galay-serde`：将 `thirdparty/serde` 固定到上游 `v1.0.0`（`eb869b6f`）。JSON 映射解码统一重复键策略；复用解析器时，即使新输入超限，旧文档和子节点也会失效。
 - `galay-kernel`、`galay-http2`：MPSC 批量接收按已发布的消息数预留空间并分块搬运；MPMC 回收链表在锁外扫描；HTTP/2 流归还时统一清理状态，复用时不再重复构造帧通道。
 - `galay-redis`、`galay-rpc`：Redis 拓扑命令在返回任务前完成编码，支持字符串视图参数；RPC 方法查找使用 `std::string_view`，底层写状态延迟绑定写入向量。
 
+### Removed
+
+- 移除 `galay-utils/config/toml.hpp`、`TomlParser` 以及 `ParserManager` 对 `.toml` 的默认注册。TOML 直接使用 `toml::deserialize<T>`，工厂继续支持 `.conf`、`.ini` 和 `.env`。
+
 ### Fixed
 
+- RPC 配置拒绝重复键和未知表，修复 `retry.max_attempts` 超出 32 位上限后回绕及读取失败时误用默认配置的问题。
 - 修正网络回显压测的在途请求、超时续读和停止逻辑，文件压测按实际传输与回读结果计时、校验并报告失败。
 - 修复 io_uring 在非阻塞轮询时无法交付延迟完成的 accept，并改用 liburing 2.5 也提供的公开 CQE 遍历接口。
 - 修复 RPC 异步处理器挂起后请求视图失效、TCP 数据段错误附加 SACK、分散载荷切片丢失数据及单块发送丢失原始所有权的问题。

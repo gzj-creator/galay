@@ -335,10 +335,6 @@
 #if __has_include(<format>)
 #include <format>
 #endif
-// 标准库类若在 purview 内首次展开，会被挂到命名模块上（"conflicting declaration of 'class std::basic_filebuf' in module ..."）。
-#if __has_include(<fstream>)
-#include <fstream>
-#endif
 #if __has_include(<functional>)
 #include <functional>
 #endif
@@ -350,9 +346,6 @@
 #endif
 #if defined(_MSC_VER) && __has_include(<intrin.h>)
 #include <intrin.h>
-#endif
-#if __has_include(<iterator>)
-#include <iterator>
 #endif
 // <libaio.h> 的 io_* 帮助函数是 static inline：在 purview 内展开同样触发 "exporting declaration ... with internal linkage"。
 #if __has_include(<libaio.h>)

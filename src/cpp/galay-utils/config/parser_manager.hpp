@@ -5,7 +5,7 @@
  * @version 1.0.0
  *
  * @details 根据文件扩展名自动创建对应的解析器实例，
- *          默认注册 .conf、.ini、.env、.toml 四种解析器。
+ *          默认注册 .conf、.ini、.env 三种解析器。
  */
 
 #ifndef GALAY_UTILS_PARSER_MANAGER_HPP
@@ -14,7 +14,6 @@
 #include "config.hpp"
 #include "env.hpp"
 #include "ini.hpp"
-#include "toml.hpp"
 #include <functional>
 #include <memory>
 #include <unordered_map>
@@ -24,7 +23,7 @@ namespace galay::utils {
 /**
  * @brief 解析器注册表和工厂
  * @details 单例模式，根据文件扩展名自动创建对应的解析器。
- *          默认注册 .conf、.ini、.env、.toml 四种解析器。
+ *          默认注册 .conf、.ini、.env 三种解析器。
  */
 class ParserManager {
 public:
@@ -41,7 +40,7 @@ public:
 
     /**
      * @brief 注册或替换指定扩展名的解析器工厂
-     * @param extension 文件扩展名（含前导点，如 `.toml`）
+     * @param extension 文件扩展名（含前导点，如 `.ini`）
      * @param creator 解析器工厂函数
      * @return 无返回值
      */
@@ -74,7 +73,6 @@ private:
         register_parser(".conf", []() { return std::make_unique<ConfigParser>(); });
         register_parser(".ini", []() { return std::make_unique<IniParser>(); });
         register_parser(".env", []() { return std::make_unique<EnvParser>(); });
-        register_parser(".toml", []() { return std::make_unique<TomlParser>(); });
     }
 
     std::unordered_map<std::string, Creator> m_creators;

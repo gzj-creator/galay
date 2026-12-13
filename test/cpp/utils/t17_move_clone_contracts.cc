@@ -55,7 +55,6 @@ void assert_static_contracts() {
     assert_move_only_parser_clone_contract<ConfigParser>();
     assert_move_only_parser_clone_contract<IniParser>();
     assert_move_only_parser_clone_contract<EnvParser>();
-    assert_move_only_parser_clone_contract<TomlParser>();
     static_assert(!HasAnyClone<ParserBase>);
 
     assert_move_only_value_clone_contract<RoundRobinLoadBalancer<std::string>>();
@@ -145,13 +144,6 @@ void test_config_parser_clone_is_independent() {
 
     assert(copy.get_value("server.port").value() == "8080");
     assert(config.get_value("server.port").value() == "9090");
-
-    TomlParser toml;
-    assert(toml.parse_string("title = \"galay\"\nports = [8000, 8001]\n"));
-    auto tomlCopy = toml.clone();
-    assert(toml.parse_string("title = \"other\"\nports = [9000]\n"));
-    assert(tomlCopy.get_value("title").value() == "galay");
-    assert(toml.get_value("title").value() == "other");
 }
 
 void test_load_balancer_clone_is_independent() {
