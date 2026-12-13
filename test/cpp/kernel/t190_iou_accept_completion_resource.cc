@@ -9,6 +9,7 @@
 
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <string_view>
@@ -348,6 +349,49 @@ void inline_owner_destruction(bool more) {
     check(!handle->arena && error.load() == 0, "inline terminal recycles old request");
 }
 
+// Arm accept before connect so the only way to deliver it is a nonblocking
+// poll of an already-submitted ring (no fresh SQE and no blocking wait).
+void nonblocking_accept_progress() {
+    std::atomic<uint64_t> error{0};
+    std::atomic<bool> sleeping{false};
+    std::atomic<bool> wake_pending{false};
+    WakeCoordinator wake(sleeping, wake_pending);
+    TestFd listener(::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0));
+    TestFd client(::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0));
+    sockaddr_in address{};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    socklen_t length = sizeof(address);
+    if (!check(listener.get() >= 0 && client.get() >= 0 &&
+               ::bind(listener.get(), reinterpret_cast<sockaddr*>(&address), length) == 0 &&
+               ::listen(listener.get(), 8) == 0 &&
+               ::getsockname(listener.get(), reinterpret_cast<sockaddr*>(&address), &length) == 0,
+               "nonblocking poll listener setup")) { return; }
+    IOController controller(GHandle{listener.get()});
+    Probe probe{};
+    AcceptAwaitable awaitable(&controller, nullptr);
+    IOUringReactor reactor(32, error);
+    if (!check(reactor.start().has_value() && bind(reactor, awaitable, probe),
+               "prepare parked accept")) { return; }
+    reactor.poll(0, wake);
+    const int connected = ::connect(client.get(), reinterpret_cast<sockaddr*>(&address), length);
+    if (check(connected == 0, "connect after submit")) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!probe.wakes && !error.load() && std::chrono::steady_clock::now() < deadline) {
+            reactor.poll(0, wake);
+        }
+        check(probe.wakes == 1 && error.load() == 0, "poll(0) delivers a deferred accept");
+    }
+    if (check(reactor.add_close(&controller) == 0, "close parked listener")) {
+        check(listener.release() >= 0, "transfer close ownership");
+        reactor.poll(0, wake);
+    }
+    const auto result = awaitable.await_resume();
+    if (check(result.has_value(), "nonblocking poll delivered a socket")) {
+        TestFd accepted(result->fd);
+    }
+}
+
 void real_kernel_close(bool acknowledgements_first) {
     const auto before = failures;
     std::weak_ptr<SqeHandleArena> lifetime;
@@ -456,6 +500,7 @@ int main(int argc, char** argv) {
     close_ordering(true);
     inline_owner_destruction(false);
     inline_owner_destruction(true);
+    nonblocking_accept_progress();
     real_kernel_close(false);
     real_kernel_close(true);
     for (const auto mode : {Invalidation::Generation, Invalidation::OwnerNull, Invalidation::Destroyed}) {

@@ -397,14 +397,15 @@ inline bool is_fd_nonblocking(int fd) noexcept {
 }
 
 inline bool pop_next_cqe(struct io_uring* ring, struct io_uring_cqe& out_cqe) noexcept {
-    struct io_uring_cqe_iter iter = io_uring_cqe_iter_init(ring);
+    unsigned head;
     struct io_uring_cqe* cqe = nullptr;
-    if (!io_uring_cqe_iter_next(&iter, &cqe) || cqe == nullptr) {
-        return false;
+    io_uring_for_each_cqe(ring, head, cqe) {
+        // Completion callbacks may drain the same ring recursively.
+        out_cqe = *cqe;
+        io_uring_cqe_seen(ring, cqe);
+        return true;
     }
-    out_cqe = *cqe;
-    io_uring_cqe_seen(ring, cqe);
-    return true;
+    return false;
 }
 
 inline bool try_immediate_recv(int fd, RecvIOContext* ctx, int& res) {
@@ -649,7 +650,9 @@ std::expected<void, IOError> IOUringReactor::start()
     const int queue_depth = m_queue_depth == 1 ? 2 : m_queue_depth;
     const unsigned flag_candidates[] = {
 #if defined(IORING_SETUP_SINGLE_ISSUER) && defined(IORING_SETUP_DEFER_TASKRUN)
-        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN | IORING_SETUP_DEFER_TASKRUN,
+        // poll(0) checks IORING_SQ_TASKRUN when no new submissions are pending.
+        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN |
+            IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG,
 #endif
 #if defined(IORING_SETUP_SINGLE_ISSUER)
         IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN,
