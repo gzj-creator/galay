@@ -5,13 +5,17 @@ package(default_visibility = ["//visibility:public"])
 cc_library(
     name = "galay-rpc",
     srcs = glob(["**/*.cc"]),
+    # RPC headers include sibling kernel and utils headers by relative path.
     hdrs = glob([
         "**/*.h",
         "**/*.hpp",
         "**/*.inl",
-    ]),
-    strip_include_prefix = ".",
-    include_prefix = "galay/cpp/galay-rpc",
+    ]) + [
+        "//src/cpp/galay-kernel:headers",
+        "//src/cpp/galay-utils:headers",
+    ],
+    strip_include_prefix = "/src/cpp",
+    include_prefix = "galay/cpp",
     copts = ["-std=c++23"],
     deps = [
         "//src/cpp/galay-kernel:galay-kernel",

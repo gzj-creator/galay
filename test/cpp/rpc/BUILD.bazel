@@ -1,0 +1,9 @@
+load("@rules_cc//cc:defs.bzl", "cc_test")
+
+cc_test(
+    name = "config",
+    size = "small",
+    srcs = ["t60_config.cc"],
+    copts = ["-std=c++23"],
+    deps = ["//src/cpp/galay-rpc:galay-rpc"],
+)

@@ -2,14 +2,20 @@ load("@rules_cc//cc:defs.bzl", "cc_library")
 
 package(default_visibility = ["//visibility:public"])
 
-cc_library(
-    name = "galay-kernel",
-    srcs = glob(["**/*.cc"]),
-    hdrs = glob([
+filegroup(
+    name = "headers",
+    srcs = glob([
         "**/*.h",
         "**/*.hpp",
         "**/*.inl",
     ]),
+    visibility = ["//src/cpp/galay-rpc:__pkg__"],
+)
+
+cc_library(
+    name = "galay-kernel",
+    srcs = glob(["**/*.cc"]),
+    hdrs = [":headers"],
     strip_include_prefix = ".",
     include_prefix = "galay/cpp/galay-kernel",
     copts = select({
