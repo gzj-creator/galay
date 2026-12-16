@@ -1,9 +1,10 @@
-import galay.mysql;
-
+#include <string>
 #include <iostream>
 #include <optional>
 #include <vector>
-#include "common/config.h"
+#include "../common/config.h"
+
+import galay.mysql;
 
 using namespace galay::mysql;
 

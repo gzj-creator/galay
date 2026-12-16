@@ -602,6 +602,7 @@ struct AsyncMongoClientInternals
         std::string auth_client_first_bare;
         std::string auth_expected_server_signature;
         std::string encoded_request;
+        int32_t expected_request_id = 0;
         int32_t auth_conversation_id = 0;
         AuthPhase auth_phase = AuthPhase::HelloReply;
         bool auth_enabled = false;
@@ -634,9 +635,10 @@ struct AsyncMongoClientInternals
             hello.append("client", build_client_metadata(config.app_name));
 
             encoded_request.clear();
+            expected_request_id = detail::reserve_session_request_id_block(session, 1);
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                detail::reserve_session_request_id_block(session, 1),
+                expected_request_id,
                 hello);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -690,9 +692,10 @@ struct AsyncMongoClientInternals
             sasl_start.append("$db", auth_db);
 
             encoded_request.clear();
+            expected_request_id = detail::reserve_session_request_id_block(session, 1);
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                detail::reserve_session_request_id_block(session, 1),
+                expected_request_id,
                 sasl_start);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -817,9 +820,10 @@ struct AsyncMongoClientInternals
             sasl_continue.append("$db", auth_db);
 
             encoded_request.clear();
+            expected_request_id = detail::reserve_session_request_id_block(session, 1);
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                detail::reserve_session_request_id_block(session, 1),
+                expected_request_id,
                 sasl_continue);
             if (!encoded) {
                 co_return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -867,9 +871,10 @@ struct AsyncMongoClientInternals
             final_continue.append("$db", auth_db);
 
             encoded_request.clear();
+            expected_request_id = detail::reserve_session_request_id_block(session, 1);
             auto encoded = protocol::MongoProtocol::append_op_msg(
                 encoded_request,
-                detail::reserve_session_request_id_block(session, 1),
+                expected_request_id,
                 final_continue);
             if (!encoded) {
                 return std::unexpected(MongoError(MongoErrorType::kInvalidParam, encoded.error()));
@@ -1319,7 +1324,10 @@ struct AsyncMongoClientInternals
                                                  "Mongo session is uninitialized"));
         }
 
-        co_await session->op_mutex.lock();
+        if (auto locked = co_await session->op_mutex.lock(); !locked) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kInternal, std::string(locked.error().message())));
+        }
         OpSessionGuard session_guard(session, true);
 
         mark_closed(*session);
@@ -1365,6 +1373,11 @@ struct AsyncMongoClientInternals
             if (!message_result.has_value()) {
                 mark_closed(*session);
                 co_return std::unexpected(std::move(message_result.error()));
+            }
+            if (message_result->header.response_to != state.expected_request_id) {
+                mark_closed(*session);
+                co_return std::unexpected(MongoError(
+                    MongoErrorType::kProtocol, "Mongo handshake reply does not match the request ID"));
             }
             session->last_server_request_id = message_result->header.request_id;
 
@@ -1417,7 +1430,10 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await session->op_mutex.lock();
+        if (auto locked = co_await session->op_mutex.lock(); !locked) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kInternal, std::string(locked.error().message())));
+        }
         OpSessionGuard session_guard(session, false);
 
         if (!session_guard.active) {
@@ -1525,7 +1541,10 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await session->op_mutex.lock();
+        if (auto locked = co_await session->op_mutex.lock(); !locked) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kInternal, std::string(locked.error().message())));
+        }
         OpSessionGuard session_guard(session, false);
 
         if (!session_guard.active) {
@@ -1571,7 +1590,10 @@ struct AsyncMongoClientInternals
             co_return std::unexpected(MongoError(MongoErrorType::kConnection,
                                                  "Mongo client is not connected"));
         }
-        co_await session->op_mutex.lock();
+        if (auto locked = co_await session->op_mutex.lock(); !locked) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kInternal, std::string(locked.error().message())));
+        }
         OpSessionGuard session_guard(session, false);
 
         if (!session_guard.active) {
@@ -1630,7 +1652,10 @@ struct AsyncMongoClientInternals
                                                  "Mongo client is not connected"));
         }
 
-        co_await session->op_mutex.lock();
+        if (auto locked = co_await session->op_mutex.lock(); !locked) {
+            co_return std::unexpected(MongoError(
+                MongoErrorType::kInternal, std::string(locked.error().message())));
+        }
         OpSessionGuard session_guard(session, false);
 
         if (!session_guard.active) {

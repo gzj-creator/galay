@@ -7,7 +7,6 @@ set -euo pipefail
 # ==================== 配置 ====================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BUILD_DIR="${PROJECT_ROOT}/build"
 RESULT_DIR="${PROJECT_ROOT}/benchmark-results/tencent-perf-$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="${RESULT_DIR}/perf_analysis.log"
 
@@ -74,7 +73,7 @@ check_flamegraph_available() {
 run_perf_stat() {
     log_section "1. Perf Stat 统计分析"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -114,7 +113,7 @@ run_perf_stat() {
 run_perf_record() {
     log_section "2. Perf Record 采样分析"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -231,7 +230,7 @@ generate_flamegraph() {
 run_cache_analysis() {
     log_section "4. 缓存性能分析"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -278,7 +277,7 @@ run_cache_analysis() {
 run_branch_analysis() {
     log_section "5. 分支预测分析"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -315,7 +314,7 @@ run_branch_analysis() {
 run_cpu_cycle_analysis() {
     log_section "6. CPU 周期详细分析"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -481,6 +480,7 @@ generate_summary() {
 
 # ==================== 主流程 ====================
 main() {
+    BIN_DIR="$("${PROJECT_ROOT}/scripts/common/107_mcpp.py" --bin-dir --profile benchmark --features kernel,benchmarks)"
     # Create the log directory before the first tee under strict mode.
     mkdir -p "${RESULT_DIR}"
     log_section "Perf 性能深度分析"

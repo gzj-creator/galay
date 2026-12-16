@@ -195,17 +195,14 @@ int test_consistent_hash_memory_order_source()
         return 1;
     }
 
-    if (source->find("m_state.load(std::memory_order_acquire)") == std::string::npos) {
-        std::cerr << "consistent hash snapshot loads must use acquire order\n";
-        return 1;
-    }
-    if (source->find("std::memory_order_release") == std::string::npos) {
-        std::cerr << "consistent hash snapshot publication must use release order\n";
-        return 1;
-    }
-    if (source->find("std::memory_order_seq_cst") != std::string::npos) {
-        std::cerr << "consistent hash must not use seq_cst on snapshot atomics\n";
-        return 1;
+    for (const auto* operation : {"pin_count.fetch_add(1, std::memory_order_seq_cst)",
+                                  "m_state.load(std::memory_order_seq_cst)",
+                                  "m_state.exchange(next, std::memory_order_seq_cst)",
+                                  "m_pin_count.load(std::memory_order_seq_cst)"}) {
+        if (!source->contains(operation)) {
+            std::cerr << "missing snapshot ordering: " << operation << '\n';
+            return 1;
+        }
     }
     return 0;
 }

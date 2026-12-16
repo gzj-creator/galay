@@ -87,14 +87,10 @@ BUILD_TESTING=ON
 
 `build-release/` 已包含完整 C++ benchmark 目标清单，但本轮探测时大部分 benchmark 可执行文件尚未实际生成；只有已构建并可运行的二进制才能作为正式压测输入。
 
-### 正式压测建议构建命令
-```bash
-cmake -S . -B build-release \
-  -DCMAKE_BUILD_TYPE=Release \
-  -DGALAY_BUILD_BENCHMARKS=ON \
-  -DBUILD_TESTING=ON
+### 当前仓库压测构建
 
-cmake --build build-release --parallel
+```bash
+mcpp build --profile benchmark --features full,asio,benchmarks
 ```
 
 ## 已探测工具

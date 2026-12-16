@@ -32,16 +32,17 @@ STATUSES = (
 )
 
 EXTERNAL_PATTERNS = (
-    "/mysql/",
-    "/redis/",
-    "/mongo/",
-    "/etcd/",
+    "_mysql_",
+    "_redis_",
+    "_mongo_",
+    "_postgres_",
+    "_etcd_",
     "service_discovery",
     "otlp",
 )
 
 SELF_CONTAINED_BENCHMARKS = (
-    "benchmark/cpp/rpc/benchmark_rpc_service_discovery_latency",
+    "benchmark_rpc_service_discovery_latency",
 )
 
 PEER_PATTERNS = (
@@ -176,27 +177,27 @@ def iter_executables(build_root: Path, list_file: Path | None, kind: str) -> lis
         items = [normalize_rel(line.strip()) for line in list_file.read_text(encoding="utf-8").splitlines()]
     else:
         items = []
-        for path in sorted(build_root.rglob("*")):
+        for path in sorted(build_root.glob("*")):
             if not path.is_file():
                 continue
             mode = path.stat().st_mode
             if not (mode & stat.S_IXUSR):
                 continue
             rel = path.relative_to(build_root).as_posix()
-            if rel.startswith("examples/") or rel.startswith("benchmark/") or rel.startswith("bin/"):
+            if rel.startswith(("example_", "benchmark_")):
                 items.append(rel)
 
     if kind == "examples":
-        return [item for item in items if item.startswith("examples/")]
+        return [item for item in items if item.startswith("example_")]
     if kind == "benchmarks":
-        return [item for item in items if item.startswith("benchmark/")]
-    return [item for item in items if item.startswith(("examples/", "benchmark/", "bin/"))]
+        return [item for item in items if item.startswith("benchmark_")]
+    return [item for item in items if item.startswith(("example_", "benchmark_"))]
 
 
 def run_command(build_root: Path, argv: list[str], timeout_seconds: float) -> tuple[int, bool, str]:
     proc = subprocess.Popen(
         argv,
-        cwd=build_root,
+        cwd=source_root(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -232,11 +233,11 @@ def source_root() -> Path:
 def build_pair_plan(rel: str, build_root: Path) -> PairPlan | None:
     rel = normalize_rel(rel)
 
-    if rel == "benchmark/cpp/ssl/benchmark_ssl_tls_client_throughput":
+    if rel == "benchmark_ssl_tls_client_throughput":
         port = find_free_port()
         cert_dir = source_root() / "test" / "cpp" / "ssl" / "certs"
         return PairPlan(
-            server_rel="benchmark/cpp/ssl/benchmark_ssl_tls_server_throughput",
+            server_rel="benchmark_ssl_tls_server_throughput",
             server_args=(
                 str(port),
                 str(cert_dir / "server.crt"),
@@ -250,10 +251,10 @@ def build_pair_plan(rel: str, build_root: Path) -> PairPlan | None:
         )
 
     ssl_pairs = {
-        "examples/cpp/ssl/example_ssl_include_echo_client":
-            "examples/cpp/ssl/example_ssl_include_echo_server",
-        "examples/cpp/ssl/example_ssl_import_echo_client":
-            "examples/cpp/ssl/example_ssl_import_echo_server",
+        "example_ssl_include_echo_client":
+            "example_ssl_include_echo_server",
+        "example_ssl_import_echo_client":
+            "example_ssl_import_echo_server",
     }
     if rel in ssl_pairs:
         port = find_free_port()
@@ -267,10 +268,10 @@ def build_pair_plan(rel: str, build_root: Path) -> PairPlan | None:
         )
 
     http_pairs = {
-        "examples/cpp/http/example_http_include_echo_client":
-            "examples/cpp/http/example_http_include_echo_server",
-        "examples/cpp/http/example_http_import_echo_client":
-            "examples/cpp/http/example_http_import_echo_server",
+        "example_http_include_echo_client":
+            "example_http_include_echo_server",
+        "example_http_import_echo_client":
+            "example_http_import_echo_server",
     }
     if rel in http_pairs:
         port = find_free_port()
@@ -339,7 +340,7 @@ def run_pair(build_root: Path,
 
     server_proc = subprocess.Popen(
         [str(server_exe), *plan.server_args],
-        cwd=build_root,
+        cwd=source_root(),
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -375,7 +376,7 @@ def compact_output(output: str, max_chars: int = 180) -> str:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--build-root", required=True, type=Path)
+    parser.add_argument("--build-root", required=True, type=Path, help="mcpp configuration bin directory")
     parser.add_argument("--list-file", type=Path)
     parser.add_argument("--kind", choices=("examples", "benchmarks", "all"), default="all")
     parser.add_argument("--timeout", type=float, default=30.0)

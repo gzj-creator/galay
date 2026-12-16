@@ -325,7 +325,7 @@ struct SqeRequestHandle {
     uint64_t submit_epoch = 0;  ///< 挂载 SQE 时的 reactor 提交纪元
     uint64_t generation = 0;  ///< 本次提交时观测到的 generation
     IOEventType multishot_type = IOEventType::INVALID;  ///< 持久请求或托管 accept 的结果类型；owner 失效后仍可识别 accepted fd。
-    bool persistent = false;  ///< 是否绑定到会产生多次 CQE 的持久请求
+    bool persistent = false;  ///< 资源侧请求可跨越多个用户等待，直到最终 CQE 才解绑
     bool cancelled = false;  ///< 是否已被 remove() 取消，晚到 CQE 仅回收资源不再唤醒 awaitable
     bool poll_mode = false;  ///< 是否通过 POLL_ADD 就绪驱动并在 CQE 到达后非阻塞执行系统调用
     bool borrowed_dma = false;  ///< 是否向内核传递了借用的文件 DMA 缓冲区（仅 FILEREAD/FILEWRITE 需要同步排空）
@@ -334,6 +334,8 @@ struct SqeRequestHandle {
     bool result_completed = false;  ///< 是否已收到业务结果 CQE
     int result_value = 0;  ///< 延迟到 notification 后交付的业务结果
     unsigned result_flags = 0;  ///< 延迟结果的 CQE flags（不含 notification 标记）
+    std::unique_ptr<char[]> send_buffer;  ///< 短写暂存区随物理请求复用，晚到 CQE 仍持有它
+    uint16_t send_capacity = 0;
     socklen_t addr_len = 0;  ///< 托管 connect/accept 地址长度（生命周期与 handle 绑定）
     sockaddr_storage addr_storage{};  ///< 托管 connect/accept 地址存储，避免借用协程帧内存
 
@@ -763,6 +765,7 @@ struct IOController {
         m_sequence_owner[WRITE] = nullptr;
         m_sequence_interest_mask = 0;
         m_sequence_armed_mask = 0;
+        m_inline_udp_receives = 0;
 #ifdef USE_KQUEUE
         m_simple_armed_mask = 0;
 #endif
@@ -781,11 +784,10 @@ struct IOController {
         m_ready_recvs.clear();
         m_ready_recvfrom.clear();
         m_accept_multishot_handle = nullptr;
-        m_recv_multishot_handle = nullptr;
+        m_buffer_recv_handle = nullptr;
         m_recvfrom_multishot_handle = nullptr;
         m_uring_multishot_scheduler = nullptr;
         m_accept_multishot_armed = false;
-        m_recv_multishot_armed = false;
         m_recvfrom_multishot_armed = false;
         m_recv_result_assigned = false;
         m_recvfrom_result_assigned = false;
@@ -1124,6 +1126,9 @@ struct IOController {
 #endif
     uint8_t m_sequence_interest_mask = 0;  ///< sequence 关心的 READ/WRITE 位掩码
     uint8_t m_sequence_armed_mask = 0;  ///< 已经向 reactor 注册的 READ/WRITE 位掩码
+    // 每个 socket 独立计数。连续同步收包时也要定期把执行权交还给 reactor。
+    static constexpr uint8_t kInlineUdpReceiveLimit = 32;
+    uint8_t m_inline_udp_receives = 0;
 #ifdef USE_KQUEUE
     uint8_t m_simple_armed_mask = 0;  ///< kqueue 普通 awaitable 需要保留的 READ/WRITE 注册位
 #endif
@@ -1138,11 +1143,10 @@ struct IOController {
     detail::CompactIoQueue<ReadyRecvChunk> m_ready_recvs;  ///< socket 缓存的 ready recv 片段，供下一次 recv() 直接消费
     detail::CompactIoQueue<ReadyRecvDatagram> m_ready_recvfrom;  ///< UDP socket 缓存的完整数据报
     SqeRequestHandle* m_accept_multishot_handle = nullptr;  ///< 当前 listener 持有的 multishot accept handle
-    SqeRequestHandle* m_recv_multishot_handle = nullptr;  ///< 当前 socket 持有的 multishot recv handle
+    SqeRequestHandle* m_buffer_recv_handle = nullptr;  ///< 使用 provided buffer 的在途流读取，直到最终 CQE 才解除
     SqeRequestHandle* m_recvfrom_multishot_handle = nullptr;  ///< 当前 UDP socket 持有的 multishot recvmsg handle
     Scheduler* m_uring_multishot_scheduler = nullptr;  ///< 挂载 multishot 请求的所属 IO 调度器
     bool m_accept_multishot_armed = false;  ///< listener 当前是否已挂上 multishot accept SQE
-    bool m_recv_multishot_armed = false;  ///< socket 当前是否已挂上 multishot recv SQE
     bool m_recvfrom_multishot_armed = false;  ///< UDP socket 当前是否已挂上 multishot recvmsg SQE
     bool m_recv_result_assigned = false;  ///< 当前 suspended recv awaitable 是否已写入一个结果
     bool m_recvfrom_result_assigned = false;  ///< 当前 suspended recvfrom awaitable 是否已写入一个结果
@@ -1165,11 +1169,10 @@ private:
         clear_ready_recvs();
         clear_ready_recv_from();
         m_accept_multishot_handle = nullptr;
-        m_recv_multishot_handle = nullptr;
+        m_buffer_recv_handle = nullptr;
         m_recvfrom_multishot_handle = nullptr;
         m_uring_multishot_scheduler = nullptr;
         m_accept_multishot_armed = false;
-        m_recv_multishot_armed = false;
         m_recvfrom_multishot_armed = false;
         m_recv_result_assigned = false;
         m_recvfrom_result_assigned = false;
@@ -1309,7 +1312,7 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
             static_cast<uint32_t>(type));
         m_awaitable[READ] = awaitable;
 #ifdef USE_IOURING
-        if (!m_recv_multishot_armed) {
+        if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
         m_recv_result_assigned = false;
@@ -1348,7 +1351,7 @@ inline bool IOController::fill_awaitable(IOEventType type, void* awaitable) {
         m_type |= type;
 #ifdef USE_IOURING
         m_awaitable[READ] = awaitable;
-        if (!m_recv_multishot_armed) {
+        if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
 #endif
@@ -1385,7 +1388,7 @@ inline void IOController::remove_awaitable(IOEventType type) {
     case IOEventType::READV:
         m_awaitable[READ] = nullptr;
 #ifdef USE_IOURING
-        if (!m_recv_multishot_armed) {
+        if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
         m_recv_result_assigned = false;
@@ -1414,7 +1417,7 @@ inline void IOController::remove_awaitable(IOEventType type) {
     case IOEventType::SEQUENCE:
 #ifdef USE_IOURING
         m_awaitable[READ] = nullptr;
-        if (!m_recv_multishot_armed) {
+        if (m_buffer_recv_handle == nullptr) {
             advance_sqe_generation(READ);
         }
 #endif

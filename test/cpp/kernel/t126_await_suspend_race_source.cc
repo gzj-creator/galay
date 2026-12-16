@@ -150,6 +150,12 @@ void check_with_timeout_await_suspend(std::vector<std::string>& failures,
                     "Scheduler* scheduler = waker.get_scheduler();",
                     "WithTimeout must copy the scheduler before inner waiter publication");
 
+    const auto post_bind = section.find("suspend_post_bind(");
+    if (post_bind == std::string::npos ||
+        section.find("detail::current_scheduler() == scheduler") >= post_bind ||
+        section.find("scheduler->type() == kIOScheduler") >= post_bind) {
+        failures.push_back("only the IO owner may defer timer binding until after suspension");
+    }
     const auto publish_pos = section.find("m_inner.await_suspend(handle)");
     if (publish_pos == std::string::npos) {
         failures.push_back(path.string() + ": failed to locate inner await_suspend publication");
@@ -226,6 +232,12 @@ int main() {
             extract_function(waiter, "bool AsyncWaiterAwaitable<T>::await_suspend");
         const std::string void_wait =
             extract_function(waiter, "inline bool AsyncWaiterAwaitable<void>::await_suspend");
+        for (const auto* body : {&typed_wait, &void_wait}) {
+            if (body->find("m_registered = true;") >= body->find("AsyncWaiterState::kWaiting") ||
+                body->contains("m_registered = suspended")) {
+                failures.push_back("AsyncWaiter must record registration before publishing kWaiting");
+            }
+        }
         if (typed_wait.empty()) {
             failures.push_back(waiter_path.string() + ": failed to locate typed AsyncWaiter await_suspend");
         } else {

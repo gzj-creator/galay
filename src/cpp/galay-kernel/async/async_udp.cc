@@ -337,36 +337,31 @@ bool UdpRecvBatchAwaitable::await_ready()
     if (m_inner.await_ready()) {
         return true;
     }
-    if (!controller->m_recvfrom_multishot_armed && m_packets.size() > 1) {
-        const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
-        if (got > 0) {
-            m_immediate_result = got;
-            return true;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            m_immediate_result = std::unexpected(
-                IOError(kRecvFailed, static_cast<uint32_t>(errno)));
-            return true;
-        }
-    }
-    return false;
-#else
-    if (m_packets.size() > 1) {
-        const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
-        if (got > 0) {
-            m_immediate_result = got;
-            return true;
-        }
-        if (errno != EAGAIN && errno != EWOULDBLOCK) {
-            m_immediate_result = std::unexpected(
-                IOError(kRecvFailed, static_cast<uint32_t>(errno)));
-            return true;
-        }
-        m_inner.m_optimistic_tried = true;
+    if (controller->m_recvfrom_multishot_armed || m_packets.size() == 1) {
         return false;
     }
-    return m_inner.await_ready();
+#else
+    if (m_packets.size() == 1) {
+        return m_inner.await_ready();
+    }
 #endif
+    if (controller->m_inline_udp_receives >= IOController::kInlineUdpReceiveLimit) {
+        return false;
+    }
+    const size_t got = drain_nonblocking_udp_recv(controller->m_handle.fd, m_packets);
+    if (got > 0) {
+        controller->m_inline_udp_receives = static_cast<uint8_t>(std::min<size_t>(
+            IOController::kInlineUdpReceiveLimit, controller->m_inline_udp_receives + got));
+        m_immediate_result = got;
+        return true;
+    }
+    if (errno != EAGAIN && errno != EWOULDBLOCK) {
+        m_immediate_result = std::unexpected(
+            IOError(kRecvFailed, static_cast<uint32_t>(errno)));
+        return true;
+    }
+    m_inner.m_optimistic_tried = true;
+    return false;
 }
 
 bool UdpRecvBatchAwaitable::suspend_empty(Scheduler* scheduler) noexcept

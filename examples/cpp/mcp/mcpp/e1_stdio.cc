@@ -5,4 +5,4 @@
 
 import galay.mcp;
 
-#include "common/e1_stdio.h"
+#include "../common/e1_stdio.h"

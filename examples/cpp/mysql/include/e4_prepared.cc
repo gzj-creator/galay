@@ -1,7 +1,7 @@
 #include <iostream>
 #include <optional>
 #include <vector>
-#include "common/config.h"
+#include "../common/config.h"
 #include <galay/cpp/galay-mysql/sync/mysql_client.h>
 
 using namespace galay::mysql;

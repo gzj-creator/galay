@@ -1,7 +1,8 @@
 /** @file build.mcpp
- *  @brief 为 mcpp 的可选 DPDK 收发构建读取系统编译及链接参数。
+ *  @brief 选择 IO 后端并为可选的系统依赖提供编译及链接参数。
  */
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 #include <string_view>
 
@@ -45,6 +46,47 @@ std::string query_pkg_config(const char* arguments) {
  *  @details mcpp 仅向根包提供依赖图；仅在根包构建时为 ring 示例添加驱动库。
  */
 int main() {
+    const bool linux_target = std::string_view{mcpp::target_os()} == "linux";
+    const bool uring = mcpp::has_feature("backend-io-uring");
+    const bool epoll = mcpp::has_feature("backend-epoll");
+    const bool kqueue = mcpp::has_feature("backend-kqueue");
+    if ((uring && epoll) || (linux_target && kqueue) || (!linux_target && (uring || epoll))) {
+        return std::fputs("Select a single IO backend supported by the target OS.\n", stderr) < 0 ? 2 : 1;
+    }
+    if (linux_target && mcpp::has_feature("kernel") && !uring && !epoll) {
+        mcpp::define("USE_EPOLL");
+    }
+    if (mcpp::has_feature("benchmarks")) {
+        if (mcpp::has_feature("etcd")) {
+            mcpp::source("benchmark/cpp/etcd/bench_support.cc");
+        }
+        if (mcpp::has_feature("ssl")) {
+            mcpp::source("benchmark/cpp/ssl/ssl_stats.cc");
+        }
+    }
+    if (mcpp::has_feature("asio")) {
+        mcpp::rerun_if_env_changed("BOOST_ROOT");
+        const auto* prefix = std::getenv("BOOST_ROOT");
+        const auto dir = std::string{prefix ? prefix : "/usr"} + "/include";
+        mcpp::include_dir_after(dir.c_str());
+    }
+    if (!uring && !mcpp::has_feature("dpdk")) {
+        return 0;
+    }
+    for (const auto* variable : {"PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"}) {
+        mcpp::rerun_if_env_changed(variable);
+    }
+    if (uring) {
+        const auto includes = query_pkg_config("--variable=includedir liburing");
+        const auto libraries = query_pkg_config("--variable=libdir liburing");
+        if (includes.empty() || libraries.empty()) {
+            return std::fputs("backend-io-uring requires liburing-dev via pkg-config.\n", stderr) < 0 ? 2 : 1;
+        }
+        mcpp::include_dir_after(includes.c_str());
+        mcpp::link_search(libraries.c_str());
+        // 仅静态链接 liburing，避免把宿主机的整个系统库目录加入 mcpp 运行时搜索路径。
+        mcpp::link_flag("-l:liburing.a");
+    }
     if (!mcpp::has_feature("dpdk")) {
         return 0;
     }
@@ -52,9 +94,6 @@ int main() {
         return std::fputs("galay-dpdk requires a Linux target.\n", stderr) < 0 ? 2 : 1;
     }
 
-    for (const auto* variable : {"PATH", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "PKG_CONFIG_SYSROOT_DIR"}) {
-        mcpp::rerun_if_env_changed(variable);
-    }
     const auto cxxflags = query_pkg_config("--cflags 'libdpdk >= 23.11'");
     const auto ldflags = cxxflags.empty() ? std::string{} : query_pkg_config("--libs libdpdk");
     const auto lib_dir = ldflags.empty() ? std::string{} : query_pkg_config("--variable=libdir libdpdk");

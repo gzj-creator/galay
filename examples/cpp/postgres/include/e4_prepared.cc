@@ -1,4 +1,4 @@
-#include "common/config.h"
+#include "../common/config.h"
 
 #include <galay/cpp/galay-postgres/sync/postgres_client.h>
 

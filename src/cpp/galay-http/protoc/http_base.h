@@ -21,6 +21,25 @@
 
 namespace galay::http
 {
+    namespace detail {
+    constexpr bool is_ows(char ch) noexcept
+    {
+        return ch == ' ' || ch == '\t';
+    }
+
+    constexpr bool is_invalid_field_byte(unsigned char ch) noexcept
+    {
+        return (ch < 0x20 && ch != '\t') || ch == 0x7f;
+    }
+
+    constexpr std::string_view trim_ows(std::string_view value) noexcept
+    {
+        while (!value.empty() && is_ows(value.front())) value.remove_prefix(1);
+        while (!value.empty() && is_ows(value.back())) value.remove_suffix(1);
+        return value;
+    }
+    } // namespace detail
+
     inline std::atomic_int32_t gHttpMaxBodySize = DEFAULT_HTTP_MAX_BODY_SIZE;       ///< 全局 HTTP body 最大长度（线程安全）
     inline std::atomic_int32_t gHttpMaxUriSize = DEFAULT_HTTP_MAX_URI_LEN;           ///< 全局 URI 最大长度（线程安全）
     inline std::atomic_int32_t gHttpMaxVersionSize = DEFAULT_HTTP_MAX_VERSION_SIZE;  ///< 全局版本字符串最大长度（线程安全）

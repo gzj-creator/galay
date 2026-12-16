@@ -314,6 +314,11 @@ int observe_h2_client_tcp_no_delay(bool tcp_no_delay)
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    H2Client<> invalid(H2ClientBuilder().verify_peer(true).ca_path("test/cpp/http2/missing-ca.crt").build());
+    auto invalid_result = runtime.block_on_io(invalid.connect("127.0.0.1", port));
+    require(invalid_result && !*invalid_result && !invalid.m_conn && !invalid.m_socket,
+            "H2Client must reject a missing CA before opening a socket");
+
     H2Client<> client(H2ClientBuilder()
         .verify_peer(false)
         .tcp_no_delay(tcp_no_delay)
@@ -323,6 +328,11 @@ int observe_h2_client_tcp_no_delay(bool tcp_no_delay)
     require(connect_result.has_value(), "runtime should run H2Client connect task");
     require(connect_result.value().has_value(), "H2Client connect should succeed against local h2 server");
     require(client.m_conn != nullptr, "H2Client should finalize connected transport");
+    auto* ssl = client.m_conn->socket().engine()->native();
+    char* ip = X509_VERIFY_PARAM_get1_ip_asc(SSL_get0_param(ssl));
+    require(ip && std::string_view(ip) == "127.0.0.1", "TLS must bind the expected address");
+    OPENSSL_free(ip);
+    require(!SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name), "IP addresses must not set SNI");
     const int observed = read_tcp_no_delay(client.m_conn->socket().handle().fd);
 
     auto close_result = runtime.block_on_io(client.close());

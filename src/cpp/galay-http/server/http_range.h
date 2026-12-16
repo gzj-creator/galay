@@ -345,7 +345,7 @@ private:
                     current.clear();
                     inRange = false;
                 }
-            } else if (!std::isspace(static_cast<unsigned char>(c))) {
+            } else if (c != ' ' && c != '\t') {
                 current += c;
                 inRange = true;
             }

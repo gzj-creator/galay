@@ -174,9 +174,9 @@ int main() {
     SslContext server_ctx(SslMethod::TLS_Server);
     SslContext client_ctx(SslMethod::TLS_Client);
     if (!server_ctx.is_valid() || !client_ctx.is_valid() ||
-        !server_ctx.load_certificate("certs/server.crt") ||
-        !server_ctx.load_private_key("certs/server.key") ||
-        !client_ctx.load_ca_certificate("certs/ca.crt")) {
+        !server_ctx.load_certificate("test/cpp/ssl/certs/server.crt") ||
+        !server_ctx.load_private_key("test/cpp/ssl/certs/server.key") ||
+        !client_ctx.load_ca_certificate("test/cpp/ssl/certs/ca.crt")) {
         std::cerr << "[t18_ssl] failed to initialize TLS contexts\n";
         return 1;
     }

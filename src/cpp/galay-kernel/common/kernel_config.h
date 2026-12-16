@@ -18,7 +18,12 @@
 #error "USE_EPOLL 和 USE_IOURING 同时定义。请只选择一个后端。"
 #endif
 #if !defined(USE_EPOLL) && !defined(USE_IOURING)
-#error "未定义 Linux 后端宏。请通过 galay-kernel CMake 目标构建/链接，或显式传递 -DUSE_EPOLL/-DUSE_IOURING。"
+#if defined(GALAY_KERNEL_FEATURE_ENABLED)
+// mcpp 的 feature 宏会传给依赖方，build.mcpp 的默认宏只作用于本包。
+#define USE_EPOLL
+#else
+#error "未定义 Linux 后端宏。请启用 mcpp 的 kernel 或 backend-io-uring feature。"
+#endif
 #endif
 #elif defined(__APPLE__)
 #ifndef USE_KQUEUE
@@ -30,7 +35,7 @@
 #endif
 
 // io_uring 能力宏必须和后端选择、liburing 版本在同一个配置入口解析。
-#if defined(USE_IOURING) && __has_include(<liburing.h>)
+#if defined(USE_IOURING)
 #include <liburing.h>
 #ifdef BLOCK_SIZE
 #undef BLOCK_SIZE

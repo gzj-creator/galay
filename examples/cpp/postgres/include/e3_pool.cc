@@ -1,4 +1,4 @@
-#include "common/config.h"
+#include "../common/config.h"
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-postgres/async/conn_pool.h>

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ensure compiler intrinsic headers are guarded by their ABI/architecture."""
+"""Check platform and optional dependency guards in generated module preludes."""
 
 from __future__ import annotations
 
@@ -46,6 +46,24 @@ def main() -> int:
         raise AssertionError("generator must guard intrin.h with _MSC_VER")
     if EXPECTED_EMMINTRIN_GUARD not in rendered:
         raise AssertionError("generator must guard emmintrin.h to x86 targets")
+    if "#undef _FORTIFY_SOURCE" in rendered:
+        raise AssertionError("the module must preserve the toolchain's _FORTIFY_SOURCE setting")
+
+    for name in ("dpdk", "http", "http2", "ws", "redis", "etcd", "rpc", "mcp"):
+        module = generator.Module(ROOT / "src/cpp" / f"galay-{name}")
+        module.collect()
+        lines = generator.render(module).splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith(('#include "../../galay-ssl/', '#include <openssl/')):
+                feature = "GALAY_SSL_FEATURE_ENABLED"
+            elif name == "dpdk" and line.startswith('#include "../../galay-kernel/'):
+                feature = "GALAY_KERNEL_FEATURE_ENABLED"
+            elif name == "rpc" and line.startswith('#include "../../galay-etcd/'):
+                feature = "GALAY_RPC_HAS_ETCD"
+            else:
+                continue
+            if not lines[index - 1].startswith(f"#if defined({feature}) && "):
+                raise AssertionError(f"{name} without {feature} must not include {line}")
 
     prelude_paths = sorted(ROOT.glob("src/cpp/*/module/module_prelude.hpp"))
     intrin_paths = {

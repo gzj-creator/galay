@@ -1,11 +1,11 @@
-import galay.tracing;
-
 #include <chrono>
 #include <iostream>
 #include <span>
 #include <string>
 #include <utility>
 #include <vector>
+
+import galay.tracing;
 
 int main() {
     auto config = galay::tracing::OtlpHttpExporterConfig{

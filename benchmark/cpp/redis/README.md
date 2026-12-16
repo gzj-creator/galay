@@ -2,23 +2,22 @@
 
 目录结构：
 
-- `b1_client.cc`：RedisClient `normal` / `normal-batch` / `pipeline` 压测
-- `b2_pool.cc`：连接池并发压测
-- `b3_rediss.cc`：RedissClient `normal` / `pipeline` 压测
+- `b1_async_client_throughput.cc`：RedisClient `normal` / `normal-batch` / `pipeline` 压测
+- `b2_connection_pool_throughput.cc`：连接池并发压测
+- `b3_tls_client_throughput.cc`：RedissClient `normal` / `pipeline` 压测
 
 构建：
 
 ```bash
-cmake -S . -B build-release -DCMAKE_BUILD_TYPE=Release -DBUILD_BENCHMARKS=ON
-cmake --build build-release --parallel
+mcpp build --profile benchmark --features redis,ssl,benchmarks
 ```
 
 ## b1 参数
 
 ```bash
-./build-release/benchmark/b1_client \
+mcpp run --profile benchmark --features redis,benchmarks benchmark_redis_async_client_throughput -- \
   [-h host] [-p port] [-c clients] [-n operations] \
-  [-m normal|normal-batch|pipeline] [-b batch_size] \
+  [--io-threads 0|N] [-m normal|normal-batch|pipeline] [-b batch_size] \
   [--timeout-ms -1|N] [--buffer-size bytes] [--track-alloc] [-q]
 ```
 
@@ -28,8 +27,8 @@ cmake --build build-release --parallel
 
 当前 `b1` mode 对应的实现路径：
 
-- `normal`：复用预编码 RESP 字节，通过 `RedisClient::commandBorrowed(...)` 发送。
-- `pipeline`：复用 `RedisCommandBuilder::encoded()`，通过 `RedisClient::batchBorrowed(...)` 发送。
+- `normal`：复用预编码 RESP 字节，通过 `RedisClient::command(...)` 发送。
+- `pipeline`：复用 `RedisCommandBuilder::encoded()`，通过 `RedisClient::batch(...)` 发送。
 - `normal-batch`：继续走常规 `RedisClient::batch(...)`。
 
 所以 plain `normal` / `pipeline` 的数字，表示当前 borrowed fast path 的吞吐，不等于所有 owning API 的泛化 baseline。
@@ -49,7 +48,7 @@ b1 输出包含：
 示例（pipeline，无 timeout）：
 
 ```bash
-./build-release/benchmark/b1_client \
+mcpp run --profile benchmark --features redis,benchmarks benchmark_redis_async_client_throughput -- \
   -h 127.0.0.1 -p 6379 -c 10 -n 50000 -m pipeline -b 100 \
   --timeout-ms -1 --buffer-size 32768 -q
 ```
@@ -57,7 +56,7 @@ b1 输出包含：
 示例（normal-batch，开启分配统计）：
 
 ```bash
-./build-release/benchmark/b1_client \
+mcpp run --profile benchmark --features redis,benchmarks benchmark_redis_async_client_throughput -- \
   -h 127.0.0.1 -p 6379 -c 10 -n 50000 -m normal-batch -b 100 \
   --timeout-ms -1 --buffer-size 32768 --track-alloc -q
 ```
@@ -68,16 +67,8 @@ b1 输出包含：
 Boost.Asio C++ 协程；Redis 当前没有同 workload 的 Asio 协程协议 harness，状态为
 `not_applicable`。
 
-Rust 同机同参对齐工具在 `benchmark/compare/rust/`：
+## 连接池示例
 
 ```bash
-bash benchmark/compare/rust/run_rust_alignment.sh --help
-```
-
-默认对齐路径是 `b1_client`（normal/pipeline）与 Rust 同参数客户端，便于快速判断 C++ 路径是否退化。
-
-b2 示例：
-
-```bash
-./build-release/benchmark/b2_pool -h 127.0.0.1 -p 6379 -c 20 -n 300 -m 4 -x 20 -q
+mcpp run --profile benchmark --features redis,benchmarks benchmark_redis_connection_pool_throughput -- -h 127.0.0.1 -p 6379 -c 20 -n 300 -m 4 -x 20 -q
 ```

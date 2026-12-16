@@ -255,7 +255,7 @@ void stale_recv_is_not_descriptor() {
     RecvAwaitable awaitable(&controller, buffer, sizeof(buffer));
     if (!check(controller.fill_awaitable(RECV, &awaitable) && reactor.add_recv(&controller) == 0,
                "prepare persistent recv")) { return; }
-    auto* handle = controller.m_recv_multishot_handle;
+    auto* handle = controller.m_buffer_recv_handle;
     check(handle->multishot_type == RECV, "recv identity survives owner invalidation");
     controller.advance_sqe_generation(IOController::READ);
     IOUringReactorTestAccess::deliver(reactor, handle, socket.get(), IORING_CQE_F_MORE);

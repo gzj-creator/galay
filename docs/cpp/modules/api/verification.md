@@ -1,23 +1,17 @@
 # API 验证记录
 
-2026-11-12 起，该文档生成模块统一命名为 `galay-doc`：源码目录为
-`src/cpp/galay-doc`，CMake target 为 `galay::doc`，构建选项为 `GALAY_BUILD_DOC`。
-下文旧名称和旧命令保留为当时的验证记录，不是当前构建入口。
+文档模块位于 [galay-doc](../../../../src/cpp/galay-doc/)，启用 mcpp 的 `doc` feature 即可。模块构建与测试命令见[构建指南](../../../build.md)。Swagger UI 资源已编入库，来源和升级说明见 [SWAGGER_UI.md](../../../../src/cpp/galay-doc/SWAGGER_UI.md)。
 
-2026-10-09 起，Swagger UI 资源直接固化在 `galay-api/ui_assets.cc` 中，`assets`
-目录与构建期生成脚本已移除。本文中的旧资源路径、生成器测试及浏览器命令
-保留为历史执行记录。当前浏览器验收命令不再接收资源目录：
+当前浏览器验收使用以下命令。预先设置 `PLAYWRIGHT_BROWSERS_PATH` 和 `PLAYWRIGHT_MODULE` 指向本机的浏览器及 Playwright 模块。
 
 ```bash
-PLAYWRIGHT_BROWSERS_PATH=$PWD/build/api-docs-tools/browsers \
-PLAYWRIGHT_MODULE=$PWD/build/api-docs-tools/node_modules/playwright \
-node test/cpp/api/browser_acceptance.cjs \
-  build/api-docs/examples/cpp/api/example_api_e1_users \
-  build/api-docs/browser-evidence http
+bin=$(scripts/common/107_mcpp.py --bin-dir --release --features doc,http2,ssl,examples)
+node test/cpp/api/browser_acceptance.cjs "$bin/example_api_users" target/browser-evidence http
 ```
 
-`api.transports` 和浏览器脚本通过 HTTP 响应及固定 SHA256 校验七项上游资源；
-来源及升级说明见 `src/cpp/galay-api/SWAGGER_UI.md`。
+## 历史验收记录
+
+下文保留采样当时的构建工具、命令和目录。
 
 2026-10-09 删除资源目录后的复验通过：
 

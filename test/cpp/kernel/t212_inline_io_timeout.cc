@@ -12,6 +12,7 @@
 #include <cstring>
 #include <iostream>
 #include <new>
+#include <memory>
 #include <sys/socket.h>
 #include <thread>
 #include <unistd.h>
@@ -25,6 +26,56 @@ namespace
 
 thread_local bool g_track_alloc = false;
 std::atomic<size_t> g_allocs{0};
+
+struct ParkOnWheel {
+    TimingWheelTimerManager& wheel;
+    InlineIoTimeoutTimer timer{};
+
+    bool await_ready() const noexcept { return false; }
+    bool await_suspend(std::coroutine_handle<TaskPromise<void>> handle)
+    {
+        timer.arm_on_owner(1h, handle.promise().task_ref_view().state());
+        const bool added = wheel.push_raw(&timer);
+        timer.finish_arming();
+        return added;
+    }
+    void await_resume() const noexcept {}
+};
+
+Task<void> parked_frame(TimingWheelTimerManager& wheel, std::shared_ptr<int> lifetime)
+{
+    co_await ParkOnWheel{wheel};
+    ++*lifetime;
+}
+
+bool verify_owner_teardown()
+{
+    IOScheduler scheduler;
+    detail::SchedulerThreadScope owner(&scheduler);
+    TimingWheelTimerManager wheel;
+    for (bool explicit_destroy : {true, false}) {
+        auto marker = std::make_shared<int>(1);
+        std::weak_ptr<int> lifetime = marker;
+        auto parked = parked_frame(wheel, std::move(marker));
+        auto* state = detail::TaskAccess::task_ref(parked).state();
+        state->m_scheduler = &scheduler;
+        state->m_handle.resume();
+        if (wheel.size() != 1) return false;
+        if (explicit_destroy) {
+            bool destroyed = false;
+            std::thread other([&] { destroyed = detail::destroy_task_frame(state); });
+            other.join();
+            if (destroyed || lifetime.expired() || !detail::destroy_task_frame(state)) return false;
+        } else {
+            std::thread other([task = std::move(parked)]() mutable { task = Task<void>{}; });
+            other.join();
+            if (lifetime.expired() || wheel.size() != 1) return false;
+            wheel.clear();
+        }
+        if (!lifetime.expired() || !wheel.empty()) return false;
+    }
+    return true;
+}
 
 Task<bool> test_inline_timeout_paths(Runtime* runtime)
 {
@@ -147,6 +198,10 @@ void operator delete(void* ptr, std::align_val_t, const std::nothrow_t&) noexcep
 
 int main()
 {
+    if (!verify_owner_teardown()) {
+        std::cerr << "[T212] timer did not retain its frame until owner cleanup\n";
+        return 1;
+    }
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
     if (!runtime.start()) {
         return 1;
@@ -173,6 +228,10 @@ int main()
     }
     runtime.stop();
 
+    if (io_sched->add_timer(std::make_shared<CBTimer>(1h, [] {}))) {
+        std::cerr << "[T212] stopped IO scheduler accepted an external timer\n";
+        return 1;
+    }
     if (!ok || !*ok || cross_fired.load(std::memory_order_acquire) != 32) {
         std::cerr << "[T212] failed: ok=" << (ok && *ok)
                   << " cross_fired=" << cross_fired.load(std::memory_order_acquire) << "\n";

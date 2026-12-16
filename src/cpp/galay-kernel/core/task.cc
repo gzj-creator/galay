@@ -815,8 +815,11 @@ namespace detail
 
 bool destroy_task_frame(TaskState* state) noexcept
 {
-    if (state == nullptr || state->is_done() ||
-        state->m_handle == nullptr) {
+    // A scheduler-bound frame can contain reactor slots and intrusive timer
+    // nodes. Only its owner may inspect the handle and tear it down explicitly.
+    if (state == nullptr ||
+        (state->m_scheduler != nullptr && state->m_scheduler != current_scheduler()) ||
+        state->is_done() || state->m_handle == nullptr) {
         return false;
     }
 

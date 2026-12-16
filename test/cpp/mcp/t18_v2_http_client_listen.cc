@@ -140,7 +140,16 @@ int main()
                         co_return;
                     });
     std::thread serverThread([&server] { server.start(); });
-    std::this_thread::sleep_for(80ms);
+    const auto ready_deadline = std::chrono::steady_clock::now() + 5s;
+    while (!server.is_running() && std::chrono::steady_clock::now() < ready_deadline) {
+        std::this_thread::sleep_for(1ms);
+    }
+    if (!server.is_running()) {
+        server.stop();
+        serverThread.join();
+        std::cerr << "v2 HTTP server failed to start\n";
+        return 1;
+    }
 
     galay::kernel::Runtime runtime =
         galay::kernel::RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
@@ -183,6 +192,12 @@ int main()
                     callbackOwned.load(std::memory_order_acquire) &&
                     discoverOk.load(std::memory_order_acquire) &&
                     listenerDone.load(std::memory_order_acquire);
+    server.stop();
+    serverThread.join();
+    const auto joined = handle->join();
+    runtime.stop();
+    if (!joined) return 1;
+
     if (!ok) {
         std::cerr << "listen=" << listenResult.has_value()
                   << " callbacks=" << callbacks.load()
@@ -194,14 +209,6 @@ int main()
                       << " details=" << listenResult.error().details();
         }
         std::cerr << '\n';
-    }
-    server.stop();
-    serverThread.join();
-    const auto joined = handle->join();
-    runtime.stop();
-    if (!joined) return 1;
-
-    if (!ok) {
         std::cerr << "v2 client listen did not acknowledge, callback, and cancel cleanly\n";
         return 1;
     }

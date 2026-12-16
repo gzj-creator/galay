@@ -6,7 +6,7 @@ module: galay-utils
 doc_type: api
 status: active
 applies_to: v9.0.0 的 C++23 utils 实现；GCC/Clang x86-64 与 AArch64
-updated_at: 2026-11-18
+updated_at: 2026-12-16
 access_level: internal
 ---
 
@@ -26,7 +26,7 @@ access_level: internal
 
 在 x86-64 上，初始化检查 TSC、SSE2 与 RDTSCP。Linux 使用 `PR_GET_TSC` 检查当前线程的权限；其他读取线程也必须有权限。优先使用完整的 CPUID `0x15` 计数器/晶振比例。信息不完整时，以参考时钟校准五轮，每轮睡眠 20 ms，取频率中位数；Linux 参考源为 `CLOCK_MONOTONIC_RAW`，其他平台为 `steady_clock`。初始化可能阻塞约 100 ms，应在启动工作线程和协程之前完成。
 
-校准检查起止 CPU ID、计数器回退、参考时间前进及五轮频率的离散范围。范围超过中位数的 0.5% 时返回错误；这个阈值只筛除明显不稳定样本，不是纳秒精度保证。校准没有禁止缺少 invariant 标记的硬件，使用者仍需限定适用环境。
+每个区间的起点和终点各连续采集五次参考时间。每次在读取参考时钟的前后读取 TSC，选择前后 tick 差最小的一次，用其中点与参考时间配对，降低线程被抢占带来的偏差。采样期间检测到迁核、计数器倒退或参考时钟调用失败会报错。五个区间都参与校准，频率极差超过中位数的 0.5% 时仍返回错误。缺少 invariant 标记的硬件仍需由使用者限定适用环境。
 
 AArch64 频率来自 `CNTFRQ_EL0`。调用方须先确认 OS/虚拟机允许用户态读取 `CNTFRQ_EL0` 和 `CNTVCT_EL0`；本实现没有信号探测逻辑，禁止访问时寄存器读取可能陷入系统，而不是返回 `expected` 错误。MSVC、32 位 ARM、PowerPC 与不具备 128 位整数的目标不提供此实现。
 
@@ -111,21 +111,15 @@ int main() {
 
 ## 构建与复测
 
-从仓库根目录运行，要求 GCC/Clang、CMake 与 Ninja。该配置启用 utils、kernel、serde 和本地 RPC benchmark，使用 epoll，不启动外部服务。Linux 示例假设 CPU 0/1 位于允许集合；先执行 `taskset -pc $$` 核对。
+从主仓根目录使用 mcpp 和 GCC 16 或更高版本。以下命令选择 epoll，运行前请用 `taskset -pc $$` 检查 CPU 0/1 是否可用。
 
 ```bash
-cmake --preset consumer-minimal -B build/rdtsc-eval -G Ninja \
-  -DCMAKE_BUILD_TYPE=Release -DGALAY_BUILD_DEBUG=OFF \
-  -DBUILD_TESTING=ON -DGALAY_BUILD_BENCHMARKS=ON \
-  -DGALAY_BUILD_RPC=ON -DGALAY_BUILD_SERDE=ON \
-  -DGALAY_DISABLE_IOURING=ON -DGALAY_INSTALL_CPP23_MODULE_INTERFACES=OFF
-cmake --build build/rdtsc-eval --target t27_rdtsc \
-  benchmark_utils_time_sources benchmark_rpc_unary_mode_route_cache
-ctest --test-dir build/rdtsc-eval --output-on-failure -R '^utils\.rdtsc$'
-GALAY_BENCH_CPUS=0 build/rdtsc-eval/benchmark/cpp/utils/benchmark_utils_time_sources 2000000
-GALAY_BENCH_CPUS=1 build/rdtsc-eval/benchmark/cpp/utils/benchmark_utils_time_sources 2000000
-GALAY_BENCH_CPUS=0 build/rdtsc-eval/benchmark/cpp/rpc/benchmark_rpc_unary_mode_route_cache -n 2000000 --clock steady
-GALAY_BENCH_CPUS=0 build/rdtsc-eval/benchmark/cpp/rpc/benchmark_rpc_unary_mode_route_cache -n 2000000 --clock rdtsc
+mcpp test --profile release utils/t27_rdtsc
+bin=$(scripts/common/107_mcpp.py --bin-dir --profile benchmark --features rpc,backend-epoll,benchmarks)
+GALAY_BENCH_CPUS=0 "$bin/benchmark_utils_time_sources" 2000000
+GALAY_BENCH_CPUS=1 "$bin/benchmark_utils_time_sources" 2000000
+GALAY_BENCH_CPUS=0 "$bin/benchmark_rpc_unary_mode_route_cache" -n 2000000 --clock steady
+GALAY_BENCH_CPUS=0 "$bin/benchmark_rpc_unary_mode_route_cache" -n 2000000 --clock rdtsc
 ```
 
 `benchmark_utils_time_sources [iterations]` 默认每场景每轮 2,000,000 次，固定九轮，预热 100,000 次，奇偶轮反转场景顺序。原始输出含运行环境、频率、来源、每轮样本、校验和及中位数/极值。未固定单 CPU、初始化失败、Q32 或浮点差值场景的 tick 回退、Q32 换算失败时非零退出；所有 tick 相减前都检查 `end >= start`，裸读取对照不做逐读数单调性检测。该 benchmark 当前只在 Linux 核验 affinity，非 Linux 目标明确退出，不输出未经绑定验证的样本；这不改变 `Rdtsc` 类的编译平台范围。
@@ -271,7 +265,7 @@ for round in $(seq 0 8); do
     clocks='rdtsc steady'
   fi
   for clock in $clocks; do
-    GALAY_BENCH_CPUS=0 build/rdtsc-eval/benchmark/cpp/rpc/benchmark_rpc_unary_mode_route_cache \
+    GALAY_BENCH_CPUS=0 "$bin/benchmark_rpc_unary_mode_route_cache" \
       -n 2000000 --clock "$clock" || exit 1
   done
 done

@@ -1,4 +1,5 @@
 #include "loopback_port.h"
+#include <galay/cpp/galay-rpc/kernel/rpc_conn.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_managed_client.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_service.h>
@@ -60,6 +61,49 @@ bool payload_equals(const AwaitResult& result, const std::string& expected)
     }
     const auto& payload = result->value()->payload();
     return result->value()->is_ok() && std::string(payload.begin(), payload.end()) == expected;
+}
+
+Task<bool> reply_then_close(galay::async::AsyncTcpSocket listener)
+{
+    Host peer;
+    auto accepted = co_await listener.accept(&peer);
+    if (!accepted) co_return false;
+    RpcConn conn(*accepted);
+    auto reader = conn.get_reader();
+    auto writer = conn.get_writer();
+    for (int i = 0; i < 2; ++i) {
+        RpcRequest request;
+        auto read = co_await reader.get_request(request);
+        if (!read || !*read) co_return false;
+        RpcResponse response(request.request_id(), RpcErrorCode::kOk);
+        response.payload_view(request.payload_view());
+        auto sent = co_await writer.send_response(response);
+        if (!sent || !*sent) co_return false;
+    }
+    const auto closed = co_await conn.close();
+    const auto stopped = co_await listener.close();
+    co_return closed && stopped;
+}
+
+Task<bool> check_last_reply()
+{
+    auto server = test::reserve_loopback_port();
+    if (!server || !server->socket.option().handle_non_block() || !server->socket.listen(1)) {
+        co_return false;
+    }
+    auto rt = RuntimeHandle::current();
+    if (!rt) co_return false;
+    auto peer = rt->spawn_io(reply_then_close(std::move(server->socket)));
+    if (!peer) co_return false;
+    RpcStaticDiscovery discovery;
+    discovery.set("ManagedService", {RpcEndpoint{"127.0.0.1", server->port}});
+    RpcManagedClient client(discovery);
+    auto first = co_await client.call("ManagedService", "echo", "first");
+    auto last = co_await client.call("ManagedService", "echo", "last");
+    auto peer_result = co_await *peer;
+    auto closed = co_await client.close_async();
+    co_return payload_equals(first, "first") && payload_equals(last, "last") &&
+              peer_result && *peer_result && closed && *closed;
 }
 
 Task<void> run_managed_checks(uint16_t port, uint16_t unavailable_port, TestState* state)
@@ -565,6 +609,13 @@ int main()
         return 1;
     }
 
+    const auto last_reply = runtime.block_on_io(check_last_reply());
+    if (!last_reply || !*last_reply) {
+        runtime.stop();
+        server.stop();
+        std::cerr << "lost a completed RPC response when the reused connection closed\n";
+        return 1;
+    }
     TestState state;
     const uint16_t port = server.bound_port();
     auto scheduled = runtime.spawn_io(run_managed_checks(port, reservation->port, &state));

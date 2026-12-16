@@ -4,6 +4,7 @@
  */
 
 #include <galay/cpp/galay-kernel/concurrency/mpmc/bounded_channel.h>
+#include <galay/cpp/galay-kernel/concurrency/detail/channel_backoff.h>
 #include <galay/cpp/galay-kernel/concurrency/mpsc/bounded_channel.h>
 #include <galay/cpp/galay-kernel/concurrency/spsc/bounded_channel.h>
 #include <galay/cpp/galay-kernel/parallel/parallel_scheduler.h>
@@ -244,19 +245,20 @@ bool run_spsc_wraparound()
     std::atomic<bool> failed{false};
     std::atomic<size_t> produced{0};
     std::atomic<size_t> consumed{0};
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
-
     std::thread producer([&]() {
         ready.arrive();
         start.wait();
         for (size_t sequence = 0; sequence < kMessageCount; ++sequence) {
             uint64_t value = sequence;
+            const auto deadline = std::chrono::steady_clock::now() + 10s;
+            galay::kernel::detail::ChannelBackoff backoff;
             while (!channel.try_send(std::move(value))) {
-                if (std::chrono::steady_clock::now() >= deadline) {
+                if (failed.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
                     failed.store(true, std::memory_order_release);
                     return;
                 }
-                std::this_thread::yield();
+                backoff.snooze();
             }
             produced.store(sequence + 1, std::memory_order_release);
         }
@@ -266,14 +268,19 @@ bool run_spsc_wraparound()
         ready.arrive();
         start.wait();
         uint64_t expected = 0;
+        // Bound lack of progress per handoff. A busy machine can take more
+        // than ten seconds for the complete sequence of 200,000 messages.
+        auto deadline = std::chrono::steady_clock::now() + 10s;
+        galay::kernel::detail::ChannelBackoff backoff;
         while (expected < kMessageCount) {
             auto value = channel.try_recv();
             if (!value.has_value()) {
-                if (std::chrono::steady_clock::now() >= deadline) {
+                if (failed.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
                     failed.store(true, std::memory_order_release);
                     return;
                 }
-                std::this_thread::yield();
+                backoff.snooze();
                 continue;
             }
             if (*value != expected) {
@@ -282,6 +289,8 @@ bool run_spsc_wraparound()
             }
             ++expected;
             consumed.store(expected, std::memory_order_release);
+            deadline = std::chrono::steady_clock::now() + 10s;
+            backoff = {};
         }
     });
 
@@ -417,7 +426,6 @@ bool run_mpsc_small_capacity()
     galay::benchmark::StartGate start;
     std::atomic<bool> failed{false};
     std::atomic<uint64_t> received{0};
-    const auto deadline = std::chrono::steady_clock::now() + 10s;
 
     std::vector<std::thread> producers;
     producers.reserve(kProducerCount);
@@ -427,12 +435,15 @@ bool run_mpsc_small_capacity()
             start.wait();
             for (uint32_t sequence = 0; sequence < kMessagesPerProducer; ++sequence) {
                 uint64_t value = (static_cast<uint64_t>(producerId) << 32U) | sequence;
+                const auto deadline = std::chrono::steady_clock::now() + 10s;
+                galay::kernel::detail::ChannelBackoff backoff;
                 while (!channel.try_send(std::move(value))) {
-                    if (std::chrono::steady_clock::now() >= deadline) {
+                    if (failed.load(std::memory_order_acquire) ||
+                        std::chrono::steady_clock::now() >= deadline) {
                         failed.store(true, std::memory_order_release);
                         return;
                     }
-                    std::this_thread::yield();
+                    backoff.snooze();
                 }
             }
         });
@@ -443,14 +454,17 @@ bool run_mpsc_small_capacity()
         start.wait();
         std::array<uint32_t, kProducerCount> expected{};
         uint64_t receivedCount = 0;
+        auto deadline = std::chrono::steady_clock::now() + 10s;
+        galay::kernel::detail::ChannelBackoff backoff;
         while (receivedCount < kMessageCount) {
             auto value = channel.try_recv();
             if (!value.has_value()) {
-                if (std::chrono::steady_clock::now() >= deadline) {
+                if (failed.load(std::memory_order_acquire) ||
+                    std::chrono::steady_clock::now() >= deadline) {
                     failed.store(true, std::memory_order_release);
                     return;
                 }
-                std::this_thread::yield();
+                backoff.snooze();
                 continue;
             }
             const uint32_t producerId = static_cast<uint32_t>(*value >> 32U);
@@ -462,6 +476,8 @@ bool run_mpsc_small_capacity()
             ++expected[producerId];
             ++receivedCount;
             received.store(receivedCount, std::memory_order_release);
+            deadline = std::chrono::steady_clock::now() + 10s;
+            backoff = {};
         }
     });
 

@@ -9,7 +9,7 @@ description: Use when integrating or extending the galay C++23 coroutine network
 
 galay 是一个基于 **C++23 协程** 的高性能异步网络与协议框架，从协程运行时内核到各类协议客户端/服务端一站式覆盖。所有 IO（网络/文件/TLS/协议）都是协程化的，可用 `co_await` 组合；错误通过 `std::expected<T, E>` **显式传播，不用异常**。
 
-- 仓库根：`/Users/gongzhijie/Desktop/projects/git/galay`
+- 在含 `mcpp.toml` 和 `build.mcpp` 的 Galay 仓库根目录执行命令。
 - C++ 模块位于 `src/cpp/galay-*`，命名空间为 `galay::*`。
 - 完整文档：每个模块在 `docs/cpp/modules/<name>/`（`00-快速开始` / `01-架构设计` / `02-API参考` / `03-使用指南` / `04-示例代码` …）。
 - 可运行示例：`examples/cpp/<module>/include/*.cc`（头文件模式）与 `examples/cpp/<module>/mcpp/*.cc`（C++23 module 模式）。
@@ -17,7 +17,7 @@ galay 是一个基于 **C++23 协程** 的高性能异步网络与协议框架�
 ## 何时使用本 skill
 
 - 在 galay 上写服务端 / 客户端 / 中间件，或新增协议处理逻辑。
-- 需要正确的 include 路径、CMake 链接目标、命名空间、构建开关。
+- 需要正确的 include 路径、mcpp feature、命名空间、构建开关。
 - 需要 Runtime / `Task<T>` / 调度器 / channel / 定时器等运行时原语的用法。
 - 需要某个协议模块（http/http2/ws/redis/mysql/mongo/etcd/rpc/mcp/tracing/ssl）的 API 入口。
 
@@ -70,93 +70,46 @@ int main() {
 
 公开头文件使用 `<galay/cpp/galay-<module>/...>`，各模块的命名空间见下方模块地图。
 
-### CMake / Bazel 引入模块
+### mcpp 构建和引用
 
-安装后只导出一个 CMake package：`galay`。不要使用按模块命名的旧 CMake package 入口；按需链接模块 target：
+使用 GCC 16 或更高版本。在外部工程的 `mcpp.toml` 中引用已初始化子模块的相邻仓库。
 
-```cmake
-find_package(galay CONFIG REQUIRED)
-
-add_executable(app main.cc)
-target_link_libraries(app PRIVATE galay::kernel galay::http)
+```toml
+[dependencies]
+gzj-creator.galay = { path = "../galay", features = ["http", "ssl"] }
 ```
 
-在仓库内用 Bazel 时，每个 C++ 模块对应一个 `cc_library` label：
-
-```python
-cc_binary(
-    name = "app",
-    srcs = ["main.cc"],
-    deps = [
-        "//src/cpp/galay-kernel:galay-kernel",
-        "//src/cpp/galay-http:galay-http",
-    ],
-)
-```
-
-- CMake target `galay::<module>` 对应 Bazel label `//src/cpp/galay-<module>:galay-<module>`，例如 `galay::kernel` ↔ `//src/cpp/galay-kernel:galay-kernel`。
-- 外部 Bazel/Bzlmod 消费时仓库名是 `galay`，label 前加 `@galay`，例如 `@galay//src/cpp/galay-kernel:galay-kernel`。
-- 例外/补充：CMake `galay::ws` 对应 Bazel `//src/cpp/galay-ws:galay-ws`；Redis 的 Rediss 实现随 `galay-redis` 目标按 `GALAY_SSL_FEATURE_ENABLED` 条件编译。
-- C++ target：`galay::kernel`、`galay::http`、`galay::http2`、`galay::ws`（注意 CMake target 是 `galay::ws`，但 C++ 命名空间是 `galay::websocket`）、`galay::redis`、`galay::mysql`、`galay::mongo`、`galay::etcd`、`galay::rpc`、`galay::mcp`、`galay::tracing`（附 `galay::tracing-kernel`、`galay::tracing-spdlog`）、`galay::utils`、`galay::ssl`。异步 socket 类型在 `galay::async` **命名空间**里，随 `galay::kernel` 提供，无独立 target。
-- C++23 module 模式（`-DGALAY_ENABLE_CPP23_MODULES=ON`，需 CMake ≥ 3.28 + Ninja/VS + 非 AppleClang）：`import galay.kernel;`、`import galay.http;`、`import galay.http2;`、`import galay.websocket;`、`import galay.redis;`、`import galay.mysql;`、`import galay.mongo;`、`import galay.etcd;`、`import galay.rpc;`（`import galay.rpc.etcd;`）、`import galay.mcp;`、`import galay.tracing;`、`import galay.utils;`、`import galay.ssl;`。
-
-常用模块映射：
-
-| 模块 | CMake target | Bazel label |
-| --- | --- | --- |
-| kernel | `galay::kernel` | `//src/cpp/galay-kernel:galay-kernel` |
-| utils | `galay::utils` | `//src/cpp/galay-utils:galay-utils` |
-| ssl | `galay::ssl` | `//src/cpp/galay-ssl:galay-ssl` |
-| http | `galay::http` | `//src/cpp/galay-http:galay-http` |
-| http2 | `galay::http2` | `//src/cpp/galay-http2:galay-http2` |
-| ws | `galay::ws` | `//src/cpp/galay-ws:galay-ws` |
-| redis | `galay::redis` | `//src/cpp/galay-redis:galay-redis` |
-| mysql | `galay::mysql` | `//src/cpp/galay-mysql:galay-mysql` |
-| mongo | `galay::mongo` | `//src/cpp/galay-mongo:galay-mongo` |
-| etcd | `galay::etcd` | `//src/cpp/galay-etcd:galay-etcd` |
-| rpc | `galay::rpc` | `//src/cpp/galay-rpc:galay-rpc` |
-| mcp | `galay::mcp` | `//src/cpp/galay-mcp:galay-mcp` |
-| tracing | `galay::tracing` | `//src/cpp/galay-tracing:galay-tracing` |
-
-### 构建开关（`cmake -B build -D<opt>=ON/OFF`）
-
-| 开关 | 默认 | 作用 |
-| --- | --- | --- |
-| `GALAY_BUILD_KERNEL` / `_UTILS` / `_SSL` / `_HTTP` / `_HTTP2` / `_WS` / `_REDIS` / `_MYSQL` / `_MONGO` / `_ETCD` / `_RPC` / `_MCP` / `_TRACING` | ON | 逐模块开关 |
-| `BUILD_TESTING` / `GALAY_BUILD_EXAMPLES` / `GALAY_BUILD_BENCHMARKS` | 视预设 | 测试 / 示例 / 基准 |
-| `GALAY_BUILD_SHARED_LIBS` | OFF | 动态库 |
-| `GALAY_ENABLE_CPP23_MODULES` | OFF | 启用命名模块目标 |
-| `GALAY_DISABLE_IOURING` | 平台相关 | ON→用 epoll；OFF 且有 liburing→io_uring |
-| `GALAY_RPC_ENABLE_ETCD` | — | RPC 集成 etcd 服务发现 |
-| `GALAY_TRACING_ENABLE_SPDLOG` / `_GALAY_HTTP_OTLP_TRANSPORT` | — | tracing spdlog sink / OTLP-over-HTTP 传输 |
-
-标准构建与测试：
+在 Galay 根目录执行以下命令。
 
 ```bash
-cmake -S . -B build -DBUILD_TESTING=ON -DGALAY_BUILD_EXAMPLES=ON
-cmake --build build --parallel
-ctest --test-dir build --output-on-failure
+git submodule update --init --recursive
+mcpp build --release --strict --features full
+mcpp run --release --features full test_full_import
+mcpp test --profile release --no-run
+MCPP_JOBS=1 mcpp test --profile release
 ```
 
-平台后端：Linux io_uring / epoll、macOS kqueue。示例里用 `USE_IOURING` / `USE_EPOLL` / `USE_KQUEUE` 宏切换调度器头文件（`core/uring_scheduler.h` / `core/epoll_scheduler.h` / `core/kqueue_scheduler.h`）。
+`full` 包含常用模块。添加 `examples`、`benchmarks`、`integration` 分别构建示例、压测和外部服务测试。Linux 默认 epoll，开启 `backend-io-uring` 需 liburing 开发包。macOS 使用 kqueue。外部项目的头文件配置和模块导入见仓库 `docs/build.md`。
+
+使用 `ssl` 启用 TLS，`rpc-etcd` 启用 etcd 服务发现，`tracing-http` 启用 OTLP HTTP，`tracing-spdlog` 启用 spdlog 适配。使用 `import galay.kernel;` 导入内核，异步 socket 类型位于 `galay::async`。WebSocket 模块为 `galay.websocket`。
 
 ## 模块地图
 
-| 模块 | 用途 | C++ target | C++ 命名空间 | 参考 |
+| 模块 | 用途 | mcpp feature | C++ 命名空间 | 参考 |
 | --- | --- | --- | --- | --- |
-| kernel | 协程运行时：Runtime、调度器、`Task<T>`、TCP/UDP/文件 IO、channel、mutex、定时器 | `galay::kernel`(+`galay::async`) | `galay::kernel` / `galay::async` | cpp-api.md |
-| utils | 工具：字符串/编码/加密、缓存、算法、限流/熔断/负载均衡、配置 | `galay::utils` | `galay::utils` | cpp-api.md |
-| ssl | 基于 OpenSSL 的异步 TLS：`SslContext` / `SslSocket` / 握手 | `galay::ssl` | `galay::ssl` | cpp-api.md |
-| http | HTTP/1.1 server/client、路由、builder、静态文件、HTTPS | `galay::http` | `galay::http` | cpp-api.md |
-| http2 | HTTP/2 h2c/h2、多路复用、HPACK、流控 | `galay::http2` | `galay::http2` | cpp-api.md |
-| ws | WebSocket server/client、ws/wss、帧编解码 | `galay::ws` | `galay::websocket` | cpp-api.md |
-| redis | 异步 Redis/Rediss 客户端、连接池、pipeline、pub/sub | `galay::redis` | `galay::redis` | cpp-api.md |
-| mysql | 异步 MySQL 客户端、prepared、pipeline、事务、连接池 | `galay::mysql` | `galay::mysql` | cpp-api.md |
-| mongo | 异步 MongoDB 客户端、BSON/OP_MSG、command、pipeline | `galay::mongo` | `galay::mongo` | cpp-api.md |
-| etcd | 异步 etcd v3 客户端：kv、lease、watch、pipeline | `galay::etcd` | `galay::etcd` | cpp-api.md |
-| rpc | RPC 框架：unary + 流式、服务端/客户端、服务发现 | `galay::rpc` | `galay::rpc` | cpp-api.md |
-| mcp | Model Context Protocol：server/client，stdio/http 传输 | `galay::mcp` | `galay::mcp` | cpp-api.md |
-| tracing | 链路追踪：Span、Sampler、OTLP 导出、日志关联 | `galay::tracing` | `galay::tracing` | cpp-api.md |
+| kernel | 协程运行时：Runtime、调度器、`Task<T>`、TCP/UDP/文件 IO、channel、mutex、定时器 | `kernel` | `galay::kernel` / `galay::async` | cpp-api.md |
+| utils | 工具：字符串/编码/加密、缓存、算法、限流/熔断/负载均衡、配置 | 默认 | `galay::utils` | cpp-api.md |
+| ssl | 基于 OpenSSL 的异步 TLS：`SslContext` / `SslSocket` / 握手 | `ssl` | `galay::ssl` | cpp-api.md |
+| http | HTTP/1.1 server/client、路由、builder、静态文件、HTTPS | `http` | `galay::http` | cpp-api.md |
+| http2 | HTTP/2 h2c/h2、多路复用、HPACK、流控 | `http2` | `galay::http2` | cpp-api.md |
+| ws | WebSocket server/client、ws/wss、帧编解码 | `websocket` | `galay::websocket` | cpp-api.md |
+| redis | 异步 Redis/Rediss 客户端、连接池、pipeline、pub/sub | `redis` | `galay::redis` | cpp-api.md |
+| mysql | 异步 MySQL 客户端、prepared、pipeline、事务、连接池 | `mysql` | `galay::mysql` | cpp-api.md |
+| mongo | 异步 MongoDB 客户端、BSON/OP_MSG、command、pipeline | `mongo` | `galay::mongo` | cpp-api.md |
+| etcd | 异步 etcd v3 客户端：kv、lease、watch、pipeline | `etcd` | `galay::etcd` | cpp-api.md |
+| rpc | RPC 框架：unary + 流式、服务端/客户端、服务发现 | `rpc` | `galay::rpc` | cpp-api.md |
+| mcp | Model Context Protocol：server/client，stdio/http 传输 | `mcp` | `galay::mcp` | cpp-api.md |
+| tracing | 链路追踪：Span、Sampler、OTLP 导出、日志关联 | `tracing` | `galay::tracing` | cpp-api.md |
 
 ## 编码准则（本仓库强制，源自 `CLAUDE.md`）
 

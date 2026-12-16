@@ -3,9 +3,8 @@
  * @brief 真实流式 RPC 服务端示例（C++23 import 版本）
  */
 
-import galay.rpc;
-
-#include <galay/cpp/galay-rpc/utils/runtime_compat.h>
+#include <string>
+#include <coroutine>
 #include <atomic>
 #include <chrono>
 #include <csignal>
@@ -13,6 +12,9 @@ import galay.rpc;
 #include <cstdlib>
 #include <iostream>
 #include <thread>
+
+import galay.kernel;
+import galay.rpc;
 
 using namespace galay::rpc;
 using namespace galay::kernel;

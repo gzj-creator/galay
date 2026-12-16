@@ -3,7 +3,7 @@
  * @brief RPC客户端测试
  */
 
-#include "result_writer.h"
+#include "../../../../../test/cpp/rpc/result_writer.h"
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <atomic>

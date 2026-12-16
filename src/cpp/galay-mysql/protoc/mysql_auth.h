@@ -11,12 +11,30 @@
 #ifndef GALAY_MYSQL_AUTH_H
 #define GALAY_MYSQL_AUTH_H
 
+#include <cstdint>
 #include <expected>
 #include <string>
 #include <string_view>
 
 namespace galay::mysql::protocol
 {
+
+// Each nonterminal packet advances one stage. The longest supported exchange
+// after the handshake is one switch, full auth, a public key and the final result.
+enum class AuthStage : uint8_t {
+    InitialResponse,
+    SwitchedPlugin,
+    AwaitPublicKey,
+    AwaitFinalResult
+};
+
+constexpr bool accepts_auth_continuation(AuthStage stage, uint8_t header,
+                                         std::string_view plugin) noexcept
+{
+    if (header == 0xfe) return stage == AuthStage::InitialResponse;
+    return header == 0x01 && plugin == "caching_sha2_password" &&
+           (stage == AuthStage::InitialResponse || stage == AuthStage::SwitchedPlugin);
+}
 
 /**
  * @brief MySQL认证插件

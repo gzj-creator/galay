@@ -29,8 +29,8 @@ public:
     using Ref = void (*)(void*) noexcept;
 
     TcpPayload() noexcept = default;
-    TcpPayload(const TcpPayload& other) noexcept;
-    TcpPayload& operator=(const TcpPayload& other) noexcept;
+    TcpPayload(const TcpPayload& other);
+    TcpPayload& operator=(const TcpPayload& other);
     TcpPayload(TcpPayload&& other) noexcept;
     TcpPayload& operator=(TcpPayload&& other) noexcept;
     ~TcpPayload();
@@ -56,7 +56,7 @@ public:
     static TcpPayload from_vector(std::vector<std::byte>&& bytes);
 
     /// @brief 取得子视图并保留相同的所有者引用；offset 和 count 须满足 span::subspan 的范围要求。
-    TcpPayload slice(size_t offset, size_t count = std::dynamic_extent) const noexcept;
+    TcpPayload slice(size_t offset, size_t count = std::dynamic_extent) const;
     /// @brief 借用字节视图；仅保存此 span 不会延长缓冲区的生命周期。
     std::span<const std::byte> bytes() const noexcept { return m_bytes; }
     /// @brief 判断当前是否为多段散列借用视图。

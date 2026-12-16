@@ -236,13 +236,17 @@ EtcdRetryDecision EtcdClusterState::classify_retry(const EtcdError& error, size_
 std::chrono::milliseconds EtcdClusterState::backoff_for_attempt(size_t attempt) const
 {
     auto backoff = m_production.retry.initial_backoff;
+    const auto limit = m_production.retry.max_backoff;
+    if (backoff <= std::chrono::milliseconds::zero() || limit <= std::chrono::milliseconds::zero()) {
+        return std::chrono::milliseconds::zero();
+    }
     for (size_t i = 0; i < attempt; ++i) {
-        if (backoff >= m_production.retry.max_backoff) {
-            return m_production.retry.max_backoff;
+        if (backoff > limit / 2) {
+            return limit;
         }
         backoff *= 2;
     }
-    return std::min(backoff, m_production.retry.max_backoff);
+    return std::min(backoff, limit);
 }
 
 const std::vector<EtcdEndpointHealthSnapshot>& EtcdClusterState::get_endpoint_snapshots() const

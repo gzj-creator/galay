@@ -1,6 +1,7 @@
-import galay.tracing;
-
+#include <format>
 #include <iostream>
+
+import galay.tracing;
 
 int main() {
     auto inbound = galay::tracing::extract_traceparent(
@@ -11,7 +12,7 @@ int main() {
     }
 
     auto span = galay::tracing::start_server_span("GET /orders", *inbound);
-    GALAY_LOG_INFO("handling inbound request");
+    galay::tracing::log_info("handling inbound request");
 
     auto current = galay::tracing::current_context();
     if (!current.has_value()) {

@@ -2,6 +2,13 @@
 #include "tcp_fixture.h"
 
 #include <algorithm>
+#include <type_traits>
+#include <utility>
+
+static_assert(!std::is_nothrow_copy_constructible_v<galay::tcp::TcpPayload>);
+static_assert(!std::is_nothrow_copy_assignable_v<galay::tcp::TcpPayload>);
+static_assert(!noexcept(std::declval<const galay::tcp::TcpPayload&>().slice(0)));
+static_assert(std::is_nothrow_move_constructible_v<galay::tcp::TcpPayload>);
 
 namespace tcp = galay::tcp;
 namespace fixture = tcp::test;

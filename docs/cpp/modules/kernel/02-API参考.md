@@ -2,34 +2,13 @@
 
 本页只记录当前公开头文件、导出 target 与真实构建选项中存在的接口；更高层工作流见 `docs/03-使用指南.md`，真实示例清单见 `docs/04-示例代码.md`。
 
-## 导出 target
+## 组件和后端
 
-- `galay-kernel`
-- `galay::kernel`
-  - C++23 module file set 直接挂载在该 canonical target 上
-  - 仅在 `GALAY_ENABLE_CPP23_MODULES=ON`
-  - 且 `GALAY_KERNEL_CPP23_MODULES_EFFECTIVE=TRUE`
-  - 安装后仍通过 `galay::kernel` 消费
+通过 mcpp 的 `kernel` feature 构建源码和 `galay.kernel` 模块。Linux 默认使用 `epoll`，显式选择 `backend-io-uring` 时需要 liburing。macOS 使用 `kqueue`。 接入方式见[快速开始](00-快速开始.md)。
 
-## 构建选项
+## 头文件边界
 
-- `BUILD_TESTING`（CTest 标准选项；默认 `OFF`）
-- `BUILD_BENCHMARKS`
-- `BUILD_EXAMPLES`
-- `GALAY_ENABLE_CPP23_MODULES`
-- `BUILD_SHARED_LIBS`
-- `DISABLE_IOURING`
-
-当前仓库没有 `ENABLE_LOG` 选项，也没有 `spdlog` 依赖链路。
-
-当前不支持 Windogalay-ws/IOCP 后端；Windows 配置阶段会直接失败并提示 `Windogalay-ws/IOCP backend not yet implemented`。
-
-## 安装包头文件边界
-
-- 当前包配置文件会导出 `GALAY_KERNEL_VERSION`、`GALAY_KERNEL_BACKEND`、`GALAY_KERNEL_INCLUDE_DIR`
-- `concurrentqueue` 已随 Galay 安装到 `include/galay/thirdparty/concurrentqueue`，consumer 不需要另外安装该依赖
-- 稳定 direct-include 入口以本页“稳定公开头快速索引”和实际安装树中的公开头为准
-- 当前源码尚未额外导出 `GALAY_KERNEL_SUPPORTED_HEADERS` / `GALAY_KERNEL_INTERNAL_HEADERS` 这类头文件边界变量
+- concurrentqueue 由 Galay 随包提供。公开头位于 `include/galay/cpp/galay-kernel/`。
 - `awaitable.h`、`io_controller.hpp`、`timeout.hpp`、`scheduler.hpp`、`io_scheduler.hpp` 默认仍属于低层扩展 / 排障入口；日常业务优先使用 `Runtime`、`AsyncTcpSocket`、`AsyncUdpSocket` 等高层接口
 - 其中 `awaitable.h` 在 `v3.2.0` 起承载正式的组合式扩展面：`SequenceAwaitable`、`SequenceStep`、`AwaitableBuilder`、`ParseStatus`
 - `v3.3.0` 进一步补充 `AwaitContext`、`SequenceOwnerDomain` 与共享 state-machine `.timeout(...)` 收口，便于 builder / direct awaitable 统一扩展
@@ -102,11 +81,7 @@
 - `galay-kernel/module/module_prelude.hpp`
 - `galay-kernel/module/galay_kernel.cppm`
 
-模块生效条件：
-
-- `GALAY_ENABLE_CPP23_MODULES=ON`
-- `GALAY_KERNEL_CPP23_MODULES_EFFECTIVE=TRUE`
-- 当前 AppleClang / 不支持模块的生成器下，源码文件会保留，但不会生成可消费的 import target
+`mcpp run --release --features kernel,examples example_kernel_import_task_basic` 验证任务示例。
 
 `import galay.kernel;` 当前导出面：
 
@@ -672,6 +647,8 @@ builder iovec 公开面：
 - `ConnectAwaitable connect(const Host& host)`
 - `RecvAwaitable recv(char* buffer, size_t length)`
 - `SendAwaitable send(const char* buffer, size_t length)`
+- `ExactReadAwaitable read_exact(std::span<char> buffer)`
+- `ExactWriteAwaitable write_all(std::string_view data)`
 - `template<size_t N> ReadvAwaitable readv(std::array<struct iovec, N>& iovecs, size_t count = N)`
 - `template<size_t N> ReadvAwaitable readv(struct iovec (&iovecs)[N], size_t count = N)`
 - `template<size_t N> WritevAwaitable writev(std::array<struct iovec, N>& iovecs, size_t count = N)`
@@ -688,8 +665,11 @@ builder iovec 公开面：
 - `HandleOption option()`
 - `std::expected<void, IOError> bind(const Host& host)`
 - `RecvFromAwaitable recvfrom(char* buffer, size_t length, Host* from)`
+- `UdpRecvBatchAwaitable recv_batch(std::span<UdpRecvPacket> packets)`
 - `SendToAwaitable sendto(const char* buffer, size_t length, const Host& to)`
 - `CloseAwaitable close()`
+
+在 epoll 上，同一 socket 连续同步接收累计达到 32 个数据报后，下一次接收会把执行权交还给调度器。批量接收在批次之间检查此上限，单次调用可以返回超过 32 个包。批量接收超时后可以继续在同一 socket 上接收。
 
 ## 文件 IO 与文件监控
 
@@ -730,6 +710,8 @@ builder iovec 公开面：
 - `std::expected<void, IOError> sync()`
 - `static char* alloc_aligned_buffer(size_t size, size_t alignment = 512)`
 - `static void free_aligned_buffer(char* buffer)`
+
+通过 `commit()` 获取批次并在所属 IO 调度器上等待。批次持有文件和 AIO 队列，同一队列存在未完成的批次时，再次提交返回 `kNotReady` 和 `EBUSY`。读写缓冲区由调用方保留到内核 I/O 完成。提前销毁等待对象只放弃结果，不能据此释放缓冲区。`close()` 丢弃尚未提交的操作，已取出的批次继续持有原文件。
 
 `AsyncFileWatcher`：
 
@@ -870,7 +852,7 @@ builder iovec 公开面：
 
 ## 交叉验证入口
 
-- 当前工作树未包含受版本控制的 package consumer fixture
+- 外部 mcpp 工程的头文件和命名模块消费见 [103_verify_mcpp_consumer.sh](../../../../scripts/common/103_verify_mcpp_consumer.sh)。
 - 公开 API 面当前主要通过 `test/` 与 `examples/` 交叉验证
 - 调度 / 运行时：`test/t10_compute.cc`、`test/t11_mixed.cc`
 - task / sleep：`test/t1_chain.cc`
@@ -895,9 +877,7 @@ builder iovec 公开面：
 - `AsyncMutex` / `galay::{mpmc,mpsc,spsc}` channel / `AsyncWaiter<T>`：
   - 先看本页 `并发原语`
   - 再看 `docs/03-使用指南.md` 与 `docs/07-常见问题.md`
-- `find_package(galay)` / 已安装头文件边界：
-  - 先看本页 `导出 target`、`安装包头文件边界`
-  - 再看 `docs/00-快速开始.md` 与 `docs/07-常见问题.md`
+- 头文件、模块和外部依赖的接入方法见[构建与测试](../../../build.md)。
 
 ## 进一步阅读
 

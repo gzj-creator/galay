@@ -14,6 +14,7 @@
 
 #include "../kernel/rpc_endpoint_cache.h"
 #include "../protoc/rpc_error.h"
+#include "../common/rpc_log.h"
 #include "../../galay-kernel/core/runtime.h"
 
 #ifdef GALAY_RPC_HAS_ETCD
@@ -341,21 +342,31 @@ public:
         }
 
         std::vector<RpcEndpointEvent> initial_events;
-#ifdef GALAY_RPC_HAS_ETCD
-        if (!m_config.endpoint.empty()) {
-            std::lock_guard<std::mutex> lock(m_etcd_mutex);
-            auto initial = sync_watched_service_locked(service, *prefix, true);
-            if (initial.has_value()) {
-                initial_events = std::move(*initial);
-            }
-            m_watched_prefixes[service] = *prefix;
-            ensure_background_worker_locked();
-        }
-#endif
         uint64_t id = 0;
         auto initial_callback = event_callback;
         {
-            std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+#ifdef GALAY_RPC_HAS_ETCD
+            if (!m_config.endpoint.empty()) {
+                // Take the initial snapshot from the same revision as the polling
+                // cursor. A second subscriber must not consume another's deltas.
+                auto it = m_watched_snapshots.find(service);
+                if (it == m_watched_snapshots.end()) {
+                    auto initial = sync_watched_service_locked(service, *prefix);
+                    if (!initial) {
+                        return std::unexpected(initial.error());
+                    }
+                    initial_events = std::move(*initial);
+                    m_watched_prefixes[service] = *prefix;
+                    ensure_background_worker_locked();
+                } else {
+                    initial_events.reserve(it->second.size());
+                    for (const auto& [_, entry] : it->second) {
+                        initial_events.push_back(RpcEndpointEvent::add(entry.endpoint));
+                    }
+                }
+            }
+#endif
             id = ++m_next_watcher_id;
             m_watchers[service].push_back(Watcher{id, std::move(event_callback)});
         }
@@ -399,7 +410,7 @@ public:
         if (watch_id == 0) {
             return;
         }
-        std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+        std::lock_guard<std::mutex> lock(m_etcd_mutex);
         auto it = m_watchers.find(service);
         if (it == m_watchers.end()) {
             return;
@@ -409,6 +420,10 @@ public:
         });
         if (it->second.empty()) {
             m_watchers.erase(it);
+#ifdef GALAY_RPC_HAS_ETCD
+            m_watched_prefixes.erase(service);
+            m_watched_snapshots.erase(service);
+#endif
         }
     }
 
@@ -759,21 +774,39 @@ private:
     }
 
     std::expected<int64_t, RpcError> ensure_lease_locked() {
-        if (m_lease_id > 0) {
-            return m_lease_id;
+        if (m_lease_id <= 0) {
+            const int64_t ttl = std::max<int64_t>(1, m_config.lease_ttl_seconds);
+            auto granted = execute_with_reconnect_locked(
+                "etcd grant_lease",
+                [ttl](galay::etcd::EtcdClient& client) { return client.grant_lease(ttl); });
+            if (!granted) {
+                return std::unexpected(granted.error());
+            }
+            if (*granted <= 0) {
+                return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
+                                                "etcd grant_lease returned non-positive lease id"));
+            }
+            m_lease_id = *granted;
+            m_replay_pending = !m_registered_endpoints.empty();
         }
-        const int64_t ttl = std::max<int64_t>(1, m_config.lease_ttl_seconds);
-        auto granted = execute_with_reconnect_locked(
-            "etcd grant_lease",
-            [ttl](galay::etcd::EtcdClient& client) { return client.grant_lease(ttl); });
-        if (!granted.has_value()) {
-            return std::unexpected(granted.error());
+        if (m_replay_pending) {
+            // Both registration and keepalive can replace the shared lease.
+            // Keep retrying partial replays even if the new lease is healthy.
+            for (const auto& [key, entry] : m_registered_endpoints) {
+                auto restored = execute_with_reconnect_locked(
+                    "etcd reput",
+                    [&](galay::etcd::EtcdClient& client) {
+                        return client.put(key, entry.encoded, m_lease_id);
+                    });
+                if (!restored) {
+                    return std::unexpected(restored.error());
+                }
+                if (!*restored) {
+                    return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "etcd reput returned false"));
+                }
+            }
+            m_replay_pending = false;
         }
-        if (*granted <= 0) {
-            return std::unexpected(RpcError(RpcErrorCode::kUnavailable,
-                                            "etcd grant_lease returned non-positive lease id"));
-        }
-        m_lease_id = *granted;
         return m_lease_id;
     }
 
@@ -856,8 +889,7 @@ private:
 
     std::expected<std::vector<RpcEndpointEvent>, RpcError> sync_watched_service_locked(
         const std::string& service,
-        const std::string& prefix,
-        bool is_initial) {
+        const std::string& prefix) {
         auto values = execute_with_reconnect_locked(
             "etcd watch get",
             [&](galay::etcd::EtcdClient& client) { return client.get(prefix, true); });
@@ -885,12 +917,9 @@ private:
             next_map.emplace(instance_id, WatchedEntry{item.value, std::move(*parsed)});
         }
 
-        if (!is_initial) {
-            for (const auto& [instance_id, prev_entry] : prev_map) {
-                (void)prev_entry; // 仅需比对实例键是否已被移除。
-                if (next_map.find(instance_id) == next_map.end()) {
-                    events.push_back(RpcEndpointEvent::remove(service, instance_id));
-                }
+        for (const auto& [instance_id, _] : prev_map) {
+            if (!next_map.contains(instance_id)) {
+                events.push_back(RpcEndpointEvent::remove(service, instance_id));
             }
         }
 
@@ -930,29 +959,19 @@ private:
                 if (m_config.lease_ttl_seconds > 0 && now >= next_keepalive) {
                     next_keepalive = now + keepalive_interval;
                     if (!m_registered_endpoints.empty()) {
-                        bool need_reput = (m_lease_id <= 0);
-                        if (!need_reput) {
+                        if (m_lease_id > 0) {
                             auto kept = execute_with_reconnect_locked(
                                 "etcd keep_alive_once",
                                 [lease = m_lease_id](galay::etcd::EtcdClient& client) {
                                     return client.keep_alive_once(lease);
                                 });
-                            if (!kept.has_value() || *kept <= 0) {
-                                need_reput = true;
+                            if (!kept || *kept <= 0) {
                                 m_lease_id = 0;
                             }
                         }
-                        if (need_reput) {
-                            auto new_lease = ensure_lease_locked();
-                            if (new_lease.has_value()) {
-                                for (const auto& [key, entry] : m_registered_endpoints) {
-                                    // 后台自愈重写已注册实例；若单次失败等待下一轮重试。
-                                    [[maybe_unused]] auto reput = execute_with_reconnect_locked(
-                                        "etcd reput",
-                                        [&](galay::etcd::EtcdClient& client) {
-                                            return client.put(key, entry.encoded, *new_lease);
-                                        });
-                                }
+                        if (m_lease_id <= 0 || m_replay_pending) {
+                            if (auto restored = ensure_lease_locked(); !restored) {
+                                RPC_LOG_WARN("[etcd] [restore-lease]", "msg={}", restored.error().message());
                             }
                         }
                     }
@@ -961,7 +980,7 @@ private:
                 if (now >= next_watch) {
                     next_watch = now + watch_interval;
                     for (const auto& [service, prefix] : m_watched_prefixes) {
-                        auto synced = sync_watched_service_locked(service, prefix, false);
+                        auto synced = sync_watched_service_locked(service, prefix);
                         if (!synced.has_value()) {
                             continue;
                         }
@@ -1003,7 +1022,7 @@ private:
     void notify(const std::string& service, const RpcEndpointEvent& event) {
         std::vector<std::function<void(const RpcEndpointEvent&)>> event_callbacks;
         {
-            std::lock_guard<std::mutex> watcher_lock(m_watcher_mutex);
+            std::lock_guard<std::mutex> lock(m_etcd_mutex);
             auto it = m_watchers.find(service);
             if (it == m_watchers.end()) {
                 return;
@@ -1021,11 +1040,10 @@ private:
     }
 
     RpcEtcdRegistryConfig m_config;
-    mutable std::mutex m_watcher_mutex;
+    mutable std::mutex m_etcd_mutex;
     uint64_t m_next_watcher_id = 0;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
 #ifdef GALAY_RPC_HAS_ETCD
-    mutable std::mutex m_etcd_mutex;
     mutable std::condition_variable m_bg_cv;
     mutable std::unique_ptr<galay::etcd::EtcdClient> m_client;
     std::unordered_map<std::string, RegisteredEndpoint> m_registered_endpoints;
@@ -1033,6 +1051,7 @@ private:
     std::unordered_map<std::string, std::unordered_map<std::string, WatchedEntry>> m_watched_snapshots;
     std::thread m_bg_thread;
     int64_t m_lease_id = 0;
+    bool m_replay_pending = false;
     bool m_bg_running = false;
     bool m_stopping = false;
 #endif

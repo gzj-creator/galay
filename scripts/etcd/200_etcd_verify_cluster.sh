@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-build_dir=${GALAY_BUILD_DIR:-build/client-prod-verify}
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 base_dir=${GALAY_ETCD_VERIFY_DIR:-$(mktemp -d /tmp/galay-etcd.XXXXXX)}
 endpoint=${GALAY_ETCD_ENDPOINT:-http://127.0.0.1:12379}
 pids=()
@@ -26,14 +26,7 @@ cleanup()
 }
 trap cleanup EXIT
 
-if [[ ! -d "${build_dir}" ]]; then
-  echo "build dir not found: ${build_dir}" >&2
-  exit 1
-fi
-
-run cmake --build "${build_dir}" --target \
-  etcd_t1_smoke etcd_t2_prefix etcd_t3_pipe etcd_t4_smoke etcd_t5_pipe etcd_t8_task_watch \
-  etcd_t13_cluster_integration etcd_t14_async_cluster_integration
+bin_dir="$("${root}/scripts/common/107_mcpp.py" --bin-dir --release --features etcd,integration,examples)"
 
 mkdir -p "${base_dir}"
 
@@ -75,19 +68,19 @@ done
 run env ETCDCTL_API=3 etcdctl --endpoints="${endpoint}" endpoint status --write-out=table
 run env ETCDCTL_API=3 etcdctl --endpoints=http://127.0.0.1:12379,http://127.0.0.1:12381,http://127.0.0.1:12383 endpoint health
 
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t1_smoke" "${endpoint}"
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t2_prefix" "${endpoint}"
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t3_pipe" "${endpoint}"
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t4_smoke" "${endpoint}"
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t5_pipe" "${endpoint}"
-run env GALAY_IT_ENABLE=1 "${build_dir}/test/cpp/etcd/etcd_t8_task_watch" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t1_smoke" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t2_prefix" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t3_pipe" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t4_smoke" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t5_pipe" "${endpoint}"
+run env GALAY_IT_ENABLE=1 "${bin_dir}/test_etcd_t8_task_watch" "${endpoint}"
 run env GALAY_IT_ENABLE=1 GALAY_ETCD_ENDPOINTS="${cluster_endpoints}" \
-  "${build_dir}/test/cpp/etcd/etcd_t13_cluster_integration"
+  "${bin_dir}/test_etcd_t13_cluster_integration"
 run env GALAY_IT_ENABLE=1 GALAY_ETCD_ENDPOINTS="${cluster_endpoints}" \
-  "${build_dir}/test/cpp/etcd/etcd_t14_async_cluster_integration"
+  "${bin_dir}/test_etcd_t14_async_cluster_integration"
 
-sync_example="${build_dir}/examples/cpp/etcd/example_etcd_include_sync_basic"
-async_example="${build_dir}/examples/cpp/etcd/example_etcd_include_async_basic"
+sync_example="${bin_dir}/example_etcd_include_sync_basic"
+async_example="${bin_dir}/example_etcd_include_async_basic"
 sync_example_available=0
 
 if [[ -f "${sync_example}" ]]; then

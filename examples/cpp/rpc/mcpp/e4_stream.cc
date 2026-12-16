@@ -3,8 +3,7 @@
  * @brief 真实流式 RPC 客户端示例（C++23 import 版本）
  */
 
-import galay.rpc;
-
+#include <coroutine>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -14,6 +13,9 @@ import galay.rpc;
 #include <string>
 #include <thread>
 #include <utility>
+
+import galay.kernel;
+import galay.rpc;
 
 using namespace galay::rpc;
 using namespace galay::kernel;

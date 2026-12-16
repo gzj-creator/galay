@@ -614,17 +614,9 @@ public:
         , m_disconnected_clients(m_max_connections == 0 ? 1 : m_max_connections)
         , m_waiters(m_max_connections == 0 ? 1 : m_max_connections)
         , m_all_clients(m_max_connections)
-        , m_slot_ptrs(m_max_connections > 0
-                          ? std::make_unique<std::atomic<Client*>[]>(m_max_connections)
-                          : nullptr)
-        , m_slot_dirty(m_max_connections > 0
-                           ? std::make_unique<std::atomic<bool>[]>(m_max_connections)
-                           : nullptr)
+        , m_slot_ptrs(m_max_connections)
+        , m_slot_dirty(m_max_connections)
     {
-        for (size_t slot = 0; slot < m_max_connections; ++slot) {
-            m_slot_ptrs[slot].store(nullptr, std::memory_order_relaxed);
-            m_slot_dirty[slot].store(false, std::memory_order_relaxed);
-        }
         if constexpr (Policy::kPreallocateMinConnections) {
             for (size_t slot = 0; slot < m_min_connections; ++slot) {
                 auto client = std::make_unique<Client>(m_scheduler, m_async_config);
@@ -1163,7 +1155,7 @@ private:
 
     size_t find_slot_index(const Client* client) const noexcept
     {
-        if (client == nullptr || m_slot_ptrs == nullptr) {
+        if (client == nullptr) {
             return m_max_connections;
         }
         for (size_t slot = 0; slot < m_max_connections; ++slot) {
@@ -1225,8 +1217,8 @@ private:
     moodycamel::ConcurrentQueue<Client*> m_disconnected_clients;
     moodycamel::ConcurrentQueue<std::shared_ptr<Waiter>> m_waiters;
     std::vector<std::unique_ptr<Client>> m_all_clients;
-    std::unique_ptr<std::atomic<Client*>[]> m_slot_ptrs;
-    std::unique_ptr<std::atomic<bool>[]> m_slot_dirty;
+    std::vector<std::atomic<Client*>> m_slot_ptrs;
+    std::vector<std::atomic<bool>> m_slot_dirty;
     std::atomic<size_t> m_total_connections{0};
     std::atomic<size_t> m_idle_connections{0};
     std::atomic<size_t> m_disconnected_connections{0};

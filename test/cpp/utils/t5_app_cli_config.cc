@@ -139,6 +139,21 @@ void test_app_flags_and_multi() {
     assert(tags.values()[0] == "a" && tags.values()[2] == "c");
     assert(tags.value() == "c");
     assert(boundTags == tags.values());
+
+    const char* negated[] = {"test-app", "--no-color=true", "--no-quiet=off"};
+    assert(app.run(3, negated) == 0);
+    assert(!color.value() && quiet.value());
+    std::ostringstream out;
+    std::ostringstream err;
+    const char* invalid[] = {"test-app", "--no-color=maybe"};
+    assert(app.run(2, invalid, out, err) == 1);
+    assert(err.str().contains("--no-color"));
+    app.version("1.2.3");
+    err.str({});
+    const char* no_version[] = {"test-app", "--no-version"};
+    assert(app.run(2, no_version, out, err) == 1);
+    assert(err.str().contains("unknown option: --no-version"));
+    assert(!err.str().contains("--no-no-version"));
 }
 
 void test_app_positional_and_choices() {

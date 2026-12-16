@@ -3,7 +3,7 @@
 > 供独立 agent 执行。每个 Phase 自足：含精确文件、改动内容、风险点、验证命令。
 > **执行顺序：Phase 0a → 2 → 3 → 4 → 6 → 7。**（Phase 0b 已完成，Phase 1 无操作；Phase 5 已按后续要求扩展并完成。）
 > 铁律：禁异常/throw/try/catch；错误经 `std::expected` 传播；RAII；缓存行隔离用 `alignas(64)`。
-> 每个 Phase 用自身 `-R` ctest 过滤器变绿后再进下一个。
+> 每个阶段按路径筛选相应的 mcpp 测试。
 
 ---
 
@@ -29,7 +29,7 @@
 - `t18_cluster_connection_reuse.cc`：无锁池；`tryAcquire` 池空返回 `PoolExhausted`；lease 析构归还；8 线程并发安全；池被 move 后仍可用。
 - `b5_ownership_move_clone.cc`、`b6_cluster_connection_reuse.cc`：池取/还吞吐基准，须继续通过。
 
-> 注意：clang LSP 缺 build include 路径时会对这些文件报 `<optional>`/`std::nullopt` 找不到之类错误——那是**误报**，以 `cmake` 实际编译为准。
+> 注意：clang LSP 缺 build include 路径时会对这些文件报 `<optional>`/`std::nullopt` 找不到之类错误——那是**误报**，以 `mcpp build` 实际编译为准。
 
 ---
 
@@ -44,7 +44,7 @@ grep -rn "\bdetail::EtcdClientPoolState\|namespace detail\b" src/cpp/galay-etcd/
 
 ## Phase 1 — etcd 文件命名（无操作，勿改）
 
-`sync/etcd_client.{h,cc}` 与 `async/client.{h,cc}` 命名不对称属外观问题。改名会波及 `module/galay_etcd.cppm`、所有测试 include、CMake GLOB，且 **t10 硬编码字面路径** → 破坏字符串断言。**结论：保持现状。**
+`sync/etcd_client.{h,cc}` 与 `async/client.{h,cc}` 命名不对称属外观问题。改名会波及 `module/galay_etcd.cppm`、所有测试 include、mcpp 源文件匹配，且 **t10 硬编码字面路径** → 破坏字符串断言。**结论：保持现状。**
 
 ---
 
@@ -70,8 +70,7 @@ grep -rln "namespace galay {" src/cpp/galay-mcp/
 **验证**：
 ```bash
 grep -rln "namespace galay {" src/cpp/galay-mcp/   # 应无输出（全部转新式）
-cmake --build build -j --target galay-mcp 2>/dev/null || cmake --build build -j
-ctest --test-dir build --output-on-failure -R "mcp"
+mcpp test --profile release mcp/
 ```
 
 ---
@@ -109,8 +108,9 @@ ctest --test-dir build --output-on-failure -R "mcp"
 
 **验证**：
 ```bash
-cmake --build build -j
-ctest --test-dir build --output-on-failure -R "t18_cluster_connection_reuse|b5_ownership_move_clone|b6_cluster_connection_reuse"
+mcpp test --profile release etcd/t18_cluster_connection_reuse
+mcpp run --profile benchmark --features etcd,benchmarks benchmark_etcd_b5_ownership_move_clone
+mcpp run --profile benchmark --features etcd,benchmarks benchmark_etcd_b6_cluster_connection_reuse -- 1000000
 ```
 
 ---
@@ -167,7 +167,7 @@ namespace galay::mysql::details {
 2. **保留** `AsyncMysqlClient<Strategy>` 成员实现（约 2011-2157）与显式实例化块（约 2159-2176）。
 3. 在 client.h include 之后加 `#include "../details/awaitable.inl"`。
 
-**CMake/module**：`src/cpp/galay-mysql/CMakeLists.txt` 用 `GLOB_RECURSE *.cc`，`.h`/`.inl` 不直接编译 → **无需改**。`galay_mysql.cppm` 无需改。
+mcpp 的 `mysql` feature 选择源文件和命名模块，头文件与 .inl 随调用方编译。
 
 **风险点**：
 - `.inl` 只被 client.cc include（否则重复符号）。
@@ -176,8 +176,7 @@ namespace galay::mysql::details {
 
 **验证**：
 ```bash
-cmake --build build -j
-ctest --test-dir build --output-on-failure -R "mysql"
+mcpp test --profile release mysql/
 ```
 
 ---
@@ -266,8 +265,7 @@ HTTP/2 与 RPC 继续支持任意 `Strategy` / `SocketType` 模板实例，因�
 
 **验证**：
 ```bash
-cmake --build build -j
-ctest --test-dir build --output-on-failure -R "redis.t22.pool.source.boundaries|mysql.t14.pool.coroutine.source|http2.client_awaitable_source|rpc.t105.client.awaitable.source"
+mcpp test --profile release redis/t22_pool_source_boundaries mysql/t14_pool_coroutine_source http2/t94_client_awaitable_source rpc/t105_client_awaitable_source
 ```
 
 ---
@@ -283,7 +281,7 @@ ctest --test-dir build --output-on-failure -R "redis.t22.pool.source.boundaries|
 4. `acquireConnected`：无需手动 connect 即返回已连接 lease（或返回 connect 错误），`idleCount()` 相应下降。
 > 参考既有 `test/cpp/etcd/t18_cluster_connection_reuse.cc` 的池构造与断言风格。async 用例需 Runtime/IOScheduler + `scheduleTask`，参考 `t14_async_cluster_integration.cc`。
 
-**注册**：在 `test/cpp/etcd/CMakeLists.txt` 加 t19（对齐既有 test target 定义方式）。
+mcpp 根据 `[test].discover` 收集 t19，可用 `mcpp test --list etcd/t19` 确认。
 
 **文档**：
 - `docs/cpp/modules/etcd/02-API参考.md`：加 `withClient`/`acquireConnected` 签名（sync + async），注明**保证归还** + `std::expected` 错误面 + `tryAcquire` 仍可用。
@@ -291,8 +289,7 @@ ctest --test-dir build --output-on-failure -R "redis.t22.pool.source.boundaries|
 
 **验证**：
 ```bash
-cmake --build build -j
-ctest --test-dir build --output-on-failure -R "t19_pool_convenience"
+mcpp test --profile release etcd/t19_pool_convenience
 ```
 
 ---
@@ -300,19 +297,11 @@ ctest --test-dir build --output-on-failure -R "t19_pool_convenience"
 ## Phase 7 — 构建 + 全量验证
 
 ```bash
-cd /Users/gongzhijie/Desktop/projects/git/galay
-cmake -S . -B build -DCMAKE_BUILD_TYPE=RelWithDebInfo && cmake --build build -j
-cmake -S . -B build-asan -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined" && cmake --build build-asan -j
+mcpp build --release --features full
+mcpp test --profile release --no-run
+MCPP_JOBS=1 mcpp test --profile release
+mcpp test --profile asan etcd/
 ```
-分组 ctest（先锁定契约，再新增/受影响）：
-```bash
-ctest --test-dir build --output-on-failure -R "t7_await|t10_http_source_boundaries|t17_ownership_surface|t18_cluster_connection_reuse|t19_pool_convenience"
-ctest --test-dir build --output-on-failure -R "b5_ownership_move_clone|b6_cluster_connection_reuse"   # 对齐回归
-ctest --test-dir build --output-on-failure -R "mysql"
-ctest --test-dir build --output-on-failure -R "redis|mcp"
-ctest --test-dir build --output-on-failure                                                            # 全量
-```
-每个 Phase 用自身 `-R` 过滤器变绿后再进下一个。
 
 ---
 
@@ -324,4 +313,4 @@ ctest --test-dir build --output-on-failure                                      
 | 2 | `src/cpp/galay-etcd/cluster/etcd_cluster_client.cc`、`async/client.cc`（两个 PoolState 结构体） |
 | 3 | `src/cpp/galay-mysql/async/client.{h,cc}` + 新增 `details/awaitable.{h,inl}` |
 | 4 | `src/cpp/galay-etcd/cluster/etcd_cluster_client.{h,cc}`、`async/client.{h,cc}` |
-| 6 | 新增 `test/cpp/etcd/t19_pool_convenience.cc`、`test/cpp/etcd/CMakeLists.txt`、`docs/cpp/modules/etcd/0{2,3}-*.md` |
+| 6 | 新增 `test/cpp/etcd/t19_pool_convenience.cc`、`docs/cpp/modules/etcd/0{2,3}-*.md` |

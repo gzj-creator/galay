@@ -24,6 +24,7 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <bit>
 #include <charconv>
 #include <cerrno>
 #include <cstring>
@@ -742,7 +743,7 @@ void IOUringReactor::teardown_ring() noexcept {
             if (auto* ctrl = arena->state()->owner.load(std::memory_order_acquire); ctrl != nullptr) {
                 ctrl->m_uring_multishot_scheduler = nullptr;
                 ctrl->m_accept_multishot_armed = false;
-                ctrl->m_recv_multishot_armed = false;
+                ctrl->m_buffer_recv_handle = nullptr;
                 ctrl->m_recvfrom_multishot_armed = false;
             }
             arena->recycle_all_handles_on_teardown();
@@ -1031,6 +1032,7 @@ void IOUringReactor::stop_non_accepts() {
 
     std::vector<Waker> wakers;
     for (auto* controller : controllers) {
+        discard_pending_send(controller);
         detail::fail_parked_controller_awaitables(controller, wakers);
     }
     for (auto& waker : wakers) {
@@ -1113,17 +1115,17 @@ int IOUringReactor::add_recv(IOController* controller) {
                                         awaitable->m_result)) {
         return kImmediateReady;
     }
-    if (controller->m_recv_multishot_armed) {
+    if (controller->m_buffer_recv_handle != nullptr) {
         return 0;
     }
     if (controller->m_recv_buffer_exhausted || !m_recv_buffer_pool) {
         controller->m_recv_buffer_exhausted = false;
         return add_recv_one_shot(controller, awaitable);
     }
-    return submit_multishot_recv(controller);
+    return submit_buffer_recv(controller);
 }
 
-int IOUringReactor::submit_multishot_recv(IOController* controller) {
+int IOUringReactor::submit_buffer_recv(IOController* controller, size_t length) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return -EINVAL;
     }
@@ -1131,8 +1133,7 @@ int IOUringReactor::submit_multishot_recv(IOController* controller) {
         return -EINVAL;
     }
 
-    // awaitable 切换不应使持久 recv handle 失效，但每次真正重挂
-    // multishot recv SQE 时必须推进 request epoch 以隔离旧 CQE。
+    // 变更等待者不影响在途读取，只有提交新请求时才切换代次。
     controller->advance_sqe_generation(IOController::READ);
     auto* handle = make_tracked_request(controller, IOController::READ);
     if (handle == nullptr) {
@@ -1145,17 +1146,21 @@ int IOUringReactor::submit_multishot_recv(IOController* controller) {
         return -EAGAIN;
     }
 
-    io_uring_prep_recv_multishot(sqe, controller->m_handle.fd, nullptr, 0, 0);
+    if (length != 0) {
+        io_uring_prep_recv(sqe, controller->m_handle.fd, nullptr, length, 0);
+    } else {
+        io_uring_prep_recv_multishot(sqe, controller->m_handle.fd, nullptr, 0, 0);
+    }
     sqe->flags |= IOSQE_BUFFER_SELECT;
     sqe->buf_group = kRecvBufferGroup;
     io_uring_sqe_set_data(sqe, handle);
     handle->sqe_ptr = sqe;
     handle->submit_epoch = m_submit_epoch;
     handle->multishot_type = RECV;
+    // 单次读取也由 socket 持有。超时只撤销等待，晚到的数据仍按顺序交给下一位读者。
     handle->persistent = true;
-    controller->m_recv_multishot_handle = handle;
+    controller->m_buffer_recv_handle = handle;
     controller->m_uring_multishot_scheduler = detail::current_scheduler();
-    controller->m_recv_multishot_armed = true;
     return 0;
 }
 
@@ -1207,7 +1212,7 @@ int IOUringReactor::add_readv(IOController* controller) {
                                             awaitable->m_result)) {
         return kImmediateReady;
     }
-    if (controller->m_recv_multishot_armed) {
+    if (controller->m_buffer_recv_handle != nullptr) {
         return 0;
     }
     size_t total_capacity = 0;
@@ -1215,7 +1220,7 @@ int IOUringReactor::add_readv(IOController* controller) {
         total_capacity += iov.iov_len;
     }
     if (total_capacity > 0 && m_recv_buffer_pool && !controller->m_recv_buffer_exhausted) {
-        return submit_multishot_recv(controller);
+        return submit_buffer_recv(controller);
     }
     controller->m_recv_buffer_exhausted = false;
     return add_readv_one_shot(controller, awaitable);
@@ -1259,6 +1264,19 @@ int IOUringReactor::add_send_file(IOController* controller) {
     return 0;
 }
 
+void IOUringReactor::discard_pending_send(IOController* controller) noexcept {
+    auto* state = controller->m_sqe_state[IOController::WRITE];
+    auto* request = state ? state->in_flight_request : nullptr;
+    // 关闭和停机都会刷新 SQ。未提交的 SEND 必须先撤掉，不能在返回 kClosed 后再发出。
+    if (request != nullptr && request->submit_epoch == m_submit_epoch &&
+        request->sqe_ptr != nullptr && request->sqe_ptr->opcode == IORING_OP_SEND) {
+        const int ret = remove(controller, IOController::WRITE);
+        if (ret < 0) {
+            detail::store_backend_error(m_last_error_code, kNotReady, negative_ret_or_errno(ret));
+        }
+    }
+}
+
 int IOUringReactor::add_close(IOController* controller) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return 0;
@@ -1280,6 +1298,7 @@ int IOUringReactor::add_close(IOController* controller) {
     }
 
     std::vector<Waker> non_accept_wakers;
+    discard_pending_send(controller);
     detail::fail_parked_controller_awaitables(controller, non_accept_wakers);
 
     // Ensure any in-flight borrowed-DMA SQEs (e.g., regular-file read/write) are cancelled and
@@ -1391,6 +1410,7 @@ int IOUringReactor::add_file_write(IOController* controller) {
 int IOUringReactor::add_recv_from(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvFromAwaitable>();
     if (awaitable == nullptr) return -1;
+    controller->m_inline_udp_receives = 0;
     if (controller->try_consume_ready_recv_from(awaitable->m_buffer,
                                             awaitable->m_length,
                                             awaitable->m_from,
@@ -1612,8 +1632,8 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             if (owner->on_active_event(&ready_cqe, controller->m_handle) == SequenceProgress::kCompleted) {
                 return kImmediateReady;
             }
-        } else if (controller->m_recv_multishot_armed) {
-            // 持久 multishot recv 已在内核读该 socket，避免再提交竞争读或 POLL_ADD。
+        } else if (controller->m_buffer_recv_handle != nullptr) {
+            // 上次请求的最终 CQE 仍可能携带数据，不能再提交竞争读。
             owner->m_sqe_type = SEQUENCE;
             controller->m_awaitable[IOController::READ] = owner;
             controller->m_recv_result_assigned = false;
@@ -1632,6 +1652,11 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             }
         } else {
             auto* readv_ctx = static_cast<ReadvIOContext*>(ctx);
+            if (ctx->m_exact_stream && m_recv_buffer_pool && !controller->m_recv_buffer_exhausted &&
+                readv_ctx->m_iovecs.front().iov_len <= kRecvBufferSize) {
+                // 短帧交给同批 SQE 处理，避免每轮先做一次通常返回 EAGAIN 的 recv。
+                break;
+            }
             int immediate_res = 0;
             if (std::exchange(readv_ctx->m_optimistic_tried, false) ||
                 !try_immediate_readv(controller->m_handle.fd, readv_ctx, immediate_res)) {
@@ -1665,7 +1690,7 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
     }
 
     // Sequence RECV 用于 TLS 等需要外部 BIO 直接 ::recv 套接字缓冲的场景（超时不得预抽空密文），
-    // 因此仅对纯用户态缓冲区的 READV 启用 multishot buffer ring。
+    // 因此仅对 READV 使用 provided buffer。短帧读到帧尾即止，长流仍用 multishot。
     if (slot == IOController::READ && type == READV && m_recv_buffer_pool &&
         !controller->m_recv_buffer_exhausted) {
         size_t wanted = 0;
@@ -1676,12 +1701,13 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
             owner->m_sqe_type = SEQUENCE;
             controller->m_awaitable[IOController::READ] = owner;
             controller->m_recv_result_assigned = false;
-            const int ms_ret = submit_multishot_recv(controller);
-            if (ms_ret == 0) {
+            const auto limit = ctx->m_exact_stream && wanted <= kRecvBufferSize ? wanted : 0;
+            const int ret = submit_buffer_recv(controller, limit);
+            if (ret == 0) {
                 return 0;
             }
             controller->m_awaitable[IOController::READ] = nullptr;
-            return ms_ret;
+            return ret;
         }
     }
     if (slot == IOController::READ && type == READV) {
@@ -1691,6 +1717,26 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
     auto* handle = make_tracked_request(controller, slot);
     if (handle == nullptr) {
         return -ENOMEM;
+    }
+
+    // 只给短 write_all 暂存数据。取消后用户可立即释放源缓冲，物理请求独占副本直到 CQE。
+    size_t staged = 0;
+    if (type == SEND && ctx->m_exact_stream && !ctx->m_optimistic_tried) {
+        const auto* send = static_cast<SendIOContext*>(ctx);
+        if (send->m_length > 0 && send->m_length <= kStagedSendLimit) {
+            staged = send->m_length;
+            if (staged > handle->send_capacity) {
+                const auto capacity = std::bit_ceil(staged);
+                auto* buffer = new (std::nothrow) char[capacity];
+                if (!buffer) {
+                    handle->recycle();
+                    return -ENOMEM;
+                }
+                handle->send_buffer.reset(buffer);
+                handle->send_capacity = static_cast<uint16_t>(capacity);
+            }
+            std::memcpy(handle->send_buffer.get(), send->m_buffer, staged);
+        }
     }
 
     auto* sqe = acquire_sqe();
@@ -1706,7 +1752,12 @@ int IOUringReactor::submit_sequence_sqe(IOController::Index slot,
         break;
     }
     case SEND: {
-        prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
+        if (staged != 0) {
+            prepare_send_sqe(sqe, handle, controller->m_handle.fd,
+                             handle->send_buffer.get(), staged, MSG_DONTWAIT, true);
+        } else {
+            prep_poll_one_shot_sqe(sqe, controller->m_handle.fd, POLLOUT, handle);
+        }
         break;
     }
     case ACCEPT: {
@@ -1798,9 +1849,8 @@ int IOUringReactor::remove(IOController* controller, IOController::Index slot) {
             target = controller->m_recvfrom_multishot_handle;
         } else if (state != nullptr && state->in_flight_request != nullptr) {
             target = state->in_flight_request;
-        } else if (controller->m_recv_multishot_armed &&
-                   controller->m_recv_multishot_handle != nullptr) {
-            target = controller->m_recv_multishot_handle;
+        } else if (controller->m_buffer_recv_handle != nullptr) {
+            target = controller->m_buffer_recv_handle;
         }
     } else if (state != nullptr) {
         target = state->in_flight_request;
@@ -1820,6 +1870,8 @@ int IOUringReactor::remove(IOController* controller, IOController::Index slot) {
             const unsigned mask = m_ring.sq.ring_mask;
             for (unsigned idx = m_ring.sq.sqe_head; idx != m_ring.sq.sqe_tail; ++idx) {
                 if (&m_ring.sq.sqes[idx & mask] == target->sqe_ptr) {
+                    // 新版 liburing 仅在获取 SQE 时清标志。原位改成 NOP 时不能保留 SEND 等参数。
+                    *target->sqe_ptr = {};
                     io_uring_prep_nop(target->sqe_ptr);
                     io_uring_sqe_set_data(target->sqe_ptr, target);
                     target->sqe_ptr = nullptr;
@@ -2347,7 +2399,11 @@ void IOUringReactor::process_completion(struct io_uring_cqe* cqe) {
                     }
                 },
                 ready_cqe);
-            if (delivered) {
+            if (delivered && event_type == SEND && !handle->poll_mode &&
+                (cqe->res == -EAGAIN || cqe->res == -EINTR || cqe->res == -ENOTSOCK)) {
+                // 背压时只挂一次 POLLOUT，等待可写后按原有路径推进偏移量。
+                task->context->m_optimistic_tried = true;
+            } else if (delivered) {
                 progress = sequence->on_active_event(&ready_cqe, controller->m_handle);
             }
         } else {
@@ -2558,11 +2614,11 @@ void IOUringReactor::process_recv_completion(IOController* controller,
         if (controller->m_awaitable[IOController::READ] == nullptr &&
             controller->m_sequence_owner[IOController::READ] == nullptr &&
             controller->m_ready_recvs.size() >= kReadyRecvHighWaterMark &&
-            controller->m_recv_multishot_handle != nullptr) {
+            controller->m_buffer_recv_handle != nullptr) {
             if (struct io_uring_sqe* cancel_sqe = acquire_sqe(); cancel_sqe != nullptr) {
                 io_uring_prep_cancel64(
                     cancel_sqe,
-                    reinterpret_cast<uint64_t>(controller->m_recv_multishot_handle),
+                    reinterpret_cast<uint64_t>(controller->m_buffer_recv_handle),
                     0);
                 io_uring_sqe_set_data(cancel_sqe, nullptr);
             }
@@ -2570,8 +2626,7 @@ void IOUringReactor::process_recv_completion(IOController* controller,
         return;
     }
 
-    controller->m_recv_multishot_handle = nullptr;
-    controller->m_recv_multishot_armed = false;
+    controller->m_buffer_recv_handle = nullptr;
     // multishot recv 终止（超时撤销、缓冲区耗尽或内核结束请求）时，若读槽位仍有等待方，
     // 立即按当前等待方类型重挂；若因 -ENOBUFS 耗尽，则直接回退到调用方缓冲区的单次读，避免 100% CPU 活锁！
     auto* current_base = static_cast<AwaitableBase*>(controller->m_awaitable[IOController::READ]);
@@ -2587,7 +2642,7 @@ void IOUringReactor::process_recv_completion(IOController* controller,
             controller->m_recv_buffer_exhausted = false;
             ret = add_recv_one_shot(controller, awaitable);
         } else {
-            ret = submit_multishot_recv(controller);
+            ret = submit_buffer_recv(controller);
         }
         if (ret < 0) {
             awaitable->m_result =

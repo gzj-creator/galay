@@ -144,7 +144,7 @@ int main() {
 
 int main() {
     std::cout << "SSL support is not enabled." << std::endl;
-    std::cout << "Rebuild with -DGALAY_BUILD_SSL=ON" << std::endl;
+    std::cout << "Add ssl to the mcpp feature list" << std::endl;
     return 0;
 }
 

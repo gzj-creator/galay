@@ -7,6 +7,8 @@
  *   例如: ./e1_echo_import 8443 certs/server.crt certs/server.key
  */
 
+#include <string_view>
+#include <coroutine>
 #include <iostream>
 #include <csignal>
 #include <atomic>
@@ -16,20 +18,10 @@
 #include <thread>
 #include <chrono>
 
+import galay.kernel;
 import galay.ssl;
 
-#include <galay/cpp/galay-kernel/core/task.h>
-
-#ifdef USE_KQUEUE
-#include <galay/cpp/galay-kernel/core/kqueue_scheduler.h>
-using IOSchedulerType = galay::kernel::KqueueScheduler;
-#elif defined(USE_EPOLL)
-#include <galay/cpp/galay-kernel/core/epoll_scheduler.h>
-using IOSchedulerType = galay::kernel::EpollScheduler;
-#elif defined(USE_IOURING)
-#include <galay/cpp/galay-kernel/core/uring_scheduler.h>
-using IOSchedulerType = galay::kernel::IOUringScheduler;
-#endif
+using IOSchedulerType = galay::kernel::IOScheduler;
 
 using namespace galay::ssl;
 using namespace galay::kernel;

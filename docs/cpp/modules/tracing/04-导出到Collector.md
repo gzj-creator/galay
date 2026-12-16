@@ -103,6 +103,5 @@ http://collector.internal:4318/v1/traces
 `examples/include/e3_otlp_exporter.cc` 展示了如何配置 endpoint/headers，并用 custom transport 接收生成好的 OTLP JSON body：
 
 ```bash
-cmake --build build-dev --target E3-OtlpExporter
-./build-dev/bin/E3-OtlpExporter
+mcpp run --release --features tracing,tracing-http,examples example_tracing_include_otlp_exporter
 ```

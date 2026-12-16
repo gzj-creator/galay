@@ -1,6 +1,24 @@
+#if defined(__linux__)
+#include <cstddef>
+#include <sched.h>
+
+extern "C" int test_sched_getaffinity(pid_t, std::size_t size, cpu_set_t* mask);
+extern "C" int test_sched_setaffinity(pid_t, std::size_t size, const cpu_set_t* mask);
+extern "C" int test_sched_getcpu();
+#define sched_getaffinity test_sched_getaffinity
+#define sched_setaffinity test_sched_setaffinity
+#define sched_getcpu test_sched_getcpu
+#endif
+
 #include <galay/cpp/galay-utils/system/cpu.hpp>
 #include <galay/cpp/galay-utils/system/process.hpp>
 #include "../../../benchmark/cpp/common/benchmark_environment.h"
+
+#if defined(__linux__)
+#undef sched_getaffinity
+#undef sched_setaffinity
+#undef sched_getcpu
+#endif
 
 #include <iostream>
 #include <limits>
@@ -18,8 +36,8 @@ unsigned smallMaskQueries = 0;
 }
 
 // A synthetic kernel mask makes sparse and > CPU_SETSIZE IDs testable on
-// ordinary machines. Linker wrapping leaves the process's real mask unchanged.
-extern "C" int __wrap_sched_getaffinity(pid_t, std::size_t size, cpu_set_t* mask)
+// ordinary machines. Local test doubles leave the process's real mask unchanged.
+extern "C" int test_sched_getaffinity(pid_t, std::size_t size, cpu_set_t* mask)
 {
     ++queryCalls;
     if (size < kernelMaskSize) {
@@ -36,7 +54,7 @@ extern "C" int __wrap_sched_getaffinity(pid_t, std::size_t size, cpu_set_t* mask
     return 0;
 }
 
-extern "C" int __wrap_sched_setaffinity(pid_t, std::size_t size, const cpu_set_t* mask)
+extern "C" int test_sched_setaffinity(pid_t, std::size_t size, const cpu_set_t* mask)
 {
     if (bindError != 0) {
         errno = bindError;
@@ -56,7 +74,7 @@ extern "C" int __wrap_sched_setaffinity(pid_t, std::size_t size, const cpu_set_t
     return 0;
 }
 
-extern "C" int __wrap_sched_getcpu()
+extern "C" int test_sched_getcpu()
 {
     if (currentError != 0) {
         errno = currentError;

@@ -2,7 +2,7 @@
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_thread.h>
 #include <galay/cpp/galay-utils/system/cpu.hpp>
-#include "ring_fixture.h"
+#include "examples/cpp/dpdk/ring_fixture.h"
 
 #include <array>
 #include <cerrno>

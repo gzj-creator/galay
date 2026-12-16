@@ -460,6 +460,61 @@ protected:
         return scheduler->schedule(std::move(task_ref));
     }
 
+    static Task<bool> flush_write_buffer(SocketType& socket, std::string& write_buf,
+                                         const HttpTimeoutPolicy& timeouts)
+    {
+        if (write_buf.empty()) {
+            co_return true;
+        }
+        size_t sent_total = 0;
+        const size_t total = write_buf.size();
+        if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
+            const int fd = socket.handle().fd;
+            int send_flags = MSG_DONTWAIT;
+#if defined(MSG_NOSIGNAL)
+            send_flags |= MSG_NOSIGNAL;
+#endif
+            while (sent_total < total) {
+                const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
+                if (n > 0) {
+                    sent_total += static_cast<size_t>(n);
+                    continue;
+                }
+                if (n < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                    while (sent_total < total) {
+                        auto send_res = co_await socket.send(
+                            write_buf.data() + sent_total, total - sent_total)
+                            .timeout(timeouts.response_write_timeout);
+                        if (!send_res || send_res.value() == 0) {
+                            write_buf.clear();
+                            co_return false;
+                        }
+                        sent_total += send_res.value();
+                    }
+                    break;
+                }
+                write_buf.clear();
+                co_return false;
+            }
+        } else {
+            while (sent_total < total) {
+                auto send_res = co_await socket.send(
+                    write_buf.data() + sent_total, total - sent_total)
+                    .timeout(timeouts.response_write_timeout);
+                if (!send_res || send_res.value() == 0) {
+                    write_buf.clear();
+                    co_return false;
+                }
+                sent_total += send_res.value();
+            }
+        }
+        write_buf.clear();
+        co_return true;
+    }
+
     Task<void> handle_route_connection(
         SocketType socket,
         std::optional<size_t> lane_index,
@@ -514,59 +569,6 @@ protected:
         bool deadline_is_body = false;
         static std::atomic<uint64_t> s_next_route_conn_id{1};
         const uint64_t conn_id = s_next_route_conn_id.fetch_add(1, std::memory_order_relaxed);
-
-        auto flush_write_buffer = [&]() -> Task<bool> {
-            if (write_buf.empty()) {
-                co_return true;
-            }
-            size_t sent_total = 0;
-            const size_t total = write_buf.size();
-            if constexpr (std::is_same_v<SocketType, AsyncTcpSocket>) {
-                const int fd = socket.handle().fd;
-                int send_flags = MSG_DONTWAIT;
-#if defined(MSG_NOSIGNAL)
-                send_flags |= MSG_NOSIGNAL;
-#endif
-                while (sent_total < total) {
-                    const ssize_t n = ::send(fd, write_buf.data() + sent_total, total - sent_total, send_flags);
-                    if (n > 0) {
-                        sent_total += static_cast<size_t>(n);
-                        continue;
-                    }
-                    if (n < 0 && errno == EINTR) {
-                        continue;
-                    }
-                    if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
-                        while (sent_total < total) {
-                            auto send_res = co_await socket.send(
-                                write_buf.data() + sent_total, total - sent_total)
-                                .timeout(timeouts.response_write_timeout);
-                            if (!send_res || send_res.value() == 0) {
-                                write_buf.clear();
-                                co_return false;
-                            }
-                            sent_total += send_res.value();
-                        }
-                        break;
-                    }
-                    write_buf.clear();
-                    co_return false;
-                }
-            } else {
-                while (sent_total < total) {
-                    auto send_res = co_await socket.send(
-                        write_buf.data() + sent_total, total - sent_total)
-                        .timeout(timeouts.response_write_timeout);
-                    if (!send_res || send_res.value() == 0) {
-                        write_buf.clear();
-                        co_return false;
-                    }
-                    sent_total += send_res.value();
-                }
-            }
-            write_buf.clear();
-            co_return true;
-        };
 
         while (keep_alive) {
             bool write_failed = false;
@@ -629,7 +631,7 @@ protected:
                 // Path 2: Async request handler
                 if (entry != nullptr && entry->request_handler) {
                     if (!write_buf.empty()) {
-                        const auto flushed = co_await flush_write_buffer();
+                        const auto flushed = co_await flush_write_buffer(socket, write_buf, timeouts);
                         if (!flushed || !*flushed) {
                             write_failed = true;
                             break;
@@ -695,7 +697,7 @@ protected:
                         : (is_fallback_proxy ? m_router->fallback_proxy_handler() : nullptr);
                     if (conn_handler != nullptr) {
                         if (!write_buf.empty()) {
-                            const auto flushed = co_await flush_write_buffer();
+                            const auto flushed = co_await flush_write_buffer(socket, write_buf, timeouts);
                             if (!flushed || !*flushed) {
                                 write_failed = true;
                                 break;
@@ -874,7 +876,7 @@ protected:
                                                               : HttpStatusCode::RequestHeaderFieldsTooLarge_431;
                     auto response = HttpHelper::default_http_response(code);
                     append_http_response_to_buffer(write_buf, response, false, false);
-                    (void)co_await flush_write_buffer();
+                    (void)co_await flush_write_buffer(socket, write_buf, timeouts);
                     break;
                 }
                 const size_t next_size = std::min(max_read_buf_size, read_buf.size() * 2);
@@ -904,7 +906,7 @@ protected:
                     if (waiting_for_initial_request) {
                         auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
                         append_http_response_to_buffer(write_buf, response, false, false);
-                        (void)co_await flush_write_buffer();
+                        (void)co_await flush_write_buffer(socket, write_buf, timeouts);
                     }
                     break;
                 }
@@ -940,7 +942,7 @@ protected:
                     if (waiting_for_initial_request) {
                         auto response = HttpHelper::default_http_response(HttpStatusCode::RequestTimeout_408);
                         append_http_response_to_buffer(write_buf, response, false, false);
-                        (void)co_await flush_write_buffer();
+                        (void)co_await flush_write_buffer(socket, write_buf, timeouts);
                     }
                 } else if (!is_disconnect) {
                     HTTP_LOG_DEBUG("[recv] [fail]", "error={}", err.message());

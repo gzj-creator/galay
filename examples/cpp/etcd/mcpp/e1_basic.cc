@@ -1,8 +1,8 @@
-import galay.etcd;
-
 #include <chrono>
 #include <iostream>
 #include <string>
+
+import galay.etcd;
 
 int main(int argc, char** argv)
 {

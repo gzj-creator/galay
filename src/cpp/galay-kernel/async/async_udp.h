@@ -162,8 +162,7 @@ public:
     std::expected<size_t, galay::kernel::IOError> await_resume();
 
     void mark_timeout() noexcept {
-        m_immediate_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kTimeout, 0));
+        // 挂起后由内层 await_resume() 释放读槽位，不能走同步批量返回路径。
         m_inner.m_result = std::unexpected(
             galay::kernel::IOError(galay::kernel::kTimeout, 0));
     }

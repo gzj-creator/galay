@@ -126,8 +126,8 @@ class ConsistentHash {
     public:
         SnapshotGuard(const std::atomic<const RingSnapshot*>& m_state,
                       std::atomic<uint32_t>& pin_count) noexcept {
-            pin_count.fetch_add(1, std::memory_order_acq_rel);
-            m_snap = m_state.load(std::memory_order_acquire);
+            pin_count.fetch_add(1, std::memory_order_seq_cst);
+            m_snap = m_state.load(std::memory_order_seq_cst);
             if (m_snap != nullptr) {
                 m_snap->refs.fetch_add(1, std::memory_order_relaxed);
             }
@@ -443,8 +443,8 @@ private:
     }
 
     void publish_and_retire(RingSnapshot* next) noexcept {
-        const RingSnapshot* old = m_state.exchange(next, std::memory_order_acq_rel);
-        while (m_pin_count.fetch_add(0, std::memory_order_acq_rel) != 0) {
+        const RingSnapshot* old = m_state.exchange(next, std::memory_order_seq_cst);
+        while (m_pin_count.load(std::memory_order_seq_cst) != 0) {
             std::this_thread::yield();
         }
         if (old != nullptr &&

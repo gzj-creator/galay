@@ -284,7 +284,7 @@ std::expected<void, McpError> McpHttpServer::submit(Command command)
     return {};
 }
 
-std::expected<void, McpError> McpHttpServer::submit_registration(std::unique_ptr<Subscription> subscription)
+std::expected<void, McpError> McpHttpServer::submit_registration(std::shared_ptr<Subscription> subscription)
 {
     auto operation = Operation::acquire(m_admission);
     if (!operation) return std::unexpected(McpError::connection_closed("HTTP server is not accepting commands"));
@@ -308,6 +308,9 @@ bool McpHttpServer::process_commands()
         if (auto state = m_registrations.try_recv()) {
             ++processed;
             auto* subscription = state->get();
+            if (subscription->finished.load(std::memory_order_acquire)) {
+                continue;
+            }
             subscription->next = std::move(m_subscriptions);
             m_subscriptions = std::move(*state);
             if (!subscription->registered.notify(true)) {
@@ -705,6 +708,14 @@ void McpHttpServer::reap_subscriptions()
     }
 }
 
+McpHttpServer::SubscriptionGuard::~SubscriptionGuard() noexcept
+{
+    subscription.detach_socket_fd();
+    subscription.events.close();
+    subscription.finished.store(true, std::memory_order_release);
+    server.wake_owner();
+}
+
 void McpHttpServer::Subscription::attach_socket_fd(int fd) noexcept
 {
     while (socket_lock.test_and_set(std::memory_order_acquire)) {
@@ -805,9 +816,9 @@ galay::kernel::Task<void> McpHttpServer::listen(
             "send_response");
         co_return;
     }
-    auto state = std::unique_ptr<Subscription>(new (std::nothrow) Subscription{
+    auto subscription = std::shared_ptr<Subscription>(new (std::nothrow) Subscription{
         request.request.id, accepted_filter(requested.value())});
-    if (!state) {
+    if (!subscription) {
         detail::log_task_status(
             co_await send_response(
                 conn,
@@ -819,9 +830,7 @@ galay::kernel::Task<void> McpHttpServer::listen(
             "send_response");
         co_return;
     }
-    state->attach_socket_fd(conn.get_socket().handle().fd);
-    auto* subscription = state.get();
-    auto submitted = submit_registration(std::move(state));
+    auto submitted = submit_registration(subscription);
     if (!submitted) {
         detail::log_task_status(
             co_await send_response(
@@ -832,11 +841,11 @@ galay::kernel::Task<void> McpHttpServer::listen(
             "send_response");
         co_return;
     }
+    SubscriptionGuard cleanup{*this, *subscription};
+    subscription->attach_socket_fd(conn.get_socket().handle().fd);
     const auto registered = co_await subscription->registered.wait();
     if (!registered || !*registered) {
         subscription->detach_socket_fd();
-        subscription->finished.store(true, std::memory_order_release);
-        wake_owner();
         detail::log_task_status(
             co_await send_response(
                 conn,
@@ -912,8 +921,6 @@ galay::kernel::Task<void> McpHttpServer::listen(
         MCP_LOG_DEBUG("[v2_http_server]", "SSE connection close failed error={}",
                       closeResult.error().message());
     }
-    subscription->finished.store(true, std::memory_order_release);
-    wake_owner();
 }
 
 galay::kernel::Task<void> McpHttpServer::send_response(

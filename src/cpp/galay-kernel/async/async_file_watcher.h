@@ -16,6 +16,7 @@
 #ifndef GALAY_KERNEL_ASYNC_FILE_WATCHER_H
 #define GALAY_KERNEL_ASYNC_FILE_WATCHER_H
 
+#include "../common/kernel_config.h"
 
 // AsyncFileWatcher 支持:
 // - Linux: inotify (io_uring/epoll)

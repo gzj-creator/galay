@@ -1,6 +1,8 @@
 #include <galay/cpp/galay-rpc/discovery/etcd_service_registry.h>
 
+#include <atomic>
 #include <cstdlib>
+#include <unistd.h>
 #include <iostream>
 #include <vector>
 
@@ -98,12 +100,44 @@ int main()
     }
 
 #ifdef GALAY_RPC_HAS_ETCD
+    const std::string prefix = "/galay/rpc/test-" + std::to_string(::getpid());
+    std::atomic<unsigned> first_events{0};
+    std::atomic<unsigned> second_events{0};
     EtcdServiceRegistry registry(RpcEtcdRegistryConfig{.endpoint = endpoint_env,
-                                                       .prefix = "/galay/rpc/test"});
+                                                       .prefix = prefix, .lease_ttl_seconds = 90,
+                                                       .watch_poll_interval = std::chrono::minutes(1)});
     auto real_result = registry.integration_available();
     if (auto rc = expect(real_result.has_value(), "real etcd adapter reported unavailable")) {
         return rc;
     }
+    auto first = endpoint();
+    if (!registry.register_endpoint(first)) return 1;
+    auto watch_a = registry.watch(first.service, [&](const RpcEndpointEvent&) { ++first_events; });
+    auto watch_b = registry.watch(first.service, [&](const RpcEndpointEvent&) { ++second_events; });
+    if (!watch_a || !watch_b) return 1;
+    const bool snapshots = first_events == 1 && second_events == 1;
+    registry.unwatch(first.service, *watch_a);
+    registry.unwatch(first.service, *watch_b);
+    auto etcd = galay::etcd::EtcdClientBuilder().endpoint(endpoint_env).build();
+    if (!etcd.connect()) return 1;
+    auto before = etcd.get(prefix + "/Echo/", true);
+    if (!before || before->size() != 1 || before->front().lease <= 0 ||
+        !etcd.revoke_lease(before->front().lease)) return 1;
+    // The final unwatch must have discarded the polling snapshot. A new
+    // subscriber must see the empty registry immediately after revocation.
+    std::atomic<unsigned> after_unwatch{0};
+    auto watch_c = registry.watch(first.service, [&](const RpcEndpointEvent&) { ++after_unwatch; });
+    if (!watch_c || after_unwatch != 0) return 1;
+    registry.unwatch(first.service, *watch_c);
+    auto second = first;
+    second.instance_id = "fake-2";
+    if (!registry.register_endpoint(second)) return 1;
+    auto after = etcd.get(prefix + "/Echo/", true);
+    const bool restored = after && after->size() == 2 && after->front().lease > 0 &&
+        after->front().lease == after->back().lease && after->front().lease != before->front().lease;
+    if (!snapshots) std::cerr << "second watcher did not receive the full initial snapshot\n";
+    if (!restored) std::cerr << "replacement lease did not restore both registered endpoints\n";
+    if (!snapshots || !restored || first_events != 1 || second_events != 1) return 1;
 #else
     std::cout << "RPC etcd real integration SKIP: galay-rpc was built without galay-etcd\n";
 #endif

@@ -473,15 +473,19 @@ bool AsyncWaiterAwaitable<T>::await_suspend(std::coroutine_handle<Promise> handl
         return false;
     }
 
+    // arm() 成功即可并发恢复，必须在发布等待状态前记录析构责任。
+    m_registered = true;
     AsyncWaiterState expected = AsyncWaiterState::kRegistering;
     const bool published = waiter->m_core.m_state.compare_exchange_strong(
         expected,
         AsyncWaiterState::kWaiting,
         std::memory_order_acq_rel,
         std::memory_order_acquire);
-    const bool suspended = waiter->m_core.finish_wait_after_cas(published);
-    m_registered = suspended;
-    return suspended;
+    if (waiter->m_core.finish_wait_after_cas(published)) {
+        return true;
+    }
+    m_registered = false;
+    return false;
 }
 
 template <typename T>
@@ -563,15 +567,19 @@ inline bool AsyncWaiterAwaitable<void>::await_suspend(std::coroutine_handle<Prom
         return false;
     }
 
+    // arm() 成功即可并发恢复，必须在发布等待状态前记录析构责任。
+    m_registered = true;
     AsyncWaiterState expected = AsyncWaiterState::kRegistering;
     const bool published = waiter->m_core.m_state.compare_exchange_strong(
         expected,
         AsyncWaiterState::kWaiting,
         std::memory_order_acq_rel,
         std::memory_order_acquire);
-    const bool suspended = waiter->m_core.finish_wait_after_cas(published);
-    m_registered = suspended;
-    return suspended;
+    if (waiter->m_core.finish_wait_after_cas(published)) {
+        return true;
+    }
+    m_registered = false;
+    return false;
 }
 
 inline void AsyncWaiterAwaitable<void>::mark_timeout() noexcept

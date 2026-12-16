@@ -800,8 +800,7 @@ Linux 的进程亲和性接口操作传入 pid/tid 对应线程，默认使用�
 
 - TOML 使用 [serde](../serde/00-快速开始.md) 的 `toml::deserialize<T>(text)`。仅使用上述三种解析器时，`galay::utils` 可独立构建。
 - 文档中不再使用“API 索引”旧名；本页 canonical 标题为“API参考”
-- benchmark target 通过 `BUILD_BENCHMARKS=ON` 显式构建，默认不进入普通构建或 CTest
-- GCC 14 / libstdc++ 的 `import galay.utils;` 消费端仍存在仓库原有的 named-module 与标准头重复声明问题（如 `__cxa_init_primary_exception`、`std::nothrow`）；`galay_utils.cppm` 接口单元可独立编译。本轮系统接口验证不将该消费端问题当作接口错误。
+- `mcpp build --profile benchmark --features benchmarks` 构建压测。验证 `import galay.utils;` 可运行 `mcpp run --release test_utils_import`。
 
 ## 9. 返回、线程与使用语义
 

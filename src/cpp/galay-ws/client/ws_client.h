@@ -26,7 +26,6 @@
 #include "../kernel/ws_ring_buffer.h"
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/task.h"
-#include <arpa/inet.h>
 #include <array>
 #include <cerrno>
 #include <expected>
@@ -818,21 +817,9 @@ public:
             }
         }
 
-        std::string sni_host = m_url.host;
-        if (sni_host.size() >= 2 && sni_host.front() == '[' && sni_host.back() == ']') {
-            sni_host = sni_host.substr(1, sni_host.size() - 2);
-        }
-        in_addr ipv4_tmp{};
-        in6_addr ipv6_tmp{};
-        const bool is_ip_literal =
-            ::inet_pton(AF_INET, sni_host.c_str(), &ipv4_tmp) == 1 ||
-            ::inet_pton(AF_INET6, sni_host.c_str(), &ipv6_tmp) == 1;
-        if (!sni_host.empty() && !is_ip_literal) {
-            auto sni_result = m_socket->set_hostname(sni_host);
-            if (!sni_result) {
-                m_socket.reset();
-                co_return std::unexpected(IOError(kParamInvalid, 0));
-            }
+        if (auto identity = m_socket->set_hostname(m_url.host); !identity) {
+            m_socket.reset();
+            co_return std::unexpected(IOError(kParamInvalid, 0));
         }
 
         auto connect_result = co_await m_socket->connect(*resolved);

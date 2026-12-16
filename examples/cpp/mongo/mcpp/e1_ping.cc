@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "common/config.h"
+#include "../common/config.h"
 
 import galay.mongo;
 

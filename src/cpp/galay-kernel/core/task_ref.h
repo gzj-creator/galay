@@ -290,7 +290,7 @@ bool wait_task_completion(const TaskRef& task);
  */
 void store_task_error(const TaskRef& task, TaskResultError error) noexcept;
 /**
- * @brief 销毁仍处于初始挂起态的 frame，已完成 frame 不重复销毁
+ * @brief 销毁已挂起的 frame。已绑定调度器时仅限 owner 线程调用，完成后不重复销毁
  * @param state 状态对象
  * @return 操作成功时返回 true，否则返回 false
  */

@@ -1387,6 +1387,25 @@ void test_session_upgrade_teardown_and_writer_slot_lifecycle()
 
 int main()
 {
+#ifdef GALAY_SSL_FEATURE_ENABLED
+    {
+        galay::ssl::SslSocket socket(nullptr);
+        auto url = WsUrl::parse("wss://localhost/ws");
+        check(url.has_value(), "invalid WSS test URL");
+        WssSession session(socket, *url, WsWriterSetting::by_client(), 256);
+        auto upgrader = session.upgrade();
+        galay::websocket::detail::WsSessionSslUpgradeState<
+            galay::ssl::SslSocket, galay::utils::RingBufferBackendStrategy::Vector> state(&upgrader);
+        char* window = nullptr;
+        size_t capacity = 0;
+        check(state.prepare_recv_window(window, capacity) && capacity > 16, "initial TLS window");
+        std::memcpy(window, "HTTP/1.1 101 ", 13);
+        state.on_bytes_received(13);
+        size_t remaining = 0;
+        check(state.prepare_recv_window(window, remaining) && remaining == capacity - 13,
+              "a second TLS read must fit the writable part of the ring");
+    }
+#endif
     test_frame_length_encoding_boundaries();
     test_close_frame_validation();
     test_fragmented_text_validates_whole_utf8();

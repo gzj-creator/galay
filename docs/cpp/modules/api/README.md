@@ -24,12 +24,10 @@
 或特定工作目录，不使用 CDN。显式 `docs(config, directory)` 仍可使用完整外置
 资源，缺项失败，不回退。
 
-`GALAY_BUILD_DOC` 默认 `OFF`，启用时要求 HTTP 和 serde。类型化应用包含
-`galay-doc/api_router.h` 及所选原生 server 头，链接 `galay::doc`；使用 HTTP/2
-时另链接 `galay::http2`。普通 HTTP 只需 `galay::http`，不链接 `galay::doc`，也不引入 serde。
+mcpp 的 `doc` feature 自动启用 `http` 和 `serde`。类型化应用包含 `galay-doc/api_router.h` 及所选原生 server 头，使用 HTTP/2 时再启用 `http2`。普通 HTTP 只需 `http`。
 当前 API 模板使用 C++23 头文件接口，原生 HTTP/HTTP2 模块 facade 仍可消费。
 
-- [快速开始](00-快速开始.md)：构建、运行、四种传输及安装消费。
+- [快速开始](00-快速开始.md)：构建、运行、四种传输及外部消费。
 - [API 参考](02-API参考.md)：注册、错误、冻结和生命周期。
 - [使用指南](03-使用指南.md)：绑定、文档资源和生成注册函数。
 - [示例代码](04-示例代码.md)：用户 API 和离线导出。

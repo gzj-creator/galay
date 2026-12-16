@@ -749,7 +749,7 @@ inline TimeoutTimer::ptr TimeoutTimer::create(std::chrono::milliseconds duration
 }
 
 /**
- * @brief 单线程 owner IOScheduler 专用的协程帧内联超时定时器（零堆分配、零 shared_ptr、零原子竞争）。
+ * @brief 单线程 owner IOScheduler 专用的协程帧内联超时定时器（零堆分配，持有任务引用直至摘链）。
  * @details 仅当挂起、时间轮 tick、reactor 完成取消与 await_resume 均在同一所属 IO 线程串行执行时启用。
  */
 class InlineIoTimeoutTimer final : public Timer
@@ -775,15 +775,15 @@ public:
 
     ~InlineIoTimeoutTimer() override
     {
-        if (is_linked_in_wheel_owner()) {
-            unlink_from_wheel_if_owner();
-        }
+        unlink_from_wheel_if_owner();
     }
 
     void arm_on_owner(std::chrono::milliseconds duration, TaskState* waiter_state) noexcept
     {
         reset_inline_owner(detail::clamp_timer_delay_ns(duration));
-        m_waiter_state = waiter_state;
+        // Keep the containing frame alive even if the last external handle
+        // disappears on another thread. The wheel releases this pin on stop.
+        m_waiter = TaskRef(waiter_state, true);
         m_timed_out = false;
         m_operation_won = false;
         m_arming = true;
@@ -800,7 +800,13 @@ public:
             m_operation_won = true;
         }
         cancel_on_owner_thread();
-        m_waiter_state = nullptr;
+        on_wheel_clear();
+    }
+
+    void on_wheel_clear() noexcept override
+    {
+        // Releasing the last reference can destroy this timer along with its frame.
+        TaskRef detached = std::move(m_waiter);
     }
 
     bool timed_out() const noexcept
@@ -814,16 +820,16 @@ public:
             return;
         }
         m_timed_out = true;
-        TaskState* waiter = std::exchange(m_waiter_state, nullptr);
+        TaskRef waiter = std::move(m_waiter);
         const int prev = m_flag.load(std::memory_order_relaxed);
         m_flag.store(prev | static_cast<int>(TimerFlag::kDone), std::memory_order_relaxed);
-        if (!m_arming && waiter != nullptr) {
-            (void)detail::request_task_resume_state(waiter);
+        if (!m_arming && waiter.is_valid() && !detail::request_task_resume(waiter)) {
+            // Already queued or stopped. The owner has detached the timer.
         }
     }
 
 private:
-    TaskState* m_waiter_state = nullptr;
+    TaskRef m_waiter;
     bool m_timed_out = false;
     bool m_operation_won = false;
     bool m_arming = false;
@@ -982,7 +988,13 @@ struct WithTimeout {
         if constexpr (requires {
             requires Awaitable::kSupportsPostSuspendTimeoutBind;
         }) {
-            return suspend_post_bind(handle);
+            auto* waiter_state = handle.promise().task_ref_view().state();
+            auto* scheduler = waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
+            if (scheduler != nullptr && scheduler->type() == kIOScheduler &&
+                detail::current_scheduler() == scheduler) {
+                return suspend_post_bind(handle, scheduler, waiter_state);
+            }
+            // 跨线程完成可能早于 await_suspend 返回，必须先绑定共享定时器。
         }
 
         ensure_timer();
@@ -1120,59 +1132,29 @@ private:
     }
 
     template <typename Promise>
-    bool suspend_post_bind(std::coroutine_handle<Promise> handle)
+    bool suspend_post_bind(std::coroutine_handle<Promise> handle,
+                           Scheduler* scheduler, TaskState* waiter_state)
     {
-        auto* waiter_state = handle.promise().task_ref_view().state();
-        Scheduler* scheduler = waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
         m_scheduler = scheduler;
-        if (scheduler == nullptr) {
+        if (!m_inner.await_suspend(handle)) {
+            return false;
+        }
+        m_inline_timer.arm_on_owner(m_duration, waiter_state);
+        m_inner.bind_inline_timeout_timer(&m_inline_timer);
+        const bool added = scheduler->add_raw_timer(&m_inline_timer);
+        m_inline_timer.finish_arming();
+        if (!added || m_inline_timer.timed_out()) [[unlikely]] {
+            m_inner.cancel_bound_timeout_timer();
+            m_inline_timer.cancel_on_owner();
+            if (!check_owns_io_registration()) {
+                return true;
+            }
+            remove_timed_out_registration(scheduler);
             inject_timeout_result();
             return false;
         }
-        const bool suspended = m_inner.await_suspend(handle);
-        if (!suspended) {
-            return false;
-        }
-
-        // Owner IO 调度器本地快速路径：零堆分配、零 shared_ptr、零原子竞争的帧内联定时器。
-        if (scheduler->type() == kIOScheduler && detail::current_scheduler() == scheduler) {
-            m_inline_timer.arm_on_owner(m_duration, waiter_state);
-            m_inner.bind_inline_timeout_timer(&m_inline_timer);
-            const bool added = scheduler->add_raw_timer(&m_inline_timer);
-            m_inline_timer.finish_arming();
-            if (!added || m_inline_timer.timed_out()) [[unlikely]] {
-                m_inner.cancel_bound_timeout_timer();
-                m_inline_timer.cancel_on_owner();
-                if (!check_owns_io_registration()) {
-                    return true;
-                }
-                remove_timed_out_registration(scheduler);
-                inject_timeout_result();
-                return false;
-            }
-            m_using_inline_timer = true;
-            return true;
-        }
-
-        // 跨线程或测试手动调度器回退路径。
-        ensure_timer();
-        auto timer = m_timer;
-        raw_bind_fallback(timer.get(), handle);
-        const bool timer_added = scheduler->add_timer(timer);
-        if (!timer_added) {
-            timer->timeout_now();
-        }
-        if (!timer->arm_waker()) {
-            return false;
-        }
+        m_using_inline_timer = true;
         return true;
-    }
-
-    template <typename Promise>
-    void raw_bind_fallback(TimeoutTimer* raw_timer, std::coroutine_handle<Promise> handle)
-    {
-        raw_timer->set_waker(Waker(handle));
-        m_inner.bind_timeout_timer(raw_timer);
     }
 
     void inject_timeout_result()

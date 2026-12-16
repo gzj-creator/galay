@@ -141,7 +141,7 @@ int main(int argc, char* argv[]) {
     std::cout << "IO Threads: " << io_threads << "\n";
     std::cout << "Configured Compute Threads: 0\n";
     std::cout << "Debug Log: " << (debug_log > 0 ? "ON" : "OFF") << "\n";
-    std::cout << "Test command: ./build/benchmark/b4_h2c localhost " << port << " <connections> <requests>\n";
+    std::cout << "Test command: mcpp run --profile benchmark --features benchmarks,http2 benchmark_http2_h2c_client_throughput -- localhost " << port << " <connections> <requests>\n";
     std::cout << "Press Ctrl+C to stop\n";
     std::cout << "========================================\n\n";
 

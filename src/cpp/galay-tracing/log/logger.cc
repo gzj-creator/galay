@@ -176,8 +176,8 @@ Logger::~Logger() {
 }
 
 void Logger::replace_sink_snapshot(const SinkSnapshot* next) noexcept {
-    const SinkSnapshot* old = m_sink_snapshot.exchange(next, std::memory_order_acq_rel);
-    while (m_snapshot_pin_count.fetch_add(0, std::memory_order_acq_rel) != 0) {
+    const SinkSnapshot* old = m_sink_snapshot.exchange(next, std::memory_order_seq_cst);
+    while (m_snapshot_pin_count.load(std::memory_order_seq_cst) != 0) {
         std::this_thread::yield();
     }
     if (old != nullptr &&
@@ -225,8 +225,8 @@ void Logger::write(StructuredLogRecord record) {
 }
 
 void Logger::publish(LogRecord record) {
-    m_snapshot_pin_count.fetch_add(1, std::memory_order_acq_rel);
-    const SinkSnapshot* snapshot = m_sink_snapshot.load(std::memory_order_acquire);
+    m_snapshot_pin_count.fetch_add(1, std::memory_order_seq_cst);
+    const SinkSnapshot* snapshot = m_sink_snapshot.load(std::memory_order_seq_cst);
     if (snapshot != nullptr) {
         snapshot->refs.fetch_add(1, std::memory_order_relaxed);
     }

@@ -6,7 +6,7 @@
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
 #include <galay/cpp/galay-dpdk/tcp/async_stream.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>
-#include "ring_fixture.h"
+#include "examples/cpp/dpdk/ring_fixture.h"
 
 #include <algorithm>
 #include <atomic>

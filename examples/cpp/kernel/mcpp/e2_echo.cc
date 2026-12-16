@@ -5,8 +5,6 @@
  * 通过条件：完成至少一轮成功回显并返回 0。
  */
 
-import galay.kernel;
-
 #include <coroutine>
 #include <atomic>
 #include <chrono>
@@ -15,6 +13,8 @@ import galay.kernel;
 #include <string>
 #include <string_view>
 #include <thread>
+
+import galay.kernel;
 
 using namespace galay::async;
 using namespace galay::kernel;

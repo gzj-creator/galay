@@ -24,6 +24,7 @@
 #include "../../galay-kernel/core/awaitable.h"
 #include "../../galay-kernel/core/io_handlers.hpp"
 #include "../../galay-utils/encoding/base64.hpp"
+#include <algorithm>
 #include <concepts>
 #include <coroutine>
 #include <memory>
@@ -620,7 +621,7 @@ struct WsSessionSslUpgradeState : WsSessionUpgradeFlowBase {
             return false;
         }
         buffer = m_recv_buffer.data();
-        length = m_recv_buffer.size();
+        length = std::min(m_recv_buffer.size(), m_session->m_ring_buffer.writable());
         return length > 0;
     }
 

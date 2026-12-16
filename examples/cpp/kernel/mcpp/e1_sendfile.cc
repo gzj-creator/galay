@@ -5,8 +5,6 @@
  * 通过条件：文件传输完整跑通，接收结果达预期并返回 0。
  */
 
-import galay.kernel;
-
 #include <coroutine>
 #include <algorithm>
 #include <atomic>
@@ -19,6 +17,8 @@ import galay.kernel;
 #include <thread>
 #include <unistd.h>
 #include <sys/stat.h>
+
+import galay.kernel;
 
 using namespace galay::kernel;
 using namespace galay::async;

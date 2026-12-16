@@ -32,23 +32,23 @@ def main() -> int:
     matrix = load_module()
 
     check(
-        matrix.classify_result("benchmark/cpp/utils/benchmark_utils_consistent_hash_lookup", 0, False, "")
+        matrix.classify_result("benchmark_utils_consistent_hash_lookup", 0, False, "")
         == "PASS",
         "rc=0 should be PASS",
     )
     check(
-        matrix.classify_result("benchmark/cpp/ssl/benchmark_ssl_tls_steady_state", 0, False, "[SKIP] certs")
+        matrix.classify_result("benchmark_ssl_tls_steady_state", 0, False, "[SKIP] certs")
         == "SKIP",
         "explicit skip output should beat rc=0",
     )
     check(
-        matrix.classify_result("benchmark/cpp/rpc/benchmark_rpc_etcd_managed_client_pressure", 125, False, "[SKIP]")
+        matrix.classify_result("benchmark_rpc_etcd_managed_client_pressure", 125, False, "[SKIP]")
         == "SKIP",
         "rc=125 should be SKIP",
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/http/benchmark_http_echo_server_throughput",
+            "benchmark_http_echo_server_throughput",
             124,
             True,
             "server listening",
@@ -58,7 +58,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/http/benchmark_http_echo_server_throughput",
+            "benchmark_http_echo_server_throughput",
             1,
             False,
             "bind failed",
@@ -68,7 +68,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/mysql/benchmark_mysql_sync_query_pressure",
+            "benchmark_mysql_sync_query_pressure",
             1,
             False,
             "connect failed: connection refused",
@@ -78,7 +78,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "examples/cpp/etcd/example_etcd_include_async_basic",
+            "example_etcd_include_async_basic",
             -11,
             False,
             "connect failed: connection refused",
@@ -88,7 +88,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/ssl/benchmark_ssl_tls_client_throughput",
+            "benchmark_ssl_tls_client_throughput",
             10,
             False,
             "[EXTERNAL_DEP] TLS echo server is required",
@@ -98,7 +98,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/ssl/benchmark_ssl_tls_client_throughput",
+            "benchmark_ssl_tls_client_throughput",
             10,
             False,
             "tls_client_throughput errors=32",
@@ -108,7 +108,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/ssl/benchmark_ssl_tls_server_throughput",
+            "benchmark_ssl_tls_server_throughput",
             124,
             True,
             "LONG_RUNNING: stop with SIGINT",
@@ -118,7 +118,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/ssl/benchmark_ssl_tls_server_throughput",
+            "benchmark_ssl_tls_server_throughput",
             1,
             False,
             "LONG_RUNNING: stop with SIGINT",
@@ -127,13 +127,13 @@ def main() -> int:
         "LONG_RUNNING usage text must not hide immediate non-timeout failure",
     )
     check(
-        matrix.classify_result("benchmark/cpp/utils/benchmark_utils_unknown", 1, False, "unexpected")
+        matrix.classify_result("benchmark_utils_unknown", 1, False, "unexpected")
         == "FAIL",
         "unknown non-zero status should be FAIL",
     )
     check(
         matrix.classify_result(
-            "examples/cpp/kernel/example_kernel_include_udp_echo",
+            "example_kernel_include_udp_echo",
             13,
             False,
             "udp echo unsupported: operation unsupported",
@@ -143,7 +143,7 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "examples/cpp/http/example_http_manual_t10_chunk",
+            "example_http_manual_t10_chunk",
             1,
             False,
             "manual scenario requires paired setup",
@@ -153,12 +153,12 @@ def main() -> int:
     )
 
     pair = matrix.build_pair_plan(
-        "benchmark/cpp/ssl/benchmark_ssl_tls_client_throughput",
-        ROOT / "build-local-full",
+        "benchmark_ssl_tls_client_throughput",
+        ROOT / "target",
     )
     check(pair is not None, "known TLS throughput client should have a pair plan")
     check(
-        pair.server_rel == "benchmark/cpp/ssl/benchmark_ssl_tls_server_throughput",
+        pair.server_rel == "benchmark_ssl_tls_server_throughput",
         "TLS throughput pair should launch the matching server",
     )
     check(
@@ -167,14 +167,14 @@ def main() -> int:
     )
     check(
         matrix.classify_result(
-            "benchmark/cpp/kernel/benchmark_kernel_mpsc_unbounded_prefetch",
+            "benchmark_kernel_mpsc_unbounded_prefetch",
             124,
             True,
             "",
         ) == "LONG_RUNNING",
         "MPSC prefetch stress benchmark timeout should be LONG_RUNNING",
     )
-    rel = "benchmark/cpp/rpc/benchmark_rpc_service_discovery_latency"
+    rel = "benchmark_rpc_service_discovery_latency"
     check(not matrix.is_external_dep(rel), f"{rel} should not require an external service")
     check(not matrix.is_long_running(rel), f"{rel} should receive the normal finite benchmark timeout")
     check(
@@ -182,12 +182,12 @@ def main() -> int:
         f"{rel} should receive the default timeout",
     )
     ssl_pair = matrix.build_pair_plan(
-        "examples/cpp/ssl/example_ssl_include_echo_client",
-        ROOT / "build-local-full",
+        "example_ssl_include_echo_client",
+        ROOT / "target",
     )
     check(ssl_pair is not None, "known SSL echo client should have a pair plan")
     check(
-        ssl_pair.server_rel == "examples/cpp/ssl/example_ssl_include_echo_server",
+        ssl_pair.server_rel == "example_ssl_include_echo_server",
         "SSL echo pair should launch the matching server before the client",
     )
     original_killpg = matrix.os.killpg

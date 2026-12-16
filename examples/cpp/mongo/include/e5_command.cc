@@ -6,8 +6,8 @@
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
-#include "common/async_result.h"
-#include "common/config.h"
+#include "../common/async_result.h"
+#include "../common/config.h"
 #include <galay/cpp/galay-mongo/async/client.h>
 
 using namespace galay::kernel;

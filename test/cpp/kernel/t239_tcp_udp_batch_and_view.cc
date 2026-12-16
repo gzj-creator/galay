@@ -258,10 +258,20 @@ bool test_udp_view_and_batch(Runtime& runtime) {
             std::cerr << "[t239] idle recv_batch should time out\n";
             co_return false;
         }
+        if (server.controller()->m_awaitable[IOController::READ] != nullptr ||
+            (server.controller()->m_type & RECVFROM) != 0) {
+            std::cerr << "[t239] timed-out recv_batch still owns the read slot\n";
+            co_return false;
+        }
 
-        (void)co_await client.close();
-        (void)co_await server.close();
-        co_return true;
+        auto sent_after_timeout = co_await client.sendto("next", server_host);
+        auto next = co_await server.recv_batch(recv_pkts).timeout(500ms);
+        auto client_closed = co_await client.close();
+        auto server_closed = co_await server.close();
+        co_return sent_after_timeout && *sent_after_timeout == 4 &&
+                  next && *next == 1 && recv_pkts[0].from.port() == client_port &&
+                  std::string_view(recv_pkts[0].buffer.data(), recv_pkts[0].bytes) == "next" &&
+                  client_closed && server_closed;
     }());
 
     return res.has_value() && *res;

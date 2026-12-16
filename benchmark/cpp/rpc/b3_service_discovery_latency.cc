@@ -49,24 +49,25 @@ Task<void> bench_worker(size_t worker_id) {
 
     while (g_running.load(std::memory_order_relaxed)) {
         // 注册服务
-        co_await registry.register_service_async(endpoint);
-        if (!registry.last_error().is_ok()) {
+        const auto registered = co_await registry.register_service_async(endpoint);
+        if (!registered || !*registered) {
             g_errors.fetch_add(1, std::memory_order_relaxed);
             continue;
         }
         g_register_ops.fetch_add(1, std::memory_order_relaxed);
 
         // 发现服务
-        co_await registry.discover_service_async(endpoint.service_name);
-        if (!registry.last_error().is_ok()) {
+        const auto discovered = co_await registry.discover_service_async(endpoint.service_name);
+        if (!discovered || !*discovered || (*discovered)->size() != 1 ||
+            (*discovered)->front().instance_id != endpoint.instance_id) {
             g_errors.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_discover_ops.fetch_add(1, std::memory_order_relaxed);
         }
 
         // 注销服务
-        co_await registry.deregister_service_async(endpoint);
-        if (!registry.last_error().is_ok()) {
+        const auto deregistered = co_await registry.deregister_service_async(endpoint);
+        if (!deregistered || !*deregistered) {
             g_errors.fetch_add(1, std::memory_order_relaxed);
         } else {
             g_deregister_ops.fetch_add(1, std::memory_order_relaxed);
@@ -117,7 +118,10 @@ int main(int argc, char* argv[]) {
               << "\n\n";
 
     Runtime runtime = RuntimeBuilder().io_scheduler_count(resolved_io_schedulers).parallel_scheduler_count(1).build();
-    runtime.start();
+    if (auto started = runtime.start(); !started) {
+        std::cerr << "Runtime start failed: " << started.error().message() << "\n";
+        return 1;
+    }
 
     std::cout << "Starting " << num_workers << " workers...\n";
     bool schedule_failed = false;
@@ -194,5 +198,5 @@ int main(int argc, char* argv[]) {
     std::cout << "Error Rate: " << std::fixed << std::setprecision(2)
               << (total_ops > 0 ? (100.0 * total_errors / (total_ops + total_errors)) : 0) << "%\n";
 
-    return 0;
+    return total_errors == 0 && total_ops > 0 ? 0 : 1;
 }

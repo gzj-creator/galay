@@ -1,4 +1,22 @@
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <sys/prctl.h>
+
+extern "C" int test_mlockall(int flags);
+extern "C" int test_munlockall();
+extern "C" int test_prctl(int option, ...);
+#define mlockall test_mlockall
+#define munlockall test_munlockall
+#define prctl test_prctl
+#endif
+
 #include <galay/cpp/galay-utils/system/memory.hpp>
+
+#if defined(__linux__)
+#undef mlockall
+#undef munlockall
+#undef prctl
+#endif
 
 #include <cstdarg>
 #include <iostream>
@@ -17,7 +35,7 @@ int thp_disabled_state = 0;
 int prctl_error = 0;
 } // namespace
 
-extern "C" int __wrap_mlockall(int flags)
+extern "C" int test_mlockall(int flags)
 {
     ++mlockall_calls;
     if (mlockall_error != 0) {
@@ -28,7 +46,7 @@ extern "C" int __wrap_mlockall(int flags)
     return 0;
 }
 
-extern "C" int __wrap_munlockall()
+extern "C" int test_munlockall()
 {
     ++munlockall_calls;
     if (munlockall_error != 0) {
@@ -39,7 +57,7 @@ extern "C" int __wrap_munlockall()
     return 0;
 }
 
-extern "C" int __wrap_prctl(int option, ...)
+extern "C" int test_prctl(int option, ...)
 {
     va_list args;
     va_start(args, option);

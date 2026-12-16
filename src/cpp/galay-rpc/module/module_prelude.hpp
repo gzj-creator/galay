@@ -12,29 +12,22 @@
 
 #pragma once
 
-// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
-// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
-#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
-#undef _FORTIFY_SOURCE
-#define _FORTIFY_SOURCE 0
-#endif
-
-#if __has_include("../../galay-etcd/base/etcd_config.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/base/etcd_config.h")
 #include "../../galay-etcd/base/etcd_config.h"
 #endif
-#if __has_include("../../galay-etcd/base/etcd_error.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/base/etcd_error.h")
 #include "../../galay-etcd/base/etcd_error.h"
 #endif
-#if __has_include("../../galay-etcd/base/etcd_types.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/base/etcd_types.h")
 #include "../../galay-etcd/base/etcd_types.h"
 #endif
-#if __has_include("../../galay-etcd/base/etcd_value.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/base/etcd_value.h")
 #include "../../galay-etcd/base/etcd_value.h"
 #endif
-#if __has_include("../../galay-etcd/base/network_cfg.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/base/network_cfg.h")
 #include "../../galay-etcd/base/network_cfg.h"
 #endif
-#if __has_include("../../galay-etcd/sync/etcd_client.h")
+#if defined(GALAY_RPC_HAS_ETCD) && __has_include("../../galay-etcd/sync/etcd_client.h")
 #include "../../galay-etcd/sync/etcd_client.h"
 #endif
 #if __has_include("../../galay-kernel/async/async_byte_stream.h")
@@ -217,25 +210,25 @@
 #if __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
 #include "../../galay-kernel/parallel/parallel_scheduler.h"
 #endif
-#if __has_include("../../galay-ssl/async/awaitable.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/async/awaitable.h")
 #include "../../galay-ssl/async/awaitable.h"
 #endif
-#if __has_include("../../galay-ssl/async/ssl_await.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/async/ssl_await.h")
 #include "../../galay-ssl/async/ssl_await.h"
 #endif
-#if __has_include("../../galay-ssl/async/ssl_socket.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/async/ssl_socket.h")
 #include "../../galay-ssl/async/ssl_socket.h"
 #endif
-#if __has_include("../../galay-ssl/common/defn.hpp")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/common/defn.hpp")
 #include "../../galay-ssl/common/defn.hpp"
 #endif
-#if __has_include("../../galay-ssl/common/error.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/common/error.h")
 #include "../../galay-ssl/common/error.h"
 #endif
-#if __has_include("../../galay-ssl/ssl/ssl_context.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/ssl/ssl_context.h")
 #include "../../galay-ssl/ssl/ssl_context.h"
 #endif
-#if __has_include("../../galay-ssl/ssl/ssl_engine.h")
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include("../../galay-ssl/ssl/ssl_engine.h")
 #include "../../galay-ssl/ssl/ssl_engine.h"
 #endif
 #if __has_include("../../galay-utils/buffer/ring_buffer.hpp")
@@ -379,13 +372,13 @@
 #if __has_include(<new>)
 #include <new>
 #endif
-#if __has_include(<openssl/err.h>)
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include(<openssl/err.h>)
 #include <openssl/err.h>
 #endif
-#if __has_include(<openssl/ssl.h>)
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include(<openssl/ssl.h>)
 #include <openssl/ssl.h>
 #endif
-#if __has_include(<openssl/x509.h>)
+#if defined(GALAY_SSL_FEATURE_ENABLED) && __has_include(<openssl/x509.h>)
 #include <openssl/x509.h>
 #endif
 #if __has_include(<optional>)

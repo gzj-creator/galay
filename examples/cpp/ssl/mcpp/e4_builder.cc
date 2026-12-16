@@ -3,8 +3,11 @@
  * @brief 模块导入版本的 SSL Builder 协议流示例。
  */
 
+#include <string>
+#include <string_view>
+#include <expected>
+#include <coroutine>
 #include <galay/cpp/galay-utils/buffer/byte_queue_view.hpp>
-#include <galay/cpp/galay-kernel/core/task.h>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -13,18 +16,10 @@
 #include <iostream>
 #include <thread>
 
+import galay.kernel;
 import galay.ssl;
 
-#ifdef USE_KQUEUE
-#include <galay/cpp/galay-kernel/core/kqueue_scheduler.h>
-using ExampleScheduler = galay::kernel::KqueueScheduler;
-#elif defined(USE_EPOLL)
-#include <galay/cpp/galay-kernel/core/epoll_scheduler.h>
-using ExampleScheduler = galay::kernel::EpollScheduler;
-#elif defined(USE_IOURING)
-#include <galay/cpp/galay-kernel/core/uring_scheduler.h>
-using ExampleScheduler = galay::kernel::IOUringScheduler;
-#endif
+using ExampleScheduler = galay::kernel::IOScheduler;
 
 using namespace galay::ssl;
 using namespace galay::kernel;

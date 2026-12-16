@@ -63,6 +63,9 @@ inline char ascii_tolower(char ch) noexcept
 inline bool ascii_iequals_localhost(std::string_view sv) noexcept
 {
     constexpr std::string_view kLocalhost = "localhost";
+    if (sv.ends_with('.')) {
+        sv.remove_suffix(1);
+    }
     if (sv.size() != kLocalhost.size()) {
         return false;
     }

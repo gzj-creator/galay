@@ -5,13 +5,13 @@
  * 通过条件：累计耗时落在预期窗口内且示例返回 0。
  */
 
-import galay.kernel;
-
 #include <coroutine>
 #include <atomic>
 #include <chrono>
 #include <iostream>
 #include <thread>
+
+import galay.kernel;
 
 using namespace galay::kernel;
 using namespace std::chrono_literals;

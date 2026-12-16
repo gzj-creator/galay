@@ -11,9 +11,6 @@
 #include "awaitable.h"
 #include "../common/error.h"
 #include "io_scheduler.hpp"
-#ifdef USE_EPOLL
-#include "../async/async_aio.h"
-#endif
 #include <cerrno>
 
 namespace galay::kernel
@@ -119,6 +116,8 @@ void abort_leaf_awaitable(IOController* controller,
     target->m_result = std::unexpected(IOError(kClosed, 0));
     target->cancel_bound_timeout_timer();
     controller->remove_awaitable(event);
+    // 最后一个 socket 持有者可能在协程恢复前释放控制器。
+    target->m_controller = nullptr;
     wakers.push_back(std::move(target->m_waker));
 }
 
@@ -145,18 +144,6 @@ void fail_parked_controller_awaitables(IOController* controller,
         } else if ((type_bits & FILEWATCH) != 0) {
             abort_leaf_awaitable(controller, controller->get_awaitable<FileWatchAwaitable>(), FILEWATCH, wakers);
         }
-#ifdef USE_EPOLL
-        else if ((type_bits & AIO) != 0) {
-            auto* aio_batch =
-                static_cast<galay::async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
-            if (aio_batch != nullptr) {
-                aio_batch->m_registered = false;
-                aio_batch->m_result = std::unexpected(IOError(kClosed, 0));
-                controller->remove_awaitable(AIO);
-                wakers.push_back(std::move(aio_batch->m_waker));
-            }
-        }
-#endif
     }
 
     if (controller->m_awaitable[IOController::WRITE] != nullptr &&
@@ -529,7 +516,11 @@ bool RecvFromAwaitable::await_ready() {
 #ifdef USE_IOURING
     return m_controller->try_consume_ready_recv_from(m_buffer, m_length, m_from, m_result);
 #else
+    if (m_controller->m_inline_udp_receives >= IOController::kInlineUdpReceiveLimit) {
+        return false;
+    }
     if (handle_complete(m_controller->m_handle)) {
+        ++m_controller->m_inline_udp_receives;
         return true;
     }
     m_optimistic_tried = true;

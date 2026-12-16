@@ -234,12 +234,12 @@ std::vector<std::string> split_connection_tokens(const std::string& value) {
 
     auto flush_token = [&]() {
         size_t begin = 0;
-        while (begin < current.size() && std::isspace(static_cast<unsigned char>(current[begin]))) {
+        while (begin < current.size() && detail::is_ows(current[begin])) {
             ++begin;
         }
 
         size_t end = current.size();
-        while (end > begin && std::isspace(static_cast<unsigned char>(current[end - 1]))) {
+        while (end > begin && detail::is_ows(current[end - 1])) {
             --end;
         }
 
@@ -2759,25 +2759,17 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
     }
     auto response = responseBuilder.build_move();
 
-    // 计算总长度（包括所有边界和头部）
-    size_t totalLength = 0;
+    const auto boundary_line = "--" + boundary + "\r\n";
+    const auto content_type_line = "Content-Type: " + mimeType + "\r\n";
+    constexpr std::string_view range_prefix = "Content-Range: ";
+    auto closing_boundary = "--" + boundary + "--\r\n";
+    size_t totalLength = closing_boundary.size();
     for (const auto& range : rangeResult.ranges) {
-        // 边界行
-        totalLength += 2 + boundary.length() + 2;  // "--boundary\r\n"
-        // Content-Type 头
-        totalLength += 14 + mimeType.length() + 2;  // "Content-Type: \r\n"
-        // Content-Range 头
-        std::string contentRange = HttpRangeParser::make_content_range(range, fileSize);
-        totalLength += 16 + contentRange.length() + 2;  // "Content-Range: \r\n"
-        // 空行
-        totalLength += 2;  // "\r\n"
-        // 内容
-        totalLength += range.length;
-        // 换行
-        totalLength += 2;  // "\r\n"
+        const auto content_range = HttpRangeParser::make_content_range(range, fileSize);
+        // CRLF after Content-Range, the empty line and the part body.
+        totalLength += boundary_line.size() + content_type_line.size() +
+                       range_prefix.size() + content_range.size() + 6 + range.length;
     }
-    // 最后的边界
-    totalLength += 2 + boundary.length() + 4;  // "--boundary--\r\n"
 
     (void)response.header().header_pairs().set_header_pair("Content-Length", std::to_string(totalLength));
 
@@ -2799,8 +2791,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
     // 发送每个范围（响应头已发出，后续任何失败必须立即关闭连接，防止 Content-Length 帧长不匹配）
     for (const auto& range : rangeResult.ranges) {
         // 发送边界
-        std::string boundaryLine = "--" + boundary + "\r\n";
-        auto boundaryResult = co_await writer.send(std::move(boundaryLine));
+        auto boundaryResult = co_await writer.send(std::string(boundary_line));
         if (!boundaryResult) {
             HTTP_LOG_ERROR("[send] [boundary-fail]",
                            "error={}",
@@ -2810,8 +2801,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
         }
 
         // 发送 Content-Type 头
-        std::string contentTypeHeader = "Content-Type: " + mimeType + "\r\n";
-        auto ctResult = co_await writer.send(std::move(contentTypeHeader));
+        auto ctResult = co_await writer.send(std::string(content_type_line));
         if (!ctResult) {
             HTTP_LOG_ERROR("[send] [ctype-fail]",
                            "error={}",
@@ -2821,7 +2811,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
         }
 
         // 发送 Content-Range 头
-        std::string contentRangeHeader = "Content-Range: " +
+        std::string contentRangeHeader = std::string(range_prefix) +
             HttpRangeParser::make_content_range(range, fileSize) + "\r\n";
         auto crResult = co_await writer.send(std::move(contentRangeHeader));
         if (!crResult) {
@@ -2909,8 +2899,7 @@ Task<void> HttpRouter::send_multiple_ranges(HttpConn& conn,
     }
 
     // 发送最后的边界
-    std::string finalBoundary = "--" + boundary + "--\r\n";
-    auto finalResult = co_await writer.send(std::move(finalBoundary));
+    auto finalResult = co_await writer.send(std::move(closing_boundary));
     if (!finalResult) {
         HTTP_LOG_ERROR("[send] [final-boundary-fail]",
                        "error={}",

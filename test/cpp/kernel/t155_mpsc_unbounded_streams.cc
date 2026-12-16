@@ -7,6 +7,7 @@
 #include "result_writer.h"
 #include "test/cpp/common/mpsc_access.h"
 
+#include <galay/cpp/galay-kernel/concurrency/detail/channel_backoff.h>
 #include <galay/cpp/galay-kernel/concurrency/mpsc/unbounded_channel.h>
 
 #include <atomic>
@@ -343,8 +344,11 @@ bool test_inactive_to_active_handoff()
     std::atomic<bool> failed{false};
     std::thread producer([&]() {
         for (uint64_t sequence = 1; sequence <= kIterations; ++sequence) {
+            galay::kernel::detail::ChannelBackoff backoff;
             while (consumed.load(std::memory_order_acquire) != sequence - 1) {
-                std::this_thread::yield();
+                // A failed consumer will never acknowledge this sequence.
+                if (failed.load(std::memory_order_acquire)) return;
+                backoff.snooze();
             }
             uint64_t value = sequence;
             if (!channel.send(token, std::move(value))) {
@@ -354,17 +358,19 @@ bool test_inactive_to_active_handoff()
         }
     });
 
-    const auto deadline = std::chrono::steady_clock::now() + 15s;
     for (uint64_t expected = 1;
          expected <= kIterations && !failed.load(std::memory_order_acquire);
          ++expected) {
+        const auto deadline = std::chrono::steady_clock::now() + 15s;
+        galay::kernel::detail::ChannelBackoff backoff;
         std::optional<uint64_t> value;
         while (!(value = channel.try_recv()).has_value()) {
-            if (std::chrono::steady_clock::now() >= deadline) {
+            if (failed.load(std::memory_order_acquire) ||
+                std::chrono::steady_clock::now() >= deadline) {
                 failed.store(true, std::memory_order_release);
                 break;
             }
-            std::this_thread::yield();
+            backoff.snooze();
         }
         if (!value.has_value() || *value != expected) {
             failed.store(true, std::memory_order_release);

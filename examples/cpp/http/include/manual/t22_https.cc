@@ -167,7 +167,7 @@ int main() {
     std::cout << "HTTPS Client Test" << std::endl;
     std::cout << "========================================" << std::endl;
     std::cout << "SSL support is not enabled." << std::endl;
-    std::cout << "Rebuild with -DGALAY_BUILD_SSL=ON" << std::endl;
+    std::cout << "Add ssl to the mcpp feature list" << std::endl;
     return 0;
 }
 

@@ -32,7 +32,7 @@
 - `examples/`：真实示例源码与 target 定义
 - `test/`：真实测试入口
 - `benchmark/`：真实 benchmark 入口
-- `cmake/`：构建开关与安装导出配置
+- `mcpp.toml` 与 `build.mcpp` 管理组件、程序和系统依赖。
 
 ## 文档自检命令
 

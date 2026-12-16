@@ -57,6 +57,11 @@ int main()
         source_root / "galay-mongo" / "protoc" / "builder.cc",
     };
 
+    const auto operations = read_all(source_root / "galay-mongo" / "async" / "client.cc");
+    if (operations.contains("\n        co_await session->op_mutex.lock();")) {
+        std::cerr << "Mongo must check lock acquisition before constructing OpSessionGuard\n";
+        return 1;
+    }
     bool failed = false;
     for (const auto& path : checked_files) {
         const std::string text = read_all(path);

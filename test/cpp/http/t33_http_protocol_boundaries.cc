@@ -262,16 +262,11 @@ int connect_with_retry(uint16_t port)
     fail("could not connect to static HEAD test server");
 }
 
-std::string request_head(uint16_t port)
+std::string request_static(uint16_t port, std::string_view request)
 {
     const int fd = connect_with_retry(port);
-    const std::string request =
-        "HEAD /static/head.txt HTTP/1.1\r\n"
-        "Host: 127.0.0.1\r\n"
-        "Connection: close\r\n"
-        "\r\n";
     check(::send(fd, request.data(), request.size(), 0) == static_cast<ssize_t>(request.size()),
-          "failed to send HEAD request");
+          "failed to send static request");
 
     std::string response;
     char buffer[1024];
@@ -322,7 +317,10 @@ void test_static_head_does_not_send_body()
         .build_config());
     server.start(std::move(router));
 
-    const std::string response = request_head(port);
+    const std::string response = request_static(port,
+        "HEAD /static/head.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    std::string multipart = request_static(port,
+        "GET /static/head.txt HTTP/1.1\r\nHost: 127.0.0.1\r\nRange: bytes=0-2,8-10\r\nConnection: close\r\n\r\n");
     server.stop();
     fs::remove_all(dir);
 
@@ -331,6 +329,18 @@ void test_static_head_does_not_send_body()
     const std::string body = response.substr(split + 4);
     check(response.find("HTTP/1.1 200") != std::string::npos, "HEAD response should be 200");
     check(body.empty(), "static HEAD response must not send a body");
+
+    const auto body_start = multipart.find("\r\n\r\n");
+    check(multipart.contains("206 Partial Content") && body_start != std::string::npos &&
+          multipart.contains("Content-Range: bytes 0-2/11\r\n\r\nSTA\r\n") &&
+          multipart.contains("Content-Range: bytes 8-10/11\r\n\r\nODY\r\n"),
+          "multipart response must contain both requested byte ranges");
+    HttpResponse parsed;
+    const auto [error, consumed] = parsed.from_io_vec(one_iovec(multipart), 4096);
+    check(error == kNoError && parsed.is_complete() && consumed == static_cast<ssize_t>(multipart.size()) &&
+          parsed.header().header_pairs().get_value("Content-Length") ==
+              std::to_string(multipart.size() - body_start - 4),
+          "multipart Content-Length must equal the body byte count");
 }
 
 void test_mount_hardly_registers_head()

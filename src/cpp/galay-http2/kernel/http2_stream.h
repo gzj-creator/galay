@@ -1003,6 +1003,8 @@ public:
     void on_headers_received(bool end_stream) {
         if (m_state == Http2StreamState::Idle) {
             m_state = Http2StreamState::Open;
+        } else if (m_state == Http2StreamState::ReservedRemote) {
+            m_state = Http2StreamState::HalfClosedLocal;
         }
         if (end_stream) {
             m_end_stream_received = true;

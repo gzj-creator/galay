@@ -20,6 +20,9 @@ using namespace std::chrono_literals;
 
 namespace {
 
+static_assert(!std::is_pointer_v<decltype(std::declval<PoolAcquireAwaitable>().m_pool)>);
+static_assert(!std::is_pointer_v<decltype(std::declval<ScopedConnection>().m_pool)>);
+
 constexpr int kSchedulerCount = 4;
 constexpr int kWorkerCount = 16;
 constexpr int kIterationsPerWorker = 250;
@@ -87,6 +90,19 @@ Task<void> run_pool_threaded_state(IOScheduler** schedulers, std::promise<int>* 
     config.initial_connections = 0;
     config.enable_health_check = false;
 
+    auto temporary = std::make_unique<RedisConnectionPool>(schedulers[0], config);
+    if (!(co_await temporary->initialize())) {
+        exit_code->set_value(1);
+        co_return;
+    }
+    auto delayed = temporary->acquire();
+    temporary.reset();
+    if (co_await std::move(delayed)) {
+        std::cerr << "acquire succeeded after pool destruction\n";
+        exit_code->set_value(1);
+        co_return;
+    }
+
     RedisConnectionPool pool(schedulers[0], config);
     auto init = co_await pool.initialize().timeout(1s);
     if (!init) {
@@ -96,14 +112,14 @@ Task<void> run_pool_threaded_state(IOScheduler** schedulers, std::promise<int>* 
     }
 
     for (size_t i = 0; i < kSeedConnections; ++i) {
-        auto conn = pool.create_connection_slot();
+        auto conn = pool.m_state->create_connection_slot();
         if (!conn) {
             std::cerr << "failed to create seeded pool connection\n";
             exit_code->set_value(1);
             co_return;
         }
         conn->set_healthy(true);
-        const bool returned = pool.return_to_available(conn);
+        const bool returned = pool.m_state->return_to_available(conn);
         if (!returned) {
             std::cerr << "failed to seed pool idle queue\n";
             exit_code->set_value(1);

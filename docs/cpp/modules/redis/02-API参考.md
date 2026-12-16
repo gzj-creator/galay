@@ -1,26 +1,15 @@
 # 02-API参考
 
-本页按 `galay-redis/CMakeLists.txt` 的安装规则与 `galay-redis/module/galay_redis.cppm` 的模块接口整理当前公开 API。这里只记录真实安装/导出的头文件、目标名和返回类型，不混入 benchmark 结论或 FAQ。
+## 组件和导入方式
 
-## 目标与导出入口
+在应用的 `mcpp.toml` 中引用相邻的 Galay 工作区。先在 Galay 仓库中初始化 `thirdparty/serde` 子模块。
 
-| 项目 | 真实名字 | 说明 |
-|---|---|---|
-| 源码树目标 | `galay-redis` | 当前仓库真实构建目标 |
-| 安装后导入目标 | `galay::redis` | `find_package(galay CONFIG REQUIRED)` 后可直接链接 |
-| 可选模块 file set | `galay-redis` / `galay::redis` | 只有满足模块工具链条件时才启用 |
-| C++23 模块名 | `galay.redis` | 模块接口文件：`galay-redis/module/galay_redis.cppm` |
-| 安装头目录 | `include/galay/cpp/galay-redis` | `galay-redis/CMakeLists.txt` 会安装公开 `.h` / `.hpp` / `.inl`，并排除 `sync/` 遗留目录 |
-| 条件安装模块目录 | `include/galay/cpp/galay-redis/module` | `GALAY_REDIS_INSTALL_MODULE_INTERFACE=ON` 时安装 `.cppm` 接口文件 |
+```toml
+[dependencies]
+gzj-creator.galay = { path = "../galay", features = ["redis"] }
+```
 
-与公开表面直接相关的事实：
-
-- `install(DIRECTORY ...)` 会安装当前仓库里的公开 `.h` / `.hpp` / `.inl`，但会显式排除 `sync/` 遗留目录
-- `galay.redis` 显式导出了 `redis_base.h`、`redis_config.h`、`redis_error.h`、`redis_value.h`、`redis_protocol.h`、`connection.h`、`client.h`、`conn_pool.h`、`topology_client.h`
-- `protocol/builder.h`、`base/redis_log.h` 会经由 `client.h` 被模块用户间接看到
-- `module/module_prelude.hpp` 会随头文件一起安装，因为 `module/galay_redis.cppm` 在 global module fragment 中直接 `#include` 它
-- `sync/RedisSession.*` 仍存在于源码树中供遗留同步路径与回归测试使用，但不再进入安装/模块公开合同
-- `module/galay_redis.cppm` 在模块编译开启时经 `FILE_SET CXX_MODULES` 安装；模块编译关闭但 `GALAY_REDIS_INSTALL_MODULE_INTERFACE=ON` 时，仍会直接安装源码里的 `.cppm`
+公开头以 `<galay/cpp/galay-redis/>` 为前缀。模块入口是 `import galay.redis;`，声明见 `src/cpp/galay-redis/module/galay_redis.cppm`。
 
 ## 头文件与模块可见性总览
 
@@ -450,7 +439,7 @@
 
 ### TLS 对应类型
 
-当顶层构建选项 `GALAY_BUILD_SSL=ON` 且 Redis 一起构建时，`client.h` / `conn_pool.h` / `topology_client.h` 会公开以下 TLS facade：
+当mcpp feature `ssl` 且 Redis 一起构建时，`client.h` / `conn_pool.h` / `topology_client.h` 会公开以下 TLS facade：
 
 - `RedissClient`
 - `RedissClientBuilder`
@@ -611,7 +600,6 @@ TLS 单连接路径当前返回的 operation 类型是：
 
 但要注意：
 
-- 当前安装规则会排除 `sync/`，因此 `find_package(galay)` 消费方不会拿到这组头文件
 - 当前 `examples/`、`benchmark/` 没有覆盖这条同步路径
 - 当前主 README 和快速开始不再把它当作默认入口
 - 模块 `galay.redis` 也不会导出这条同步路径
@@ -623,9 +611,7 @@ TLS 单连接路径当前返回的 operation 类型是：
 
 - 模块名：`galay.redis`
 - 文件：`galay-redis/module/galay_redis.cppm`
-- 可选 file set：挂载在 `galay-redis` / `galay::redis`
-
-模块构建是否可用由 `galay-redis/CMakeLists.txt` 动态判定；详细条件见 [06-高级主题](06-高级主题.md)。
+- 通过 `mcpp build --release --features redis,examples` 构建模块与示例。
 
 模块可见性的边界：
 

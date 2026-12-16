@@ -1,4 +1,18 @@
+#if defined(__linux__)
+#include <unistd.h>
+
+extern "C" long test_sysconf(int name);
+extern "C" long test_syscall(long number, ...);
+#define syscall test_syscall
+#define sysconf test_sysconf
+#endif
+
 #include <galay/cpp/galay-utils/system/memory.hpp>
+
+#if defined(__linux__)
+#undef syscall
+#undef sysconf
+#endif
 
 #include <cstdarg>
 #include <iostream>
@@ -16,7 +30,7 @@ long pageResult = 4096;
 int pageError = 0;
 }
 
-extern "C" long __wrap_sysconf(int name)
+extern "C" long test_sysconf(int name)
 {
     if (name != _SC_PAGESIZE) {
         errno = EINVAL;
@@ -28,7 +42,7 @@ extern "C" long __wrap_sysconf(int name)
 
 // Verify the Linux ABI boundary independently of the machine's NUMA layout,
 // cpuset and set_mempolicy permissions; no actual thread policy is changed.
-extern "C" long __wrap_syscall(long number, ...)
+extern "C" long test_syscall(long number, ...)
 {
     va_list args;
     va_start(args, number);
@@ -67,8 +81,11 @@ extern "C" long __wrap_syscall(long number, ...)
             *mode = nativeState.native_mode;
         }
         if (mask) {
+            // get_mempolicy copies whole words. Unlike set_mempolicy it
+            // does not clear the last bit in the final word.
+            const auto copied_bits = (maxnode - 1UL + 63UL) & ~63UL;
             for (const unsigned node : nativeState.nodes) {
-                if (node >= maxnode) {
+                if (node >= copied_bits || node >= Memory::kMaxNodes) {
                     errno = EINVAL;
                     return -1;
                 }
@@ -101,6 +118,11 @@ int main()
     for (const auto& initial : policies) {
         nativeState = initial;
         const auto saved = Memory::numa_policy();
+        const auto allowed = galay::utils::Numa::allowed_numa_nodes();
+        if (!allowed || *allowed != initial.nodes) {
+            std::cerr << "allowed node mask differs from the kernel bitmap\n";
+            return 1;
+        }
         const auto changed = Memory::set_numa_policy(Memory::Policy::Default, {});
         if (!saved || !changed || nativeState.native_mode != MPOL_DEFAULT ||
             !nativeState.nodes.empty()) {

@@ -129,11 +129,18 @@ private:
         RequestId id;
         std::optional<std::string> encoded_id;
         SubscriptionFilter filter;
-        std::unique_ptr<Subscription> next;
+        std::shared_ptr<Subscription> next;
         std::atomic_flag socket_lock = ATOMIC_FLAG_INIT;
         int socket_fd = -1;
         std::atomic<bool> overflowed{false};
         std::atomic<bool> finished{false};
+    };
+
+    struct SubscriptionGuard {
+        McpHttpServer& server;
+        Subscription& subscription;
+
+        ~SubscriptionGuard() noexcept;
     };
 
     enum class CommandKind { Tools, Resources, Prompts, Resource };
@@ -173,7 +180,7 @@ private:
                                                     const ParsedRequest& parsed) const;
     SubscriptionFilter accepted_filter(const SubscriptionFilter& requested) const;
     std::expected<void, McpError> submit(Command command);
-    std::expected<void, McpError> submit_registration(std::unique_ptr<Subscription> subscription);
+    std::expected<void, McpError> submit_registration(std::shared_ptr<Subscription> subscription);
     void wake_owner() noexcept;
     bool process_commands();
     void publish(CommandKind notification, const std::string& uri);
@@ -184,7 +191,7 @@ private:
     void shutdown_subscription_sockets() noexcept;
 
     mpsc::UnboundedChannel<Command> m_commands;
-    mpsc::UnboundedChannel<std::unique_ptr<Subscription>> m_registrations;
+    mpsc::UnboundedChannel<std::shared_ptr<Subscription>> m_registrations;
     http::HttpServer m_httpServer;
     McpProductionPolicy m_policy;
     std::map<std::string, ToolEntry> m_tools;
@@ -196,7 +203,7 @@ private:
     std::expected<std::string, McpError> m_cachedToolsListJson;
     std::expected<std::string, McpError> m_cachedResourcesListJson;
     std::expected<std::string, McpError> m_cachedPromptsListJson;
-    std::unique_ptr<Subscription> m_subscriptions;
+    std::shared_ptr<Subscription> m_subscriptions;
     std::vector<Subscription*> m_toolsSubscribers;
     std::vector<Subscription*> m_resourcesSubscribers;
     std::vector<Subscription*> m_promptsSubscribers;

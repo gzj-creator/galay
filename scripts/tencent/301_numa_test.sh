@@ -7,7 +7,6 @@ set -euo pipefail
 # ==================== 配置 ====================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BUILD_DIR="${PROJECT_ROOT}/build"
 RESULT_DIR="${PROJECT_ROOT}/benchmark-results/tencent-numa-$(date +%Y%m%d-%H%M%S)"
 LOG_FILE="${RESULT_DIR}/numa_test.log"
 
@@ -116,7 +115,7 @@ print(','.join(map(str, result[:2])))  # 只取前2个CPU
 run_same_node_tests() {
     log_section "同 NUMA 节点测试"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -157,7 +156,7 @@ run_same_node_tests() {
 run_cross_node_tests() {
     log_section "跨 NUMA 节点测试"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -202,7 +201,7 @@ run_cross_node_tests() {
 run_affinity_tests() {
     log_section "CPU 亲和性测试"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -258,7 +257,7 @@ run_affinity_tests() {
 run_memory_policy_tests() {
     log_section "NUMA 内存分配策略测试"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if [ ! -x "${mpsc_bin}" ]; then
         log "错误: 二进制文件不存在: ${mpsc_bin}"
         return 1
@@ -417,6 +416,7 @@ EOF
 
 # ==================== 主流程 ====================
 main() {
+    BIN_DIR="$("${PROJECT_ROOT}/scripts/common/107_mcpp.py" --bin-dir --profile benchmark --features kernel,benchmarks)"
     # Create the log directory before the first tee under strict mode.
     mkdir -p "${RESULT_DIR}"
     log_section "NUMA 感知性能测试"

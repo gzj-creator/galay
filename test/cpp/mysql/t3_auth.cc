@@ -155,8 +155,8 @@ void test_caching_sha2_full_auth_rejects_bad_key()
     auto invalid_key = AuthPlugin::caching_sha2_full_auth(password, salt, "not a pem public key");
     assert(!invalid_key.has_value());
 #else
-    assert(empty_key.error() == "caching_sha2_password RSA authentication requires GALAY_BUILD_SSL=ON");
-    assert(nul_only_key.error() == "caching_sha2_password RSA authentication requires GALAY_BUILD_SSL=ON");
+    assert(empty_key.error() == "caching_sha2_password RSA authentication requires the mcpp ssl feature");
+    assert(nul_only_key.error() == "caching_sha2_password RSA authentication requires the mcpp ssl feature");
 #endif
 
     std::cout << "  PASSED" << std::endl;

@@ -7,7 +7,6 @@
  * 通过条件：任务经过 yield 后恢复完成，调度器正常停止，程序返回 0。
  */
 
-// Declare coroutine/C-library facilities before import for GCC 14 consumers.
 #include <atomic>
 #include <chrono>
 #include <coroutine>

@@ -128,17 +128,22 @@ struct AsyncLogSink::State {
         std::optional<LogRecord> record;
         std::string file_copy;
         std::string func_copy;
+        std::uint64_t ticket{};
     };
 
     std::shared_ptr<LogSink> target;
     std::size_t max_queue_size{8192};
     moodycamel::ConcurrentQueue<QueuedRecord> queue;
-    std::atomic<std::size_t> queued{0};
+    // 一次 CAS 同时检查停机、预留容量并选择 flush 批次。两批各占 31 位。
+    static constexpr std::uint64_t kBatch = 1ULL << 62;
+    static constexpr std::uint64_t kStopped = 1ULL << 63;
+    static constexpr std::uint64_t kSecond = 1ULL << 31;
+    static constexpr std::uint64_t kMask = kSecond - 1;
+    std::atomic<std::uint64_t> pending{0};
     std::atomic<std::size_t> dropped{0};
-    std::atomic<std::uint32_t> wake_seq{0};
-    std::atomic<std::uint64_t> submitted_gen{0};
-    std::atomic<std::uint64_t> drained_gen{0};
-    std::atomic<bool> stopping{false};
+    std::atomic<std::uint64_t> wake_seq{0};
+    std::atomic_flag flushing{};
+    std::atomic<bool> joined{false};
     std::thread worker;
 
     State(std::shared_ptr<LogSink> sink, std::size_t cap)
@@ -151,42 +156,73 @@ struct AsyncLogSink::State {
         stop();
     }
 
-    void drain_batch() noexcept {
-        QueuedRecord item;
-        while (queue.try_dequeue(item)) {
-            queued.fetch_sub(1, std::memory_order_acq_rel);
-            if (target != nullptr && item.record.has_value()) {
-                item.record->source.file = item.file_copy.empty() ? nullptr : item.file_copy.c_str();
-                item.record->source.function = item.func_copy.empty() ? nullptr : item.func_copy.c_str();
-                target->write(*item.record);
+    std::uint64_t reserve() noexcept {
+        auto state = pending.load(std::memory_order_relaxed);
+        while (!(state & kStopped)) {
+            const auto size = (state & kMask) + ((state / kSecond) & kMask);
+            if (size >= max_queue_size || size >= kMask) {
+                dropped.fetch_add(1, std::memory_order_relaxed);
+                return 0;
             }
-            drained_gen.fetch_add(1, std::memory_order_release);
-            drained_gen.notify_all();
+            const auto ticket = (state & kBatch) ? kSecond : 1;
+            if (pending.compare_exchange_weak(state, state + ticket, std::memory_order_acq_rel)) {
+                return ticket;
+            }
         }
+        return 0;
+    }
+
+    void complete(std::uint64_t ticket) noexcept {
+        const auto before = pending.fetch_sub(ticket, std::memory_order_acq_rel);
+        if (((before / ticket) & kMask) == 1) pending.notify_all();
+    }
+
+    void wake() noexcept {
+        wake_seq.fetch_add(1, std::memory_order_release);
+        wake_seq.notify_one();
     }
 
     void run_loop() noexcept {
+        QueuedRecord item;
         for (;;) {
-            drain_batch();
-            const std::uint32_t observed = wake_seq.load(std::memory_order_acquire);
-            if (stopping.load(std::memory_order_acquire)) {
-                drain_batch();
-                return;
+            const auto observed = wake_seq.load(std::memory_order_acquire);
+            while (queue.try_dequeue(item)) {
+                item.record->source.file = item.file_copy.empty() ? nullptr : item.file_copy.c_str();
+                item.record->source.function = item.func_copy.empty() ? nullptr : item.func_copy.c_str();
+                target->write(*item.record);
+                complete(item.ticket);
             }
-            if (queued.load(std::memory_order_acquire) == 0) {
-                wake_seq.wait(observed, std::memory_order_acquire);
-            }
+            // 已取得容量的写入者可能仍在复制日志，完成入队或回滚后会唤醒这里。
+            const auto state = pending.load(std::memory_order_acquire);
+            if ((state & ~kBatch) == kStopped) return;
+            wake_seq.wait(observed, std::memory_order_acquire);
         }
     }
 
-    void stop() noexcept {
-        bool expected = false;
-        if (stopping.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-            wake_seq.fetch_add(1, std::memory_order_acq_rel);
-            wake_seq.notify_all();
+    void flush() noexcept {
+        // ConcurrentQueue 只保证单个生产者的顺序。切换批次后，后来的写入
+        // 既不能替先前的记录完成 flush，也不会让持续写入阻止 flush 返回。
+        while (flushing.test_and_set(std::memory_order_acquire)) {
+            flushing.wait(true, std::memory_order_relaxed);
         }
-        if (worker.joinable()) {
+        auto state = pending.fetch_xor(kBatch, std::memory_order_acq_rel);
+        const auto mask = (state & kBatch) ? kMask * kSecond : kMask;
+        while (state & mask) {
+            pending.wait(state, std::memory_order_acquire);
+            state = pending.load(std::memory_order_acquire);
+        }
+        flushing.clear(std::memory_order_release);
+        flushing.notify_one();
+    }
+
+    void stop() noexcept {
+        if ((pending.fetch_or(kStopped, std::memory_order_acq_rel) & kStopped) == 0) {
+            wake();
             worker.join();
+            joined.store(true, std::memory_order_release);
+            joined.notify_all();
+        } else {
+            joined.wait(false, std::memory_order_acquire);
         }
     }
 };
@@ -200,22 +236,10 @@ AsyncLogSink::AsyncLogSink(AsyncLogSink&&) noexcept = default;
 AsyncLogSink& AsyncLogSink::operator=(AsyncLogSink&&) noexcept = default;
 
 void AsyncLogSink::write(const LogRecord& record) {
-    if (!m_state || m_state->target == nullptr ||
-        m_state->stopping.load(std::memory_order_acquire)) {
-        return;
-    }
-    std::size_t cur = m_state->queued.load(std::memory_order_relaxed);
-    for (;;) {
-        if (cur >= m_state->max_queue_size) {
-            m_state->dropped.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
-        if (m_state->queued.compare_exchange_weak(
-                cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            break;
-        }
-    }
+    if (!m_state || !m_state->target) return;
     State::QueuedRecord item;
+    item.ticket = m_state->reserve();
+    if (!item.ticket) return;
     item.record.emplace(record.clone());
     if (record.source.file != nullptr) {
         item.file_copy.assign(record.source.file);
@@ -223,32 +247,16 @@ void AsyncLogSink::write(const LogRecord& record) {
     if (record.source.function != nullptr) {
         item.func_copy.assign(record.source.function);
     }
-    m_state->submitted_gen.fetch_add(1, std::memory_order_release);
+    const auto ticket = item.ticket;
     if (!m_state->queue.enqueue(std::move(item))) {
-        m_state->queued.fetch_sub(1, std::memory_order_acq_rel);
-        m_state->drained_gen.fetch_add(1, std::memory_order_release);
-        m_state->drained_gen.notify_all();
         m_state->dropped.fetch_add(1, std::memory_order_relaxed);
-        return;
+        m_state->complete(ticket);
     }
-    m_state->wake_seq.fetch_add(1, std::memory_order_release);
-    m_state->wake_seq.notify_one();
+    m_state->wake();
 }
 
 void AsyncLogSink::flush() noexcept {
-    if (!m_state) {
-        return;
-    }
-    const std::uint64_t target_gen = m_state->submitted_gen.load(std::memory_order_acquire);
-    m_state->wake_seq.fetch_add(1, std::memory_order_release);
-    m_state->wake_seq.notify_one();
-    for (;;) {
-        const std::uint64_t done = m_state->drained_gen.load(std::memory_order_acquire);
-        if (done >= target_gen || m_state->queued.load(std::memory_order_acquire) == 0) {
-            break;
-        }
-        m_state->drained_gen.wait(done, std::memory_order_acquire);
-    }
+    if (m_state) m_state->flush();
 }
 
 void AsyncLogSink::shutdown() noexcept {

@@ -1,6 +1,6 @@
-import galay.utils;
-
 #include <iostream>
+
+import galay.utils;
 
 int main() {
     using namespace galay::utils;

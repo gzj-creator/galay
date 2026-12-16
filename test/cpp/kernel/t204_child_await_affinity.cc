@@ -3,9 +3,7 @@
  * @brief 复现预绑定子任务在错误线程恢复的已知缺陷。
  *
  * @details 子任务先绑定调度器 B、尚未启动，再由调度器 A 上的父任务
- * `co_await`。正确行为是子任务体只在 B 的线程执行；当前实现会在 A 的线程
- * 直接调用 B 的 `schedule_immediately`，因此本测试当前失败。生产修复后移除
- * CMake 中的 DISABLED 属性，使该用例进入常规回归。
+ * `co_await`。子任务体必须只在 B 的线程执行。
  */
 
 #include <galay/cpp/galay-kernel/core/runtime.h>

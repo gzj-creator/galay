@@ -210,7 +210,7 @@ def measure(variants: dict[str, Path], runs: int, output: Path, cpus: str, coold
         raise ValueError("A/A needs at least 10 pairs; A/B needs at least 20")
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"output directory must be empty: {output}")
-    binaries = {name: {scenario: build / "benchmark/cpp/kernel" / f"benchmark_kernel_{BENCHMARKS[scenario]}"
+    binaries = {name: {scenario: build / "bin" / f"benchmark_kernel_{BENCHMARKS[scenario]}"
                        for scenario in scenarios} for name, build in variants.items()}
     for paths in binaries.values():
         for binary in paths.values():
@@ -222,7 +222,7 @@ def measure(variants: dict[str, Path], runs: int, output: Path, cpus: str, coold
         "commit": command_output(["git", "rev-parse", "HEAD"]).strip(),
         "worktree_status": command_output(["git", "status", "--short"]),
         "kernel": command_output(["uname", "-a"]).strip(),
-        "cpu": command_output(["lscpu"]), "compiler": command_output(["c++", "--version"]),
+        "cpu": command_output(["lscpu"]), "compiler": {name: (build / "toolchain").read_text() for name, build in variants.items()},
         "affinity": cpus, "micro_cpu": micro_cpu, "runs": runs, "scenarios": scenarios,
         "cooldown_seconds_before_each_repetition": cooldown,
         "ordering": "seeded balanced paired orders; each workload adjacent A/B",
@@ -236,7 +236,7 @@ def measure(variants: dict[str, Path], runs: int, output: Path, cpus: str, coold
                                  for scenario, path in paths.items()} for name, paths in binaries.items()},
         "project_library_sha256": {
             name: {str(path.relative_to(build)): hashlib.sha256(path.read_bytes()).hexdigest()
-                   for path in sorted((build / "src/cpp").glob("*/libgalay-*")) if path.is_file()}
+                   for path in sorted((build / "bin").glob("libgalay.*")) if path.is_file()}
             for name, build in variants.items()},
         "measurement_script_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
     }
@@ -251,7 +251,7 @@ def measure(variants: dict[str, Path], runs: int, output: Path, cpus: str, coold
     (output / "added-sources.json").write_text(json.dumps(
         {name: (ROOT / name).read_text() for name in added_sources}, indent=2) + "\n")
     for name, build in variants.items():
-        (output / f"{name}-CMakeCache.txt").write_bytes((build / "CMakeCache.txt").read_bytes())
+        (output / f"{name}-result.json").write_bytes((build / "result.json").read_bytes())
 
     def run(name, scenario, sample, iterations, stem):
         resource_file = output / f"{stem}-resources.txt"
@@ -372,7 +372,7 @@ def measure(variants: dict[str, Path], runs: int, output: Path, cpus: str, coold
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--variant", action="append", required=True, help="NAME=BUILD_DIRECTORY; baseline first")
+    parser.add_argument("--variant", action="append", required=True, help="NAME=MCPP_OUTPUT_DIRECTORY; baseline first")
     parser.add_argument("--runs", type=int, default=20, help="number of balanced pairs")
     parser.add_argument("--aa", action="store_true", help="identical artifact measurement gate; minimum 10 pairs")
     parser.add_argument("--seed", type=int, default=1729)

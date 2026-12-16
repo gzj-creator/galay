@@ -27,7 +27,7 @@ int main() {
     CHECK(stack && stack->listen({.port = 8080}));
     const auto duplicate = stack->listen({.port = 8080});
     CHECK(!duplicate && tcp::tcp_error_name(duplicate.error()) == "TCP address already in use");
-#if defined(USE_IOURING) || defined(USE_EPOLL) || defined(USE_KQUEUE)
+#ifdef GALAY_KERNEL_FEATURE_ENABLED
     dpdk::tcp::DpdkStreamHub hub{stack->slot_capacity()};
     CHECK(hub.stats().immediate_wakes == 0);
 #endif

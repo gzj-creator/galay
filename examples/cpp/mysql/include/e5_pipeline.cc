@@ -10,7 +10,7 @@
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 
-#include "common/config.h"
+#include "../common/config.h"
 #include <galay/cpp/galay-mysql/async/client.h>
 
 using namespace galay::kernel;

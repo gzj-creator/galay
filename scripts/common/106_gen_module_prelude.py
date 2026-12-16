@@ -28,7 +28,7 @@
      scripts/common/106_gen_module_prelude.py --check        # 校验；漂移则 diff + 退出码 1
      scripts/common/106_gen_module_prelude.py --module galay-rpc
 
- --check 供门禁使用（CTest/CI）：任何新 include 未进入 prelude 即失败。
+ --check 供门禁使用（mcpp/CI）：任何新 include 未进入 prelude 即失败。
 """
 
 from __future__ import annotations
@@ -101,22 +101,6 @@ PRE_INCLUDE_SETUP: dict[str, tuple[str, ...]] = {
 # was scanned by this tool.
 POST_INCLUDE_CLEANUPS: dict[str, tuple[str, ...]] = {
     "<liburing.h>": ("#ifdef BLOCK_SIZE", "#undef BLOCK_SIZE", "#endif"),
-}
-
-# Redis exposes its Rediss facade from the same async client header as the
-# plaintext client.  Keep the generated module prelude on that same feature
-# boundary so a redis-only build does not include OpenSSL headers.
-REDIS_SSL_HEADERS = {
-    '"../../galay-ssl/async/awaitable.h"',
-    '"../../galay-ssl/async/ssl_await.h"',
-    '"../../galay-ssl/async/ssl_socket.h"',
-    '"../../galay-ssl/common/defn.hpp"',
-    '"../../galay-ssl/common/error.h"',
-    '"../../galay-ssl/ssl/ssl_context.h"',
-    '"../../galay-ssl/ssl/ssl_engine.h"',
-    "<openssl/err.h>",
-    "<openssl/ssl.h>",
-    "<openssl/x509.h>",
 }
 
 # Clang ships a resource <intrin.h> on several non-MSVC targets, but that file
@@ -239,21 +223,20 @@ def render(module: Module) -> str:
         HEADER_COMMENT,
         "#pragma once",
         "",
-        "// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified",
-        "// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.",
-        "#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)",
-        "#undef _FORTIFY_SOURCE",
-        "#define _FORTIFY_SOURCE 0",
-        "#endif",
-        "",
     ]
     for spelling in sorted(module.external):
         if spelling in ANNOTATIONS:
             lines.append(f"// {ANNOTATIONS[spelling]}")
         for setup in PRE_INCLUDE_SETUP.get(spelling, ()):
             lines.append(setup)
-        if module.name == "galay-redis" and spelling in REDIS_SSL_HEADERS:
+        # Local headers exist even when their corresponding feature is disabled.
+        if module.name != "galay-ssl" and spelling.startswith(('"../../galay-ssl/', '<openssl/')):
             condition = f"defined(GALAY_SSL_FEATURE_ENABLED) && __has_include({spelling})"
+        elif module.name == "galay-rpc" and spelling.startswith('"../../galay-etcd/'):
+            condition = f"defined(GALAY_RPC_HAS_ETCD) && __has_include({spelling})"
+        elif module.name == "galay-dpdk" and spelling.startswith('"../../galay-kernel/'):
+            # Only the optional AsyncByteStream bridge depends on the scheduler.
+            condition = f"defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include({spelling})"
         else:
             condition = SPECIAL_INCLUDE_CONDITIONS.get(
                 spelling, f"__has_include({spelling})"

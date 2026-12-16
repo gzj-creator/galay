@@ -395,7 +395,7 @@ bool send_all_fd(int fd, std::string_view data)
     return true;
 }
 
-bool serve_one_op_msg(int fd)
+bool serve_one_op_msg(int fd, bool mismatch = false)
 {
     char len_bytes[4]{};
     if (!recv_exact_fd(fd, len_bytes, 4)) {
@@ -430,7 +430,7 @@ bool serve_one_op_msg(int fd)
     if (!enc.has_value()) {
         return false;
     }
-    write_int32_le_at(wire, 8, req->header.request_id);
+    write_int32_le_at(wire, 8, mismatch ? 0 : req->header.request_id);
     return send_all_fd(fd, wire);
 }
 
@@ -460,6 +460,7 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
 
     std::atomic<bool> stop_server{false};
     std::atomic<int> accepted_connections{0};
+    std::atomic<bool> mismatch_next{true};
     std::thread server([&] {
         std::vector<std::thread> handlers;
         while (!stop_server.load(std::memory_order_acquire)) {
@@ -475,7 +476,7 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
                 continue;
             }
             accepted_connections.fetch_add(1, std::memory_order_acq_rel);
-            handlers.emplace_back([cfd, &stop_server] {
+            handlers.emplace_back([cfd, &stop_server, &mismatch_next] {
                 while (!stop_server.load(std::memory_order_acquire)) {
                     pollfd cp{};
                     cp.fd = cfd;
@@ -488,7 +489,7 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
                     if (r == 0) {
                         continue;
                     }
-                    if (!serve_one_op_msg(cfd)) {
+                    if (!serve_one_op_msg(cfd, mismatch_next.exchange(false))) {
                         break;
                     }
                 }
@@ -511,6 +512,17 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
     }
 
     auto* sched0 = rt.get_io_scheduler(0);
+
+    AsyncMongoClient mismatched(sched0);
+    auto rejected = rt.block_on_io(mismatched.connect("127.0.0.1", port, "admin"));
+    if (!rejected || *rejected || rejected->error().type() != MongoErrorType::kProtocol ||
+        !mismatched.is_closed()) {
+        stop_server.store(true);
+        rt.stop();
+        server.join();
+        if (::close(listen_fd) != 0) return fail_check("failed to close listener");
+        return fail_check("hello must reject a response for another request");
+    }
 
     // 1. Concurrent commands on a single AsyncMongoClient (guarded by AsyncMutex) + localhost DNS
     AsyncMongoClient shared_client = AsyncMongoClientBuilder().scheduler(sched0).build();
@@ -617,6 +629,17 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
     MongoConnectionPool pool(sched0, pool_cfg);
     bool pool_ok = true;
     auto pool_test_coro = [&]() -> Task<bool> {
+        auto temporary = std::make_unique<MongoConnectionPool>(sched0, pool_cfg);
+        auto surviving = co_await temporary->acquire();
+        if (!surviving || !*surviving) co_return false;
+        auto queued = temporary->acquire();
+        temporary.reset();
+        if (!surviving->value().valid()) co_return false;
+        auto late = co_await std::move(queued);
+        if (!late || *late || late->error().type() != MongoErrorType::kConnectionClosed) co_return false;
+        surviving->value().release();
+        if (surviving->value().valid()) co_return false;
+
         auto first_lease_res = co_await pool.acquire();
         if (!first_lease_res.has_value() || !first_lease_res->has_value()) {
             co_return false;

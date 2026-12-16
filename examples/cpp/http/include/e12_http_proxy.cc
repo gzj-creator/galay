@@ -1,4 +1,4 @@
-#include "common/example_common.h"
+#include "../common/example_common.h"
 #include <galay/cpp/galay-http/server/http_router.h>
 #include <galay/cpp/galay-http/server/http_server.h>
 #include <algorithm>

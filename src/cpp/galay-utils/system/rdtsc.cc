@@ -44,35 +44,58 @@ std::expected<std::int64_t, std::error_code> reference_ns() {
 #endif
 }
 
+struct ReferenceSample {
+    CounterStamp stamp;
+    std::int64_t ns;
+};
+
+std::expected<ReferenceSample, std::error_code> sample_reference() {
+    // 参考时钟读取可能正好被抢占。只按读取窗口宽度选取端点，
+    // 不根据估算出的频率挑选区间，也不丢弃检测到的迁核或倒退。
+    ReferenceSample best{};
+    std::uint64_t narrowest = std::numeric_limits<std::uint64_t>::max();
+    CounterStamp previous{};
+    for (unsigned i = 0; i < 5; ++i) {
+        const auto before = read_stamp();
+        const auto ns = reference_ns();
+        const auto after = read_stamp();
+        if (!ns) {
+            return std::unexpected(ns.error());
+        }
+        if (before.cpu != after.cpu || after.ticks < before.ticks ||
+            (i != 0 && (before.cpu != previous.cpu || before.ticks < previous.ticks))) {
+            return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
+        }
+        previous = after;
+        const auto width = after.ticks - before.ticks;
+        if (i == 0 || width < narrowest) {
+            narrowest = width;
+            best = {{before.ticks + width / 2, before.cpu}, *ns};
+        }
+    }
+    return best;
+}
+
 std::expected<std::uint64_t, std::error_code> calibrate_frequency() {
     // 采集五轮约 20 ms 的区间，取中位数以减小调度和读取延迟造成的偏差。
     std::array<std::uint64_t, 5> frequencies{};
     for (auto& frequency : frequencies) {
-        const auto begin_before = read_stamp();
-        const auto begin_ns = reference_ns();
-        const auto begin_after = read_stamp();
-        if (!begin_ns) {
-            return std::unexpected(begin_ns.error());
+        const auto begin = sample_reference();
+        if (!begin) {
+            return std::unexpected(begin.error());
         }
         std::this_thread::sleep_for(std::chrono::milliseconds{20});
-        const auto end_before = read_stamp();
-        const auto end_ns = reference_ns();
-        const auto end_after = read_stamp();
-        if (!end_ns) {
-            return std::unexpected(end_ns.error());
+        const auto end = sample_reference();
+        if (!end) {
+            return std::unexpected(end.error());
         }
-        if (begin_before.cpu != begin_after.cpu || begin_before.cpu != end_before.cpu ||
-            begin_before.cpu != end_after.cpu || begin_after.ticks < begin_before.ticks ||
-            end_before.ticks < begin_after.ticks || end_after.ticks < end_before.ticks ||
-            *end_ns <= *begin_ns) {
+        if (begin->stamp.cpu != end->stamp.cpu || end->stamp.ticks <= begin->stamp.ticks ||
+            end->ns <= begin->ns) {
             return std::unexpected(std::make_error_code(std::errc::resource_unavailable_try_again));
         }
-        // 用参考时钟读取前后的 tick 中点对齐采样，减小参考时钟自身读取延迟的偏差。
-        const auto begin = begin_before.ticks + (begin_after.ticks - begin_before.ticks) / 2;
-        const auto end = end_before.ticks + (end_after.ticks - end_before.ticks) / 2;
         using Wide = unsigned __int128;
         frequency = static_cast<std::uint64_t>(
-            static_cast<Wide>(end - begin) * 1'000'000'000 / (*end_ns - *begin_ns));
+            static_cast<Wide>(end->stamp.ticks - begin->stamp.ticks) * 1'000'000'000 / (end->ns - begin->ns));
     }
     std::sort(frequencies.begin(), frequencies.end());
     const auto median = frequencies[frequencies.size() / 2];

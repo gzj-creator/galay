@@ -68,10 +68,7 @@ public:
         struct sigaction sa{};
         sa.sa_handler = &SignalHandler::signal_callback;
         sa.sa_flags = SA_RESTART;
-        if (sigemptyset(&sa.sa_mask) != 0) {
-            return false;
-        }
-        const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
+        const bool ok = sigemptyset(&sa.sa_mask) == 0 && ::sigaction(signal, &sa, nullptr) == 0;
 #endif
         if (!ok) {
             m_slots[idx].store(prev, std::memory_order_seq_cst);
@@ -303,7 +300,7 @@ private:
     }
 
     bool any_signal_in_flight() const noexcept {
-        for (const auto& active : m_in_signal) {
+        for (const auto& active : s_in_signal) {
             if (active.load(std::memory_order_seq_cst) != 0) {
                 return true;
             }
@@ -315,7 +312,7 @@ private:
         if (old_slot == nullptr) {
             return;
         }
-        if (m_in_signal[static_cast<size_t>(signal)].load(std::memory_order_seq_cst) == 0) {
+        if (s_in_signal[static_cast<size_t>(signal)].load(std::memory_order_seq_cst) == 0) {
             delete old_slot;
             return;
         }
@@ -360,18 +357,16 @@ private:
             errno = saved_errno;
             return;
         }
-        SignalHandler* self = s_live_instance.load(std::memory_order_acquire);
-        if (self == nullptr) {
-            errno = saved_errno;
-            return;
-        }
         const auto idx = static_cast<size_t>(signal);
-        self->m_in_signal[idx].fetch_add(1, std::memory_order_seq_cst);
-        const HandlerSlot* slot = self->m_slots[idx].load(std::memory_order_seq_cst);
-        if (slot != nullptr && slot->fn) {
-            slot->fn(signal);
+        // 在读取实例前登记，实例析构后仍可安全退出信号上下文。
+        s_in_signal[idx].fetch_add(1, std::memory_order_seq_cst);
+        if (auto* self = s_live_instance.load(std::memory_order_seq_cst)) {
+            const auto* slot = self->m_slots[idx].load(std::memory_order_seq_cst);
+            if (slot != nullptr && slot->fn) {
+                slot->fn(signal);
+            }
         }
-        self->m_in_signal[idx].fetch_sub(1, std::memory_order_seq_cst);
+        s_in_signal[idx].fetch_sub(1, std::memory_order_seq_cst);
         errno = saved_errno;
     }
 
@@ -379,7 +374,7 @@ private:
 
     std::atomic_flag m_control_lock = ATOMIC_FLAG_INIT;
     std::array<std::atomic<HandlerSlot*>, kMaxSignals> m_slots{};
-    std::array<std::atomic<uint32_t>, kMaxSignals> m_in_signal{};
+    inline static std::array<std::atomic<uint32_t>, kMaxSignals> s_in_signal{};
     std::array<std::atomic<bool>, kMaxSignals> m_registered{};
     std::atomic<uint32_t> m_teardown_restore_failures{0};
     std::atomic<HandlerSlot*> m_retired{nullptr};

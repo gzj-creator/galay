@@ -45,11 +45,12 @@ int main()
 
     static_assert(std::is_move_constructible_v<galay::redis::RedissPoolInitializeAwaitable>);
     static_assert(!std::is_move_constructible_v<galay::kernel::IOController>);
+    static_assert(sizeof(galay::mysql::MysqlConfig) > 0);
     static_assert(sizeof(galay::postgres::PostgresConfig) > 0);
     static_assert(sizeof(galay::mongo::MongoConfig) > 0);
     static_assert(sizeof(galay::mongo::protocol::MongoCommandBuilder) > 0);
     static_assert(sizeof(galay::tracing::TraceId) > 0);
-    static_assert(sizeof(galay::api::ApiConfig) > 0);
+    static_assert(sizeof(galay::api::DocsConfig) > 0);
 
     static_assert(!HasDocument<galay::http::HttpServerBuilder<>>);
     static_assert(HasDocument<galay::http::HttpServerBuilder<true>>);

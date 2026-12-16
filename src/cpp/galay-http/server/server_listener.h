@@ -205,34 +205,7 @@ public:
     }
 
 private:
-    static kernel::Task<void> drain(Lane* lane)
-    {
-        lane->stopping = true;
-        if (lane->active_count == 0) {
-            co_return;
-        }
-        lane->drained.emplace();
-        std::vector<int> descriptors;
-        descriptors.reserve(lane->active_count);
-        for (Scope* node = lane->head; node != nullptr; node = node->next_) {
-            if (node->descriptor_ >= 0) {
-                descriptors.push_back(node->descriptor_);
-            }
-        }
-        for (int fd : descriptors) {
-            int result;
-            do { result = ::shutdown(fd, SHUT_RDWR); } while (result < 0 && errno == EINTR);
-            if (result < 0 && errno != ENOTCONN) {
-                HTTP_LOG_WARN("[server] [shutdown-fail]", "fd={} errno={}", fd, errno);
-            }
-        }
-        if (lane->active_count > 0) {
-            if (const auto completed = co_await lane->drained->wait(); !completed) {
-                HTTP_LOG_ERROR("[server] [drain-fail]", "error={}", completed.error().message());
-            }
-        }
-        lane->drained.reset();
-    }
+    static kernel::Task<void> drain(Lane* lane);
 
     std::vector<std::unique_ptr<Lane>> lanes_;
     bool started_ = false;
@@ -252,14 +225,7 @@ inline std::expected<async::AsyncTcpSocket, kernel::IOError> create_listener(
     return std::move(*listener);
 }
 
-inline kernel::Task<void> close_listener(async::AsyncTcpSocket* listener)
-{
-    if (!listener || listener->handle() == ::GHandle::invalid()) co_return;
-    const auto closed = co_await listener->close();
-    if (!closed && closed.error().code() != kernel::kClosed) {
-        HTTP_LOG_WARN("[socket] [close-fail]", "context=server-listener error={}", closed.error().message());
-    }
-}
+kernel::Task<void> close_listener(async::AsyncTcpSocket* listener);
 
 // Lifecycle operations run on the calling control thread, never in a handler.
 inline void close_listeners(kernel::Runtime& runtime, std::vector<async::AsyncTcpSocket>& listeners)

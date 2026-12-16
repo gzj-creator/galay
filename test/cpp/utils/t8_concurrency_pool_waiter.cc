@@ -143,6 +143,27 @@ void test_thread() {
     emptyWaiter.wait(); // Should not hang
     assert(emptyWaiter.wait_for(std::chrono::milliseconds(1)));
 
+    // Keep the only worker occupied until stop_now has discarded the queued item.
+    ThreadPool stopping(1);
+    TaskWaiter discarded;
+    std::atomic<bool> entered{false};
+    std::atomic<bool> release{false};
+    assert(stopping.execute([&] {
+        entered.store(true);
+        entered.notify_one();
+        release.wait(false);
+    }));
+    entered.wait(false);
+    assert(discarded.add_task(stopping, [] { std::abort(); }));
+    std::thread shutdown([&] { stopping.stop_now(); });
+    while (stopping.pending_tasks() != 0) std::this_thread::yield();
+    release.store(true);
+    release.notify_one();
+    shutdown.join();
+    assert(discarded.wait_for(std::chrono::milliseconds(100)));
+    assert(!discarded.add_task(stopping, [] {}));
+    assert(discarded.wait_for(std::chrono::milliseconds(0)));
+
     ThreadPool stoppedPool(1);
     stoppedPool.stop();
 

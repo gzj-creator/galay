@@ -113,7 +113,7 @@ void recv_pump_published_test_point() noexcept
 constexpr uint64_t kIterations = 50;
 #else
 // 每次迭代都是一次完整的 publish→wakeup→consume 握手，规模只需覆盖唤醒竞态；
-// 更大的规模在高负载并行 ctest 下会被调度延迟放大而超时。
+// 更大的规模在高负载并行测试 下会被调度延迟放大而超时。
 constexpr uint64_t kIterations = 1'000;
 #endif
 
@@ -390,7 +390,7 @@ int main()
         }
     });
 
-    // 内部 deadline 必须小于 ctest TIMEOUT(45s)，保证自身先给出诊断输出
+    // 内部 deadline 必须小于 测试超时上限，保证自身先给出诊断输出
     const auto deadline = std::chrono::steady_clock::now() + 30s;
     while (!state.done.load(std::memory_order_acquire) &&
            std::chrono::steady_clock::now() < deadline) {

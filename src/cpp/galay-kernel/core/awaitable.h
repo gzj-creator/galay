@@ -308,6 +308,7 @@ enum class SequenceOwnerDomain : uint8_t {
  */
 struct IOContextBase: public AwaitableBase {
 #ifdef USE_IOURING
+    bool m_exact_stream = false;  ///< read_exact/write_all 的连续缓冲区，允许按剩余长度提交
     /**
      * @brief 消费 CQE 并返回该操作是否已完成
      * @param cqe io_uring 完成队列条目
@@ -318,7 +319,7 @@ struct IOContextBase: public AwaitableBase {
 #else
     virtual bool handle_complete(GHandle handle) = 0;  ///< 在传统后端上消费一次就绪事件并返回该操作是否已完成
 #endif
-    bool m_optimistic_tried = false;  ///< await_ready() 已执行过一次非阻塞尝试，避免 add_* / sequence 重复 EAGAIN 系统调用
+    bool m_optimistic_tried = false;  ///< 非阻塞尝试未完成，改为等待就绪，避免反复 EAGAIN
 
 };
 
@@ -1138,7 +1139,7 @@ private:
         if (m_owned && m_owned.use_count() == 1 && m_controller != nullptr &&
             m_controller->m_handle != GHandle::invalid()) {
 #ifdef USE_IOURING
-            if (m_controller->m_recv_multishot_armed ||
+            if (m_controller->m_buffer_recv_handle != nullptr ||
                 m_controller->m_accept_multishot_armed ||
                 m_controller->m_recvfrom_multishot_armed) {
                 if (auto* owner = m_controller->m_uring_multishot_scheduler;
@@ -1795,7 +1796,7 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         for (const auto slot : {IOController::READ, IOController::WRITE}) {
             if (m_controller->m_awaitable[slot] == this) {
                 m_controller->m_awaitable[slot] = nullptr;
-                if (slot != IOController::READ || !m_controller->m_recv_multishot_armed) {
+                if (slot != IOController::READ || m_controller->m_buffer_recv_handle == nullptr) {
                     m_controller->advance_sqe_generation(slot);
                 }
             }
@@ -2363,6 +2364,11 @@ private:
     ResultT m_ready_result;  ///< 预先准备好的结果值
 };
 
+namespace detail {
+template <bool Write>
+struct ExactStreamMachine;
+}
+
 /**
  * @brief 基于用户状态机的 sequence awaitable
  * @tparam MachineT 满足 AwaitableStateMachine 概念的状态机类型
@@ -2898,6 +2904,9 @@ private:
                 {
                     auto& ctx = m_io_context.emplace<ReadvIOContext>(
                         std::span<const struct iovec>(action.iovecs, action.iov_count));
+#ifdef USE_IOURING
+                    ctx.m_exact_stream = std::same_as<MachineT, detail::ExactStreamMachine<false>>;
+#endif
                     m_active_task = IOTask{nullptr, &ctx, READV};
                 }
                 m_has_active_task = true;
@@ -2916,6 +2925,9 @@ private:
                 {
                     auto& ctx = m_io_context.emplace<SendIOContext>(
                         action.write_buffer, action.write_length);
+#ifdef USE_IOURING
+                    ctx.m_exact_stream = std::same_as<MachineT, detail::ExactStreamMachine<true>>;
+#endif
                     m_active_task = IOTask{nullptr, &ctx, SEND};
                 }
                 m_has_active_task = true;

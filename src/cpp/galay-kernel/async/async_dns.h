@@ -5,7 +5,7 @@
  * @version 1.0.0
  *
  * @details 提供：
- * - `resolve_host_sync`：支持 `[...]` IPv6 字面量剥离、`"localhost"` 零系统调用直返、
+ * - `resolve_host_sync`：支持 `[...]` IPv6 字面量剥离、`"localhost"`（含尾点、大小写变体）零系统调用直返、
  *   `inet_pton` IPv4/IPv6 字面量零系统调用解析、256 槽无锁 TTL DNS 缓存与 `::getaddrinfo` 回退。
  * - `async_resolve_host`：返回轻量 `DnsResolveAwaitable`；命中字面量、`"localhost"` 或
  *   TTL 缓存时 `await_ready() == true`（0 挂起、0 堆分配），仅在缓存未命中时卸载到

@@ -219,26 +219,26 @@ void test_tls_failures(Config config, const std::string& directory)
     invalid.cert_path = directory + "/missing.crt";
     check(invalid, "TLS certificate");
     invalid = config;
-    invalid.cert_path = directory + "/invalid.pem";
+    invalid.cert_path = directory + "/README.md";
     check(invalid, "TLS certificate");
     invalid = config;
-    invalid.key_path = directory + "/invalid.pem";
+    invalid.key_path = directory + "/README.md";
     check(invalid, "TLS private key");
     invalid = config;
-    invalid.key_path = directory + "/other.key";
+    invalid.key_path = directory + "/client.key";
     check(invalid, "TLS private key");
     invalid = config;
     invalid.ca_path = directory + "/missing.crt";
     check(invalid, "TLS CA");
     invalid = config;
-    invalid.ca_path = directory + "/invalid.pem";
+    invalid.ca_path = directory + "/README.md";
     check(invalid, "TLS CA");
 }
 #endif
 
 } // namespace
 
-int main(int argc, char** argv)
+int main()
 {
     using namespace galay::http;
     const PortReservation occupied;
@@ -247,16 +247,14 @@ int main(int argc, char** argv)
     test_lifecycle<HttpServerBuilder>(http);
     test_transport_failure<HttpServerBuilder>(http, "listen");
 #ifdef GALAY_SSL_FEATURE_ENABLED
-    require(argc == 2, "certificate directory argument");
-    const std::string directory = argv[1];
+    const std::string directory = "test/cpp/ssl/certs";
     auto https = HttpsServerBuilder<>().host("127.0.0.1").port(occupied.port)
-        .cert_path(directory + "/localhost.crt").key_path(directory + "/localhost.key")
+        .cert_path(directory + "/server.crt").key_path(directory + "/server.key")
         .io_scheduler_count(2).parallel_scheduler_count(1).build_config();
     test_lifecycle<HttpsServerBuilder>(https);
     test_transport_failure<HttpsServerBuilder>(https, "listen");
     test_tls_failures<HttpsServerBuilder>(https, directory);
-#else
-    require(argc >= 1 && argv != nullptr, "startup arguments");
+
 #endif
 #ifdef GALAY_HTTP2_FEATURE_ENABLED
     using namespace galay::http2;
@@ -266,7 +264,7 @@ int main(int argc, char** argv)
     test_transport_failure<H2cServerBuilder>(h2c, "listen");
 #ifdef GALAY_SSL_FEATURE_ENABLED
     auto h2 = H2ServerBuilder<>().host("127.0.0.1").port(occupied.port)
-        .cert_path(directory + "/localhost.crt").key_path(directory + "/localhost.key")
+        .cert_path(directory + "/server.crt").key_path(directory + "/server.key")
         .io_scheduler_count(2).parallel_scheduler_count(1).build_config();
     test_lifecycle<H2ServerBuilder>(h2);
     test_transport_failure<H2ServerBuilder>(h2, "listen");

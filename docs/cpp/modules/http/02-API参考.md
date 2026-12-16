@@ -1,14 +1,14 @@
 # 02-API参考
 
-本页只记录当前公开头中存在且仍可从示例/测试验证的公共 API。若与旧文档冲突，以以下头文件与 `galay-http/CMakeLists.txt` 中的显式安装清单为准。
+头文件位于 `include/galay/cpp/` 下，组件及依赖关系见根目录 `mcpp.toml`。
 
-- `galay-http/server/galay-http/http_server.h`
-- `galay-http/client/galay-http/http_client.h`
-- `galay-http/client/websocket/ws_client.h`
-- `galay-http/client/websocket/ws_session.h`
-- `galay-http/client/galay-http2/h2c_client.h`
-- `galay-http/client/galay-http2/h2_client.h`
-- `galay-http/server/galay-http2/http2_server.h`
+- `galay-http/server/http_server.h`
+- `galay-http/client/http_client.h`
+- `galay-ws/client/ws_client.h`
+- `galay-ws/client/ws_session.h`
+- `galay-http2/client/h2c_client.h`
+- `galay-http2/client/h2_client.h`
+- `galay-http2/server/http2_server.h`
 
 ## 头文件索引
 
@@ -19,24 +19,24 @@
 
 | 头文件 | 主要类型 | 说明 |
 | --- | --- | --- |
-| `galay-http/server/galay-http/http_server.h` | `HttpServer`、`HttpServerBuilder`、`HttpsServer`、`HttpsServerBuilder` | HTTP/HTTPS 服务端 builder、启动与停止语义 |
-| `galay-http/client/galay-http/http_client.h` | `HttpClient`、`HttpClientBuilder`、`HttpsClient`、`HttpsClientBuilder` | HTTP/HTTPS 客户端连接、握手与 `HttpSession` 入口 |
-| `galay-http/client/websocket/ws_client.h` | `WsClient`、`WsClientBuilder`、`WssClient`、`WssClientBuilder` | WebSocket / WSS 客户端连接与升级入口 |
-| `galay-http/client/websocket/ws_session.h` | `WsSessionImpl`、`WssSession` | `upgrade()`、`send_text()`、`get_message()` 等会话能力 |
-| `galay-http/client/galay-http2/h2c_client.h` | `H2cClient`、`H2cClientBuilder` | h2c 客户端连接、Upgrade、请求与关闭 |
-| `galay-http/client/galay-http2/h2_client.h` | `H2Client`、`H2ClientBuilder` | h2 客户端连接、ALPN 校验、请求与关闭 |
-| `galay-http/server/galay-http2/http2_server.h` | `H2cServer`、`H2cServerBuilder`、`H2Server`、`H2ServerBuilder` | h2c / h2 服务端与 fallback 入口 |
+| `galay-http/server/http_server.h` | `HttpServer`、`HttpServerBuilder`、`HttpsServer`、`HttpsServerBuilder` | HTTP/HTTPS 服务端 builder、启动与停止语义 |
+| `galay-http/client/http_client.h` | `HttpClient`、`HttpClientBuilder`、`HttpsClient`、`HttpsClientBuilder` | HTTP/HTTPS 客户端连接、握手与 `HttpSession` 入口 |
+| `galay-ws/client/ws_client.h` | `WsClient`、`WsClientBuilder`、`WssClient`、`WssClientBuilder` | WebSocket / WSS 客户端连接与升级入口 |
+| `galay-ws/client/ws_session.h` | `WsSessionImpl`、`WssSession` | `upgrade()`、`send_text()`、`get_message()` 等会话能力 |
+| `galay-http2/client/h2c_client.h` | `H2cClient`、`H2cClientBuilder` | h2c 客户端连接、Upgrade、请求与关闭 |
+| `galay-http2/client/h2_client.h` | `H2Client`、`H2ClientBuilder` | h2 客户端连接、ALPN 校验、请求与关闭 |
+| `galay-http2/server/http2_server.h` | `H2cServer`、`H2cServerBuilder`、`H2Server`、`H2ServerBuilder` | h2c / h2 服务端与 fallback 入口 |
 
 补充公开头分组：
 
 - 稳定 direct-include 入口：
-  - `galay-http/server/galay-http/http_server.h`
-  - `galay-http/client/galay-http/http_client.h`
-  - `galay-http/client/websocket/ws_client.h`
-  - `galay-http/client/websocket/ws_session.h`
-  - `galay-http/client/galay-http2/h2c_client.h`
-  - `galay-http/client/galay-http2/h2_client.h`
-  - `galay-http/server/galay-http2/http2_server.h`
+  - `galay-http/server/http_server.h`
+  - `galay-http/client/http_client.h`
+  - `galay-ws/client/ws_client.h`
+  - `galay-ws/client/ws_session.h`
+  - `galay-http2/client/h2c_client.h`
+  - `galay-http2/client/h2_client.h`
+  - `galay-http2/server/http2_server.h`
 - 其他稳定 direct-include 公共头：
   - `galay-http/protoc/galay-http/http_base.h`
   - `galay-http/protoc/galay-http/http_body.h`
@@ -52,10 +52,10 @@
   - `galay-http/kernel/galay-http/http_writer.h`
   - `galay-http/kernel/galay-http/reader_settings.h`
   - `galay-http/kernel/galay-http/writer_settings.h`
-  - `galay-http/server/galay-http/http_router.h`
-  - `galay-http/server/galay-http/http_range.h`
-  - `galay-http/server/galay-http/http_etag.h`
-  - `galay-http/server/galay-http/file_settings.h`
+  - `galay-http/server/http_router.h`
+  - `galay-http/server/http_range.h`
+  - `galay-http/server/http_etag.h`
+  - `galay-http/server/file_settings.h`
 - WebSocket：
   - `galay-http/protoc/websocket/ws_base.h`
   - `galay-http/protoc/websocket/ws_error.h`
@@ -92,13 +92,13 @@
   - `galay-http/protoc/galay-http/http_request.inl`
   - `galay-http/protoc/galay-http/http_response.inl`
   - `galay-http/module/module_prelude.hpp`
-  - `galay-http/module/galay-http/galay_http.cppm`
-  - `galay-http/module/galay-http2/galay_http2.cppm`
-  - `galay-http/module/websocket/galay_websocket.cppm`
+  - `galay-http/module/galay_http.cppm`
+  - `galay-http2/module/galay_http2.cppm`
+  - `galay-ws/module/galay_websocket.cppm`
 
 ## 模块与导入边界
 
-来源：`galay-http/module/galay-http/galay_http.cppm`、`galay-http/module/galay-http2/galay_http2.cppm`、`galay-http/module/websocket/galay_websocket.cppm`
+来源：`galay-http/module/galay_http.cppm`、`galay-http2/module/galay_http2.cppm`、`galay-ws/module/galay_websocket.cppm`
 
 ### `galay.http`
 
@@ -112,7 +112,7 @@
 - 模块声明是 `export module galay.http2;`
 - 这是 HTTP/2 的 canonical import，直接导出 `Http2Base` / `Http2Error` / `Http2Frame` / `Http2Hpack`
 - 同时导出 `H2cClient`、`Http2Conn`、`Http2Server`、`Http2Stream`、`Http2StreamManager`
-- `H2Client` 只在顶层构建选项 `GALAY_BUILD_SSL=ON` 时被这个模块额外导出
+- `H2Client` 只在顶层构建选项 `ssl` 时被这个模块额外导出
 - 当 RAG 问题落到 `Http2ErrorCode`、`Http2SettingsId`、`Http2FrameType`、`Http2FlowControlStrategy`、`H2cServerBuilder`、`H2ServerBuilder` 时，优先回到这个模块与其对应头文件
 
 ### `galay.websocket`
@@ -120,14 +120,14 @@
 - 模块声明是 `export module galay.websocket;`
 - 这是 WebSocket 的 canonical import，直接导出 `WebSocketFrame`
 - 同时导出 `WsClient`、`WsConn`、`WsReader`、`WsReaderSetting`、`WsSession`、`WsUpgrade`、`WsWriter`、`WsWriterSetting`
-- `WssClient` / `WssSession` 也经由对应头文件进入该模块，但它们仍受 `GALAY_BUILD_SSL=ON` 约束
+- `WssClient` / `WssSession` 也经由对应头文件进入该模块，但它们仍受 `ssl` 约束
 - 模块 consumer 的真实验证入口是 `examples/cpp/http/mcpp/*.cc` 与 `test/t59_module.cpp`
 
 ## HTTP / HTTPS 服务端
 
 ### `HttpServerConfig`
 
-来源：`galay-http/server/galay-http/http_server.h`
+来源：`galay-http/server/http_server.h`
 
 ```cpp
 struct HttpServerConfig {
@@ -145,7 +145,7 @@ struct HttpServerConfig {
 
 ### `HttpServerBuilder`
 
-`HttpServerBuilder` 的真实配置项来自 `galay-http/server/galay-http/http_server.h`：
+`HttpServerBuilder` 的真实配置项来自 `galay-http/server/http_server.h`：
 
 现在为 `HttpServerBuilder<EnableDocs = false>`。`build()` 返回
 `ApiResult<std::unique_ptr<HttpServer>>`，必须检查结果；普通路由使用
@@ -212,7 +212,7 @@ server.add_accept_plugin(
 
 ### `HttpsServerConfig`
 
-来源：`galay-http/server/galay-http/http_server.h`
+来源：`galay-http/server/http_server.h`
 
 ```cpp
 struct HttpsServerConfig {
@@ -269,7 +269,7 @@ server.start(handler);
 
 ### `HttpUrl`
 
-来源：`galay-http/client/galay-http/http_client.h`
+来源：`galay-http/client/http_client.h`
 
 ```cpp
 struct HttpUrl {
@@ -290,7 +290,7 @@ struct HttpUrl {
 
 ### `HttpClientConfig` / `HttpsClientConfig`
 
-来源：`galay-http/client/galay-http/http_client.h`
+来源：`galay-http/client/http_client.h`
 
 ```cpp
 struct HttpClientConfig {
@@ -466,7 +466,7 @@ co_await upgrader();
 
 ### `H2cClientConfig`
 
-来源：`galay-http/client/galay-http2/h2c_client.h`
+来源：`galay-http2/client/h2c_client.h`
 
 ```cpp
 struct H2cClientConfig {
@@ -490,7 +490,7 @@ struct H2cClientConfig {
 
 ### `H2cClientBuilder`
 
-`galay-http/client/galay-http2/h2c_client.h` 当前暴露的配置项：
+`galay-http2/client/h2c_client.h` 当前暴露的配置项：
 
 - `max_concurrent_streams(uint32_t)`
 - `initial_window_size(uint32_t)`
@@ -523,7 +523,7 @@ co_await client.shutdown();
 
 ### `H2cServerConfig`
 
-来源：`galay-http/server/galay-http2/http2_server.h`
+来源：`galay-http2/server/http2_server.h`
 
 ```cpp
 struct H2cServerConfig {
@@ -557,7 +557,7 @@ struct H2cServerConfig {
 
 ### `H2cServerBuilder`
 
-`galay-http/server/galay-http2/http2_server.h` 中的 `H2cServerBuilder` 暴露：
+`galay-http2/server/http2_server.h` 中的 `H2cServerBuilder` 暴露：
 
 - `host` / `port` / `backlog`
 - `io_scheduler_count` / `parallel_scheduler_count`
@@ -589,7 +589,7 @@ builder 请求路由不可与 stream/active handler 或 static mounts 混用。
 
 ### `H2ClientConfig`
 
-来源：`galay-http/client/galay-http2/h2_client.h`
+来源：`galay-http2/client/h2_client.h`
 
 ```cpp
 struct H2ClientConfig {
@@ -650,7 +650,7 @@ auto stream = client.post("/echo", "hello", "text/plain");
 
 ### `H2ServerConfig`
 
-来源：`galay-http/server/galay-http2/http2_server.h`
+来源：`galay-http2/server/http2_server.h`
 
 ```cpp
 struct H2ServerConfig {
@@ -731,7 +731,7 @@ struct H2ServerConfig {
 
 ## HttpRouter 与静态文件配置
 
-来源：`galay-http/server/galay-http/http_router.h`、`galay-http/server/galay-http/file_settings.h`
+来源：`galay-http/server/http_router.h`、`galay-http/server/file_settings.h`
 
 ### `FileTransferMode`
 
@@ -843,7 +843,7 @@ public:
 
 ### `HttpRangeParser`
 
-来源：`galay-http/server/galay-http/http_range.h`
+来源：`galay-http/server/http_range.h`
 
 ```cpp
 enum class RangeType {

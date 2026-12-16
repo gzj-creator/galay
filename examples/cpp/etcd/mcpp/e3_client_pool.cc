@@ -1,8 +1,9 @@
-import galay.etcd;
 
-#include <galay/cpp/galay-kernel/core/runtime.h>
-
+#include <coroutine>
 #include <iostream>
+
+import galay.kernel;
+import galay.etcd;
 
 int main()
 {

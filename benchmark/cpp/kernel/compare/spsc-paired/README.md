@@ -73,7 +73,7 @@ Crossbeam 依赖仅供同目录其他 benchmark binary 使用。
   重试次数、命令、二进制 SHA-256 和两侧编译器版本。
 - 校准的最短时长安全底线为 `target_seconds * 3`，用于吸收短时频率波动；正式样本仍
   必须逐个不少于 `target_seconds`。
-- 当前两边都使用各自标准 Release 优化：CMake Release 为 `-O3 -DNDEBUG`，Cargo
+- 历史记录中两端均启用优化，C++ 使用 `-O3 -DNDEBUG`，Cargo
   release 为 `opt-level=3`；两边都不额外启用 LTO、PGO 或 native CPU 指令目标。
 - schema `galay.spsc.paired.v4` 的 `implementation`、`api_profile`、
   `comparison_scope`、`batch_size` 和 `backoff` 会由 runner 按 case 精确校验；旧 v2
@@ -89,35 +89,12 @@ total retry ratio 的 p50/p99 与 CI。跨参数结论必须完整覆盖 batch s
 
 ## 构建与运行
 
-以下命令仅用于读取历史 fixture；正式 CMake 已不再注册
-`benchmark_kernel_compare_spsc_paired`，因此不能作为当前对标复现入口。
-
-```bash
-rtk cmake -S . -B build-release \
-  -DCMAKE_BUILD_TYPE=Release -DGALAY_BUILD_BENCHMARKS=ON \
-  -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
-rtk cmake --build build-release \
-  --target benchmark_kernel_compare_spsc_paired -j
-rtk cargo +nightly build --release --locked --offline \
-  --manifest-path benchmark/cpp/kernel/compare/rust-channel/Cargo.toml \
-  --bin spsc_paired
-rtk python3 benchmark/cpp/kernel/compare/run_spsc_paired.py \
-  --cpp-binary build-release/benchmark/cpp/kernel/benchmark_kernel_compare_spsc_paired \
-  --rust-binary benchmark/cpp/kernel/compare/rust-channel/target/release/spsc_paired \
-  --output-dir benchmark-results/spsc-cap4096-yield \
-  --capacity 4096 --batch-size 64 --backoff yield
-```
-
-Rust 的 `unbounded-spsc 0.3.0` 使用 nightly feature，因此必须显式使用 `+nightly`。
-runner 会自动记录 `c++ --version` 与 `rustc +nightly -vV`，并生成 raw JSON、CSV 和
-summary JSON。正式 Linux 对照必须固定两个不同 CPU，使用相同 backoff，并为每组
-capacity/batch 参数使用独立输出目录，不得让后一次结果覆盖前一次结果。
+旧配对工具仅保留历史数据和校验约定。当前 mcpp 清单仅注册 Galay 单线程回归与 Boost.Asio 网络对照。
 
 单线程数据面回归项独立构建和运行，不参与 C++/Rust 胜负判断：
 
 ```bash
-rtk cmake --build build-release --target benchmark_kernel_spsc_ring_pingpong -j
-rtk proxy ./build-release/benchmark/cpp/kernel/benchmark_kernel_spsc_ring_pingpong
+mcpp run --profile benchmark --features kernel,benchmarks benchmark_kernel_spsc_ring_pingpong
 ```
 
 该目标固定使用 capacity `4096`、5000 万次往返和 3 轮中位数，并输出每轮

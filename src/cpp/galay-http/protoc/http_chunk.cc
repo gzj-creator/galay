@@ -1,4 +1,5 @@
 #include "http_chunk.h"
+#include "http_base.h"
 #include "../common/macro.hpp"
 #include <charconv>
 #include <limits>
@@ -47,7 +48,7 @@ bool is_valid_chunk_trailer_line(std::string_view line) noexcept
     }
     for (size_t i = colon + 1; i < line.size(); ++i) {
         const auto ch = static_cast<unsigned char>(line[i]);
-        if (ch == '\0' || ch == '\r' || ch == '\n') {
+        if (detail::is_invalid_field_byte(ch)) {
             return false;
         }
     }

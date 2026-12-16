@@ -1,5 +1,4 @@
-import galay.mysql;
-
+#include <coroutine>
 #include <atomic>
 #include <chrono>
 #include <expected>
@@ -7,8 +6,10 @@ import galay.mysql;
 #include <optional>
 #include <string>
 #include <thread>
-#include <galay/cpp/galay-kernel/core/runtime.h>
-#include "common/config.h"
+#include "../common/config.h"
+
+import galay.kernel;
+import galay.mysql;
 
 using namespace galay::kernel;
 using namespace galay::mysql;

@@ -5,6 +5,35 @@
 namespace galay::mcp::v2 {
 
 struct McpHttpServerTestAccess {
+    static bool cancel_registration()
+    {
+        McpHttpServer server("127.0.0.1", 0, 1, 0);
+        server.m_admission.store(0);
+        server.m_activeSubscriptions.store(0);
+        auto params = make_request_params(RequestMeta{}, R"({"notifications":{"toolsListChanged":true}})");
+        if (!params) return false;
+        JsonRpcRequest request;
+        request.id = 1;
+        request.method = Methods::SUBSCRIPTIONS_LISTEN;
+        request.params = std::move(*params);
+        auto encoded = request.encode();
+        if (!encoded) return false;
+        auto parsed = parse_request(*encoded);
+        if (!parsed) return false;
+
+        http::HttpConn connection{async::AsyncTcpSocket{}};
+        auto listener = server.listen(connection, *parsed);
+        auto* state = kernel::detail::TaskAccess::task_ref(listener).state();
+        if (!state || !state->m_handle) return false;
+        state->m_handle.resume();
+        if (server.m_activeSubscriptions.load() != 1 || server.m_registrations.empty()) return false;
+        if (!kernel::detail::destroy_task_frame(state)) return false;
+        if (!server.process_commands()) return false;
+        server.reap_subscriptions();
+        return !server.m_subscriptions && server.m_toolsSubscribers.empty() &&
+               server.m_activeSubscriptions.load() == 0;
+    }
+
     static bool run()
     {
         McpHttpServer server("127.0.0.1", 0, 1, 0);
@@ -61,6 +90,10 @@ struct McpHttpServerTestAccess {
 
 int main()
 {
+    if (!galay::mcp::v2::McpHttpServerTestAccess::cancel_registration()) {
+        std::cerr << "destroyed listener left a live registration" << std::endl;
+        return 1;
+    }
     if (!galay::mcp::v2::McpHttpServerTestAccess::run()) {
         std::cerr << "MCP owner command boundary failed" << std::endl;
         return 1;

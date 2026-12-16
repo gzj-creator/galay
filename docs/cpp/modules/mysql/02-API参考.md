@@ -29,7 +29,7 @@
 | 异步连接池 | `galay-mysql/async/conn_pool.h` | `examples/mysql/include/e3_pool.cc` | `test/mysql/t5_pool.cc` |
 | 同步客户端 | `galay-mysql/sync/mysql_client.h` | `examples/mysql/include/e2_query.cc`、`examples/mysql/include/e4_prepared.cc` | `test/mysql/t4_client.cc` |
 | 协议编码 / 认证辅助 | `galay-mysql/protoc/builder.h`、`galay-mysql/protoc/mysql_auth.h`、`galay-mysql/protoc/mysql_protocol.h`、`galay-mysql/protoc/mysql_packet.h` | `examples/mysql/include/e5_pipeline.cc` | `test/mysql/t1_protocol.cc`、`test/mysql/t2_auth.cc` |
-| monorepo target | `src/cpp/galay-mysql/CMakeLists.txt`、`galay::mysql` | 顶层 `CMakeLists.txt` 的 `GALAY_BUILD_MYSQL` | `test/mysql/CMakeLists.txt` |
+| mcpp | `mcpp.toml` | `mysql,examples` | `mcpp test --profile release mysql/` |
 
 - 当 import / module 构建路径启用时，对应示例也存在于 `examples/cpp/mysql/mcpp/`。
 - 回答“这个 API 在哪有真实消费者”时，应优先回到上表中的 examples / tests，再回到 Markdown 说明。
@@ -863,20 +863,18 @@ public:
 - 供 `.cppm` 模块接口与 import 示例复用同一组 global module fragment 依赖
 - 不额外导出独立的 callable API
 
-## monorepo target
+## 外部工程
 
-当前 monorepo 内部链接方式为：
+在应用的 `mcpp.toml` 中引用相邻的 Galay 工作区。先在 Galay 仓库中初始化 `thirdparty/serde` 子模块。
 
-```cmake
-target_link_libraries(app PRIVATE galay::mysql)
+```toml
+[dependencies]
+gzj-creator.galay = { path = "../galay", features = ["mysql"] }
 ```
-
-当前 `src/cpp/galay-mysql/CMakeLists.txt` 定义 `mysql` target 和 `galay::mysql` alias；本页不把旧独立仓库安装包路径作为当前 monorepo 的事实。
-
 ## 使用备注
 
 - 同步 `close()` 是普通函数；异步 `close()` 需要 `co_await client.close();`
 - `pipeline()` 直接接受 `std::span<const std::string_view>`；`batch()` 接受更底层的 `MysqlCommandView`
 - 异步 `stmt_execute()` 同时支持 `std::string` 与 `std::string_view` 参数层
 - `AsyncMysqlClient::ring_buffer()` / `parser()` / `encoder()` 等 accessor 已经是公开面，适合高级扩展或测试观察
-- import / module 文档里的 target 名应与 `examples/CMakeLists.txt` 真实 target 保持一致，不再使用额外别名
+- 示例名与所需 feature 见 `mcpp.toml`。

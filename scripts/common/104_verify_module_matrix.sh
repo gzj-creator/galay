@@ -2,73 +2,23 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+cd "${root}"
 
-minimal_build="${root}/build/verify-minimal"
-protocol_build="${root}/build/verify-protocols-no-ssl"
-ssl_build="${root}/build/verify-ssl"
+check_features() {
+  local features="$1" expects_ssl="$2" bin_dir
+  bin_dir="$(scripts/common/107_mcpp.py --bin-dir --release --strict --features "${features}" -j "${MCPP_JOBS:-4}")"
+  python3 - "${bin_dir}/../resolution.json" "${expects_ssl}" <<'CHECK'
+import json
+import sys
 
-rm -rf "${minimal_build}" "${protocol_build}" "${ssl_build}"
+with open(sys.argv[1]) as source:
+    packages = json.load(source)["graph"]["packages"]
+resolved = {p["package"]["name"] for p in packages}
+if ("openssl" in resolved) != (sys.argv[2] == "yes"):
+    raise SystemExit(f"Unexpected OpenSSL dependency selection in {resolved}")
+CHECK
+}
 
-cmake -S "${root}" -B "${minimal_build}" \
-  -DGALAY_BUILD_UTILS=ON \
-  -DGALAY_BUILD_KERNEL=ON \
-  -DGALAY_BUILD_SSL=OFF \
-  -DGALAY_BUILD_HTTP=OFF \
-  -DGALAY_BUILD_WS=OFF \
-  -DGALAY_BUILD_HTTP2=OFF \
-  -DGALAY_BUILD_REDIS=OFF \
-  -DGALAY_BUILD_ETCD=OFF \
-  -DGALAY_BUILD_MONGO=OFF \
-  -DGALAY_BUILD_MYSQL=OFF \
-  -DGALAY_BUILD_POSTGRES=OFF \
-  -DGALAY_BUILD_RPC=OFF \
-  -DGALAY_BUILD_MCP=OFF \
-  -DGALAY_BUILD_TRACING=OFF \
-  -DBUILD_TESTING=OFF
-cmake --build "${minimal_build}" --target galay-utils galay-kernel -j "${jobs}"
-if grep -E 'OpenSSL|OPENSSL' "${minimal_build}/CMakeCache.txt" >/dev/null; then
-  echo "minimal build unexpectedly probed OpenSSL" >&2
-  exit 1
-fi
-
-cmake -S "${root}" -B "${protocol_build}" \
-  -DGALAY_BUILD_UTILS=ON \
-  -DGALAY_BUILD_KERNEL=ON \
-  -DGALAY_BUILD_HTTP=ON \
-  -DGALAY_BUILD_WS=ON \
-  -DGALAY_BUILD_HTTP2=ON \
-  -DGALAY_BUILD_SSL=OFF \
-  -DGALAY_BUILD_REDIS=ON \
-  -DGALAY_BUILD_ETCD=OFF \
-  -DGALAY_BUILD_MONGO=OFF \
-  -DGALAY_BUILD_MYSQL=OFF \
-  -DGALAY_BUILD_POSTGRES=OFF \
-  -DGALAY_BUILD_RPC=OFF \
-  -DGALAY_BUILD_MCP=OFF \
-  -DGALAY_BUILD_TRACING=OFF \
-  -DBUILD_TESTING=OFF
-cmake --build "${protocol_build}" --target galay-http galay-ws galay-http2 galay-redis -j "${jobs}"
-if grep -E 'OpenSSL|OPENSSL' "${protocol_build}/CMakeCache.txt" >/dev/null; then
-  echo "protocol modules without SSL unexpectedly probed OpenSSL" >&2
-  exit 1
-fi
-
-cmake -S "${root}" -B "${ssl_build}" \
-  -DGALAY_BUILD_UTILS=ON \
-  -DGALAY_BUILD_KERNEL=ON \
-  -DGALAY_BUILD_SSL=ON \
-  -DGALAY_BUILD_HTTP=ON \
-  -DGALAY_BUILD_WS=ON \
-  -DGALAY_BUILD_HTTP2=ON \
-  -DGALAY_BUILD_REDIS=ON \
-  -DGALAY_BUILD_ETCD=OFF \
-  -DGALAY_BUILD_MONGO=OFF \
-  -DGALAY_BUILD_MYSQL=OFF \
-  -DGALAY_BUILD_POSTGRES=OFF \
-  -DGALAY_BUILD_RPC=OFF \
-  -DGALAY_BUILD_MCP=OFF \
-  -DGALAY_BUILD_TRACING=OFF \
-  -DBUILD_TESTING=OFF
-cmake --build "${ssl_build}" --target galay-ssl galay-http galay-ws galay-http2 galay-redis -j "${jobs}"
-grep -E 'OpenSSL|OPENSSL' "${ssl_build}/CMakeCache.txt" >/dev/null
+check_features kernel no
+check_features http,websocket,http2,redis no
+check_features http,websocket,http2,redis,ssl yes

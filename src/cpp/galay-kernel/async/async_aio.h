@@ -15,11 +15,15 @@
 #ifndef GALAY_KERNEL_ASYNC_AIO_H
 #define GALAY_KERNEL_ASYNC_AIO_H
 
+#include "../common/kernel_config.h"
+
 #ifdef USE_EPOLL
 
 #include "../core/io_scheduler.hpp"
 #include "../core/waker.h"
 #include "../common/error.h"
+#include "../common/file_descriptor.h"
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <expected>
@@ -33,11 +37,28 @@
 namespace galay::async
 {
 
+// The eventfd and libaio queue have a single consumer. Committed batches
+// keep both resources alive independently of the AsyncAio facade.
+struct AioContext {
+    explicit AioContext(int max_events);
+    ~AioContext();
+    void reset_queue() noexcept;
+
+    galay::kernel::IOController controller{GHandle::invalid()};
+    io_context_t queue = nullptr;
+    int setup_error = 0;
+    int capacity;
+    std::atomic<bool> busy{false};
+};
+
 struct AioBatchState {
-    galay::kernel::IOController* m_controller = nullptr;
-    galay::kernel::Scheduler* m_scheduler = nullptr;
+    std::shared_ptr<AioContext> m_context;
+    std::shared_ptr<galay::kernel::FileDescriptor> m_file;
+    // Only the IO owner publishes and consumes this registration reference.
+    // Foreign destructors may abandon the result but cannot deregister IO.
+    std::shared_ptr<AioBatchState> m_registration;
+    std::atomic<bool> m_abandoned{false};
     io_context_t m_aio_ctx = nullptr;
-    int m_event_fd = -1;
     uint32_t m_batch_gen = 0;
     std::vector<struct iocb> m_pending_cbs;
     std::vector<struct iocb*> m_pending_ptrs;
@@ -47,7 +68,6 @@ struct AioBatchState {
     galay::kernel::Waker m_waker;
     std::vector<ssize_t> m_results;
     std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;
-    bool m_registered = false;
 
     int submit_remaining() noexcept {
         while (m_submitted_count < m_pending_count) {
@@ -60,61 +80,15 @@ struct AioBatchState {
             if (ret == -EINTR) {
                 continue;
             }
-            if (ret == -EAGAIN && m_submitted_count > 0) {
+            if (ret == -EAGAIN && m_submitted_count > m_completed_count) {
                 return 0;
             }
             return ret < 0 ? ret : -EAGAIN;
         }
         return 0;
     }
-
-    void cancel_in_flight() noexcept {
-        if (m_aio_ctx == nullptr || m_completed_count >= m_submitted_count) {
-            return;
-        }
-        for (size_t i = 0; i < m_submitted_count; ++i) {
-            struct io_event ev{};
-            (void)io_cancel(m_aio_ctx, &m_pending_cbs[i], &ev);
-        }
-        struct io_event drain_evs[32];
-        timespec zero_ts{0, 0};
-        while (io_getevents(m_aio_ctx, 0, 32, drain_evs, &zero_ts) > 0) {
-        }
-        if (m_event_fd >= 0) {
-            uint64_t counter = 0;
-            // Best-effort nonblocking drain of stale eventfd notifications after cancellation.
-            const ssize_t drained = ::read(m_event_fd, &counter, sizeof(counter));
-            (void)drained;
-        }
-    }
-
-    void unregister_if_needed() noexcept {
-        if (!m_registered || m_controller == nullptr) {
-            m_registered = false;
-            m_waker.reset();
-            return;
-        }
-        m_registered = false;
-        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == this) {
-            if (m_scheduler != nullptr &&
-                m_scheduler->type() == galay::kernel::kIOScheduler &&
-                galay::kernel::detail::current_scheduler() == m_scheduler) {
-                auto* io_scheduler =
-                    static_cast<galay::kernel::IOSchedulerBackend*>(m_scheduler);
-                if (io_scheduler->remove(m_controller, galay::kernel::IOController::READ) < 0) {
-                    // 后端已记录移除错误；继续清理 awaitable 指针防悬垂。
-                }
-            }
-            m_controller->remove_awaitable(::IOEventType::AIO);
-        }
-        cancel_in_flight();
-        m_waker.reset();
-    }
 };
-/**
- * @brief AIO 文件打开模式
- * @details 基于 `O_DIRECT` 打开文件，要求调用方使用对齐缓冲区。
- */
+
 /**
  * @brief AIO 操作的文件打开模式
  *
@@ -136,18 +110,7 @@ class AsyncAio;
  * @brief AIO 提交结果的可等待对象
  */
 struct AioCommitAwaitable {
-    /**
-     * @brief 构造批量 AIO 提交等待体
-     * @param controller 关联的 IO 控制器
-     * @param aio_ctx libaio 上下文
-     * @param event_fd 用于完成通知的 eventfd
-     * @param pending_cbs 本次待提交的 iocb 对象集合，所有权转移到等待体以防挂起期悬垂
-     */
-    AioCommitAwaitable(galay::kernel::IOController* controller,
-                       io_context_t aio_ctx, int event_fd,
-                       std::vector<struct iocb>&& pending_cbs);
-
-    AioCommitAwaitable(AioCommitAwaitable&& other) noexcept;
+    AioCommitAwaitable(AioCommitAwaitable&& other) noexcept = default;
     AioCommitAwaitable& operator=(AioCommitAwaitable&& other) noexcept;
     ~AioCommitAwaitable() noexcept;
 
@@ -181,20 +144,20 @@ public:
      */
     std::expected<std::vector<ssize_t>, galay::kernel::IOError> await_resume();
 
-    std::shared_ptr<AioBatchState> m_state;  ///< 引用计数批次状态，保证挂起协程提前销毁不产生悬垂指针
-    galay::kernel::IOController* m_controller = nullptr;  ///< 关联的 IO 控制器
-    io_context_t m_aio_ctx = nullptr;  ///< libaio 上下文
-    int m_event_fd = -1;  ///< 完成通知用 eventfd
-    size_t m_pending_count = 0;  ///< 本次需要提交的操作数
-    galay::kernel::Waker m_waker;  ///< 完成后恢复提交协程的唤醒器
-    std::expected<std::vector<ssize_t>, galay::kernel::IOError> m_result;  ///< 同步短路结果
+private:
+    friend class AsyncAio;
+    AioCommitAwaitable(std::shared_ptr<AioContext> context,
+                       std::shared_ptr<galay::kernel::FileDescriptor> file,
+                       std::vector<struct iocb>&& pending_cbs);
+
+    std::shared_ptr<AioBatchState> m_state;
 };
 
 /**
  * @brief Linux AIO 风格的异步文件操作
  *
  * 使用方式:
- *   AsyncAio file(scheduler);
+ *   AsyncAio file;
  *   file.open("test.txt", AioOpenMode::Read);
  *
  *   // 准备多个操作
@@ -225,7 +188,7 @@ public:
     /**
      * @brief 析构函数；关闭文件并销毁 AIO 上下文
      */
-    ~AsyncAio();
+    ~AsyncAio() = default;
 
     AsyncAio(const AsyncAio&) = delete;
     AsyncAio& operator=(const AsyncAio&) = delete;
@@ -234,14 +197,14 @@ public:
      * @brief 移动构造函数；转移所有资源的所有权
      * @param other 被移动的对象；移动后处于无效状态
      */
-    AsyncAio(AsyncAio&& other) noexcept;
+    AsyncAio(AsyncAio&& other) noexcept = default;
 
     /**
      * @brief 移动赋值运算符；先释放当前资源再转移
      * @param other 被移动的对象
      * @return 当前对象的引用
      */
-    AsyncAio& operator=(AsyncAio&& other) noexcept;
+    AsyncAio& operator=(AsyncAio&& other) noexcept = default;
 
     /**
      * @brief 以指定模式打开文件（强制使用 O_DIRECT）
@@ -251,7 +214,7 @@ public:
      * @param permissions 文件创建权限（默认 0644）
      * @return 成功返回 void，失败返回 IOError
      *
-     * @note 若对象已持有文件，成功打开后会关闭并替换旧 fd；打开失败时保留旧 fd。
+     * @note 若已打开文件则返回 kAlreadyOpen，保持原文件不变。
      * @note 后续所有 I/O 操作均需要缓冲区对齐
      */
     std::expected<void, galay::kernel::IOError> open(
@@ -295,7 +258,7 @@ public:
      * @brief 提交所有累积的操作并返回一个可等待对象
      * @return AioCommitAwaitable，会挂起直到所有操作完成
      *
-     * @note 待处理 iocb 的所有权转移到可等待对象
+     * @note 等待体持有文件和队列。缓冲区由调用方持有至 IO 完成；同一队列只允许一个在途批次。
      */
     AioCommitAwaitable commit();
 
@@ -306,7 +269,7 @@ public:
     void clear();
 
     /**
-     * @brief 关闭文件描述符（不销毁 AIO 上下文）
+     * @brief 丢弃未提交操作并释放文件，已提交批次独立持有文件至完成
      * @return 无返回值
      */
     void close();
@@ -315,13 +278,13 @@ public:
      * @brief 获取底层文件句柄
      * @return 当前的 GHandle
      */
-    GHandle handle() const { return m_handle; }
+    GHandle handle() const { return m_file ? GHandle{.fd = m_file->get()} : GHandle::invalid(); }
 
     /**
      * @brief 检查文件当前是否已打开且有效
      * @return 如果文件描述符有效则返回 true
      */
-    bool is_valid() const { return m_handle.fd >= 0; }
+    bool is_valid() const { return m_file && m_file->valid(); }
 
     /**
      * @brief 获取当前文件大小
@@ -354,18 +317,12 @@ public:
      * @brief 获取内部 IO 控制器（用于高级操作）
      * @return IOController 指针
      */
-    galay::kernel::IOController* get_controller() { return m_controller.get(); }
+    galay::kernel::IOController* get_controller() { return m_context ? &m_context->controller : nullptr; }
 
 private:
-    GHandle m_handle;  ///< 当前文件句柄
-    std::unique_ptr<galay::kernel::IOController> m_controller;  ///< 批量提交完成通知使用的 IO 控制器
-
-    io_context_t m_aio_ctx;  ///< libaio 上下文
-    int m_event_fd;  ///< 完成通知 eventfd
-    int m_max_events;  ///< libaio 队列深度上限
-
-    std::vector<struct iocb> m_pending_cbs;  ///< 待提交操作对象集合
-    std::vector<struct iocb*> m_pending_ptrs;  ///< 指向 m_pending_cbs 的提交指针数组
+    std::shared_ptr<AioContext> m_context;
+    std::shared_ptr<galay::kernel::FileDescriptor> m_file;
+    std::vector<struct iocb> m_pending_cbs;
 };
 
 } // namespace galay::async
@@ -375,85 +332,50 @@ namespace galay::async {
 template <typename Promise>
 inline bool AioCommitAwaitable::await_suspend(std::coroutine_handle<Promise> handle)
 {
-    m_waker = galay::kernel::Waker(handle);
-
-    if (!m_state || m_pending_count == 0) {
-        m_result = std::vector<ssize_t>{};
+    if (await_ready()) return false;
+    auto& state = *m_state;
+    auto fail = [&](galay::kernel::IOError error) {
+        state.m_result = std::unexpected(error);
         return false;
-    }
-
-    auto scheduler = m_waker.get_scheduler();
-    if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler) {
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
-        return false;
-    }
-    if (m_controller == nullptr || !m_aio_ctx || m_event_fd < 0) {
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kParamInvalid, EINVAL));
-        return false;
-    }
-
-    auto* io_scheduler = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
-    auto batch_state = m_state;
-    batch_state->m_controller = m_controller;
-    batch_state->m_scheduler = scheduler;
-    batch_state->m_waker = m_waker;
-    batch_state->m_completed_count = 0;
-
-    m_controller->m_handle.fd = m_event_fd;
-    if (!m_controller->fill_awaitable(::IOEventType::AIO, batch_state.get())) {
-        batch_state->m_waker.reset();
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kParamInvalid, EINVAL));
-        return false;
-    }
-    batch_state->m_registered = true;
-    const int add_ret = io_scheduler->add_file_read(m_controller);
-    if (add_ret < 0) {
-        batch_state->unregister_if_needed();
-        const uint32_t sys_code = (add_ret != -1)
-            ? static_cast<uint32_t>(-add_ret)
-            : static_cast<uint32_t>(errno);
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kReadFailed, sys_code));
-        return false;
-    }
-
-    const auto rollback_registration = [&]() -> int {
-        const int remove_ret = io_scheduler->remove(m_controller, galay::kernel::IOController::READ);
-        batch_state->m_registered = false;
-        if (m_controller->m_awaitable[galay::kernel::IOController::READ] == batch_state.get()) {
-            m_controller->remove_awaitable(::IOEventType::AIO);
-        }
-        batch_state->m_waker.reset();
-        return remove_ret;
     };
-
-    // Purge any stale events left in shared aio_ctx from an earlier cancelled commit.
-    {
-        struct io_event stale_evs[32];
-        timespec zero_ts{0, 0};
-        while (io_getevents(m_aio_ctx, 0, 32, stale_evs, &zero_ts) > 0) {
-        }
-        uint64_t stale_cnt = 0;
-        const ssize_t drained = ::read(m_event_fd, &stale_cnt, sizeof(stale_cnt));
-        (void)drained;
+    galay::kernel::Waker waker(handle);
+    auto* scheduler = waker.get_scheduler();
+    if (scheduler == nullptr || scheduler->type() != galay::kernel::kIOScheduler ||
+        galay::kernel::detail::current_scheduler() != scheduler) {
+        return fail(galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
+    }
+    if (!state.m_context || !state.m_file) {
+        return fail(galay::kernel::IOError(galay::kernel::kClosed, EBADF));
+    }
+    auto& context = *state.m_context;
+    if (context.busy.exchange(true, std::memory_order_acquire)) {
+        return fail(galay::kernel::IOError(galay::kernel::kNotReady, EBUSY));
+    }
+    if (!context.queue || context.controller.m_handle.fd < 0) {
+        const auto error = context.setup_error;
+        context.busy.store(false, std::memory_order_release);
+        return fail(galay::kernel::IOError(galay::kernel::kNotReady, error));
     }
 
-    batch_state->m_submitted_count = 0;
-    batch_state->m_results.assign(batch_state->m_pending_count, 0);
-    const int ret = batch_state->submit_remaining();
-    if (ret < 0) {
-        batch_state->cancel_in_flight();
-        const int remove_ret = rollback_registration();
-        const uint32_t submit_sys_code = static_cast<uint32_t>(-ret);
-        const uint32_t sys_code = (submit_sys_code != 0 || remove_ret >= 0)
-            ? submit_sys_code
-            : ((remove_ret != -1) ? static_cast<uint32_t>(-remove_ret) : static_cast<uint32_t>(errno));
-        m_result = std::unexpected(
-            galay::kernel::IOError(galay::kernel::kWriteFailed, sys_code));
-        return false;
+    auto* owner = static_cast<galay::kernel::IOSchedulerBackend*>(scheduler);
+    state.m_aio_ctx = context.queue;
+    state.m_waker = std::move(waker);
+    state.m_registration = m_state;
+    const int registered = owner->add_aio(&context.controller, &state);
+    if (registered < 0) {
+        state.m_registration.reset();
+        state.m_waker.reset();
+        context.busy.store(false, std::memory_order_release);
+        return fail(galay::kernel::IOError(galay::kernel::kReadFailed, -registered));
+    }
+    const int submitted = state.submit_remaining();
+    if (submitted < 0) {
+        state.m_result = std::unexpected(galay::kernel::IOError(galay::kernel::kWriteFailed, -submitted));
+        // Finish any partial submission before returning the borrowed buffers.
+        if (state.m_submitted_count == 0) {
+            owner->detach_aio(&context.controller).reset();
+            return false;
+        }
     }
     return true;
 }

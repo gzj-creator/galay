@@ -151,7 +151,7 @@ namespace galay::redis
             galay::kernel::InlineIoTimeoutTimer m_config_inline_timer{};
             galay::kernel::TimeoutTimer::ptr m_config_fallback_timer{};
             galay::kernel::Scheduler* m_config_scheduler = nullptr;
-            PoolT* m_pool = nullptr;
+            std::shared_ptr<typename PoolT::State> m_pool;
             std::chrono::steady_clock::time_point m_start_time{};
             std::chrono::milliseconds m_timeout_override{-1};
             State m_state = State::Invalid;

@@ -57,7 +57,7 @@ bool configure_benchmark_tls_context(SslContext& ctx) {
 }
 
 std::string benchmark_cert_path(const char* name) {
-    return std::string(GALAY_SSL_BENCHMARK_CERT_DIR) + "/" + name;
+    return std::string("test/cpp/ssl/certs") + "/" + name;
 }
 
 bool parse_int(const char* text, int minValue, int* value) {

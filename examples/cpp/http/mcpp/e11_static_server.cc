@@ -1,4 +1,5 @@
-#include "common/example_common.h"
+#include <coroutine>
+#include "../common/example_common.h"
 
 #include <chrono>
 #include <cstdlib>
@@ -6,6 +7,7 @@
 #include <string>
 #include <thread>
 
+import galay.kernel;
 import galay.http;
 
 using namespace galay::http;

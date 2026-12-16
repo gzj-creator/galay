@@ -99,12 +99,25 @@ namespace galay::redis
     #include "../details/pool_awaitable.inl"
 
     template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::BasicRedisConnectionPool(
+    InitAwaitableT
+    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::initialize()
+    {
+        return InitAwaitableT(*this);
+    }
+
+    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
+    AcquireAwaitableT
+    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::acquire()
+    {
+        return AcquireAwaitableT(*this);
+    }
+
+    template <typename ClientT, typename ConfigT>
+    detail::RedisPoolState<ClientT, ConfigT>::RedisPoolState(
         IOScheduler* scheduler,
         ConfigT config)
         : m_scheduler(scheduler)
         , m_config(std::move(config))
-        , m_alive_token(std::make_shared<std::atomic<bool>>(true))
         , m_owner_lifo_state(std::make_shared<OwnerLifoState>())
         , m_use_asymmetric_barrier(
               galay::kernel::detail::asymmetric_memory_barrier_support().has_value())
@@ -122,36 +135,9 @@ namespace galay::redis
                        m_config.initial_connections);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::~BasicRedisConnectionPool()
-    {
-        if (m_alive_token) {
-            m_alive_token->store(false, std::memory_order_release);
-        }
-        if (m_is_initialized.load(std::memory_order_acquire) &&
-            !m_is_shutting_down.load(std::memory_order_acquire)) {
-            REDIS_LOG_WARN("[client]", "Connection pool destroyed without proper shutdown");
-            shutdown();
-        }
-    }
-
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    InitAwaitableT
-    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::initialize()
-    {
-        return InitAwaitableT(*this);
-    }
-
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    AcquireAwaitableT
-    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::acquire()
-    {
-        return AcquireAwaitableT(*this);
-    }
-
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
+    template <typename ClientT, typename ConfigT>
     RedisVoidResult
-    BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::initialize_sync()
+    detail::RedisPoolState<ClientT, ConfigT>::initialize_sync()
     {
         if (m_is_shutting_down.load(std::memory_order_acquire)) {
             return std::unexpected(RedisError(
@@ -168,8 +154,8 @@ namespace galay::redis
         return {};
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::record_lease_acquired(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::record_lease_acquired(
         bool on_owner) noexcept
     {
         if (on_owner) {
@@ -205,8 +191,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::record_lease_released(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::record_lease_released(
         bool on_owner) noexcept
     {
         if (on_owner) {
@@ -222,8 +208,8 @@ namespace galay::redis
         m_shared_active_delta.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::record_active_abandoned(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::record_active_abandoned(
         bool on_owner) noexcept
     {
         if (on_owner) {
@@ -235,8 +221,8 @@ namespace galay::redis
         m_shared_active_delta.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    auto BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::try_pop_owner_lifo() noexcept
+    template <typename ClientT, typename ConfigT>
+    auto detail::RedisPoolState<ClientT, ConfigT>::try_pop_owner_lifo() noexcept
         -> std::shared_ptr<PooledConnectionType>
     {
         if (!m_owner_lifo_state) {
@@ -244,13 +230,9 @@ namespace galay::redis
         }
         auto& lifo = m_owner_lifo_state->lifo;
         while (!lifo.empty()) {
-            PooledConnectionType* raw = lifo.back();
+            auto conn = std::move(lifo.back());
             lifo.pop_back();
             m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
-            if (raw == nullptr) {
-                continue;
-            }
-            std::shared_ptr<PooledConnectionType> conn = std::move(raw->m_idle_self);
             if (conn && !conn->is_closed() && conn->is_healthy() && !conn->is_dirty()) {
                 return conn;
             }
@@ -261,8 +243,8 @@ namespace galay::redis
         return nullptr;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::push_owner_lifo(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::push_owner_lifo(
         std::shared_ptr<PooledConnectionType> conn) noexcept
     {
         if (!conn || !m_owner_lifo_state) {
@@ -273,9 +255,7 @@ namespace galay::redis
             return;
         }
         conn->update_last_used();
-        PooledConnectionType* raw = conn.get();
-        raw->m_idle_self = std::move(conn);
-        m_owner_lifo_state->lifo.push_back(raw);
+        m_owner_lifo_state->lifo.push_back(std::move(conn));
         m_owner_idle_count.store(m_owner_lifo_state->lifo.size(), std::memory_order_release);
         if (m_use_asymmetric_barrier) [[likely]] {
             galay::kernel::detail::asymmetric_light_barrier();
@@ -288,10 +268,10 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::schedule_owner_lifo_flush() noexcept
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::schedule_owner_lifo_flush() noexcept
     {
-        if (m_scheduler == nullptr || m_alive_token == nullptr ||
+        if (m_scheduler == nullptr ||
             m_is_shutting_down.load(std::memory_order_acquire) ||
             m_owner_idle_count.load(std::memory_order_acquire) == 0) {
             return;
@@ -299,7 +279,7 @@ namespace galay::redis
         if (!m_owner_flush_scheduled.exchange(true, std::memory_order_acq_rel)) {
             const bool scheduled = galay::kernel::schedule_task(
                 m_scheduler,
-                flush_owner_lifo_task(m_alive_token));
+                flush_owner_lifo_task(this->shared_from_this()));
             if (!scheduled) {
                 m_owner_flush_scheduled.store(false, std::memory_order_release);
                 REDIS_LOG_DEBUG("[client]", "Owner scheduler unavailable for LIFO shard flush");
@@ -307,8 +287,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::enable_multi_scheduler_mode() noexcept
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::enable_multi_scheduler_mode() noexcept
     {
         const uint8_t state = m_multi_scheduler_state.load(std::memory_order_acquire);
         if ((state & kMultiBarrierDone) == 0) {
@@ -326,18 +306,18 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    Task<void> BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::flush_owner_lifo_task(
-        std::shared_ptr<std::atomic<bool>> alive_token)
+    template <typename ClientT, typename ConfigT>
+    Task<void> detail::RedisPoolState<ClientT, ConfigT>::flush_owner_lifo_task(
+        std::shared_ptr<RedisPoolState> pool)
     {
-        if (alive_token != nullptr && alive_token->load(std::memory_order_acquire)) {
-            flush_owner_lifo_on_owner();
+        if (!pool->m_is_shutting_down.load(std::memory_order_acquire)) {
+            pool->flush_owner_lifo_on_owner();
         }
         co_return;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    Task<void> BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::shutdown_owner_lifo_on_owner_task(
+    template <typename ClientT, typename ConfigT>
+    Task<void> detail::RedisPoolState<ClientT, ConfigT>::shutdown_owner_lifo_on_owner_task(
         std::shared_ptr<OwnerLifoState> lifo_state)
     {
         if (!lifo_state) {
@@ -345,12 +325,8 @@ namespace galay::redis
         }
         lifo_state->closed = true;
         while (!lifo_state->lifo.empty()) {
-            PooledConnectionType* raw = lifo_state->lifo.back();
+            auto conn = std::move(lifo_state->lifo.back());
             lifo_state->lifo.pop_back();
-            if (raw == nullptr) {
-                continue;
-            }
-            auto conn = std::move(raw->m_idle_self);
             if (!conn) {
                 continue;
             }
@@ -366,8 +342,8 @@ namespace galay::redis
         co_return;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::flush_owner_lifo_on_owner() noexcept
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::flush_owner_lifo_on_owner() noexcept
     {
         if (!is_on_owner_scheduler() || !m_owner_lifo_state) {
             return;
@@ -376,13 +352,9 @@ namespace galay::redis
         for (;;) {
             m_owner_flush_scheduled.store(false, std::memory_order_release);
             while (!lifo.empty()) {
-                PooledConnectionType* raw = lifo.back();
+                auto conn = std::move(lifo.back());
                 lifo.pop_back();
                 m_owner_idle_count.store(lifo.size(), std::memory_order_relaxed);
-                if (raw == nullptr) {
-                    continue;
-                }
-                std::shared_ptr<PooledConnectionType> conn = std::move(raw->m_idle_self);
                 if (!conn) {
                     continue;
                 }
@@ -402,8 +374,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::record_acquire_stats(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::record_acquire_stats(
         std::chrono::steady_clock::time_point start_time)
     {
         const auto elapsed = std::chrono::steady_clock::now() - start_time;
@@ -421,14 +393,14 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    size_t BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::idle_shard_index() const noexcept
+    template <typename ClientT, typename ConfigT>
+    size_t detail::RedisPoolState<ClientT, ConfigT>::idle_shard_index() const noexcept
     {
         return mixed_thread_shard_index(this, kIdleShardCount);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    auto BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::try_acquire_available(
+    template <typename ClientT, typename ConfigT>
+    auto detail::RedisPoolState<ClientT, ConfigT>::try_acquire_available(
         bool allow_unconnected) -> std::shared_ptr<PooledConnectionType>
     {
         if (!is_on_owner_scheduler() &&
@@ -461,8 +433,8 @@ namespace galay::redis
         return nullptr;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    auto BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::create_connection_slot()
+    template <typename ClientT, typename ConfigT>
+    auto detail::RedisPoolState<ClientT, ConfigT>::create_connection_slot()
         -> std::shared_ptr<PooledConnectionType>
     {
         size_t current = m_live_connections.load(std::memory_order_acquire);
@@ -490,8 +462,8 @@ namespace galay::redis
         return nullptr;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::schedule_client_close(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::schedule_client_close(
         std::shared_ptr<ClientT> client) noexcept
     {
         if (!client || !client->has_active_socket()) {
@@ -516,8 +488,8 @@ namespace galay::redis
         client->set_closed(true);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::destroy_connection_slot_internal(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::destroy_connection_slot_internal(
         std::shared_ptr<PooledConnectionType>& conn,
         bool notify_waiters)
     {
@@ -534,15 +506,15 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::destroy_connection_slot(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::destroy_connection_slot(
         std::shared_ptr<PooledConnectionType>& conn)
     {
         destroy_connection_slot_internal(conn, true);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    bool BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::fail_one_waiter(
+    template <typename ClientT, typename ConfigT>
+    bool detail::RedisPoolState<ClientT, ConfigT>::fail_one_waiter(
         const RedisError& error)
     {
         std::shared_ptr<WaiterType> waiter;
@@ -564,15 +536,15 @@ namespace galay::redis
         return false;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    Task<void> BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::fulfill_waiter_with_slot(
-        std::shared_ptr<PooledConnectionType> slot,
-        std::shared_ptr<std::atomic<bool>> alive_token)
+    template <typename ClientT, typename ConfigT>
+    Task<void> detail::RedisPoolState<ClientT, ConfigT>::fulfill_waiter_with_slot(
+        std::shared_ptr<RedisPoolState> pool,
+        std::shared_ptr<PooledConnectionType> slot)
     {
         if (!slot || !slot->get()) {
             co_return;
         }
-        if (!alive_token || !alive_token->load(std::memory_order_acquire)) {
+        if (pool->m_is_shutting_down.load(std::memory_order_acquire)) {
             auto close_res = co_await slot->get()->close();
             if (!close_res && !slot->get()->is_closed()) {
                 REDIS_LOG_DEBUG("[client]", "Aborted refill slot close failed: {}",
@@ -582,23 +554,22 @@ namespace galay::redis
         }
 
         RedisConnectOptions options;
-        options.username = m_config.username;
-        options.password = m_config.password;
-        options.db_index = m_config.db_index;
-        options.version = m_config.version;
+        options.username = pool->m_config.username;
+        options.password = pool->m_config.password;
+        options.db_index = pool->m_config.db_index;
+        options.version = pool->m_config.version;
 
         RedisVoidResult connect_res;
-        if (m_config.connect_timeout >= std::chrono::milliseconds(0)) {
+        if (pool->m_config.connect_timeout >= std::chrono::milliseconds(0)) {
             connect_res = co_await slot->get()
-                              ->connect(m_config.host, m_config.port, std::move(options))
-                              .timeout(m_config.connect_timeout);
+                              ->connect(pool->m_config.host, pool->m_config.port, std::move(options))
+                              .timeout(pool->m_config.connect_timeout);
         } else {
             connect_res = co_await slot->get()->connect(
-                m_config.host, m_config.port, std::move(options));
+                pool->m_config.host, pool->m_config.port, std::move(options));
         }
 
-        if (!alive_token->load(std::memory_order_acquire) ||
-            m_is_shutting_down.load(std::memory_order_acquire)) {
+        if (pool->m_is_shutting_down.load(std::memory_order_acquire)) {
             auto close_res = co_await slot->get()->close();
             if (!close_res && !slot->get()->is_closed()) {
                 REDIS_LOG_DEBUG("[client]", "Shutdown refill slot close failed: {}",
@@ -608,10 +579,10 @@ namespace galay::redis
         }
 
         if (!connect_res) {
-            destroy_connection_slot_internal(slot, false);
-            const bool failed_waiter = fail_one_waiter(connect_res.error());
-            if (failed_waiter && m_waiting_requests.load(std::memory_order_acquire) > 0) {
-                notify_waiter_on_capacity_freed();
+            pool->destroy_connection_slot_internal(slot, false);
+            const bool failed_waiter = pool->fail_one_waiter(connect_res.error());
+            if (failed_waiter && pool->m_waiting_requests.load(std::memory_order_acquire) > 0) {
+                pool->notify_waiter_on_capacity_freed();
             }
             co_return;
         }
@@ -619,12 +590,12 @@ namespace galay::redis
         slot->set_healthy(true);
         slot->update_last_used();
         std::shared_ptr<WaiterType> waiter_to_wake;
-        if (complete_one_waiter(slot, waiter_to_wake)) {
+        if (pool->complete_one_waiter(slot, waiter_to_wake)) {
             wake_pool_waiter(*waiter_to_wake);
-        } else if (is_on_owner_scheduler() && !is_multi_scheduler_mode()) {
-            push_owner_lifo(std::move(slot));
+        } else if (pool->is_on_owner_scheduler() && !pool->is_multi_scheduler_mode()) {
+            pool->push_owner_lifo(std::move(slot));
         } else {
-            const bool returned = return_to_available(std::move(slot));
+            const bool returned = pool->return_to_available(std::move(slot));
             if (!returned) {
                 REDIS_LOG_WARN("[client]", "Failed to store connected refill slot in idle pool");
             }
@@ -632,8 +603,8 @@ namespace galay::redis
         co_return;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::notify_waiter_on_capacity_freed() noexcept
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::notify_waiter_on_capacity_freed() noexcept
     {
         if (m_is_shutting_down.load(std::memory_order_acquire) ||
             m_waiting_requests.load(std::memory_order_acquire) == 0) {
@@ -642,8 +613,7 @@ namespace galay::redis
         if (wake_one_waiter_from_available()) {
             return;
         }
-        if (m_scheduler == nullptr || m_alive_token == nullptr ||
-            !m_alive_token->load(std::memory_order_acquire)) {
+        if (m_scheduler == nullptr) {
             return;
         }
         auto slot = create_connection_slot();
@@ -652,14 +622,14 @@ namespace galay::redis
         }
         const bool scheduled = galay::kernel::schedule_task(
             m_scheduler,
-            fulfill_waiter_with_slot(slot, m_alive_token));
+            fulfill_waiter_with_slot(this->shared_from_this(), slot));
         if (!scheduled) {
             destroy_connection_slot_internal(slot, false);
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    bool BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::return_to_available(
+    template <typename ClientT, typename ConfigT>
+    bool detail::RedisPoolState<ClientT, ConfigT>::return_to_available(
         std::shared_ptr<PooledConnectionType> conn)
     {
         if (!conn) {
@@ -676,18 +646,25 @@ namespace galay::redis
         return true;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    bool BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::enqueue_waiter(
+    template <typename ClientT, typename ConfigT>
+    bool detail::RedisPoolState<ClientT, ConfigT>::enqueue_waiter(
         std::shared_ptr<WaiterType> waiter)
     {
         if (!is_on_owner_scheduler()) {
             enable_multi_scheduler_mode();
         }
-        return waiter != nullptr && m_waiters.enqueue(std::move(waiter));
+        if (!waiter || !m_waiters.enqueue(waiter)) {
+            return false;
+        }
+        if (m_is_shutting_down.load(std::memory_order_acquire) &&
+            detail::try_complete_waiter(waiter->state, detail::PoolWaiterState::Cancelled)) {
+            wake_pool_waiter(*waiter);
+        }
+        return true;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    bool BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::complete_one_waiter(
+    template <typename ClientT, typename ConfigT>
+    bool detail::RedisPoolState<ClientT, ConfigT>::complete_one_waiter(
         std::shared_ptr<PooledConnectionType> conn,
         std::shared_ptr<WaiterType>& waiter_to_wake)
     {
@@ -715,8 +692,8 @@ namespace galay::redis
         return false;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    bool BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::wake_one_waiter_from_available()
+    template <typename ClientT, typename ConfigT>
+    bool detail::RedisPoolState<ClientT, ConfigT>::wake_one_waiter_from_available()
     {
         std::shared_ptr<PooledConnectionType> conn;
         if (is_on_owner_scheduler()) {
@@ -746,8 +723,8 @@ namespace galay::redis
         return true;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    size_t BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::drain_available_connections(
+    template <typename ClientT, typename ConfigT>
+    size_t detail::RedisPoolState<ClientT, ConfigT>::drain_available_connections(
         std::vector<std::shared_ptr<PooledConnectionType>>* drained)
     {
         size_t count = 0;
@@ -757,12 +734,8 @@ namespace galay::redis
             if (m_owner_lifo_state) {
                 auto& lifo = m_owner_lifo_state->lifo;
                 while (!lifo.empty()) {
-                    PooledConnectionType* raw = lifo.back();
+                    auto conn = std::move(lifo.back());
                     lifo.pop_back();
-                    if (raw == nullptr) {
-                        continue;
-                    }
-                    std::shared_ptr<PooledConnectionType> conn = std::move(raw->m_idle_self);
                     ++count;
                     if (drained != nullptr && conn) {
                         drained->push_back(std::move(conn));
@@ -788,8 +761,8 @@ namespace galay::redis
         return count;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::release(
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::release(
         std::shared_ptr<PooledConnectionType> conn)
     {
         if (!conn) {
@@ -849,8 +822,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    auto BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::get_connection_sync()
+    template <typename ClientT, typename ConfigT>
+    auto detail::RedisPoolState<ClientT, ConfigT>::get_connection_sync()
         -> std::expected<std::shared_ptr<PooledConnectionType>, RedisError>
     {
         for (int attempt = 0; attempt < m_config.max_reconnect_attempts; ++attempt) {
@@ -876,8 +849,8 @@ namespace galay::redis
             "Failed to create connection"));
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::trigger_health_check()
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::trigger_health_check()
     {
         if (!m_config.enable_health_check) {
             return;
@@ -908,8 +881,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::trigger_idle_cleanup()
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::trigger_idle_cleanup()
     {
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
         const size_t drained_count = drain_available_connections(&idle_connections);
@@ -944,8 +917,8 @@ namespace galay::redis
         }
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::warmup()
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::warmup()
     {
         size_t current_size = m_live_connections.load(std::memory_order_acquire);
         size_t created = 0;
@@ -969,8 +942,8 @@ namespace galay::redis
         REDIS_LOG_INFO("[client]", "Warmup complete, created {} connections, total: {}", created, current_size);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    size_t BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::cleanup_unhealthy_connections()
+    template <typename ClientT, typename ConfigT>
+    size_t detail::RedisPoolState<ClientT, ConfigT>::cleanup_unhealthy_connections()
     {
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
         const size_t drained_count = drain_available_connections(&idle_connections);
@@ -1007,8 +980,8 @@ namespace galay::redis
         return removed;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    size_t BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::expand_pool(size_t count)
+    template <typename ClientT, typename ConfigT>
+    size_t detail::RedisPoolState<ClientT, ConfigT>::expand_pool(size_t count)
     {
         if (count == 0) {
             return 0;
@@ -1037,8 +1010,8 @@ namespace galay::redis
         return created;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    size_t BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::shrink_pool(size_t target_size)
+    template <typename ClientT, typename ConfigT>
+    size_t detail::RedisPoolState<ClientT, ConfigT>::shrink_pool(size_t target_size)
     {
         if (target_size < m_config.min_connections) {
             target_size = m_config.min_connections;
@@ -1067,14 +1040,11 @@ namespace galay::redis
         return removed;
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    void BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::shutdown()
+    template <typename ClientT, typename ConfigT>
+    void detail::RedisPoolState<ClientT, ConfigT>::shutdown()
     {
         if (m_is_shutting_down.exchange(true, std::memory_order_acq_rel)) {
             return;
-        }
-        if (m_alive_token) {
-            m_alive_token->store(false, std::memory_order_release);
         }
 
         std::vector<std::shared_ptr<PooledConnectionType>> idle_connections;
@@ -1092,12 +1062,8 @@ namespace galay::redis
                     m_owner_lifo_state->closed = true;
                     auto& lifo = m_owner_lifo_state->lifo;
                     while (!lifo.empty()) {
-                        PooledConnectionType* raw = lifo.back();
+                        auto conn = std::move(lifo.back());
                         lifo.pop_back();
-                        if (raw == nullptr) {
-                            continue;
-                        }
-                        std::shared_ptr<PooledConnectionType> conn = std::move(raw->m_idle_self);
                         ++drained_count;
                         if (conn) {
                             idle_connections.push_back(std::move(conn));
@@ -1137,8 +1103,8 @@ namespace galay::redis
                        drained_count);
     }
 
-    template <typename ClientT, typename ConfigT, typename InitAwaitableT, typename AcquireAwaitableT>
-    auto BasicRedisConnectionPool<ClientT, ConfigT, InitAwaitableT, AcquireAwaitableT>::get_stats() const
+    template <typename ClientT, typename ConfigT>
+    auto detail::RedisPoolState<ClientT, ConfigT>::get_stats() const
         -> PoolStats
     {
         PoolStats stats{};
@@ -1179,6 +1145,7 @@ namespace galay::redis
         return stats;
     }
 
+    template class detail::RedisPoolState<RedisClient<>, ConnectionPoolConfig>;
     template class BasicRedisConnectionPool<
         RedisClient<>,
         ConnectionPoolConfig,
@@ -1186,6 +1153,7 @@ namespace galay::redis
         PoolAcquireAwaitable>;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
+    template class detail::RedisPoolState<RedissClient, RedissConnectionPoolConfig>;
     template class BasicRedisConnectionPool<
         RedissClient,
         RedissConnectionPoolConfig,

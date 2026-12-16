@@ -1,6 +1,6 @@
 #include "../common/benchmark_environment.h"
 
-#include "common/config.h"
+#include "examples/cpp/redis/common/config.h"
 #include <galay/cpp/galay-redis/async/conn_pool.h>
 #include <galay/cpp/galay-kernel/async/async_waiter.h>
 #include <galay/cpp/galay-kernel/core/runtime.h>

@@ -186,7 +186,8 @@ GHandle KqueueReactor::get_handle() const {
 
 int KqueueReactor::update_simple_interest(IOController* controller,
                                         IOController::Index slot,
-                                        bool desired) {
+                                        bool desired,
+                                        bool rearm) {
     if (controller == nullptr || controller->m_handle == GHandle::invalid()) {
         return -1;
     }
@@ -205,7 +206,7 @@ int KqueueReactor::update_simple_interest(IOController* controller,
     const uint8_t new_simple = desired
         ? static_cast<uint8_t>(old_simple | slot_mask)
         : static_cast<uint8_t>(old_simple & ~slot_mask);
-    if (new_simple == old_simple) {
+    if (!rearm && new_simple == old_simple) {
         return 0;
     }
 
@@ -213,7 +214,7 @@ int KqueueReactor::update_simple_interest(IOController* controller,
         static_cast<uint8_t>(old_simple | controller->m_sequence_armed_mask);
     const uint8_t new_combined =
         static_cast<uint8_t>(new_simple | controller->m_sequence_armed_mask);
-    if ((old_combined & slot_mask) != (new_combined & slot_mask)) {
+    if (rearm || (old_combined & slot_mask) != (new_combined & slot_mask)) {
         const int16_t filter = slot == IOController::READ ? EVFILT_READ : EVFILT_WRITE;
         const uint16_t flags = desired ? static_cast<uint16_t>(EV_ADD | EV_CLEAR)
                                        : static_cast<uint16_t>(EV_DELETE);
@@ -533,6 +534,10 @@ int KqueueReactor::add_file_write(IOController* controller) {
 int KqueueReactor::add_recv_from(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvFromAwaitable>();
     if (awaitable == nullptr) return -1;
+    if (std::exchange(controller->m_inline_udp_receives, 0) >= IOController::kInlineUdpReceiveLimit) {
+        // EV_CLEAR 下主动轮换没有读到 EAGAIN，重新提交 EV_ADD 检查剩余数据报。
+        return update_simple_interest(controller, IOController::READ, true, true);
+    }
     if (!std::exchange(awaitable->m_optimistic_tried, false) &&
         awaitable->handle_complete(controller->m_handle)) {
         return 1;

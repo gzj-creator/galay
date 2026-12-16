@@ -612,7 +612,16 @@ bool test_watch_midstream_error_envelope_no_spin()
                     key_b64 + R"(","value":")" + val_b64 + R"("}}]}})" "\n";
                 const std::string line2 =
                     R"({"error":{"grpc_code":14,"message":"watch stream broken"}})" "\n";
-                std::string wire = headers + encode_chunk(line1) + encode_chunk(line2) + "0\r\n\r\n";
+                // A live Watch can consume more than 8 MiB of framing in total.
+                // Each complete notification must release its framing budget.
+                const std::string created = R"({"result":{"created":true}})" "\n";
+                auto event = encode_chunk(created);
+                event.insert(event.find("\r\n"), ";note=" + std::string(32768, 'a'));
+                bool sent = send_all_bytes(fd, headers);
+                for (int i = 0; sent && i < 260; ++i) {
+                    sent = send_all_bytes(fd, event);
+                }
+                std::string wire = encode_chunk(line1) + encode_chunk(line2) + "0\r\n\r\n";
                 (void)send_all_bytes(fd, wire);
             }
             ::close(fd);

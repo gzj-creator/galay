@@ -11,6 +11,7 @@
 #include <optional>
 
 #ifdef USE_EPOLL
+#include <galay/cpp/galay-kernel/core/awaitable.h>
 #include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -54,9 +55,9 @@ void require(bool condition, const char* message)
 struct SocketPair {
     int fds[2];
 
-    SocketPair()
+    explicit SocketPair(int type = SOCK_STREAM)
     {
-        require(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) == 0,
+        require(::socketpair(AF_UNIX, type | SOCK_NONBLOCK, 0, fds) == 0,
                 "create socket pair");
     }
     ~SocketPair()
@@ -67,6 +68,38 @@ struct SocketPair {
     SocketPair(const SocketPair&) = delete;
     SocketPair& operator=(const SocketPair&) = delete;
 };
+
+void udp_rotation_preserves_pending_interests(EpollReactor& reactor)
+{
+    SocketPair pair(SOCK_DGRAM);
+    IOController controller(GHandle{.fd = pair.fds[0]});
+    char byte = 0;
+    RecvFromAwaitable read(&controller, &byte, 1, nullptr);
+    require(::send(pair.fds[1], "a", 1, 0) == 1, "queue one datagram");
+    for (int round = 0; round < 2; ++round) {
+        controller.m_inline_udp_receives = IOController::kInlineUdpReceiveLimit;
+        require(controller.fill_awaitable(RECVFROM, &read) &&
+                    reactor.add_recv_from(&controller) == 0 &&
+                    reactor.flush_pending_changes() == 0, "rotate a ready UDP reader");
+        require(controller.m_registered_events == EPOLLIN,
+                "rotate a read-only socket without requiring another edge");
+        epoll_event event{};
+        require(::epoll_wait(reactor.get_poll_handle().fd, &event, 1, 0) == 1 &&
+                    (event.events & EPOLLIN) != 0, "unread datagram remains ready");
+        controller.remove_awaitable(RECVFROM);
+    }
+    controller.m_persistent_events |= EPOLLOUT;
+    controller.m_inline_udp_receives = IOController::kInlineUdpReceiveLimit;
+    require(controller.fill_awaitable(RECVFROM, &read) &&
+                reactor.add_recv_from(&controller) == 0 &&
+                reactor.flush_pending_changes() == 0, "rotate a duplex UDP reader");
+    require(controller.m_registered_events == (EPOLLIN | EPOLLOUT | EPOLLET),
+            "a persistent writable socket must retain edge triggering");
+    controller.remove_awaitable(RECVFROM);
+    controller.m_persistent_events = 0;
+    require(reactor.remove(&controller, IOController::READ) == 0 &&
+                reactor.flush_pending_changes() == 0, "retire UDP registration");
+}
 
 void check_read_registration(EpollReactor& reactor, IOController& controller, const SocketPair& pair)
 {
@@ -231,6 +264,7 @@ int main()
     destroyed_pending_controller_leaves_no_index(reactor);
     cancelled_middle_change_keeps_swapped_index(reactor);
     existing_entry_survives_merged_and_cancelled_changes(reactor);
+    udp_rotation_preserves_pending_interests(reactor);
     require(last_error.load() == 0, "reactor reports no backend errors");
     failed_epollet_pending_change_is_erased_and_does_not_block_following_fds(reactor);
     require(last_error.load() != 0, "failed epoll_ctl records backend error");

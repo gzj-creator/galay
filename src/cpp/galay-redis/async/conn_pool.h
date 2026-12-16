@@ -173,6 +173,9 @@ namespace galay::redis
 
     namespace detail
     {
+        template <typename ClientT, typename ConfigT>
+        class RedisPoolState;
+
         template <typename PoolT, typename DerivedT>
         class BasicPoolInitializeAwaitable;
 
@@ -273,8 +276,8 @@ namespace galay::redis
         }
 
     private:
-        template <typename, typename, typename, typename>
-        friend class BasicRedisConnectionPool;
+        template <typename, typename>
+        friend class detail::RedisPoolState;
         template <typename, typename>
         friend class detail::BasicPoolAcquireAwaitable;
 
@@ -284,7 +287,6 @@ namespace galay::redis
         }
 
         std::shared_ptr<ClientT> m_client;
-        std::shared_ptr<BasicPooledRedisConnection> m_idle_self;
         IOScheduler* m_scheduler;
         std::chrono::steady_clock::time_point m_last_used;
         SlotState m_slot_state = SlotState::kUnconnected;
@@ -317,14 +319,10 @@ namespace galay::redis
 #endif
     } // namespace detail
 
-    /**
-     * @brief 通用 Redis/Rediss 连接池模板（TCP 与 TLS 共用同一实现）
-     */
-    template <typename ClientT,
-              typename ConfigT,
-              typename InitAwaitableT,
-              typename AcquireAwaitableT>
-    class BasicRedisConnectionPool
+    namespace detail
+    {
+    template <typename ClientT, typename ConfigT>
+    class RedisPoolState : public std::enable_shared_from_this<RedisPoolState<ClientT, ConfigT>>
     {
     public:
         using ClientType = ClientT;
@@ -337,16 +335,7 @@ namespace galay::redis
             std::declval<RedisConnectOptions>()));
         using PoolStats = RedisPoolStats;
 
-        explicit BasicRedisConnectionPool(IOScheduler* scheduler,
-                                          ConfigT config = ConfigT::default_config());
-
-        BasicRedisConnectionPool(const BasicRedisConnectionPool&) = delete;
-        BasicRedisConnectionPool& operator=(const BasicRedisConnectionPool&) = delete;
-        BasicRedisConnectionPool(BasicRedisConnectionPool&&) = delete;
-        BasicRedisConnectionPool& operator=(BasicRedisConnectionPool&&) = delete;
-
-        InitAwaitableT initialize();
-        AcquireAwaitableT acquire();
+        RedisPoolState(IOScheduler* scheduler, ConfigT config);
         void release(std::shared_ptr<PooledConnectionType> conn);
 
         void trigger_health_check();
@@ -360,16 +349,6 @@ namespace galay::redis
         PoolStats get_stats() const;
         const ConfigT& get_config() const { return m_config; }
         IOScheduler* scheduler() const noexcept { return m_scheduler; }
-
-        ~BasicRedisConnectionPool();
-
-    private:
-        friend InitAwaitableT;
-        friend AcquireAwaitableT;
-        template <typename, typename>
-        friend class detail::BasicPoolInitializeAwaitable;
-        template <typename, typename>
-        friend class detail::BasicPoolAcquireAwaitable;
 
         [[nodiscard]] bool is_on_owner_scheduler() const noexcept
         {
@@ -389,7 +368,7 @@ namespace galay::redis
         void enable_multi_scheduler_mode() noexcept;
         void schedule_owner_lifo_flush() noexcept;
         void flush_owner_lifo_on_owner() noexcept;
-        Task<void> flush_owner_lifo_task(std::shared_ptr<std::atomic<bool>> alive_token);
+        static Task<void> flush_owner_lifo_task(std::shared_ptr<RedisPoolState> pool);
         struct OwnerLifoState;
         static Task<void> shutdown_owner_lifo_on_owner_task(std::shared_ptr<OwnerLifoState> lifo_state);
 
@@ -399,8 +378,8 @@ namespace galay::redis
         void destroy_connection_slot_internal(std::shared_ptr<PooledConnectionType>& conn, bool notify_waiters);
         void schedule_client_close(std::shared_ptr<ClientT> client) noexcept;
         void notify_waiter_on_capacity_freed() noexcept;
-        Task<void> fulfill_waiter_with_slot(std::shared_ptr<PooledConnectionType> slot,
-                                            std::shared_ptr<std::atomic<bool>> alive_token);
+        static Task<void> fulfill_waiter_with_slot(std::shared_ptr<RedisPoolState> pool,
+                                                   std::shared_ptr<PooledConnectionType> slot);
         bool fail_one_waiter(const RedisError& error);
 
         bool return_to_available(std::shared_ptr<PooledConnectionType> conn);
@@ -423,13 +402,12 @@ namespace galay::redis
 
         struct OwnerLifoState
         {
-            std::vector<PooledConnectionType*> lifo;
+            std::vector<std::shared_ptr<PooledConnectionType>> lifo;
             bool closed = false;
         };
 
         IOScheduler* m_scheduler;
         ConfigT m_config;
-        std::shared_ptr<std::atomic<bool>> m_alive_token;
         std::shared_ptr<OwnerLifoState> m_owner_lifo_state;
 
         alignas(::galay::utils::kCacheLineSize) std::atomic<size_t> m_owner_idle_count{0};
@@ -472,6 +450,65 @@ namespace galay::redis
         std::atomic<bool> m_is_shutting_down{false};
     };
 
+    } // namespace detail
+
+    /**
+     * @brief 通用 Redis/Rediss 连接池模板（TCP 与 TLS 共用同一实现）
+     */
+    template <typename ClientT,
+              typename ConfigT,
+              typename InitAwaitableT,
+              typename AcquireAwaitableT>
+    class BasicRedisConnectionPool
+    {
+    public:
+        using State = detail::RedisPoolState<ClientT, ConfigT>;
+        using ClientType = ClientT;
+        using ConfigType = ConfigT;
+        using PooledConnectionType = BasicPooledRedisConnection<ClientT>;
+        using WaiterType = detail::BasicRedisPoolWaiter<PooledConnectionType>;
+        using ConnectOperationType = decltype(std::declval<ClientT&>().connect(
+            std::declval<const std::string&>(),
+            int32_t{0},
+            std::declval<RedisConnectOptions>()));
+        using PoolStats = RedisPoolStats;
+
+        explicit BasicRedisConnectionPool(IOScheduler* scheduler, ConfigT config = ConfigT::default_config())
+            : m_state(std::make_shared<State>(scheduler, std::move(config))) {}
+
+        ~BasicRedisConnectionPool() { shutdown(); }
+
+        BasicRedisConnectionPool(const BasicRedisConnectionPool&) = delete;
+        BasicRedisConnectionPool& operator=(const BasicRedisConnectionPool&) = delete;
+        BasicRedisConnectionPool(BasicRedisConnectionPool&&) = delete;
+        BasicRedisConnectionPool& operator=(BasicRedisConnectionPool&&) = delete;
+
+        InitAwaitableT initialize();
+        AcquireAwaitableT acquire();
+        void release(std::shared_ptr<PooledConnectionType> conn) { m_state->release(std::move(conn)); }
+
+        void trigger_health_check() { m_state->trigger_health_check(); }
+        void trigger_idle_cleanup() { m_state->trigger_idle_cleanup(); }
+        void warmup() { m_state->warmup(); }
+        size_t cleanup_unhealthy_connections() { return m_state->cleanup_unhealthy_connections(); }
+        size_t expand_pool(size_t count) { return m_state->expand_pool(count); }
+        size_t shrink_pool(size_t target_size) { return m_state->shrink_pool(target_size); }
+        void shutdown() { m_state->shutdown(); }
+
+        PoolStats get_stats() const { return m_state->get_stats(); }
+        const ConfigT& get_config() const { return m_state->get_config(); }
+        IOScheduler* scheduler() const noexcept { return m_state->scheduler(); }
+
+    private:
+        friend InitAwaitableT;
+        template <typename, typename>
+        friend class detail::BasicPoolAcquireAwaitable;
+        template <typename>
+        friend class BasicScopedRedisConnection;
+
+        std::shared_ptr<State> m_state;
+    };
+
     using RedisConnectionPool = BasicRedisConnectionPool<
         RedisClient<>,
         ConnectionPoolConfig,
@@ -509,7 +546,7 @@ namespace galay::redis
         using ClientT = typename PoolT::ClientType;
 
         BasicScopedRedisConnection(PoolT& pool, std::shared_ptr<PooledConnT> conn)
-            : m_pool(&pool)
+            : m_pool(pool.m_state)
             , m_conn(std::move(conn))
         {
         }
@@ -547,8 +584,8 @@ namespace galay::redis
         void release()
         {
             if (m_pool && m_conn) {
-                m_pool->release(std::move(m_conn));
-                m_conn = nullptr;
+                auto pool = std::move(m_pool);
+                pool->release(std::move(m_conn));
             }
         }
 
@@ -558,7 +595,7 @@ namespace galay::redis
         }
 
     private:
-        PoolT* m_pool;
+        std::shared_ptr<typename PoolT::State> m_pool;
         std::shared_ptr<PooledConnT> m_conn;
     };
 

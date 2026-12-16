@@ -171,10 +171,11 @@ class MeasurementTest(unittest.TestCase):
 
         with TemporaryDirectory() as directory:
             build = Path(directory) / "build"
-            binary = build / "benchmark/cpp/kernel/benchmark_kernel_scheduler_resume_pressure"
+            binary = build / "bin/benchmark_kernel_scheduler_resume_pressure"
             binary.parent.mkdir(parents=True)
             binary.write_text("fixture: not executed")
-            (build / "CMakeCache.txt").write_text("fixture\n")
+            (build / "result.json").write_text("{}\n")
+            (build / "toolchain").write_text("compiler 16.2.0\n")
             results = Path(directory) / "results"
             with patch.object(measure, "command_output", side_effect=lambda cmd: "" if "ls-files" in cmd else "fixture\n"), \
                  patch.object(measure.sys, "platform", "linux"), \

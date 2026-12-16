@@ -1,11 +1,12 @@
-#include "common/example_common.h"
-#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <coroutine>
+#include "../common/example_common.h"
 
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 
+import galay.kernel;
 import galay.websocket;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
@@ -139,7 +140,7 @@ int main(int argc, char* argv[]) {
 
 int main() {
     std::cout << "SSL support is not enabled.\n";
-    std::cout << "Rebuild with -DGALAY_BUILD_SSL=ON\n";
+    std::cout << "Add ssl to the mcpp feature list\n";
     return 0;
 }
 

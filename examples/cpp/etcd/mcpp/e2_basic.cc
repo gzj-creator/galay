@@ -1,12 +1,13 @@
-import galay.etcd;
 
-#include <galay/cpp/galay-kernel/core/runtime.h>
-
+#include <coroutine>
 #include <atomic>
 #include <chrono>
 #include <iostream>
 #include <string>
 #include <thread>
+
+import galay.kernel;
+import galay.etcd;
 
 using galay::kernel::IOScheduler;
 using galay::kernel::Runtime;

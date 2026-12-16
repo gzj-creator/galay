@@ -3,7 +3,6 @@
 #include "http_fast.h"
 #include "parse_utils.h"
 #include <algorithm>
-#include <cctype>
 #include <charconv>
 #include <string_view>
 
@@ -11,22 +10,9 @@ namespace galay::http
 {
     namespace {
 
-    std::string_view trim_ascii(std::string_view value)
-    {
-        size_t begin = 0;
-        size_t end = value.size();
-        while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) {
-            ++begin;
-        }
-        while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) {
-            --end;
-        }
-        return value.substr(begin, end - begin);
-    }
-
     bool is_single_header_token(std::string_view value, std::string_view expected)
     {
-        value = trim_ascii(value);
+        value = detail::trim_ows(value);
         return value.find(',') == std::string_view::npos &&
                detail::equals_ignore_case_ascii(value, expected);
     }

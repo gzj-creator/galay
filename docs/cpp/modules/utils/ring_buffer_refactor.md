@@ -136,8 +136,7 @@ AsyncMysqlClient<RingBufferBackendStrategy::Vector> client2;   // 显式 Vector
 ### Step 5: 运行测试验证
 
 ```bash
-cmake --build build
-ctest --test-dir build --output-on-failure -R 'utils|kernel'
+MCPP_JOBS=1 mcpp test --profile release utils/ kernel/
 ```
 
 ## 关键文件

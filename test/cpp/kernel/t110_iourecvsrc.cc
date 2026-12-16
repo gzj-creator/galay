@@ -49,11 +49,7 @@ int main() {
         std::cerr << "[T110] expected IOController to keep queued ready recv payloads\n";
         return 1;
     }
-    if (!contains_text(iocontroller_text, "m_recv_multishot_armed")) {
-        std::cerr << "[T110] expected IOController to track multishot recv armed state\n";
-        return 1;
-    }
-    if (!contains_text(iocontroller_text, "m_recv_multishot_handle")) {
+    if (!contains_text(iocontroller_text, "m_buffer_recv_handle")) {
         std::cerr << "[T110] expected IOController to track active multishot recv handle\n";
         return 1;
     }

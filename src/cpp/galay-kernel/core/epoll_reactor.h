@@ -29,6 +29,8 @@
 #include <memory>
 #include <vector>
 
+namespace galay::async { struct AioBatchState; }
+
 namespace galay::kernel {
 
 /**
@@ -147,6 +149,9 @@ public:
      * @return int 操作结果
      */
     int add_file_read(IOController* controller);
+    // These operations run on the owner only. AIO always uses a dedicated eventfd.
+    int add_aio(IOController* controller, async::AioBatchState* batch);
+    Waker detach_aio(IOController* controller);
     /**
      * @brief 注册文件写入等待；1=立即完成，0=已登记，<0=错误
      * @param controller IO 控制器
@@ -233,7 +238,7 @@ private:
     int arm_persistent_read(IOController* controller);
     int arm_persistent_write(IOController* controller);
     int apply_events(IOController* controller, uint32_t events, bool flush_at_threshold = true);
-    int update_registration(IOController* controller, uint32_t events);
+    int update_registration(IOController* controller, uint32_t events, bool rearm = false);
     int process_sequence(IOEventType type, IOController* controller);
     void process_event(struct epoll_event& ev);
     void sync_events(IOController* controller);

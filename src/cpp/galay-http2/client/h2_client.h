@@ -28,7 +28,6 @@
 #include "../../galay-ssl/async/ssl_socket.h"
 #include "../../galay-ssl/ssl/ssl_context.h"
 #endif
-#include <arpa/inet.h>
 #include <array>
 #include <charconv>
 #include <cstring>
@@ -202,6 +201,7 @@ private:
     Scheduler* m_scheduler = nullptr;
 
     galay::ssl::SslContext m_ssl_ctx;
+    bool m_ssl_context_ready = false;
     galay::ssl::SslSocket m_dummy_socket{nullptr};
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
     std::unique_ptr<Http2ConnImpl<galay::ssl::SslSocket, Strategy>> m_conn;
@@ -597,8 +597,10 @@ inline H2Client<Strategy>::H2Client(const H2ClientConfig& config)
     , m_next_stream_id(1)
     , m_ssl_ctx(galay::ssl::SslMethod::TLS_Client)
 {
+    if (!m_ssl_ctx.is_valid()) return;
     if (auto alpn_result = m_ssl_ctx.set_alpn_protocols({"h2"}); !alpn_result) {
         HTTP_LOG_ERROR("[h2-client] [alpn-fail]", "msg={}", alpn_result.error().message());
+        return;
     }
 
     if (config.verify_peer) {
@@ -607,16 +609,19 @@ inline H2Client<Strategy>::H2Client(const H2ClientConfig& config)
             if (auto ca_result = m_ssl_ctx.load_ca_certificate(config.ca_path); !ca_result) {
                 HTTP_LOG_ERROR("[h2-client] [load-ca-fail]", "path={} msg={}",
                                config.ca_path, ca_result.error().message());
+                return;
             }
         } else {
             if (auto ca_result = m_ssl_ctx.use_default_ca(); !ca_result) {
                 HTTP_LOG_ERROR("[h2-client] [default-ca-fail]", "msg={}",
                                ca_result.error().message());
+                return;
             }
         }
     } else {
         m_ssl_ctx.set_verify_mode(galay::ssl::SslVerifyMode::None);
     }
+    m_ssl_context_ready = true;
 }
 
 template<RingBufferBackendStrategy Strategy>
@@ -674,6 +679,9 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     m_close_result = true;
     m_conn.reset();
     m_socket.reset();
+    if (!m_ssl_context_ready) {
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
+    }
 
     co_await detail::CaptureSchedulerAwaitable(&m_scheduler);
     if (m_scheduler == nullptr) {
@@ -711,22 +719,10 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
         }
     }
 
-    std::string sni_host = m_host;
-    if (sni_host.size() >= 2 && sni_host.front() == '[' && sni_host.back() == ']') {
-        sni_host = sni_host.substr(1, sni_host.size() - 2);
-    }
-    in_addr v4_dummy{};
-    in6_addr v6_dummy{};
-    const bool is_ip_literal =
-        (::inet_pton(AF_INET, sni_host.c_str(), &v4_dummy) == 1) ||
-        (::inet_pton(AF_INET6, sni_host.c_str(), &v6_dummy) == 1);
-    if (!sni_host.empty() && !is_ip_literal) {
-        auto sni_result = m_socket->set_hostname(sni_host);
-        if (!sni_result) {
-            HTTP_LOG_ERROR("[h2] [sni-fail]", "error={}", sni_result.error().message());
-            discard_transport();
-            co_return std::unexpected(Http2ErrorCode::kConnectError);
-        }
+    if (auto identity = m_socket->set_hostname(m_host); !identity) {
+        HTTP_LOG_ERROR("[h2] [hostname-fail]", "error={}", identity.error().message());
+        discard_transport();
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
     }
 
     auto connect_result = co_await m_socket->connect(*resolved);

@@ -74,6 +74,65 @@ void expect_pending_action(const std::deque<PendingAction>& actions,
     assert(action.error_code == code);
 }
 
+void test_fragmented_push_promise()
+{
+    Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+    conn.set_is_client(true);
+    conn.local_settings().enable_push = 1;
+    Http2StreamManager manager(conn);
+    auto parent = conn.create_stream(1);
+    parent->set_state(Http2StreamState::HalfClosedLocal);
+    HpackEncoder peer;
+    const auto block = peer.encode({{":method", "GET"}, {":scheme", "https"}, {":path", "/asset"}});
+    auto promise = std::make_unique<Http2PushPromiseFrame>();
+    promise->header().stream_id = 1;
+    promise->set_promised_stream_id(2);
+    promise->set_header_block(block.substr(0, 1));
+    manager.dispatch_stream_frame(std::move(promise));
+    auto pushed = conn.get_stream(2);
+    require(pushed && conn.is_expecting_continuation() && conn.continuation_stream_id() == 1,
+            "PUSH_PROMISE continuation belongs to the parent stream");
+    require(manager.m_pending_spawns.empty(), "handler must wait for the complete promised request");
+    std::vector<Http2Frame::uptr> frames;
+    for (size_t i = 1; i < 3; ++i) {
+        auto continuation = std::make_unique<Http2ContinuationFrame>();
+        continuation->header().stream_id = 1;
+        continuation->set_header_block(block.substr(i, i == 1 ? 1 : std::string::npos));
+        continuation->set_end_headers(i == 2);
+        frames.push_back(std::move(continuation));
+    }
+    require(manager.process_parsed_frame_batch(frames) && !conn.is_expecting_continuation(),
+            "parent stream continuation rejected");
+    require(pushed->is_request_completed() && pushed->request().path == "/asset" &&
+            pushed->state() == Http2StreamState::ReservedRemote &&
+            manager.m_pending_spawns.size() == 1 && manager.m_pending_spawns.top() == pushed &&
+            parent->state() == Http2StreamState::HalfClosedLocal, "promised request was not delivered once");
+    manager.dispatch_stream_frame(Http2FrameBuilder::headers(2, peer.encode({{":status", "200"}})));
+    manager.dispatch_stream_frame(Http2FrameBuilder::data(2, "ok", true));
+    require(pushed->is_response_completed() && pushed->response().body == "ok" &&
+            pushed->state() == Http2StreamState::Closed && manager.m_pending_actions.empty(),
+            "pushed response did not finish cleanly");
+}
+
+void test_unavailable_file_worker_preserves_table_update()
+{
+    Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+    Http2StreamManager manager(conn);
+    conn.encoder().set_max_table_size(1024);
+    const auto block = std::make_shared<const std::string>(1, static_cast<char>(0x88));
+    require(!manager.send_resolved_static_file(1, true, 0, 5, block, {}, false, {}, "missing"),
+            "file IO outside a runtime cannot be scheduled");
+    require(conn.encoder().has_pending_table_size_update() && manager.m_send_channel.empty(),
+            "an unscheduled file must not consume a connection's pending HPACK update");
+    require(manager.send_resolved_static_file(3, false, 0, 0, block, {}, false, {}, "cached"),
+            "cached static headers should be sent");
+    manager.flush_static_response_batch();
+    const auto sent = manager.m_send_channel.try_recv();
+    require(sent && !conn.encoder().has_pending_table_size_update() &&
+            (static_cast<unsigned char>(sent->flatten().at(kHttp2FrameHeaderLength)) & 0xe0) == 0x20,
+            "next published HEADERS must carry the pending table update");
+}
+
 void test_outbound_data_waits_for_stream_window()
 {
     AsyncTcpSocket socket(GHandle{-1});
@@ -451,6 +510,20 @@ void test_padded_data_frame_counts_padding_in_flow_control()
 
 int main()
 {
+    Http2StreamPool pool;
+    auto pushed = pool.acquire(2);
+    pushed->set_state(Http2StreamState::ReservedRemote);
+    pushed->on_headers_received(false);
+    require(pushed->state() == Http2StreamState::HalfClosedLocal && pushed->can_receive_data(),
+            "a promised response opens the remote side only");
+    pushed->on_data_received(true);
+    require(pushed->state() == Http2StreamState::Closed, "final pushed data closes the stream");
+    auto empty = pool.acquire(4);
+    empty->set_state(Http2StreamState::ReservedRemote);
+    empty->on_headers_received(true);
+    require(empty->state() == Http2StreamState::Closed, "promised headers with END_STREAM close both sides");
+    test_fragmented_push_promise();
+    test_unavailable_file_worker_preserves_table_update();
     test_outbound_data_waits_for_stream_window();
     test_outbound_data_waits_for_connection_window();
     test_pending_data_waiter_notified_on_close();

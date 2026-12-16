@@ -51,19 +51,10 @@ __pycache__/
 /docs/cpp/modules/kernel/*_2026-10-*.md
 /docs/cpp/modules/redis/redis_operation_state_review_2026-10-02.md
 
-# CMake build output
-build/
-build-*/
-cmake-build-*/
-CMakeFiles/
-CMakeCache.txt
-cmake_install.cmake
+# mcpp
+.mcpp/
+target/
 compile_commands.json
-CTestTestfile.cmake
-Testing/
-
-# Bazel output
-bazel-*
 
 # Native build output
 *.o
@@ -93,9 +84,6 @@ test_results/
 # Logs
 *.log
 logs/
-
-# Rust build output used by local comparison tools
-target/
 
 # Local planning docs
 docs/plans/

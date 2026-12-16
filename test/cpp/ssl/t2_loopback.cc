@@ -222,9 +222,9 @@ int main()
     expect(server_ctx.is_valid(), "server context invalid");
     expect(client_ctx.is_valid(), "client context invalid");
 
-    expect(server_ctx.load_certificate("certs/server.crt").has_value(), "load server cert failed");
-    expect(server_ctx.load_private_key("certs/server.key").has_value(), "load server key failed");
-    expect(client_ctx.load_ca_certificate("certs/ca.crt").has_value(), "load CA failed");
+    expect(server_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value(), "load server cert failed");
+    expect(server_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value(), "load server key failed");
+    expect(client_ctx.load_ca_certificate("test/cpp/ssl/certs/ca.crt").has_value(), "load CA failed");
     client_ctx.set_verify_mode(SslVerifyMode::Peer);
 
     TestScheduler scheduler;

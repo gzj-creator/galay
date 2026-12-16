@@ -163,9 +163,9 @@ bool test_zerocopy_partial_wbio_and_truncated_bio()
     if (!require_cond(server_ctx.is_valid() && client_ctx.is_valid(), "SSL contexts invalid")) {
         return false;
     }
-    if (!require_cond(server_ctx.load_certificate("certs/server.crt").has_value(), "load cert failed") ||
-        !require_cond(server_ctx.load_private_key("certs/server.key").has_value(), "load key failed") ||
-        !require_cond(client_ctx.load_ca_certificate("certs/ca.crt").has_value(), "load CA failed")) {
+    if (!require_cond(server_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value(), "load cert failed") ||
+        !require_cond(server_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value(), "load key failed") ||
+        !require_cond(client_ctx.load_ca_certificate("test/cpp/ssl/certs/ca.crt").has_value(), "load CA failed")) {
         return false;
     }
     client_ctx.set_verify_mode(SslVerifyMode::Peer);
@@ -440,9 +440,9 @@ bool test_loopback_multiframe_and_truncated_eof()
 {
     SslContext server_ctx(SslMethod::TLS_Server);
     SslContext client_ctx(SslMethod::TLS_Client);
-    if (!require_cond(server_ctx.load_certificate("certs/server.crt").has_value() &&
-                          server_ctx.load_private_key("certs/server.key").has_value() &&
-                          client_ctx.load_ca_certificate("certs/ca.crt").has_value(),
+    if (!require_cond(server_ctx.load_certificate("test/cpp/ssl/certs/server.crt").has_value() &&
+                          server_ctx.load_private_key("test/cpp/ssl/certs/server.key").has_value() &&
+                          client_ctx.load_ca_certificate("test/cpp/ssl/certs/ca.crt").has_value(),
                       "loopback cert load failed")) {
         return false;
     }

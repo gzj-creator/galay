@@ -14,7 +14,7 @@ cat << 'EOF'
 
 🚀 快速开始:
   # 1. 构建项目
-  cmake -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
+  scripts/common/107_mcpp.py --bin-dir --profile benchmark --features kernel,benchmarks,asio
 
   # 2. 运行完整测试
   ./scripts/tencent/300_full_test.sh
@@ -93,7 +93,7 @@ cat << 'EOF'
 🐛 故障排查:
   - perf权限错误 → sudo sysctl kernel.perf_event_paranoid=-1
   - numactl未找到 → sudo yum install numactl
-  - 二进制不存在 → cmake --build build -j
+  - 二进制不存在 → mcpp build --profile benchmark --features kernel,benchmarks,asio
   - 运行时间过长 → 编辑脚本减少MESSAGES和RUNS_PER_CONFIG
 
 EOF

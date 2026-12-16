@@ -4,6 +4,7 @@
  */
 
 #include <galay/cpp/galay-kernel/async/async_tcp.h>
+#include <galay/cpp/galay-kernel/core/io_scheduler.hpp>
 #include <galay/cpp/galay-kernel/core/task.h>
 
 #include <array>
@@ -16,15 +17,10 @@
 #include <thread>
 #include <unistd.h>
 
-#ifdef USE_EPOLL
-#include <galay/cpp/galay-kernel/core/epoll_scheduler.h>
-#endif
-
 using namespace galay::async;
 using namespace galay::kernel;
 using namespace std::chrono_literals;
 
-#ifdef USE_EPOLL
 namespace {
 
 struct State {
@@ -77,14 +73,9 @@ bool wait_for(const std::atomic<bool>& done,
 }
 
 }  // namespace
-#endif
 
 int main()
 {
-#ifndef USE_EPOLL
-    std::cout << "T178-TcpExact SKIP (requires epoll)\n";
-    return 0;
-#else
     int fds[2] = {-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0 ||
         !set_non_blocking(fds[0]) || !set_non_blocking(fds[1])) {
@@ -94,7 +85,7 @@ int main()
         return 1;
     }
 
-    EpollScheduler scheduler;
+    IOScheduler scheduler;
     if (!scheduler.start()) {
         std::cerr << "[T178] scheduler failed to start\n";
         ::close(fds[0]);
@@ -161,5 +152,4 @@ int main()
     ::close(fds[1]);
     std::cout << "T178-TcpExact PASS\n";
     return 0;
-#endif
 }

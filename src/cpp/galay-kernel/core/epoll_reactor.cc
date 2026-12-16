@@ -330,8 +330,8 @@ int EpollReactor::apply_events(IOController* controller, uint32_t events, bool f
     return 0;
 }
 
-int EpollReactor::update_registration(IOController* controller, uint32_t events) {
-    if (events == controller->m_registered_events ||
+int EpollReactor::update_registration(IOController* controller, uint32_t events, bool rearm) {
+    if ((!rearm && events == controller->m_registered_events) ||
         (events == EPOLLET && controller->m_registered_events == 0)) { return 0; }
 
     const int fd = controller->m_handle.fd;
@@ -620,6 +620,12 @@ void EpollReactor::stop_non_accepts() {
 
     std::vector<Waker> wakers;
     for (auto* controller : controllers) {
+        if ((controller->m_type & AIO) != 0) {
+            auto* batch = static_cast<async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
+            batch->m_result = std::unexpected(IOError(kClosed, 0));
+            wakers.push_back(detach_aio(controller));
+            continue;
+        }
         detail::fail_parked_controller_awaitables(controller, wakers);
         sync_events(controller);
     }
@@ -695,6 +701,13 @@ int EpollReactor::add_close(IOController* controller) {
 
     const int fd = controller->m_handle.fd;
     discard_pending_change(controller);
+    if ((controller->m_type & AIO) != 0) {
+        auto* batch = static_cast<async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
+        batch->m_result = std::unexpected(IOError(kClosed, 0));
+        auto waker = detach_aio(controller);
+        waker.wake_up();
+        return 0;
+    }
 
     std::optional<ResumeCapability> accept_resume;
     if ((static_cast<uint32_t>(controller->m_type) & ACCEPT) != 0) {
@@ -730,6 +743,39 @@ int EpollReactor::add_close(IOController* controller) {
     return close_error;
 }
 
+int EpollReactor::add_aio(IOController* controller, async::AioBatchState* batch) {
+    if (m_accept_stopping) return -ESHUTDOWN;
+    if (controller->m_awaitable[IOController::READ] ||
+        !controller->fill_awaitable(AIO, batch)) {
+        return -EBUSY;
+    }
+    // Publish directly: a synchronous failure must never queue a second wake.
+    const int result = update_registration(controller, EPOLLIN | EPOLLET);
+    if (result < 0) {
+        controller->remove_awaitable(AIO);
+        retire_registration_entry(controller);
+    }
+    return result;
+}
+
+Waker EpollReactor::detach_aio(IOController* controller) {
+    auto* batch = static_cast<async::AioBatchState*>(controller->m_awaitable[IOController::READ]);
+    auto registration = std::move(batch->m_registration);
+    controller->remove_awaitable(AIO);
+    const int result = update_registration(controller, EPOLLET);
+    if (result < 0) {
+        detail::store_backend_error(m_last_error_code, kNotReady, static_cast<uint32_t>(-result));
+        controller->m_registered_events = 0;
+    }
+    retire_registration_entry(controller);
+    if (batch->m_completed_count < batch->m_submitted_count) {
+        batch->m_context->reset_queue();
+    }
+    batch->m_context->busy.store(false, std::memory_order_release);
+    if (batch->m_abandoned.load(std::memory_order_acquire)) return {};
+    return std::move(batch->m_waker);
+}
+
 int EpollReactor::add_file_read(IOController* controller) {
     return apply_events(controller, EPOLLIN | EPOLLET);
 }
@@ -741,6 +787,18 @@ int EpollReactor::add_file_write(IOController* controller) {
 int EpollReactor::add_recv_from(IOController* controller) {
     auto* awaitable = controller->get_awaitable<RecvFromAwaitable>();
     if (awaitable == nullptr) return -1;
+    if (std::exchange(controller->m_inline_udp_receives, 0) >= IOController::kInlineUdpReceiveLimit) {
+        // 主动轮换时可能还有包。只读时临时使用水平触发，下一次 poll 可直接接续。
+        // 完成或超时后 sync_events/remove 恢复边沿触发，避免无人接收时空转。
+        controller->m_persistent_events |= EPOLLIN;
+        const uint32_t events = build_events(controller);
+        if (events == (EPOLLIN | EPOLLET)) {
+            return apply_events(controller, EPOLLIN);
+        }
+        // 写就绪通常持续有效，双向注册必须保持 EPOLLET 并用 MOD 重查读就绪。
+        discard_pending_change(controller);
+        return update_registration(controller, events, true);
+    }
     if (!std::exchange(awaitable->m_optimistic_tried, false) &&
         awaitable->handle_complete(controller->m_handle)) {
         return kImmediateReady;
@@ -924,12 +982,12 @@ void EpollReactor::process_event(struct epoll_event& ev) {
             if (aio_awaitable) {
                 bool should_wake = false;
                 uint64_t completed = 0;
-                const ssize_t n = read(controller->m_handle.fd, &completed, sizeof(completed));
+                ssize_t n;
+                do {
+                    n = read(controller->m_handle.fd, &completed, sizeof(completed));
+                } while (n < 0 && errno == EINTR);
                 if (n == static_cast<ssize_t>(sizeof(completed)) && completed > 0) {
                     const size_t expected_events = aio_awaitable->m_pending_count;
-                    if (aio_awaitable->m_results.size() != expected_events) {
-                        aio_awaitable->m_results.assign(expected_events, 0);
-                    }
 
                     struct io_event events[64];
                     for (;;) {
@@ -966,16 +1024,19 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                         }
                     }
 
-                    if (!should_wake && aio_awaitable->m_submitted_count < expected_events) {
+                    if (!should_wake && aio_awaitable->m_result &&
+                        aio_awaitable->m_submitted_count < expected_events) {
                         const int sub_ret = aio_awaitable->submit_remaining();
                         if (sub_ret < 0) {
                             aio_awaitable->m_result = std::unexpected(
                                 IOError(kWriteFailed, static_cast<uint32_t>(-sub_ret)));
-                            should_wake = true;
                         }
                     }
 
-                    if (!should_wake && aio_awaitable->m_completed_count >= expected_events) {
+                    if (!aio_awaitable->m_result) {
+                        should_wake = should_wake ||
+                            aio_awaitable->m_completed_count >= aio_awaitable->m_submitted_count;
+                    } else if (!should_wake && aio_awaitable->m_completed_count >= expected_events) {
                         aio_awaitable->m_result = std::move(aio_awaitable->m_results);
                         should_wake = true;
                     }
@@ -989,11 +1050,7 @@ void EpollReactor::process_event(struct epoll_event& ev) {
                 if (!should_wake) {
                     return;
                 }
-                aio_awaitable->m_registered = false;
-                Waker aio_waker = std::move(aio_awaitable->m_waker);
-                controller->remove_awaitable(AIO);
-                sync_events(controller);
-                flush_after_completion();
+                Waker aio_waker = detach_aio(controller);
                 aio_waker.wake_up();
                 return;
             }

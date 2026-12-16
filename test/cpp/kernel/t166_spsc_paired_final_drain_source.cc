@@ -44,29 +44,29 @@ int main()
     writer.add_test();
 
     const std::filesystem::path root(GALAY_PROJECT_ROOT);
-    const auto cmake = read_all(root / "benchmark/cpp/kernel/CMakeLists.txt");
+    const auto manifest = read_all(root / "mcpp.toml");
     const auto asio = read_all(
         root / "benchmark/cpp/kernel/compare/boost-asio-coro/boost_asio_coro_udp.cc");
     const auto tcp_asio = read_all(
         root / "benchmark/cpp/kernel/compare/boost-asio-coro/boost_asio_coro_tcp.cc");
     const auto tcp_galay = read_all(
         root / "benchmark/cpp/kernel/b31_tcp_socket_fair_throughput.cc");
-    if (cmake.empty() || asio.empty() || tcp_asio.empty() || tcp_galay.empty()) {
+    if (manifest.empty() || asio.empty() || tcp_asio.empty() || tcp_galay.empty()) {
         std::cerr << "[T166] failed to read formal benchmark sources\n";
         return 1;
     }
 
     bool ok = true;
-    ok = contains(cmake,
+    ok = contains(manifest,
                   "benchmark_kernel_compare_boost_asio_coro_udp",
-                  "kernel CMake must register the Boost.Asio coroutine baseline") && ok;
-    ok = contains(cmake,
+                  "mcpp must register the Boost.Asio coroutine baseline") && ok;
+    ok = contains(manifest,
                   "benchmark_kernel_compare_boost_asio_coro_tcp",
-                  "kernel CMake must register the Boost.Asio TCP coroutine baseline") && ok;
-    ok = absent(cmake,
+                  "mcpp must register the Boost.Asio TCP coroutine baseline") && ok;
+    ok = absent(manifest,
                 "benchmark_kernel_compare_mpsc_paired",
                 "Crossbeam paired targets must not be formal benchmark targets") && ok;
-    ok = absent(cmake,
+    ok = absent(manifest,
                 "benchmark_kernel_compare_spsc_paired",
                 "legacy SPSC paired targets must not be formal benchmark targets") && ok;
     ok = contains(asio, "clients_ready", "Asio baseline must expose a readiness barrier") && ok;

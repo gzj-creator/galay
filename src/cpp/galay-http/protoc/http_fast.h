@@ -144,31 +144,13 @@ inline CommonHeaderIndex match_common_header_icase(std::string_view raw_key) noe
     return CommonHeaderIndex::NotCommon;
 }
 
-inline bool is_ascii_space(char ch) noexcept
-{
-    return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' || ch == '\v' || ch == '\f';
-}
-
-inline std::string_view trim_ascii(std::string_view value) noexcept
-{
-    size_t begin = 0;
-    size_t end = value.size();
-    while (begin < end && is_ascii_space(value[begin])) {
-        ++begin;
-    }
-    while (end > begin && is_ascii_space(value[end - 1])) {
-        --end;
-    }
-    return value.substr(begin, end - begin);
-}
-
 inline bool contains_token_icase(std::string_view value, std::string_view token) noexcept
 {
     size_t start = 0;
     while (start < value.size()) {
         const size_t comma = value.find(',', start);
         const size_t end = (comma == std::string_view::npos) ? value.size() : comma;
-        const std::string_view part = trim_ascii(value.substr(start, end - start));
+        const std::string_view part = detail::trim_ows(value.substr(start, end - start));
         if (equals_lower_literal(part, token)) {
             return true;
         }
@@ -182,7 +164,7 @@ inline bool contains_token_icase(std::string_view value, std::string_view token)
 
 inline std::optional<size_t> parse_decimal_size_strict(std::string_view value) noexcept
 {
-    const std::string_view trimmed = trim_ascii(value);
+    const std::string_view trimmed = detail::trim_ows(value);
     if (trimmed.empty()) {
         return std::nullopt;
     }
@@ -487,8 +469,7 @@ inline bool is_valid_chunk_trailer_field(std::string_view line) noexcept
         return false;
     }
     const std::string_view val = line.substr(colon + 1);
-    return std::memchr(val.data(), '\0', val.size()) == nullptr &&
-           std::memchr(val.data(), '\n', val.size()) == nullptr;
+    return std::none_of(val.begin(), val.end(), detail::is_invalid_field_byte);
 }
 
 inline HttpErrorCode decode_chunked_body_contiguous_incremental(const char* data,
@@ -1337,8 +1318,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
             ++val_begin;
         }
         const size_t val_len = static_cast<size_t>(hcr - val_begin);
-        if (std::memchr(val_begin, '\n', val_len) != nullptr ||
-            std::memchr(val_begin, '\0', val_len) != nullptr) {
+        if (std::any_of(val_begin, hcr, detail::is_invalid_field_byte)) {
             return {kBadRequest, 0};
         }
         const size_t line_size = key_len + 2 + val_len;
@@ -1379,7 +1359,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_request_fast(
                 return {kBadRequest, 0};
             }
             has_transfer_encoding = true;
-            const std::string_view trimmed_te = fast_detail::trim_ascii(val_sv);
+            const std::string_view trimmed_te = detail::trim_ows(val_sv);
             if (trimmed_te.find(',') != std::string_view::npos ||
                 !fast_detail::equals_lower_literal(trimmed_te, "chunked")) {
                 return {kBadRequest, 0};
@@ -1611,8 +1591,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
         }
 
         const std::string_view val_sv(val_begin, val_len);
-        if (std::memchr(val_begin, '\n', val_len) != nullptr ||
-            std::memchr(val_begin, '\0', val_len) != nullptr) {
+        if (std::any_of(val_begin, hcr, detail::is_invalid_field_byte)) {
             return {kBadRequest, 0};
         }
         const CommonHeaderIndex common = fast_detail::match_common_header_icase(key_sv);
@@ -1633,7 +1612,7 @@ inline std::pair<HttpErrorCode, size_t> parse_http1_response_fast(
                 if (comma == std::string_view::npos) {
                     comma = val_sv.size();
                 }
-                const std::string_view tok = fast_detail::trim_ascii(val_sv.substr(start, comma - start));
+                const std::string_view tok = detail::trim_ows(val_sv.substr(start, comma - start));
                 if (!tok.empty()) {
                     ++local_tokens;
                     ++te_token_count;

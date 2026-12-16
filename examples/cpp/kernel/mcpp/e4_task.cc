@@ -5,13 +5,14 @@
  * 通过条件：关键演示路径全部执行完成并返回 0。
  */
 
-import galay.kernel;
-
+#include <coroutine>
 #include <cassert>
 #include <atomic>
 #include <chrono>
 #include <iostream>
 #include <thread>
+
+import galay.kernel;
 
 using namespace galay::kernel;
 

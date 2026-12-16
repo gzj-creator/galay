@@ -2464,6 +2464,7 @@ EtcdBoolResult AsyncEtcdClient::start_watch_worker(
                                 return false;
                             }
                             if (dispatched_lines > 0) {
+                                chunked_decoder.on_watch_record_dispatched();
                                 refreshed_auth_for_cycle = false;
                             }
                         }

@@ -647,6 +647,17 @@ int main()
 {
     open_ssl_global_init_is_call_once();
     hostname_return_value_is_checked();
+    {
+        using namespace galay::ssl;
+        SslContext server(SslMethod::TLS_Server);
+        assert(server.is_valid());
+        server.set_verify_mode(SslVerifyMode::FailIfNoPeerCert);
+        assert(SSL_CTX_get_verify_mode(server.native()) ==
+               (SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT));
+        server.set_verify_mode(SslVerifyMode::ClientOnce);
+        assert(SSL_CTX_get_verify_mode(server.native()) ==
+               (SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE));
+    }
     memory_bio_initialization_is_idempotent();
     rsa_oaep_uses_sha256_for_oaep_and_mgf1();
     rsa_oaep_sha1_variant_uses_sha1_for_oaep_and_mgf1();

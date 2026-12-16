@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-build_dir=${GALAY_BUILD_DIR:-build/client-prod-verify}
+root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 mongo_host=${GALAY_MONGO_HOST:-127.0.0.1}
 mongo_port=${GALAY_MONGO_PORT:-27017}
 mongo_db=${GALAY_MONGO_DB:-galay_test}
@@ -60,13 +60,7 @@ restore_config()
 
 trap restore_config EXIT
 
-if [[ ! -d "${build_dir}" ]]; then
-  echo "build dir not found: ${build_dir}" >&2
-  exit 1
-fi
-
-run cmake --build "${build_dir}" --target \
-  mongo_t2_client mongo_t3_pipeline mongo_t4_func mongo_t5_func mongo_t6_auth mongo_t7_bridge
+bin_dir="$("${root}/scripts/common/107_mcpp.py" --bin-dir --release --features mongo,integration,examples)"
 
 run mongosh --quiet --host "${mongo_host}" --port "${mongo_port}" --eval 'db.adminCommand({ping:1})'
 
@@ -141,7 +135,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t2_client"
+  "${bin_dir}/test_mongo_t2_client"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -149,7 +143,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t3_pipeline"
+  "${bin_dir}/test_mongo_t3_pipeline"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -157,7 +151,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t4_func"
+  "${bin_dir}/test_mongo_t4_func"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -165,7 +159,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t5_func"
+  "${bin_dir}/test_mongo_t5_func"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -173,7 +167,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t6_auth"
+  "${bin_dir}/test_mongo_t6_auth"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -181,7 +175,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t7_bridge"
+  "${bin_dir}/test_mongo_t7_bridge"
 
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
@@ -190,7 +184,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/examples/mongo/example_mongo_include_sync_ping"
+  "${bin_dir}/example_mongo_include_sync_ping"
 run env \
   GALAY_MONGO_HOST="${mongo_host}" \
   GALAY_MONGO_PORT="${mongo_port}" \
@@ -198,7 +192,7 @@ run env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/examples/mongo/example_mongo_include_async_ping"
+  "${bin_dir}/example_mongo_include_async_ping"
 
 if env \
   GALAY_MONGO_HOST="${mongo_host}" \
@@ -207,7 +201,7 @@ if env \
   GALAY_MONGO_USER="${mongo_user}" \
   GALAY_MONGO_PASSWORD="${mongo_password}_wrong" \
   GALAY_MONGO_AUTH_DB="${mongo_auth_db}" \
-  "${build_dir}/test/mongo/mongo_t6_auth"; then
+  "${bin_dir}/test_mongo_t6_auth"; then
   echo "wrong Mongo password unexpectedly succeeded" >&2
   exit 1
 else

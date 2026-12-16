@@ -1,7 +1,7 @@
 /**
  * @file t94_alignsrc.cc
  * @brief 用途：锁定运行时修复、平台声明和构建入口的源码收口结果。
- * 关键覆盖点：Timer 原子 flag、Windogalay-ws/IOCP 收口、Bazel BUILD、concurrentqueue 建模、
+ * 关键覆盖点：Timer 原子 flag、mcpp 后端与内核源码、concurrentqueue 建模、
  * AioCommitAwaitable 的 scheduler 空指针保护、宏污染清理和缓存行头文件依赖边界。
  * 通过条件：关键源码 token 与顺序满足预期，测试返回 0。
  */
@@ -75,11 +75,7 @@ int main() {
     const auto source_root = ::source_root();
 
     const auto timer_hpp = source_root / "galay-kernel" / "common" / "timer.hpp";
-    const auto option_cmake = root / "cmake" / "option.cmake";
-    const auto root_cmake = root / "CMakeLists.txt";
-    const auto root_build = root / "BUILD.bazel";
-    const auto kernel_build = source_root / "galay-kernel" / "BUILD";
-    const auto kernel_cmake = source_root / "galay-kernel" / "CMakeLists.txt";
+    const auto manifest = root / "mcpp.toml";
     const auto aio_file_h = source_root / "galay-kernel" / "async" / "async_aio.h";
     const auto defn_hpp = source_root / "galay-kernel" / "common" / "defn.hpp";
     const auto kqueue_scheduler_h = source_root / "galay-kernel" / "core" / "kqueue_scheduler.h";
@@ -92,11 +88,7 @@ int main() {
     std::vector<std::string> failures;
 
     const std::string timer_content = read_all(timer_hpp);
-    const std::string option_content = read_all(option_cmake);
-    const std::string root_cmake_content = read_all(root_cmake);
-    const std::string root_build_content = read_all(root_build);
-    const std::string kernel_build_content = read_all(kernel_build);
-    const std::string kernel_cmake_content = read_all(kernel_cmake);
+    const auto manifest_content = read_all(manifest);
     const std::string aio_content = read_all(aio_file_h);
     const std::string defn_content = read_all(defn_hpp);
     const std::string kqueue_scheduler_content = read_all(kqueue_scheduler_h);
@@ -107,10 +99,7 @@ int main() {
     const std::string utils_defn_content = read_all(utils_defn_hpp);
 
     if (timer_content.empty()) failures.push_back(timer_hpp.string() + ": failed to read file");
-    if (option_content.empty()) failures.push_back(option_cmake.string() + ": failed to read file");
-    if (root_cmake_content.empty()) failures.push_back(root_cmake.string() + ": failed to read file");
-    if (root_build_content.empty()) failures.push_back(root_build.string() + ": failed to read file");
-    if (kernel_cmake_content.empty()) failures.push_back(kernel_cmake.string() + ": failed to read file");
+    if (manifest_content.empty()) failures.push_back(manifest.string() + ": failed to read file");
     if (aio_content.empty()) failures.push_back(aio_file_h.string() + ": failed to read file");
     if (defn_content.empty()) failures.push_back(defn_hpp.string() + ": failed to read file");
     if (kqueue_scheduler_content.empty()) failures.push_back(kqueue_scheduler_h.string() + ": failed to read file");
@@ -119,7 +108,6 @@ int main() {
     if (ready_entry_content.empty()) failures.push_back(ready_entry_h.string() + ": failed to read file");
     if (cache_line_content.empty()) failures.push_back(cache_line_hpp.string() + ": failed to read file");
     if (utils_defn_content.empty()) failures.push_back(utils_defn_hpp.string() + ": failed to read file");
-    if (!std::filesystem::exists(kernel_build)) failures.push_back(kernel_build.string() + ": missing Bazel BUILD file");
 
     require_contains(failures,
                     cache_line_hpp,
@@ -228,38 +216,17 @@ int main() {
                        "#define TIMEOUT",
                        "expected TIMEOUT macro removal");
 
-    require_not_contains(failures,
-                       root_cmake,
-                       root_cmake_content,
-                       "GALAY_KERNEL_BACKEND STREQUAL \"iocp\"",
-                       "expected top-level backend allow-list to drop iocp");
-    require_not_contains(failures,
-                       root_cmake,
-                       root_cmake_content,
-                       "galay-module-config.cmake.in",
-                       "expected old per-module package config template removal");
-
-    require_contains(failures,
-                    kernel_build,
-                    kernel_build_content,
-                    "cc_library(",
-                    "expected galay-kernel/BUILD to define a cc_library");
-    require_contains(failures,
-                    kernel_build,
-                    kernel_build_content,
-                    "name = \"galay-kernel\"",
-                    "expected galay-kernel Bazel target name");
-
-    require_contains(failures,
-                    kernel_cmake,
-                    kernel_cmake_content,
-                    "CONFIGURE_DEPENDS",
-                    "expected GLOB_RECURSE to use CONFIGURE_DEPENDS");
+    for (const auto* token : {"[features.kernel]", "src/cpp/galay-kernel/**/*.cc",
+                              "src/cpp/galay-kernel/module/*.cppm", "backend-epoll",
+                              "backend-io-uring", "backend-kqueue", "compat.libaio"}) {
+        require_contains(failures, manifest, manifest_content, token, "missing mcpp kernel declaration");
+    }
+    require_not_contains(failures, manifest, manifest_content, "backend-iocp", "unsupported IO backend");
 
     require_contains(failures,
                     aio_file_h,
                     aio_content,
-                    "auto scheduler = m_waker.get_scheduler();",
+                    "auto* scheduler = waker.get_scheduler();",
                     "expected AioCommitAwaitable to fetch scheduler before registration");
     require_contains(failures,
                     aio_file_h,
@@ -279,14 +246,14 @@ int main() {
     require_ordered(failures,
                    aio_file_h,
                    aio_content,
-                   "auto scheduler = m_waker.get_scheduler();",
-                   "m_controller->m_handle.fd = m_event_fd;",
+                   "auto* scheduler = waker.get_scheduler();",
+                   "context.busy.exchange(true,",
                    "expected scheduler lookup before controller state write");
     require_ordered(failures,
                    aio_file_h,
                    aio_content,
-                   "auto scheduler = m_waker.get_scheduler();",
-                   "m_controller->fill_awaitable(",
+                   "auto* scheduler = waker.get_scheduler();",
+                   "owner->add_aio(",
                    "expected scheduler lookup before controller awaitable binding");
     require_ordered(failures,
                    aio_file_h,

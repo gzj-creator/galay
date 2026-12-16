@@ -67,7 +67,7 @@ void fail(SteadyState* state, std::string message)
 
 std::string benchmark_cert_path(const char* name)
 {
-    return std::string(GALAY_SSL_BENCHMARK_CERT_DIR) + "/" + name;
+    return std::string("test/cpp/ssl/certs") + "/" + name;
 }
 
 bool expect(bool condition, const char* message)
@@ -305,7 +305,7 @@ int main()
         !expect(server_ctx.load_private_key(benchmark_cert_path("server.key")).has_value(), "load server key failed") ||
         !expect(client_ctx.load_ca_certificate(benchmark_cert_path("ca.crt")).has_value(), "load CA failed")) {
         std::cerr << "[SKIP] missing TLS benchmark certificates under "
-                  << GALAY_SSL_BENCHMARK_CERT_DIR << std::endl;
+                  << "test/cpp/ssl/certs" << std::endl;
         return 0;
     }
     client_ctx.set_verify_mode(SslVerifyMode::Peer);

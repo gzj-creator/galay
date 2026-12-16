@@ -15,7 +15,6 @@
 #include <algorithm>
 #include <array>
 #include <charconv>
-#include <cctype>
 #include <optional>
 #include <span>
 #include <string>
@@ -93,11 +92,11 @@ inline bool header_value_contains_token(std::string_view value, std::string_view
         }
 
         size_t left = start;
-        while (left < end && std::isspace(static_cast<unsigned char>(value[left]))) {
+        while (left < end && is_ows(value[left])) {
             ++left;
         }
         size_t right = end;
-        while (right > left && std::isspace(static_cast<unsigned char>(value[right - 1]))) {
+        while (right > left && is_ows(value[right - 1])) {
             --right;
         }
 
@@ -128,11 +127,11 @@ inline bool validate_response_transfer_encoding(std::string_view value, bool& is
             end = value.size();
         }
         size_t left = start;
-        while (left < end && (value[left] == ' ' || value[left] == '\t')) {
+        while (left < end && is_ows(value[left])) {
             ++left;
         }
         size_t right = end;
-        while (right > left && (value[right - 1] == ' ' || value[right - 1] == '\t')) {
+        while (right > left && is_ows(value[right - 1])) {
             --right;
         }
         if (right > left) {
@@ -179,22 +178,14 @@ inline const std::string* get_header_value_ptr_loose(const HeaderPair& headers, 
  */
 inline std::optional<size_t> parse_size_t_strict(std::string_view input)
 {
-    size_t begin = 0;
-    size_t end = input.size();
-
-    while (begin < end && std::isspace(static_cast<unsigned char>(input[begin]))) {
-        ++begin;
-    }
-    while (end > begin && std::isspace(static_cast<unsigned char>(input[end - 1]))) {
-        --end;
-    }
-    if (begin == end) {
+    input = trim_ows(input);
+    if (input.empty()) {
         return std::nullopt;
     }
 
     size_t value = 0;
-    const char* first = input.data() + begin;
-    const char* last = input.data() + end;
+    const char* first = input.data();
+    const char* last = first + input.size();
     auto [ptr, ec] = std::from_chars(first, last, value);
     if (ec != std::errc{} || ptr != last) {
         return std::nullopt;

@@ -38,6 +38,8 @@ constexpr bool MoveOnlyCloneValue =
     std::is_nothrow_move_assignable_v<T> &&
     HasValueClone<T>;
 
+static_assert(!std::is_constructible_v<MongoConnectionLease, MongoConnectionPool*,
+              std::shared_ptr<AsyncMongoClient>, galay::mongo::detail::MongoPoolPermitGuard>);
 static_assert(MoveOnlyCloneValue<MongoValue>);
 static_assert(MoveOnlyCloneValue<MongoArray>);
 static_assert(MoveOnlyCloneValue<MongoDocument>);

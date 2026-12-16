@@ -12,6 +12,8 @@
 #ifndef GALAY_KERNEL_IOHANDLERS_HPP
 #define GALAY_KERNEL_IOHANDLERS_HPP
 
+#include "../common/kernel_config.h"
+
 #if defined(USE_KQUEUE) || defined(USE_EPOLL)
 
 #include "../common/defn.hpp"

@@ -5,9 +5,9 @@
  * @details 工作线程发现各队列为空后读取 m_wake_seq、置 m_sleeping、再复查一次队列，
  * 然后在 m_wake_seq 上不限时等待；跨线程的 schedule/schedule_work/schedule_resume
  * 入队后递增 m_wake_seq，工作线程在睡眠时再 notify。本测试让工作线程空闲 2ms 以上后
- * 从外部线程发出恢复请求，取 12 个样本的中位数并要求不超过 400us，防护“恢复请求不唤醒
+ * 从外部线程发出恢复请求，取 61 个样本的中位数并要求不超过 400us，防护“恢复请求不唤醒
  * 空闲工作线程、要等限时等待超时”一类回归（3434b562 修复的约 1ms 延迟）。
- * 延迟包含操作系统唤醒与调度时间，CPU 占满时可达毫秒级，因此 CTest 中串行执行；
+ * 延迟包含操作系统唤醒与调度时间，CPU 占满时可达毫秒级，因此应单独复测；
  * 不依赖负载的唤醒正确性由 kernel.parallel_idle_wakeup 覆盖。
  */
 
@@ -27,7 +27,8 @@ using namespace std::chrono_literals;
 
 namespace {
 
-constexpr size_t kSampleCount = 12;
+// 让一次测量覆盖更多唤醒相位，保留每个样本和原有延迟上限。
+constexpr size_t kSampleCount = 61;
 constexpr int64_t kMaximumMedianDelayNanoseconds = 400'000;
 
 /** @brief 保存停泊任务、请求时间与恢复耗时样本。 */

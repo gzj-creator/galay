@@ -110,6 +110,9 @@ bool bench_buffer_move(std::size_t iterations, const std::string& payload)
 
 bool bench_timer_awaitable_construction(std::size_t iterations)
 {
+#ifdef USE_EPOLL
+    galay::async::AsyncAio file;
+#endif
     std::size_t constructed = 0;
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < iterations; ++i) {
@@ -136,8 +139,7 @@ bool bench_timer_awaitable_construction(std::size_t iterations)
         }
 
 #ifdef USE_EPOLL
-        std::vector<struct iocb*> pending;
-        galay::async::AioCommitAwaitable aio_commit(nullptr, 0, -1, std::move(pending), 0);
+        auto aio_commit = file.commit();
         galay::async::AioCommitAwaitable moved_aio_commit(std::move(aio_commit));
         if (!moved_aio_commit.await_ready()) {
             std::cerr << "[B21] moved AioCommitAwaitable should remain ready with no pending ops\n";

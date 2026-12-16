@@ -795,14 +795,14 @@ private:
             std::move(method),
             std::move(payload),
             std::move(options));
-        const bool broken_call =
+        const bool retire_connection =
             !call_result.has_value() ||
             (!call_result->has_value() &&
             (call_result->error().code() == RpcErrorCode::kConnectionClosed ||
               call_result->error().code() == RpcErrorCode::kUnavailable)) ||
             !client->is_connected();
 
-        if (broken_call) {
+        if (retire_connection) {
             bool claim_close = false;
             {
                 StateSpinGuard lock(m_state_lock);
@@ -827,17 +827,28 @@ private:
             }
 
             lease.mark_broken();
+            auto release_result = m_pool.release(std::move(lease));
+            if (call_result && *call_result && **call_result) {
+                // A complete reply commits the call. Retire the connection without
+                // retrying an operation the peer has already completed.
+                mark_endpoint_available(endpoint);
+                if (close_error) {
+                    RPC_LOG_WARN("[managed-client] [close-after-reply]", "msg={}", close_error->message());
+                }
+                if (!release_result) {
+                    RPC_LOG_WARN("[managed-client] [release-after-reply]", "msg={}", release_result.error().message());
+                }
+                co_return std::move(*call_result);
+            }
             mark_endpoint_unavailable(endpoint);
-
             RpcError primary_error = !call_result.has_value()
-                ? RpcError(RpcErrorCode::kInternalError, "Failed to schedule managed RPC call")
+                ? RpcError(RpcErrorCode::kInternalError, call_result.error().message())
                 : (call_result->has_value()
                        ? RpcError(RpcErrorCode::kConnectionClosed, "Pooled RPC client disconnected")
                        : call_result->error());
             if (close_error.has_value()) {
                 primary_error = combine_cleanup_error(primary_error, *close_error);
             }
-            auto release_result = m_pool.release(std::move(lease));
             if (!release_result.has_value()) {
                 primary_error = combine_cleanup_error(primary_error, release_result.error());
             }

@@ -31,6 +31,10 @@ public:
         return m_reactor.submit_accept(awaitable, std::move(waker));
     }
     void timeout_accept(AcceptAwaitable& awaitable) { m_reactor.timeout_accept(awaitable); }
+    int add_aio(IOController* controller, async::AioBatchState* batch) {
+        return m_reactor.add_aio(controller, batch);
+    }
+    Waker detach_aio(IOController* controller) { return m_reactor.detach_aio(controller); }
 
 protected:
     using Adapter = detail::IOSchedulerAdapter<

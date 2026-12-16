@@ -2,7 +2,7 @@
 #define GALAY_TEST_SCHEDULER_ADAPTER_H
 
 #ifndef GALAY_KERNEL_TEST_SCHEDULER
-#error "Deterministic scheduler tests must link galay-kernel-test-scheduler"
+#error "Deterministic scheduler tests require the mcpp test-scheduler feature"
 #endif
 
 #include <galay/cpp/galay-kernel/core/scheduler.hpp>

@@ -130,6 +130,11 @@ int observe_wss_client_tcp_no_delay(bool tcp_no_delay)
 
     auto* socket = client.get_socket();
     require(socket != nullptr, "WssClient should expose connected socket");
+    auto* ssl = socket->engine()->native();
+    char* ip = X509_VERIFY_PARAM_get1_ip_asc(SSL_get0_param(ssl));
+    require(ip && std::string_view(ip) == "127.0.0.1", "TLS must bind the expected address");
+    OPENSSL_free(ip);
+    require(!SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name), "IP addresses must not set SNI");
     const int observed = read_tcp_no_delay(socket->handle().fd);
 
     auto close_result = runtime.block_on_io(client.close());

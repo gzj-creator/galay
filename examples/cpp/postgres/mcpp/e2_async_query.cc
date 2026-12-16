@@ -1,11 +1,12 @@
-#include "common/config.h"
+#include <coroutine>
+#include "../common/config.h"
 
-#include <galay/cpp/galay-kernel/core/runtime.h>
 
 #include <atomic>
 #include <chrono>
 #include <thread>
 
+import galay.kernel;
 import galay.postgres;
 
 namespace

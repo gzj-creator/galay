@@ -8,6 +8,7 @@
  * flight per client, and identical warmup/measurement/drain phases.
  */
 
+#include "asio_backend.h"
 #include "../../../common/benchmark_environment.h"
 
 #include <utility>
@@ -606,7 +607,8 @@ int main(int argc, char** argv)
 
     std::cout << "meta implementation=boost.asio version=" << boost_version()
               << " coroutine=co_spawn/awaitable scenario=tcp-echo"
-              << " backend=single-io-context clients=" << config.clients
+              << " backend=" << galay::benchmark::kAsioBackend
+              << " io_contexts=1 clients=" << config.clients
               << " workers=" << config.workers
               << " payload_bytes=" << config.payload_bytes
               << " pipeline=" << kPipeline

@@ -63,7 +63,7 @@ struct RpcTlsConfig {
 };
 
 inline bool rpc_tls_compiled() noexcept {
-#if defined(GALAY_SSL_FEATURE_ENABLED) || defined(GALAY_ENABLE_SSL) || defined(GALAY_RPC_ENABLE_TLS)
+#if defined(GALAY_SSL_FEATURE_ENABLED)
     return true;
 #else
     return false;

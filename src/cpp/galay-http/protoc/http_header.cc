@@ -2,7 +2,6 @@
 #include "parse_utils.h"
 #include <algorithm>
 #include <array>
-#include <cctype>
 #include <charconv>
 #include <string_view>
 
@@ -37,11 +36,6 @@ namespace galay::http
     inline bool is_http_tchar(char ch) noexcept
     {
         return kHttpTcharTable[static_cast<unsigned char>(ch)];
-    }
-
-    inline bool is_illegal_header_value_char(char ch) noexcept
-    {
-        return ch == '\n' || ch == '\0';
     }
 
     bool parse_http_status_code(std::string_view text, HttpStatusCode& code)
@@ -225,11 +219,11 @@ namespace galay::http
             }
 
             size_t left = start;
-            while (left < end && std::isspace(static_cast<unsigned char>(value[left]))) {
+            while (left < end && detail::is_ows(value[left])) {
                 ++left;
             }
             size_t right = end;
-            while (right > left && std::isspace(static_cast<unsigned char>(value[right - 1]))) {
+            while (right > left && detail::is_ows(value[right - 1])) {
                 --right;
             }
 
@@ -1214,7 +1208,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -1230,7 +1224,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -1248,7 +1242,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = RequestParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -1523,7 +1517,7 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderCR;
                         break;
                     }
-                    if (is_illegal_header_value_char(data[i])) {
+                    if (detail::is_invalid_field_byte(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
@@ -1547,7 +1541,7 @@ namespace galay::http
                         m_parseState = RequestParseState::HeaderCR;
                         break;
                     }
-                    if (is_illegal_header_value_char(data[i])) {
+                    if (detail::is_invalid_field_byte(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
@@ -1558,10 +1552,10 @@ namespace galay::http
 
                 case RequestParseState::HeaderValue: {
                     const size_t start = i;
-                    while (i < len && data[i] != '\r' && !is_illegal_header_value_char(data[i])) {
+                    while (i < len && !detail::is_invalid_field_byte(data[i])) {
                         ++i;
                     }
-                    if (i < len && is_illegal_header_value_char(data[i])) {
+                    if (i < len && data[i] != '\r') {
                         return {kBadRequest, -1};
                     }
                     if (i > start) {
@@ -2204,7 +2198,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = ResponseParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -2220,7 +2214,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = ResponseParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -2238,7 +2232,7 @@ namespace galay::http
                     return err;
                 }
                 m_parseState = ResponseParseState::HeaderCR;
-            } else if (is_illegal_header_value_char(c)) {
+            } else if (detail::is_invalid_field_byte(c)) {
                 return kBadRequest;
             } else {
                 m_parseHeaderValue += c;
@@ -2510,7 +2504,7 @@ namespace galay::http
                         m_parseState = ResponseParseState::HeaderCR;
                         break;
                     }
-                    if (is_illegal_header_value_char(data[i])) {
+                    if (detail::is_invalid_field_byte(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
@@ -2534,7 +2528,7 @@ namespace galay::http
                         m_parseState = ResponseParseState::HeaderCR;
                         break;
                     }
-                    if (is_illegal_header_value_char(data[i])) {
+                    if (detail::is_invalid_field_byte(data[i])) {
                         return {kBadRequest, -1};
                     }
                     reserve_if_unset(m_parseHeaderValue, 64);
@@ -2545,10 +2539,10 @@ namespace galay::http
 
                 case ResponseParseState::HeaderValue: {
                     const size_t start = i;
-                    while (i < len && data[i] != '\r' && !is_illegal_header_value_char(data[i])) {
+                    while (i < len && !detail::is_invalid_field_byte(data[i])) {
                         ++i;
                     }
-                    if (i < len && is_illegal_header_value_char(data[i])) {
+                    if (i < len && data[i] != '\r') {
                         return {kBadRequest, -1};
                     }
                     if (i > start) {

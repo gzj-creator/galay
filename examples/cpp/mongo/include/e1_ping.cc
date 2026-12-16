@@ -1,6 +1,6 @@
 #include <iostream>
 
-#include "common/config.h"
+#include "../common/config.h"
 #include <galay/cpp/galay-mongo/sync/mongo_client.h>
 
 using namespace galay::mongo;

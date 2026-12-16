@@ -203,11 +203,13 @@ private:
      */
     int submit_multishot_accept(IOController* controller);
     /**
-     * @brief 为 socket 提交持久 multishot recv SQE
+     * @brief 提交使用缓冲池的流读取。长度为 0 时保持 multishot。
      * @param controller IO 控制器
+     * @param length 单次接收的最大字节数
      * @return int 操作结果
      */
-    int submit_multishot_recv(IOController* controller);
+    int submit_buffer_recv(IOController* controller, size_t length = 0);
+    void discard_pending_send(IOController* controller) noexcept;
     /**
      * @brief 为 UDP socket 提交持久 multishot recvmsg SQE
      * @param controller IO 控制器
@@ -332,6 +334,7 @@ private:
     static constexpr size_t kRecvFromBufferSize =
         65536 + sizeof(uint32_t) * 4 + sizeof(sockaddr_storage);  ///< 覆盖最大 UDP payload 与 recvmsg 元数据
     static constexpr size_t kSendZcThreshold = 4096;  ///< 大于等于该阈值的自有缓冲 send 请求优先尝试 send_zc
+    static constexpr size_t kStagedSendLimit = 2048;  ///< 限制单个短写请求缓存的字节数
     static constexpr size_t kReadyRecvHighWaterMark = 16;  ///< 无等待者时单连接缓存的 ready recv 块数高水位
 
     struct io_uring m_ring {};  ///< io_uring ring 实例

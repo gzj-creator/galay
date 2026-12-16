@@ -88,6 +88,7 @@ std::expected<void, RuntimeError> Runtime::start()
     auto timer_started =
         TimerScheduler::get_instance()->start(m_config.timer_scheduler, scheduler_cpus);
     if (!timer_started) {
+        m_blockingExecutor.stop();
         return fail_start(
             RuntimeError(RuntimeErrorCode::kTimerSchedulerStartFailed, timer_started.error()));
     }

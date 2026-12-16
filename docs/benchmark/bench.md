@@ -1,19 +1,23 @@
 # Galay Benchmark
 
-**最近更新 2026-12-13** · Linux x86-64 · Release · 单机回环与隔离虚拟链路
+**最近更新 2026-12-16** · Linux x86-64 · mcpp / GCC 16.2 · 本机回环
 
-**100 个客户端、256 B 回显的单核 Linux 回环测试中，io_uring 的吞吐最高。** 在没有并行构建的 7 轮测量中，io_uring 每秒发送 95,014.5 个 TCP 请求和 133,430 个 UDP 请求，分别比 epoll 高 22.0% 和 17.3%，比 Boost.Asio 协程高 35.1% 和 48.7%。TCP 进程峰值 RSS 的中位数也从 epoll 的 5.33 MiB 增至 10.14 MiB。
+**TCP io_uring 的提升在两种测法中都能看到。** [本轮复测](#mcpp-回显复测)采用 100 路、256 B、每路一个在途请求。与同批编译的 `78d333fc` 内核相比，Galay 单核发送速率提高 35.9%，独立客户端完整回显速率提高 38.8%。与同后端 Boost.Asio 协程相比，两项分别高 37.4% 和 40.8%。两种测法下 Galay 的 TCP io_uring 峰值 RSS 都高于 Asio。
 
-**独立 Linux 客户端经模拟千兆链路访问单核服务端时**，双线程发包组的 Galay DPDK AF_PACKET 相比 io_uring，TCP 完整回显吞吐提高 41.9%，UDP 提高 33.8%。TCP P99 随发包配置变化，详见[独立发包端](#独立发包端)。
+**UDP epoll 在本轮没有出现 100 ms 以上的长尾，但中位延迟升高。** 独立客户端下，旧内核 374,435 个请求中有 889 个耗时至少 100 ms，最长 1,577.18 ms。当前内核 357,881 个请求中最长 14.19 ms。完整回显速率下降 2.85%，P50 从 1.01 ms 升至 4.40 ms。单核 UDP epoll 的 P99 在主测和单独复测中分别升高 11.97% 和 1.50%。
+
+**12 月 13 日独立 Linux 客户端经模拟千兆链路访问单核服务端时**，双线程发包组的 Galay DPDK AF_PACKET 相比 io_uring，TCP 完整回显吞吐提高 41.9%，UDP 提高 33.8%。TCP P99 随发包配置变化，详见[独立发包端](#独立发包端)。
 
 | 关注点 | 本机观察 | 选型建议 |
 |---|---|---|
 | 长连接吞吐 | io_uring 的 HTTP/1.1、h2c、WebSocket 吞吐比 epoll 分别高 23.1%、9.0%、62.6% | 优先测试 io_uring |
 | 突发接入 | 64 个连接同时接入时，epoll 的 P99 为 1.71 ms，io_uring 为 2.11 ms | 对突发重连有延迟要求时，同时测 epoll |
 | 流式 RPC、热文件传输 | epoll 的流式 RPC 吞吐为 7,456 帧/s，100 MiB sendfile 达 2,475 MiB/s | 这两种负载优先测试 epoll |
-| 单连接 TCP | 独立计时测试中，Boost.Asio 的吞吐最高且 P99 最低 | 按实际并发度复测，避免把百连接结果外推到单连接 |
+| 单连接 TCP | 12 月 16 日单核 RTT 组中，Galay io_uring 的 P99 为 351.5 µs，Asio 为 364.5 µs，逐轮范围重叠 | 单独测试目标并发度，百连接吞吐优势不能外推到单连接 |
 
 ## 数据来源与口径
+
+上表的 HTTP、接入、RPC 与文件数据均为 12 月 13 日的测量。两次回环测试的工具链、liburing 和虚拟机运行条件不同，绝对速率差异很大，所有增减幅度只在同批次内计算。
 
 | 采样时间（UTC+8） | 覆盖范围 | 结果用途 |
 |---|---|---|
@@ -22,29 +26,175 @@
 | 2026-12-13 14:55–15:19 | 独立发包端 200 次运行，含双线程和四线程闭环、双线程探测及定速诊断 | [独立发包端](#独立发包端)，单列 AF_PACKET 与 Linux socket 同链路结果 |
 | 2026-12-13 15:33–15:54 | 196 次尾延迟诊断，含原客户端、轮询客户端、链路与分段对照 | [回显 P99 分段复测](#2026-12-13-回显-p99-分段复测) |
 | 2026-12-13 16:22–16:58 | RX 8、16、32、64 与模板对照，含定速实验和首次延迟记录 | [RX 批量与模板对照](#2026-12-13-rx-批量与模板对照) |
+| 2026-12-13 23:03–23:20 | 单核回环，四种组合，56 次吞吐、120 次 RTT | [同后端回显对比](#同后端回显对比) |
+| 2026-12-13 23:33–23:42 | 同一双线程客户端连接单核服务端，56 次吞吐、24 次 RTT | [独立客户端回环](#独立客户端回环) |
+| 2026-12-13 深夜至 12-14 凌晨 | 调度切换、系统调用及 TCP/UDP 变体诊断 | [长尾定位](#长尾定位与方案选择)，排除出正式对照 |
+| 2026-12-16 01:37–04:16 | 初版 378 次，UDP epoll 方案筛选 90 次、复核 140 次 | [长尾定位](#长尾定位与方案选择)，与定稿分开 |
+| 2026-12-16 06:21–07:02 | 同轮旧内核、当前 Galay、Boost.Asio，168 次吞吐、210 次 RTT | [mcpp 回显复测](#mcpp-回显复测) |
+| 2026-12-16 08:07–08:08 | 单核 UDP epoll，使用主测原程序追加 21 次 RTT | [往返延迟](#往返延迟)，独立报告 |
 
-前两批 Linux 回环测试使用相同的吞吐程序，已核对二进制摘要。第二批记录到其他编译或压测进程，各批次独立统计。后文未单独标注的表格均来自第一批。
+12 月 13 日前两批 Linux 回环测试使用相同的吞吐程序，已核对二进制摘要。第二批记录到其他编译或压测进程，各批次独立统计。后文未单独标注的表格均来自第一批。
 
-- **回环版本**　以 Galay `ea9d9248` 加修复补丁采样，内核与基准源码对应 `8b6fe740` 和 `d5ec4f73`。serde v1.0.0（`eb869b6f`），Boost 1.83.0。后续 TOML 和 Bazel 改动未参与本轮测量。
+- **前两批回环版本**　以 Galay `ea9d9248` 加修复补丁采样，内核与基准源码对应 `8b6fe740` 和 `d5ec4f73`。serde v1.0.0（`eb869b6f`），Boost 1.83.0。后续 TOML 和 Bazel 改动未参与本轮测量。
 - **主机**　VMware，来宾报告 Intel Core i7-14700K，12 vCPU、15.6 GiB 内存、单 NUMA 节点、ext4。Ubuntu 24.04.4 LTS，Linux 7.0.0-44-generic。
-- **构建**　GCC 14.2.0，CMake 3.28.3，C++23，Release `-O3 -DNDEBUG`。epoll 使用 libaio 0.3.113，io_uring 使用 liburing 2.15。单独用系统 liburing 2.5 验证兼容性。已核对编译宏、动态链接和系统调用，计时期间关闭跟踪。
-- **统计**　吞吐取逐轮中位数，括号为最小值至最大值。分位数先在每轮内计算，再取各轮分位数的中位数。变化率为两组中位数之比减一。除竞品表和独立发包端外，变化列均以 epoll 为基准。
+- **12 月 13 日构建**　GCC 14.2.0，CMake 3.28.3，C++23，Release `-O3 -DNDEBUG`。epoll 使用 libaio 0.3.113，io_uring 使用 liburing 2.15。单独用系统 liburing 2.5 验证兼容性。已核对编译宏、动态链接和系统调用，计时期间关闭跟踪。
+- **统计**　吞吐取逐轮中位数，括号为最小值至最大值。分位数先在每轮内计算，再取各轮分位数的中位数。变化率为两组中位数之比减一。同后端对比以对应的 Boost.Asio 为基准。其余各表以表中标明的基线或 Galay epoll 为准。
 - **对标范围**　按[正式对标政策](../cpp/modules/kernel/05-性能测试.md)，仅在同负载 TCP、UDP 回显中与 Boost.Asio C++ 协程比较。其他模块只比较 Galay 的两种构建或实现路径。
 
+## mcpp 回显复测
+
+2026-12-16 06:21–07:02（UTC+8）。同一台 VMware 来宾机，Intel Core i7-14700K、12 vCPU、15.6 GiB、单 NUMA 节点，Ubuntu 24.04.4、Linux 7.0.0-44。mcpp 2026.12.13.2、GCC 与 libstdc++ 16.2.0、C++23、`benchmark` 配置（`-O3 -DNDEBUG`）、Boost 1.83.0、liburing 2.5、libaio 0.3.113、serde `eb869b6f`。
+
+**比较对象**　当前版为 `78d333fc` 加工作区测量补丁，`source/measurement.patch` 的 SHA-256 前 12 位为 `6edec52ccb92`。旧内核仅还原 `src/cpp/galay-kernel` 到 `78d333fc`，共用当前工具库、mcpp 构建和测量代码。Asio 使用同一编译器和对应后端。三种实现乘两种后端组成一轮，每轮轮换起始位置，9 个场景各 7 轮。计时外核对 12 份系统调用跟踪，epoll 组出现 epoll 等待，io_uring 组出现建环和提交，未见后端混用。压测完成后另调整了可选的 RDTSC 频率校准。本轮使用 `steady_clock`，保留测量时的源码快照。
+
+**负载**　本机 IPv4 回环，4 个服务端工作协程，256 B，预热 1 s。默认 100 路，每路最多一个未完成请求。TCP 使用长连接、TCP_NODELAY 和完整帧读写。UDP 服务端使用未连接 socket。单核组两端同进程固定在 CPU 0，接收超时 10 ms，超时后继续收同一个请求。独立组仅更换 CPU 4 上的服务端，使用同一双线程 Linux 客户端，在 CPU 6、7 上各维护 50 个连接或已连接的 UDP socket，核对流号、递增序号与完整回包，预留 250 ms 收尾。
+
+### 吞吐与资源
+
+每轮计时 5 s。单核列统计窗口内客户端发出请求数除以实测秒数，独立列统计窗口内完整回包数除以 5 s。单位均为次/s，括号为七轮范围。变化率按未舍入的中位数计算，CPU 和峰值 RSS 取 GNU time 逐轮中位数，含预热与收尾。单核组计整个进程，独立组只计服务端。
+
+| 场景 | 协议 | 后端 | 当前 Galay（范围） | 旧内核 | Asio | 较旧内核 | 较 Asio | 当前 CPU | 当前 RSS MiB |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 单核 | TCP | epoll | 6,157.8（6,084.0–6,978.5） | 6,149.0 | 5,096.8 | +0.14% | +20.82% | 93.9% | 4.00 |
+| 单核 | TCP | io_uring | 12,491.7（12,353.7–13,388.0） | 9,195.3 | 9,089.9 | +35.85% | +37.42% | 92.8% | 9.19 |
+| 单核 | UDP | epoll | 11,646.6（11,178.5–13,318.5） | 11,279.4 | 4,505.9 | +3.26% | +158.47% | 94.1% | 3.88 |
+| 单核 | UDP | io_uring | 21,023.5（20,674.9–21,683.9） | 21,110.6 | 17,521.2 | -0.41% | +19.99% | 94.1% | 5.70 |
+| 独立 | TCP | epoll | 11,918.2（11,877.6–12,059.8） | 12,038.6 | 11,698.2 | -1.00% | +1.88% | 97.1% | 3.90 |
+| 独立 | TCP | io_uring | 25,780.4（25,601.4–25,836.2） | 18,572.4 | 18,307.2 | +38.81% | +40.82% | 96.9% | 8.72 |
+| 独立 | UDP | epoll | 25,935.8（25,058.8–27,025.6） | 26,696.8 | 12,149.8 | -2.85% | +113.47% | 94.6% | 3.64 |
+| 独立 | UDP | io_uring | 33,173.4（29,555.0–42,803.0） | 31,475.8 | 17,938.6 | +5.39% | +84.93% | 88.0% | 5.20 |
+
+TCP io_uring 在两种测法的全部 7 轮中均快于旧内核和 Asio。当前版的短帧 `read_exact` 在剩余长度不超过 4 KiB 且有缓冲池时，按剩余长度提交单次读取。短 `write_all` 将最多 2 KiB 的内容暂存到请求自有缓冲区并直接提交非阻塞发送，遇到背压再等待可写。这样可以省去部分单独的就绪查询，取消后也不再借用调用方的短写缓冲区。单核和独立组当前版的峰值 RSS 中位数为 9.19、8.72 MiB，Asio 为 5.66、5.38 MiB。
+
+TCP epoll 单核与旧内核基本持平，独立组比旧内核低 1.00%。单核 TCP 吞吐七轮中，当前版、旧内核和 Asio 的接收超时事件合计分别为 epoll 514,381、514,869、1,735 次，io_uring 2,359、38,913、821 次。事件数包含预热和收尾，可能对同一请求多次计数。所有有效运行均收齐已发出的测量帧。
+
+### 往返延迟
+
+RTT 另跑 2 s。单核组在请求内写时间戳，按 0.1 µs 分桶，末桶为至少 100 ms。独立组从发送开始到收齐并校验回包，保留逐请求计时并排序后输出分位数和最大值。以下是各轮分位数的中位数，单位 ms，括号为各轮 P99 范围。独立组实测负载有变化，例如 TCP io_uring 当前版 RTT 组的回显速率为 12,803–25,987 次/s。闭环下不同实现的到达率并不固定。
+
+| 场景 | 协议与路数 | 后端 | 当前 P50 | 当前 P99（范围） | 旧内核 P99 | Asio P99 | P99 较旧内核 | P99 较 Asio |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| 单核 | TCP × 100 | epoll | 18.32 | 22.95（21.76–25.47） | 21.88 | 28.66 | +4.91% | -19.93% |
+| 单核 | TCP × 100 | io_uring | 10.16 | 13.69（13.12–16.10） | 23.04 | 17.21 | -40.60% | -20.44% |
+| 单核 | TCP × 1 | epoll | 0.2693 | 0.5436（0.5318–0.6529） | 0.5454 | 0.4525 | -0.33% | +20.13% |
+| 单核 | TCP × 1 | io_uring | 0.1645 | 0.3515（0.3278–0.4317） | 0.4962 | 0.3645 | -29.16% | -3.57% |
+| 单核 | UDP × 100 | epoll | 10.93 | 15.84（14.79–17.09） | 14.14 | 36.53 | +11.97% | -56.65% |
+| 单核 | UDP × 100 | io_uring | 6.95 | 10.83（9.74–11.74） | 10.90 | 18.98 | -0.60% | -42.93% |
+| 独立 | TCP × 100 | epoll | 10.82 | 18.99（11.42–24.65） | 19.05 | 19.17 | -0.28% | -0.91% |
+| 独立 | TCP × 100 | io_uring | 4.79 | 10.48（5.99–11.84） | 24.53 | 12.44 | -57.27% | -15.73% |
+| 独立 | UDP × 100 | epoll | 4.40 | 9.05（7.29–9.69） | 10.45 | 13.04 | -13.43% | -30.62% |
+| 独立 | UDP × 100 | io_uring | 2.78 | 9.87（4.09–9.97） | 9.89 | 8.05 | -0.27% | +22.65% |
+
+- TCP io_uring 百路的 P99 在单核和独立组均连续 7 轮低于两组对照。单连接单核 io_uring 的 P99 比 Asio 低 3.57%，仅 4 轮更低，带计时的发送速率为 4,899.8 次/s，Asio 为 5,089.7 次/s。epoll 单连接 P99 比 Asio 高 20.13%。
+- 独立 UDP epoll 最慢的一次从旧内核的 1,577.18 ms 降至 14.19 ms。旧内核的 P99 在 2.25–18.02 ms 间波动，极慢请求占比约 0.24%，只比较 P99 容易忽略这部分请求。当前版七轮 P50 中位数从旧内核的 1.01 ms 升到 4.40 ms。独立 UDP io_uring 的 P99 比 Asio 高 22.65%，两者的完整回显速率也不同。
+- 单核 UDP epoll 的 P99 较旧内核高 11.97%，七轮中有五轮更高。08:07–08:08 用同一组二进制、CPU 0 和相同参数单独复测七轮，三种实现轮换次序。当前版 P99 为 14.70 ms（14.17–16.09），旧内核为 14.48 ms（14.00–14.92），Asio 为 34.61 ms（30.55–40.70）。当前版仍有五轮高于旧内核，中位数差距缩至 1.50%。21 次运行共校验 305,067 个回包，均低于 100 ms，零排除。两批次都观察到 P99 上升，幅度随轮次变化，保留主测结果并单列复测。
+
+**有效样本**　168 次吞吐运行共核对 13,695,051 次回显，210 次 RTT 运行共核对 4,843,641 个样本。有效运行收尾后的收发次数和字节数一致，窗口末尾在途数量未超过并发数，运行及关闭错误均为零。单核组按程序输出核对，独立组另外要求每个客户端至少有一次测量回包。按约 0.91 s 间隔抽查同机编译与基准进程，无法排除所有虚拟机调度干扰。
+
+**排除记录**　另有 65 次启动的程序未纳入统计。其中 5 次旧内核 UDP epoll 出现整条流在测量窗口内没有完成请求，2 次 Asio TCP io_uring 在客户端已收齐时服务端发送计数仍未对齐，12 次检测到并发构建，其余 46 次随同轮其他组合排除。整体重测六种组合，未用失败样本补齐轮数。所有原始记录与脚本见[本轮归档](#本轮归档)。
+
+### 长尾定位与方案选择
+
+12 月 13 日深夜至 14 日凌晨，在 `78d333fc`、GCC 14.2 的历史环境做定位。独立客户端、100 路、256 B、4 个接收协程，预热 1 s、RTT 2 s。三轮加计数器的 epoll 基线中，同一协程最多连续处理 30,052 个数据报，另一协程最长 326.89 ms 没有收包，客户端最长等待 327.11 ms。[T240](../../test/cpp/kernel/t240_udp_receive_fairness.cc) 向两个 socket 分别预送 128 包和 1 包，随后停止发包。原实现会在另一侧首次执行前收完全部 128 包。历史诊断数据在 `benchmark-results/2026-12-14-echo/diagnostic/`，含不同实现和跟踪开销，只用于定位。
+
+当前实现给每个 socket 单独计数，同步接收累计达到 32 个包后，下一次接收回到 reactor。批量接口在批次边界检查。epoll 只等待读时短暂使用水平触发，有写事件时维持边沿触发并重新检查读就绪，防止轮换后缺少新边沿。测试中，逐包和批量接收都在忙侧读到 32 包时让另一侧取得进展，最终收齐全部 128 包，空闲后仍可正常超时。
+
+12 月 16 日的初版与筛选均使用本节 mcpp 环境及相同客户端，初版补丁摘要为 `04142c57b5b7`。01:37–02:36 的 378 次初版对照中，独立 UDP epoll 在 32 包后固定重设边沿触发，完整回显速率较旧内核低 5.52%，至少 100 ms 的样本从 1,488 降至 0。03:36–04:02 分三组各跑 30 次，比较固定重设、主动复查和临时水平触发，每组 5 种配置 × 3 轮 × 吞吐与 RTT。04:04–04:16 再以 5 种配置 × 7 轮 × 4 个场景复核。下表仅列最后这 140 次复核中的三个候选，统计方法同上，独立组最大值取七轮最大值。
+
+| 轮换方案 | 独立回显次/s | 独立 P50 ms | 独立 P99 ms | 独立最大值 ms | 单核发送次/s | 单核 P99 ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 32 包，固定重设 | 26,614.2 | 5.43 | 8.65 | 15.59 | 11,184.0 | 16.58 |
+| 24 包，临时水平触发 | 26,628.8 | 3.65 | 7.02 | 14.21 | 11,121.6 | 22.87 |
+| 32 包，临时水平触发 | 26,967.8 | 4.41 | 7.16 | 10.35 | 11,162.2 | 17.12 |
+
+32 包临时水平触发在三者中独立回显速率最高、单次最大等待最短，单核 P99 低于 24 包方案。复核中各个候选均未再观察到 100 ms 以上的请求。筛选阶段按单次运行排除失败或负载重叠数据，最终对照按整轮排除。初版和变体均独立归档于 `benchmark-results/2026-12-16-mcpp-echo/`，未合入定稿样本。
+
+另于 06:10 以相同工作区、GCC 16.2、mcpp Release、epoll 做两次程序冒烟检查。所有权基准运行 10,000 次迭代并通过，RPC 服务发现使用 `-w 4 -d 1 -i 1`，完成 7,347,231 项操作、零错误。各运行一次，未绑核，期间存在编译负载，仅验证基准可用性。
+
+## 同后端回显对比
+
+2026-12-13 23:03–23:20（UTC+8）。Galay `78d333fc` 加归档中的 `source/asio.patch`（SHA-256 前 12 位 `6facfabcc2dc`），补丁只改基准的构建和后端标识。12 月 13 日晚的两组测量共用上述 VMware 主机、Linux 7.0.0-44、GCC 14.2 Release、Boost 1.83.0、liburing 2.15 和 libaio 0.3.113。系统 liburing 2.5 的 Asio TCP、UDP 用例也通过，仅作兼容性验证。
+
+原先的 Asio 构建没有启用 io_uring，`single-io-context` 只描述执行上下文。当前使用 [mcpp 清单](../../mcpp.toml)和 [Asio 后端配置](../../benchmark/cpp/kernel/compare/boost-asio-coro/asio_backend.h)来对齐两套程序。io_uring 组同时设置 `BOOST_ASIO_HAS_IO_URING`、`BOOST_ASIO_DISABLE_EPOLL` 并链接 liburing，按 [Boost.Asio 1.83 配置](https://www.boost.org/doc/libs/1_83_0/doc/html/boost_asio/using.html) 检查 `BOOST_ASIO_HAS_IO_URING_AS_DEFAULT`。两种协议均在计时外抽查系统调用，io_uring 组观察到 `io_uring_setup` 和 `io_uring_enter`，epoll 组观察到 `epoll_wait` 或 `epoll_pwait2`。
+
+### 单核回环吞吐和资源
+
+同一进程内的客户端和服务端共用 CPU 0，100 个客户端、4 个服务端工作协程、256 B、每客户端一个在途请求。TCP 长连接启用 TCP_NODELAY，完整读写固定帧。UDP 双端使用未连接的 socket。接收超时 10 ms，超时后继续接收同一个请求。四种组合轮换起始顺序，每轮预热 1 s、测量 5 s、收尾 250 ms，共 7 轮。
+
+| 协议 | 后端 | 实现 | 发送次/s（范围） | 相对同后端 Asio | 窗口回包次/s | CPU | 峰值 RSS MiB |
+|---|---|---|---:|---:|---:|---:|---:|
+| TCP | epoll | Galay | 80,769.8（78,678.2–84,655.1） | +8.8% | 80,749.8 | 94.8% | 5.27 |
+| TCP | epoll | Asio | 74,243.4（71,959.6–75,776.6） | 基线 | 74,228.2 | 95.9% | 4.67 |
+| TCP | io_uring | Galay | 98,020.2（94,422.8–100,729.0） | -7.8% | 98,006.8 | 94.6% | 10.16 |
+| TCP | io_uring | Asio | 106,292.0（97,846.8–109,758.0） | 基线 | 106,278.8 | 95.9% | 6.05 |
+| UDP | epoll | Galay | 121,744.0（116,169.0–124,233.0） | +28.4% | 121,724.0 | 95.7% | 4.98 |
+| UDP | epoll | Asio | 94,841.0（90,522.5–97,812.9） | 基线 | 94,821.0 | 95.8% | 4.47 |
+| UDP | io_uring | Galay | 137,998.0（135,905.0–141,105.0） | +19.3% | 137,978.0 | 95.7% | 6.65 |
+| UDP | io_uring | Asio | 115,694.0（112,264.0–120,384.0） | 基线 | 115,674.8 | 95.8% | 5.75 |
+
+TCP 从 epoll 切到 io_uring 后，Galay 和 Asio 发送速率分别提高 21.4% 和 43.2%。同用 io_uring 时，Asio 在 7 轮中有 6 轮更快，双方范围重叠。另三项同后端对比均为 Galay 7 轮领先。Asio 的进程峰值 RSS 在四项中均更低。
+
+以程序报告的 `client_pkt_s` 计发送速率。窗口回包速率按同轮发送速率乘以接收数与发送数之比计算。GNU time 统计整个进程，含预热和收尾，单核为 100%。收尾后共核对 28,995,954 次回显，窗口结束时最多 100 个请求在途。TCP 累计接收超时事件按表中顺序为 1,200、5、0、21 次，包含预热和收尾，未发生最终回包缺失。
+
+### 单核回环并发与延迟
+
+单独插桩，预热 1 s、测量 2 s、每组 3 轮。客户端将单调时钟时间戳写入载荷，在完整校验回包后计算 RTT，统计测量窗口内发起、截至收尾结束已完成的请求。共 22,388,252 个样本，0.1 µs 分桶，均小于 100 ms。每格为 **发送千次/s · P50 µs · P99 µs**，分别取逐轮中位数。插桩吞吐只在本表内比较。
+
+| 协议 | 客户端 | 载荷 B | Galay epoll | Asio epoll | Galay io_uring | Asio io_uring |
+|---|---:|---:|---:|---:|---:|---:|
+| TCP | 1 | 256 | 66.4 · 13.3 · 53.5 | 64.7 · 13.8 · 54.6 | 60.1 · 14.8 · 60.2 | 63.3 · 14.0 · 51.6 |
+| TCP | 32 | 256 | 82.1 · 363.5 · 866.3 | 77.1 · 376.9 · 940.9 | 99.7 · 290.1 · 755.1 | 105.6 · 272.3 · 709.8 |
+| TCP | 100 | 64 | 77.8 · 1,193.2 · 2,309.6 | 74.0 · 1,246.3 · 2,549.8 | 98.3 · 948.0 · 1,935.4 | 106.1 · 871.7 · 2,233.2 |
+| TCP | 100 | 256 | 78.2 · 1,183.1 · 2,583.1 | 73.4 · 1,271.0 · 2,561.4 | 95.0 · 967.8 · 2,105.6 | 105.1 · 879.0 · 2,038.7 |
+| TCP | 100 | 1,400 | 71.5 · 1,342.6 · 2,532.8 | 68.0 · 1,403.7 · 2,477.6 | 87.6 · 1,073.7 · 2,262.3 | 93.3 · 993.7 · 2,008.5 |
+| UDP | 1 | 256 | 79.6 · 11.1 · 44.3 | 79.6 · 11.5 · 36.9 | 92.7 · 9.8 · 36.4 | 74.9 · 11.8 · 45.1 |
+| UDP | 32 | 256 | 114.1 · 283.2 · 667.8 | 90.7 · 340.5 · 870.2 | 131.8 · 231.9 · 598.0 | 112.0 · 280.4 · 779.1 |
+| UDP | 100 | 64 | 112.9 · 912.1 · 1,869.0 | 88.1 · 1,084.3 · 2,286.0 | 132.1 · 701.9 · 1,479.0 | 114.0 · 817.8 · 1,771.6 |
+| UDP | 100 | 256 | 115.7 · 913.0 · 1,745.2 | 88.7 · 1,089.3 · 2,275.6 | 133.8 · 685.9 · 1,413.9 | 112.0 · 864.1 · 1,721.3 |
+| UDP | 100 | 1,400 | 107.7 · 990.4 · 1,843.2 | 84.7 · 1,107.5 · 2,312.2 | 117.5 · 797.4 · 1,692.0 | 103.5 · 925.1 · 1,859.5 |
+
+同用 io_uring 的五组 TCP 负载中，Asio 的吞吐均更高，P50 均更低。100 路 × 256 B 时，两者 P99 的逐轮范围重叠（Galay 1.73–2.16 ms，Asio 1.89–2.10 ms）。64 B 时 Galay P99 中位数更低，但仅 1 轮低于 Asio。五组 UDP 负载中，Galay io_uring 的吞吐和 P99 均优于 Asio io_uring。
+
+## 独立客户端回环
+
+2026-12-13 23:33–23:42（UTC+8）。沿用上节版本和环境。四种服务端各启动 4 个接收或接入协程，沿用单核组的回显逻辑和 10 ms 接收超时，进程固定在 CPU 4。客户端是同一个独立 Linux socket 程序，两个线程分别固定 CPU 6 和 7，各通过 `epoll_wait` 驱动 50 路。TCP 长连接完整读写，UDP 客户端使用已连接的 socket，服务端仍用 `recvfrom/sendto`。每流最多一个在途请求，256 B 帧含流号与递增序号，逐字节校验。该组走本机 `lo`。本次工作区缺少原[模拟千兆链路](#独立发包端)的发包程序归档，未复测该链路，保留原表并分组统计。
+
+每组轮换顺序，预热 1 s，吞吐测 7 轮 × 5 s，按窗口内完成校验的回包数计速率，最多再等待 250 ms 收尾。RTT 独立测 3 轮 × 2 s，从准备发送请求到校验完回包，按每轮全量样本排序求分位数，再取中位数。CPU 和 RSS 仅统计吞吐组服务端进程。
+
+| 协议 | 后端 | 服务端 | 完整回显/s（范围） | P50 µs | P99 µs | CPU | 峰值 RSS MiB |
+|---|---|---|---:|---:|---:|---:|---:|
+| TCP | epoll | Galay | 104,221.4（99,194.2–105,404.2） | 958.3 | 1,802.4 | 98.8% | 4.86 |
+| TCP | epoll | Asio | 99,790.4（86,186.6–103,148.6） | 1,027.6 | 1,538.9 | 99.5% | 4.45 |
+| TCP | io_uring | Galay | 119,841.6（103,137.2–123,681.6） | 786.2 | 1,370.8 | 99.2% | 9.45 |
+| TCP | io_uring | Asio | 145,559.2（140,078.6–148,628.6） | 638.5 | 980.6 | 99.3% | 5.73 |
+| UDP | epoll | Galay | 191,133.4（102,264.0–205,823.6） | 132.3 | 8,990.6 | 99.2% | 4.66 |
+| UDP | epoll | Asio | 61,435.6（54,984.0–64,432.2） | 1,600.1 | 2,860.6 | 99.5% | 4.06 |
+| UDP | io_uring | Galay | 197,475.2（131,516.4–209,431.0） | 523.6 | 1,227.4 | 99.2% | 6.15 |
+| UDP | io_uring | Asio | 64,017.8（59,761.8–70,631.2） | 1,322.8 | 2,428.9 | 99.2% | 5.37 |
+
+- **TCP**　同用 io_uring，Asio 的完整回显速率 7 轮均领先，P99 也更低。同用 epoll，Galay 吞吐中位数高 4.4%，P99 为 1.80 ms，Asio 为 1.54 ms。
+- **UDP**　Galay io_uring 和 epoll 的完整回显速率分别为同后端 Asio 的 3.08 和 3.11 倍。Galay epoll 的 P99 在 4.56–13.06 ms 间波动，931,119 个样本中有 845 个达到 100 ms，最长 292.85 ms。该批保留全部长尾。后续定位与验证见[本轮复测](#mcpp-回显复测)。闭环测试的实际请求率不同，不能据此判断相同到达率下的延迟。
+
+共核对 33,491,246 次吞吐组回显和 5,619,243 个 RTT 样本。独立客户端首次试跑时，客户端先关连接导致两项 Galay TCP 记录断连，Galay UDP epoll 超出原直方图上限。该批 8 次试跑全部排除。改为收齐回包后通知服务端停止，再关闭客户端连接，延迟改为对全部样本排序，避免截断。新试跑的 8 次验证也未计入正式结果。
+
+**两组复测的校验与限制**　合计 256 次正式运行均正常退出，收尾后两端的收发计数和字节数一致，运行及关闭错误为零。约每秒抽样一次进程列表，遇到并行构建时整轮四种组合一起重测，另存单核组 40 次、独立客户端组 24 次记录，均未计入上表。正式样本未抽到并行编译。单核吞吐期间观察到其他 CPU 上有压测进程，抽样不能排除调度干扰。单核组同时更换客户端和服务端，独立客户端组仅更换服务端。这两组对照都无法单独量化某项优化的贡献。原始记录和复现程序见[本轮归档](#本轮归档)。
+
 ## 双后端对比
+
+以下保留 02:24–02:39 的三方回环数据。该批和 10:57–11:04 的回显复测使用 Asio epoll，未测 Asio io_uring。12 月 13 日的同后端比较见[当晚测量](#同后端回显对比)，当前结果见 [mcpp 回显复测](#mcpp-回显复测)。
 
 ### TCP 与 UDP 吞吐
 
 客户端和服务端同进程，共用 CPU 0。100 个客户端协程、4 个服务端工作协程，每客户端最多 1 个在途请求。TCP 使用长连接、TCP_NODELAY 和固定帧完整读写，UDP 使用未连接的 `sendto/recvfrom`。每次收发 256 B，接收超时 10 ms，超时继续等待同一个请求。每轮预热 1 s、测量 5 s、收尾 250 ms，三方轮换顺序，每种协议各跑 7 轮。
 
-| 协议 | 实现 | 客户端发送次/s（范围） | 相对 Asio | 窗口回包次/s | CPU | 峰值 RSS MiB |
+| 协议 | 实现 | 客户端发送次/s（范围） | 相对 Asio epoll | 窗口回包次/s | CPU | 峰值 RSS MiB |
 |---|---|---:|---:|---:|---:|---:|
 | TCP | epoll | 77,876.8（75,099.8–79,127.9） | +10.7% | 77,857.0 | 94.6% | 5.33 |
 | TCP | io_uring | 95,014.5（88,076.1–96,804.7） | +35.1% | 95,001.3 | 94.8% | 10.14 |
-| TCP | Boost.Asio | 70,344.7（67,785.4–73,315.4） | 基线 | 70,329.5 | 95.9% | 4.73 |
+| TCP | Boost.Asio epoll | 70,344.7（67,785.4–73,315.4） | 基线 | 70,329.5 | 95.9% | 4.73 |
 | UDP | epoll | 113,751（109,973–116,397） | +26.8% | 113,731.0 | 95.5% | 4.99 |
 | UDP | io_uring | 133,430（125,182–134,634） | +48.7% | 133,410.2 | 95.5% | 6.66 |
-| UDP | Boost.Asio | 89,729.8（89,269.2–90,639.5） | 基线 | 89,710.6 | 95.8% | 4.47 |
+| UDP | Boost.Asio epoll | 89,729.8（89,269.2–90,639.5） | 基线 | 89,710.6 | 95.8% | 4.47 |
 
 发送速率采用程序输出的 `client_pkt_s`，窗口回包速率按同轮接收数与发送数之比换算。GNU time 统计整个进程的 CPU 和峰值 RSS，含预热与收尾，单个逻辑核为 100%。RSS 不涵盖全部内核内存。
 
@@ -56,7 +206,7 @@
 
 每格依次为 **千次/s · P50 µs · P99 µs**。
 
-| 协议 | 客户端 | 载荷 B | epoll | io_uring | Boost.Asio |
+| 协议 | 客户端 | 载荷 B | epoll | io_uring | Boost.Asio epoll |
 |---|---:|---:|---:|---:|---:|
 | TCP | 1 | 256 | 58.6 · 13.1 · 76.3 | 59.1 · 14.4 · 72.6 | 60.9 · 13.4 · 68.6 |
 | TCP | 32 | 256 | 79.3 · 353.6 · 1,053.9 | 96.5 · 291.3 · 801.3 | 74.1 · 365.5 · 1,031.7 |
@@ -79,14 +229,14 @@
 |---|---|---:|---:|---:|---:|---:|
 | TCP | epoll · lo | 81,826（76,978–84,539） | 1,095.1 | 1,211.4 | 1,650.8 | 2,051.6 |
 | TCP | io_uring · lo | 97,424（91,962–98,707） | 890.5 | 977.2 | 1,345.5 | 1,710.5 |
-| TCP | Boost.Asio · lo | 74,289（71,220–76,295） | 1,198.6 | 1,340.4 | 1,667.0 | 1,960.5 |
+| TCP | Boost.Asio epoll · lo | 74,289（71,220–76,295） | 1,198.6 | 1,340.4 | 1,667.0 | 1,960.5 |
 | UDP | epoll · lo | 121,965（115,498–126,939） | 610.4 | 908.4 | 1,152.2 | 1,425.2 |
 | UDP | io_uring · lo | 136,781（129,589–142,510） | 663.0 | 712.0 | 944.1 | 1,115.4 |
-| UDP | Boost.Asio · lo | 92,688（88,928–95,152） | 913.5 | 1,103.7 | 1,431.5 | 1,672.4 |
+| UDP | Boost.Asio epoll · lo | 92,688（88,928–95,152） | 913.5 | 1,103.7 | 1,431.5 | 1,672.4 |
 | TCP | Galay DPDK · net_ring | 610,505（600,629–637,539） | 106.5 | 184.1 | 241.9 | 346.7 |
 | UDP | Galay DPDK · net_ring | 1,394,963（1,353,251–1,446,747） | 57.1 | 73.0 | 98.9 | 134.2 |
 
-本组 Linux 回环测试中，io_uring 的 TCP 和 UDP 吞吐比 epoll 高 19.1% 和 12.1%，比 Boost.Asio 高 31.1% 和 47.6%。
+本组 Linux 回环测试中，io_uring 的 TCP 和 UDP 吞吐比 epoll 高 19.1% 和 12.1%，比 Boost.Asio epoll 高 31.1% 和 47.6%。
 
 **DPDK 两行仅作独立参考**。DPDK 23.11.7 使用归档中的附加测试程序、两端用户态协议栈和 `net_ring` 软件端口，单线程忙轮询，额外启用 `-march=native -mrtm`。这条路径不经过物理网卡，不能与 Linux socket 直接计算网卡加速比。
 
@@ -280,76 +430,90 @@ Redis RESP、MySQL 文本行和 PostgreSQL DataRow 仅测内存解析，每项 3
 | `d5ec4f73` | UDP 超时后重复发送、停止后重新接收，Asio TCP 超时后丢失部分帧 | 66 次 UDP 测量均满足在途上限，TCP 分片和 UDP 停止测试各通过 100 次 |
 | `d5ec4f73` | 文件 I/O 尾批计数错误、打开失败挂起，sendfile 计时混入等待 | 校验读写块数、回读内容、失败退出和实际传输字节数 |
 
-以上是短时虚拟机测试。未覆盖跨机网络、真实网卡、长时间稳定性或固定到达率负载。单核回环、软件端口和内存解析各自反映不同成本。表内变化率仅适用于指定条件，同一指标的波动区间重叠时应在目标环境复测。
+以上是短时虚拟机测试。未覆盖跨机网络、真实网卡或长时间稳定性。固定到达率仅做了独立发包端诊断。单核回环、软件端口和内存解析各自反映不同成本。表内变化率仅适用于指定条件，同一指标的波动区间重叠时应在目标环境复测。
 
 ## 复现与更新
 
 ### 运行 Linux 回显基准
 
-在仓库根目录的同一个 Bash 会话中运行以下两段命令。需要 GCC 14、CMake 3.28 以上、Boost.Asio 头文件、libaio、liburing、GNU time 和可用的 CPU 0。若 liburing 2.15 安装在独立前缀，先设置 `URING_PREFIX` 指向该前缀。未设置时使用系统库，另记实际版本。
+在仓库根目录的同一个 Bash 会话中执行以下命令。需要 mcpp、GCC 16、已初始化的 serde 子模块、Boost.Asio 头文件、pkg-config、liburing 开发包、GNU time 及可用的 CPU 0。若有多套 liburing，通过 `PKG_CONFIG_PATH` 指定。每个后端单独保存可执行文件，避免 mcpp 复用同一输出目录时覆盖前一组。为避免裁剪 feature 改动主仓锁文件，以下命令在独立的临时目录中构建。
 
 ```bash
 set -euo pipefail
-out=$(mktemp -d)
+out=$(mktemp -d /tmp/galay-echo.XXXXXXXX)
 echo "$out"
-common=(--preset consumer-minimal -DGALAY_BUILD_DEBUG=OFF -DCMAKE_BUILD_TYPE=Release
-        -DGALAY_BUILD_BENCHMARKS=ON)
-uring=()
-if [[ -n "${URING_PREFIX:-}" ]]; then
-    uring=("-DCMAKE_CXX_FLAGS=-I$URING_PREFIX/include"
-           "-DGALAY_LIBURING_INCLUDE_DIR=$URING_PREFIX/include"
-           "-DGALAY_LIBURING_LIBRARY=$URING_PREFIX/lib/liburing.so")
-fi
-cmake -S . -B "$out/epoll" "${common[@]}" -DGALAY_DISABLE_IOURING=ON
-cmake -S . -B "$out/uring" "${common[@]}" -DGALAY_DISABLE_IOURING=OFF "${uring[@]}"
-targets=(benchmark_kernel_tcp_socket_fair_throughput benchmark_kernel_udp_socket_throughput)
-cmake --build "$out/epoll" -j4 --target "${targets[@]}" \
-    benchmark_kernel_compare_boost_asio_coro_tcp benchmark_kernel_compare_boost_asio_coro_udp
-cmake --build "$out/uring" -j4 --target "${targets[@]}"
-grep -q -- '-DUSE_EPOLL' "$out/epoll/compile_commands.json"
-grep -q -- '-DUSE_IOURING' "$out/uring/compile_commands.json"
+project=$(scripts/common/107_mcpp.py --project-dir)
+targets=(benchmark_kernel_tcp_socket_fair_throughput benchmark_kernel_udp_socket_throughput
+         benchmark_kernel_compare_boost_asio_coro_tcp benchmark_kernel_compare_boost_asio_coro_udp)
+for build in epoll uring; do
+    features=kernel,benchmarks,asio,backend-epoll
+    macro=USE_EPOLL
+    if [[ "$build" == uring ]]; then
+        features=kernel,benchmarks,asio,backend-io-uring
+        macro=USE_IOURING
+    fi
+    work="$out/$build"
+    mkdir -p "$work/scripts/common"
+    for name in src test benchmark examples include thirdparty docs build.mcpp mcpp.toml; do
+        ln -s "$project/$name" "$work/$name"
+    done
+    cp scripts/common/107_mcpp.py "$work/scripts/common/"
+    bin=$("$work/scripts/common/107_mcpp.py" --bin-dir --profile benchmark --features "$features" --strict -j 4)
+    grep -q -- "-D$macro" "$bin/../compile_commands.json"
+    for target in "${targets[@]}"; do
+        cp "$bin/$target" "$work/"
+    done
+done
 ```
 
-以下命令复现第一批的 42 次吞吐测量，承接上面的 `out`。保留每轮标准输出和资源统计。RTT 分位数来自另行插桩的探针，常规吞吐程序不会输出 RTT。
+以下命令以当前代码运行单核回环的 56 次吞吐测量，承接上面的 `out`。每轮核对实际后端和最终状态，保留标准输出和资源统计。RTT 与独立客户端使用归档中的单独程序。
 
 ```bash
-impls=(epoll uring asio)
+impls=(galay-epoll asio-epoll galay-uring asio-uring)
 for proto in tcp udp; do
     target=benchmark_kernel_tcp_socket_fair_throughput
     if [[ "$proto" == udp ]]; then target=benchmark_kernel_udp_socket_throughput; fi
     for round in {1..7}; do
-        for offset in 0 1 2; do
-            impl=${impls[(round-1+offset)%3]}
-            cmd=("$out/$impl/benchmark/cpp/kernel/$target")
-            if [[ "$impl" == asio ]]; then
-                cmd=("$out/epoll/benchmark/cpp/kernel/benchmark_kernel_compare_boost_asio_coro_$proto"
+        for offset in 0 1 2 3; do
+            impl=${impls[(round-1+offset)%4]}
+            build=${impl#*-}
+            backend=epoll
+            if [[ "$build" == uring ]]; then backend=io_uring; fi
+            bin="$out/$build"
+            cmd=("$bin/$target")
+            if [[ "$impl" == asio-* ]]; then
+                cmd=("$bin/benchmark_kernel_compare_boost_asio_coro_$proto"
                      --clients 100 --workers 4 --size 256 --warmup 1 --duration 5)
             fi
             log="$out/$proto-$impl-$round"
             /usr/bin/time -o "$log.time" \
                 -f 'user_s=%U sys_s=%S elapsed_s=%e rss_kib=%M voluntary=%w involuntary=%c exit=%x' \
                 timeout -k 2 18 taskset -c 0 "${cmd[@]}" >"$log" 2>&1
+            grep -q "^meta .* scenario=$proto-echo backend=$backend " "$log"
             grep -qx 'status=ok' "$log"
         done
     done
 done
 ```
 
-核对每轮 `meta` 中的后端、连接数和载荷，检查 `measured` 及 `settled` 中的运行和关闭错误。收尾后四项收发计数与对应字节数应一致。按协议和实现对 `measured.client_pkt_s` 取中位数，保留最小值和最大值。
+核对每轮 `meta` 中的后端、连接数和载荷，检查 `measured` 及 `settled` 中的运行和关闭错误。收尾后四项收发计数与对应字节数应一致。按协议、后端和实现对 `measured.client_pkt_s` 取中位数，保留最小值和最大值。
 
 ### 本轮归档
 
-原始日志、CSV 和复现脚本保存在测试机器的 `benchmark-results/`，该目录由 Git 忽略。以下路径相对于此目录。下载或复制归档后，可在各自解压目录执行校验命令。
+原始日志、CSV 和复现脚本按批次归档到测试机器的 `benchmark-results/`，该目录由 Git 忽略。以下路径相对于此目录。本次核验了 12 月 16 日的回显与方案筛选数据，早期归档沿用原记录。下载或复制归档后，可在各自解压目录执行校验命令。
 
 | 归档 | 数据与校验方法 |
 |---|---|
+| `2026-12-16-mcpp-final/Galay-mcpp-echo.zip` | 定稿的 `raw/`、`rounds.csv`、`summary.csv`、`diagnostic/`、`preflight/`、构建清单和补丁，含 `smoke/` 两项冒烟记录。执行 `python3 -B audit.py` 和 `python3 -B confirm/check.py`，分别复核 378 和 21 次。见 `REPRODUCE.md` |
+| `2026-12-16-mcpp-echo/Galay-mcpp-variants.zip` | 初版对照和四组 UDP 选型数据。执行 `python3 -B audit.py` 与 `python3 -B verify_variants.py`，分别复核 378 和 230 次 |
+| `2026-12-13-asio-io_uring/Galay-asio-io_uring.zip` | 单核组与 `peer/` 独立客户端组各有 `raw/`、`rounds.csv`、`summary.csv`、`preflight/` 和 `diagnostic/`。分别执行 `python3 -B audit.py` 和 `python3 -B peer/audit.py`。探针与构建步骤见 `REPRODUCE.md` |
 | `2026-12-13-epoll-io_uring-ea9d9248/Galay-benchmark-2026-12-13.zip` | `final/network.csv`、`final/modules.csv`、`final/raw/`。运行 `python3 -B final/analyse.py` 和 `python3 -B check_results.py`。完整测量命令见 `reproduce.sh` |
 | `2026-12-13-dpdk-echo/Galay-echo-2026-12-13.zip` | `rounds.csv`、`summary.csv`、`raw/`。在 `first/`、`second/` 和解压根目录分别运行 `python3 -B audit.py`。DPDK 附加基准见 `source/echo.patch`，复现说明见 `REPRODUCE.md` |
 | `2026-12-13-dpdk-peer/Galay-dpdk-peer.zip` | `summary.csv`、`rounds.csv`、`pace.csv`、`REPORT.html`。用 `python3 -B audit.py` 复核，详见 `REPRODUCE.md` |
 | `2026-12-13-dpdk-tail/Galay-dpdk-tail.zip` | `REPORT.md`、`summary.csv`、`rounds.csv`。运行 `python3 -B audit.py` 校验分段和主对照 |
 | `2026-12-13-dpdk-burst/Galay-dpdk-burst.zip` | `REPORT.html`、`summary.csv`、`rounds.csv`、`paced.csv`、`wire/README.md`。运行 `python3 -B audit.py` 复核 |
 
-五份归档均可执行 `sha256sum -c --quiet SHA256SUMS` 核对完整性。双后端归档中的 `galay-benchmark.patch` 与 `git diff ea9d9248..d5ec4f73 -- src test benchmark` 一致。
+各归档可执行 `sha256sum -c --quiet SHA256SUMS` 核对完整性。双后端归档中的 `galay-benchmark.patch` 与 `git diff ea9d9248..d5ec4f73 -- src test benchmark` 一致。
 
 ### 维护方式
 

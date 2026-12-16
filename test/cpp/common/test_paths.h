@@ -1,0 +1,9 @@
+#pragma once
+
+// mcpp runs test programs from the package root.
+#define GALAY_PROJECT_ROOT "."
+#define GALAY_PROJECT_SOURCE_DIR GALAY_PROJECT_ROOT
+#define GALAY_SOURCE_ROOT "src/cpp"
+#define GALAY_UTILS_SOURCE_DIR GALAY_SOURCE_ROOT
+#define GALAY_MYSQL_SOURCE_DIR GALAY_SOURCE_ROOT
+#define GALAY_MONGO_SOURCE_DIR GALAY_SOURCE_ROOT

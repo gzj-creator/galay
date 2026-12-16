@@ -25,6 +25,7 @@
 #include <chrono>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <netinet/in.h>
 #include <span>
 #include <sys/socket.h>
@@ -226,6 +227,31 @@ bool verify_all_six_channels_early_destroy()
 
 bool verify_runtime_stop_wakes_parked_non_accept_io()
 {
+    // Check the logical close before the pending coroutines get a chance to resume.
+    {
+        auto controller = std::make_unique<IOController>(GHandle::invalid());
+        char byte{};
+        RecvAwaitable reader(controller.get(), &byte, 1);
+        SendAwaitable writer(controller.get(), &byte, 1);
+        if (!controller->fill_awaitable(RECV, &reader) ||
+            !controller->fill_awaitable(SEND, &writer)) {
+            return false;
+        }
+        std::vector<Waker> wakers;
+        detail::fail_parked_controller_awaitables(controller.get(), wakers);
+        if (reader.m_controller != nullptr || writer.m_controller != nullptr || wakers.size() != 2) {
+            std::cerr << "[T238] closed awaiters retained a controller borrow\n";
+            return false;
+        }
+        controller.reset();
+        auto read_result = reader.await_resume();
+        auto write_result = writer.await_resume();
+        if (read_result || !IOError::contains(read_result.error().code(), kClosed) ||
+            write_result || !IOError::contains(write_result.error().code(), kClosed)) {
+            return false;
+        }
+    }
+
     int fds[2]{-1, -1};
     if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
         std::cerr << "[T238] socketpair failed\n";
@@ -341,22 +367,29 @@ bool verify_p0_iouring_cancel_dma_deferred_waker_parallel_and_udp_batch()
         t1.join();
     }
 
-    // 2. P0-13..P0-15: Concurrent channel destruction while producer fulfills parked receiver
+    // 2. Release the external owner after the producer fulfills a parked receiver.
+    // The frame must keep the channel alive until its unconsumed value is returned.
     for (int round = 0; round < 64; ++round) {
-        auto ch = std::make_unique<galay::mpmc::UnboundedChannel<int>>();
-        Task<void> receiver = [](galay::mpmc::UnboundedChannel<int>* c) -> Task<void> {
-            (void)co_await c->recv();
-        }(ch.get());
+        using Channel = galay::mpmc::UnboundedChannel<int>;
+        auto ch = std::make_shared<Channel>();
+        std::weak_ptr<Channel> lifetime = ch;
+        Task<void> receiver = [](std::shared_ptr<Channel> c) -> Task<void> {
+            const auto received = co_await c->recv();
+            if (!received) {
+                std::cerr << "[T238] channel receive failed\n";
+            }
+        }(ch);
         detail::TaskAccess::task_ref(receiver).state()->m_handle.resume();
-        std::atomic<bool> go{false};
-        std::thread producer([raw = ch.get(), &go]() {
-            go.store(true, std::memory_order_release);
-            (void)raw->send(42);
-        });
-        while (!go.load(std::memory_order_acquire)) {}
-        producer.join();
+        bool sent = false;
+        std::thread producer([owner = ch, &sent]() { sent = owner->send(42); });
         ch.reset();
-        (void)detail::destroy_task_frame(detail::TaskAccess::task_ref(receiver).state());
+        producer.join();
+        if (!sent || lifetime.expired() ||
+            !detail::destroy_task_frame(detail::TaskAccess::task_ref(receiver).state()) ||
+            !lifetime.expired()) {
+            std::cerr << "[T238] channel lifetime did not follow the receiver frame\n";
+            return false;
+        }
     }
 
     // 3. P0-01/P0-06 (timed-out recv stack buffer never overwritten after return),
@@ -740,7 +773,8 @@ bool verify_p1_kernel_regressions()
             }
         }
 
-        // Inline ACCEPT completion cancelling/closing an in-flight AsyncFile DMA op while sibling CQEs exist
+#if defined(USE_IOURING) || defined(USE_KQUEUE)
+        // AsyncFile completion during accept, with a sibling socket read. epoll uses AsyncAio.
         {
             const std::string tmp_path = "/tmp/galay_t238_cqe_reentrant_" + std::to_string(::getpid()) + ".dat";
             {
@@ -845,6 +879,7 @@ bool verify_p1_kernel_regressions()
                 co_return false;
             }
         }
+#endif
 
         co_return true;
     }(&rt));
@@ -860,10 +895,18 @@ bool verify_p2_kernel_regressions()
     static_assert(!noexcept(std::declval<galay::mpmc::BoundedRecvBatchAwaitable<int>&>().await_resume()));
     static_assert(!noexcept(std::declval<galay::mpmc::UnboundedRecvBatchAwaitable<int>&>().await_resume()));
 
-    // P2-04: milliseconds::max() must saturate positively rather than overflowing to <= 0 (immediate timeout / zero sleep).
+    // P2-04: Duration conversion must saturate before overflowing the nanosecond representation.
+    constexpr auto limit = std::chrono::nanoseconds::max() / 2;
+    constexpr auto last_ms = std::chrono::duration_cast<std::chrono::milliseconds>(limit);
+    static_assert(detail::clamp_timer_delay_ns(-1ms) == 0);
+    static_assert(detail::clamp_timer_delay_ns(10ms) == 10'000'000);
+    static_assert(detail::clamp_timer_delay_ns(last_ms) == last_ms.count() * 1'000'000);
+    static_assert(detail::clamp_timer_delay_ns(last_ms + 1ms) == limit.count());
+    static_assert(detail::clamp_timer_delay_ns(std::chrono::milliseconds::max()) == limit.count());
+    static_assert(detail::clamp_timer_delay_ns(std::chrono::duration<uint64_t>::max()) == limit.count());
     SleepAwaitable max_sleep(std::chrono::milliseconds::max());
-    if (max_sleep.await_ready() || max_sleep.m_delay_ns == 0) {
-        std::cerr << "[T238] P2-04 SleepAwaitable(milliseconds::max()) overflowed to 0\n";
+    if (max_sleep.await_ready() || max_sleep.m_delay_ns != limit.count()) {
+        std::cerr << "[T238] P2-04 SleepAwaitable(milliseconds::max()) did not saturate\n";
         return false;
     }
 

@@ -67,7 +67,7 @@ public:
      * @return true 已加入本地时间轮或已触发；false 失败
      */
     bool add_raw_timer(Timer* timer) {
-        return m_timer_manager.push_raw(timer);
+        return detail::current_scheduler() == this && m_timer_manager.push_raw(timer);
     }
 
     /**
@@ -187,6 +187,13 @@ protected:
 
     std::expected<void, IOError> start_impl()
     {
+        // 仅第一次启动前允许直接预装时间轮。与预装互斥，停止排空时保持关闭。
+        auto state = TimerAdmission::kInitial;
+        if (!m_timer_admission.compare_exchange_strong(state, TimerAdmission::kStarted,
+                                                       std::memory_order_acq_rel) &&
+            state == TimerAdmission::kPreloading) {
+            return std::unexpected(IOError(kNotReady, 0));
+        }
         if (m_running.exchange(true, std::memory_order_acq_rel)) { return {}; }
         m_last_error_code.store(0, std::memory_order_release);
         if (!m_worker.reopen_resume_admission()) {
@@ -268,10 +275,20 @@ protected:
      * @return true 定时器已加入当前调度器的时间轮；false 插入失败
      */
     bool add_timer_impl(Timer::ptr timer) {
-        if (!m_running.load(std::memory_order_acquire) || detail::current_scheduler() == this) {
+        if (detail::current_scheduler() == this) {
             return m_timer_manager.push(std::move(timer));
         }
-        return detail::add_timer_cross_thread_fallback(std::move(timer));
+        if (m_running.load(std::memory_order_acquire)) {
+            return detail::add_timer_cross_thread_fallback(std::move(timer));
+        }
+        auto state = TimerAdmission::kInitial;
+        if (!m_timer_admission.compare_exchange_strong(state, TimerAdmission::kPreloading,
+                                                       std::memory_order_acq_rel)) {
+            return false;
+        }
+        const bool added = m_timer_manager.push(std::move(timer));
+        m_timer_admission.store(TimerAdmission::kInitial, std::memory_order_release);
+        return added;
     }
 
     /**
@@ -312,6 +329,8 @@ protected:
     Reactor m_reactor;
     int m_batch_size;
     std::atomic<bool> m_running{false};
+    enum class TimerAdmission : uint8_t { kInitial, kPreloading, kStarted };
+    std::atomic<TimerAdmission> m_timer_admission{TimerAdmission::kInitial};
 
 private:
     enum class SchedulePolicy {

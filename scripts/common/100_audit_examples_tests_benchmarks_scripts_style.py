@@ -7,6 +7,7 @@ import os
 import re
 import stat
 import sys
+import tomllib
 from pathlib import Path
 
 
@@ -15,10 +16,9 @@ EXAMPLE_RE = re.compile(r"^e[0-9]+_[a-z0-9]+(?:_[a-z0-9]+)*\.cc$")
 TEST_RE = re.compile(r"^t[0-9]+_[a-z0-9]+(?:_[a-z0-9]+)*\.cc$")
 BENCHMARK_RE = re.compile(r"^b[0-9]+_[a-z0-9]+(?:_[a-z0-9]+)*\.cc$")
 BENCHMARK_SUPPORT_RE = re.compile(r"^(?:bench_support|ssl_stats)\.cc$")
-SCRIPT_RE = re.compile(r"^[0-9]{3}_[a-z0-9]+(?:_[a-z0-9]+)*\.(?:sh|py|cmake|in|yml|yaml|json|md|txt|conf|crt|key|srl)$")
+SCRIPT_RE = re.compile(r"^[0-9]{3}_[a-z0-9]+(?:_[a-z0-9]+)*\.(?:sh|py|in|yml|yaml|json|md|txt|conf|crt|key|srl)$")
 GROUPED_UTIL_TEST_RE = re.compile(r"^[a-z0-9]+(?:_[a-z0-9]+)*_test\.cc$")
 LEGACY_SCRIPT_RE = re.compile(r"S[0-9]+-Run|RunIntegrationTest|RunHttpIntegrationTest")
-TARGET_BENCH_RE = re.compile(r"add_executable\s*\(\s*([A-Za-z0-9_.:-]+)")
 
 
 issues: list[str] = []
@@ -109,22 +109,12 @@ def audit_tests() -> None:
         )
         approved_single_tests = {
             "test/cpp/config/t_module_config_surface.cc",
-            "test/cpp/kernel/pch/test_pch.cc",
             "test/cpp/utils/t_import_smoke.cc",
         }
         if not grouped_utils and rel(path) not in approved_single_tests and not TEST_RE.match(path.name):
             issue(path, 1, "test-name", "test should match tNN_<scenario>.cc")
         if grouped_utils and path.suffix != ".cc":
             issue(path, 1, "test-name", "grouped utility test should use .cc")
-
-    for cmake in sorted(base.rglob("CMakeLists.txt")):
-        lines = text_lines(cmake)
-        for idx, line in enumerate(lines, 1):
-            if re.search(r"\bproject\s*\(\s*test\s*\)", line):
-                issue(cmake, idx, "cmake-project-test", "subdirectory CMake should not call project(test)")
-        content = "\n".join(lines)
-        if "package" not in cmake.relative_to(base).parts and "add_executable" in content and "add_test" not in content:
-            issue(cmake, 1, "cmake-add-test", "test CMake creates executables without add_test")
 
 
 def audit_benchmarks() -> None:
@@ -149,14 +139,15 @@ def audit_benchmarks() -> None:
         if path.name.endswith("_benchmark.cpp") or not BENCHMARK_RE.match(path.name):
             issue(path, 1, "benchmark-name", "benchmark should match bNN_<clear_scenario>.cc")
 
-    for cmake in sorted(base.rglob("CMakeLists.txt")):
-        module = cmake.parent.name
-        for idx, line in enumerate(text_lines(cmake), 1):
-            match = TARGET_BENCH_RE.search(line)
-            if match:
-                target = match.group(1).strip('"${}')
-                if not target.startswith(f"benchmark_{module}_"):
-                    issue(cmake, idx, "benchmark-target", f"benchmark target should start with benchmark_{module}_")
+    manifest = ROOT / "mcpp.toml"
+    if not manifest.is_file():
+        return
+    targets = tomllib.loads(manifest.read_text())["targets"]
+    entries = {target["main"]: name for name, target in targets.items() if "main" in target}
+    for source in sorted(base.glob("cpp/*/b[0-9]*.cc")):
+        name = entries.get(rel(source), "")
+        if not name.startswith(f"benchmark_{source.parent.name}_"):
+            issue(source, 1, "benchmark-target", "expected an mcpp benchmark target for this module")
 
 
 def audit_scripts() -> None:
@@ -191,9 +182,9 @@ def audit_scripts() -> None:
 
 
 def audit_text_patterns() -> None:
-    scanned_roots = ["examples", "test", "benchmark", "scripts", "cmake"]
+    scanned_roots = ["examples", "test", "benchmark", "scripts"]
     for path in iter_files(*scanned_roots):
-        if path.suffix not in {".cc", ".cpp", ".h", ".hpp", ".cmake", ".txt", ".md", ".sh", ".py"} and path.name != "CMakeLists.txt":
+        if path.suffix not in {".cc", ".cpp", ".h", ".hpp", ".txt", ".md", ".sh", ".py"}:
             continue
         for idx, line in enumerate(text_lines(path), 1):
             if path.parts and any(part in {"examples", "test", "benchmark"} for part in path.relative_to(ROOT).parts):

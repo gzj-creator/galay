@@ -110,7 +110,7 @@ int main(int argc, char* argv[]) {
 
 int main() {
     std::cout << "SSL support is not enabled.\n";
-    std::cout << "Rebuild with -DGALAY_BUILD_SSL=ON\n";
+    std::cout << "Add ssl to the mcpp feature list\n";
     return 0;
 }
 

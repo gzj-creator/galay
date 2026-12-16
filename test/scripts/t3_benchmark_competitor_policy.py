@@ -37,14 +37,14 @@ PERFORMANCE_DOCS = tuple(ROOT.glob("docs/**/05-性能测试.md"))
 POLICY_NOTICE = "正式对标政策（2026-08-21）"
 
 FORBIDDEN_TARGETS = {
-    "benchmark/cpp/kernel/CMakeLists.txt": (
+    "mcpp.toml": (
         "GALAY_KERNEL_COMPARE_SOURCES",
         "benchmark_kernel_compare_mpsc_paired",
         "benchmark_kernel_compare_spsc_paired",
+        "benchmark_mysql_libmysqlclient_query_pressure",
+        "benchmark_postgres_libpq_",
+        "benchmark_redis_hiredis_client_throughput",
     ),
-    "benchmark/cpp/mysql/CMakeLists.txt": ("benchmark_mysql_libmysqlclient_query_pressure",),
-    "benchmark/cpp/postgres/CMakeLists.txt": ("benchmark_postgres_libpq_",),
-    "benchmark/cpp/redis/CMakeLists.txt": ("benchmark_redis_hiredis_client_throughput",),
 }
 
 
@@ -72,13 +72,13 @@ def resolve_formal_raw(raw_file: str, label: str) -> Path:
 
 
 def verify_policy() -> None:
-    kernel_cmake = (ROOT / "benchmark/cpp/kernel/CMakeLists.txt").read_text()
+    manifest = (ROOT / "mcpp.toml").read_text()
     require(
-        "benchmark_kernel_compare_boost_asio_coro_udp" in kernel_cmake,
+        "benchmark_kernel_compare_boost_asio_coro_udp" in manifest,
         "Boost.Asio coroutine target is not registered",
     )
     require(
-        "benchmark_kernel_compare_boost_asio_coro_tcp" in kernel_cmake,
+        "benchmark_kernel_compare_boost_asio_coro_tcp" in manifest,
         "Boost.Asio TCP coroutine target is not registered",
     )
 

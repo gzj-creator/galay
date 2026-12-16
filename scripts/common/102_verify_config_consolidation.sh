@@ -2,8 +2,6 @@
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-build="${root}/build/verify-config-consolidation"
-jobs="${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 
 if [[ -e "${root}/src/cpp/galay-etcd/async/config.h" ||
       -e "${root}/src/cpp/galay-mysql/async/config.h" ||
@@ -39,23 +37,23 @@ config_scan_paths=(
   "${root}/src/cpp/galay-mysql"
   "${root}/src/cpp/galay-mongo"
   "${root}/src/cpp/galay-redis"
-  "${root}/test/etcd"
-  "${root}/test/mysql"
-  "${root}/test/mongo"
-  "${root}/test/redis"
-  "${root}/test/config"
-  "${root}/examples/etcd"
-  "${root}/examples/mysql"
-  "${root}/examples/mongo"
-  "${root}/examples/redis"
-  "${root}/benchmark/etcd"
-  "${root}/benchmark/mysql"
-  "${root}/benchmark/mongo"
-  "${root}/benchmark/redis"
-  "${root}/docs/modules/etcd"
-  "${root}/docs/modules/mysql"
-  "${root}/docs/modules/mongo"
-  "${root}/docs/modules/redis"
+  "${root}/test/cpp/etcd"
+  "${root}/test/cpp/mysql"
+  "${root}/test/cpp/mongo"
+  "${root}/test/cpp/redis"
+  "${root}/test/cpp/config"
+  "${root}/examples/cpp/etcd"
+  "${root}/examples/cpp/mysql"
+  "${root}/examples/cpp/mongo"
+  "${root}/examples/cpp/redis"
+  "${root}/benchmark/cpp/etcd"
+  "${root}/benchmark/cpp/mysql"
+  "${root}/benchmark/cpp/mongo"
+  "${root}/benchmark/cpp/redis"
+  "${root}/docs/cpp/modules/etcd"
+  "${root}/docs/cpp/modules/mysql"
+  "${root}/docs/cpp/modules/mongo"
+  "${root}/docs/cpp/modules/redis"
 )
 existing_config_paths=()
 for path in "${config_scan_paths[@]}"; do
@@ -73,10 +71,10 @@ fi
 
 redis_scan_paths=(
   "${root}/src/cpp/galay-redis"
-  "${root}/test/redis"
-  "${root}/examples/redis"
-  "${root}/benchmark/redis"
-  "${root}/docs/modules/redis"
+  "${root}/test/cpp/redis"
+  "${root}/examples/cpp/redis"
+  "${root}/benchmark/cpp/redis"
+  "${root}/docs/cpp/modules/redis"
 )
 existing_redis_paths=()
 for path in "${redis_scan_paths[@]}"; do
@@ -92,23 +90,5 @@ if [[ "${#existing_redis_paths[@]}" -gt 0 ]]; then
     "${existing_redis_paths[@]}"
 fi
 
-rm -rf "${build}"
-
-cmake -S "${root}" -B "${build}" \
-  -DGALAY_BUILD_UTILS=ON \
-  -DGALAY_BUILD_KERNEL=ON \
-  -DGALAY_BUILD_HTTP=ON \
-  -DGALAY_BUILD_WS=OFF \
-  -DGALAY_BUILD_HTTP2=OFF \
-  -DGALAY_BUILD_REDIS=ON \
-  -DGALAY_BUILD_ETCD=ON \
-  -DGALAY_BUILD_MONGO=ON \
-  -DGALAY_BUILD_MYSQL=ON \
-  -DGALAY_BUILD_RPC=OFF \
-  -DGALAY_BUILD_MCP=OFF \
-  -DGALAY_BUILD_TRACING=OFF \
-  -DGALAY_BUILD_SSL=OFF \
-  -DBUILD_TESTING=ON
-
-cmake --build "${build}" --target t_module_config_surface redis mongo mysql etcd -j "${jobs}"
-ctest --test-dir "${build}" -R 'config.module_surface' --output-on-failure
+cd "${root}"
+exec scripts/common/107_mcpp.py test --profile release config/t_module_config_surface

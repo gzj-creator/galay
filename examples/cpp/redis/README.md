@@ -1,33 +1,11 @@
-# Example
+# Redis 示例
 
-目录结构（参考 galay-rpc / galay-http）：
-
-- `common/`：示例公共配置
-- `include/`：头文件消费示例（e1~e3）
-- `mcpp/`：模块消费示例（e1~e3，只有模块工具链可用时才生成 target）
-
-构建：
+在 Galay 根目录运行。`include/` 使用头文件，`mcpp/` 使用 C++23 命名模块。程序名中的 `_include_` 和 `_import_` 分别对应这两种写法。更多参数见[构建与测试](../../../docs/build.md)。
 
 ```bash
-cmake -S . -B build -DBUILD_EXAMPLES=ON
-cmake --build build --parallel
+mcpp build --release --features redis,examples
+# 使用隔离的 Redis 实例
+mcpp run --release --features redis,examples example_redis_include_basic -- 127.0.0.1 6379
+mcpp run --release --features redis,examples example_redis_import_pipeline -- 127.0.0.1 6379 demo:pipeline: 20
+mcpp run --release --features redis,examples example_redis_include_pubsub -- 127.0.0.1 6379
 ```
-
-运行：
-
-```bash
-./build/examples/e1_basic 127.0.0.1 6379
-./build/examples/e2_pipeline 127.0.0.1 6379 demo:pipeline: 20
-./build/examples/e3_pubsub 127.0.0.1 6379
-./build/examples/e1_basic-import 127.0.0.1 6379
-./build/examples/e2_pipeline-import 127.0.0.1 6379 demo:pipeline: 20
-./build/examples/e3_pubsub-import 127.0.0.1 6379
-```
-
-如果当前工具链不支持仓库的 C++23 模块路径，`*-import` 目标会在配置阶段被自动跳过。
-
-## 示例与模块对齐
-
-- `e1_basic` ↔ `e1_basic-import`
-- `e2_pipeline` ↔ `e2_pipeline-import`
-- `e3_pubsub` ↔ `e3_pubsub-import`

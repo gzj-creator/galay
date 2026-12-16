@@ -43,23 +43,16 @@ using TimerUnlinkFn = void (*)(void* owner, ::galay::kernel::Timer* timer) noexc
 
 template <concepts::ChronoDuration Duration>
 constexpr uint64_t clamp_timer_delay_ns(Duration duration) noexcept {
-    if (duration <= Duration::zero()) {
+    if (!(duration > Duration::zero())) {
         return 0;
     }
-    constexpr auto kMaxSafeNs = std::chrono::nanoseconds::max() / 2;
-    if constexpr (std::is_floating_point_v<typename Duration::rep>) {
-        const auto max_dur = std::chrono::duration_cast<Duration>(kMaxSafeNs);
-        if (duration >= max_dur) {
-            return static_cast<uint64_t>(kMaxSafeNs.count());
-        }
-    } else {
-        using Common = std::common_type_t<Duration, std::chrono::nanoseconds>;
-        if (Common(duration) >= Common(kMaxSafeNs)) {
-            return static_cast<uint64_t>(kMaxSafeNs.count());
-        }
-    }
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count());
+    constexpr uint64_t kMaxSafeNs = std::chrono::nanoseconds::max().count() / 2;
+    // 先加宽再换算，避免在与上限比较之前乘法已经溢出。
+    using Wide = std::conditional_t<std::is_floating_point_v<typename Duration::rep>,
+                                    long double, __uint128_t>;
+    using WideNs = std::chrono::duration<Wide, std::nano>;
+    const auto ns = std::chrono::duration_cast<WideNs>(duration).count();
+    return ns >= kMaxSafeNs ? kMaxSafeNs : static_cast<uint64_t>(ns);
 }
 
 }  // namespace detail

@@ -60,6 +60,14 @@ bool verify_sync_literals_and_localhost()
         return false;
     }
 
+    auto fast = async_resolve_host("LoCaLhOsT.", 5432, IPType::IPV6);
+    if (!fast.await_ready()) {
+        std::cerr << "[T237] absolute localhost must not depend on the system resolver\n";
+        return false;
+    }
+    const auto loopback = fast.await_resume();
+    if (!loopback || loopback->ip() != "::1" || loopback->port() != 5432) return false;
+
     auto lo_v6 = resolve_host_sync("LOCALHOST.", 5432, IPType::IPV6);
     if (!lo_v6 || !lo_v6->is_ipv6() || lo_v6->ip() != "::1" ||
         lo_v6->port() != 5432) {
@@ -149,13 +157,15 @@ Task<bool> verify_runtime_and_nonblocking_io_resolution()
         co_return true;
     };
 
+    // An empty interior DNS label fails locally in getaddrinfo. Still exercise
+    // the executor and wakeup, without querying an external name server.
     auto resolver = []() -> Task<bool> {
         auto ok_v4 = co_await async_resolve_host("127.0.0.1", 8088, IPType::IPV4);
         if (!ok_v4 || ok_v4->port() != 8088) {
             co_return false;
         }
         auto bad = co_await async_resolve_host(
-            "nonexistent-host-9f8e7d6c5b4a.invalid", 80, IPType::AUTO);
+            "bad..runtime", 80, IPType::AUTO);
         co_return !bad.has_value();
     };
 
@@ -179,7 +189,7 @@ bool verify_standalone_io_scheduler_fallback()
         // Clear current_runtime() to exercise standalone IOScheduler fallback BlockingExecutor.
         detail::CurrentRuntimeScope clear_rt(nullptr);
         auto bad = co_await async_resolve_host(
-            "standalone-nonexistent-1a2b3c4d.invalid", 443, IPType::AUTO);
+            "bad..standalone", 443, IPType::AUTO);
         passed.store(!bad.has_value(), std::memory_order_release);
         done.store(true, std::memory_order_release);
     };

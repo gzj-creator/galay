@@ -20,8 +20,7 @@
 ```bash
 # 1. 确保项目已构建
 cd /path/to/galay
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+scripts/common/107_mcpp.py --bin-dir --profile benchmark --features kernel,benchmarks,asio
 
 # 2. 安装依赖工具 (可选)
 sudo yum install numactl perf  # CentOS/RHEL
@@ -233,15 +232,14 @@ sudo apt-get install numactl  # Ubuntu/Debian
 
 ```bash
 # 症状
-错误: 二进制文件不存在: /path/to/build/benchmark/...
+错误: 二进制文件不存在: /path/to/target/.../bin/benchmark_kernel_...
 
 # 解决方案
 # 确保使用正确的构建类型
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+scripts/common/107_mcpp.py --bin-dir --profile benchmark --features kernel,benchmarks,asio
 
 # 检查目标是否构建成功
-ls -lh build/benchmark/cpp/kernel/benchmark_*
+ls -lh "$(scripts/common/107_mcpp.py --bin-dir --profile benchmark --features kernel,benchmarks,asio)"/benchmark_kernel_*
 ```
 
 ### 问题: 测试运行时间过长

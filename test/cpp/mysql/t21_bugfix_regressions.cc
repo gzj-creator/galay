@@ -356,7 +356,8 @@ void test_protocol_and_value_regressions()
 class MockMysqlRegressionServer
 {
 public:
-    MockMysqlRegressionServer()
+    explicit MockMysqlRegressionServer(unsigned switches = 0, unsigned fast_results = 0)
+        : m_switches(switches), m_fast_results(fast_results)
     {
         m_listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         require_true(m_listen_fd >= 0, "socket() failed");
@@ -408,7 +409,26 @@ private:
             (void)::close(fd);
             return;
         }
-        if (!send_all_fd(fd, make_ok_packet(2))) {
+        uint8_t sequence = 2;
+        for (unsigned i = 0; i < m_switches; ++i) {
+            std::string change(1, static_cast<char>(0xfe));
+            change.append(m_fast_results ? "caching_sha2_password" : "mysql_native_password");
+            change.push_back('\0');
+            change.append("12345678901234567890");
+            change.push_back('\0');
+            if (!send_all_fd(fd, wrap_pkt(change, sequence++)) ||
+                !recv_mysql_packet(fd, &hs_resp)) {
+                require_true(::close(fd) == 0, "closing rejected switch");
+                return;
+            }
+            ++sequence;
+        }
+        std::string result;
+        for (unsigned i = 0; i < m_fast_results; ++i) {
+            result += wrap_pkt("\x01\x03", sequence++);
+        }
+        result += make_ok_packet(sequence);
+        if (!send_all_fd(fd, result)) {
             (void)::close(fd);
             return;
         }
@@ -500,11 +520,46 @@ public:
     std::atomic<bool> m_last_init_db_matches_special{false};
 
 private:
+    const unsigned m_switches;
+    const unsigned m_fast_results;
     int m_listen_fd = -1;
     uint16_t m_port = 0;
     std::atomic<bool> m_stop{false};
     std::thread m_thread;
 };
+
+Task<bool> check_async_auth_switch(IOScheduler* owner, uint16_t port, bool valid)
+{
+    AsyncMysqlClient<> client(owner);
+    auto connected = co_await client.connect(
+        MysqlConfig::create("127.0.0.1", port, "test", "", "test")).timeout(3s);
+    if (!connected) co_return !valid && connected.error().type() == MysqlErrorType::kAuth;
+    if (!connected->value_or(false)) co_return false;
+    auto closed = co_await client.close();
+    co_return valid && closed.has_value();
+}
+
+void test_auth_switch_progress()
+{
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require_true(runtime.start().has_value(), "auth test runtime startup");
+    bool sync_ok = true;
+    bool async_ok = true;
+    struct Case { unsigned switches; unsigned fast_results; bool valid; };
+    for (const auto [switches, fast_results, valid] :
+         {Case{1, 0, true}, Case{2, 0, false}, Case{1, 1, true}, Case{1, 2, false}}) {
+        MockMysqlRegressionServer peer(switches, fast_results);
+        MysqlClient client;
+        auto connected = client.connect("127.0.0.1", peer.port(), "test", "", "test");
+        sync_ok = sync_ok && (connected ? valid : !valid && connected.error().type() == MysqlErrorType::kAuth);
+        client.close();
+        const auto checked = runtime.block_on_io(
+            check_async_auth_switch(runtime.get_io_scheduler(0), peer.port(), valid));
+        async_ok = async_ok && checked && *checked;
+    }
+    runtime.stop();
+    require_true(sync_ok && async_ok, "sync and async login must accept valid transitions and reject repeats");
+}
 
 void test_sync_client_regressions(uint16_t port)
 {
@@ -811,6 +866,7 @@ void test_p2_prehandshake_err_and_lenenc_null_sentinel()
 
 int main()
 {
+    test_auth_switch_progress();
     test_shutdown_during_waiter_publication();
     test_protocol_and_value_regressions();
     test_p2_prehandshake_err_and_lenenc_null_sentinel();

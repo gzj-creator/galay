@@ -284,12 +284,19 @@ Cmd::handle_long(std::string_view token, int argc, const char* const* argv, int&
 
     if (option == m_versionOption) {
         if (negated) {
-            return std::unexpected(make_cli_error(CliErrorCode::kUnknownOption, std::string("--no-").append(body)));
+            return std::unexpected(make_cli_error(CliErrorCode::kUnknownOption, std::string("--").append(body)));
         }
         return std::unexpected(make_cli_error(CliErrorCode::kVersionRequested, m_versionText));
     }
 
-    const std::string reported = std::string("--").append(option->name());
+    const std::string reported = std::string("--").append(body);
+    if (negated && hasInlineValue) {
+        const auto parsed = CliValue<bool>::parse(inlineValue);
+        if (!parsed) {
+            return std::unexpected(make_cli_error(CliErrorCode::kInvalidValue, reported, std::string(inlineValue)));
+        }
+        inlineValue = *parsed ? "false" : "true";
+    }
 
     if (option->is_flag() && !hasInlineValue) {
         auto assigned = option->assign_flag(negated);

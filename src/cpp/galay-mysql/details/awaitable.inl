@@ -1729,14 +1729,20 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
                 MysqlErrorType::kAuth, MysqlErrorType::kAuth, "Authentication failed"));
         }
 
+        if (!protocol::accepts_auth_continuation(m_state.auth_stage, first_byte,
+                                                 m_state.auth_plugin_name)) {
+            m_state.client->consume_extracted_packet(consumed);
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Unexpected auth continuation"));
+        }
+
         if (first_byte == 0x01) {
             const uint8_t sub_code = pkt.payload_len == 2 ? static_cast<uint8_t>(pkt.payload[1]) : 0;
             m_state.client->consume_extracted_packet(consumed);
             if (sub_code == 0x03) {
-                m_state.auth_stage = AuthStage::AwaitFastAuthResult;
+                m_state.auth_stage = AuthStage::AwaitFinalResult;
                 continue;
             }
-            if (sub_code == 0x04 && m_state.auth_plugin_name == "caching_sha2_password") {
+            if (sub_code == 0x04) {
                 if (m_state.client->is_tls_active()) {
                     if (m_state.config.password.find('\0') != std::string::npos) {
                         return std::unexpected(MysqlError(
@@ -1754,25 +1760,20 @@ std::expected<bool, MysqlError> MysqlConnectAwaitable<Strategy>::Machine::parse_
                 "Full authentication not supported, use mysql_native_password"));
         }
 
-        if (first_byte == 0xFE) {
-            auto auth_switch = m_state.client->parser().parse_auth_switch_request(
-                pkt.payload, pkt.payload_len);
-            m_state.client->consume_extracted_packet(consumed);
-            if (!auth_switch) {
-                return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Failed to parse auth switch request"));
-            }
-            m_state.auth_plugin_name = std::move(auth_switch->auth_plugin_name);
-            m_state.auth_plugin_data = std::move(auth_switch->auth_plugin_data);
-            auto switched_auth = protocol::AuthPlugin::auth_response_for_plugin(
-                m_state.auth_plugin_name, m_state.config.password, m_state.auth_plugin_data);
-            if (!switched_auth) {
-                return std::unexpected(MysqlError(MysqlErrorType::kAuth, switched_auth.error()));
-            }
-            return send_auth_reply(*switched_auth, static_cast<uint8_t>(pkt.sequence_id + 1), AuthStage::AwaitFinalResult);
-        }
-
+        auto auth_switch = m_state.client->parser().parse_auth_switch_request(
+            pkt.payload, pkt.payload_len);
         m_state.client->consume_extracted_packet(consumed);
-        return std::unexpected(MysqlError(MysqlErrorType::kProtocol, "Unexpected auth response packet"));
+        if (!auth_switch) {
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Failed to parse auth switch request"));
+        }
+        m_state.auth_plugin_name = std::move(auth_switch->auth_plugin_name);
+        m_state.auth_plugin_data = std::move(auth_switch->auth_plugin_data);
+        auto switched_auth = protocol::AuthPlugin::auth_response_for_plugin(
+            m_state.auth_plugin_name, m_state.config.password, m_state.auth_plugin_data);
+        if (!switched_auth) {
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, switched_auth.error()));
+        }
+        return send_auth_reply(*switched_auth, static_cast<uint8_t>(pkt.sequence_id + 1), AuthStage::SwitchedPlugin);
     }
 }
 

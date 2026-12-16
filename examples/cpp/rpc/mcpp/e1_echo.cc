@@ -3,8 +3,8 @@
  * @brief Echo RPC服务端示例（C++23 import 版本）
  */
 
-import galay.rpc;
-
+#include <string>
+#include <coroutine>
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -12,6 +12,9 @@ import galay.rpc;
 #include <cstdlib>
 #include <iostream>
 #include <thread>
+
+import galay.kernel;
+import galay.rpc;
 
 using namespace galay::rpc;
 using namespace galay::kernel;

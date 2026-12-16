@@ -12,128 +12,121 @@
 
 #pragma once
 
-// GCC 15 C++23 modules ICE in tree.cc:nonnull_arg_p when glibc's fortified
-// extern-inline string.h wrappers (memcpy/memmove/memset) are merged across BMIs at -O2/-O3.
-#if defined(__GNUC__) && !defined(__clang__) && defined(_FORTIFY_SOURCE)
-#undef _FORTIFY_SOURCE
-#define _FORTIFY_SOURCE 0
-#endif
-
-#if __has_include("../../galay-kernel/async/async_byte_stream.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/async/async_byte_stream.h")
 #include "../../galay-kernel/async/async_byte_stream.h"
 #endif
-#if __has_include("../../galay-kernel/common/concepts.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/concepts.h")
 #include "../../galay-kernel/common/concepts.h"
 #endif
-#if __has_include("../../galay-kernel/common/defn.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/defn.hpp")
 #include "../../galay-kernel/common/defn.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/error.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/error.h")
 #include "../../galay-kernel/common/error.h"
 #endif
-#if __has_include("../../galay-kernel/common/host.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/host.hpp")
 #include "../../galay-kernel/common/host.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/kernel_config.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/kernel_config.h")
 #include "../../galay-kernel/common/kernel_config.h"
 #endif
-#if __has_include("../../galay-kernel/common/scheduler_config.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/scheduler_config.h")
 #include "../../galay-kernel/common/scheduler_config.h"
 #endif
-#if __has_include("../../galay-kernel/common/timer.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer.hpp")
 #include "../../galay-kernel/common/timer.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/timer_manager.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer_manager.hpp")
 #include "../../galay-kernel/common/timer_manager.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/timer_manager_mt.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer_manager_mt.hpp")
 #include "../../galay-kernel/common/timer_manager_mt.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/timer_wheel.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer_wheel.hpp")
 #include "../../galay-kernel/common/timer_wheel.hpp"
 #endif
-#if __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/common/timer_wheel_core.hpp")
 #include "../../galay-kernel/common/timer_wheel_core.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/backend_reactor.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/backend_reactor.h")
 #include "../../galay-kernel/core/backend_reactor.h"
 #endif
-#if __has_include("../../galay-kernel/core/epoll_reactor.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/epoll_reactor.h")
 #include "../../galay-kernel/core/epoll_reactor.h"
 #endif
-#if __has_include("../../galay-kernel/core/epoll_scheduler.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/epoll_scheduler.h")
 #include "../../galay-kernel/core/epoll_scheduler.h"
 #endif
-#if __has_include("../../galay-kernel/core/io_controller.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_controller.hpp")
 #include "../../galay-kernel/core/io_controller.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/io_ready_queue.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_ready_queue.hpp")
 #include "../../galay-kernel/core/io_ready_queue.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/io_scheduler.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_scheduler.hpp")
 #include "../../galay-kernel/core/io_scheduler.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_scheduler_adapter.hpp")
 #include "../../galay-kernel/core/io_scheduler_adapter.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/io_scheduler_base.hpp")
 #include "../../galay-kernel/core/io_scheduler_base.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/kqueue_reactor.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/kqueue_reactor.h")
 #include "../../galay-kernel/core/kqueue_reactor.h"
 #endif
-#if __has_include("../../galay-kernel/core/kqueue_scheduler.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/kqueue_scheduler.h")
 #include "../../galay-kernel/core/kqueue_scheduler.h"
 #endif
-#if __has_include("../../galay-kernel/core/operation_completion.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/operation_completion.hpp")
 #include "../../galay-kernel/core/operation_completion.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/operation_key.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/operation_key.hpp")
 #include "../../galay-kernel/core/operation_key.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/operation_state.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/operation_state.hpp")
 #include "../../galay-kernel/core/operation_state.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/ready_entry.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/ready_entry.h")
 #include "../../galay-kernel/core/ready_entry.h"
 #endif
-#if __has_include("../../galay-kernel/core/sched_loop.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/sched_loop.hpp")
 #include "../../galay-kernel/core/sched_loop.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/scheduler.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/scheduler.hpp")
 #include "../../galay-kernel/core/scheduler.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/scheduler_core.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/scheduler_core.h")
 #include "../../galay-kernel/core/scheduler_core.h"
 #endif
-#if __has_include("../../galay-kernel/core/scheduler_dispatch.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/scheduler_dispatch.hpp")
 #include "../../galay-kernel/core/scheduler_dispatch.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/task.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/task.h")
 #include "../../galay-kernel/core/task.h"
 #endif
-#if __has_include("../../galay-kernel/core/task_ref.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/task_ref.h")
 #include "../../galay-kernel/core/task_ref.h"
 #endif
-#if __has_include("../../galay-kernel/core/timeout.hpp")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/timeout.hpp")
 #include "../../galay-kernel/core/timeout.hpp"
 #endif
-#if __has_include("../../galay-kernel/core/timer_scheduler.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/timer_scheduler.h")
 #include "../../galay-kernel/core/timer_scheduler.h"
 #endif
-#if __has_include("../../galay-kernel/core/uring_reactor.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/uring_reactor.h")
 #include "../../galay-kernel/core/uring_reactor.h"
 #endif
-#if __has_include("../../galay-kernel/core/uring_scheduler.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/uring_scheduler.h")
 #include "../../galay-kernel/core/uring_scheduler.h"
 #endif
-#if __has_include("../../galay-kernel/core/wake_coordinator.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/wake_coordinator.h")
 #include "../../galay-kernel/core/wake_coordinator.h"
 #endif
-#if __has_include("../../galay-kernel/core/waker.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/core/waker.h")
 #include "../../galay-kernel/core/waker.h"
 #endif
-#if __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
+#if defined(GALAY_KERNEL_FEATURE_ENABLED) && __has_include("../../galay-kernel/parallel/parallel_scheduler.h")
 #include "../../galay-kernel/parallel/parallel_scheduler.h"
 #endif
 #if __has_include("../../galay-utils/common/cache_line.hpp")

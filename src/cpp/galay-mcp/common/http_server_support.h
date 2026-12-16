@@ -610,12 +610,8 @@ inline void apply_http_server_policy(http::HttpServerPolicy& dst,
                                      const McpProductionPolicy& src,
                                      bool apply_keep_alive_limit)
 {
-    if (src.transport.max_http_body_bytes > dst.request_limits.max_body_size) {
-        dst.request_limits.max_body_size = src.transport.max_http_body_bytes;
-    }
-    if (src.transport.max_response_bytes > dst.response_limits.max_response_size) {
-        dst.response_limits.max_response_size = src.transport.max_response_bytes;
-    }
+    dst.request_limits.max_body_size = src.transport.max_http_body_bytes;
+    dst.response_limits.max_response_size = src.transport.max_response_bytes;
     if (apply_keep_alive_limit && src.transport.max_keep_alive_requests > 0) {
         dst.keep_alive.max_requests_per_connection = src.transport.max_keep_alive_requests;
     }

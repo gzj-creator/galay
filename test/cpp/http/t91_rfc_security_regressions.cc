@@ -461,6 +461,23 @@ void test_p1_http_protocol_reader_writer_session_and_server_regressions()
         std::string chunk_scratch;
         bool hdr_done = false;
 
+        for (const char ch : {'\t', ' ', '\v', '\f', '\x01', '\x1f', '\x7f'}) {
+            const auto wanted = ch == '\t' || ch == ' ' ? kNoError : kBadRequest;
+            const auto field = std::string("X-Test: first") + ch + "second\r\nContent-Length: 0\r\n\r\n";
+            auto request = "GET / HTTP/1.1\r\nHost: localhost\r\n" + field;
+            HttpRequest parsed;
+            check(parsed.from_io_vec(single_iov(request)).first == wanted, "request field value rules");
+            check(parse_http1_request_fast(request.data(), request.size(), limits, view, uri_scratch,
+                                           chunk_scratch, hdr_done).first == wanted, "fast request field value rules");
+            auto response = "HTTP/1.1 200 OK\r\n" + field;
+            HttpResponse normal;
+            HttpResponse fast;
+            check(normal.from_io_vec(single_iov(response), 1024, HttpMethod::GET).first == wanted,
+                  "response field value rules");
+            check(parse_http1_response_fast(response.data(), response.size(), 1024, HttpMethod::GET,
+                                             fast).first == wanted, "fast response field value rules");
+        }
+
         const std::string_view dup_same_cl =
             "POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello";
         auto [e_cl, _1] = parse_http1_request_fast(

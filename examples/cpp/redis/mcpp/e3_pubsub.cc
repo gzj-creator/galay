@@ -1,5 +1,5 @@
-#include "common/config.h"
-#include <galay/cpp/galay-kernel/core/runtime.h>
+#include <coroutine>
+#include "../common/config.h"
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 
+import galay.kernel;
 import galay.redis;
 
 using namespace galay::kernel;

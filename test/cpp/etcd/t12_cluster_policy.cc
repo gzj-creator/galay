@@ -107,6 +107,16 @@ int main()
         return fail("backoff bounds mismatch");
     }
 
+    auto large = production;
+    large.retry.max_backoff = std::chrono::milliseconds::max();
+    large.retry.initial_backoff = large.retry.max_backoff / 2 + std::chrono::milliseconds(1);
+    const EtcdClusterState capped(large);
+    if (capped.backoff_for_attempt(0) != large.retry.initial_backoff ||
+        capped.backoff_for_attempt(1) != large.retry.max_backoff ||
+        capped.backoff_for_attempt(70) != large.retry.max_backoff) {
+        return fail("retry delay must saturate before doubling overflows");
+    }
+
     const EtcdClientStats stats = state.get_stats();
     if (stats.request_failures != 1 || stats.endpoint_switches != 1) {
         return fail("stats should track failure and endpoint switch");

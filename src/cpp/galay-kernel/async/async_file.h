@@ -13,6 +13,8 @@
 #ifndef GALAY_ASYNC_FILE_H
 #define GALAY_ASYNC_FILE_H
 
+#include "../common/kernel_config.h"
+
 // AsyncFile 仅用于 kqueue (macOS) 和 io_uring (Linux)
 // epoll 平台请使用 AsyncAio
 

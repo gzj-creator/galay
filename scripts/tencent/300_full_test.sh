@@ -7,7 +7,6 @@ set -euo pipefail
 # ==================== 配置 ====================
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
-BUILD_DIR="${BUILD_DIR:-${PROJECT_ROOT}/build}"
 RESULT_DIR="${RESULT_DIR:-${PROJECT_ROOT}/benchmark-results/tencent-full-$(date +%Y%m%d-%H%M%S)}"
 LOG_FILE="${RESULT_DIR}/full_test.log"
 
@@ -115,7 +114,7 @@ collect_system_info() {
 run_standard_tests() {
     log_section "2. 标准性能测试 (1P-64P)"
 
-    local mpsc_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_channel_throughput"
+    local mpsc_bin="${BIN_DIR}/benchmark_kernel_mpsc_channel_throughput"
     if ! check_binary "${mpsc_bin}"; then
         log "跳过标准性能测试"
         return 1
@@ -150,7 +149,7 @@ run_standard_tests() {
 run_strategy_comparison() {
     log_section "3. 策略对比测试"
 
-    local strategy_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_mpsc_strategy_comparison"
+    local strategy_bin="${BIN_DIR}/benchmark_kernel_mpsc_strategy_comparison"
     if ! check_binary "${strategy_bin}"; then
         log "跳过策略对比测试"
         return 1
@@ -196,8 +195,8 @@ run_strategy_comparison() {
 run_boost_asio_comparison() {
     log_section "4. Boost.Asio 协程 UDP 公平对标"
 
-    local galay_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_udp_socket_throughput"
-    local asio_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_compare_boost_asio_coro_udp"
+    local galay_bin="${BIN_DIR}/benchmark_kernel_udp_socket_throughput"
+    local asio_bin="${BIN_DIR}/benchmark_kernel_compare_boost_asio_coro_udp"
     local result_file="${RESULT_DIR}/boost_asio_coro_comparison.txt"
     local csv_file="${RESULT_DIR}/boost_asio_coro.csv"
     local raw_dir="${RESULT_DIR}/boost_asio_coro_raw"
@@ -363,8 +362,8 @@ run_boost_asio_comparison() {
 run_boost_asio_tcp_comparison() {
     log_section "5. Boost.Asio 协程 TCP 公平对标"
 
-    local galay_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_tcp_socket_fair_throughput"
-    local asio_bin="${BUILD_DIR}/benchmark/cpp/kernel/benchmark_kernel_compare_boost_asio_coro_tcp"
+    local galay_bin="${BIN_DIR}/benchmark_kernel_tcp_socket_fair_throughput"
+    local asio_bin="${BIN_DIR}/benchmark_kernel_compare_boost_asio_coro_tcp"
     local result_file="${RESULT_DIR}/boost_asio_coro_tcp_comparison.txt"
     local csv_file="${RESULT_DIR}/boost_asio_coro_tcp.csv"
     local raw_dir="${RESULT_DIR}/boost_asio_coro_tcp_raw"
@@ -597,19 +596,13 @@ generate_summary() {
 
 # ==================== 主流程 ====================
 main() {
+    BIN_DIR="$("${PROJECT_ROOT}/scripts/common/107_mcpp.py" --bin-dir --profile benchmark --features kernel,benchmarks,asio)"
     log_section "腾讯机器完整测试套件"
     log "开始时间: $(date)"
 
     # 创建结果目录
     mkdir -p "${RESULT_DIR}"
     log "结果目录: ${RESULT_DIR}"
-
-    # 检查构建目录
-    if [ ! -d "${BUILD_DIR}" ]; then
-        log "错误: 构建目录不存在: ${BUILD_DIR}"
-        log "请先运行: cmake -B build && cmake --build build"
-        exit 1
-    fi
 
     # 执行测试流程
     local formal_status=0

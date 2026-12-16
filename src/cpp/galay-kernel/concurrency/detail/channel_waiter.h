@@ -302,7 +302,7 @@ struct IntrusiveChannelWaiter : ChannelWaiterNodeBase
 
 /**
  * @brief 接收协程帧提前销毁时归还未消费消息的冷路径缓冲队列
- * @details 正常路径 `m_count == 0` 仅一次无竞争 `relaxed load`，零堆分配、零 RMW。
+ * @details 正常路径 `m_count == 0` 仅一次无竞争 `acquire load`，零堆分配、零 RMW。
  */
 template <typename T>
 class ChannelRequeueList
@@ -316,18 +316,9 @@ public:
 
     ~ChannelRequeueList() noexcept
     {
-        Node* in = m_inStack.exchange(nullptr, std::memory_order_relaxed);
-        while (in != nullptr) {
-            Node* next = in->next;
-            delete in;
-            in = next;
-        }
-        Node* out = m_outHead;
-        m_outHead = nullptr;
-        while (out != nullptr) {
-            Node* next = out->next;
-            delete out;
-            out = next;
+        while (m_head != nullptr) {
+            auto* node = std::exchange(m_head, m_head->next);
+            delete node;
         }
     }
 
@@ -337,19 +328,22 @@ public:
         if (node == nullptr) {
             return false;
         }
+        lock();
+        if (m_tail) {
+            m_tail->next = node;
+        } else {
+            m_head = node;
+        }
+        m_tail = node;
         m_count.fetch_add(1, std::memory_order_release);
-        Node* head = m_inStack.load(std::memory_order_relaxed);
-        do {
-            node->next = head;
-        } while (!m_inStack.compare_exchange_weak(
-            head, node, std::memory_order_release, std::memory_order_relaxed));
+        m_lock.clear(std::memory_order_release);
         return true;
     }
 
     template <typename Consume>
     bool try_pop_to(Consume&& consume) noexcept
     {
-        if (m_count.load(std::memory_order_relaxed) == 0) [[likely]] {
+        if (m_count.load(std::memory_order_acquire) == 0) [[likely]] {
             return false;
         }
         return try_pop_slow(std::forward<Consume>(consume));
@@ -369,7 +363,7 @@ public:
 
     [[nodiscard]] size_t size() const noexcept
     {
-        return m_count.load(std::memory_order_relaxed);
+        return m_count.load(std::memory_order_acquire);
     }
 
 private:
@@ -384,38 +378,35 @@ private:
         }
     };
 
+    void lock() noexcept
+    {
+        while (m_lock.test_and_set(std::memory_order_acquire)) {
+            channel_cpu_pause();
+        }
+    }
+
     template <typename Consume>
     bool try_pop_slow(Consume&& consume) noexcept
     {
-        while (m_popLock.test_and_set(std::memory_order_acquire)) {
-            channel_cpu_pause();
-        }
-        if (m_outHead == nullptr) {
-            Node* in = m_inStack.exchange(nullptr, std::memory_order_acq_rel);
-            while (in != nullptr) {
-                Node* next = in->next;
-                in->next = m_outHead;
-                m_outHead = in;
-                in = next;
-            }
-        }
-        Node* node = m_outHead;
+        lock();
+        Node* node = m_head;
         if (node == nullptr) {
-            m_popLock.clear(std::memory_order_release);
+            m_lock.clear(std::memory_order_release);
             return false;
         }
-        m_outHead = node->next;
+        m_head = node->next;
+        if (m_head == nullptr) m_tail = nullptr;
         m_count.fetch_sub(1, std::memory_order_release);
-        m_popLock.clear(std::memory_order_release);
+        m_lock.clear(std::memory_order_release);
         consume(std::move(node->value));
         delete node;
         return true;
     }
 
     std::atomic<size_t> m_count{0};
-    std::atomic<Node*> m_inStack{nullptr};
-    std::atomic_flag m_popLock = ATOMIC_FLAG_INIT;
-    Node* m_outHead = nullptr;
+    std::atomic_flag m_lock = ATOMIC_FLAG_INIT;
+    Node* m_head = nullptr;
+    Node* m_tail = nullptr;
 };
 
 /**

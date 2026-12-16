@@ -325,6 +325,9 @@ void check_runtime_plumbing()
               rejected.error().timer_error() &&
               rejected.error().timer_error()->code() == TimerSchedulerErrorCode::kInvalidConfig,
           "runtime reports an invalid timer config");
+    const auto after_failure = invalid.blocking_executor().submit([] {});
+    check(!after_failure && after_failure.error().code() == BlockingExecutorErrorCode::kStopping,
+          "failed timer startup must close blocking task admission");
     invalid.stop();
     check(!timers.is_running(), "a runtime that failed to start holds no timer user");
 

@@ -92,7 +92,7 @@ std::expected<std::string, std::string> AuthPlugin::caching_sha2_full_auth(const
     (void)password;
     (void)salt;
     (void)pem_public_key;
-    return std::unexpected("caching_sha2_password RSA authentication requires GALAY_BUILD_SSL=ON");
+    return std::unexpected("caching_sha2_password RSA authentication requires the mcpp ssl feature");
 #else
     std::string public_key(pem_public_key);
     if (!public_key.empty() && public_key.back() == '\0') {

@@ -245,7 +245,7 @@ size_t encode_options(const TcpSegment& segment, std::span<std::byte, 40> out) n
 
 } // namespace
 
-TcpPayload::TcpPayload(const TcpPayload& other) noexcept {
+TcpPayload::TcpPayload(const TcpPayload& other) {
     if (!other.m_scatter_spans.empty()) {
         *this = copy_spans(other.m_scatter_spans, other.m_scatter_size);
         return;
@@ -260,7 +260,7 @@ TcpPayload::TcpPayload(const TcpPayload& other) noexcept {
     }
 }
 
-TcpPayload& TcpPayload::operator=(const TcpPayload& other) noexcept {
+TcpPayload& TcpPayload::operator=(const TcpPayload& other) {
     if (this != &other) {
         *this = TcpPayload{other};
     }
@@ -387,7 +387,7 @@ TcpPayload TcpPayload::from_vector(std::vector<std::byte>&& bytes) {
     return adopt_owned_bytes(new OwnedBytes{std::move(bytes)});
 }
 
-TcpPayload TcpPayload::slice(size_t offset, size_t count) const noexcept {
+TcpPayload TcpPayload::slice(size_t offset, size_t count) const {
     TcpPayload result{*this};
     result.m_bytes = result.m_bytes.subspan(offset, count);
     if (!m_owner || m_truesize <= m_bytes.size()) {

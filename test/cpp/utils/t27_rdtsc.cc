@@ -16,6 +16,7 @@
 
 #if defined(__linux__) && defined(__x86_64__)
 #include <sys/prctl.h>
+#include <time.h>
 #endif
 
 namespace {
@@ -73,6 +74,20 @@ void test_access_error() {
 #endif
 }
 
+std::chrono::nanoseconds reference_time() {
+#if defined(__linux__) && defined(__x86_64__)
+    // The TSC is calibrated against raw time. CLOCK_MONOTONIC can be slewed
+    // independently, especially while the guest catches up after VM resume.
+    timespec now{};
+    const int rc = ::clock_gettime(CLOCK_MONOTONIC_RAW, &now);
+    assert(rc == 0);
+    return std::chrono::seconds{now.tv_sec} + std::chrono::nanoseconds{now.tv_nsec};
+#else
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch());
+#endif
+}
+
 void test_reads(const galay::utils::Rdtsc& counter) {
     auto previous = counter.read_end();
     for (std::size_t index = 0; index < 100'000; ++index) {
@@ -83,18 +98,43 @@ void test_reads(const galay::utils::Rdtsc& counter) {
     const auto relaxed = counter.read_relaxed();
     assert(relaxed >= previous);
 
-    const auto reference_start = std::chrono::steady_clock::now();
-    const auto start = counter.read_start();
+    // Bound the time spent between the two clock reads at either endpoint.
+    // Pick the tightest bracket before comparing the elapsed times, so a
+    // preemption between reads cannot look like a change in counter frequency.
+    struct Stamp {
+        std::chrono::nanoseconds reference{};
+        std::chrono::nanoseconds width = std::chrono::nanoseconds::max();
+        std::uint64_t ticks{};
+    };
+    const auto stamp = [](auto read) {
+        Stamp best{};
+        for (int i = 0; i < 5; ++i) {
+            const auto before = reference_time();
+            const auto ticks = read();
+            const auto width = reference_time() - before;
+            assert(width >= std::chrono::nanoseconds::zero());
+            if (width < best.width) {
+                best = {before + width / 2, width, ticks};
+            }
+        }
+        return best;
+    };
+    const auto start = stamp([&] { return counter.read_start(); });
     std::this_thread::sleep_for(std::chrono::milliseconds{50});
-    const auto end = counter.read_end();
-    const auto reference_end = std::chrono::steady_clock::now();
-    assert(end > start);
-    const auto elapsed = counter.to_nanoseconds(end - start);
+    const auto end = stamp([&] { return counter.read_end(); });
+    assert(end.ticks > start.ticks);
+    const auto elapsed = counter.to_nanoseconds(end.ticks - start.ticks);
     assert(elapsed);
-    const auto reference = std::chrono::duration_cast<std::chrono::nanoseconds>(
-        reference_end - reference_start);
+    const auto reference = end.reference - start.reference;
+    assert(reference > std::chrono::nanoseconds::zero());
     const auto difference = reference > *elapsed ? reference - *elapsed : *elapsed - reference;
-    assert(difference < reference / 200 + std::chrono::microseconds{50});
+    const auto tolerance = reference / 200 + std::chrono::microseconds{50};
+    if (difference >= tolerance) {
+        std::cerr << "RDTSC interval " << *elapsed << ", reference " << reference
+                  << ", clock read widths " << start.width << " and " << end.width
+                  << ", frequency_hz=" << counter.frequency_hz() << '\n';
+    }
+    assert(difference < tolerance);
 }
 
 } // namespace
@@ -113,7 +153,10 @@ int main() {
         assert(!counter && counter.error() == std::errc::operation_not_supported);
         return 0;
     }
-    assert(counter);
+    if (!counter) {
+        std::cerr << "RDTSC initialization failed: " << counter.error().message() << '\n';
+        return 1;
+    }
     assert(counter->frequency_hz() > 0);
     test_conversion(*counter);
     test_reads(*counter);

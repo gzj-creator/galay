@@ -5,6 +5,7 @@
 
 #include <galay/cpp/galay-mcp/common/mcp_error.h>
 #include <galay/cpp/galay-mcp/common/mcp_policy.h>
+#include <galay/cpp/galay-mcp/common/http_server_support.h>
 
 #include <chrono>
 #include <cstddef>
@@ -32,6 +33,18 @@ bool require(bool condition, std::string_view message)
 int main()
 {
     const McpProductionPolicy policy;
+    for (const auto limit : {1024U, 64U * 1024U * 1024U}) {
+        auto configured = policy;
+        configured.transport.max_http_body_bytes = limit;
+        configured.transport.max_response_bytes = limit + 1;
+        galay::http::HttpServerPolicy http;
+        galay::mcp::detail::apply_http_server_policy(http, configured, false);
+        if (!require(http.request_limits.max_body_size == limit &&
+                     http.response_limits.max_response_size == limit + 1,
+                     "HTTP transport must apply both smaller and larger MCP limits")) {
+            return 1;
+        }
+    }
 
     if (!require(policy.transport.max_stdio_line_bytes >= 1024U * 1024U,
                  "default stdio line limit is too small for existing examples")) {

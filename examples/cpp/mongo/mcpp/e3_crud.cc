@@ -1,7 +1,8 @@
+#include <string>
 #include <chrono>
 #include <iostream>
 
-#include "common/config.h"
+#include "../common/config.h"
 
 import galay.mongo;
 

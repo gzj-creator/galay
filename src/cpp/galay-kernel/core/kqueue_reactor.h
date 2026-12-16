@@ -205,7 +205,8 @@ private:
     void process_event(struct kevent& ev);
     int update_simple_interest(IOController* controller,
                                IOController::Index slot,
-                               bool desired);
+                               bool desired,
+                               bool rearm = false);
     void delete_one_shot_registration(int fd, int16_t filter);
     void discard_pending_changes(IOController* controller);
     void discard_pending_changes(IOController* controller, int16_t filter);

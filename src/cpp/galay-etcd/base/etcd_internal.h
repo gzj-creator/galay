@@ -1875,6 +1875,13 @@ inline std::expected<ParsedHttpHeaders, EtcdError> parse_http_headers(std::strin
 class ChunkStreamDecoder
 {
 public:
+    // Only a successfully delivered Watch record starts a fresh budget.
+    // A finite HTTP response keeps its cumulative limit until completion.
+    void on_watch_record_dispatched() noexcept
+    {
+        m_framing_bytes = 0;
+    }
+
     bool append(std::string_view encoded, std::string& decoded, std::string& error)
     {
         if (m_complete) {

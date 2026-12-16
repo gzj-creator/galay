@@ -7,12 +7,12 @@
 
 ## 测试程序
 
-### b1_server
+### benchmark_ssl_tls_server_throughput
 
 SSL Echo 服务端。
 
 ```bash
-./build/bin/b1_server <port> <cert_file> <key_file> [backlog] [worker_count]
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_server_throughput -- <port> <cert_file> <key_file> [backlog] [worker_count]
 ```
 
 参数：
@@ -26,16 +26,16 @@ SSL Echo 服务端。
 示例：
 
 ```bash
-./build/bin/b1_server 8443 certs/server.crt certs/server.key
-./build/bin/b1_server 8443 certs/server.crt certs/server.key 4096 4
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_server_throughput -- 8443 test/cpp/ssl/certs/server.crt test/cpp/ssl/certs/server.key
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_server_throughput -- 8443 test/cpp/ssl/certs/server.crt test/cpp/ssl/certs/server.key 4096 4
 ```
 
-### b1_client
+### benchmark_ssl_tls_client_throughput
 
 SSL 压测客户端。
 
 ```bash
-./build/bin/b1_client <host> <port> <connections> <requests_per_conn> [payload_bytes] [threads] [connect_retries]
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_client_throughput -- <host> <port> <connections> <requests_per_conn> [payload_bytes] [threads] [connect_retries]
 ```
 
 参数：
@@ -52,23 +52,23 @@ SSL 压测客户端。
 
 ```bash
 # 小包（默认 47B）
-./build/bin/b1_client 127.0.0.1 8443 200 500 47 4
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_client_throughput -- 127.0.0.1 8443 200 500 47 4
 
 # 大包（64KiB）
-./build/bin/b1_client 127.0.0.1 8443 10 200 65536 1
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_client_throughput -- 127.0.0.1 8443 10 200 65536 1
 ```
 
 ## 推荐流程
 
 ```bash
 # 1) 生成证书（如需要）
-bash test/certs/generate_certs.sh
+(cd test/cpp/ssl/certs && bash generate_certs.sh)
 
 # 2) 启动服务端
-./build/bin/b1_server 8443 certs/server.crt certs/server.key 4096 4
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_server_throughput -- 8443 test/cpp/ssl/certs/server.crt test/cpp/ssl/certs/server.key 4096 4
 
 # 3) 启动客户端（另一个终端）
-./build/bin/b1_client 127.0.0.1 8443 200 500 47 4
+mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_client_throughput -- 127.0.0.1 8443 200 500 47 4
 ```
 
 ## 输出指标
@@ -86,7 +86,7 @@ bash test/certs/generate_certs.sh
 可选统计（仅 benchmark 侧）：
 
 ```bash
-GALAY_SSL_STATS=1 ./build/bin/b1_client 127.0.0.1 8443 50 200 47 4
+GALAY_SSL_STATS=1 mcpp run --profile benchmark --features ssl,benchmarks benchmark_ssl_tls_client_throughput -- 127.0.0.1 8443 50 200 47 4
 ```
 
 会额外输出：
@@ -99,7 +99,7 @@ GALAY_SSL_STATS=1 ./build/bin/b1_client 127.0.0.1 8443 50 200 47 4
 
 - 测试证书为自签名，默认用于开发/测试
 - 客户端默认 `SslVerifyMode::None`（压测口径），不是生产安全配置
-- 建议统一使用 `Release + LTO`，避免构建口径造成数据偏差
+- 建议统一使用 mcpp 的 `benchmark` 配置，避免构建口径造成数据偏差
 - 默认远端 CPU 绑定建议是 `server=0-1`、`client=2-3`；如果远端规格不同，请按实际 CPU 拓扑调整
 
 ## Rust 最小对照

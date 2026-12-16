@@ -228,12 +228,7 @@ public:
     void cancel_bound_timeout_timer() noexcept;
 
 private:
-    enum class AuthStage {
-        InitialResponse,
-        AwaitFastAuthResult,
-        AwaitPublicKey,
-        AwaitFinalResult
-    };
+    using AuthStage = protocol::AuthStage;
 
     enum class Phase {
         Invalid,

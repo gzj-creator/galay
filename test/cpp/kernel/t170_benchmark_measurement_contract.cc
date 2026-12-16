@@ -89,7 +89,9 @@ int main()
         udp_source, "Task<void> udp_server_worker", "Task<void> udp_benchmark_client");
     const auto udp_client = slice_between(
         udp_source, "Task<void> udp_benchmark_client", "void print_benchmark_results");
-    if (udp_server_worker.empty() || udp_client.empty()) {
+    const auto asio_udp_client = slice_between(
+        asio_source, "awaitable<void> client(", "awaitable<bool> wait_for_clients_ready");
+    if (udp_server_worker.empty() || udp_client.empty() || asio_udp_client.empty()) {
         std::cerr << "[T170] failed to locate UDP worker source boundaries\n";
         return 1;
     }
@@ -126,9 +128,19 @@ int main()
     ok = require_contains(udp_server_worker,
                          "buffer[0] == kMeasuredMarker",
                          "Galay server counters must follow the tagged measured request set") && ok;
-    ok = require_contains(udp_client,
-                         "recv_buffer[0] == kMeasuredMarker",
-                         "Galay client replies must follow the tagged measured request set") && ok;
+    // The send phase travels with the request across receive retries and drain.
+    for (const auto client : {udp_client, asio_udp_client}) {
+        ok = require_contains(client, "if (phase >= Phase::drain) break;",
+                              "UDP clients must stop sending during drain") && ok;
+        ok = require_contains(client, "phase == Phase::measured ? kMeasuredMarker : kWarmupMarker",
+                              "UDP clients must tag requests using the send phase") && ok;
+    }
+    const auto udp_reply = slice_between(
+        udp_client, "std::memcmp(recv_buffer, message.data(), MESSAGE_SIZE) != 0",
+        "add_counter(g_client_received)");
+    ok = require_contains(udp_reply,
+                         "if (phase == Phase::measured)",
+                         "Galay must verify the UDP reply and count it by the send phase") && ok;
     ok = require_contains(udp_source,
                          "g_phase.store(Phase::drain",
                          "Galay server must remain active during the drain phase") && ok;
@@ -286,12 +298,11 @@ int main()
     ok = require_contains(asio_source,
                          "buffer[0] == kMeasuredMarker",
                          "Boost.Asio server counters must follow the tagged measured request set") && ok;
-    ok = require_contains(asio_source,
-                         "response[0] == kMeasuredMarker",
-                         "Boost.Asio client replies must follow the tagged measured request set") && ok;
-    ok = require_contains(asio_source,
-                         "if (phase == Phase::drain)",
-                         "Boost.Asio clients must drain the tagged measured request set") && ok;
+    const auto asio_udp_reply = slice_between(
+        asio_udp_client, "response != payload", "add_counter(state.counters.client_received)");
+    ok = require_contains(asio_udp_reply,
+                         "if (phase == Phase::measured)",
+                         "Boost.Asio must verify the UDP reply and count it by the send phase") && ok;
     ok = require_contains(asio_source,
                          "settled client_sent=",
                          "Boost.Asio raw output must expose settled measured counters") && ok;

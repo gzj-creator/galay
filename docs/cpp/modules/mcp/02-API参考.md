@@ -25,32 +25,16 @@
 
 本页优先回答以下检索问题：公开入口是什么、参数 / 返回值是什么、前置条件与失败路径是什么、线程 / 并发语义是什么、示例与测试锚点在哪里。
 
-## 1. 导出 target、包名与模块名
+## 1. 外部工程与模块名
 
-- CMake package：`find_package(galay CONFIG REQUIRED)`
-- 核心 target：`galay-mcp`
-- 模块 file set：挂载在 `galay-mcp` / `galay::mcp`（仅在模块支持开启且成功构建时启用）
-- C++23 模块名：`galay.mcp`
+在应用的 `mcpp.toml` 中引用相邻的 Galay 工作区。先在 Galay 仓库中初始化 `thirdparty/serde` 子模块。
 
-最小消费方式：
-
-`galay-mcp` 导出的 CMake target 会通过 `INTERFACE_COMPILE_FEATURES` 发布 `cxx_std_23`，因此**链接该 target 的消费者无需再额外手写** `set(CMAKE_CXX_STANDARD 23)`：
-
-```cmake
-find_package(galay CONFIG REQUIRED)
-add_executable(your-target main.cc)
-target_link_libraries(your-target PRIVATE galay::mcp)
+```toml
+[dependencies]
+gzj-creator.galay = { path = "../galay", features = ["mcp"] }
 ```
 
-如果安装里包含 C++23 module file set，仍链接 canonical target：
-
-```cmake
-add_executable(your-target main.cc)
-target_link_libraries(your-target PRIVATE galay::mcp)
-```
-
-`galay::mcp` 通过公共链接依赖同样继承这一 C++23 要求。
-
+使用 C++23 和 `import galay.mcp;`，或者直接包含所需头文件。
 ## 2. JSON、协议常量与基础结构
 
 ### 协议版本边界

@@ -1,4 +1,4 @@
-#include "common/example_common.h"
+#include "../common/example_common.h"
 #include <galay/cpp/galay-http/builder/http_builder.h>
 #include <galay/cpp/galay-http/plugin/blacklist/blacklist.hpp>
 #include <galay/cpp/galay-http/protoc/http_request.h>

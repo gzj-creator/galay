@@ -369,6 +369,7 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
         return std::unexpected(send_result.error());
     }
 
+    auto auth_stage = protocol::AuthStage::InitialResponse;
     while (true) {
         auto auth_result = recv_packet();
         if (!auth_result) {
@@ -402,6 +403,10 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
             return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Authentication failed"));
         }
 
+        if (!protocol::accepts_auth_continuation(auth_stage, first_byte, auth_plugin_name)) {
+            close_socket();
+            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Unexpected auth continuation"));
+        }
         if (first_byte == 0xFE) {
             auto auth_switch = m_parser.parse_auth_switch_request(auth_payload.data(), auth_payload.size());
             if (!auth_switch) {
@@ -431,21 +436,16 @@ MysqlVoidResult MysqlClient::connect(const MysqlConfig& config)
                 close_socket();
                 return std::unexpected(switched_result.error());
             }
+            auth_stage = protocol::AuthStage::SwitchedPlugin;
             continue;
         }
 
-        if (first_byte != 0x01) {
-            close_socket();
-            return std::unexpected(MysqlError(MysqlErrorType::kAuth, "Unexpected auth response"));
-        }
-
+        auth_stage = protocol::AuthStage::AwaitFinalResult;
         if (auth_payload.size() == 2 && static_cast<uint8_t>(auth_payload[1]) == 0x03) {
             continue;
         }
 
-        if (auth_payload.size() == 2 &&
-            static_cast<uint8_t>(auth_payload[1]) == 0x04 &&
-            auth_plugin_name == "caching_sha2_password") {
+        if (auth_payload.size() == 2 && static_cast<uint8_t>(auth_payload[1]) == 0x04) {
             const std::string public_key_request(1, '\x02');
             auto request_packet = encode_raw_packet(
                 public_key_request, static_cast<uint8_t>(auth_seq + 1), m_max_packet_size);

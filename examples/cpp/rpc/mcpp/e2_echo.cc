@@ -3,14 +3,16 @@
  * @brief Echo RPC客户端示例（C++23 import 版本）
  */
 
-import galay.rpc;
-
+#include <coroutine>
 #include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <string>
 #include <string_view>
 #include <thread>
+
+import galay.kernel;
+import galay.rpc;
 
 using namespace galay::rpc;
 using namespace galay::kernel;

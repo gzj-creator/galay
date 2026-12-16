@@ -39,8 +39,8 @@ enum class SslMethod : uint8_t {
 enum class SslVerifyMode : uint32_t {
     None            = SSL_VERIFY_NONE,                      ///< 不验证对端证书
     Peer            = SSL_VERIFY_PEER,                      ///< 验证对端证书
-    FailIfNoPeerCert= SSL_VERIFY_FAIL_IF_NO_PEER_CERT,     ///< 对端无证书则失败
-    ClientOnce      = SSL_VERIFY_CLIENT_ONCE,              ///< 仅验证客户端一次
+    FailIfNoPeerCert = SSL_VERIFY_PEER | SSL_VERIFY_FAIL_IF_NO_PEER_CERT,  ///< 要求对端证书
+    ClientOnce       = SSL_VERIFY_PEER | SSL_VERIFY_CLIENT_ONCE,           ///< 仅验证客户端一次
 };
 
 /**

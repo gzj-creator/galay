@@ -13,20 +13,53 @@
 
 #include <galay/cpp/galay-kernel/async/async_aio.h>
 #include <galay/cpp/galay-kernel/core/epoll_scheduler.h>
+#include <galay/cpp/galay-kernel/common/sleep.hpp>
 
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <optional>
 #include <thread>
 
 using namespace galay::kernel;
 
 namespace {
 
+Task<void> unexpected_resume(bool& resumed)
+{
+    resumed = true;
+    co_return;
+}
+
+Task<bool> abandon_on_foreign_thread(galay::async::AsyncAio& file, char* buffer)
+{
+    bool resumed = false;
+    auto parked = unexpected_resume(resumed);
+    auto* state = detail::TaskAccess::task_ref(parked).state();
+    state->m_scheduler = detail::current_scheduler();
+    auto handle = std::coroutine_handle<TaskPromise<void>>::from_address(state->m_handle.address());
+    file.pre_read(buffer, 4096, 0);
+    std::optional batch(file.commit());
+    if (!batch->await_suspend(handle)) co_return false;
+    auto* controller = file.get_controller();
+    auto* registered = controller->m_awaitable[IOController::READ];
+    // Keep the owner in this pass until the other thread releases the awaiter.
+    std::thread releaser([&batch] { batch.reset(); });
+    releaser.join();
+    const bool still_registered = registered && controller->m_awaitable[IOController::READ] == registered;
+    file.pre_read(buffer, 4096, 0);
+    auto overlap = co_await file.commit();
+    const bool busy = !overlap && IOError::contains(overlap.error().code(), kNotReady);
+    while (controller->m_awaitable[IOController::READ]) {
+        co_await sleep(std::chrono::milliseconds(1));
+    }
+    co_return still_registered && busy && !resumed && controller->m_registered_events == 0;
+}
+
 Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passed)
 {
-    const char* path = "/tmp/galay_epoll_aio_eventfd_rearm_test.dat";
+    const auto path = "/tmp/galay_epoll_aio_rearm_" + std::to_string(::getpid()) + ".dat";
     galay::async::AsyncAio file;
 
     char* write_buffer = galay::async::AsyncAio::alloc_aligned_buffer(4096);
@@ -38,12 +71,12 @@ Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passe
         co_return;
     }
 
-    // Failed io_submit() on unopened fd (-1) must cleanly roll back FILEREAD registration.
+    // Invalid batches must not leave a registration behind.
     file.pre_read(read_buffer, 4096, 0);
     auto bad_submit = co_await file.commit();
     if (bad_submit.has_value() ||
         file.get_controller()->m_awaitable[IOController::READ] != nullptr ||
-        (static_cast<uint32_t>(file.get_controller()->m_type) & FILEREAD) != 0) {
+        (static_cast<uint32_t>(file.get_controller()->m_type) & AIO) != 0) {
         galay::async::AsyncAio::free_aligned_buffer(write_buffer);
         galay::async::AsyncAio::free_aligned_buffer(read_buffer);
         done->store(true, std::memory_order_release);
@@ -70,10 +103,41 @@ Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passe
                           write_result->front() == 4096;
 
     if (write_ok) {
+        // A committed batch owns its file and completion resources until it is consumed.
+        std::optional<galay::async::AioCommitAwaitable> deferred;
+        int fd = -1;
+        {
+            galay::async::AsyncAio temporary;
+            if (!temporary.open(path, galay::async::AioOpenMode::Read)) {
+                galay::async::AsyncAio::free_aligned_buffer(write_buffer);
+                galay::async::AsyncAio::free_aligned_buffer(read_buffer);
+                done->store(true, std::memory_order_release);
+                co_return;
+            }
+            fd = temporary.handle().fd;
+            temporary.pre_read(read_buffer, 4096, 0);
+            deferred.emplace(temporary.commit());
+        }
+        bool retained = ::fcntl(fd, F_GETFD) >= 0;
+        if (retained) {
+            auto read = co_await *deferred;
+            retained = read && read->size() == 1 && read->front() == 4096 &&
+                       std::memcmp(write_buffer, read_buffer, 4096) == 0;
+        }
+        deferred.reset();
+        if (!retained || ::fcntl(fd, F_GETFD) >= 0 || errno != EBADF) {
+            std::cerr << "AIO deferred batch lost or leaked its file\n";
+            galay::async::AsyncAio::free_aligned_buffer(write_buffer);
+            galay::async::AsyncAio::free_aligned_buffer(read_buffer);
+            done->store(true, std::memory_order_release);
+            co_return;
+        }
+        auto abandoned = co_await abandon_on_foreign_thread(file, read_buffer);
+        std::memset(read_buffer, 0, 4096);
         file.clear();
         file.pre_read(read_buffer, 4096, 0);
         auto read_result = co_await file.commit();
-        const bool read_ok = read_result.has_value() &&
+        const bool read_ok = abandoned && *abandoned && read_result.has_value() &&
                              !read_result->empty() &&
                              read_result->front() == 4096 &&
                              std::memcmp(write_buffer, read_buffer, 4096) == 0;
@@ -82,7 +146,7 @@ Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passe
 
     galay::async::AsyncAio::free_aligned_buffer(write_buffer);
     galay::async::AsyncAio::free_aligned_buffer(read_buffer);
-    std::remove(path);
+    if (std::remove(path.c_str()) != 0) passed->store(false, std::memory_order_release);
     done->store(true, std::memory_order_release);
     co_return;
 }
@@ -92,7 +156,7 @@ Task<void> aio_write_then_read(std::atomic<bool>* done, std::atomic<bool>* passe
 int main()
 {
     EpollScheduler scheduler;
-    scheduler.start();
+    if (!scheduler.start()) return 1;
 
     std::atomic<bool> done{false};
     std::atomic<bool> passed{false};

@@ -2,10 +2,11 @@
 
 galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提供从运行时内核到各类协议客户端/服务端的一站式异步能力。
 
-**v11.0.0-rc.1 是候选版。** 从 v10 升级时请先阅读[迁移说明](docs/release_note.md#v1100-rc1---2026-12-13)，重新编译依赖 Galay 的程序。可通过 Git 获取候选源码和锁定的 serde 子模块。
+当前开发分支仅使用 **mcpp** 构建。以下命令适用于当前源码。已发布的 v11.0.0-rc.1 候选版及其升级说明见[发布记录](docs/release_note.md#v1100-rc1---2026-12-13)。
 
 ```bash
-git clone --branch v11.0.0-rc.1 --recurse-submodules https://github.com/gzj-creator/galay.git
+git clone --recurse-submodules https://github.com/gzj-creator/galay.git
+cd galay
 ```
 
 ## 特性
@@ -15,8 +16,7 @@ git clone --branch v11.0.0-rc.1 --recurse-submodules https://github.com/gzj-crea
 - **多协议支持**：HTTP/1.1、HTTP/2、WebSocket、TLS，以及 Redis / MySQL / PostgreSQL / MongoDB / etcd / RPC / MCP 等客户端。
 - **可观测性**：内置 `tracing` 链路追踪模块（span、sampler、OTLP 导出、日志关联）。
 - **结构体序列化**：通过独立 serde 依赖，普通结构体可免注册进行 JSON/TOML 编解码，也可显式声明字段契约；错误通过 `std::expected` 返回。
-- **模块化构建**：C++ 模块位于 `src/cpp/galay-*`，支持 CMake 与 Bazel。
-- **C++23 Modules**（可选）：在受支持的编译器上可启用 `galay_*` 模块目标。
+- **模块化构建**　通过 [mcpp.toml](mcpp.toml) 的 feature 选择组件。可使用公开头文件和 C++23 命名模块。
 
 ## 模块
 
@@ -43,92 +43,52 @@ git clone --branch v11.0.0-rc.1 --recurse-submodules https://github.com/gzj-crea
 
 ## 环境要求
 
-- 支持 C++23 的编译器（GCC 14+ / Clang 18+ / MSVC 2022 17.10+）
-- CMake ≥ 3.28
-- OpenSSL（`galay-ssl`、`galay-http2`、`galay-redis` 等 TLS 相关模块需要）
-- Linux 的 epoll 后端使用 `epoll_pwait2` 做纳秒级超时：构建要求 glibc ≥ 2.35，运行要求 Linux ≥ 5.11（旧内核上调度器启动返回 ENOSYS）
-- Linux 网卡收发通过 `-DGALAY_BUILD_DPDK=ON` 开启，需要 DPDK ≥ 23.11。独立协议通过 `GALAY_BUILD_NET`、`GALAY_BUILD_TCP`、`GALAY_BUILD_UDP` 或 `GALAY_BUILD_ARP` 选择。 [DPDK 快速开始](docs/cpp/modules/dpdk/00-快速开始.md)
+使用 mcpp 和 GCC 16 或更高版本。当前清单默认使用 GCC 16.2.0，测试环境使用 mcpp 2026.12.13.2。已有仓库请先运行 `git submodule update --init --recursive` 获取 [serde](thirdparty/serde)。
 
-Galay 自带所需的 `concurrentqueue` 头文件。该副本位于
-[`thirdparty/concurrentqueue`](thirdparty/concurrentqueue)，并在安装时放到
-`include/galay/thirdparty/concurrentqueue`；构建和消费 Galay 不需要另外安装
-或查找原始 `concurrentqueue` 包。
-
-macOS 浮点文本转换使用随仓库分发的 `thirdparty/fast_float`（v8.0.2），解决
-Apple libc++ 缺少浮点 `std::from_chars` 的问题。其他平台直接使用标准库，
-不会引用或安装 fast_float；Bazel 仅在 macOS 目标上启用此依赖。
-
-serde 通过 `thirdparty/serde` Git submodule 获取，MCP/etcd 共用其 JSON 后端。
-RPC 使用 serde 的 TOML 解码器读取[本地配置](docs/cpp/modules/rpc/02-API参考.md#本地配置)。
-结构体转换示例与三套构建说明见 [galay-serde](docs/cpp/modules/serde/00-快速开始.md)。
-
-API 文档生成模块使用 `GALAY_BUILD_DOC=ON`（默认关闭），要求 HTTP 和 serde
-同时开启。它通过类型化路由和 serde 契约生成 OpenAPI 文档。使用规则与范围见
-[galay-doc](docs/cpp/modules/api/00-快速开始.md)。
+- Linux 默认使用 epoll 和 libaio，要求 glibc 2.35 及 Linux 5.11 以上。通过 `backend-io-uring` 选择 io_uring，需安装 pkg-config 和 liburing 开发包。macOS 使用 kqueue。
+- mcpp 解析 libaio 与 OpenSSL。Boost.Asio 对照程序需要 Boost 开发头文件。Linux 网卡收发另需 [DPDK 23.11 以上](docs/cpp/modules/dpdk/00-快速开始.md)。
+- 仓库包含 concurrentqueue 和 macOS 使用的 fast_float。`include/galay` 将公开头文件映射到源码目录。
 
 ## 快速开始
 
-```bash
-# 默认构建通用模块、测试、示例与基准；galay-doc 按需开启
-cmake -B build
-cmake --build build -j
+在仓库根目录运行。首次解析依赖时需要访问 mcpp 索引。仓库锁文件对应 Linux `full` 依赖集。裁剪配置会改变依赖解析结果，建议在独立工作区验证。
 
-# 运行测试
-ctest --test-dir build --output-on-failure
+```bash
+mcpp build --release --features full
+mcpp run --release --features full test_full_import
+mcpp test --list
+mcpp test --profile release --no-run
+MCPP_JOBS=1 mcpp test --profile release
+# 切换后端时建议使用独立工作区
+mcpp test --profile release --features full,test-scheduler,backend-io-uring --no-run
+MCPP_JOBS=1 mcpp test --profile release --features full,test-scheduler,backend-io-uring
 ```
 
-### 多仓库复用 mcpp 包
+GCC 16.2 的模块扫描器在含中文的绝对路径上可能报告 `INCLUDE-TRANSLATE`。此时可将命令开头的 `mcpp` 换为 `scripts/common/107_mcpp.py`。它使用指向工作区的 ASCII 路径启动同一个 mcpp，源码无需复制。
 
-Galay 和 serde 分别在 `mcpp.toml` 中固定声明 `namespace = "gzj-creator"`，
-包身份为 `gzj-creator.galay` 和 `gzj-creator.serde`，不随机器或安装目录改变。
-以下示例仅适用于已收录候选包的索引。本次只发布 Git 候选标签。
+| 任务 | 命令 |
+| --- | --- |
+| 查看并运行内核测试 | `mcpp test --list kernel/` 和 `mcpp test --profile release kernel/` |
+| 运行单个测试 | `mcpp test --profile release kernel/t237_async_dns` |
+| 运行示例 | `mcpp run --release --features kernel,examples example_kernel_import_task_basic` |
+| 构建普通示例、压测、外部服务测试 | `mcpp build --release --features full,examples,benchmarks,integration` |
+| 构建 TCP、UDP 与 Asio 对照 | `mcpp build --profile benchmark --features kernel,benchmarks,asio` |
+| 运行脚本契约测试 | `scripts/common/101_verify_examples_tests_benchmarks_scripts_style.sh` |
+
+`mcpp test` 默认启用 `full` 和测试专用调度钩子，Release 测试保留断言。显式传入 `--features` 时请同时列出 `full,test-scheduler`。依赖外部服务、特定后端或独立模块映射的程序在清单中单列，使用 `mcpp run` 指定对应 feature 和程序名。测试文件名保留编号，按路径子串筛选。详细命令见[构建与测试](docs/build.md)。
+
+### 作为 mcpp 依赖
+
+默认只启用 utils。以下示例使用相邻的 Galay 工作区。
 
 ```toml
 [dependencies]
-"gzj-creator.galay" = "11.0.0-rc.1"
+gzj-creator.galay = { path = "../galay", features = ["http", "ssl"] }
 ```
 
-默认只启用 utils。需要 `import galay.kernel;` 时显式启用 `kernel` feature；
-HTTP、SSL、Redis、数据库、RPC 与 tracing feature 会自动带上它：
+Linux 默认使用 epoll。独立应用选用 io_uring 时，请按[外部工程](docs/build.md#外部工程)配置 liburing 的头文件路径。
 
-```toml
-[dependencies]
-"gzj-creator.galay" = { version = "11.0.0-rc.1", features = ["kernel"] }
-```
-
-配置的索引提供对应版本后，在消费者仓库中执行：
-
-```bash
-mcpp add gzj-creator.galay@11.0.0-rc.1
-mcpp build
-```
-
-首次构建生成锁文件，依赖已安装后可使用 `mcpp build --offline --locked`。
-包位于 `~/.mcpp/registry/data/xpkgs/`，
-所有使用同一 `MCPP_HOME` 的仓库共用它；消费者不声明 `path` 或 Git 依赖。
-清单中的命名空间声明不等于发布；新机器使用 `11.0.0-rc.1` 前，官方或自建索引必须
-提供该版本及可下载的包资源。
-
-mcpp 通过 `--features dpdk` 启用 Linux 网卡收发。只用协议时可分别选择
-`net`、`tcp`、`udp` 或 `arp`。 [mcpp 用法](docs/cpp/modules/dpdk/00-快速开始.md#使用-mcpp)
-
-按需关闭部分构建：
-
-```bash
-cmake -B build \
-  -DGALAY_BUILD_BENCHMARKS=OFF \
-  -DGALAY_BUILD_EXAMPLES=OFF \
-  -DBUILD_TESTING=OFF \
-  -DGALAY_BUILD_POSTGRES=OFF \
-  -DGALAY_BUILD_MONGO=OFF
-```
-
-启用 C++23 Modules（实验性）需要 CMake 3.31+，安装后的模块消费者同样需要
-CMake 3.31+；包含 serde 时使用 Clang 17+ 或 GCC 15+ 与 Ninja：
-
-```bash
-cmake -B build -DGALAY_ENABLE_CPP23_MODULES=ON
-```
+按需选择 `kernel`、`ssl`、`http`、`http2`、`websocket`、`doc`、`rpc`、`rpc-etcd`、`mcp`、`tracing` 和数据库等 feature。独立网络协议可选择 `net`、`tcp`、`udp`、`arp`。`full` 包含这些常用组件，`dpdk` 与 `tracing-spdlog` 需要单独开启。使用索引版本前请确认索引已提供对应源码包。
 
 ## 目录结构
 
@@ -136,17 +96,21 @@ cmake -B build -DGALAY_ENABLE_CPP23_MODULES=ON
 galay/
 ├── src/cpp/galay-*/ # C++ 功能模块源码
 ├── examples/        # 各模块使用示例
-├── test/            # 单元 / 集成测试（GoogleTest + CTest）
+├── test/            # 单元和集成测试
 ├── benchmark/       # 性能基准测试
 ├── thirdparty/      # 随 Galay 分发的第三方源码与许可证
 ├── docs/cpp/modules/# C++ 模块文档
-├── cmake/           # CMake 选项、依赖与包配置
+├── mcpp.toml        # 包、feature 与可执行目标
+├── build.mcpp       # 平台后端与系统依赖探测
+├── mcpp.lock        # 依赖锁文件
 └── scripts/         # 辅助脚本
 ```
 
 ## 文档
 
 [Benchmark 压测报告](docs/benchmark/bench.md) 汇总 epoll、io_uring、Boost.Asio 协程与 DPDK 的对比，包含协议、文件 I/O、调度和数据库测试。每次更新压测数据时同步维护此页。
+
+[2026-12-16 缺陷复核与回归记录](docs/regression-2026-12-16.md) 按审计编号列出修复内容、对应测试和双后端验证范围。
 
 每个模块的完整文档位于 [`docs/cpp/modules/`](docs/cpp/modules/)，覆盖快速开始、架构设计、API 参考、使用指南、示例代码、性能测试、高级主题与常见问题。
 

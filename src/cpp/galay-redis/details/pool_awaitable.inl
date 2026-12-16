@@ -11,7 +11,7 @@
     {
         template <typename PoolT, typename DerivedT>
         BasicPoolAcquireAwaitable<PoolT, DerivedT>::BasicPoolAcquireAwaitable(PoolT& pool) noexcept
-            : m_pool(&pool)
+            : m_pool(pool.m_state)
         {
         }
 
@@ -435,6 +435,12 @@
                     return std::unexpected(connect_result.error());
                 }
 
+                if (m_pool->m_is_shutting_down.load(std::memory_order_acquire)) {
+                    m_pool->destroy_connection_slot_internal(m_connection, false);
+                    m_state = State::Invalid;
+                    return std::unexpected(RedisError(
+                        RedisErrorType::kConnectionClosed, "Connection pool shut down while connecting"));
+                }
                 m_connection->set_healthy(true);
                 m_connection->update_last_used();
                 if (m_pool != nullptr) {
@@ -615,7 +621,7 @@
     } // namespace detail
 
     PoolInitializeAwaitable::PoolInitializeAwaitable(RedisConnectionPool& pool)
-        : BasicPoolInitializeAwaitable(pool.initialize_sync())
+        : BasicPoolInitializeAwaitable(pool.m_state->initialize_sync())
     {
     }
 
@@ -637,7 +643,7 @@
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
     RedissPoolInitializeAwaitable::RedissPoolInitializeAwaitable(RedissConnectionPool& pool)
-        : BasicPoolInitializeAwaitable(pool.initialize_sync())
+        : BasicPoolInitializeAwaitable(pool.m_state->initialize_sync())
     {
     }
 

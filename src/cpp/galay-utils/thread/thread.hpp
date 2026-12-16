@@ -106,7 +106,7 @@ public:
      */
     template<typename F>
     bool execute(F&& f) {
-        return enqueue_task(std::function<void()>(std::forward<F>(f))).has_value();
+        return submit(std::forward<F>(f)).has_value();
     }
 
     /**
@@ -114,7 +114,10 @@ public:
      */
     template<typename F>
     [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) {
-        return enqueue_task(std::function<void()>(std::forward<F>(f)));
+        if constexpr (std::is_same_v<std::remove_cvref_t<F>, std::function<void()>>) {
+            if (!f) return enqueue_task({});
+        }
+        return enqueue_task(std::move_only_function<void()>(std::forward<F>(f)));
     }
 
     size_t thread_count() const noexcept { return m_workers.size(); }
@@ -174,6 +177,7 @@ public:
         QueueItem discarded;
         while (m_tasks.try_dequeue(discarded)) {
             if (!discarded.is_stop) {
+                discarded.fn = nullptr;
                 m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
                 finish_queued_task();
             }
@@ -220,11 +224,11 @@ private:
     }
 
     struct QueueItem {
-        std::function<void()> fn;
+        std::move_only_function<void()> fn;
         bool is_stop = false;
     };
 
-    std::expected<void, ThreadPoolError> enqueue_task(std::function<void()> task) {
+    std::expected<void, ThreadPoolError> enqueue_task(std::move_only_function<void()> task) {
         if (!begin_submit()) {
             return std::unexpected(ThreadPoolError::kStopped);
         }
@@ -286,6 +290,7 @@ private:
 
             if (item.fn) {
                 item.fn();
+                item.fn = nullptr;
             }
             finish_active_task();
         }
@@ -317,17 +322,10 @@ public:
      */
     template<typename F>
     std::expected<void, ThreadPoolError> add_task(ThreadPool& pool, F&& f) {
-        auto state = m_state;
-        state->count.fetch_add(1, std::memory_order_acq_rel);
-        auto submitted = pool.submit([state, func = std::forward<F>(f)]() mutable {
+        // 队列条目可能被拒绝或在 stop_now 时丢弃。让唯一的闭包负责归还计数。
+        return pool.submit([done = Completion(m_state), func = std::forward<F>(f)]() mutable {
             func();
-            state->finish_one();
         });
-        if (!submitted) {
-            state->finish_one();
-            return submitted;
-        }
-        return {};
     }
 
     /**
@@ -410,6 +408,17 @@ private:
             // and is releasing its corresponding permit; consume it so 0 stale permits remain.
             sem.acquire();
         }
+    };
+
+    struct Completion {
+        explicit Completion(std::shared_ptr<State> owner) : state(std::move(owner)) {
+            state->count.fetch_add(1, std::memory_order_acq_rel);
+        }
+        Completion(Completion&&) noexcept = default;
+        ~Completion() {
+            if (state) state->finish_one();
+        }
+        std::shared_ptr<State> state;
     };
 
     std::shared_ptr<State> m_state;

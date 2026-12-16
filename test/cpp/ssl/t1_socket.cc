@@ -115,26 +115,26 @@ TEST(SslContext_LoadPrivateKeyNotFound) {
 
 TEST(SslContext_LoadCertificateSuccess) {
     SslContext ctx(SslMethod::TLS_Server);
-    auto result = ctx.load_certificate("certs/server.crt");
+    auto result = ctx.load_certificate("test/cpp/ssl/certs/server.crt");
     EXPECT_TRUE(result.has_value());
 }
 
 TEST(SslContext_LoadPrivateKeySuccess) {
     SslContext ctx(SslMethod::TLS_Server);
-    ctx.load_certificate("certs/server.crt");  // 先加载证书
-    auto result = ctx.load_private_key("certs/server.key");
+    ctx.load_certificate("test/cpp/ssl/certs/server.crt");  // 先加载证书
+    auto result = ctx.load_private_key("test/cpp/ssl/certs/server.key");
     EXPECT_TRUE(result.has_value());
 }
 
 TEST(SslContext_LoadCertificateChain) {
     SslContext ctx(SslMethod::TLS_Server);
-    auto result = ctx.load_certificate_chain("certs/server.crt");
+    auto result = ctx.load_certificate_chain("test/cpp/ssl/certs/server.crt");
     EXPECT_TRUE(result.has_value());
 }
 
 TEST(SslContext_LoadCACertificate) {
     SslContext ctx(SslMethod::TLS_Client);
-    auto result = ctx.load_ca_certificate("certs/ca.crt");
+    auto result = ctx.load_ca_certificate("test/cpp/ssl/certs/ca.crt");
     EXPECT_TRUE(result.has_value());
 }
 

@@ -429,7 +429,7 @@ def add_directory_coverage(conn: sqlite3.Connection) -> int:
 
     code-review-graph is used here as a repository risk gate rather than a line
     coverage tool. C++ targets under these directories are already discovered by
-    CMake/CTest or benchmark/example target registration, but the extractor can
+    mcpp or benchmark/example target registration, but the extractor can
     miss many helpers, constructors, inline methods, and class nodes. Add
     explicit coverage edges so the risk gate reflects that these files are part
     of the verified project surface.

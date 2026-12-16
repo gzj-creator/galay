@@ -104,13 +104,13 @@ Task<void> run_benchmark(IOScheduler** schedulers,
     }
 
     for (size_t i = 0; i < kSeedConnections; ++i) {
-        auto conn = pool.create_connection_slot();
+        auto conn = pool.m_state->create_connection_slot();
         if (!conn) {
             result_promise->set_value(std::unexpected("failed to create seeded pool connection"));
             co_return;
         }
         conn->set_healthy(true);
-        const bool returned = pool.return_to_available(conn);
+        const bool returned = pool.m_state->return_to_available(conn);
         if (!returned) {
             result_promise->set_value(std::unexpected("failed to seed pool idle queue"));
             co_return;

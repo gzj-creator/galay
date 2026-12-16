@@ -1,6 +1,6 @@
 # galay C++ API 参考
 
-13 个 C++ 模块的公开类型、方法签名与最小示例。每个模块开头列出 CMake target、include 前缀、命名空间。签名摘自头文件；深入用法见 `docs/cpp/modules/<name>/` 与 `examples/cpp/<name>/`。
+13 个 C++ 模块的公开类型、方法签名与最小示例。每个模块开头列出 mcpp feature、include 前缀、命名空间。签名摘自头文件；深入用法见 `docs/cpp/modules/<name>/` 与 `examples/cpp/<name>/`。
 
 > 通用规则：IO 操作返回 awaitable，`co_await` 得 `std::expected<...>`；`if (!r)` 判失败，`r.error().message()` 取原因。客户端形态 `Builder().scheduler(sched).build()` → `connect` → `<op>` → `close`。
 
@@ -10,7 +10,7 @@
 
 ### galay-kernel
 - **用途**: C++23 协程运行时内核——多调度器 Runtime、`Task<T>` 协程、异步 TCP/UDP/文件 IO、通道与同步原语、定时器。
-- **CMake link**: `galay::kernel`（异步 socket 类型在 `galay::async` 命名空间，同库提供，无独立 target）
+- **mcpp feature** `kernel`，异步 socket 位于 `galay::async`
 - **头文件前缀**: `<galay/cpp/galay-kernel/...>`（如 `core/runtime.h`、`core/task.h`、`async/async_tcp.h`）
 - **命名空间**: `galay::kernel`（Runtime/Task/调度器/Host/通道/mutex/sleep），`galay::async`（AsyncTcpSocket/AsyncUdpSocket/AsyncFile）
 - **核心类型与接口**:
@@ -58,7 +58,7 @@ Task<void> echo_server() {
 
 ### galay-utils
 - **用途**: 通用工具集——字符串/时间/随机、系统接口、LRU 缓存、字节与环形缓冲、并发工具、编码（Base64/Huffman）、密码学工具（SHA1/SHA256/MD5/HMAC/PBKDF2）、算法（一致性哈希/MurmurHash3/布隆过滤器/Trie/MVCC/负载选择）、限流/熔断、配置解析。
-- **CMake link**: `galay::utils`
+- **mcpp feature** 默认启用
 - **头文件前缀**: `<galay/cpp/galay-utils/...>`；一站式总头 `<galay/cpp/galay-utils/galay_utils.hpp>`
 - **命名空间**: `galay::utils`
 - **核心类型与接口**:
@@ -90,7 +90,7 @@ auto b64 = Base64Util::base64_encode("data");
 
 ### galay-ssl
 - **用途**: 基于 OpenSSL Memory-BIO 的异步 SSL/TLS——协程友好的 `SslSocket` 与共享 `SslContext`，复用 galay-kernel 的 IO 调度器。
-- **CMake link**: `galay::ssl`（依赖 `galay::kernel` + `galay::utils`）
+- **mcpp feature** `ssl`
 - **头文件前缀**: `<galay/cpp/galay-ssl/...>`（`async/ssl_socket.h`、`ssl/ssl_context.h`）
 - **命名空间**: `galay::ssl`（内部 `using namespace galay::kernel`，复用 `Host`/`IPType`/`IOError`/`Task`）
 - **核心类型与接口**:
@@ -125,7 +125,7 @@ Task<void> handle_client(SslContext* ctx, GHandle h) {
 
 ### galay-http
 - **用途**: 基于 C++23 协程的 HTTP/1.1 服务端与客户端，支持路由模式、自定义连接处理器与 HTTPS/TLS。
-- **CMake link**: `galay::http`
+- **mcpp feature** `http`
 - **头文件前缀**: `<galay/cpp/galay-http/...>`（`server/http_server.h`、`server/http_router.h`、`builder/http_builder.h`、`client/http_client.h`、`protoc/http_request.h`）
 - **命名空间**: `galay::http`（协程/Runtime 类型来自 `galay::kernel`）
 - **核心类型与接口**:
@@ -173,7 +173,7 @@ int main() {
 
 ### galay-http2
 - **用途**: 基于 C++23 协程的 HTTP/2 服务端与客户端，支持 h2c（明文，Upgrade / prior-knowledge）与 h2（TLS + ALPN），帧级流处理、流控、HPACK。
-- **CMake link**: `galay::http2`
+- **mcpp feature** `http2`
 - **头文件前缀**: `<galay/cpp/galay-http2/...>`（`server/http2_server.h`、`client/h2c_client.h`、`client/h2_client.h`、`protoc/http2_hpack.h`）
 - **命名空间**: `galay::http2`
 - **核心类型与接口**:
@@ -222,7 +222,7 @@ int main() {
 
 ### galay-ws (websocket)
 - **用途**: 基于 C++23 协程的 WebSocket（RFC 6455）服务端升级与客户端，支持 Text/Binary/Ping/Pong/Close 帧、消息级读写与 WSS（TLS）。
-- **CMake link**: `galay::ws`（CMake target 是 `galay::ws`；C++ 命名空间是 `galay::websocket`）
+- **mcpp feature** `websocket`，命名空间为 `galay::websocket`
 - **头文件前缀**: `<galay/cpp/galay-ws/...>`（`server/ws_upgrade.h`、`kernel/ws_conn.h`、`kernel/writer_cfg.h`、`client/ws_client.h`、`client/ws_session.h`）；服务端升级常配合 `<galay/cpp/galay-http/...>`
 - **命名空间**: `galay::websocket`（HTTP 类型来自 `galay::http`）
 - **核心类型与接口**:
@@ -274,7 +274,7 @@ Task<bool> run_ws_client(const std::string& url) {
 
 ### galay-redis
 - **用途**: 高性能异步 Redis/Rediss(TLS) 客户端，支持单命令、Pipeline、Pub/Sub 与连接池。
-- **CMake link**: `galay::redis`；**头文件前缀** `<galay/cpp/galay-redis/...>`（`async/client.h`、`async/conn_pool.h`）；**命名空间** `galay::redis`
+- **mcpp feature** `redis`。**头文件前缀** `<galay/cpp/galay-redis/...>`（`async/client.h`、`async/conn_pool.h`）；**命名空间** `galay::redis`
 - **核心类型与接口**:
   - 结果别名: `RedisResult = std::expected<std::vector<RedisValue>, RedisError>`；`RedisVoidResult = std::expected<void, RedisError>`
   - `RedisClientBuilder` / `RedissClientBuilder`（TLS）：`.scheduler(IOScheduler*)`、`.config(AsyncRedisConfig)`、`.send_timeout(ms)`、`.recv_timeout(ms)`、`.buffer_size(size_t)`；Rediss 额外 `.tls_config(...)`、`.ca_path()`、`.verify_peer(bool)`、`.server_name()`；`RedisClient build() const`
@@ -307,7 +307,7 @@ Task<void> demo(IOScheduler* scheduler, std::string host, int port) {
 
 ### galay-mysql
 - **用途**: 异步 MySQL 客户端，原生协议实现，支持普通查询、预处理语句、Pipeline、事务与连接池。
-- **CMake link**: `galay::mysql`；**头文件前缀** `<galay/cpp/galay-mysql/...>`（`async/client.h`、`async/conn_pool.h`）；**命名空间** `galay::mysql`
+- **mcpp feature** `mysql`。**头文件前缀** `<galay/cpp/galay-mysql/...>`（`async/client.h`、`async/conn_pool.h`）；**命名空间** `galay::mysql`
 - **核心类型与接口**:
   - 结果别名: `MysqlResult = std::expected<MysqlResultSet, MysqlError>`；Awaitable `await_resume` → `std::expected<std::optional<...>, MysqlError>`
   - `AsyncMysqlClientBuilder`：`.scheduler(IOScheduler*)`、`.config(AsyncMysqlConfig)`、`.send_timeout(ms)`、`.recv_timeout(ms)`、`.buffer_size(size_t)`、`.result_row_reserve_hint(size_t)`；`build()`
@@ -338,7 +338,7 @@ Task<void> run(IOScheduler* scheduler, const DbCfg& cfg) {
 
 ### galay-mongo
 - **用途**: 异步 MongoDB 客户端，原生 OP_MSG/BSON，通过命令文档执行任意命令、ping 与 Pipeline；CRUD 便捷方法在同步客户端上提供。
-- **CMake link**: `galay::mongo`；**头文件前缀** `<galay/cpp/galay-mongo/...>`（`async/client.h`、`base/mongo_value.h`、`protoc/bson.h`）；**命名空间** `galay::mongo`
+- **mcpp feature** `mongo`。**头文件前缀** `<galay/cpp/galay-mongo/...>`（`async/client.h`、`base/mongo_value.h`、`protoc/bson.h`）；**命名空间** `galay::mongo`
 - **核心类型与接口**:
   - 协程别名（`co_await` 后即得 `std::expected`）：`MongoConnectAwaitable = Task<std::expected<bool, MongoError>>`、`MongoCommandAwaitable = Task<std::expected<MongoReply, MongoError>>`、`MongoPipelineAwaitable = Task<std::expected<std::vector<MongoPipelineResponse>, MongoError>>`
   - `AsyncMongoClientBuilder`：`.scheduler(IOScheduler*)`、`.config(AsyncMongoConfig)`、`.send_timeout(ms)`、`.recv_timeout(ms)`、`.buffer_size(size_t)`；`build()`
@@ -369,7 +369,7 @@ Task<void> run(IOScheduler* scheduler, const MongoConfig& mcfg) {
 
 ### galay-etcd
 - **用途**: 异步 etcd v3 客户端（HTTP/JSON gateway），支持 KV put/get/del、租约与续期、Pipeline 事务及 key watch。
-- **CMake link**: `galay::etcd`；**头文件前缀** `<galay/cpp/galay-etcd/...>`（`async/client.h`、`base/etcd_types.h`、`cluster/etcd_cluster_client.h`）；**命名空间** `galay::etcd`
+- **mcpp feature** `etcd`。**头文件前缀** `<galay/cpp/galay-etcd/...>`（`async/client.h`、`base/etcd_types.h`、`cluster/etcd_cluster_client.h`）；**命名空间** `galay::etcd`
 - **核心类型与接口**:
   - 结果别名: `EtcdBoolResult`、`EtcdGetResult = std::expected<std::vector<EtcdKeyValue>, EtcdError>`、`EtcdDeleteResult = std::expected<int64_t, EtcdError>`、`EtcdLeaseGrantResult = std::expected<int64_t, EtcdError>`、`EtcdPipelineResult`
   - `AsyncEtcdClientBuilder`：`.scheduler(IOScheduler*)`、`.endpoint(std::string)`、`.api_prefix(std::string)`、`.request_timeout(ms)`、`.config(EtcdConfig)`、`.production_config(EtcdProductionConfig)`；`build()`
@@ -402,7 +402,7 @@ Task<void> run(IOScheduler* scheduler, std::string endpoint, std::string key, st
 
 ### galay-rpc
 - **用途**: C++23 协程 RPC 框架，提供 unary + 四种流式调用、内置 Runtime 服务端、异步客户端、真实流协议与服务发现/负载均衡。
-- **CMake link**: `galay::rpc`（`GALAY_RPC_ENABLE_ETCD=ON` 时含 etcd 服务发现）；**头文件前缀** `<galay/cpp/galay-rpc/...>`（`kernel/rpc_server.h`、`kernel/rpc_service.h`、`kernel/rpc_client.h`、`kernel/rpc_managed_client.h`、`discovery/rpc_discovery.h`）；**命名空间** `galay::rpc`
+- **mcpp feature** `rpc`，启用 `rpc-etcd` 增加 etcd 服务发现。**头文件前缀** `<galay/cpp/galay-rpc/...>`（`kernel/rpc_server.h`、`kernel/rpc_service.h`、`kernel/rpc_client.h`、`kernel/rpc_managed_client.h`、`discovery/rpc_discovery.h`）；**命名空间** `galay::rpc`
 - **核心类型与接口**:
   - `RpcService`（`kernel/rpc_service.h`）：`explicit RpcService(std::string_view name)`；受保护注册 `register_method(name, handler)`（unary 别名）、`register_unary_method / register_client_streaming_method / register_server_streaming_method / register_bidi_streaming_method(name, handler)`、`register_stream_method(name, RpcStreamHandler)`，均有成员函数指针模板重载。`RpcMethodHandler = std::function<Task<void>(RpcContext&)>`、`RpcStreamHandler = std::function<Task<void>(RpcStream&)>`
   - `RpcContext`：`RpcRequest& request()`、`RpcResponse& response()`、`void set_error(RpcErrorCode)`、`set_payload(const char*, size_t)` / `(const std::string&)` / `(std::vector<char>&&)` / `(const RpcPayloadView&)`
@@ -436,7 +436,7 @@ int main() {
 
 ### galay-mcp
 - **用途**: C++23 Model Context Protocol 实现，stdio 与 HTTP 两种传输的服务端/客户端，支持 tool/resource/prompt 注册与调用。
-- **CMake link**: `galay::mcp`；**头文件前缀** `<galay/cpp/galay-mcp/...>`（`v1/server/stdio_server.h`、`v1/server/http_server.h`、`v1/client/client.h`、`common/schema_builder.h`、`common/request_codec.h`、`common/mcp_error.h`）；**命名空间** `galay::mcp`
+- **mcpp feature** `mcp`。**头文件前缀** `<galay/cpp/galay-mcp/...>`（`v1/server/stdio_server.h`、`v1/server/http_server.h`、`v1/client/client.h`、`common/schema_builder.h`、`common/request_codec.h`、`common/mcp_error.h`）；**命名空间** `galay::mcp`
 - **核心类型与接口**:
   - `McpStdioServer`：`set_server_info(name, version)`；`add_tool(name, description, inputSchema, ToolHandler)`、`add_resource(uri, name, description, mimeType, ResourceReader)`、`add_prompt(name, description, std::vector<PromptArgument>, PromptGetter)`；`void run()`（阻塞 stdin/stdout）、`stop()`、`is_running()`。回调**同步**：`ToolHandler = std::function<std::expected<std::string, McpError>(const json::Json&)>`
   - `McpHttpServer`：`McpHttpServer(host="0.0.0.0", port=8080, ioSchedulers=8, parallelSchedulers=0)`；同名 `set_server_info/add_tool/add_resource/add_prompt`（须在 `start()` 前注册）；`void start()`（阻塞，监听 `POST /mcp`）。回调**协程**：`ToolHandler = std::function<kernel::Task<void>(const json::Json&, std::expected<std::string, McpError>&)>`（结果写回引用）
@@ -475,7 +475,7 @@ int main() {
 
 ### galay-tracing
 - **用途**: 轻量分布式追踪库：Span 数据模型、RAII span 作用域、采样器、W3C Trace Context 传播、OTLP/HTTP 导出与日志-链路关联。
-- **CMake link**: `galay::tracing`（另有 header-only `galay::tracing-kernel`；spdlog sink 适配 `galay::tracing-spdlog`）；**头文件前缀** `<galay/cpp/galay-tracing/...>`（`kernel/span.h`、`kernel/span_guard.h`、`kernel/sampler.h`、`kernel/otlp_http_exporter.h`、`context/traceparent.h`、`context/context_storage.h`、`log/logger.h`）；**命名空间** `galay::tracing`
+- **mcpp feature** `tracing`，可选 `tracing-http` 和 `tracing-spdlog`。**头文件前缀** `<galay/cpp/galay-tracing/...>`（`kernel/span.h`、`kernel/span_guard.h`、`kernel/sampler.h`、`kernel/otlp_http_exporter.h`、`context/traceparent.h`、`context/context_storage.h`、`log/logger.h`）；**命名空间** `galay::tracing`
 - **核心类型与接口**:
   - `Span`：`Span(std::string name, TraceContext context [, SpanTimingPolicy])`；`name()`、`context()`、`kind()/set_kind(SpanKind)`、`status()/set_status(SpanStatusCode, message={})`、`[[nodiscard]] bool set_attribute(name, value)`（多类型重载）、`add_event(name, attrs={})`、`add_link(...)`、`void end()`。枚举 `SpanKind{kInternal,kServer,kClient,kProducer,kConsumer}`、`SpanStatusCode{kUnset,kOk,kError}`、`SpanTimingPolicy{kDisabled,kEnabled}`
   - Scope/Context：`[[nodiscard]] SpanGuard start_span(std::string_view name)`（内部 span，自动采样 + 设当前 context，析构恢复）、`start_server_span(std::string_view name, const TraceContext& parent)`；`std::optional<TraceContext> current_context()`、`set_current_context(...)`、`clear_current_context()`。`TraceContext(TraceId, SpanId, uint8_t trace_flags=0, std::string tracestate={})`；`TraceId::from_hex(...)` / `SpanId::from_hex(...)`
