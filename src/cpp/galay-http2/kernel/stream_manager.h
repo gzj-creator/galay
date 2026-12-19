@@ -850,7 +850,8 @@ private:
             }
 
             // 服务端等待活跃流处理完成，避免直接断开造成业务中断。
-            auto deadline = std::chrono::steady_clock::now() + conn().runtime_config().graceful_shutdown_timeout;
+            auto deadline = std::chrono::steady_clock::now();
+            deadline += conn().runtime_config().graceful_shutdown_timeout;
             while (m_active_handlers.load(std::memory_order_acquire) > 0 &&
                    std::chrono::steady_clock::now() < deadline) {
                 co_await galay::kernel::sleep(std::chrono::milliseconds(5));

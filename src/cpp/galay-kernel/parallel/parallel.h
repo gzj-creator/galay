@@ -306,7 +306,7 @@ public:
             };
             return result;
         } else {
-            auto* model = new (std::nothrow) Model(Fn(std::forward<F>(function)));
+            auto* model = ::galay::utils::make_raw_nothrow<Model>(Fn(std::forward<F>(function)));
             if (model == nullptr) {
                 return {};
             }

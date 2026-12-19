@@ -5,10 +5,12 @@
 #include <galay/thirdparty/concurrentqueue/moodycamel/blockingconcurrentqueue.h>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
 #include <expected>
 #include <functional>
 #include <future>
 #include <memory>
+#include <new>
 #include <semaphore>
 #include <thread>
 #include <type_traits>
@@ -92,7 +94,7 @@ public:
 
         std::future<ReturnType> result = task->get_future();
 
-        auto enqueued = enqueue_task([task]() { (*task)(); });
+        auto enqueued = enqueue_task(TaskFn([task]() { (*task)(); }));
         if (!enqueued) {
             return std::unexpected(enqueued.error());
         }
@@ -114,10 +116,7 @@ public:
      */
     template<typename F>
     [[nodiscard]] std::expected<void, ThreadPoolError> submit(F&& f) {
-        if constexpr (std::is_same_v<std::remove_cvref_t<F>, std::function<void()>>) {
-            if (!f) return enqueue_task({});
-        }
-        return enqueue_task(std::move_only_function<void()>(std::forward<F>(f)));
+        return enqueue_task(TaskFn(std::forward<F>(f)));
     }
 
     size_t thread_count() const noexcept { return m_workers.size(); }
@@ -177,7 +176,7 @@ public:
         QueueItem discarded;
         while (m_tasks.try_dequeue(discarded)) {
             if (!discarded.is_stop) {
-                discarded.fn = nullptr;
+                discarded.fn.reset();
                 m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
                 finish_queued_task();
             }
@@ -223,12 +222,164 @@ private:
         }
     }
 
+    template<typename>
+    struct IsStdFunction : std::false_type {};
+
+    template<typename Sig>
+    struct IsStdFunction<std::function<Sig>> : std::true_type {};
+
+    template<typename>
+    struct IsPackagedTask : std::false_type {};
+
+    template<typename Sig>
+    struct IsPackagedTask<std::packaged_task<Sig>> : std::true_type {};
+
+#if defined(__cpp_lib_move_only_function) && (__cpp_lib_move_only_function >= 202110L)
+    template<typename...>
+    struct IsMoveOnlyFunction : std::false_type {};
+
+    template<typename... Sig>
+    struct IsMoveOnlyFunction<std::move_only_function<Sig...>> : std::true_type {};
+#endif
+
+    class TaskFn {
+    public:
+        TaskFn() noexcept = default;
+        TaskFn(std::nullptr_t) noexcept {}
+
+        template<typename F>
+        requires (!std::is_same_v<std::remove_cvref_t<F>, TaskFn> &&
+                  std::is_invocable_r_v<void, std::decay_t<F>&>)
+        explicit TaskFn(F&& f) {
+            using Decayed = std::decay_t<F>;
+            if (is_empty_callable(f)) {
+                return;
+            }
+            if constexpr (kStoreInline<Decayed>) {
+                std::construct_at(reinterpret_cast<Decayed*>(m_storage), std::forward<F>(f));
+                m_ops = &kInlineOps<Decayed>;
+            } else {
+                auto* heap_fn = new Decayed(std::forward<F>(f));
+                *reinterpret_cast<Decayed**>(m_storage) = heap_fn;
+                m_ops = &kHeapOps<Decayed>;
+            }
+        }
+
+        TaskFn(const TaskFn&) = delete;
+        TaskFn& operator=(const TaskFn&) = delete;
+
+        TaskFn(TaskFn&& other) noexcept {
+            if (other.m_ops != nullptr) {
+                other.m_ops->move_to(other.m_storage, m_storage);
+                m_ops = std::exchange(other.m_ops, nullptr);
+            }
+        }
+
+        TaskFn& operator=(TaskFn&& other) noexcept {
+            if (this != &other) {
+                reset();
+                if (other.m_ops != nullptr) {
+                    other.m_ops->move_to(other.m_storage, m_storage);
+                    m_ops = std::exchange(other.m_ops, nullptr);
+                }
+            }
+            return *this;
+        }
+
+        ~TaskFn() {
+            reset();
+        }
+
+        void reset() noexcept {
+            if (const auto* ops = std::exchange(m_ops, nullptr)) {
+                ops->destroy(m_storage);
+            }
+        }
+
+        [[nodiscard]] explicit operator bool() const noexcept {
+            return m_ops != nullptr;
+        }
+
+        void operator()() {
+            m_ops->call(m_storage);
+        }
+
+    private:
+        static constexpr size_t kInlineSize = 4 * sizeof(void*);
+        using Storage = std::byte[kInlineSize];
+
+        template<typename T>
+        static constexpr bool kStoreInline =
+            sizeof(T) <= kInlineSize &&
+            alignof(T) <= alignof(std::max_align_t) &&
+            std::is_nothrow_move_constructible_v<T>;
+
+        struct Ops {
+            void (*call)(Storage&);
+            void (*move_to)(Storage& src, Storage& dst) noexcept;
+            void (*destroy)(Storage&) noexcept;
+        };
+
+        template<typename T>
+        static constexpr Ops kInlineOps = {
+            [](Storage& storage) {
+                (void)std::invoke(*std::launder(reinterpret_cast<T*>(storage)));
+            },
+            [](Storage& src, Storage& dst) noexcept {
+                T* src_ptr = std::launder(reinterpret_cast<T*>(src));
+                std::construct_at(reinterpret_cast<T*>(dst), std::move(*src_ptr));
+                std::destroy_at(src_ptr);
+            },
+            [](Storage& storage) noexcept {
+                std::destroy_at(std::launder(reinterpret_cast<T*>(storage)));
+            },
+        };
+
+        template<typename T>
+        static constexpr Ops kHeapOps = {
+            [](Storage& storage) {
+                (void)std::invoke(**reinterpret_cast<T**>(storage));
+            },
+            [](Storage& src, Storage& dst) noexcept {
+                *reinterpret_cast<T**>(dst) = *reinterpret_cast<T**>(src);
+                *reinterpret_cast<T**>(src) = nullptr;
+            },
+            [](Storage& storage) noexcept {
+                delete *reinterpret_cast<T**>(storage);
+                *reinterpret_cast<T**>(storage) = nullptr;
+            },
+        };
+
+        template<typename F>
+        static bool is_empty_callable(const F& f) noexcept {
+            using Decayed = std::decay_t<F>;
+            if constexpr (std::is_pointer_v<Decayed> || std::is_member_pointer_v<Decayed>) {
+                return f == nullptr;
+            } else if constexpr (IsPackagedTask<Decayed>::value) {
+                return !f.valid();
+            } else if constexpr (IsStdFunction<Decayed>::value) {
+                return !static_cast<bool>(f);
+            }
+#if defined(__cpp_lib_move_only_function) && (__cpp_lib_move_only_function >= 202110L)
+            else if constexpr (IsMoveOnlyFunction<Decayed>::value) {
+                return !static_cast<bool>(f);
+            }
+#endif
+            else {
+                return false;
+            }
+        }
+
+        alignas(std::max_align_t) Storage m_storage{};
+        const Ops* m_ops = nullptr;
+    };
+
     struct QueueItem {
-        std::move_only_function<void()> fn;
+        TaskFn fn;
         bool is_stop = false;
     };
 
-    std::expected<void, ThreadPoolError> enqueue_task(std::move_only_function<void()> task) {
+    std::expected<void, ThreadPoolError> enqueue_task(TaskFn task) {
         if (!begin_submit()) {
             return std::unexpected(ThreadPoolError::kStopped);
         }
@@ -290,7 +441,7 @@ private:
 
             if (item.fn) {
                 item.fn();
-                item.fn = nullptr;
+                item.fn.reset();
             }
             finish_active_task();
         }

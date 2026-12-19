@@ -472,7 +472,7 @@ public:
             return false;
         }
         auto channel = load_channel();
-        return channel != nullptr && channel->ready() && !channel->is_closed();
+        return channel && channel->ready() && !channel->is_closed();
     }
 
 private:
@@ -618,7 +618,7 @@ private:
         const size_t attempts = m_reconnect_policy.max_attempts == 0 ? 1 : m_reconnect_policy.max_attempts;
         for (size_t attempt = 0; attempt < attempts; ++attempt) {
             m_connected.store(false, std::memory_order_release);
-            if (auto old_channel = exchange_channel(nullptr); old_channel != nullptr) {
+            if (auto old_channel = exchange_channel(nullptr)) {
                 auto close_result = co_await old_channel->close();
                 // kClosed 表示旧通道已被之前的 close() 释放，重连可直接继续
                 if (!close_result.has_value() ||
@@ -690,7 +690,7 @@ private:
         const auto code = result.error().code();
         if (code == RpcErrorCode::kConnectionClosed || code == RpcErrorCode::kUnavailable) {
             ChannelSpinGuard lock(m_channel_lock);
-            if (m_channel == used_channel) {
+            if (m_channel.get() == used_channel.get()) {
                 m_connected.store(false, std::memory_order_release);
             }
         }

@@ -12,6 +12,7 @@
 #define GALAY_RPC_STREAMSVC_H
 
 #include "../common/rpc_log.h"
+#include "../details/kqueue_listener.h"
 #include "rpc_service.h"
 #include "rpc_stream.h"
 #include "../utils/runtime_compat.h"
@@ -287,14 +288,26 @@ public:
             m_runtime.stop();
             return std::unexpected(RpcError::from(address.error()));
         }
+#ifdef USE_KQUEUE
+        auto prepared = m_listener_stop.prepare_accept(m_runtime, listener, m_active_tasks);
+        if (!prepared) {
+            m_runtime.stop();
+            return std::unexpected(std::move(prepared.error()));
+        }
+        auto* scheduler = *prepared;
+#endif
         {
             FdSpinGuard lock(m_fd_lock);
+#ifndef USE_KQUEUE
             m_listener_fd = listener.handle().fd;
+#endif
             m_client_fds.clear();
             m_bound_port.store(address->port(), std::memory_order_release);
         }
+#ifndef USE_KQUEUE
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
+#endif
         if (scheduler == nullptr || !schedule_task(scheduler, accept_loop(std::move(listener), true))) {
             release_active_task();
             RpcError error(RpcErrorCode::kInternalError,
@@ -569,7 +582,14 @@ private:
             }
         }
 
+#ifdef USE_KQUEUE
+        if (listener.handle() == GHandle::invalid()) {
+            co_return;
+        }
+        auto close_result = co_await CloseAwaitable(listener.controller());
+#else
         auto close_result = co_await listener.close();
+#endif
         if (!close_result) {
             const RpcError close_err = RpcError::from(close_result.error());
             record_last_error(close_err);
@@ -759,7 +779,11 @@ private:
     }
 
     void shutdown_tracked_fds_locked() noexcept {
+#ifdef USE_KQUEUE
+        m_listener_stop.request_close();
+#else
         shutdown_raw_fd(std::exchange(m_listener_fd, -1));
+#endif
         for (int& fd : m_client_fds) {
             shutdown_raw_fd(std::exchange(fd, -1));
         }
@@ -768,7 +792,11 @@ private:
     RpcStreamServerConfig m_config;         ///< 服务器配置
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
     std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;  ///< 活跃套接字fd表无锁自旋保护
+#ifdef USE_KQUEUE
+    detail::KqueueListenerStop m_listener_stop;
+#else
     int m_listener_fd = -1;                 ///< 监听套接字fd，用于stop()主动唤醒accept
+#endif
     std::vector<int> m_client_fds;          ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最近一次错误码（原子无锁）
     std::atomic<uint16_t> m_bound_port{0};

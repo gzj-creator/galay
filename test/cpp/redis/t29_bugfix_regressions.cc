@@ -949,14 +949,14 @@ namespace
             std::atomic<int> conc_done{0};
             std::atomic<int> conc_ok{0};
             for (int i = 0; i < 8; ++i) {
-                auto writer = [&, i]() -> galay::kernel::Task<void> {
-                    auto w = co_await cluster.execute("SET", {"k" + std::to_string(i), "v"}, "k0", true);
+                auto writer = [](auto* client, int index, auto* ok, auto* done) -> galay::kernel::Task<void> {
+                    auto w = co_await client->execute("SET", {"k" + std::to_string(index), "v"}, "k0", true);
                     if (w && w->has_value() && w->value()[0].to_status() == "OK") {
-                        conc_ok.fetch_add(1, std::memory_order_relaxed);
+                        ok->fetch_add(1, std::memory_order_relaxed);
                     }
-                    conc_done.fetch_add(1, std::memory_order_release);
+                    done->fetch_add(1, std::memory_order_release);
                 };
-                galay::kernel::schedule_task(scheduler, writer());
+                galay::kernel::schedule_task(scheduler, writer(&cluster, i, &conc_ok, &conc_done));
             }
             while (conc_done.load(std::memory_order_acquire) < 8) {
                 co_await galay::kernel::sleep(5ms);

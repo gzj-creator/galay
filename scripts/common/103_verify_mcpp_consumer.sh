@@ -65,6 +65,7 @@ standard = "c++23"
 
 [toolchain]
 default = "gcc@16.2.0"
+macos = "llvm@23.1.3"
 
 [dependencies]
 gzj-creator.galay = { path = "galay", features = ["http", "ssl"$extra] }

@@ -79,6 +79,10 @@ struct SchedulerTestAccess {
 #endif
 
 #ifdef USE_KQUEUE
+    static bool timers_empty(KqueueScheduler& scheduler) {
+        return io_base(scheduler).m_timer_manager.empty();
+    }
+
     static std::expected<void, IOError> start_reactor(KqueueScheduler& scheduler) {
         return io_base(scheduler).m_reactor.start();
     }

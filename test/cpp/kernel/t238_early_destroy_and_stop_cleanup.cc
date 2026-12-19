@@ -1,3 +1,4 @@
+#include "../common/test_socket.h"
 /**
  * @file t238_early_destroy_and_stop_cleanup.cc
  * @brief 验证协程帧提前销毁（AsyncMutex / AsyncWaiter / 6 类通道零丢消息）与 Runtime::stop() 挂起非 accept 协程清理。
@@ -253,7 +254,7 @@ bool verify_runtime_stop_wakes_parked_non_accept_io()
     }
 
     int fds[2]{-1, -1};
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+    if (test_socket_pair(fds) != 0) {
         std::cerr << "[T238] socketpair failed\n";
         return false;
     }
@@ -312,7 +313,7 @@ bool verify_runtime_stop_wakes_parked_non_accept_io()
 bool verify_optimistic_state_machine_await_ready()
 {
     int fds[2]{-1, -1};
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+    if (test_socket_pair(fds) != 0) {
         return false;
     }
     const char payload[] = "GALAY_SM_FAST";
@@ -403,7 +404,7 @@ bool verify_p0_iouring_cancel_dma_deferred_waker_parallel_and_udp_batch()
         // P0-01/P0-06: Submit recv on stack buffer, time out while SQE is already in kernel,
         // then immediately send bytes from peer; stack sentinel after recv frame exits must remain intact!
         int sv[2]{-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) {
+        if (test_socket_pair(sv) != 0) {
             co_return false;
         }
         galay::async::AsyncTcpSocket reader(GHandle{sv[0]});
@@ -664,7 +665,7 @@ bool verify_p1_kernel_regressions()
     auto io_ok = rt.block_on_io([](Runtime* runtime) -> Task<bool> {
         // P1-01: Coroutine A parks on sock.recv(); Coroutine B calls co_await sock.close() on same scheduler
         int sv[2]{-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) {
+        if (test_socket_pair(sv) != 0) {
             co_return false;
         }
         galay::async::AsyncTcpSocket shared_sock(GHandle{sv[0]});
@@ -808,7 +809,7 @@ bool verify_p1_kernel_regressions()
 
             std::atomic<int> sibling_completions{0};
             int sib[2]{-1, -1};
-            if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sib) != 0) {
+            if (test_socket_pair(sib) != 0) {
                 ::unlink(tmp_path.c_str());
                 co_return false;
             }
@@ -936,7 +937,7 @@ bool verify_p2_kernel_regressions()
 
     auto ok = rt.block_on_io([]() -> Task<bool> {
         int sv[2]{-1, -1};
-        if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sv) != 0) {
+        if (test_socket_pair(sv) != 0) {
             co_return false;
         }
         const char msg[] = "OK";

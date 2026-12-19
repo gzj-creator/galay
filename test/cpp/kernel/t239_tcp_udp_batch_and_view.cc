@@ -1,3 +1,4 @@
+#include "../common/test_socket.h"
 /**
  * @file t239_tcp_udp_batch_and_view.cc
  * @brief 验证 AsyncTcpSocket 与 AsyncUdpSocket 的视图重载及底层批量收发原语。
@@ -45,7 +46,7 @@ uint16_t query_bound_port(int fd) {
 
 bool test_tcp_view_and_batch(Runtime& runtime) {
     int sv[2] = {-1, -1};
-    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv) != 0) {
+    if (test_socket_pair(sv, true) != 0) {
         std::cerr << "[t239] socketpair failed\n";
         return false;
     }

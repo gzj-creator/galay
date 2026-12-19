@@ -93,7 +93,7 @@ galay::kernel::Task<void> close_pool_task(MongoConnectionPool* pool,
 
 bool test_pool_close_wakes_queued_waiter()
 {
-    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         std::cerr << "socket() failed in test_pool_close_wakes_queued_waiter\n";
         return false;
@@ -272,7 +272,7 @@ bool read_and_reply_ok(int fd, const MongoDocument& reply_doc)
 
 std::pair<int, uint16_t> create_tcp_listener()
 {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return {-1, 0};
     }

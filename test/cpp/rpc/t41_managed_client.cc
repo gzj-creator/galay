@@ -618,6 +618,19 @@ int main()
     }
     TestState state;
     const uint16_t port = server.bound_port();
+#ifdef USE_KQUEUE
+    // macOS 上仅 bind 会让连接停在 SYN_SENT。用已建立连接的源端口模拟拒绝连接，
+    // 既保留端口，又能让客户端收到 ECONNREFUSED 并切换到可用端点。
+    auto connected = runtime.block_on_io([](galay::async::AsyncTcpSocket& socket,
+                                             uint16_t port) -> Task<std::expected<void, IOError>> {
+        co_return co_await socket.connect(Host(IPType::IPV4, "127.0.0.1", port));
+    }(reservation->socket, port));
+    if (!connected || !*connected) {
+        std::cerr << "failed to prepare unavailable loopback endpoint: "
+                  << (connected ? connected->error().message() : connected.error().message()) << '\n';
+        return 1;
+    }
+#endif
     auto scheduled = runtime.spawn_io(run_managed_checks(port, reservation->port, &state));
     if (!scheduled.has_value()) {
         runtime.stop();

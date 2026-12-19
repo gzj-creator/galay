@@ -743,7 +743,7 @@ private:
                 entry->connect_waiters.clear();
                 was_closing = entry->closing;
                 if (was_closing || !connect_ok) {
-                    if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second == entry) {
+                    if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second.get() == entry.get()) {
                         m_clients.erase(cur);
                     }
                     entry->closing = true;
@@ -806,7 +806,7 @@ private:
             bool claim_close = false;
             {
                 StateSpinGuard lock(m_state_lock);
-                if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second == entry) {
+                if (auto cur = m_clients.find(lease_id); cur != m_clients.end() && cur->second.get() == entry.get()) {
                     m_clients.erase(cur);
                 }
                 if (!entry->closing && !entry->close_claimed) {

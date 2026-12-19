@@ -33,7 +33,7 @@
 #if __has_include(<expected>)
 #include <expected>
 #endif
-#if __has_include(<immintrin.h>)
+#if (defined(__x86_64__) || defined(__i386__)) && __has_include(<immintrin.h>)
 #include <immintrin.h>
 #endif
 #if __has_include(<span>)

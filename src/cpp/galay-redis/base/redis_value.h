@@ -228,7 +228,7 @@ namespace galay::redis
         }
 
         [[nodiscard]] std::vector<RedisValue> to_vector() const;
-        operator std::vector<RedisValue>() const { return to_vector(); }
+        operator std::vector<RedisValue>() const;
 
     private:
         std::span<const protocol::RedisReply> m_span{};

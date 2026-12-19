@@ -10,6 +10,10 @@
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
 #include <galay/cpp/galay-rpc/kernel/streamsvc.h>
 
+#ifdef USE_KQUEUE
+#include "../common/sched_access.h"
+#endif
+
 #include <arpa/inet.h>
 #include <array>
 #include <chrono>
@@ -153,6 +157,42 @@ void test_bind_failure_propagation(test::TestResultWriter& writer)
         "RpcStreamServer start returns bind failure and remains stopped",
         !stream_started.has_value() && !stream_server.is_running() && stream_server.bound_port() == 0);
 }
+
+#ifdef USE_KQUEUE
+template <typename Server>
+bool check_idle_listener_stop(Server& server)
+{
+    for (int round = 0; round < 2; ++round) {
+        if (!server.start()) {
+            return false;
+        }
+        // 单个 IO 线程上排在 accept_loop 之后执行，检查空闲监听没有注册轮询定时器。
+        auto& runtime = server.runtime();
+        const auto idle = runtime.block_on_io([](IOScheduler* owner) -> Task<bool> {
+            co_return SchedulerTestAccess::timers_empty(*owner);
+        }(runtime.get_io_scheduler(0)));
+        const bool requested = server.request_stop();
+        const bool repeated = server.request_stop();
+        server.stop();
+        if (!idle || !*idle || !requested || repeated || server.is_running() || server.last_error()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void test_idle_listener_stop(test::TestResultWriter& writer)
+{
+    auto unary = RpcServerBuilder().host("127.0.0.1").port(0)
+                     .io_scheduler_count(1).parallel_scheduler_count(0).build();
+    auto stream = RpcStreamServerBuilder().host("127.0.0.1").port(0)
+                      .io_scheduler_count(1).parallel_scheduler_count(0).build();
+    writer.write_test_case("RpcServer stops and restarts an idle listener without timers",
+                           check_idle_listener_stop(unary));
+    writer.write_test_case("RpcStreamServer stops and restarts an idle listener without timers",
+                           check_idle_listener_stop(stream));
+}
+#endif
 
 bool send_all_bytes(int fd, const char* data, size_t len)
 {
@@ -388,6 +428,9 @@ int main()
     test_service_registration(writer);
     test_service_capacity(writer);
     test_bind_failure_propagation(writer);
+#ifdef USE_KQUEUE
+    test_idle_listener_stop(writer);
+#endif
     test_stop_wakes_idle_connections(writer);
     test_stream_server_stop_wakes_idle_connections(writer);
     test_null_interceptor_request_handling(writer);

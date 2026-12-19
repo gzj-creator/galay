@@ -11,10 +11,15 @@
 
 ## [Unreleased]
 
+## [v11.0.0-rc.2] - 2026-12-19
+
+这是 v11 的第二个候选版，移除 CMake 与 Bazel 构建入口并完成 macOS `llvm@23.1.3`（kqueue）全模块适配与回归验证。升级与构建迁移说明见[发布记录](docs/release_note.md#v1100-rc2---2026-12-19)，发版验收状态与正式版剩余门禁见[验收记录](docs/release-acceptance-v11.0.0-rc.2.md)。
+
 ### Changed
 
-- Galay 统一由 mcpp 构建。GCC 版本基线升至 16，默认工具链为 GCC 16.2.0。模块、测试、示例和压测目标见 [mcpp.toml](mcpp.toml)，后端和依赖选择见[构建与测试](docs/build.md)。
+- Galay 统一由 mcpp 构建。Linux 默认工具链升至 `gcc@16.2.0`（基线 GCC 16），macOS 默认工具链固定为 `llvm@23.1.3`。模块、测试、示例和压测目标见 [mcpp.toml](mcpp.toml)，后端和依赖选择见[构建与测试](docs/build.md)。
 - io_uring 对 TCP 短帧按剩余长度读取、暂存短写并批量提交。UDP 连续同步收包达到轮换上限后让其他接收协程取得进展。吞吐、延迟和资源差异见[回显复测](docs/benchmark/bench.md#mcpp-回显复测)。
+- `galay-utils` `ThreadPool` 队列任务包装改为无异常内联 32 B SBO 的 move-only `TaskFn`，同时兼容 `libstdc++` 与 `libc++`，识别空函数指针、空 `std::function` 与空 `std::packaged_task` 且不吞任务异常；`galay-ws` 在 macOS 直接使用 `arc4random_buf` 生成掩码随机数。
 
 ### Removed
 
@@ -25,7 +30,9 @@
 - 修复定时器与等待者发布、停机回收、通道消息归还和 epoll AIO 批次生命周期问题。修正虚拟机上硬件计数器校准时的取样偏差。
 - 修复 MCP 订阅取消、连接池析构、异步日志排空和线程池放弃任务时的资源释放。调整日志及一致性哈希的快照回收顺序。
 - 修正 TLS 对端身份校验、HTTP 头字段和多段响应、HTTP/2 推送与静态文件头部顺序，以及 WebSocket 升级时的接收窗口。
-- 修复 etcd 长连接与租约恢复、服务发现订阅、RPC 响应保留、MySQL 认证状态和 MongoDB 握手及锁错误处理。各项回归与适用范围见[复核记录](docs/regression-2026-12-16.md)。
+- 修复 etcd 长连接与租约恢复、服务发现订阅、RPC 响应保留、MySQL 认证状态和 MongoDB 握手及锁错误处理。Linux 双后端复核记录见[复核记录](docs/regression-2026-12-16.md)。
+- 修复 macOS（kqueue）下 `RpcServer`、`RpcStreamServer` 与 `RpcTlsServer` 空闲监听 `stop()` 因 `shutdown()` 返回 `ENOTCONN` 无法唤醒 `accept` 的问题，改为启动期预分配绑定所属 IO 调度器的关闭协程并在停机时无分配投递恢复。
+- 修复 Clang 23 C++23 命名模块与跨平台兼容问题：模块前导头对 `<immintrin.h>` 增加 x86 架构宏守卫、`WithTimeout` 在友元作用域判定 `mark_timeout()`、`RedisArrayView` 转换运算符外提、模块导出模板改用非依赖型 `make_raw_nothrow<T>` 与智能指针成员判空/裸指针比较、异步 DNS 对 IPv4 字面量配 `IPV6` 提示快速返回参数错误，以及 MongoDB 连接在缺少 `SOCK_CLOEXEC` 平台回退 `FD_CLOEXEC`。
 
 ## [v11.0.0-rc.1] - 2026-12-13
 

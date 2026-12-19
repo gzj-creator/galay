@@ -111,6 +111,8 @@ SPECIAL_INCLUDE_CONDITIONS: dict[str, str] = {
     "<intrin.h>": "defined(_MSC_VER) && __has_include(<intrin.h>)",
     "<emmintrin.h>":
         "(defined(__x86_64__) || defined(__i386__)) && __has_include(<emmintrin.h>)",
+    "<immintrin.h>":
+        "(defined(__x86_64__) || defined(__i386__)) && __has_include(<immintrin.h>)",
 }
 
 HEADER_COMMENT = """\

@@ -1,6 +1,6 @@
 # 用 mcpp 构建和测试 Galay
 
-所有命令从主仓根目录执行。需要 mcpp、GCC 16 或更高版本、Python 3.11 或更高版本（仓库脚本使用 `tomllib`）。[清单](../mcpp.toml) 固定默认工具链为 GCC 16.2.0，语言标准为 C++23。
+所有命令从主仓根目录执行。需要 mcpp、Python 3.11 或更高版本（仓库脚本使用 `tomllib`）。[清单](../mcpp.toml) 固定语言标准为 C++23，Linux 默认工具链为 `gcc@16.2.0`（需 GCC 16 或更高版本），macOS 默认工具链为 `llvm@23.1.3`。
 
 ```bash
 git submodule update --init --recursive
@@ -50,7 +50,7 @@ gzj-creator.galay = { path = "../galay", features = ["http", "ssl", "backend-io-
 include_dirs_after = ["/usr/include"]
 ```
 
-Galay 的 `build.mcpp` 为自身编译读取 pkg-config。头文件路径需要在应用侧也可见。使用 `scripts/common/103_verify_mcpp_consumer.sh default backend-io-uring` 可以在临时外部项目中分别验证头文件与命名模块，并启动和停止运行时。
+Galay 的 `build.mcpp` 为自身编译读取 pkg-config。头文件路径需要在应用侧也可见。使用 `scripts/common/103_verify_mcpp_consumer.sh default backend-io-uring`（Linux）或 `scripts/common/103_verify_mcpp_consumer.sh default backend-kqueue`（macOS）可以在临时外部项目中分别验证头文件与命名模块，并启动和停止运行时。
 
 ## 回归测试
 

@@ -266,7 +266,7 @@ public:
         }
 
         const IPType ip_type = resolved->is_ipv6() ? IPType::IPV6 : IPType::IPV4;
-        m_socket.reset(new (std::nothrow) SocketType(ip_type));
+        m_socket.reset(::galay::utils::make_raw_nothrow<SocketType>(ip_type));
         if (!m_socket || m_socket->handle().fd < 0) {
             m_socket.reset();
             co_return std::unexpected(IOError(kOpenFailed, errno));

@@ -465,18 +465,39 @@ void test_socket_end_to_end()
 {
     int fds[2]{-1, -1};
     check(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "socketpair failed");
+#ifdef SO_NOSIGPIPE
+    int no_sigpipe = 1;
+    check(::setsockopt(fds[1], SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe, sizeof(no_sigpipe)) == 0,
+          "setsockopt SO_NOSIGPIPE failed");
+#endif
 
     const std::string big_payload(12 * 1024, 'L');
     const std::string wire = encode_masked(WsOpcode::Text, "socket-a") +
                              encode_masked(WsOpcode::Text, "socket-b") +
                              encode_masked(WsOpcode::Binary, "socket-c") +
                              encode_masked(WsOpcode::Binary, big_payload);
-    size_t sent = 0;
-    while (sent < wire.size()) {
-        const ssize_t written = ::write(fds[1], wire.data() + sent, wire.size() - sent);
-        check(written > 0, "peer write failed");
-        sent += static_cast<size_t>(written);
-    }
+    bool peer_ok = true;
+    std::thread peer([&] {
+        constexpr int kSendFlags =
+#ifdef MSG_NOSIGNAL
+            MSG_NOSIGNAL;
+#else
+            0;
+#endif
+        size_t sent = 0;
+        while (sent < wire.size()) {
+            const ssize_t written = ::send(fds[1], wire.data() + sent, wire.size() - sent, kSendFlags);
+            if (written > 0) {
+                sent += static_cast<size_t>(written);
+                continue;
+            }
+            if (written < 0 && errno == EINTR) {
+                continue;
+            }
+            peer_ok = false;
+            break;
+        }
+    });
 
     galay::kernel::Runtime runtime = galay::kernel::RuntimeBuilder()
                                          .io_scheduler_count(1)
@@ -529,9 +550,11 @@ void test_socket_end_to_end()
     auto join = runtime.spawn_io(read_fn());
     check(join.has_value(), "spawn_io failed");
     auto joined = join->join();
+    peer.join();
     runtime.stop();
     ::close(fds[1]);
 
+    check(peer_ok, "peer write failed");
     check(joined.has_value() && *joined, "socket end-to-end batch view read failed");
 }
 

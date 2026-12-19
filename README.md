@@ -2,7 +2,7 @@
 
 galay 是一个基于 C++23 协程的高性能异步网络与协议框架，提供从运行时内核到各类协议客户端/服务端的一站式异步能力。
 
-当前开发分支仅使用 **mcpp** 构建。以下命令适用于当前源码。已发布的 v11.0.0-rc.1 候选版及其升级说明见[发布记录](docs/release_note.md#v1100-rc1---2026-12-13)。
+当前开发分支仅使用 **mcpp** 构建。以下命令适用于当前源码。已发布的 v11.0.0-rc.2 候选版及其升级说明见[发布记录](docs/release_note.md#v1100-rc2---2026-12-19)。
 
 ```bash
 git clone --recurse-submodules https://github.com/gzj-creator/galay.git
@@ -43,7 +43,7 @@ cd galay
 
 ## 环境要求
 
-使用 mcpp 和 GCC 16 或更高版本。当前清单默认使用 GCC 16.2.0，测试环境使用 mcpp 2026.12.13.2。已有仓库请先运行 `git submodule update --init --recursive` 获取 [serde](thirdparty/serde)。
+Linux 使用 mcpp 和 GCC 16 或更高版本（清单默认 `gcc@16.2.0`），macOS 默认使用 `llvm@23.1.3`，测试环境使用 mcpp 2026.12.13.2。已有仓库请先运行 `git submodule update --init --recursive` 获取 [serde](thirdparty/serde)。
 
 - Linux 默认使用 epoll 和 libaio，要求 glibc 2.35 及 Linux 5.11 以上。通过 `backend-io-uring` 选择 io_uring，需安装 pkg-config 和 liburing 开发包。macOS 使用 kqueue。
 - mcpp 解析 libaio 与 OpenSSL。Boost.Asio 对照程序需要 Boost 开发头文件。Linux 网卡收发另需 [DPDK 23.11 以上](docs/cpp/modules/dpdk/00-快速开始.md)。

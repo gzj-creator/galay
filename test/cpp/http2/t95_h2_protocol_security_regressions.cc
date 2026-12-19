@@ -1,3 +1,4 @@
+#include "../common/test_socket.h"
 /**
  * @file t95_h2_protocol_security_regressions.cc
  * @brief Regression suite for HTTP/2 RFC 9113 frame/stream validation, Continuation ordering,
@@ -486,7 +487,7 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
 {
     // 1. P1-38 & P1-39 & P1-43: Large max_frame_size RingBuffer growth, 64-bit watermark math, and move rebind
     {
-        Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
         conn.init_stream_manager();
         auto s1 = conn.stream_manager()->create_stream_internal(1);
         require(s1 != nullptr, "P1-43: create_stream_internal failed");
@@ -525,7 +526,7 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
 
     // 2. P1-34, P1-35, P1-36, P1-37, P1-42, P1-44: Direct StreamManager state machine regressions
     {
-        Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
         conn.set_is_client(false);
         Http2SettingsFrame local_set;
         local_set.add_setting(Http2SettingsId::MaxConcurrentStreams, 1);
@@ -778,7 +779,13 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
             // 4a. P1-41: Verify send_headers & send_push_promise fragment >16KB header blocks into CONTINUATION frames
             {
                 int fds[2]{-1, -1};
-                if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+                if (test_socket_pair(fds) != 0) {
+                    co_return false;
+                }
+                int sndbuf = 256 * 1024;
+                if (::setsockopt(fds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
+                    ::close(fds[0]);
+                    ::close(fds[1]);
                     co_return false;
                 }
                 Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
@@ -836,12 +843,12 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
             // and subsequent stream->reply_header(...) / send_goaway() wakes immediately instead of hanging!
             {
                 int fds[2]{-1, -1};
-                if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+                if (test_socket_pair(fds) != 0) {
                     co_return false;
                 }
-                // Shut down peer's read direction so reader_loop stays parked on fds[0]
-                // while writer_loop writev fails with EPIPE.
-                (void)::shutdown(fds[1], SHUT_RD);
+                // Shut down fds[0]'s write direction so reader_loop stays parked on fds[0]
+                // while writer_loop writev fails immediately with EPIPE on both Linux and macOS.
+                (void)::shutdown(fds[0], SHUT_WR);
 
                 Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
                 conn.init_stream_manager();
@@ -862,21 +869,26 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
                 }
 
                 // Trigger write failure in writer_loop, then verify subsequent reply & manager shutdown do not hang
+                bool r1_ok = true;
                 auto w1 = mgr->send_goaway(Http2ErrorCode::kNoError);
                 if (w1) {
                     auto r1 = co_await w1->wait().timeout(std::chrono::milliseconds(500));
-                    if (!r1) {
-                        ::close(fds[1]);
-                        (void)co_await conn.close();
-                        co_return false;
-                    }
+                    r1_ok = r1.has_value();
                 }
-                auto r2 = co_await s1->reply_header(Http2Headers().status(200), true)
-                    .timeout(std::chrono::milliseconds(500));
-                auto r3 = co_await mgr_done->wait().timeout(std::chrono::milliseconds(500));
+                bool r2_ok = false;
+                bool r3_ok = false;
+                if (r1_ok) {
+                    auto r2 = co_await s1->reply_header(Http2Headers().status(200), true)
+                        .timeout(std::chrono::milliseconds(500));
+                    auto r3 = co_await mgr_done->wait().timeout(std::chrono::milliseconds(500));
+                    r2_ok = r2.has_value();
+                    r3_ok = r3.has_value();
+                }
                 ::close(fds[1]);
                 (void)co_await conn.close();
-                if (!r2 || !r3) {
+                // Ensure detached m->start() exits before destroying stack-local conn/mgr.
+                co_await mgr_done->wait();
+                if (!r1_ok || !r2_ok || !r3_ok) {
                     co_return false;
                 }
             }
@@ -926,7 +938,7 @@ void test_p2_h2_unknown_frame_trailers_and_decode_target_regressions()
         require(rt.start().has_value(), "P2-26 runtime start failed");
         auto ok = rt.block_on_io([]() -> Task<bool> {
             int fds[2]{-1, -1};
-            if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+            if (test_socket_pair(fds) != 0) {
                 co_return false;
             }
             Http2Conn conn((AsyncTcpSocket(GHandle{fds[0]})));
@@ -996,8 +1008,8 @@ void test_p2_h2_unknown_frame_trailers_and_decode_target_regressions()
             }
 
             ::close(fds[1]);
-            (void)co_await mgr_done->wait().timeout(std::chrono::milliseconds(500));
             (void)co_await conn.close();
+            co_await mgr_done->wait();
             co_return saw_rst_protocol_error;
         }());
         rt.stop();

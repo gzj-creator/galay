@@ -565,7 +565,7 @@ class WhenAnyAwaitable
 {
 public:
     explicit WhenAnyAwaitable(std::vector<Task<T>>&& tasks)
-        : m_state(new (std::nothrow) WhenAnySharedState<T>(std::move(tasks)))
+        : m_state(::galay::utils::make_raw_nothrow<WhenAnySharedState<T>>(std::move(tasks)))
     {
     }
 

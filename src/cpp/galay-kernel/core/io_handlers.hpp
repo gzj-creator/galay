@@ -20,6 +20,7 @@
 #include "../common/error.h"
 #include "../common/handle_option.h"
 #include "../common/host.hpp"
+#include <fcntl.h>
 #ifdef USE_EPOLL
 #include "watch_defs.hpp"
 #include <sys/inotify.h>

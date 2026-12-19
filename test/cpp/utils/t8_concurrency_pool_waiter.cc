@@ -425,14 +425,32 @@ void test_p1_utils_regressions() {
         self_ptr = nullptr;
     }
 
-    // 3. P1-14: ThreadPool submitting empty std::function<void()> must not deadlock wait_all() or stop()
+    // 3. P1-14: ThreadPool submitting empty callables / move-only callables must not crash or deadlock
     {
         ThreadPool pool(2);
         std::function<void()> empty_fn;
         assert(pool.execute(empty_fn));
         auto sub_res = pool.submit(std::function<void()>{});
         assert(sub_res.has_value());
+
+        void (*null_fp)() = nullptr;
+        assert(pool.submit(null_fp).has_value());
+        assert(pool.submit(std::packaged_task<void()>{}).has_value());
+
+        std::atomic<int> move_only_sum{0};
+        auto small_ptr = std::make_unique<int>(19);
+        assert(pool.submit([p = std::move(small_ptr), &move_only_sum]() {
+            move_only_sum.fetch_add(*p, std::memory_order_relaxed);
+        }).has_value());
+
+        std::array<uint64_t, 8> big_payload{1, 2, 3, 4, 5, 6, 7, 8};
+        auto big_ptr = std::make_unique<int>(23);
+        assert(pool.submit([p = std::move(big_ptr), big_payload, &move_only_sum]() {
+            move_only_sum.fetch_add(*p + static_cast<int>(big_payload[0]), std::memory_order_relaxed);
+        }).has_value());
+
         pool.wait_all();
+        assert(move_only_sum.load(std::memory_order_acquire) == 43);
         assert(pool.pending_tasks() == 0);
         pool.stop();
     }
@@ -466,7 +484,7 @@ void test_p1_utils_regressions() {
 
     // 5. P1-16: Process::spawn async-signal-safe pre-fork argv preparation
     {
-        const auto pid = Process::spawn("/bin/true", {"arg1", "arg2"});
+        const auto pid = Process::spawn("/usr/bin/true", {"arg1", "arg2"});
         assert(pid > 0);
         const auto status = Process::wait(pid);
         assert(status.has_value() && status->code == 0 && !status->signaled);

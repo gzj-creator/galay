@@ -207,6 +207,9 @@
 #if __has_include(<expected>)
 #include <expected>
 #endif
+#if __has_include(<fcntl.h>)
+#include <fcntl.h>
+#endif
 #if __has_include(<functional>)
 #include <functional>
 #endif

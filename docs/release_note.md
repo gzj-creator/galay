@@ -779,3 +779,22 @@ MCP/serde 迁移后的 C++ MCP 21/21、serde unit 13/13、安装消费 1/1、C M
 ### 验证 DPDK 回显
 
 按[软件回环复现步骤](cpp/modules/dpdk/05-性能测试.md#单核-dpdk-软件回环复现)构建 `benchmark_dpdk_echo_roundtrip`。吞吐和延迟分开测量，客户端核对完整回包。[独立发包端实验](benchmark/bench.md#独立发包端)在 VMware 内通过 veth 和 AF_PACKET 测量，记录的是此前开发提交的结果。原生 PMD 与物理链路的增益仍待验证。
+
+## v11.0.0-rc.2 - 2026-12-19
+
+本次发布 `v11.0.0-rc.2` 候选标签（基线为 `v10.1.0`，继 `v11.0.0-rc.1` 之后收敛构建系统并补齐 macOS kqueue 平台适配）。按工程准则稳定发版验收清单评估，本版本仍为候选状态，正式 `v11.0.0` 需在冻结候选提交上补齐 Linux 双后端及长稳等剩余必跑项后转正，逐项核查见 [v11.0.0-rc.2 验收记录](release-acceptance-v11.0.0-rc.2.md)。
+
+### 从 v10 及 v11.0.0-rc.1 迁移
+
+- **统一使用 mcpp 构建**　主仓已移除 `CMakeLists.txt`、`CMakePresets.json`、`MODULE.bazel`、`BUILD.bazel` 及安装导出脚本。外部工程统一在 `mcpp.toml` 中通过 `[dependencies]` 引用 `gzj-creator.galay` 并按需开启 `http`、`ssl`、`rpc`、`serde` 等 feature；详细用法见[构建与测试](build.md#外部工程)。
+- **工具链基线**　Linux 默认工具链为 `gcc@16.2.0`（要求 GCC 16 及以上），macOS 默认工具链为 `llvm@23.1.3`。使用 C++23 命名模块（`import galay.<module>;`）时，调用方需使用一致的工具链、标准库和 feature 集合。
+- **TOML 与序列化配置**　不再使用 `v11.0.0-rc.1` 说明中的 CMake `GALAY_BUILD_SERDE=ON` 或 `galay::serde` 目标；在 `mcpp.toml` 启用 `serde`（或隐式包含它的 `rpc`、`doc`、`etcd`、`mcp`、`full`）后，直接包含 `<serde/toml/toml.hpp>` 或导入 `serde` 模块调用 `toml::deserialize<T>(text)`。`thirdparty/serde` 保持锁定上游 `v1.0.0`（`eb869b6f`）。
+- **macOS / kqueue 与 C++23 模块修复**　修复 `RpcServer`、`RpcStreamServer`、`RpcTlsServer` 在 macOS kqueue 下停止空闲监听套接字时的唤醒关闭路径；`ThreadPool` 任务队列改为无异常 32 B SBO move-only 包装以兼容 `libc++` 与 `libstdc++`；修复 Clang 23 C++23 命名模块在外部调用方实例化客户端与无界通道模板时的操作符可见性问题。
+
+### 验证范围
+
+- **macOS arm64（Darwin 27.2.0 / macOS 27.2.1，Apple M6，`llvm@23.1.3`，`mcpp 2026.12.13.2`，`USE_KQUEUE`）**：
+  - `mcpp test --profile release --strict` 全量 572 个测试目标严格编译并串行运行：`572 passed, 0 failed, 0 not_run`（其中 19 项 Linux/`epoll`/`io_uring` 专属程序与 2 项未配置外部服务的实时分支在进程内按预期报告跳过）。
+  - `mcpp build --release --strict --features full,examples,benchmarks,integration` 全部 916 个编译与链接单元（含全部头文件模式与 C++23 模块模式示例、压测及集成二进制）零错误通过。
+  - `test_full_import`、`test_serde_import`、`test_rpc_t93_rpc_core_adapter_surface`、`104_verify_module_matrix.sh` 及独立目录外部消费者 `103_verify_mcpp_consumer.sh default backend-kqueue`（头文件与命名模块构建运行）全部通过。
+- **待补齐门禁（阻塞正式版 `v11.0.0`）**：本次针对 macOS 与 Clang 23 模块新增源码修改后，尚未在同一最终候选 SHA 上重跑 Linux `backend-epoll` / `backend-io-uring` / `dpdk` 全量矩阵与隔离外部服务集成测试，亦未完成全仓 ASan/LSan/UBSan + TSan、12 小时持续负载及相对 `v10.1.0` 的同机 7 轮配对压测。

@@ -153,11 +153,29 @@ Connection::connect(const ConnectOptions& options)
     }
 
     const int family = resolved->sock_addr()->sa_family;
+#ifdef SOCK_CLOEXEC
     m_socket_fd = ::socket(family, SOCK_STREAM | SOCK_CLOEXEC, 0);
+#else
+    m_socket_fd = ::socket(family, SOCK_STREAM, 0);
+#endif
     if (m_socket_fd < 0) {
         return std::unexpected(MongoError(MongoErrorType::kConnection,
                                           "Failed to create socket: " + std::string(std::strerror(errno))));
     }
+#ifndef SOCK_CLOEXEC
+    if (::fcntl(m_socket_fd, F_SETFD, FD_CLOEXEC) < 0) {
+        const int saved_errno = errno;
+        if (::close(m_socket_fd) != 0) {
+            const int close_errno = errno;
+            m_socket_fd = -1;
+            return std::unexpected(MongoError(MongoErrorType::kConnection,
+                "Failed to close socket: " + std::string(std::strerror(close_errno))));
+        }
+        m_socket_fd = -1;
+        return std::unexpected(MongoError(MongoErrorType::kConnection,
+            "Failed to set close-on-exec: " + std::string(std::strerror(saved_errno))));
+    }
+#endif
 
 #ifdef SO_NOSIGPIPE
     {

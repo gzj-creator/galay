@@ -1105,7 +1105,7 @@ public:
     size_t pending_count() const { return m_pending_count.load(std::memory_order_acquire); }
     /// @brief 底层socket和RingBuffer是否已创建，可用于拒绝未连接的上层会话创建。
     /// @return socket 与环形缓冲区均已创建时返回 true，否则返回 false
-    bool ready() const { return m_socket != nullptr && m_ring_buffer != nullptr; }
+    bool ready() const { return static_cast<bool>(m_socket) && static_cast<bool>(m_ring_buffer); }
     /// @brief 一元通道后台读写循环是否已启动或已完成初始化
     bool loops_started() const noexcept {
         return m_loops_started.load(std::memory_order_acquire) ||
@@ -1716,7 +1716,7 @@ private:
         OwnerCloseGuard& operator=(OwnerCloseGuard&&) = delete;
 
         ~OwnerCloseGuard() {
-            if (m_waiter != nullptr) {
+            if (m_waiter) {
                 if (!m_waiter->notify(std::move(m_signal))) {
                     RPC_LOG_DEBUG("[channel] [close] [owner-waiter-already-done]", "state={}", 1);
                 }
@@ -1821,7 +1821,7 @@ private:
         if (m_active_loops.load(std::memory_order_acquire) == 0) {
             co_return std::expected<void, IOError>{};
         }
-        if (auto waiter = m_loops_drained_waiter; waiter != nullptr) {
+        if (auto waiter = m_loops_drained_waiter) {
             if (m_active_loops.load(std::memory_order_acquire) == 0) {
                 co_return std::expected<void, IOError>{};
             }
@@ -2820,7 +2820,7 @@ private:
                 RPC_LOG_WARN("[channel] [loops] [guard-underflow]",
                              "previous={}",
                              loops_before_sub);
-            } else if (loops_before_sub == 1 && m_channel.m_loops_drained_waiter != nullptr) {
+            } else if (loops_before_sub == 1 && m_channel.m_loops_drained_waiter) {
                 // 全部后台循环均已退出，发布一次性完成事件唤醒 close()
                 if (!m_channel.m_loops_drained_waiter->notify()) {
                     RPC_LOG_DEBUG("[channel] [loops] [drained-notify-duplicate]",

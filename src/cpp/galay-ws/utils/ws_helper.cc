@@ -1,11 +1,17 @@
 #include "ws_helper.h"
 
 #include <array>
-#include <cerrno>
 #include <cstring>
+#if defined(__APPLE__)
+#include <stdlib.h>
+#else
+#include <cerrno>
 #include <fcntl.h>
+#if defined(__linux__)
 #include <sys/random.h>
+#endif
 #include <unistd.h>
+#endif
 
 namespace galay::websocket
 {
@@ -20,7 +26,11 @@ struct ThreadLocalCsprngPool
 
     static void fill_from_os(uint8_t* dst, size_t len) noexcept
     {
+#if defined(__APPLE__)
+        ::arc4random_buf(dst, len);
+#else
         size_t filled = 0;
+#if defined(__linux__)
         while (filled < len) {
             const ssize_t n = ::getrandom(dst + filled, len - filled, 0);
             if (n > 0) {
@@ -35,6 +45,7 @@ struct ThreadLocalCsprngPool
         if (filled >= len) {
             return;
         }
+#endif
 
         const int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
@@ -55,6 +66,7 @@ struct ThreadLocalCsprngPool
         if (filled < len) {
             std::memset(dst + filled, 0xA5, len - filled);
         }
+#endif
     }
 
     void generate(void* dst, size_t len) noexcept

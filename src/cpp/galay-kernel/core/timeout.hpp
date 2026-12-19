@@ -946,7 +946,9 @@ template<typename Awaitable, typename TimeoutPolicyT>
 struct WithTimeout {
     static_assert(
         std::same_as<TimeoutPolicyT, detail::DefaultTimeoutPolicy<Awaitable>>
-            ? concepts::TimeoutInjectable<Awaitable>
+            ? (concepts::TimeoutInjectable<Awaitable> || requires(Awaitable& value) {
+                   value.mark_timeout();
+               })
             : (detail::TimeoutPolicy<TimeoutPolicyT, Awaitable> ||
                concepts::AlwaysReadyAwaitable<Awaitable>),
         "timeout policy must provide static inject(awaitable&), or the default "
@@ -1163,7 +1165,7 @@ private:
             // This member is the friendship boundary retained by the low-level
             // channel awaiters.  New awaitables should use an explicit policy
             // and keep their result state private behind set_timeout().
-            if constexpr (concepts::TimeoutMarkable<Awaitable>) {
+            if constexpr (requires(Awaitable& value) { value.mark_timeout(); }) {
                 m_inner.mark_timeout();
             } else if constexpr (concepts::TimeoutSettable<Awaitable>) {
                 m_inner.set_timeout();

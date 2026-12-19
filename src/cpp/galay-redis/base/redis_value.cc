@@ -73,6 +73,11 @@ namespace galay::redis
         return result;
     }
 
+    RedisArrayView::operator std::vector<RedisValue>() const
+    {
+        return to_vector();
+    }
+
     // ======================== RedisValue ========================
 
     RedisValue::RedisValue()

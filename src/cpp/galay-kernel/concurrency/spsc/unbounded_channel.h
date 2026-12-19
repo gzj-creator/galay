@@ -134,7 +134,7 @@ public:
      */
     UnboundedQueue() noexcept
     {
-        Block* first = new (std::nothrow) Block;
+        Block* first = ::galay::utils::make_raw_nothrow<Block>();
         m_producer.block = first;
         m_consumer.block = first;
         m_valid = first != nullptr;
@@ -390,7 +390,7 @@ private:
     {
         Block* block = m_recycled.exchange(nullptr, std::memory_order_acquire);
         if (block == nullptr) {
-            block = new (std::nothrow) Block;
+            block = ::galay::utils::make_raw_nothrow<Block>();
         }
         return block;
     }
@@ -987,7 +987,7 @@ public:
         , m_use_asymmetric_barrier(
               galay::kernel::detail::asymmetric_memory_barrier_support().has_value())
     {
-        Block* first = new (std::nothrow) Block;
+        Block* first = ::galay::utils::make_raw_nothrow<Block>();
         m_producer.block = first;
         m_consumer.block = first;
         m_valid = first != nullptr;
@@ -1909,7 +1909,7 @@ private:
     {
         Block* block = m_recycled.exchange(nullptr, std::memory_order_acquire);
         if (block == nullptr) {
-            block = new (std::nothrow) Block;
+            block = ::galay::utils::make_raw_nothrow<Block>();
         }
         return block;
     }

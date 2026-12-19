@@ -1,3 +1,4 @@
+#include "../common/test_socket.h"
 /**
  * @file t91_rfc_security_regressions.cc
  * @brief Regression suite for HTTP/1.1 URI/query encoding, %00 rejection, close-delimited/HEAD responses,
@@ -305,7 +306,7 @@ void test_p0_header_token_limits_writer_and_plugin_stop_order()
         check(rt.start().has_value(), "runtime start failed");
         auto writer_ok = rt.block_on_io([]() -> Task<bool> {
             int fds[2]{-1, -1};
-            if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+            if (test_socket_pair(fds) != 0) {
                 co_return false;
             }
             ::close(fds[1]); // Close peer immediately so send fails with EPIPE / ECONNRESET
@@ -560,7 +561,7 @@ void test_p1_http_protocol_reader_writer_session_and_server_regressions()
             // 1) Default recv_timeout without explicit .timeout()
             {
                 int fds[2]{-1, -1};
-                if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+                if (test_socket_pair(fds) != 0) {
                     co_return false;
                 }
                 galay::async::AsyncTcpSocket r_sock(GHandle{fds[0]});
@@ -580,7 +581,7 @@ void test_p1_http_protocol_reader_writer_session_and_server_regressions()
             // 2) P1-30: All 3 send_chunk("", false) overloads must emit 0 wire bytes
             {
                 int fds[2]{-1, -1};
-                if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+                if (test_socket_pair(fds) != 0) {
                     co_return false;
                 }
                 galay::async::AsyncTcpSocket w_sock(GHandle{fds[0]});
@@ -604,7 +605,7 @@ void test_p1_http_protocol_reader_writer_session_and_server_regressions()
             // 3) P1-80: get_chunks across multiple TCP batches enforces max_body_size
             {
                 int fds[2]{-1, -1};
-                if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, fds) != 0) {
+                if (test_socket_pair(fds) != 0) {
                     co_return false;
                 }
                 galay::async::AsyncTcpSocket r_sock(GHandle{fds[0]});

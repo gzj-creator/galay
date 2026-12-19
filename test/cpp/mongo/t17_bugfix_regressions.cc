@@ -436,7 +436,7 @@ bool serve_one_op_msg(int fd, bool mismatch = false)
 
 bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
 {
-    const int listen_fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int listen_fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         return fail_check("socket() failed");
     }
@@ -757,7 +757,7 @@ bool test_async_mutex_pool_timeouts_and_off_scheduler_close()
 
 bool create_local_listener(int& out_fd, uint16_t& out_port)
 {
-    const int fd = ::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) {
         return false;
     }

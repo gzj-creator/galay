@@ -235,7 +235,7 @@ public:
             bool completed = false;
 
             ~WaiterCancelGuard() {
-                if (completed || pool == nullptr || waiter == nullptr || bucket == nullptr) {
+                if (completed || pool == nullptr || !waiter || bucket == nullptr) {
                     return;
                 }
                 pool->cancel_abandoned_waiter(*bucket, *waiter);

@@ -324,7 +324,7 @@ public:
 
     bool push(T&& item) noexcept
     {
-        auto* node = new (std::nothrow) Node(std::move(item));
+        auto* node = ::galay::utils::make_raw_nothrow<Node>(std::move(item));
         if (node == nullptr) {
             return false;
         }

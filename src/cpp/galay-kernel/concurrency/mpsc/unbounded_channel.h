@@ -1320,13 +1320,13 @@ private:
             reusable = reusable->next;
         }
 
-        Block* first = new (std::nothrow) Block;
+        Block* first = ::galay::utils::make_raw_nothrow<Block>();
         if (first == nullptr) {
             [[maybe_unused]] const size_t registrationsBeforeRelease =
                 m_producerRegistrations.fetch_sub(1, std::memory_order_seq_cst);
             return nullptr;
         }
-        ProducerLifetime* lifetime = new (std::nothrow) ProducerLifetime;
+        ProducerLifetime* lifetime = ::galay::utils::make_raw_nothrow<ProducerLifetime>();
         if (lifetime == nullptr) {
             delete first;
             [[maybe_unused]] const size_t registrationsBeforeRelease =
@@ -1334,7 +1334,7 @@ private:
             return nullptr;
         }
         ProducerStream* stream =
-            new (std::nothrow) ProducerStream(first, lifetime);
+            ::galay::utils::make_raw_nothrow<ProducerStream>(first, lifetime);
         if (stream == nullptr) {
             delete lifetime;
             delete first;
@@ -1371,7 +1371,7 @@ private:
                 return block;
             }
         }
-        return new (std::nothrow) Block;
+        return ::galay::utils::make_raw_nothrow<Block>();
     }
 
     static void recycle_block(ProducerStream& stream, Block* block) noexcept
@@ -1411,7 +1411,7 @@ private:
             link = &entry->next;
         }
 
-        auto* entry = new (std::nothrow) DefaultProducerCacheEntry;
+        auto* entry = ::galay::utils::make_raw_nothrow<DefaultProducerCacheEntry>();
         if (entry == nullptr) {
             return nullptr;
         }

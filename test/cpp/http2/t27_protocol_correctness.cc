@@ -76,7 +76,7 @@ void expect_pending_action(const std::deque<PendingAction>& actions,
 
 void test_fragmented_push_promise()
 {
-    Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
     conn.set_is_client(true);
     conn.local_settings().enable_push = 1;
     Http2StreamManager manager(conn);
@@ -116,7 +116,7 @@ void test_fragmented_push_promise()
 
 void test_unavailable_file_worker_preserves_table_update()
 {
-    Http2Conn conn(AsyncTcpSocket(GHandle::invalid()));
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
     Http2StreamManager manager(conn);
     conn.encoder().set_max_table_size(1024);
     const auto block = std::make_shared<const std::string>(1, static_cast<char>(0x88));

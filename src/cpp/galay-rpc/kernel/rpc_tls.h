@@ -21,6 +21,7 @@
 
 #if defined(GALAY_SSL_FEATURE_ENABLED)
 #include "../common/rpc_log.h"
+#include "../details/kqueue_listener.h"
 #include "../protoc/rpc_error.h"
 #include "../protoc/rpc_message.h"
 #include "../utils/runtime_compat.h"
@@ -705,7 +706,7 @@ private:
 
     std::optional<IoActiveGuard> try_enter_connected_io() noexcept {
         RawFdSpinGuard lock(m_fd_lock);
-        if (!m_connected.load(std::memory_order_acquire) || m_socket == nullptr) {
+        if (!m_connected.load(std::memory_order_acquire) || !m_socket) {
             return std::nullopt;
         }
         m_io_active = true;
@@ -952,18 +953,29 @@ public:
             return fail_start(listener_res.error());
         }
         auto listener = std::move(*listener_res);
+#ifdef USE_KQUEUE
+        auto prepared = m_listener_stop.prepare_accept(m_runtime, listener, m_active_tasks);
+        if (!prepared) {
+            return fail_start(std::move(prepared.error()));
+        }
+        auto* scheduler = *prepared;
+#endif
         m_bound_port = query_bound_port(listener.handle().fd);
 
         {
             FdSpinGuard lock(m_fd_lock);
+#ifndef USE_KQUEUE
             m_listener_fds.clear();
             m_listener_fds.push_back(listener.handle().fd);
+#endif
             m_client_fds.clear();
             m_running.store(true, std::memory_order_release);
         }
 
+#ifndef USE_KQUEUE
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
+#endif
         if (scheduler == nullptr ||
             !schedule_task(scheduler, accept_loop(std::move(listener), nullptr, true))) {
             release_active_task();
@@ -1085,10 +1097,14 @@ private:
     }
 
     void shutdown_tracked_fds_locked() noexcept {
+#ifdef USE_KQUEUE
+        m_listener_stop.request_close();
+#else
         for (int fd : m_listener_fds) {
             tls_detail::shutdown_raw_fd(fd, "server-listener");
         }
         m_listener_fds.clear();
+#endif
         for (int& fd : m_client_fds) {
             tls_detail::shutdown_raw_fd(std::exchange(fd, -1), "server-client");
         }
@@ -1182,7 +1198,15 @@ private:
                 co_await tls_detail::close_tcp_socket_logged(fallback, "accept-schedule-fail");
             }
         }
+#ifdef USE_KQUEUE
+        if (listener.handle() != GHandle::invalid()) {
+            if (auto closed = co_await CloseAwaitable(listener.controller()); !closed) {
+                RPC_LOG_WARN("[tls] [listener] [close-fail]", "error={}", closed.error().message());
+            }
+        }
+#else
         co_await tls_detail::close_tcp_socket_logged(listener, "accept-loop-exit");
+#endif
         co_return;
     }
 
@@ -1284,7 +1308,11 @@ private:
     std::optional<galay::ssl::SslContext> m_ssl_ctx; // 先于 m_runtime 声明，确保 m_runtime 先销毁挂起协程
     std::array<RpcService*, kMaxRegisteredServices> m_services{};
     std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;
+#ifdef USE_KQUEUE
+    detail::KqueueListenerStop m_listener_stop;
+#else
     std::vector<int> m_listener_fds;
+#endif
     std::vector<int> m_client_fds;
     std::atomic<bool> m_running{false};
     std::atomic<size_t> m_active_tasks{0};

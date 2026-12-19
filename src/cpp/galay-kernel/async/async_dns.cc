@@ -304,9 +304,13 @@ bool try_parse_literal_or_localhost(const StrippedHost& parsed,
         std::memcpy(ip_buf, parsed.host.data(), parsed.host.size());
         ip_buf[parsed.host.size()] = '\0';
 
-        if (!parsed.had_brackets && hint != IPType::IPV6) {
+        if (!parsed.had_brackets) {
             sockaddr_in addr4{};
             if (::inet_pton(AF_INET, ip_buf, &addr4.sin_addr) == 1) {
+                if (hint == IPType::IPV6) {
+                    out = std::unexpected(IOError(kParamInvalid, EINVAL));
+                    return true;
+                }
                 addr4.sin_family = AF_INET;
                 addr4.sin_port = htons(port);
                 out = Host(addr4);

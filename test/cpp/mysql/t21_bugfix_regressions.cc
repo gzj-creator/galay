@@ -5,6 +5,12 @@
 #include <galay/cpp/galay-mysql/protoc/mysql_protocol.h>
 #include <galay/cpp/galay-mysql/sync/mysql_client.h>
 
+#ifdef USE_KQUEUE
+#include <galay/cpp/galay-kernel/common/handle_option.h>
+#include <cerrno>
+#include <poll.h>
+#endif
+
 #include <arpa/inet.h>
 #include <array>
 #include <atomic>
@@ -373,18 +379,31 @@ public:
                          ::getsockname(m_listen_fd, reinterpret_cast<sockaddr*>(&addr), &len) == 0,
                      "bind/listen failed");
         m_port = ntohs(addr.sin_port);
+#ifdef USE_KQUEUE
+        require_true(HandleOption(GHandle{m_listen_fd}).handle_non_block().has_value(),
+                     "set nonblocking listener failed");
+        require_true(::pipe(m_stop_pipe) == 0, "create listener stop pipe failed");
+#endif
         m_thread = std::thread([this]() { serve(); });
     }
 
     ~MockMysqlRegressionServer()
     {
         m_stop.store(true, std::memory_order_release);
+#ifdef USE_KQUEUE
+        // 关闭写端让 poll 收到挂断事件，即便停止请求先于 poll 到达也能唤醒。
+        require_true(::close(m_stop_pipe[1]) == 0, "close stop pipe writer failed");
+#else
         if (m_listen_fd >= 0) {
             (void)::shutdown(m_listen_fd, SHUT_RDWR);
         }
+#endif
         if (m_thread.joinable()) {
             m_thread.join();
         }
+#ifdef USE_KQUEUE
+        require_true(::close(m_stop_pipe[0]) == 0, "close stop pipe reader failed");
+#endif
         if (m_listen_fd >= 0) {
             (void)::close(m_listen_fd);
             m_listen_fd = -1;
@@ -506,10 +525,30 @@ private:
     void serve()
     {
         while (!m_stop.load(std::memory_order_acquire)) {
+#ifdef USE_KQUEUE
+            pollfd events[]{{m_listen_fd, POLLIN, 0}, {m_stop_pipe[0], POLLIN, 0}};
+            const int ready = ::poll(events, 2, -1);
+            if (ready < 0 && errno == EINTR) {
+                continue;
+            }
+            require_true(ready > 0, "listener poll failed");
+            if (events[1].revents & POLLHUP) {
+                break;
+            }
+            require_true((events[0].revents & POLLIN) != 0, "unexpected listener event");
+#endif
             const int client_fd = ::accept(m_listen_fd, nullptr, nullptr);
+#ifdef USE_KQUEUE
+            if (client_fd < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) {
+                continue;
+            }
+            require_true(client_fd >= 0 && HandleOption(GHandle{client_fd}).handle_block().has_value(),
+                         "accept blocking mock connection failed");
+#else
             if (client_fd < 0) {
                 break;
             }
+#endif
             handle_client(client_fd);
         }
     }
@@ -523,6 +562,9 @@ private:
     const unsigned m_switches;
     const unsigned m_fast_results;
     int m_listen_fd = -1;
+#ifdef USE_KQUEUE
+    int m_stop_pipe[2]{-1, -1};
+#endif
     uint16_t m_port = 0;
     std::atomic<bool> m_stop{false};
     std::thread m_thread;

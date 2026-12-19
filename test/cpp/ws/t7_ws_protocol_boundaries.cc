@@ -7,6 +7,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
 #include <thread>
@@ -1309,6 +1310,9 @@ void test_session_upgrade_teardown_and_writer_slot_lifecycle()
     {
         int tfds[2]{-1, -1};
         check(::socketpair(AF_UNIX, SOCK_STREAM, 0, tfds) == 0, "timeout socketpair failed");
+        const int flags = ::fcntl(tfds[0], F_GETFL);
+        check(flags >= 0 && ::fcntl(tfds[0], F_SETFL, flags | O_NONBLOCK) == 0,
+              "timeout socket nonblocking setup failed");
         int sndbuf = 4096;
         if (::setsockopt(tfds[0], SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf)) != 0) {
             std::cerr << "[T7] setsockopt SO_SNDBUF warning\n";
