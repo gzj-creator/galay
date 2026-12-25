@@ -15,6 +15,7 @@
 #include <vector>
 #include <unordered_map>
 #include <memory>
+#include <utility>
 
 namespace galay::utils {
 
@@ -37,10 +38,18 @@ public:
  */
 class TrieTree {
 public:
-    TrieTree() : m_root(std::make_unique<TrieNode>()), m_size(0) {}
+    TrieTree() = default;
 
-    TrieTree(TrieTree&&) noexcept = default;
-    TrieTree& operator=(TrieTree&&) noexcept = default;
+    TrieTree(TrieTree&& other) noexcept
+        : m_root(std::move(other.m_root)), m_size(std::exchange(other.m_size, 0)) {}
+
+    TrieTree& operator=(TrieTree&& other) noexcept {
+        if (this != &other) {
+            m_root = std::move(other.m_root);
+            m_size = std::exchange(other.m_size, 0);
+        }
+        return *this;
+    }
 
     /**
      * @brief 显式深拷贝整棵字典树
@@ -60,6 +69,7 @@ public:
      */
     void add(const std::string& word) {
         if (word.empty()) return;
+        if (!m_root) m_root = std::make_unique<TrieNode>();
 
         TrieNode* node = m_root.get();
         for (char c : word) {
@@ -92,7 +102,7 @@ public:
      * @return 存在返回 true
      */
     bool starts_with(const std::string& prefix) const {
-        return find_node(prefix) != nullptr;
+        return prefix.empty() || find_node(prefix) != nullptr;
     }
 
     /**
@@ -144,9 +154,7 @@ public:
      * @return 所有单词列表
      */
     std::vector<std::string> get_all_words() const {
-        std::vector<std::string> result;
-        collect_words(m_root.get(), "", result);
-        return result;
+        return get_words_with_prefix("");
     }
 
     /**
@@ -161,7 +169,7 @@ public:
     bool empty() const { return m_size == 0; }
 
     void clear() {
-        m_root = std::make_unique<TrieNode>();
+        m_root.reset();
         m_size = 0;
     }
 
@@ -185,6 +193,7 @@ private:
 
     TrieNode* find_node(const std::string& prefix) const {
         TrieNode* node = m_root.get();
+        if (!node) return nullptr;
         for (char c : prefix) {
             auto it = node->children.find(c);
             if (it == node->children.end()) {
@@ -232,7 +241,7 @@ private:
     }
 
     std::unique_ptr<TrieNode> m_root;
-    size_t m_size;
+    size_t m_size = 0;
 };
 
 } // namespace galay::utils

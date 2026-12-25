@@ -393,7 +393,6 @@ benchmark_http_static_server_throughput = { kind = "bin", main = "benchmark/cpp/
 benchmark_http_writer_layout_pressure = { kind = "bin", main = "benchmark/cpp/http/b21_writer_layout_pressure.cc", required_features = ["benchmarks", "http"] }
 
 # benchmark / http2
-benchmark_http2_h2_kernel_pressure = { kind = "bin", main = "benchmark/cpp/http2/b14_h2_kernel_pressure.cc", required_features = ["benchmarks", "http2"] }
 benchmark_http2_h2_move_clone_pressure = { kind = "bin", main = "benchmark/cpp/http2/b16_h2_move_clone_pressure.cc", required_features = ["benchmarks", "http2"] }
 benchmark_http2_h2_multiplex_client_throughput = { kind = "bin", main = "benchmark/cpp/http2/b11_h2_multiplex_client_throughput.cc", required_features = ["benchmarks", "http2"] }
 benchmark_http2_h2_multiplex_server_throughput = { kind = "bin", main = "benchmark/cpp/http2/b10_h2_multiplex_server_throughput.cc", required_features = ["benchmarks", "http2"] }
@@ -506,7 +505,6 @@ benchmark_rpc_ownership_clone_pressure = { kind = "bin", main = "benchmark/cpp/r
 benchmark_rpc_payload_scaling = { kind = "bin", main = "benchmark/cpp/rpc/b11_payload_scaling.cc", required_features = ["benchmarks", "rpc"] }
 benchmark_rpc_pool_pressure = { kind = "bin", main = "benchmark/cpp/rpc/b9_pool_pressure.cc", required_features = ["benchmarks", "rpc"] }
 benchmark_rpc_server_stream_throughput = { kind = "bin", main = "benchmark/cpp/rpc/b4_server_stream_throughput.cc", required_features = ["benchmarks", "rpc"] }
-benchmark_rpc_service_discovery_latency = { kind = "bin", main = "benchmark/cpp/rpc/b3_service_discovery_latency.cc", required_features = ["benchmarks", "rpc"] }
 benchmark_rpc_service_registration_pressure = { kind = "bin", main = "benchmark/cpp/rpc/b16_service_registration_pressure.cc", required_features = ["benchmarks", "rpc"] }
 benchmark_rpc_stream_loopback_latency = { kind = "bin", main = "benchmark/cpp/rpc/b8_stream_loopback_latency.cc", required_features = ["benchmarks", "rpc"] }
 benchmark_rpc_stream_pressure = { kind = "bin", main = "benchmark/cpp/rpc/b7_stream_pressure.cc", required_features = ["benchmarks", "rpc"] }

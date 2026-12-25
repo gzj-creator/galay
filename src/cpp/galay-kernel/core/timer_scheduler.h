@@ -46,6 +46,38 @@
 namespace galay::kernel
 {
 
+namespace detail {
+
+// The wake sequence can advance without a wait. Account for the semaphore
+// token independently and clear it only after the timer thread acquires it.
+class TimerWakeSemaphore {
+public:
+    void signal() noexcept {
+        if (!m_pending.exchange(true, std::memory_order_acq_rel)) {
+            m_semaphore.release();
+        }
+    }
+
+    void wait() noexcept {
+        m_semaphore.acquire();
+        m_pending.store(false, std::memory_order_release);
+    }
+
+    bool wait_until(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (!m_semaphore.try_acquire_until(deadline)) {
+            return false;
+        }
+        m_pending.store(false, std::memory_order_release);
+        return true;
+    }
+
+private:
+    std::binary_semaphore m_semaphore{0};
+    std::atomic<bool> m_pending{false};
+};
+
+} // namespace detail
+
 /** @brief TimerScheduler 线程的等待方式。 */
 enum class TimerSchedulerMode : uint8_t {
     kBlocking,  ///< 阻塞到下一事件，空闲不占 CPU（默认）
@@ -338,7 +370,7 @@ private:
     ThreadSafeTimerManager m_timerManager{GALAY_KERNEL_TIMER_SCHEDULER_TICK_NS};  ///< 线程安全定时轮管理器
     std::atomic<uint32_t> m_wake_seq{0};            ///< 低位为待唤醒合并标志，高 31 位为唤醒代数
 #if !defined(__linux__)
-    std::binary_semaphore m_wake_sem{0};
+    detail::TimerWakeSemaphore m_wake_sem;
 #endif
     std::atomic<uint64_t> m_planned_wake_ns{kAwake}; ///< 定时器线程计划醒来的 steady-clock 纳秒
     std::atomic<bool> m_running{false};             ///< 运行状态

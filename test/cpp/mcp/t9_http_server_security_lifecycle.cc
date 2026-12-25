@@ -196,7 +196,7 @@ int main()
         policy.http_auth.mode = galay::mcp::McpHttpAuthPolicy::Mode::BearerToken;
         policy.http_auth.bearer_token = "v2-keepalive-secret";
         policy.transport.max_keep_alive_requests = 2;
-        server.set_production_policy(policy);
+        if (!server.set_production_policy(policy)) return 1;
 
         std::thread srv_thread([&server] { server.start(); });
         auto stop_srv = [&] { server.stop(); srv_thread.join(); };
@@ -283,37 +283,8 @@ int main()
         }
     }
 
-    // 3. 16-shard HttpSessionStore & HttpConnectionTracker: synchronous 0-frame-alloc + O(1) expiry
+    // 3. HttpConnectionTracker keeps counting requests for an unconnected socket.
     {
-        galay::mcp::detail::HttpSessionStore store;
-        galay::mcp::McpSessionPolicy policy;
-        policy.max_sessions = 2;
-        policy.idle_timeout = std::chrono::milliseconds(100);
-        policy.max_age = std::chrono::milliseconds(220);
-
-        galay::kernel::detail::set_frame_allocation_failure_for_testing(true);
-        const auto s1 = store.create(policy);
-        const auto s2 = store.create(policy);
-        const auto s3_overflow = store.create(policy);
-        const bool touch_ok = s1.has_value() && store.touch(*s1, policy);
-        const bool remove_ok = s2.has_value() && store.remove(*s2, policy);
-        const bool remove_twice = s2.has_value() && store.remove(*s2, policy);
-        galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
-
-        if (!require(s1.has_value() && s2.has_value() &&
-                         !s3_overflow.has_value() &&
-                         s3_overflow.error().code() == galay::mcp::McpErrorCode::kOverload &&
-                         touch_ok && remove_ok && !remove_twice,
-                     "sharded HttpSessionStore failed basic max_sessions / touch / remove checks under 0-frame-alloc")) {
-            return 1;
-        }
-
-        std::this_thread::sleep_for(std::chrono::milliseconds(130));
-        if (!require(!store.touch(*s1, policy), "idle session did not expire")) {
-            return 1;
-        }
-
-        // Unconnected socket in HttpConnectionTracker
         const int unconnected_fd = ::socket(AF_INET, SOCK_STREAM, 0);
         if (!require(unconnected_fd >= 0, "socket failed")) return 1;
         galay::http::HttpConn unconnected_conn{
@@ -326,7 +297,6 @@ int main()
         const auto l2 = tracker.begin_request(unconnected_conn);
         galay::kernel::detail::set_frame_allocation_failure_for_testing(false);
 
-        ::close(unconnected_fd);
         if (!require(!l1.peer.is_valid() && !l1.initialized &&
                          !l2.initialized && l2.keep_alive_requests == 1,
                      "HttpConnectionTracker leaked invalid peer state")) {

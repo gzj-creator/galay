@@ -26,7 +26,6 @@ galay::etcd::EtcdProductionConfig make_production(int64_t retry_attempts)
     production.retry.attempts = static_cast<size_t>(retry_attempts);
     production.retry.initial_backoff = std::chrono::milliseconds(1);
     production.retry.max_backoff = std::chrono::milliseconds(8);
-    production.retry.jitter = false;
     production.connections_per_endpoint = 2;
     return production;
 }

@@ -139,48 +139,6 @@ inline std::vector<std::string> split_comma_separated(const std::string& text) {
     return result;
 }
 
-/**
- * @brief 去除内联注释（尊重引号区域）
- * @param text 输入字符串
- * @param comment_character 注释起始字符
- * @return 去除注释后的字符串
- */
-inline std::string strip_inline_comment(const std::string& text, char comment_character) {
-    bool in_single_quote = false;
-    bool in_double_quote = false;
-    bool escaped = false;
-
-    for (size_t index = 0; index < text.length(); ++index) {
-        char character = text[index];
-
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-
-        if (character == '\\') {
-            escaped = true;
-            continue;
-        }
-
-        if (character == '\'' && !in_double_quote) {
-            in_single_quote = !in_single_quote;
-            continue;
-        }
-
-        if (character == '"' && !in_single_quote) {
-            in_double_quote = !in_double_quote;
-            continue;
-        }
-
-        if (character == comment_character && !in_single_quote && !in_double_quote) {
-            return trim(text.substr(0, index));
-        }
-    }
-
-    return trim(text);
-}
-
 } // namespace galay::utils::parser_detail
 
 #endif // GALAY_UTILS_PARSER_DETAIL_HPP

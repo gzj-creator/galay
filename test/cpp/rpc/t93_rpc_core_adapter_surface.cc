@@ -1,4 +1,4 @@
-#include <galay/cpp/galay-rpc/kernel/rpc_discovery.h>
+#include <galay/cpp/galay-rpc/kernel/rpc_endpoint.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_tls.h>
 
 #ifdef GALAY_RPC_HAS_ETCD

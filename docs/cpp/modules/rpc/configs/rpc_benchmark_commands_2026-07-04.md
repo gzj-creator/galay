@@ -47,7 +47,6 @@ mcpp build --profile benchmark --features rpc,benchmarks
 
 mcpp run --profile benchmark --features rpc,benchmarks benchmark_rpc_unary_loopback_latency -- 100
 mcpp run --profile benchmark --features rpc,benchmarks benchmark_rpc_stream_loopback_latency -- -n 100 -s 128
-mcpp run --profile benchmark --features rpc,benchmarks benchmark_rpc_service_discovery_latency -- -w 4 -d 1 -i 1
 ```
 
 如需跑服务端/客户端 throughput 矩阵，先构建目标，再分别启动服务端和 1 秒短测客户端：

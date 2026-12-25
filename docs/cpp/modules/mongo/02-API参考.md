@@ -142,9 +142,12 @@
 
 ### 4.4 连接与日志控制
 
-- `auto close()`
+- `MongoCloseAwaitable close() noexcept`，等待后取得 `std::expected<void, IOError>`
+- `void close_detached() noexcept`，提交关闭请求后立即返回
 - `bool is_closed() const`
 - 日志入口：`galay::mongo::log::set/get`
+
+关闭请求可跨线程提交。所属 I/O 调度器中断连接上等待的读写并关闭套接字。调度器停止接收任务时，`close()` 返回 `kClosed`。正常停机应先等待连接关闭，再停止调度器。
 
 说明：日志入口使用 `galay::kernel::BaseLogger`，只影响 `galay-mongo` 自身日志。
 

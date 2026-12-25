@@ -174,7 +174,7 @@ def main() -> int:
         ) == "LONG_RUNNING",
         "MPSC prefetch stress benchmark timeout should be LONG_RUNNING",
     )
-    rel = "benchmark_rpc_service_discovery_latency"
+    rel = "benchmark_rpc_connection_pool_endpoint_switching"
     check(not matrix.is_external_dep(rel), f"{rel} should not require an external service")
     check(not matrix.is_long_running(rel), f"{rel} should receive the normal finite benchmark timeout")
     check(

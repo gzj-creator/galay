@@ -1486,13 +1486,36 @@ private:
         kUnavailable, ///< waiter 槽已占用或注册状态无效，返回 kNotReady。
     };
 
+    // The generation and phase share a CAS word. A producer must never
+    // apply a readiness check to a later registration in the same phase.
+    struct WaiterStamp {
+        static constexpr uint64_t kPhaseMask = 0xff;
+        uint64_t value = 0;
+
+        WaiterPhase phase() const noexcept {
+            return static_cast<WaiterPhase>(value & kPhaseMask);
+        }
+
+        WaiterStamp with_phase(WaiterPhase next) const noexcept {
+            return {(value & ~kPhaseMask) | static_cast<uint64_t>(next)};
+        }
+
+        WaiterStamp next_registration() const noexcept {
+            return {(value + kPhaseMask + 1) | static_cast<uint64_t>(WaiterPhase::kRegistering)};
+        }
+
+        bool same_registration(WaiterStamp other) const noexcept {
+            return ((value ^ other.value) & ~kPhaseMask) == 0;
+        }
+    };
+
     struct alignas(::galay::utils::kCacheLineSize) WaitState
     {
         WaitRegistration registration;
         TimeoutTimer::ptr timer;
         std::atomic<TaskState*> owner{nullptr};
         std::atomic<size_t> threshold{1};
-        std::atomic<WaiterPhase> phase{WaiterPhase::kIdle};
+        std::atomic<WaiterStamp> stamp{};
     };
 
     template <UnboundedValue U>
@@ -1607,10 +1630,12 @@ private:
             return WaiterArmResult::kUnavailable;
         }
 
-        WaiterPhase expectedPhase = WaiterPhase::kIdle;
-        if (!m_waiter.phase.compare_exchange_strong(
-                expectedPhase,
-                WaiterPhase::kRegistering,
+        auto expected = m_waiter.stamp.load(std::memory_order_relaxed);
+        const auto registering = expected.next_registration();
+        if (expected.phase() != WaiterPhase::kIdle ||
+            !m_waiter.stamp.compare_exchange_strong(
+                expected,
+                registering,
                 std::memory_order_seq_cst,
                 std::memory_order_seq_cst)) {
             return WaiterArmResult::kUnavailable;
@@ -1637,7 +1662,7 @@ private:
             m_waiter.timer.reset();
             m_waiter.threshold.store(1, std::memory_order_release);
             m_waiter.owner.store(nullptr, std::memory_order_relaxed);
-            m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_seq_cst);
+            m_waiter.stamp.store(registering.with_phase(WaiterPhase::kIdle), std::memory_order_seq_cst);
             return WaiterArmResult::kReady;
         }
         TaskRef registration_task(waiterState, true);
@@ -1649,14 +1674,14 @@ private:
             m_waiter.timer.reset();
             m_waiter.threshold.store(1, std::memory_order_release);
             m_waiter.owner.store(nullptr, std::memory_order_relaxed);
-            m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_seq_cst);
+            m_waiter.stamp.store(registering.with_phase(WaiterPhase::kIdle), std::memory_order_seq_cst);
             return WaiterArmResult::kUnavailable;
         }
 
-        expectedPhase = WaiterPhase::kRegistering;
-        if (!m_waiter.phase.compare_exchange_strong(
-                expectedPhase,
-                WaiterPhase::kArming,
+        expected = registering;
+        if (!m_waiter.stamp.compare_exchange_strong(
+                expected,
+                registering.with_phase(WaiterPhase::kArming),
                 std::memory_order_seq_cst,
                 std::memory_order_seq_cst)) {
             void* registered = static_cast<void*>(registeredState);
@@ -1668,20 +1693,23 @@ private:
             m_waiter.registration.clear_pending_wake();
             m_waiter.threshold.store(1, std::memory_order_release);
             m_waiter.owner.store(nullptr, std::memory_order_relaxed);
-            m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_seq_cst);
-            return expectedPhase == WaiterPhase::kRegisteringPending
+            m_waiter.stamp.store(registering.with_phase(WaiterPhase::kIdle), std::memory_order_seq_cst);
+            return expected.phase() == WaiterPhase::kRegisteringPending
                 ? WaiterArmResult::kReady
                 : WaiterArmResult::kUnavailable;
         }
 
+#ifdef GALAY_SPSC_UNBOUNDED_ARMING_TEST_POINT
+        GALAY_SPSC_UNBOUNDED_ARMING_TEST_POINT();
+#endif
         std::atomic_thread_fence(std::memory_order_seq_cst);
         const size_t secondPublished =
             m_producer.published.load(std::memory_order_acquire);
         const size_t secondConsumed =
             m_consumer.consumed.load(std::memory_order_relaxed);
         if (secondPublished - secondConsumed >= threshold) {
-            void* expected = static_cast<void*>(registeredState);
-            if (m_waiter.registration.clear(expected)) {
+            void* registered = static_cast<void*>(registeredState);
+            if (m_waiter.registration.clear(registered)) {
                 TaskRef releasedRegistration =
                     kernel::detail::TaskRefStorageAccess::adopt_state(registeredState);
             }
@@ -1689,14 +1717,14 @@ private:
             m_waiter.registration.clear_pending_wake();
             m_waiter.threshold.store(1, std::memory_order_release);
             m_waiter.owner.store(nullptr, std::memory_order_relaxed);
-            m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_seq_cst);
+            m_waiter.stamp.store(registering.with_phase(WaiterPhase::kIdle), std::memory_order_seq_cst);
             return WaiterArmResult::kReady;
         }
 
-        expectedPhase = WaiterPhase::kArming;
-        if (m_waiter.phase.compare_exchange_strong(
-                expectedPhase,
-                WaiterPhase::kArmed,
+        expected = registering.with_phase(WaiterPhase::kArming);
+        if (m_waiter.stamp.compare_exchange_strong(
+                expected,
+                registering.with_phase(WaiterPhase::kArmed),
                 std::memory_order_seq_cst,
                 std::memory_order_seq_cst)) {
             return WaiterArmResult::kSuspended;
@@ -1711,7 +1739,7 @@ private:
         m_waiter.registration.clear_pending_wake();
         m_waiter.threshold.store(1, std::memory_order_release);
         m_waiter.owner.store(nullptr, std::memory_order_relaxed);
-        m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_seq_cst);
+        m_waiter.stamp.store(registering.with_phase(WaiterPhase::kIdle), std::memory_order_seq_cst);
         return WaiterArmResult::kReady;
     }
 
@@ -1724,8 +1752,10 @@ private:
             return false;
         }
 
-        WaiterPhase phase = m_waiter.phase.load(std::memory_order_acquire);
-        for (;;) {
+        auto stamp = m_waiter.stamp.load(std::memory_order_acquire);
+        const auto registration = stamp;
+        while (stamp.same_registration(registration)) {
+            const auto phase = stamp.phase();
             if (phase == WaiterPhase::kCompleted) {
                 TaskState* expectedOwner = waiterState;
                 if (!m_waiter.owner.compare_exchange_strong(
@@ -1736,13 +1766,13 @@ private:
                     return false;
                 }
                 // Idle 是唯一允许下一个 awaiter 复用 timer/threshold/registration 的发布点。
-                m_waiter.phase.store(WaiterPhase::kIdle, std::memory_order_release);
+                m_waiter.stamp.store(stamp.with_phase(WaiterPhase::kIdle), std::memory_order_release);
                 return true;
             }
             if (phase == WaiterPhase::kArmed) {
-                if (!m_waiter.phase.compare_exchange_weak(
-                        phase,
-                        WaiterPhase::kWaking,
+                if (!m_waiter.stamp.compare_exchange_weak(
+                        stamp,
+                        stamp.with_phase(WaiterPhase::kWaking),
                         std::memory_order_acq_rel,
                         std::memory_order_acquire)) {
                     continue;
@@ -1757,9 +1787,8 @@ private:
                 }
                 m_waiter.registration.clear_pending_wake();
                 m_waiter.threshold.store(1, std::memory_order_release);
-                m_waiter.phase.store(WaiterPhase::kCompleted,
-                                     std::memory_order_release);
-                phase = WaiterPhase::kCompleted;
+                stamp = stamp.with_phase(WaiterPhase::kCompleted);
+                m_waiter.stamp.store(stamp, std::memory_order_release);
                 continue;
             }
             if (phase == WaiterPhase::kIdle) {
@@ -1776,37 +1805,35 @@ private:
             GALAY_SPSC_UNBOUNDED_RECLAIM_WAIT_TEST_POINT();
 #endif
             channel_detail::channel_cpu_pause_yield_on_apple();
-            phase = m_waiter.phase.load(std::memory_order_acquire);
+            stamp = m_waiter.stamp.load(std::memory_order_acquire);
         }
+        return false;
     }
 
-    void wake_published_waiter() noexcept
+    void wake_published_waiter(WaiterStamp stamp) noexcept
     {
-        WaiterPhase phase = m_waiter.phase.load(std::memory_order_seq_cst);
+#ifdef GALAY_SPSC_UNBOUNDED_BEFORE_WAKE_TEST_POINT
+        GALAY_SPSC_UNBOUNDED_BEFORE_WAKE_TEST_POINT();
+#endif
+        const auto registration = stamp;
         for (;;) {
-            if (phase == WaiterPhase::kIdle ||
-                phase == WaiterPhase::kRegistering ||
-                phase == WaiterPhase::kRegisteringPending ||
-                phase == WaiterPhase::kArmingPending ||
-                phase == WaiterPhase::kWaking ||
-                phase == WaiterPhase::kCompleted) {
+            if (!stamp.same_registration(registration)) {
                 return;
             }
-            if (phase == WaiterPhase::kArming) {
-                if (m_waiter.phase.compare_exchange_weak(
-                        phase,
-                        WaiterPhase::kArmingPending,
-                        std::memory_order_seq_cst,
-                        std::memory_order_seq_cst)) {
-                    return;
-                }
-                continue;
+            const auto phase = stamp.phase();
+            if (phase != WaiterPhase::kArming && phase != WaiterPhase::kArmed) {
+                return;
             }
-            if (m_waiter.phase.compare_exchange_weak(
-                    phase,
-                    WaiterPhase::kWaking,
+            const auto next = phase == WaiterPhase::kArming
+                ? WaiterPhase::kArmingPending : WaiterPhase::kWaking;
+            if (m_waiter.stamp.compare_exchange_weak(
+                    stamp,
+                    stamp.with_phase(next),
                     std::memory_order_seq_cst,
                     std::memory_order_seq_cst)) {
+                if (next == WaiterPhase::kArmingPending) {
+                    return;
+                }
                 break;
             }
         }
@@ -1828,7 +1855,7 @@ private:
         m_waiter.registration.clear_pending_wake();
         m_waiter.threshold.store(1, std::memory_order_release);
         // Completed 是完成方最后一次 channel 访问；原 await_resume 负责回收为 Idle。
-        m_waiter.phase.store(WaiterPhase::kCompleted, std::memory_order_release);
+        m_waiter.stamp.store(stamp.with_phase(WaiterPhase::kCompleted), std::memory_order_release);
         if (!operationWon) {
             return;
         }
@@ -1854,8 +1881,8 @@ private:
                         size_t published,
                         bool immediately) noexcept
     {
-        WaiterPhase phase = m_waiter.phase.load(std::memory_order_seq_cst);
-        if (phase == WaiterPhase::kRegistering) {
+        auto stamp = m_waiter.stamp.load(std::memory_order_seq_cst);
+        if (stamp.phase() == WaiterPhase::kRegistering) {
             if (!immediately) {
                 return;
             }
@@ -1866,19 +1893,18 @@ private:
             if (published - consumed == 0) {
                 return;
             }
-            if (m_waiter.phase.compare_exchange_strong(
-                    phase,
-                    WaiterPhase::kRegisteringPending,
+            const auto registration = stamp;
+            if (m_waiter.stamp.compare_exchange_strong(
+                    stamp,
+                    stamp.with_phase(WaiterPhase::kRegisteringPending),
                     std::memory_order_seq_cst,
-                    std::memory_order_seq_cst)) {
+                    std::memory_order_seq_cst) ||
+                !stamp.same_registration(registration)) {
                 return;
             }
         }
-        if (phase == WaiterPhase::kIdle ||
-            phase == WaiterPhase::kRegisteringPending ||
-            phase == WaiterPhase::kArmingPending ||
-            phase == WaiterPhase::kWaking ||
-            phase == WaiterPhase::kCompleted) {
+        if (stamp.phase() != WaiterPhase::kArming &&
+            stamp.phase() != WaiterPhase::kArmed) {
             return;
         }
         const size_t threshold = m_waiter.threshold.load(std::memory_order_acquire);
@@ -1890,7 +1916,7 @@ private:
         }
         if (immediately ||
             (previousAvailable < threshold && currentAvailable >= threshold)) {
-            wake_published_waiter();
+            wake_published_waiter(stamp);
             return;
         }
 
@@ -1900,7 +1926,7 @@ private:
             const size_t remainingAvailable = published - currentConsumed;
             if (remainingAvailable != 0 &&
                 (immediately || remainingAvailable >= threshold)) {
-                wake_published_waiter();
+                wake_published_waiter(stamp);
             }
         }
     }

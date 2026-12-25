@@ -236,7 +236,7 @@ BenchmarkResult run_stdio_registration(std::size_t registrations,
     };
 }
 
-BenchmarkResult run_http_registration(std::size_t registrations,
+std::expected<BenchmarkResult, galay::mcp::McpError> run_http_registration(std::size_t registrations,
                                      const std::string& schemaTemplate,
                                      const std::vector<galay::mcp::v2::PromptArgument>& argumentsTemplate)
 {
@@ -256,19 +256,25 @@ BenchmarkResult run_http_registration(std::size_t registrations,
         std::string schema = schemaTemplate;
         std::vector<galay::mcp::v2::PromptArgument> arguments = argumentsTemplate;
 
-        server.add_tool("http-tool-" + suffix,
+        if (auto result = server.add_tool("http-tool-" + suffix,
                        "HTTP tool " + suffix,
                        std::move(schema),
-                       std::move(tool));
-        server.add_resource("mem://http/" + suffix,
+                       std::move(tool)); !result) {
+            return std::unexpected(result.error());
+        }
+        if (auto result = server.add_resource("mem://http/" + suffix,
                            "http-resource-" + suffix,
                            "HTTP resource " + suffix,
                            "text/plain",
-                           std::move(resource));
-        server.add_prompt("http-prompt-" + suffix,
+                           std::move(resource)); !result) {
+            return std::unexpected(result.error());
+        }
+        if (auto result = server.add_prompt("http-prompt-" + suffix,
                          "HTTP prompt " + suffix,
                          std::move(arguments),
-                         std::move(prompt));
+                         std::move(prompt)); !result) {
+            return std::unexpected(result.error());
+        }
     }
     const auto end = std::chrono::steady_clock::now();
 
@@ -296,15 +302,19 @@ int main(int argc, char** argv)
 
     const auto stdio = run_stdio_registration(registrations, schema, arguments);
     const auto http = run_http_registration(registrations, schema, arguments);
-    const auto totalCopies = stdio.callableCopies + http.callableCopies;
+    if (!http) {
+        std::cerr << http.error().message() << '\n';
+        return 1;
+    }
+    const auto totalCopies = stdio.callableCopies + http->callableCopies;
 
     std::cout << "MCP registration move pressure registrations per server: " << registrations << '\n';
     std::cout << "Schema bytes per tool: " << schema.size() << '\n';
     std::cout << "Prompt arguments per prompt: " << arguments.size() << '\n';
     std::cout << "Stdio registration elapsed: " << stdio.elapsedUs << " us\n";
     std::cout << "Stdio callable copies: " << stdio.callableCopies << '\n';
-    std::cout << "HTTP registration elapsed: " << http.elapsedUs << " us\n";
-    std::cout << "HTTP callable copies: " << http.callableCopies << '\n';
+    std::cout << "HTTP registration elapsed: " << http->elapsedUs << " us\n";
+    std::cout << "HTTP callable copies: " << http->callableCopies << '\n';
     std::cout << "Total callable copies: " << totalCopies << '\n';
 
     if (totalCopies != 0) {

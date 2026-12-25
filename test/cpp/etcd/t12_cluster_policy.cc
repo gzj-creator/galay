@@ -41,7 +41,6 @@ int main()
     production.retry.attempts = 4;
     production.retry.initial_backoff = std::chrono::milliseconds(10);
     production.retry.max_backoff = std::chrono::milliseconds(40);
-    production.retry.jitter = false;
 
     EtcdClusterState state(production);
 
@@ -184,7 +183,6 @@ int main()
 
     EtcdProductionConfig sticky_leader = production;
     sticky_leader.endpoint_policy = EtcdEndpointPolicy::StickyLeader;
-    sticky_leader.prefer_leader = true;
     EtcdClusterState sticky_leader_state(sticky_leader);
     sticky_leader_state.mark_success(
         2,

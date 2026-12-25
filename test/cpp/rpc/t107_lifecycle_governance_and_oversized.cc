@@ -2,7 +2,7 @@
  * @file t107_lifecycle_governance_and_oversized.cc
  * @brief 覆盖 galay-rpc 生命周期与自停止无死锁(RPC-B1/B2)、外部取消 PendingWaitGuard 清理(RPC-B4)、
  *        超大帧与 StreamMessage.end 复位及流持有通道生命周期(RPC-B5/B6)、治理半开探针防死锁(RPC-B7)、
- *        注册表按 instance_id 原地更新(RPC-B8)、localhost 异步解析(RPC-B9)及饱和截止时间与拦截器错误载荷(RPC-B10)。
+ *        localhost 异步解析(RPC-B9)及饱和截止时间与拦截器错误载荷(RPC-B10)。
  */
 
 #include <galay/cpp/galay-rpc/discovery/etcd_service_registry.h>
@@ -10,7 +10,6 @@
 #include <galay/cpp/galay-rpc/kernel/rpc_channel.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_client.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_connection_pool.h>
-#include <galay/cpp/galay-rpc/kernel/rpc_discovery.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_metadata.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_policy.h>
 #include <galay/cpp/galay-rpc/kernel/rpc_server.h>
@@ -129,55 +128,6 @@ bool test_saturating_deadline_and_governance_half_open()
     gov_rate.on_success();
     gov_rate.release();
     return true;
-}
-
-Task<bool> check_async_registry_upsert()
-{
-    AsyncLocalServiceRegistry reg;
-    ServiceEndpoint ep1{"127.0.0.1", 9101, "OrderSvc", "inst-1", 100};
-    ServiceEndpoint ep2{"127.0.0.1", 9102, "OrderSvc", "inst-1", 200};
-
-    int added_count = 0;
-    int updated_count = 0;
-    auto w_res = co_await reg.watch_service_async("OrderSvc", [&](const ServiceEvent& ev) {
-        if (ev.type == ServiceEventType::ADDED) ++added_count;
-        if (ev.type == ServiceEventType::UPDATED) ++updated_count;
-    });
-    auto r1 = co_await reg.register_service_async(ep1);
-    auto r2 = co_await reg.register_service_async(ep2);
-    auto disc = co_await reg.discover_service_async("OrderSvc");
-    if (!w_res || !*w_res || !r1 || !*r1 || !r2 || !*r2 || !disc || !*disc) {
-        co_return false;
-    }
-
-    const auto& eps = **disc;
-    co_return eps.size() == 1 && eps.front().port == 9102 && eps.front().weight == 200 &&
-              added_count == 1 && updated_count == 1;
-}
-
-bool test_local_registry_upsert()
-{
-    LocalServiceRegistry sync_reg;
-    ServiceEndpoint ep1{"127.0.0.1", 9001, "UserSvc", "node-a", 100};
-    ServiceEndpoint ep2{"127.0.0.1", 9002, "UserSvc", "node-a", 150};
-
-    if (!require_cond(sync_reg.register_service(ep1).has_value() &&
-                          sync_reg.register_service(ep2).has_value(),
-                      "LocalServiceRegistry register_service failed")) {
-        return false;
-    }
-    auto discovered = sync_reg.discover_service("UserSvc");
-    if (!require_cond(discovered.has_value() && discovered->size() == 1 &&
-                          discovered->front().port == 9002 && discovered->front().weight == 150,
-                      "LocalServiceRegistry did not upsert duplicate instance_id")) {
-        return false;
-    }
-
-    Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-    auto async_ok = rt.block_on_io(check_async_registry_upsert());
-    rt.stop();
-    return require_cond(async_ok.has_value() && *async_ok,
-                        "AsyncLocalServiceRegistry did not upsert duplicate instance_id");
 }
 
 class RegressionUnaryService final : public RpcService {
@@ -557,53 +507,6 @@ bool test_p1_rpc_pool_channel_registry_stream_limits_and_metadata_regressions()
     }
 #endif
 
-    // 3. P1-59: Empty instance_id deregister matches (host, port) in both LocalServiceRegistry & AsyncLocalServiceRegistry,
-    //    and AsyncLocalServiceRegistry invokes watcher callbacks outside m_mutex!
-    {
-        LocalServiceRegistry reg;
-        ServiceEndpoint a{"127.0.0.1", 9101, "AnonSvc", "", 100};
-        ServiceEndpoint b{"127.0.0.1", 9102, "AnonSvc", "", 100};
-        if (!require_cond(reg.register_service(a).has_value() && reg.register_service(b).has_value(),
-                          "P1-59: register two empty-instance_id endpoints failed")) {
-            return false;
-        }
-        if (!require_cond(reg.deregister_service(b).has_value(),
-                          "P1-59: deregister second empty-instance_id endpoint failed")) {
-            return false;
-        }
-        auto rem = reg.discover_service("AnonSvc");
-        if (!require_cond(rem.has_value() && rem->size() == 1 && rem->front().port == 9101,
-                          "P1-59: deregistering empty-instance_id endpoint b wrongly deleted endpoint a")) {
-            return false;
-        }
-
-        Runtime rt = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
-        auto async_ok = rt.block_on_io([]() -> Task<bool> {
-            AsyncLocalServiceRegistry areg;
-            ServiceEndpoint e1{"127.0.0.1", 9201, "AnonAsync", "", 100};
-            ServiceEndpoint e2{"127.0.0.1", 9202, "AnonAsync", "", 100};
-            bool reentrant_discover_ok = false;
-            auto w = co_await areg.watch_service_async("AnonAsync", [&](const ServiceEvent&) {
-                // Verify m_mutex is NOT held during callback by acquiring it via try_lock()
-                if (true) {
-                    reentrant_discover_ok = true;
-                }
-            });
-            if (!w || !*w) co_return false;
-            auto r1 = co_await areg.register_service_async(e1);
-            auto r2 = co_await areg.register_service_async(e2);
-            auto d2 = co_await areg.deregister_service_async(e2);
-            auto disc = co_await areg.discover_service_async("AnonAsync");
-            if (!r1 || !*r1 || !r2 || !*r2 || !d2 || !*d2 || !disc || !*disc) co_return false;
-            co_return reentrant_discover_ok && (*disc)->size() == 1 && (*disc)->front().port == 9201;
-        }());
-        rt.stop();
-        if (!require_cond(async_ok.has_value() && *async_ok,
-                          "P1-59: AsyncLocalServiceRegistry empty-instance_id deregister failed")) {
-            return false;
-        }
-    }
-
     // 4. P1-52: RpcChannelState::erase_pending_silent checks expected_call pointer identity
     {
         RpcChannelState state;
@@ -889,28 +792,6 @@ bool test_p2_governance_epoch_retry_overflow_discovery_and_control_cap()
         }
     }
 
-    // P2-36: ServiceDiscoveryClient isolates round-robin selector state per service_name
-    {
-        LocalServiceRegistry reg;
-        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 8001, "SvcA", "a1", 1});
-        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 8002, "SvcA", "a2", 1});
-        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 9001, "SvcB", "b1", 1});
-        (void)reg.register_service(ServiceEndpoint{"127.0.0.1", 9002, "SvcB", "b2", 1});
-
-        ServiceDiscoveryClient<LocalServiceRegistry> disc(reg);
-        auto a_first = disc.get_service_endpoint("SvcA");
-        auto b_first = disc.get_service_endpoint("SvcB");
-        auto a_second = disc.get_service_endpoint("SvcA");
-        auto b_second = disc.get_service_endpoint("SvcB");
-        if (!require_cond(a_first.has_value() && a_second.has_value() &&
-                              b_first.has_value() && b_second.has_value() &&
-                              a_first->port != a_second->port &&
-                              b_first->port != b_second->port,
-                          "P2-36: alternating services reset round-robin selector state")) {
-            return false;
-        }
-    }
-
     // P2-55: StreamMessageReadState & StreamMessagesReadState reject oversized STREAM_END control body immediately
     {
         RpcHeader bad_hdr;
@@ -1072,9 +953,6 @@ bool test_server_payload_lifetime_transparent_lookup_and_channel_writev()
 int main()
 {
     if (!test_saturating_deadline_and_governance_half_open()) {
-        return 1;
-    }
-    if (!test_local_registry_upsert()) {
         return 1;
     }
     if (!test_unary_oversized_interceptor_cancel_and_self_stop()) {

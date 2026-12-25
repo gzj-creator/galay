@@ -61,8 +61,6 @@ struct RpcConnectionPoolConfig {
     size_t max_connections_per_endpoint = 1;  ///< 单endpoint最大逻辑连接数，0会规范化为1
     size_t max_in_flight_per_connection = 1;  ///< 单逻辑连接允许的最大并发租约数，0会规范化为1
     size_t max_waiters_per_endpoint = 64;     ///< 单endpoint最大等待协程数
-    std::chrono::milliseconds idle_ttl{0};    ///< 预留：空闲连接最大保留时间，0表示不主动淘汰
-    std::chrono::milliseconds max_lifetime{0};///< 预留：连接最大生命周期，0表示不按寿命淘汰
 };
 
 /**

@@ -70,16 +70,8 @@ int main()
                  "default request timeout should be disabled for backward compatibility")) {
         return 1;
     }
-    if (!require(policy.timeouts.initialize_timeout == std::chrono::milliseconds::zero(),
-                 "default initialize timeout should be disabled for backward compatibility")) {
-        return 1;
-    }
     if (!require(!policy.timeouts.request_timeout_enabled(),
                  "request timeout helper disagrees with default disabled timeout")) {
-        return 1;
-    }
-    if (!require(!policy.timeouts.initialize_timeout_enabled(),
-                 "initialize timeout helper disagrees with default disabled timeout")) {
         return 1;
     }
     if (!require(policy.http_auth.mode == McpHttpAuthPolicy::Mode::Disabled,
@@ -88,10 +80,6 @@ int main()
     }
     if (!require(!policy.http_auth.enabled(),
                  "HTTP auth enabled helper disagrees with default disabled mode")) {
-        return 1;
-    }
-    if (!require(!policy.session.strict_http_sessions,
-                 "HTTP sessions must remain loose by default for backward compatibility")) {
         return 1;
     }
 

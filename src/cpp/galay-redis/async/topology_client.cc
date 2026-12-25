@@ -489,11 +489,12 @@ namespace galay::redis
             return true;
         }
 
-        template <typename NodeHandleT, typename ClientT>
-        ClientT* choose_read_client_raw(RedisReadPolicy policy,
-                                        ClientT* master,
-                                        const std::vector<std::shared_ptr<NodeHandleT>>& replicas,
-                                        std::atomic<size_t>& read_cursor) noexcept
+        template <typename Node>
+        std::shared_ptr<Node> select_read_node(
+            RedisReadPolicy policy,
+            const std::shared_ptr<Node>& master,
+            const std::vector<std::shared_ptr<Node>>& replicas,
+            std::atomic<size_t>& read_cursor) noexcept
         {
             if (policy == RedisReadPolicy::MasterOnly) {
                 return master;
@@ -510,17 +511,46 @@ namespace galay::redis
                     const size_t idx = (base + i) % total;
                     const auto& handle = replicas[idx];
                     if (handle && handle->client && handle->client->is_connected()) {
-                        return handle->client.get();
+                        return handle;
                     }
                 }
             }
             for (size_t i = 0; i < total; ++i) {
                 const size_t idx = (base + i) % total;
                 if (replicas[idx] && replicas[idx]->client) {
-                    return replicas[idx]->client.get();
+                    return replicas[idx];
                 }
             }
             return policy == RedisReadPolicy::ReplicaOnly ? nullptr : master;
+        }
+
+        template <typename Node>
+        Task<RedisCommandResult> batch_on_node(
+            std::shared_ptr<Node> node,
+            RedisEncodedCommand batch,
+            std::optional<std::chrono::milliseconds> timeout)
+        {
+            if (!node || !node->client) {
+                co_return std::unexpected(
+                    RedisError(RedisErrorType::kConnection, "No target node available for Redis batch"));
+            }
+            if (auto locked = co_await node->io_mutex.lock(); !locked) {
+                co_return std::unexpected(
+                    RedisError(RedisErrorType::kInternal, std::string(locked.error().message())));
+            }
+            AsyncMutexUnlockGuard guard(&node->io_mutex);
+
+            auto exchange = node->client->command(std::move(batch));
+            auto result = timeout
+                ? (co_await std::move(exchange).timeout(*timeout))
+                : (co_await exchange);
+            if (!result) {
+                if (!node->client->is_connected() || is_retryable_topology_error(result.error())) {
+                    node->readonly_enabled = false;
+                }
+                co_return std::unexpected(std::move(result.error()));
+            }
+            co_return std::move(*result).value_or(std::vector<RedisValue>{});
         }
 
         void assign_atomic_slot_range(std::array<std::atomic<int16_t>, 16384>& slot_owner,
@@ -836,32 +866,6 @@ namespace galay::redis
                     state.slot_owner, static_cast<int16_t>(node_index), slot_start, slot_end);
             }
             state.slot_cache_ready.store(true, std::memory_order_release);
-        }
-
-        template <typename ClientT, typename MakeClientFn>
-        ClientT* cluster_select_batch_client(
-            detail::ClusterTopologyState<ClientT>& state,
-            uint16_t slot,
-            MakeClientFn&& make_client)
-        {
-            if (const auto snap = state.load_snapshot(); snap) {
-                if (const auto* route = select_cluster_route_by_slot(state, *snap, slot);
-                    route != nullptr && route->node && route->node->client) {
-                    return route->node->client.get();
-                }
-            }
-            if (ClientT* existing_fb = state.fallback_client_raw.load(std::memory_order_acquire)) {
-                return existing_fb;
-            }
-            auto candidate_fb = make_client();
-            detail::TopologyWriterLock::Guard guard(state.writer_lock);
-            if (ClientT* existing_fb = state.fallback_client_raw.load(std::memory_order_acquire)) {
-                return existing_fb;
-            }
-            ClientT* raw = candidate_fb.get();
-            state.fallback_client_owned = std::move(candidate_fb);
-            state.fallback_client_raw.store(raw, std::memory_order_release);
-            return raw;
         }
 
         template <typename ClientT, typename MakeClientFn>
@@ -2043,27 +2047,24 @@ namespace galay::redis
     }
 
     template <typename ClientT>
-    auto BasicRedisMasterSlaveClient<ClientT>::batch(
+    Task<RedisCommandResult> BasicRedisMasterSlaveClient<ClientT>::batch(
         std::span<const RedisCommandView> commands,
-        bool prefer_read) -> ExchangeOperationType
+        bool prefer_read,
+        std::optional<std::chrono::milliseconds> timeout)
     {
-        ClientT* client = prefer_read ? choose_read_client() : ensure_master();
-        if (client == nullptr) {
-            return ensure_master()->make_error_exchange(
-                RedisError(RedisErrorType::kConnection, "No replica available for ReplicaOnly policy"));
-        }
-        return client->batch(commands);
+        auto node = prefer_read ? choose_read_node() : ensure_master_node();
+        return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout);
     }
 
     template <typename ClientT>
-    ClientT* BasicRedisMasterSlaveClient<ClientT>::choose_read_client()
+    auto BasicRedisMasterSlaveClient<ClientT>::choose_read_node() -> std::shared_ptr<NodeHandle>
     {
         const auto master_node = ensure_master_node();
         const auto snap = m_state->load_snapshot();
         static const std::vector<std::shared_ptr<NodeHandle>> kEmpty;
-        return choose_read_client_raw(
+        return select_read_node(
             m_read_policy,
-            master_node->client.get(),
+            master_node,
             snap ? snap->replicas : kEmpty,
             m_state->read_cursor);
     }
@@ -2350,18 +2351,16 @@ namespace galay::redis
     }
 
     template <typename ClientT>
-    auto BasicRedisClusterClient<ClientT>::batch(
+    Task<RedisCommandResult> BasicRedisClusterClient<ClientT>::batch(
         std::span<const RedisCommandView> commands,
-        std::string routing_key) -> ExchangeOperationType
+        std::string routing_key,
+        std::optional<std::chrono::milliseconds> timeout)
     {
-        if (routing_key.empty() && !commands.empty() && !commands.front().args.empty()) {
-            routing_key.assign(commands.front().args.front());
-        }
-        const uint16_t slot = routing_key.empty() ? uint16_t{0} : key_slot(routing_key);
-        auto* target_client = cluster_select_batch_client(*m_state, slot, [this] {
-            return make_node_client();
-        });
-        return target_client->batch(commands);
+        const std::string_view key = !routing_key.empty() ? std::string_view(routing_key) :
+            (!commands.empty() && !commands.front().args.empty() ? commands.front().args.front() :
+                std::string_view{});
+        auto node = choose_node_handle_by_slot(key.empty() ? uint16_t{0} : compute_key_slot(key));
+        return batch_on_node(std::move(node), detail::encode_batch_command(commands), timeout);
     }
 
     template <typename ClientT>

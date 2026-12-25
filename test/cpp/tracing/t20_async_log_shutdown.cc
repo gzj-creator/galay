@@ -5,6 +5,7 @@
 #include <cassert>
 #include <chrono>
 #include <future>
+#include <iostream>
 #include <thread>
 #include <vector>
 
@@ -25,6 +26,37 @@ struct GateSink final : LogSink {
     std::atomic<bool> release{false};
     std::atomic<unsigned> written{0};
 };
+
+class BlockingConsoleBuffer final : public std::streambuf {
+public:
+    std::promise<void> entered;
+    std::atomic<bool> release{false};
+
+protected:
+    std::streamsize xsputn(const char*, std::streamsize size) override {
+        entered.set_value();
+        release.wait(false);
+        return size;
+    }
+};
+
+void check_default_console_write_is_asynchronous()
+{
+    BlockingConsoleBuffer output;
+    auto entered = output.entered.get_future();
+    auto* previous = std::cout.rdbuf(&output);
+    auto writer = std::async(std::launch::async, [] {
+        default_logger().write(LogRecord(LogLevel::kInfo, "slow default console"));
+    });
+    const bool reached_console = entered.wait_for(5s) == std::future_status::ready;
+    const bool writer_returned = writer.wait_for(500ms) == std::future_status::ready;
+    output.release.store(true);
+    output.release.notify_one();
+    writer.get();
+    default_logger().clear_sinks();
+    [[maybe_unused]] auto* restored = std::cout.rdbuf(previous);
+    assert(reached_console && writer_returned);
+}
 
 void check_in_flight_flush()
 {
@@ -88,6 +120,7 @@ void check_snapshot_retirement()
 
 int main()
 {
+    check_default_console_write_is_asynchronous();
     check_in_flight_flush();
     check_snapshot_retirement();
     for (int i = 0; i < 32; ++i) check_shutdown();

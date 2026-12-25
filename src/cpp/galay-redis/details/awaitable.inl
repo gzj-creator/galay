@@ -131,31 +131,11 @@
             return;
         }
 
-        static thread_local protocol::RespEncoder encoder;
-        size_t encoded_bytes = 0;
-        for (const auto& cmd_view : commands) {
-            encoded_bytes += !cmd_view.encoded.empty()
-                                 ? cmd_view.encoded.size()
-                                 : detail::estimate_resp_command_bytes(cmd_view.command, cmd_view.args);
-        }
-
-        uint8_t batch_flags = kRedisCmdFlagKnown;
-        bool all_commands_named = true;
-        encoded_cmd.reserve(encoded_bytes);
-        for (const auto& cmd_view : commands) {
-            if (!cmd_view.command.empty()) {
-                batch_flags = detail::advance_redis_command_state_flags(batch_flags, cmd_view.command);
-            } else {
-                all_commands_named = false;
-            }
-            if (!cmd_view.encoded.empty()) {
-                encoded_cmd.append(cmd_view.encoded.data(), cmd_view.encoded.size());
-            } else {
-                encoder.append_command_fast(encoded_cmd, cmd_view.command, cmd_view.args);
-            }
-        }
-
-        if (all_commands_named && (batch_flags & kRedisCmdFlagHasPubSub) == 0) {
+        auto batch = detail::encode_batch_command(commands);
+        encoded_cmd = std::move(batch.encoded);
+        const auto batch_flags = batch.state_flags;
+        if ((batch_flags & kRedisCmdFlagKnown) != 0 &&
+            (batch_flags & kRedisCmdFlagHasPubSub) == 0) {
             sets_transaction = (batch_flags & kRedisCmdFlagSetsTx) != 0;
             clears_transaction = (batch_flags & kRedisCmdFlagClearsTx) != 0;
             sets_watch = (batch_flags & kRedisCmdFlagSetsWatch) != 0;

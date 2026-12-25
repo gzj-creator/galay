@@ -35,7 +35,6 @@ export extern "C++" {
 #include "../encoding/huffman.hpp"
 #include "../algorithm/mvcc.hpp"
 #include "../app/app.hpp"
-#include "../config/parser.hpp"
 #include "../config/parser_manager.hpp"
 #include "../system/process.hpp"
 #include "../system/cpu.hpp"

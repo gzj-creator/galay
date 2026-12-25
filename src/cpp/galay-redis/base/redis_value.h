@@ -325,22 +325,6 @@ namespace galay::redis
         protocol::RedisReply m_reply;
     };
 
-    /**
-     * @brief 异步 Redis 值类
-     */
-    class RedisAsyncValue : public RedisValue
-    {
-    public:
-        RedisAsyncValue();
-        explicit RedisAsyncValue(protocol::RedisReply reply);
-        RedisAsyncValue(RedisAsyncValue&& other) noexcept;
-        RedisAsyncValue& operator=(RedisAsyncValue&& other) noexcept;
-        RedisAsyncValue(const RedisAsyncValue&) = delete;
-        RedisAsyncValue& operator=(const RedisAsyncValue&) = delete;
-        [[nodiscard]] RedisAsyncValue clone() const;
-        ~RedisAsyncValue() = default;
-    };
-
 } // namespace galay::redis
 
 #endif // GALAY_REDIS_VALUE_H

@@ -359,7 +359,6 @@ namespace galay::redis
         const protocol::RespParser& parser() const { return m_parser; }
         galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() { return m_ring_buffer; }
         const galay::utils::RingBuffer<Strategy, std::dynamic_extent>& ring_buffer() const { return m_ring_buffer; }
-        std::string& parse_buffer() noexcept { return m_parse_buffer; }
         const AsyncRedisConfig& async_config() const { return m_config; }
         detail::RedisConnectionStateTracker& state_tracker() noexcept { return m_state_tracker; }
         const detail::RedisConnectionStateTracker& state_tracker() const noexcept { return m_state_tracker; }
@@ -406,7 +405,6 @@ namespace galay::redis
             m_state.store(closed ? ConnectionState::kClosed : ConnectionState::kIdle, std::memory_order_release);
             if (closed) {
                 m_ring_buffer.clear();
-                m_parse_buffer.clear();
                 m_parser.reset();
                 m_state_tracker.reset();
             }
@@ -447,7 +445,6 @@ namespace galay::redis
         AsyncTcpSocket m_socket;                                               ///< TCP 套接字
         AsyncRedisConfig m_config;                                             ///< 异步配置
         galay::utils::RingBuffer<Strategy, std::dynamic_extent> m_ring_buffer; ///< 接收环形缓冲区
-        std::string m_parse_buffer;                                            ///< 兼容保留缓冲区
         PushHandler m_push_handler;                                            ///< RESP3 主动推送回调
         detail::RedisConnectionStateTracker m_state_tracker;                   ///< 订阅/事务状态追踪
         IOScheduler* m_scheduler;                                              ///< IO 调度器

@@ -110,24 +110,13 @@ bool exercise_reader_writer_move(size_t iteration)
 bool exercise_session_and_upgrader_state(size_t)
 {
     AsyncTcpSocket socket;
-    WsRingBuffer ring(4096);
     WsUrl url = make_local_url();
     WsReaderSetting reader_setting;
     WsWriterSetting writer_setting = WsWriterSetting::by_client();
-    std::unique_ptr<WsConnImpl<AsyncTcpSocket>> ws_conn;
 
     WsSessionImpl<AsyncTcpSocket> session(socket, url, writer_setting, 4096, reader_setting);
     WsSessionUpgraderImpl<AsyncTcpSocket> session_upgrader = session.upgrade();
     WsSessionUpgraderImpl<AsyncTcpSocket> moved_session_upgrader(std::move(session_upgrader));
-
-    WsUpgraderImpl<AsyncTcpSocket> client_upgrader(
-        &socket,
-        &ring,
-        url,
-        reader_setting,
-        writer_setting,
-        &ws_conn);
-    WsUpgraderImpl<AsyncTcpSocket> moved_client_upgrader(std::move(client_upgrader));
 
     return !session.is_upgraded();
 }

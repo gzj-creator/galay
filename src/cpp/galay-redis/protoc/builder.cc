@@ -21,6 +21,40 @@ namespace galay::redis
         }
     } // namespace
 
+    namespace detail
+    {
+        RedisEncodedCommand encode_batch_command(std::span<const RedisCommandView> commands)
+        {
+            const protocol::RespEncoder encoder;
+            size_t encoded_bytes = 0;
+            for (const auto& cmd : commands) {
+                encoded_bytes += cmd.encoded.empty()
+                    ? encoder.estimate_command_bytes(cmd.command, cmd.args)
+                    : cmd.encoded.size();
+            }
+
+            RedisEncodedCommand batch({}, commands.size(), kRedisCmdFlagKnown);
+            bool all_commands_named = !commands.empty();
+            batch.encoded.reserve(encoded_bytes);
+            for (const auto& cmd : commands) {
+                if (cmd.command.empty()) {
+                    all_commands_named = false;
+                } else {
+                    batch.state_flags = advance_redis_command_state_flags(batch.state_flags, cmd.command);
+                }
+                if (cmd.encoded.empty()) {
+                    encoder.append_command_fast(batch.encoded, cmd.command, cmd.args);
+                } else {
+                    batch.encoded.append(cmd.encoded);
+                }
+            }
+            if (!all_commands_named) {
+                batch.state_flags = 0;
+            }
+            return batch;
+        }
+    } // namespace detail
+
     RedisCommandBuilder::RedisCommandBuilder(RedisCommandBuilder&& other) noexcept
         : m_encoded(std::move(other.m_encoded))
         , m_arg_slices(std::move(other.m_arg_slices))

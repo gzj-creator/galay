@@ -41,21 +41,8 @@ struct McpTransportLimits {
  */
 struct McpTimeoutPolicy {
     std::chrono::milliseconds request_timeout{0}; ///< 普通请求超时，0表示禁用
-    std::chrono::milliseconds initialize_timeout{0}; ///< initialize请求超时，0表示禁用
 
     bool request_timeout_enabled() const noexcept { return request_timeout > std::chrono::milliseconds::zero(); }
-    bool initialize_timeout_enabled() const noexcept { return initialize_timeout > std::chrono::milliseconds::zero(); }
-};
-
-/**
- * @brief MCP HTTP会话策略
- * @details 默认关闭严格会话隔离，以保留现有HTTP示例的无会话行为。
- */
-struct McpSessionPolicy {
-    std::chrono::milliseconds idle_timeout{0}; ///< 会话空闲超时，0表示禁用
-    std::chrono::milliseconds max_age{0}; ///< 会话最大生命周期，0表示禁用
-    std::size_t max_sessions = 4096; ///< 最大活跃HTTP会话数，0表示不限制
-    bool strict_http_sessions = false; ///< true时要求initialize后使用显式session id
 };
 
 /**
@@ -117,12 +104,11 @@ struct McpHttpAuthPolicy {
 
 /**
  * @brief MCP生产运行总策略
- * @details 组合传输限制、超时、HTTP会话和HTTP认证策略；默认构造保持兼容模式。
+ * @details 组合传输限制、超时和HTTP认证策略；默认构造保持兼容模式。
  */
 struct McpProductionPolicy {
     McpTransportLimits transport; ///< 传输资源限制
     McpTimeoutPolicy timeouts; ///< 请求超时策略
-    McpSessionPolicy session; ///< HTTP会话策略
     McpHttpAuthPolicy http_auth; ///< HTTP认证策略
 };
 

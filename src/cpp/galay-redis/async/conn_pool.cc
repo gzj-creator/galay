@@ -826,27 +826,11 @@ namespace galay::redis
     auto detail::RedisPoolState<ClientT, ConfigT>::get_connection_sync()
         -> std::expected<std::shared_ptr<PooledConnectionType>, RedisError>
     {
-        for (int attempt = 0; attempt < m_config.max_reconnect_attempts; ++attempt) {
-            if (attempt > 0) {
-                increment_counter(m_reconnect_attempts);
-            }
-
-            auto conn = create_connection_slot();
-            if (!conn) {
-                return std::unexpected(RedisError(
-                    RedisErrorType::kTimeout,
-                    "Connection pool exhausted"));
-            }
-
-            if (attempt > 0) {
-                increment_counter(m_reconnect_successes);
-            }
-            return conn;
+        auto conn = create_connection_slot();
+        if (!conn) {
+            return std::unexpected(RedisError(RedisErrorType::kTimeout, "Connection pool exhausted"));
         }
-
-        return std::unexpected(RedisError(
-            RedisErrorType::kConnection,
-            "Failed to create connection"));
+        return conn;
     }
 
     template <typename ClientT, typename ConfigT>
@@ -1126,8 +1110,6 @@ namespace galay::redis
         stats.total_created = m_total_created.load(std::memory_order_relaxed);
         stats.total_destroyed = m_total_destroyed.load(std::memory_order_relaxed);
         stats.health_check_failures = m_health_check_failures.load(std::memory_order_relaxed);
-        stats.reconnect_attempts = m_reconnect_attempts.load(std::memory_order_relaxed);
-        stats.reconnect_successes = m_reconnect_successes.load(std::memory_order_relaxed);
         stats.validation_failures = m_validation_failures.load(std::memory_order_relaxed);
         stats.total_acquire_time_ms = m_total_acquire_time_ms.load(std::memory_order_relaxed);
         stats.max_acquire_time_ms = m_max_acquire_time_ms.load(std::memory_order_relaxed);

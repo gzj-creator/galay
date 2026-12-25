@@ -168,21 +168,21 @@ int main()
     if (!require(selectedPort != 0, "failed to select test port")) return 1;
 
     galay::mcp::v2::McpHttpServer server("127.0.0.1", selectedPort, 2, 1);
-    server.add_tool("echo", "Echo",
+    if (!server.add_tool("echo", "Echo",
                    R"({"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}})",
                    [](const json::Json&,
                       std::expected<std::string, galay::mcp::McpError>& result)
                         -> galay::kernel::Task<void> {
                         result = std::string("hello");
                         co_return;
-                    });
-    server.add_resource("mem://hello", "hello", "Hello", "text/plain",
+                    })) return 1;
+    if (!server.add_resource("mem://hello", "hello", "Hello", "text/plain",
                        [](const std::string&,
                           std::expected<std::string, galay::mcp::McpError>& result)
                            -> galay::kernel::Task<void> {
                            result = std::string("hello");
                            co_return;
-                       });
+                       })) return 1;
     std::thread serverThread([&server] { server.start(); });
 
     const int probe = connect_to(selectedPort);
@@ -192,6 +192,11 @@ int main()
         return 1;
     }
     ::close(probe);
+    const auto late = server.add_tool("late", "late", "{}", {});
+    if (!require(!late && late.error().code() == galay::mcp::McpErrorCode::kInvalidRequest,
+                 "running HTTP server accepted a tool registration")) {
+        server.stop(); serverThread.join(); return 1;
+    }
 
     const auto discover = make_body(galay::mcp::v2::Methods::SERVER_DISCOVER, "{}");
     const auto valid = exchange(selectedPort,
@@ -288,7 +293,9 @@ int main()
         galay::mcp::McpProductionPolicy authPolicy;
         authPolicy.http_auth.mode = galay::mcp::McpHttpAuthPolicy::Mode::BearerToken;
         authPolicy.http_auth.bearer_token = "secret-token";
-        authServer.set_production_policy(authPolicy);
+        if (!authServer.set_production_policy(authPolicy)) {
+            server.stop(); serverThread.join(); return 1;
+        }
         std::thread authThread([&authServer] { authServer.start(); });
         const int authProbe = connect_to(authPort);
         if (!require(authProbe >= 0, "auth v2 HTTP server did not start")) {
@@ -317,12 +324,14 @@ int main()
         galay::mcp::v2::McpHttpServer capServer("127.0.0.1", capPort, 2, 1);
         galay::mcp::McpProductionPolicy capPolicy;
         capPolicy.transport.max_in_flight_requests = 1;
-        capServer.set_production_policy(capPolicy);
+        if (!capServer.set_production_policy(capPolicy)) {
+            server.stop(); serverThread.join(); return 1;
+        }
 
         std::promise<void> entered;
         auto enteredFuture = entered.get_future();
         galay::kernel::AsyncWaiter<bool> releaseGate;
-        capServer.add_tool("hold", "blocks until released",
+        if (!capServer.add_tool("hold", "blocks until released",
             R"({"type":"object","properties":{}})",
             [&entered, &releaseGate](const json::Json&,
                                      std::expected<std::string, galay::mcp::McpError>& result)
@@ -335,7 +344,9 @@ int main()
                 }
                 result = std::string("released");
                 co_return;
-            });
+            })) {
+            server.stop(); serverThread.join(); return 1;
+        }
 
         std::thread capThread([&capServer] { capServer.start(); });
         const int capProbe = connect_to(capPort);
@@ -483,7 +494,9 @@ int main()
         galay::mcp::v2::McpHttpServer kaServer("127.0.0.1", kaPort, 1, 1);
         galay::mcp::McpProductionPolicy kaPolicy;
         kaPolicy.transport.max_keep_alive_requests = 2;
-        kaServer.set_production_policy(kaPolicy);
+        if (!kaServer.set_production_policy(kaPolicy)) {
+            server.stop(); serverThread.join(); return 1;
+        }
 
         std::thread kaThread([&kaServer] { kaServer.start(); });
         const int kaProbe = connect_to(kaPort);

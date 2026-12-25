@@ -17,7 +17,7 @@
   - `galay-rpc/kernel/rpc_client.h`
   - `galay-rpc/kernel/rpc_stream.h`
   - `galay-rpc/kernel/streamsvc.h`
-  - `galay-rpc/kernel/rpc_discovery.h`
+  - `galay-rpc/kernel/rpc_endpoint.h` 和 `galay-rpc/kernel/rpc_endpoint_cache.h`
 - 本地配置使用 `galay-rpc/config/rpc_config_loader.h` 和 `galay-rpc/kernel/rpc_config.h`。
 - 模块入口：
   - `galay-rpc/module/module_prelude.hpp`
@@ -41,7 +41,7 @@
    - [rpc_client.h - 客户端](#rpcclienth)
    - [rpc_stream.h - 双向流](#rpcstreamh)
    - [streamsvc.h - 流式服务器](#streamsvch)
-   - [rpc_discovery.h - 服务发现](#rpcdiscoveryh)
+   - [服务发现](#服务发现)
 3. [本地配置](#本地配置)
 
 ---
@@ -1112,202 +1112,11 @@ public:
 
 ---
 
-### rpc_discovery.h
+### 服务发现
 
-服务发现模块，使用 C++23 Concept 约束。
-
-#### ServiceEndpoint
-
-服务端点信息。
-
-```cpp
-struct ServiceEndpoint {
-    std::string host;            // 主机地址
-    uint16_t port;               // 端口
-    std::string service_name;    // 服务名
-    std::string instance_id;     // 实例ID
-    uint32_t weight = 100;       // 权重
-
-    std::string address() const; // 返回 "host:port"
-};
-```
-
-#### DiscoveryError
-
-服务发现错误。
-
-```cpp
-struct DiscoveryError {
-    enum Code {
-        kOk = 0,
-        kNotFound,
-        kConnectionError,
-        kLockTimeout,
-        kInternalError
-    };
-
-    Code code = kOk;
-    std::string message;
-
-    bool is_ok() const;
-    explicit operator bool() const;  // true 表示有错误
-};
-```
-
-#### ServiceEvent / ServiceWatchCallback
-
-```cpp
-enum class ServiceEventType { ADDED, REMOVED, UPDATED };
-
-struct ServiceEvent {
-    ServiceEventType type;
-    ServiceEndpoint endpoint;
-};
-
-using ServiceWatchCallback = std::function<void(const ServiceEvent&)>;
-```
-
-#### ServiceRegistry Concept
-
-同步服务注册中心接口约束。
-
-```cpp
-template<typename T>
-concept ServiceRegistry = requires(T registry,
-                                   const std::string& service_name,
-                                   const ServiceEndpoint& endpoint,
-                                   ServiceWatchCallback callback) {
-    { registry.register_service(endpoint) }
-        -> std::same_as<std::expected<void, DiscoveryError>>;
-    { registry.deregister_service(endpoint) }
-        -> std::same_as<std::expected<void, DiscoveryError>>;
-    { registry.discover_service(service_name) }
-        -> std::same_as<std::expected<std::vector<ServiceEndpoint>, DiscoveryError>>;
-    { registry.watch_service(service_name, callback) }
-        -> std::same_as<std::expected<void, DiscoveryError>>;
-    { registry.unwatch_service(service_name) }
-        -> std::same_as<void>;
-};
-```
-
-#### AsyncServiceRegistry Concept
-
-异步服务注册中心接口约束（协程环境）。
-
-```cpp
-template<typename T>
-concept AsyncServiceRegistry = requires(T registry,
-                                        const std::string& service_name,
-                                        const ServiceEndpoint& endpoint,
-                                        ServiceWatchCallback callback) {
-    { registry.register_service_async(endpoint) }   -> std::same_as<kernel::Task<void>>;
-    { registry.deregister_service_async(endpoint) } -> std::same_as<kernel::Task<void>>;
-    { registry.discover_service_async(service_name) } -> std::same_as<kernel::Task<void>>;
-    { registry.watch_service_async(service_name, callback) } -> std::same_as<kernel::Task<void>>;
-    { registry.unwatch_service_async(service_name) } -> std::same_as<kernel::Task<void>>;
-    { registry.last_error() }     -> std::same_as<DiscoveryError>;
-    { registry.last_endpoints() } -> std::same_as<std::vector<ServiceEndpoint>>;
-};
-```
-
-#### LocalServiceRegistry
-
-同步本地服务注册中心（非线程安全）。
-
-```cpp
-class LocalServiceRegistry {
-public:
-    std::expected<void, DiscoveryError> register_service(const ServiceEndpoint& endpoint);
-    std::expected<void, DiscoveryError> deregister_service(const ServiceEndpoint& endpoint);
-    std::expected<std::vector<ServiceEndpoint>, DiscoveryError>
-        discover_service(const std::string& service_name);
-    std::expected<void, DiscoveryError>
-        watch_service(const std::string& service_name, ServiceWatchCallback callback);
-    void unwatch_service(const std::string& service_name);
-};
-```
-
-#### AsyncLocalServiceRegistry
-
-异步本地服务注册中心（AsyncMutex 保护，协程安全）。
-
-```cpp
-class AsyncLocalServiceRegistry {
-public:
-    kernel::Task<void> register_service_async(const ServiceEndpoint& endpoint);
-    kernel::Task<void> deregister_service_async(const ServiceEndpoint& endpoint);
-    kernel::Task<void> discover_service_async(const std::string& service_name);
-    kernel::Task<void> watch_service_async(const std::string& service_name,
-                                        ServiceWatchCallback callback);
-    kernel::Task<void> unwatch_service_async(const std::string& service_name);
-
-    DiscoveryError last_error() const;
-    std::vector<ServiceEndpoint> last_endpoints() const;
-};
-```
-
-**注意：** `AsyncLocalServiceRegistry` 返回 `Task<void>`，同一实例的同一方法不能被多个调用者并发 `co_await`。多调用者场景应使用独立实例。
-
-#### 负载均衡选择器
-
-直接复用 galay-kernel 的负载均衡器：
-
-```cpp
-using RoundRobinSelector       = details::RoundRobinLoadBalancer<ServiceEndpoint>;
-using RandomSelector            = details::RandomLoadBalancer<ServiceEndpoint>;
-using WeightedRoundRobinSelector = details::WeightRoundRobinLoadBalancer<ServiceEndpoint>;
-using WeightedRandomSelector    = details::WeightedRandomLoadBalancer<ServiceEndpoint>;
-```
-
-#### ServiceDiscoveryClient
-
-服务发现客户端，组合注册中心和负载均衡。
-
-```cpp
-template<ServiceRegistry Registry, typename Selector = RoundRobinSelector>
-class ServiceDiscoveryClient {
-public:
-    explicit ServiceDiscoveryClient(Registry& registry);
-
-    // 获取服务实例（通过负载均衡选择）
-    std::expected<ServiceEndpoint, DiscoveryError>
-        get_service_endpoint(const std::string& service_name);
-
-    // 监听服务变更
-    std::expected<void, DiscoveryError>
-        watch(const std::string& service_name, ServiceWatchCallback callback);
-
-    // 取消监听
-    void unwatch(const std::string& service_name);
-};
-```
-
-**使用示例：**
-
-```cpp
-LocalServiceRegistry registry;
-
-// 注册服务
-ServiceEndpoint ep;
-ep.service_name = "EchoService";
-ep.host = "127.0.0.1";
-ep.port = 9000;
-ep.instance_id = "instance-1";
-ep.weight = 100;
-registry.register_service(ep);
-
-// 使用轮询负载均衡
-ServiceDiscoveryClient<LocalServiceRegistry, RoundRobinSelector> client(registry);
-
-auto result = client.get_service_endpoint("EchoService");
-if (result) {
-    auto& selected = result.value();
-    // selected.host, selected.port
-}
-
-// 使用加权随机负载均衡
-ServiceDiscoveryClient<LocalServiceRegistry, WeightedRandomSelector> client2(registry);
-```
+- `RpcEndpointInfo` 描述服务名、实例 ID、地址、权重、状态和扩展元数据。
+- `RpcStaticDiscovery::set(service, endpoints)` 按服务名设置 `RpcEndpoint` 列表，供 `RpcManagedClientImpl` 使用。
+- 启用 `rpc-etcd` 后可通过 `import galay.rpc.etcd;` 使用 `EtcdServiceRegistry` 与 `RpcRegistryDiscovery`。配置和调用方法见[使用指南](03-使用指南.md#服务发现)。
 
 ## 本地配置
 
@@ -1338,10 +1147,9 @@ require_idempotent = true
 
 ## 统一返回、协程与生命周期语义
 
-- 协议层与服务发现层的同步入口主要返回 `std::expected<..., RpcError>` 或 `std::expected<..., DiscoveryError>`
+- 协议层与服务发现层的同步入口主要返回 `std::expected<..., RpcError>`
 - client / conn / stream 相关异步入口主要返回 coroutine / awaitable；真实调用顺序以 `examples/` 与 `test/run_*_smoke.sh` 为准
 - `RpcService` / `RpcServer` / `RpcClient` / `RpcStream` 是状态型对象；同一实例的最近一次交互状态不应被多个调用方隐式共享推理
-- `AsyncLocalServiceRegistry` 已在上文明确：同一实例的同一方法不应被多个调用者并发 `co_await`
 
 ## 交叉验证入口
 

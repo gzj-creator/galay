@@ -157,10 +157,10 @@ bool stdio_registration_moves_handlers()
 
     server.add_tool(std::string("echo"), std::string("Echo"), std::string("{}"), std::move(tool));
     server.add_resource(std::string("mem://one"),
-                       std::string("One"),
-                       std::string("Resource"),
-                       std::string("text/plain"),
-                       std::move(resource));
+                        std::string("One"),
+                        std::string("Resource"),
+                        std::string("text/plain"),
+                        std::move(resource));
     server.add_prompt(std::string("prompt"), std::string("Prompt"), std::move(arguments), std::move(prompt));
 
     return require(toolStats->copies.load(std::memory_order_relaxed) == 0,
@@ -185,13 +185,13 @@ bool http_registration_moves_handlers()
     std::vector<galay::mcp::v2::PromptArgument> arguments;
     arguments.push_back(galay::mcp::v2::PromptArgument{.name = "topic", .description = "Topic", .required = true});
 
-    server.add_tool(std::string("echo"), std::string("Echo"), std::string("{}"), std::move(tool));
-    server.add_resource(std::string("mem://one"),
+    if (!server.add_tool(std::string("echo"), std::string("Echo"), std::string("{}"), std::move(tool))) return false;
+    if (!server.add_resource(std::string("mem://one"),
                        std::string("One"),
                        std::string("Resource"),
                        std::string("text/plain"),
-                       std::move(resource));
-    server.add_prompt(std::string("prompt"), std::string("Prompt"), std::move(arguments), std::move(prompt));
+                       std::move(resource))) return false;
+    if (!server.add_prompt(std::string("prompt"), std::string("Prompt"), std::move(arguments), std::move(prompt))) return false;
 
     return require(toolStats->copies.load(std::memory_order_relaxed) == 0,
                    "http tool registration copied callable") &&

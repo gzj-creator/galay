@@ -101,7 +101,6 @@ struct EtcdRetryConfig {
     size_t attempts = 3;
     std::chrono::milliseconds initial_backoff{25};
     std::chrono::milliseconds max_backoff{500};
-    bool jitter = true;
 };
 ```
 
@@ -131,7 +130,6 @@ struct EtcdProductionConfig {
     std::chrono::milliseconds health_interval{5000};
     size_t connections_per_endpoint = 1;
     EtcdEndpointPolicy endpoint_policy = EtcdEndpointPolicy::FirstHealthy;
-    bool prefer_leader = false;
 };
 ```
 
@@ -139,7 +137,6 @@ struct EtcdProductionConfig {
 
 - `endpoints` 是 cluster policy 可选择的候选 endpoint 列表
 - `connections_per_endpoint` 控制两个 cluster pool 为每个 endpoint 创建的 client 数量，必须大于 0
-- `prefer_leader` 当前只影响 `StickyLeader` 下的“最近一次成功端点” hint；不是独立的 leader 探测机制
 
 ### `EtcdKeyValue`
 

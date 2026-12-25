@@ -230,18 +230,6 @@ private:
     static std::expected<std::vector<uint8_t>, MongoError> base64_decode(const std::string& text);
 
     /**
-     * @brief PBKDF2-HMAC-SHA256 密钥派生
-     * @param password 密码
-     * @param salt 盐值
-     * @param iterations 迭代次数
-     * @return 派生密钥，或 MongoError
-     */
-    static std::expected<std::vector<uint8_t>, MongoError>
-    pbkdf2_hmac_sha256(const std::string& password,
-                    const std::vector<uint8_t>& salt,
-                    int iterations);
-
-    /**
      * @brief HMAC-SHA256 计算
      * @param key 密钥
      * @param data 数据
@@ -249,14 +237,6 @@ private:
      */
     static std::expected<std::vector<uint8_t>, MongoError>
     hmac_sha256(const std::vector<uint8_t>& key, const std::string& data);
-
-    /**
-     * @brief SHA-256 哈希计算
-     * @param data 输入数据
-     * @return 哈希结果，或 MongoError
-     */
-    static std::expected<std::vector<uint8_t>, MongoError>
-    sha256(const std::vector<uint8_t>& data);
 
     /**
      * @brief 对两个字节向量执行异或操作

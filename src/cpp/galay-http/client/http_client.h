@@ -172,13 +172,11 @@ class HttpClientImpl;
 /**
  * @brief HTTP客户端配置
  * @details
- * - `header_mode` 控制 HeaderPair 的大小写/归一化策略。
  * - `tcp_no_delay` 控制连接 socket 是否启用 TCP_NODELAY。
  * - 配置会在 `build()` 时复制到客户端对象；后续修改 builder 不影响已构建实例。
  */
 struct HttpClientConfig
 {
-    HeaderPair::Mode header_mode = HeaderPair::Mode::ClientSide;
     bool tcp_no_delay = true; ///< 是否为连接 socket 启用 TCP_NODELAY
 };
 
@@ -189,7 +187,6 @@ struct HttpClientConfig
 class HttpClientBuilder {
 public:
     HttpClientBuilder& tcp_no_delay(bool v) { m_config.tcp_no_delay = v; return *this; }
-    HttpClientBuilder& header_mode(HeaderPair::Mode v) { m_config.header_mode = v; return *this; }
     HttpClientImpl<AsyncTcpSocket> build() const;
     HttpClientConfig build_config() const                       { return m_config; }
 private:
@@ -368,14 +365,12 @@ namespace galay::http {
  * - `ca_path` 为空时不额外加载 CA 文件
  * - `verify_peer=false` 时不会校验证书链，适合本地自签名测试，不适合生产环境
  * - `tcp_no_delay` 控制底层 TCP 连接 socket 是否启用 TCP_NODELAY
- * - `header_mode` 与明文 `HttpClientConfig` 的语义保持一致
  */
 struct HttpsClientConfig
 {
     // SSL 配置
     std::string ca_path;            // CA 证书路径（可选，用于验证服务器）
     int verify_depth = 4;           // 证书链验证深度
-    HeaderPair::Mode header_mode = HeaderPair::Mode::ClientSide;
     bool verify_peer = false;       // 是否验证服务器证书
     bool tcp_no_delay = true;       ///< 是否为底层 TCP 连接启用 TCP_NODELAY
 };
@@ -392,7 +387,6 @@ public:
     HttpsClientBuilder& verify_peer(bool v)                 { m_config.verify_peer = v; return *this; }
     HttpsClientBuilder& verify_depth(int v)                 { m_config.verify_depth = v; return *this; }
     HttpsClientBuilder& tcp_no_delay(bool v)                 { m_config.tcp_no_delay = v; return *this; }
-    HttpsClientBuilder& header_mode(HeaderPair::Mode v) { m_config.header_mode = v; return *this; }
     HttpsClient build() const;
     HttpsClientConfig build_config() const                  { return m_config; }
 private:
@@ -560,7 +554,6 @@ private:
     static HttpClientConfig convert_config(const HttpsClientConfig& config) {
         HttpClientConfig base_config;
         base_config.tcp_no_delay = config.tcp_no_delay;
-        base_config.header_mode = config.header_mode;
         return base_config;
     }
 

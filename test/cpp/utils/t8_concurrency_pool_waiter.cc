@@ -74,6 +74,12 @@ void test_thread_pool_uses_concurrent_queue_without_mutex() {
     assert(threadPoolSource.find("lock_guard") == std::string::npos);
     assert(threadPoolSource.find("unique_lock") == std::string::npos);
 
+    const auto submit = threadPoolSource.find("const bool enqueued = m_tasks.enqueue");
+    const auto rollback = threadPoolSource.find("finish_queued_task();", submit);
+    const auto release_submitter = threadPoolSource.find("end_submit();", submit);
+    assert(submit != std::string::npos && rollback != std::string::npos);
+    assert(release_submitter != std::string::npos && rollback < release_submitter);
+
     assert(waiterSource.find("std::mutex") == std::string::npos);
     assert(waiterSource.find("std::condition_variable") == std::string::npos);
     assert(waiterSource.find("lock_guard") == std::string::npos);
@@ -383,15 +389,19 @@ void test_p1_utils_regressions() {
         ring.add_node(NodeConfig{"n2", "127.0.0.1:8002", 1});
 
         std::atomic<bool> stop_readers{false};
+        std::atomic<size_t> completed_lookups{0};
         std::vector<std::thread> readers;
         for (int t = 0; t < 4; ++t) {
-            readers.emplace_back([&ring, &stop_readers, t]() {
+            readers.emplace_back([&ring, &stop_readers, &completed_lookups, t]() {
                 int iter = 0;
                 while (!stop_readers.load(std::memory_order_acquire)) {
                     auto picked = ring.get_node("key-" + std::to_string(t) + "-" + std::to_string(iter++));
                     assert(picked.has_value());
                     auto healthy = ring.get_healthy_node("hkey-" + std::to_string(iter));
                     assert(healthy.has_value());
+                    // Only progress matters here; the previous count is unused.
+                    [[maybe_unused]] const size_t previous =
+                        completed_lookups.fetch_add(2, std::memory_order_relaxed);
                 }
             });
         }
@@ -403,6 +413,7 @@ void test_p1_utils_regressions() {
         for (auto& r : readers) {
             r.join();
         }
+        assert(completed_lookups.load(std::memory_order_relaxed) > 0);
         ring.clear();
         assert(ring.empty());
 
@@ -416,7 +427,7 @@ void test_p1_utils_regressions() {
                 self_ptr->remove_node("reentrant-extra");
             }
             reentrant_depth.fetch_sub(1, std::memory_order_relaxed);
-            return MurmurHash3::hash32(key);
+            return MurmurHash3Util::hash32(key);
         });
         reentrant_ring.add_node(NodeConfig{"base", "127.0.0.1:9000", 1});
         self_ptr = &reentrant_ring;

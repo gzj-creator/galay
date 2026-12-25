@@ -882,7 +882,13 @@ bool schedule_task_deferred_state(TaskState* state) noexcept
     if (state == nullptr || state->m_scheduler == nullptr) {
         return false;
     }
-    return state->m_scheduler->schedule_deferred(TaskRef(state, true));
+    auto* owner = state->m_scheduler;
+    if (current_scheduler() == owner) {
+        return owner->schedule_deferred(TaskRef(state, true));
+    }
+    // Cross-thread yields resume an already running task. The resume queue
+    // checks whether the owner still accepts work during shutdown.
+    return owner->schedule_resume(TaskRef(state, true));
 }
 
 bool schedule_task_immediately(const TaskRef& task) noexcept
@@ -976,9 +982,8 @@ struct PublishedContinuation {
 };
 
 // 发布 kDone 并取走 continuation。
-// JoinHandleAwaiter 只能从 kPending 抢占到 kAttachingAwaiter；因此 kPending 时必须用 CAS 抢占终态，
-// 否则“读到 kPending → 取空 m_next → exchange(kDone)”之间晚到的 awaiter 会挂接 continuation 后永久挂起。
-// kWaiting / kAwaiterAttached 状态不会再被其他线程改写，可安全地先摘取 m_next 与 m_symmetric_continuation 再发布 kDone。
+// JoinHandleAwaiter can claim kPending or kWaiting. The completion
+// publisher must claim either state before reading the continuation.
 PublishedContinuation publish_done_and_take_next(TaskState* state) noexcept
 {
     auto status = state->m_completion_status.load(std::memory_order_acquire);
@@ -987,14 +992,19 @@ PublishedContinuation publish_done_and_take_next(TaskState* state) noexcept
             status = state->m_completion_status.load(std::memory_order_acquire);
             continue;
         }
-        if (status != TaskCompletionStatus::kPending) {
+        if (status == TaskCompletionStatus::kDone) {
+            return {};
+        }
+        if (status == TaskCompletionStatus::kAwaiterAttached) {
             break;
         }
         if (state->m_completion_status.compare_exchange_weak(status,
                                                              TaskCompletionStatus::kDone,
                                                              std::memory_order_acq_rel,
                                                              std::memory_order_acquire)) {
-            // 抢到终态后不会再有 awaiter 写 m_next / m_symmetric_continuation；此处只可能是 owner 先前挂接的状态。
+            if (status == TaskCompletionStatus::kWaiting) {
+                state->m_completion_status.notify_all();
+            }
             const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
             return {std::move(state->m_next), allow_symmetric};
         }
@@ -1002,11 +1012,9 @@ PublishedContinuation publish_done_and_take_next(TaskState* state) noexcept
 
     const bool allow_symmetric = std::exchange(state->m_symmetric_continuation, false);
     TaskRef next = std::move(state->m_next);
-    if (state->m_completion_status.exchange(TaskCompletionStatus::kDone,
-                                            std::memory_order_acq_rel) ==
-        TaskCompletionStatus::kWaiting) {
-        state->m_completion_status.notify_all();
-    }
+    // A blocking observer may be parked on kAwaiterAttached or kWaiting.
+    state->m_completion_status.store(TaskCompletionStatus::kDone, std::memory_order_release);
+    state->m_completion_status.notify_all();
     return {std::move(next), allow_symmetric};
 }
 

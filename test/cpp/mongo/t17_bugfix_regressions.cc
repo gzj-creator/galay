@@ -782,7 +782,7 @@ bool create_local_listener(int& out_fd, uint16_t& out_port)
 bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
 {
     // Part 1 (P1-71): Concurrent close() & off-thread close_detached() while AsyncMongoClient::command()
-    // is suspended inside readv_once() holding m_coord->op_mutex.
+    // is suspended inside readv() holding m_coord->op_mutex.
     {
         int listen_fd = -1;
         uint16_t port = 0;
@@ -835,7 +835,7 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
             }
         });
 
-        auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        auto rt = galay::kernel::RuntimeBuilder().io_scheduler_count(2).parallel_scheduler_count(0).build();
         if (!rt.start().has_value()) {
             stop_srv.store(true, std::memory_order_release);
             ::close(listen_fd);
@@ -843,9 +843,10 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
             return fail_check("P1-71 runtime start failed");
         }
         auto* sched0 = rt.get_io_scheduler(0);
+        auto* sched1 = rt.get_io_scheduler(1);
 
         auto p1_coro = [&]() -> Task<bool> {
-            // Case A: Concurrent co_await client.close() on owner sched0 while command() is suspended in readv_once()
+            // Case A: An awaited close and a detached close arrive from other threads during a parked read.
             AsyncMongoClient cli_a = AsyncMongoClientBuilder().scheduler(sched0).build();
             auto ca = co_await cli_a.connect("127.0.0.1", port, "admin");
             if (!ca.has_value() || !ca->has_value()) {
@@ -874,12 +875,17 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
             }
 
             std::atomic<bool> close_a_done{false};
-            (void)galay::kernel::schedule_task(
-                sched0,
-                [](AsyncMongoClient* c, std::atomic<bool>* done_out) -> Task<void> {
-                    (void)co_await c->close();
+            std::atomic<bool> close_a_ok{false};
+            if (!galay::kernel::schedule_task(
+                sched1,
+                [](AsyncMongoClient* c, std::atomic<bool>* done_out, std::atomic<bool>* ok_out) -> Task<void> {
+                    const auto closed = co_await c->close();
+                    ok_out->store(closed.has_value(), std::memory_order_release);
                     done_out->store(true, std::memory_order_release);
-                }(&cli_a, &close_a_done));
+                }(&cli_a, &close_a_done, &close_a_ok))) {
+                co_return false;
+            }
+            std::thread detached_closer([&] { cli_a.close_detached(); });
 
             for (int i = 0;
                  i < 200 && (!close_a_done.load(std::memory_order_acquire) ||
@@ -887,12 +893,14 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
                  ++i) {
                 co_await galay::kernel::sleep(std::chrono::milliseconds(5));
             }
-            if (!close_a_done.load() || !cmd_a_done.load() || !cmd_a_failed.load() || !cli_a.is_closed()) {
+            detached_closer.join();
+            if (!close_a_done.load() || !close_a_ok.load() || !cmd_a_done.load() ||
+                !cmd_a_failed.load() || !cli_a.is_closed()) {
                 co_return false;
             }
 
             // Case B: Early destruction of AsyncMongoClient (~AsyncMongoClient -> close_detached) on owner sched0
-            // while command() is still suspended in readv_once() -> OpSessionGuard/WireFlightGuard must NOT UAF!
+            // while command() is still suspended in readv() -> OpSessionGuard/WireFlightGuard must NOT UAF!
             auto cli_b = std::make_unique<AsyncMongoClient>(
                 AsyncMongoClientBuilder().scheduler(sched0).build());
             auto cb = co_await cli_b->connect("127.0.0.1", port, "admin");
@@ -937,6 +945,13 @@ bool test_p1_concurrent_close_vs_inflight_io_and_sync_replica_deadline()
         }
         stop_srv.store(true, std::memory_order_release);
         rt.stop();
+        AsyncMongoClient stopped_owner(sched0);
+        auto stopped_close = stopped_owner.close();
+        const auto rejected_close = stopped_close.await_ready()
+            ? stopped_close.await_resume()
+            : std::expected<void, galay::kernel::IOError>{};
+        async_ok = async_ok && !rejected_close &&
+            galay::kernel::IOError::contains(rejected_close.error().code(), galay::kernel::kClosed);
         ::close(listen_fd);
         srv.join();
         if (!async_ok) {

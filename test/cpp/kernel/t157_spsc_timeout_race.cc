@@ -32,6 +32,8 @@ namespace unbounded_registering_test {
 void pause_claimed() noexcept;
 void pause() noexcept;
 void pause_waking() noexcept;
+void pause_arming() noexcept;
+void pause_before_wake() noexcept;
 void observe_reclaim_wait() noexcept;
 }
 
@@ -41,6 +43,10 @@ void observe_reclaim_wait() noexcept;
     ::unbounded_registering_test::pause()
 #define GALAY_SPSC_UNBOUNDED_WAKING_TEST_POINT() \
     ::unbounded_registering_test::pause_waking()
+#define GALAY_SPSC_UNBOUNDED_ARMING_TEST_POINT() \
+    ::unbounded_registering_test::pause_arming()
+#define GALAY_SPSC_UNBOUNDED_BEFORE_WAKE_TEST_POINT() \
+    ::unbounded_registering_test::pause_before_wake()
 #define GALAY_SPSC_UNBOUNDED_RECLAIM_WAIT_TEST_POINT() \
     ::unbounded_registering_test::observe_reclaim_wait()
 #define private public
@@ -49,6 +55,8 @@ void observe_reclaim_wait() noexcept;
 #undef GALAY_SPSC_UNBOUNDED_CLAIMED_TEST_POINT
 #undef GALAY_SPSC_UNBOUNDED_RECLAIM_WAIT_TEST_POINT
 #undef GALAY_SPSC_UNBOUNDED_WAKING_TEST_POINT
+#undef GALAY_SPSC_UNBOUNDED_ARMING_TEST_POINT
+#undef GALAY_SPSC_UNBOUNDED_BEFORE_WAKE_TEST_POINT
 #undef GALAY_SPSC_UNBOUNDED_REGISTERING_TEST_POINT
 
 namespace unbounded_registering_test {
@@ -63,6 +71,8 @@ struct Gate
 Gate g_gate;
 Gate g_claimedGate;
 Gate g_wakingGate;
+Gate g_arming_gate;
+Gate g_before_wake_gate;
 std::atomic<bool> g_reclaimWaitObserved{false};
 
 void pause_claimed() noexcept
@@ -101,6 +111,26 @@ void pause_waking() noexcept
 void observe_reclaim_wait() noexcept
 {
     g_reclaimWaitObserved.store(true, std::memory_order_release);
+}
+
+void pause_at(Gate& gate) noexcept
+{
+    if (gate.enabled.load(std::memory_order_acquire)) {
+        gate.entered.store(true, std::memory_order_release);
+        while (!gate.proceed.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+    }
+}
+
+void pause_arming() noexcept
+{
+    pause_at(g_arming_gate);
+}
+
+void pause_before_wake() noexcept
+{
+    pause_at(g_before_wake_gate);
 }
 
 } // namespace unbounded_registering_test
@@ -817,6 +847,60 @@ bool run_stale_immediate_notification_during_registering()
         taskState->m_refs.load(std::memory_order_acquire) == 1;
 }
 
+bool run_delayed_wake_after_next_registration()
+{
+    using unbounded_registering_test::g_arming_gate;
+    using unbounded_registering_test::g_before_wake_gate;
+    galay::spsc::UnboundedChannel<int> channel(galay::spsc::WakeMode::Deferred);
+    QueuedRaceScheduler scheduler;
+    ReceiveState first;
+    ReceiveState second;
+    auto first_task = receive_with_timeout(&channel, ReceiveKind::kRecv, &first);
+    auto first_ref = detail::TaskAccess::detach_task(std::move(first_task));
+    g_arming_gate.enabled.store(true, std::memory_order_release);
+    g_before_wake_gate.enabled.store(true, std::memory_order_release);
+    bool started = false;
+    std::thread consumer([&] {
+        started = scheduler.schedule_immediately(std::move(first_ref));
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    auto wait_for_gate = [&](const unbounded_registering_test::Gate& gate) {
+        while (!gate.entered.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
+        }
+        return gate.entered.load(std::memory_order_acquire);
+    };
+    bool sent = false;
+    std::thread producer;
+    if (wait_for_gate(g_arming_gate)) {
+        producer = std::thread([&] { sent = channel.send(73); });
+    }
+    const bool wake_paused = producer.joinable() && wait_for_gate(g_before_wake_gate);
+    g_arming_gate.proceed.store(true, std::memory_order_release);
+    consumer.join();
+    g_arming_gate.enabled.store(false, std::memory_order_release);
+
+    bool second_started = false;
+    if (wake_paused && started && first.completed.load(std::memory_order_acquire) &&
+        received_expected_values(first, ReceiveKind::kRecv)) {
+        auto task = receive_with_timeout(&channel, ReceiveKind::kRecv, &second);
+        second_started = scheduler.schedule_immediately(detail::TaskAccess::detach_task(std::move(task)));
+    }
+    g_before_wake_gate.proceed.store(true, std::memory_order_release);
+    if (producer.joinable()) {
+        producer.join();
+    }
+    g_before_wake_gate.enabled.store(false, std::memory_order_release);
+    const bool stale_ignored = !scheduler.has_single_ready_task();
+    // Give the second receiver a value even after a spurious wake so it can unwind.
+    const bool sent_next = channel.send(73);
+    const bool resumed = scheduler.run_one();
+    scheduler.release_retained_state();
+    return second_started && sent && stale_ignored && sent_next && resumed &&
+        received_expected_values(second, ReceiveKind::kRecv) && channel.empty();
+}
+
 bool run_timeout_resume_waits_for_producer_cleanup()
 {
     using unbounded_registering_test::g_reclaimWaitObserved;
@@ -898,6 +982,10 @@ bool run_timeout_resume_waits_for_producer_cleanup()
 
 int main()
 {
+    if (!run_delayed_wake_after_next_registration()) {
+        std::cerr << "[T157] delayed producer wake completed the next receive\n";
+        return 1;
+    }
     if (!run_stale_immediate_notification_during_registering()) {
         std::cerr << "[T157] stale immediate notification poisoned registering waiter\n";
         return 1;

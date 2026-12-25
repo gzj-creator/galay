@@ -5,7 +5,7 @@
  * @version 2.0.0
  *
  * @details 提供带虚拟节点的一致性哈希环，采用平坦有序 std::vector 快照与
- *          原生无锁原子指针发布（配合 Hazard Slot 延迟回收），消除 libstdc++
+ *          原生无锁原子指针发布（配合读侧 pin 计数延迟回收），消除 libstdc++
  *          atomic<shared_ptr> 全局自旋锁争用与红黑树跳转。
  */
 
@@ -13,6 +13,7 @@
 #define GALAY_UTILS_CONSISTENT_HASH_HPP
 
 #include "../common/defn.hpp"
+#include "../common/cache_line.hpp"
 #include "murmur_hash3.hpp"
 #include <algorithm>
 #include <array>
@@ -30,20 +31,6 @@
 #include <vector>
 
 namespace galay::utils {
-
-/**
- * @brief MurmurHash3 哈希包装（基于 memcpy 与 size_t 块计数的安全实现）
- */
-class MurmurHash3 {
-public:
-    static uint32_t hash32(const void* key, size_t len, uint32_t seed = 0) {
-        return MurmurHash3Util::hash32(key, len, seed);
-    }
-
-    static uint32_t hash32(const std::string& key, uint32_t seed = 0) {
-        return MurmurHash3Util::hash32(key, seed);
-    }
-};
 
 /**
  * @brief 节点状态结构体
@@ -180,7 +167,7 @@ public:
                             HashFunc hash_func = nullptr)
         : m_virtualNodes(virtualNodes)
         , m_hash_func(hash_func ? std::move(hash_func) :
-                     [](const std::string& key) { return MurmurHash3::hash32(key); })
+                     [](const std::string& key) { return MurmurHash3Util::hash32(key); })
         , m_state(new RingSnapshot())
     {
     }
@@ -456,8 +443,10 @@ private:
     size_t m_virtualNodes;
     HashFunc m_hash_func;
     std::atomic<const RingSnapshot*> m_state;
-    mutable std::atomic<uint32_t> m_pin_count{0};
-    std::atomic_flag m_update_lock = ATOMIC_FLAG_INIT;
+    // Readers update the pin count on every snapshot lookup. Keep it away from
+    // the published pointer and the writer-only flag to limit cache-line bouncing.
+    alignas(kCacheLineSize) mutable std::atomic<uint32_t> m_pin_count{0};
+    alignas(kCacheLineSize) std::atomic_flag m_update_lock = ATOMIC_FLAG_INIT;
 };
 
 } // namespace galay::utils

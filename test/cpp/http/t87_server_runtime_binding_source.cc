@@ -94,6 +94,18 @@ int main()
                                        "HTTP server root task helper must bind m_runtime into Task state")) {
         return rc;
     }
+    const auto dispatch = source->find("handle_ssl_connection(std::move(client_socket))");
+    const auto handler = source->find("Task<void> handle_ssl_connection", dispatch);
+    if (dispatch == std::string::npos || handler == std::string::npos) {
+        std::cerr << "failed to locate HTTPS dispatch and handler\n";
+        return 1;
+    }
+    if (const int rc = require_not_contains(
+            std::string_view(*source).substr(dispatch, handler - dispatch),
+            "client_socket.close()",
+            "HTTPS dispatch failure must leave cleanup to the task that owns the socket")) {
+        return rc;
+    }
     if (const int rc = require_not_contains(*source,
                                           "\n        m_runtime.start();",
                                           "HTTP server must check Runtime::start() return value")) {

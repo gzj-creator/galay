@@ -19,7 +19,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 | `galay-redis/base/redis_config.h` | `RedisSessionConfig`、`AsyncRedisConfig` | 显式导出 | 同步会话配置与 async 超时/缓冲配置 |
 | `galay-redis/base/redis_error.h` | `RedisErrorType`、`RedisErrorCode`、`RedisError` | 显式导出 | 统一错误对象 |
 | `galay-redis/base/redis_log.h` | `galay::redis::log::set/get`、`REDIS_LOG_*` | 间接可见 | 由 `client.h` 引入 |
-| `galay-redis/base/redis_value.h` | `RedisValue`、`RedisAsyncValue` | 显式导出 | async / sync 共用值包装 |
+| `galay-redis/base/redis_value.h` | `RedisValue` | 显式导出 | async / sync 共用值包装 |
 | `galay-redis/protoc/redis_protocol.h` | `RespType`、`RespData`、`RedisReply`、`RespParser`、`RespEncoder` | 显式导出 | RESP2 / RESP3 解析与编码 |
 | `galay-redis/protoc/connection.h` | `protocol::Connection` | 显式导出 | 同步 TCP 封装 |
 | `galay-redis/protoc/builder.h` | `RedisCommandView`、`RedisEncodedCommand`、`RedisCommandBuilder` | 间接可见 | 命令构建与 batch view |
@@ -304,9 +304,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 - 地址与鉴权：`host`、`port`、`username`、`password`、`db_index`
 - 容量：`min_connections`、`max_connections`、`initial_connections`
 - 超时：`acquire_timeout`、`idle_timeout`、`connect_timeout`
-- 健康检查：`enable_health_check`、`health_check_interval`
-- 重连：`enable_auto_reconnect`、`max_reconnect_attempts`
-- 校验：`enable_connection_validation`、`validate_on_acquire`、`validate_on_return`
+- `enable_health_check` 控制手动调用 `trigger_health_check()` 时是否检查连接。
 
 辅助函数：
 
@@ -403,7 +401,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 | `set_sentinel_master_name(name)` | `void` | 指定 master 名称 |
 | `set_auto_retry_attempts(attempts)` | `void` | 设置自动重试次数 |
 | `execute(cmd, args, prefer_read, auto_retry)` | `std::expected<std::vector<RedisValue>, RedisError>` | 读写命令 |
-| `batch(commands, prefer_read)` | batch awaitable | 批量命令 |
+| `batch(commands, prefer_read, timeout)` | `std::expected<std::vector<RedisValue>, RedisError>` | 批量命令 |
 | `refresh_from_sentinel()` | `std::expected<std::vector<RedisValue>, RedisError>` | 触发刷新 |
 | `master()` / `replica(index)` | 返回底层 `RedisClient` | 用于直接 close 或观测 |
 
@@ -421,7 +419,7 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 | `set_slot_range(index, start, end)` | `void` | 手动设置槽区间 |
 | `set_auto_refresh_interval(interval)` | `void` | 自动刷新节流 |
 | `execute(cmd, args, routing_key, auto_retry)` | `std::expected<std::vector<RedisValue>, RedisError>` | 路由执行 |
-| `batch(commands, routing_key)` | batch awaitable | 同路由批量发送 |
+| `batch(commands, routing_key, timeout)` | `std::expected<std::vector<RedisValue>, RedisError>` | 同路由批量发送 |
 | `refresh_slots()` | `std::expected<std::vector<RedisValue>, RedisError>` | 拉取 `CLUSTER SLOTS` |
 | `key_slot(key)` | `uint16_t` | 计算 key slot |
 | `node_count()` / `node(index)` | 节点探查 | 用于 close 与调试 |
@@ -430,8 +428,9 @@ gzj-creator.galay = { path = "../galay", features = ["redis"] }
 
 #### 拓扑方法现在返回 `Task<RedisCommandResult>`
 
-- 来源：`RedisMasterSlaveClient::execute(...)`、`RedisMasterSlaveClient::refresh_from_sentinel()`、`RedisClusterClient::execute(...)`、`RedisClusterClient::refresh_slots()`
+- 两类拓扑客户端的 `execute(...)`、`batch(...)` 和刷新方法均返回任务。
 - 两类客户端的 `execute` 都接受 `std::string_view` 命令名和 `std::vector<std::string>`、`std::span<const std::string_view>` 或 `std::initializer_list<std::string_view>` 参数。调用时即编码命令，返回的任务不再借用这些参数。
+- `batch(...)` 在调用时编码，持有选中的节点，并与该节点的其他命令串行。第三个参数可指定 I/O 超时。
 - 返回类型：`galay::kernel::Task<RedisCommandResult>`
 - `RedisCommandResult` 仍然是 `std::expected<std::vector<RedisValue>, RedisError>`
 - 调用方式直接写成 `auto result = co_await cluster.refresh_slots();`
@@ -561,7 +560,6 @@ TLS 单连接路径当前返回的 operation 类型是：
 公开类型：
 
 - `class RedisValue`
-- `class RedisAsyncValue`
 
 常用判定与取值方法：
 
@@ -630,9 +628,9 @@ TLS 单连接路径当前返回的 operation 类型是：
 语义边界：
 
 - 当前 async 主路径本质上是协程友好 API，真实协程调用方式见 `examples/include/e1_basic.cc`
-- 失败语义统一回到 `RedisError`、`RedisValue` / `RedisAsyncValue` 与对应返回签名，不应把 RESP2 / RESP3 文本内容当成唯一错误判据
+- 失败语义统一回到 `RedisError`、`RedisValue` 与对应返回签名，不应把 RESP2 / RESP3 文本内容当成唯一错误判据
 - `RedisSession` 是源码树遗留的同步阻塞表面，不是当前 async 主路径的“简写”，也不是安装消费方的默认入口
-- `RedisValue` / `RedisAsyncValue` 是当前统一结果容器；RESP2 / RESP3 的细节都应回到这里确认
+- `RedisValue` 是当前统一结果容器；RESP2 / RESP3 的细节都应回到这里确认
 - 连接池、拓扑客户端、单连接客户端都是状态型对象；检索调用细节时，应把 builder/config、client、value 三层分开理解
 
 交叉验证入口：

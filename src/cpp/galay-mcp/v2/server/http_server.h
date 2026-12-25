@@ -41,13 +41,15 @@ public:
     McpHttpServer(const McpHttpServer&) = delete;
     McpHttpServer& operator=(const McpHttpServer&) = delete;
 
-    void set_server_info(std::string name, std::string version);
-    void set_production_policy(McpProductionPolicy policy);
-    void add_tool(std::string name, std::string description, std::string inputSchema,
+    // Configure only while stopped. A concurrent configuration or start owns
+    // the lifecycle until it has published all changes to the request paths.
+    [[nodiscard]] std::expected<void, McpError> set_server_info(std::string name, std::string version);
+    [[nodiscard]] std::expected<void, McpError> set_production_policy(McpProductionPolicy policy);
+    [[nodiscard]] std::expected<void, McpError> add_tool(std::string name, std::string description, std::string inputSchema,
                  ToolHandler handler);
-    void add_resource(std::string uri, std::string name, std::string description,
+    [[nodiscard]] std::expected<void, McpError> add_resource(std::string uri, std::string name, std::string description,
                      std::string mimeType, ResourceReader reader);
-    void add_prompt(std::string name, std::string description,
+    [[nodiscard]] std::expected<void, McpError> add_prompt(std::string name, std::string description,
                    std::vector<PromptArgument> arguments, PromptGetter getter);
 
     std::expected<void, McpError> notify_tools_list_changed();
@@ -104,6 +106,7 @@ private:
     struct HttpResult { int status = 200; std::string body; };
     enum class LifecycleState : unsigned char {
         kStopped,
+        kConfiguring,
         kStarting,
         kRunning,
         kStopping,
@@ -156,6 +159,8 @@ private:
         Command& operator=(const Command&) = delete;
     };
 
+    template<typename Update>
+    std::expected<void, McpError> configure(Update update);
     void rebuild_cached_payloads();
     galay::kernel::Task<void> process(http::HttpConn& conn, http::HttpRequest& request);
     galay::kernel::Task<void> listen(http::HttpConn& conn,

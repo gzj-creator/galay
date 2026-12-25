@@ -21,7 +21,6 @@ int main()
     production.endpoint_policy = galay::etcd::EtcdEndpointPolicy::RoundRobin;
     production.retry.initial_backoff = std::chrono::milliseconds(5);
     production.retry.max_backoff = std::chrono::milliseconds(40);
-    production.retry.jitter = false;
 
     galay::etcd::EtcdClusterState state(production);
     constexpr int64_t iterations = 100000;

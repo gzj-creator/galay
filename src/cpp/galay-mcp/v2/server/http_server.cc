@@ -137,74 +137,104 @@ void McpHttpServer::rebuild_cached_payloads()
     m_cachedPromptsListJson = build_list_cache("prompts", m_prompts);
 }
 
-void McpHttpServer::set_server_info(std::string name, std::string version)
+template<typename Update>
+std::expected<void, McpError> McpHttpServer::configure(Update update)
 {
-    m_serverName = std::move(name);
-    m_serverVersion = std::move(version);
-    rebuild_cached_payloads();
+    auto expected = LifecycleState::kStopped;
+    if (!m_lifecycle.compare_exchange_strong(expected, LifecycleState::kConfiguring,
+                                              std::memory_order_acq_rel)) {
+        return std::unexpected(McpError::invalid_request(
+            "HTTP server configuration requires an idle, stopped server"));
+    }
+    struct ResetState {
+        std::atomic<LifecycleState>& state;
+        ~ResetState() { state.store(LifecycleState::kStopped, std::memory_order_release); }
+    } reset{m_lifecycle};
+    update();
+    return {};
 }
 
-void McpHttpServer::set_production_policy(McpProductionPolicy policy)
+std::expected<void, McpError> McpHttpServer::set_server_info(std::string name, std::string version)
 {
-    m_policy = std::move(policy);
+    return configure([&] {
+        m_serverName = std::move(name);
+        m_serverVersion = std::move(version);
+        rebuild_cached_payloads();
+    });
 }
 
-void McpHttpServer::add_tool(std::string name,
-                             std::string description,
-                             std::string inputSchema,
-                             ToolHandler handler)
+std::expected<void, McpError> McpHttpServer::set_production_policy(McpProductionPolicy policy)
 {
-    Tool tool_def{};
-    tool_def.name = std::move(name);
-    tool_def.description = std::move(description);
-    tool_def.inputSchema = std::move(inputSchema);
-    auto encoded = tool_def.encode();
-    auto annotations = tool_header_annotations(tool_def);
-    std::string key = tool_def.name;
-    m_tools.insert_or_assign(
-        std::move(key),
-        ToolEntry{
-            std::move(tool_def),
-            std::move(encoded),
-            std::move(annotations),
-            std::move(handler)});
-    rebuild_cached_payloads();
+    return configure([&] {
+        m_policy = std::move(policy);
+    });
 }
 
-void McpHttpServer::add_resource(std::string uri,
-                                 std::string name,
-                                 std::string description,
-                                 std::string mimeType,
-                                 ResourceReader reader)
+std::expected<void, McpError> McpHttpServer::add_tool(
+    std::string name,
+    std::string description,
+    std::string inputSchema,
+    ToolHandler handler)
 {
-    Resource res_def{};
-    res_def.uri = std::move(uri);
-    res_def.name = std::move(name);
-    res_def.description = std::move(description);
-    res_def.mimeType = std::move(mimeType);
-    auto encoded = res_def.encode();
-    std::string key = res_def.uri;
-    m_resources.insert_or_assign(
-        std::move(key),
-        ResourceEntry{std::move(res_def), std::move(encoded), std::move(reader)});
-    rebuild_cached_payloads();
+    return configure([&] {
+        Tool tool_def{};
+        tool_def.name = std::move(name);
+        tool_def.description = std::move(description);
+        tool_def.inputSchema = std::move(inputSchema);
+        auto encoded = tool_def.encode();
+        auto annotations = tool_header_annotations(tool_def);
+        std::string key = tool_def.name;
+        m_tools.insert_or_assign(
+            std::move(key),
+            ToolEntry{
+                std::move(tool_def),
+                std::move(encoded),
+                std::move(annotations),
+                std::move(handler)});
+        rebuild_cached_payloads();
+    });
 }
 
-void McpHttpServer::add_prompt(std::string name,
-                               std::string description,
-                               std::vector<PromptArgument> arguments,
-                               PromptGetter getter)
+std::expected<void, McpError> McpHttpServer::add_resource(
+    std::string uri,
+    std::string name,
+    std::string description,
+    std::string mimeType,
+    ResourceReader reader)
 {
-    Prompt prompt_def{};
-    prompt_def.name = std::move(name);
-    prompt_def.description = std::move(description);
-    prompt_def.arguments = std::move(arguments);
-    auto encoded = prompt_def.encode();
-    std::string key = prompt_def.name;
-    m_prompts.insert_or_assign(
-        std::move(key),
-        PromptEntry{std::move(prompt_def), std::move(encoded), std::move(getter)});
-    rebuild_cached_payloads();
+    return configure([&] {
+        Resource res_def{};
+        res_def.uri = std::move(uri);
+        res_def.name = std::move(name);
+        res_def.description = std::move(description);
+        res_def.mimeType = std::move(mimeType);
+        auto encoded = res_def.encode();
+        std::string key = res_def.uri;
+        m_resources.insert_or_assign(
+            std::move(key),
+            ResourceEntry{std::move(res_def), std::move(encoded), std::move(reader)});
+        rebuild_cached_payloads();
+    });
+}
+
+std::expected<void, McpError> McpHttpServer::add_prompt(
+    std::string name,
+    std::string description,
+    std::vector<PromptArgument> arguments,
+    PromptGetter getter)
+{
+    return configure([&] {
+        Prompt prompt_def{};
+        prompt_def.name = std::move(name);
+        prompt_def.description = std::move(description);
+        prompt_def.arguments = std::move(arguments);
+        auto encoded = prompt_def.encode();
+        std::string key = prompt_def.name;
+        m_prompts.insert_or_assign(
+            std::move(key),
+            PromptEntry{std::move(prompt_def), std::move(encoded), std::move(getter)});
+        rebuild_cached_payloads();
+    });
 }
 
 McpHttpServer::Operation McpHttpServer::Operation::acquire(

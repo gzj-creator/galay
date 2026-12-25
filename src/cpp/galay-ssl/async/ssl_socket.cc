@@ -10,7 +10,7 @@ namespace galay::ssl
 {
 
 SslSocket::SslSocket(SslContext* ctx, IPType type)
-    : m_controller(std::make_unique<IOController>(GHandle::invalid()))
+    : m_controller(std::make_unique<IOController>(GHandle::invalid(), true))
     , m_engine(ctx)
     , m_retired_read_buffer()
     , m_ctx(ctx)
@@ -50,7 +50,7 @@ SslSocket::SslSocket(SslContext* ctx, IPType type)
 }
 
 SslSocket::SslSocket(SslContext* ctx, GHandle handle)
-    : m_controller(std::make_unique<IOController>(handle))
+    : m_controller(std::make_unique<IOController>(handle, true))
     , m_engine(ctx)
     , m_retired_read_buffer()
     , m_ctx(ctx)
@@ -64,12 +64,39 @@ SslSocket::SslSocket(SslContext* ctx, GHandle handle)
 
 SslSocket::~SslSocket()
 {
-    if (m_controller && m_controller->m_handle != GHandle::invalid()) {
-        const int fd = m_controller->m_handle.fd;
-        m_controller->m_handle = GHandle::invalid();
-        if (::close(fd) != 0) {
-            SSL_LOG_WARN("[socket] [dtor-close]", "fd={} errno={}", fd, errno);
+    release_controller();
+}
+
+void SslSocket::release_controller() noexcept
+{
+    if (!m_controller || m_controller->m_handle == GHandle::invalid()) {
+        m_controller.reset();
+        return;
+    }
+
+    const int fd = m_controller->m_handle.fd;
+    auto* owner = m_controller->m_owner_scheduler.load(std::memory_order_relaxed);
+    if (owner != nullptr && owner == galay::kernel::detail::current_scheduler()) {
+        const int result = galay::kernel::detail::register_io_scheduler_close(owner, m_controller.get());
+        if (result != 0) {
+            const auto error = IOError(kDisconnectError, galay::kernel::detail::normalize_awaitable_errno(result));
+            SSL_LOG_WARN("[socket] [close]", "fd={} error={}", fd, error.message());
         }
+        m_controller.reset();
+        return;
+    }
+
+#if defined(USE_IOURING)
+    if (m_controller->m_accept_multishot_armed && ::shutdown(fd, SHUT_RDWR) != 0) {
+        const auto error = IOError(kDisconnectError, errno);
+        SSL_LOG_WARN("[socket] [shutdown]", "fd={} error={}", fd, error.message());
+    }
+#endif
+    // Never leave an owner slot or an SQE pointing to the controller across close.
+    m_controller.reset();
+    if (::close(fd) != 0) {
+        const auto error = IOError(kDisconnectError, errno);
+        SSL_LOG_WARN("[socket] [close]", "fd={} error={}", fd, error.message());
     }
 }
 
@@ -88,13 +115,7 @@ SslSocket::SslSocket(SslSocket&& other) noexcept
 SslSocket& SslSocket::operator=(SslSocket&& other) noexcept
 {
     if (this != &other) {
-        if (m_controller && m_controller->m_handle != GHandle::invalid()) {
-            const int fd = m_controller->m_handle.fd;
-            m_controller->m_handle = GHandle::invalid();
-            if (::close(fd) != 0) {
-                SSL_LOG_WARN("[socket] [move-close]", "fd={} errno={}", fd, errno);
-            }
-        }
+        release_controller();
         m_controller = std::move(other.m_controller);
         m_ctx = other.m_ctx;
         m_engine = std::move(other.m_engine);

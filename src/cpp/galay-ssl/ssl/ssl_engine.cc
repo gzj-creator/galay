@@ -146,12 +146,15 @@ std::expected<size_t, SslError> SslEngine::feed_encrypted_input(const char* data
         return std::unexpected(SslError(SslErrorCode::kBufferTooLarge));
     }
 
-    clear_open_ssl_error_queue_if_needed();
-    const int written = BIO_write(m_rbio, data, static_cast<int>(length));
-    if (written < 0) {
-        return std::unexpected(SslError::from_open_ssl(SslErrorCode::kReadFailed));
+    for (size_t offset = 0; offset < length;) {
+        clear_open_ssl_error_queue_if_needed();
+        const int written = BIO_write(m_rbio, data + offset, static_cast<int>(length - offset));
+        if (written <= 0) {
+            return std::unexpected(SslError::from_open_ssl(SslErrorCode::kReadFailed));
+        }
+        offset += static_cast<size_t>(written);
     }
-    return static_cast<size_t>(written);
+    return length;
 }
 
 std::expected<size_t, SslError> SslEngine::extract_encrypted_output(char* buffer, size_t length)

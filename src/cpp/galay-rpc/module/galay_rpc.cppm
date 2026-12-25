@@ -35,5 +35,4 @@ export extern "C++" {
 #include "../kernel/rpc_client.h"
 #include "../kernel/rpc_stream.h"
 #include "../kernel/rpc_tls.h"
-#include "../kernel/rpc_discovery.h"
 }

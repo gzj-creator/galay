@@ -41,8 +41,6 @@ static_assert(move_only_v<RedisReply>);
 static_assert(ExplicitClone<RedisReply>);
 static_assert(move_only_v<RedisValue>);
 static_assert(ExplicitClone<RedisValue>);
-static_assert(move_only_v<RedisAsyncValue>);
-static_assert(ExplicitClone<RedisAsyncValue>);
 static_assert(move_only_v<RedisEncodedCommand>);
 static_assert(ExplicitClone<RedisEncodedCommand>);
 static_assert(move_only_v<RedisCommandBuilder>);
@@ -191,9 +189,7 @@ bool test_redis_value_clone_and_conversions()
         return false;
     }
 
-    RedisAsyncValue async_value(make_nested_reply());
-    RedisAsyncValue async_clone = async_value.clone();
-    return expect(async_clone.to_array().size() == 2, "RedisAsyncValue clone array size mismatch");
+    return true;
 }
 
 bool test_redis_encoded_command_clone()

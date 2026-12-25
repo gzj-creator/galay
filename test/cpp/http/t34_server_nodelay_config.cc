@@ -203,6 +203,68 @@ int observe_plain_server_tcp_no_delay(bool tcp_no_delay)
 }
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
+#if defined(__linux__)
+class AcceptSchedulerProbe final : public plugin::AcceptPlugin<galay::ssl::SslSocket> {
+public:
+    explicit AcceptSchedulerProbe(std::atomic<Scheduler*>& accepted_on)
+        : m_accepted_on(accepted_on) {}
+
+    Task<bool> handle(Runtime& runtime, galay::ssl::SslSocket&, const Host&) override {
+        auto* current = galay::kernel::detail::current_scheduler();
+        require(current != nullptr, "accept plugin must run on an I/O scheduler");
+        // Leave the round-robin cursor on the accepting scheduler so the old
+        // cross-thread dispatch deterministically selects the other scheduler.
+        Scheduler* selected = nullptr;
+        for (std::size_t i = 0; i < runtime.get_io_scheduler_count(); ++i) {
+            selected = runtime.get_next_io_scheduler();
+            if (selected == current) break;
+        }
+        require(selected == current, "accepting scheduler must be part of the runtime");
+        m_accepted_on.store(current, std::memory_order_release);
+        co_return true;
+    }
+
+private:
+    std::atomic<Scheduler*>& m_accepted_on;
+};
+
+void test_https_dispatch_retains_accept_scheduler()
+{
+    std::atomic<Scheduler*> accepted_on{nullptr};
+    std::atomic<Scheduler*> handled_on{nullptr};
+    std::atomic<int> completed{0};
+    const uint16_t port = pick_free_port();
+    HttpsServer server(HttpsServerBuilder<>()
+        .host("127.0.0.1").port(port)
+        .io_scheduler_count(2).parallel_scheduler_count(0)
+        .cert_path("test/cpp/http/test.crt").key_path("test/cpp/http/test.key")
+        .build_config());
+    require(server.add_accept_plugin(std::make_unique<AcceptSchedulerProbe>(accepted_on)),
+            "register HTTPS scheduler probe");
+    server.start([&](HttpsConn conn) -> Task<void> {
+        handled_on.store(galay::kernel::detail::current_scheduler(), std::memory_order_release);
+        require((co_await conn.close()).has_value(), "close HTTPS probe connection");
+        completed.fetch_add(1, std::memory_order_release);
+    });
+    require(server.is_running(), "start HTTPS dispatch probe");
+
+    galay::ssl::SslContext context(galay::ssl::SslMethod::TLS_Client);
+    require(context.is_valid(), "create HTTPS client context");
+    const int fd = connect_with_retry(port);
+    const timeval deadline{2, 0};
+    require(::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &deadline, sizeof(deadline)) == 0,
+            "set client receive timeout");
+    galay::ssl::SslEngine engine(&context);
+    require(engine.set_fd(fd).has_value() && SSL_connect(engine.native()) == 1,
+            "complete local TLS handshake");
+    wait_for_count(completed, 1, "HTTPS handler did not complete");
+    require(::close(fd) == 0, "close HTTPS client descriptor");
+    server.stop();
+    require(handled_on.load() != nullptr && handled_on.load() == accepted_on.load(),
+            "HTTPS handler must run on the scheduler that accepted the connection");
+}
+#endif
+
 int observe_https_server_tcp_no_delay(bool tcp_no_delay)
 {
     ProbeState state;
@@ -285,6 +347,9 @@ int main()
     test_plain_server_applies_config_to_accepted_socket();
 #ifdef GALAY_SSL_FEATURE_ENABLED
     test_https_server_applies_config_to_accepted_socket();
+#if defined(__linux__)
+    test_https_dispatch_retains_accept_scheduler();
+#endif
 #endif
 
     std::cout << "T86-ServerNoDelayConfig PASS\n";

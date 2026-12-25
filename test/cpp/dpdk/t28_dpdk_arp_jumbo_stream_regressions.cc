@@ -4,8 +4,13 @@
 #include <galay/cpp/galay-dpdk/core/eal.h>
 #include <galay/cpp/galay-dpdk/core/poll_loop.h>
 #include <galay/cpp/galay-dpdk/stack/ipv4_router.h>
-#include <galay/cpp/galay-dpdk/tcp/async_stream.h>
+#include <galay/cpp/galay-dpdk/tcp/endpoint.h>
+#include <galay/cpp/galay-kernel/async/async_byte_stream.h>
+#include <galay/cpp/galay-kernel/core/timeout.hpp>
 #include <galay/cpp/galay-kernel/core/runtime.h>
+#define private public
+#include <galay/cpp/galay-dpdk/tcp/async_stream.h>
+#undef private
 #include "examples/cpp/dpdk/ring_fixture.h"
 
 #include <algorithm>
@@ -26,6 +31,20 @@ using galay::dpdk::tcp::DpdkAsyncByteStream;
 using galay::dpdk::tcp::DpdkStreamHub;
 
 namespace {
+
+int test_channel_pool_lifetime() {
+    auto hub = std::make_unique<DpdkStreamHub>(2);
+    const std::weak_ptr pool(hub->m_channel_pool);
+    auto cached = hub->acquire_channel({0, 1});
+    auto retained = hub->acquire_channel({1, 1});
+    CHECK(cached && retained);
+    cached.reset();
+    hub.reset();
+    CHECK(pool.expired());
+    CHECK(retained->id == (tcp::ConnectionId{1, 1}));
+    retained.reset();
+    return 0;
+}
 
 // B10 & B11: ARP loopback/off-subnet/unsolicited-reply rejection, GARP Merge_flag update, 42B reply trim, 1Hz re-solicit.
 int test_arp_and_router_security(dpdk::QueueContext& local, dpdk::QueueContext& peer) {
@@ -403,6 +422,7 @@ int test_p1_return_ring_teardown_race_and_shared_mbuf_release() {
 } // namespace
 
 int main() {
+    CHECK(test_channel_pool_lifetime() == 0);
     auto eal = dpdk::Eal::init(dpdk::example::ring_eal_config());
     CHECK(eal);
     auto pool = dpdk::Mempool::create({.capacity = 255, .cache_size = 0});

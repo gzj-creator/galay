@@ -400,8 +400,6 @@ namespace galay::redis
             TopologyWriterLock writer_lock;
             LockFreeSnapshotCell<Snapshot> snapshot;
             std::array<std::atomic<int16_t>, 16384> slot_owner{};
-            std::atomic<ClientT*> fallback_client_raw{nullptr};
-            std::shared_ptr<ClientT> fallback_client_owned;
             std::atomic<size_t> read_cursor{0};
             std::atomic<size_t> max_retry_attempts{2};
             std::atomic<int64_t> auto_refresh_interval_ms{5000};
@@ -503,8 +501,6 @@ namespace galay::redis
     public:
         using ConnectOperationType = decltype(std::declval<ClientT&>().connect(
             std::declval<const std::string&>(), int32_t{0}, std::declval<RedisConnectOptions>()));
-        using ExchangeOperationType = decltype(std::declval<ClientT&>().batch(
-            std::span<const RedisCommandView>{}));
 
         explicit BasicRedisMasterSlaveClient(
             IOScheduler* scheduler,
@@ -557,8 +553,10 @@ namespace galay::redis
                                          bool prefer_read = false,
                                          bool auto_retry = true);
 
-        ExchangeOperationType batch(std::span<const RedisCommandView> commands,
-                                    bool prefer_read = false);
+        Task<RedisCommandResult> batch(
+            std::span<const RedisCommandView> commands,
+            bool prefer_read = false,
+            std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
         ConnectOperationType add_sentinel(const RedisNodeAddress& sentinel);
         void set_sentinel_master_name(std::string master_name);
@@ -582,7 +580,7 @@ namespace galay::redis
 
         bool is_retryable_connection_error(const RedisError& error) const noexcept;
         std::shared_ptr<NodeHandle> ensure_master_node();
-        ClientT* choose_read_client();
+        std::shared_ptr<NodeHandle> choose_read_node();
         ClientT* ensure_master();
         ClientT* choose_available_sentinel();
         bool parse_master_address_reply(const std::vector<RedisValue>& values, RedisNodeAddress* out_addr) const;
@@ -607,8 +605,6 @@ namespace galay::redis
     public:
         using ConnectOperationType = decltype(std::declval<ClientT&>().connect(
             std::declval<const std::string&>(), int32_t{0}, std::declval<RedisConnectOptions>()));
-        using ExchangeOperationType = decltype(std::declval<ClientT&>().batch(
-            std::span<const RedisCommandView>{}));
 
         explicit BasicRedisClusterClient(
             IOScheduler* scheduler,
@@ -663,8 +659,10 @@ namespace galay::redis
                                          std::string_view routing_key = {},
                                          bool auto_retry = true);
 
-        ExchangeOperationType batch(std::span<const RedisCommandView> commands,
-                                    std::string routing_key = std::string());
+        Task<RedisCommandResult> batch(
+            std::span<const RedisCommandView> commands,
+            std::string routing_key = {},
+            std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
         Task<RedisCommandResult> refresh_slots();
         uint16_t key_slot(const std::string& key) const;

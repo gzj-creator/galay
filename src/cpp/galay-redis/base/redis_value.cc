@@ -336,32 +336,4 @@ namespace galay::redis
         return m_reply.is_verbatim_string() ? m_reply.as_string() : std::string{};
     }
 
-    // ======================== RedisAsyncValue ========================
-
-    RedisAsyncValue::RedisAsyncValue()
-        : RedisValue()
-    {
-    }
-
-    RedisAsyncValue::RedisAsyncValue(protocol::RedisReply reply)
-        : RedisValue(std::move(reply))
-    {
-    }
-
-    RedisAsyncValue::RedisAsyncValue(RedisAsyncValue&& other) noexcept
-        : RedisValue(std::move(other))
-    {
-    }
-
-    RedisAsyncValue& RedisAsyncValue::operator=(RedisAsyncValue&& other) noexcept
-    {
-        RedisValue::operator=(std::move(other));
-        return *this;
-    }
-
-    RedisAsyncValue RedisAsyncValue::clone() const
-    {
-        return RedisAsyncValue(m_reply.clone());
-    }
-
 } // namespace galay::redis

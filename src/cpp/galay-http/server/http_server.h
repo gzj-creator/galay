@@ -1244,7 +1244,6 @@ inline api::ApiResult<std::unique_ptr<HttpServer>> HttpServerBuilder<EnableDocs>
  * - `cert_path` / `key_path` 是 TLS 服务端证书与私钥
  * - `ca_path`、`verify_peer`、`verify_depth` 用于双向 TLS 或客户端证书校验
  * - `tcp_no_delay` 控制 accept 后的 TLS 底层 TCP socket 是否启用 TCP_NODELAY
- * - `reader_setting` / `writer_setting` 仅在 TLS 连接路径上生效
  */
 struct HttpsServerConfig
 {
@@ -1252,8 +1251,6 @@ struct HttpsServerConfig
     std::string cert_path;                      ///< TLS 服务端证书路径
     std::string key_path;                       ///< TLS 服务端私钥路径
     std::string ca_path;                        ///< CA 证书路径（用于客户端证书校验）
-    HttpReaderSetting reader_setting;           ///< TLS 连接的读取器配置
-    HttpWriterSetting writer_setting;           ///< TLS 连接的写入器配置
     HttpServerPolicy policy;
     RuntimeAffinityConfig affinity;             ///< 调度器绑核策略
     size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO; ///< IO 调度器数量
@@ -1482,20 +1479,18 @@ protected:
                 continue;
             }
 
-            // 阶段 12：选择连接处理调度器，默认回退到当前 IO 调度器
-            auto* target_scheduler = m_runtime.get_next_io_scheduler();
-            if (target_scheduler == nullptr) {
-                target_scheduler = scheduler;
+            // Each Linux scheduler accepts from its own SO_REUSEPORT listener.
+            auto* target_scheduler = scheduler;
+#if defined(__APPLE__)
+            if (auto* worker = m_runtime.get_next_io_scheduler(); worker != nullptr) {
+                target_scheduler = worker;
             }
+#endif
 
             // 阶段 13：投递 TLS 连接处理任务，投递失败时关闭客户端 socket
             if (!this->schedule_runtime_task(target_scheduler, handle_ssl_connection(std::move(client_socket)))) {
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail]",
-                                  "context=ssl-schedule-fail error={}",
-                                  close_result.error().message());
-                }
+                // The rejected task frame releases its SslSocket argument.
+                HTTP_LOG_WARN("[runtime] [schedule-fail]", "context=ssl-connection-handler");
             }
         }
 

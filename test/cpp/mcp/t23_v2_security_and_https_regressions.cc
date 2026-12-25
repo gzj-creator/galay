@@ -211,12 +211,12 @@ void test_max_subscriptions_slow_overflow_and_wedged_shutdown()
     McpProductionPolicy policy;
     policy.transport.max_subscriptions = 1;
     policy.timeouts.request_timeout = 300ms;
-    server.set_production_policy(policy);
-    server.add_tool("t", "t", R"({"type":"object"})",
+    check(server.set_production_policy(policy).has_value(), "HTTP configuration failed");
+    check(server.add_tool("t", "t", R"({"type":"object"})",
         [](const json::Json&, std::expected<std::string, McpError>& res) -> galay::kernel::Task<void> {
             res = "ok";
             co_return;
-        });
+        }).has_value(), "HTTP configuration failed");
 
     std::thread srv_thread([&server] { server.start(); });
     const int probe = connect_retry(port);
@@ -278,12 +278,12 @@ void test_auth_bearer_sse_cap_and_https_client()
         McpProductionPolicy policy;
         policy.http_auth.mode = McpHttpAuthPolicy::Mode::BearerToken;
         policy.http_auth.bearer_token = "mcp-secret-token";
-        server.set_production_policy(policy);
-        server.add_tool("ping_tool", "ping", R"({"type":"object"})",
+        check(server.set_production_policy(policy).has_value(), "HTTP configuration failed");
+        check(server.add_tool("ping_tool", "ping", R"({"type":"object"})",
             [](const json::Json&, std::expected<std::string, McpError>& res) -> galay::kernel::Task<void> {
                 res = "authed-pong";
                 co_return;
-            });
+            }).has_value(), "HTTP configuration failed");
 
         std::thread srv_thread([&server] { server.start(); });
         const int probe = connect_retry(port);

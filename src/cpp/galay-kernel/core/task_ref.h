@@ -50,6 +50,20 @@ enum class TaskCompletionStatus : uint32_t {
 };
 static_assert(std::atomic<TaskCompletionStatus>::is_always_lock_free);
 
+inline bool begin_attach_task_waiter(std::atomic<TaskCompletionStatus>& completion) noexcept
+{
+    auto status = completion.load(std::memory_order_acquire);
+    while (status == TaskCompletionStatus::kPending || status == TaskCompletionStatus::kWaiting) {
+        if (completion.compare_exchange_weak(status,
+                                             TaskCompletionStatus::kAttachingAwaiter,
+                                             std::memory_order_acq_rel,
+                                             std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 struct TaskCompletionWaiter
 {
     std::coroutine_handle<> (*on_complete)(TaskCompletionWaiter* self) noexcept = nullptr;

@@ -5,6 +5,39 @@
 namespace galay::mcp::v2 {
 
 struct McpHttpServerTestAccess {
+    static bool configuration_requires_stopped_server()
+    {
+        using State = McpHttpServer::LifecycleState;
+        McpHttpServer server("127.0.0.1", 0, 1, 0);
+        const auto original = server.m_cachedDiscoverJson;
+        for (auto state : {State::kConfiguring, State::kStarting, State::kRunning, State::kStopping}) {
+            server.m_lifecycle.store(state);
+            auto rejected = [](const std::expected<void, McpError>& result) {
+                return !result && result.error().code() == McpErrorCode::kInvalidRequest;
+            };
+            const bool info = rejected(server.set_server_info("late", "0"));
+            McpProductionPolicy policy;
+            policy.transport.max_subscriptions = 3;
+            const bool limits = rejected(server.set_production_policy(policy));
+            const bool tool = rejected(server.add_tool("late", "late", "{}", {}));
+            const bool resource = rejected(server.add_resource("mem://late", "late", "late", "text/plain", {}));
+            const bool prompt = rejected(server.add_prompt("late", "late", {}, {}));
+            server.m_lifecycle.store(State::kStopped);
+            if (!info || !limits || !tool || !resource || !prompt || !original || !server.m_cachedDiscoverJson ||
+                *original != *server.m_cachedDiscoverJson ||
+                server.m_policy.transport.max_subscriptions == 3 ||
+                !server.m_tools.empty() || !server.m_resources.empty() ||
+                !server.m_prompts.empty()) return false;
+        }
+        return server.set_server_info("stopped", "1") &&
+               server.set_production_policy({}) &&
+               server.add_tool("echo", "echo", "{}", {}) &&
+               server.add_resource("mem://data", "data", "data", "text/plain", {}) &&
+               server.add_prompt("test", "test", {}, {}) &&
+               server.m_tools.contains("echo") && server.m_resources.contains("mem://data") &&
+               server.m_prompts.contains("test") && server.m_lifecycle.load() == State::kStopped;
+    }
+
     static bool cancel_registration()
     {
         McpHttpServer server("127.0.0.1", 0, 1, 0);
@@ -90,6 +123,10 @@ struct McpHttpServerTestAccess {
 
 int main()
 {
+    if (!galay::mcp::v2::McpHttpServerTestAccess::configuration_requires_stopped_server()) {
+        std::cerr << "configuration changed outside the stopped state" << std::endl;
+        return 1;
+    }
     if (!galay::mcp::v2::McpHttpServerTestAccess::cancel_registration()) {
         std::cerr << "destroyed listener left a live registration" << std::endl;
         return 1;

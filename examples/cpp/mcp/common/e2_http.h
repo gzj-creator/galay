@@ -16,14 +16,17 @@ static void finish_client_run(int code, int& exit_code, ClientRunState* state) {
 
 void run_http_server() {
     v2::McpHttpServer server("0.0.0.0", 8080);
-    server.set_server_info("example-http-server", "2.0.0");
+    if (!server.set_server_info("example-http-server", "2.0.0")) {
+        std::cerr << "HTTP server configuration failed\n";
+        return;
+    }
 
     auto calc_schema = json::SchemaBuilder()
         .add_enum("operation", "运算类型", {"add", "subtract", "multiply", "divide"}, true)
         .add_number("a", "第一个操作数", true)
         .add_number("b", "第二个操作数", true)
         .build();
-    server.add_tool(
+    if (!server.add_tool(
         "calculate",
         "执行基本的数学计算",
         calc_schema,
@@ -79,9 +82,12 @@ void run_http_server() {
             result = std::move(result_json);
             co_return;
         }
-    );
+    )) {
+        std::cerr << "HTTP server configuration failed\n";
+        return;
+    }
 
-    server.add_resource(
+    if (!server.add_resource(
         "example://time",
         "current-time",
         "获取当前时间",
@@ -92,12 +98,15 @@ void run_http_server() {
             result = std::ctime(&now_time_t);
             co_return;
         }
-    );
+    )) {
+        std::cerr << "HTTP server configuration failed\n";
+        return;
+    }
 
     std::vector<v2::PromptArgument> prompt_args{
         v2::PromptArgument{.name = "language", .description = "编程语言", .required = true}
     };
-    server.add_prompt(
+    if (!server.add_prompt(
         "code_review",
         "生成代码审查提示",
         std::move(prompt_args),
@@ -142,7 +151,10 @@ void run_http_server() {
             result = std::move(result_json);
             co_return;
         }
-    );
+    )) {
+        std::cerr << "HTTP server configuration failed\n";
+        return;
+    }
 
     std::cout << "HTTP MCP Server starting on http://0.0.0.0:8080/mcp" << std::endl;
     server.start();
@@ -228,7 +240,10 @@ galay::kernel::Task<void> run_client_test(v2::McpHttpClient& client,
 
 int run_http_client(const std::string& url) {
     Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(1).build();
-    runtime.start();
+    if (auto started = runtime.start(); !started) {
+        std::cerr << "Failed to start HTTP client runtime: " << started.error().message() << std::endl;
+        return 1;
+    }
 
     v2::ClientConfig config;
     config.clientName = "example-http-client";

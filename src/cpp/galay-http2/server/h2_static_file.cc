@@ -522,7 +522,7 @@ const H2StaticFileCache::Entry* H2StaticFileCache::find_or_load_entry(
     // 1. Thread-local L1 positive hit (lock-free, zero shared refcount traffic when fresh)
     if (auto* l1_entry_ptr = bucket.request_path_cache.find(cache_path);
         l1_entry_ptr != nullptr && *l1_entry_ptr) [[likely]] {
-        const auto entry = *l1_entry_ptr;
+        const auto& entry = *l1_entry_ptr;
         if (!entry->invalidated.load(std::memory_order_acquire) &&
             (revalidate_ns == std::numeric_limits<int64_t>::max() ||
              (revalidate_ns > 0 &&

@@ -19,7 +19,6 @@
 #include <cstdint>
 #include <cstring>
 #include <expected>
-#include <fcntl.h>
 #include <functional>
 #include <iterator>
 #include <list>
@@ -29,9 +28,6 @@
 #include <string>
 #include <string_view>
 #include <sys/socket.h>
-#if defined(__linux__)
-#include <sys/syscall.h>
-#endif
 #include <unistd.h>
 #include <unordered_map>
 #include <utility>
@@ -82,15 +78,6 @@ private:
     AtomicSpinLock* m_lock;
 };
 
-struct TransparentStringHash {
-    using is_transparent = void;
-
-    std::size_t operator()(std::string_view value) const noexcept
-    {
-        return std::hash<std::string_view>{}(value);
-    }
-};
-
 struct PeerEndpoint {
     uint16_t family = 0;
     uint16_t port = 0;
@@ -121,58 +108,6 @@ inline PeerEndpoint read_peer_endpoint(int fd) noexcept
         out.family = static_cast<uint16_t>(storage.ss_family);
         out.port = in6->sin6_port;
         std::memcpy(out.addr.data(), &in6->sin6_addr, sizeof(in6->sin6_addr));
-    }
-    return out;
-}
-
-inline std::string generate_session_id()
-{
-    std::array<uint8_t, 16> bytes{};
-    bool filled = false;
-#if defined(__linux__) && defined(SYS_getrandom)
-    const long gr = ::syscall(SYS_getrandom, bytes.data(), bytes.size(), 0);
-    filled = (gr == static_cast<long>(bytes.size()));
-#endif
-    if (!filled) {
-        int flags = O_RDONLY;
-#ifdef O_CLOEXEC
-        flags |= O_CLOEXEC;
-#endif
-        const int fd = ::open("/dev/urandom", flags);
-        if (fd >= 0) {
-            std::size_t offset = 0;
-            while (offset < bytes.size()) {
-                const ssize_t n = ::read(fd, bytes.data() + offset, bytes.size() - offset);
-                if (n <= 0) {
-                    break;
-                }
-                offset += static_cast<std::size_t>(n);
-            }
-            if (::close(fd) != 0) {
-                MCP_LOG_DEBUG("[http_server]", "urandom fd close failed");
-            }
-            filled = (offset == bytes.size());
-        }
-    }
-    if (!filled) {
-        static std::atomic<uint64_t> fallback_seq{1};
-        uint64_t seed = static_cast<uint64_t>(
-            std::chrono::steady_clock::now().time_since_epoch().count()) ^
-            fallback_seq.fetch_add(0x9E3779B97F4A7C15ULL, std::memory_order_relaxed);
-        for (std::size_t i = 0; i < bytes.size(); i += 8) {
-            seed += 0x9E3779B97F4A7C15ULL;
-            uint64_t z = seed;
-            z = (z ^ (z >> 30U)) * 0xBF58476D1CE4E5B9ULL;
-            z = (z ^ (z >> 27U)) * 0x94D049BB133111EBULL;
-            z ^= (z >> 31U);
-            std::memcpy(bytes.data() + i, &z, 8);
-        }
-    }
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out(bytes.size() * 2, '\0');
-    for (std::size_t i = 0; i < bytes.size(); ++i) {
-        out[i * 2] = kHex[(bytes[i] >> 4U) & 0x0FU];
-        out[i * 2 + 1] = kHex[bytes[i] & 0x0FU];
     }
     return out;
 }
@@ -405,179 +340,6 @@ private:
     }
 
     std::array<Shard, kShardCount> m_shards;
-};
-
-struct HttpSessionRecord {
-    std::chrono::steady_clock::time_point created_at{};
-    std::chrono::steady_clock::time_point last_active_at{};
-};
-
-class HttpSessionStore {
-public:
-    static constexpr std::size_t kShardCount = 16;
-
-    static bool is_expired(const HttpSessionRecord& record,
-                           const McpSessionPolicy& policy,
-                           std::chrono::steady_clock::time_point now) noexcept
-    {
-        if (policy.idle_timeout > std::chrono::milliseconds::zero() &&
-            (now - record.last_active_at) > policy.idle_timeout) {
-            return true;
-        }
-        if (policy.max_age > std::chrono::milliseconds::zero() &&
-            (now - record.created_at) > policy.max_age) {
-            return true;
-        }
-        return false;
-    }
-
-    std::expected<std::string, McpError> create(const McpSessionPolicy& policy)
-    {
-        std::string session_id = generate_session_id();
-        const auto now = std::chrono::steady_clock::now();
-
-        Shard& target_shard = shard_for(session_id);
-        {
-            SpinLockGuard guard{target_shard.lock};
-            evict_expired_locked(target_shard, policy, now);
-        }
-
-        if (policy.max_sessions > 0 &&
-            m_total_sessions.load(std::memory_order_acquire) >= policy.max_sessions) {
-            for (auto& shard : m_shards) {
-                SpinLockGuard guard{shard.lock};
-                evict_expired_locked(shard, policy, now);
-            }
-        }
-
-        if (policy.max_sessions > 0) {
-            std::size_t current = m_total_sessions.load(std::memory_order_acquire);
-            while (true) {
-                if (current >= policy.max_sessions) {
-                    return std::unexpected(McpError::overload("Too many active sessions"));
-                }
-                if (m_total_sessions.compare_exchange_weak(current, current + 1,
-                                                           std::memory_order_acq_rel,
-                                                           std::memory_order_acquire)) {
-                    break;
-                }
-            }
-        } else {
-            m_total_sessions.fetch_add(1, std::memory_order_relaxed);
-        }
-
-        SpinLockGuard guard{target_shard.lock};
-        if (target_shard.index.find(session_id) != target_shard.index.end()) {
-            m_total_sessions.fetch_sub(1, std::memory_order_release);
-            return std::unexpected(McpError::internal_error("Duplicate session id"));
-        }
-        target_shard.idle_lru.push_back(SessionNode{session_id, HttpSessionRecord{now, now}, {}});
-        auto idle_it = std::prev(target_shard.idle_lru.end());
-        target_shard.created_fifo.push_back(idle_it);
-        idle_it->created_it = std::prev(target_shard.created_fifo.end());
-        target_shard.index.emplace(idle_it->id, idle_it);
-        return session_id;
-    }
-
-    bool touch(std::string_view session_id, const McpSessionPolicy& policy) noexcept
-    {
-        Shard& shard = shard_for(session_id);
-        SpinLockGuard guard{shard.lock};
-        const auto now = std::chrono::steady_clock::now();
-        evict_expired_locked(shard, policy, now);
-        auto it = shard.index.find(session_id);
-        if (it == shard.index.end()) {
-            return false;
-        }
-        if (is_expired(it->second->record, policy, now)) {
-            erase_node_locked(shard, it->second);
-            return false;
-        }
-        it->second->record.last_active_at = now;
-        shard.idle_lru.splice(shard.idle_lru.end(), shard.idle_lru, it->second);
-        return true;
-    }
-
-    bool remove(std::string_view session_id, const McpSessionPolicy& policy) noexcept
-    {
-        Shard& shard = shard_for(session_id);
-        SpinLockGuard guard{shard.lock};
-        const auto now = std::chrono::steady_clock::now();
-        auto it = shard.index.find(session_id);
-        if (it == shard.index.end()) {
-            return false;
-        }
-        const bool active = !is_expired(it->second->record, policy, now);
-        erase_node_locked(shard, it->second);
-        return active;
-    }
-
-    void clear() noexcept
-    {
-        for (auto& shard : m_shards) {
-            SpinLockGuard guard{shard.lock};
-            shard.index.clear();
-            shard.created_fifo.clear();
-            shard.idle_lru.clear();
-        }
-        m_total_sessions.store(0, std::memory_order_release);
-    }
-
-private:
-    struct SessionNode;
-    using IdleList = std::list<SessionNode>;
-    using CreatedList = std::list<typename IdleList::iterator>;
-
-    struct SessionNode {
-        std::string id;
-        HttpSessionRecord record;
-        typename CreatedList::iterator created_it{};
-    };
-
-    struct alignas(64) Shard {
-        AtomicSpinLock lock;
-        IdleList idle_lru;
-        CreatedList created_fifo;
-        std::unordered_map<std::string,
-                           typename IdleList::iterator,
-                           TransparentStringHash,
-                           std::equal_to<>> index;
-    };
-
-    Shard& shard_for(std::string_view session_id) noexcept
-    {
-        const std::size_t h = TransparentStringHash{}(session_id);
-        return m_shards[h & (kShardCount - 1)];
-    }
-
-    void erase_node_locked(Shard& shard, typename IdleList::iterator idle_it) noexcept
-    {
-        shard.index.erase(idle_it->id);
-        shard.created_fifo.erase(idle_it->created_it);
-        shard.idle_lru.erase(idle_it);
-        m_total_sessions.fetch_sub(1, std::memory_order_release);
-    }
-
-    void evict_expired_locked(Shard& shard,
-                              const McpSessionPolicy& policy,
-                              std::chrono::steady_clock::time_point now) noexcept
-    {
-        if (policy.idle_timeout > std::chrono::milliseconds::zero()) {
-            while (!shard.idle_lru.empty() &&
-                   (now - shard.idle_lru.front().record.last_active_at) > policy.idle_timeout) {
-                erase_node_locked(shard, shard.idle_lru.begin());
-            }
-        }
-        if (policy.max_age > std::chrono::milliseconds::zero()) {
-            while (!shard.created_fifo.empty() &&
-                   (now - shard.created_fifo.front()->record.created_at) > policy.max_age) {
-                erase_node_locked(shard, shard.created_fifo.front());
-            }
-        }
-    }
-
-    std::array<Shard, kShardCount> m_shards;
-    std::atomic<std::size_t> m_total_sessions{0};
 };
 
 inline std::expected<void, McpError> validate_http_auth(const McpHttpAuthPolicy& auth_policy,

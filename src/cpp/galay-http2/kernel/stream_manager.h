@@ -433,6 +433,15 @@ public:
         return m_channel->empty();
     }
 
+    void close() {
+        // False means shutdown has already cut off admission.
+        [[maybe_unused]] const bool closed = m_channel->close();
+    }
+
+    bool is_closed() const {
+        return m_channel->is_closed();
+    }
+
     ChannelType* raw() noexcept {
         return m_channel.get();
     }
@@ -617,10 +626,20 @@ class Http2StreamManagerImpl
 public:
     Http2StreamManagerImpl(Http2ConnImpl<SocketType, Strategy>& conn)
         : m_conn_ptr(&conn)
+        , m_io_owner(galay::kernel::detail::current_scheduler())
         , m_running(false)
         , m_ssl_wake_gate(std::make_shared<detail::SslLoopWakeGate>())
-        , m_send_channel_failed(std::make_shared<std::atomic<bool>>(false))
     {
+    }
+
+    ~Http2StreamManagerImpl() {
+        m_send_channel.close();
+        drain_pending_send_waiters();
+        conn().for_each_stream([this](uint32_t, const Http2Stream::ptr& stream) {
+            if (stream && stream->m_send_channel == m_send_channel.raw()) {
+                stream->detach_io();
+            }
+        });
     }
 
     void rebind_connection(Http2ConnImpl<SocketType, Strategy>& conn) noexcept {
@@ -665,6 +684,7 @@ public:
     Task<void> start(Http2StreamHandler handler) {
         prepare_for_start(false);
         if (!start_background_loops()) {
+            co_await finish_foreground_run();
             co_return;
         }
         if constexpr (is_ssl_socket_v<SocketType>) {
@@ -678,6 +698,7 @@ public:
     Task<void> start(Http2ActiveConnHandler handler) {
         prepare_for_start(true);
         if (!start_background_loops()) {
+            co_await finish_foreground_run();
             co_return;
         }
 
@@ -687,6 +708,7 @@ public:
             finish_active_handler_slot();
             close_active_stream_queue();
             conn().initiate_close();
+            finish_io_owner_queues();
             co_await finish_foreground_run();
             co_return;
         }
@@ -737,59 +759,22 @@ public:
      * @param scheduler 当前 IO 调度器
      * @param handler 用户流处理回调
      * @return 成功启动时返回 true，否则返回 false
-     * @details 通过 schedule_task(scheduler, ) 启动 reader/writer/monitor，
-     *          不需要协程上下文，可从 CustomAwaitable::await_resume() 等普通函数调用。
+     * @details 由一个协程启动并等待 reader、writer 和 monitor。
+     *          可从目标 I/O 调度器上的普通函数调用。
      */
     bool start_with_scheduler(galay::kernel::Scheduler* scheduler, Http2StreamHandler handler) {
-        prepare_for_start(false);
         if (scheduler == nullptr) {
             mark_detached_startup_failed(true, true);
             return false;
         }
-
-        if constexpr (is_ssl_socket_v<SocketType>) {
-            if (!schedule_task(scheduler, monitor_loop_then_notify(&m_monitor_done))) {
-                mark_detached_startup_failed(true, false);
-                return false;
-            }
-            m_writer_ready.notify();
-            if (!schedule_task(scheduler, ssl_service_loop_then_cleanup(std::move(handler)))) {
-                m_running = false;
-                m_monitor_wake.notify();
-                close_active_stream_queue();
-                m_stop_waiter.notify();
-                return false;
-            }
-            return true;
-        }
-
-        bool writer_started = schedule_task(scheduler, writer_loop_then_notify(&m_writer_done));
-        bool monitor_started = schedule_task(scheduler, monitor_loop_then_notify(&m_monitor_done));
-        if (!writer_started || !monitor_started) {
-            if (!writer_started) {
-                m_writer_done.notify();
-            }
-            if (!monitor_started) {
-                m_monitor_done.notify();
-            }
-            m_running = false;
-            m_monitor_wake.notify();
-            if (writer_started) {
-                enqueue_outgoing_item(Http2OutgoingFrame{});
-            }
-            m_writer_ready.notify();
-            close_active_stream_queue();
-            m_stop_waiter.notify();
+        if (scheduler != galay::kernel::detail::current_scheduler()) {
             return false;
         }
+        m_io_owner = scheduler;
+        prepare_for_start(false);
 
-        m_writer_ready.notify();
-        if (!schedule_task(scheduler, reader_loop_then_cleanup(std::move(handler)))) {
-            m_running = false;
-            m_monitor_wake.notify();
-            enqueue_outgoing_item(Http2OutgoingFrame{});
-            close_active_stream_queue();
-            m_stop_waiter.notify();
+        if (!schedule_task(scheduler, run_detached(std::move(handler)))) {
+            mark_detached_startup_failed(true, true);
             return false;
         }
         return true;
@@ -809,16 +794,17 @@ public:
     /**
      * @brief 优雅关闭：发送 GOAWAY、关闭连接、等待 StreamManager 停止
      * @param error 错误信息
-     * @return 执行该操作的协程任务，完成后无结果值
-     * @details 替代手动的 send_goaway + conn.close() + wait_stopped() 序列
+     * @return 关闭结果或 I/O 错误
+     * @note 在连接所属 I/O 调度器上调用
      */
-    Task<void> shutdown(Http2ErrorCode error = Http2ErrorCode::kNoError) {
-        return shutdown_impl(error);
-    }
-
-private:
-    Task<void> shutdown_impl(Http2ErrorCode error = Http2ErrorCode::kNoError) {
-        if (!m_started) co_return;
+    Task<std::expected<void, galay::kernel::IOError>> shutdown(
+            Http2ErrorCode error = Http2ErrorCode::kNoError) {
+        if (m_io_owner && m_io_owner != galay::kernel::detail::current_scheduler()) {
+            co_return std::unexpected(galay::kernel::IOError(galay::kernel::kNotRunningOnIOScheduler, 0));
+        }
+        if (!m_started) {
+            co_return co_await conn().close();
+        }
 
         if (m_running) {
             conn().set_draining(true);
@@ -826,26 +812,27 @@ private:
             if (conn().is_client()) {
                 m_reject_new_streams = true;
                 auto waiter = send_goaway(error);
-                if (waiter) {
-                    co_await waiter->wait();
+                if (auto sent = co_await waiter->wait(); !sent) {
+                    HTTP_LOG_DEBUG("[h2] [goaway]", "send failed {}", sent.error().message());
                 }
             } else {
                 // RFC 推荐的 graceful shutdown：先发 MAX_INT，再发真实 last_stream_id。
                 auto first = send_goaway(error, "draining", kMaxStreamId);
-                if (first) {
-                    co_await first->wait();
-                }
+                if (auto sent = co_await first->wait(); sent) {
+                    auto rtt = conn().runtime_config().graceful_shutdown_rtt;
+                    if (rtt.count() > 0) {
+                        co_await galay::kernel::sleep(rtt);
+                    }
 
-                auto rtt = conn().runtime_config().graceful_shutdown_rtt;
-                if (rtt.count() > 0) {
-                    co_await galay::kernel::sleep(rtt);
-                }
-
-                m_reject_new_streams = true;
-                auto last_accepted = conn().last_peer_stream_id();
-                auto second = send_goaway(error, "", last_accepted);
-                if (second) {
-                    co_await second->wait();
+                    m_reject_new_streams = true;
+                    auto last_accepted = conn().last_peer_stream_id();
+                    auto second = send_goaway(error, "", last_accepted);
+                    if (auto sent_final = co_await second->wait(); !sent_final) {
+                        HTTP_LOG_DEBUG("[h2] [goaway]", "send failed {}", sent_final.error().message());
+                    }
+                } else {
+                    m_reject_new_streams = true;
+                    HTTP_LOG_DEBUG("[h2] [goaway]", "send failed {}", sent.error().message());
                 }
             }
 
@@ -881,15 +868,15 @@ private:
             // 让 reader_loop 从 read_frames_batch() 正常收到 closing/peer-closed 并退出。
             conn().initiate_close();
             m_ssl_wake_gate->trigger();
-            if (m_running) {
-                co_await wait_stopped();
-            }
-            // reader_loop/Writer 全部退出后再真正 close fd，避免提前移除底层 READ/CUSTOM awaitable。
-            co_await conn().close();
         }
-        co_return;
+        if (auto stopped = co_await m_shutdown_waiter.wait(); !stopped) {
+            co_return std::unexpected(stopped.error());
+        }
+        // The reader, writer and monitor no longer use the descriptor.
+        co_return co_await conn().close();
     }
 
+private:
     void prepare_for_start(bool active_conn_mode) {
         m_started = true;
         m_running = true;
@@ -907,7 +894,6 @@ private:
         m_last_frame_recv_at = std::chrono::steady_clock::now();
         m_waiting_ping_ack = false;
         m_static_response_batch.clear();
-        m_send_channel_failed->store(false, std::memory_order_release);
         conn().ensure_ring_buffer_capacity_for_local_settings();
         if (m_static_response_batch.capacity() < 64) {
             m_static_response_batch.reserve(64);
@@ -932,6 +918,12 @@ private:
 
     bool start_background_loops() {
         auto* owner = galay::kernel::detail::current_scheduler();
+        m_io_owner = owner;
+        conn().for_each_stream([owner](uint32_t, Http2Stream::ptr& stream) {
+            if (stream && stream->m_io_attached) {
+                stream->m_io_owner = owner;
+            }
+        });
         if constexpr (is_ssl_socket_v<SocketType>) {
             if (!schedule_task(owner, monitor_loop_then_notify(&m_monitor_done))) {
                 mark_detached_startup_failed(true, false);
@@ -951,11 +943,10 @@ private:
         if (!monitor_started) {
             m_running = false;
             m_monitor_wake.notify();
-            enqueue_outgoing_item(Http2OutgoingFrame{});
+            m_send_channel.close();
             m_monitor_done.notify();
             m_writer_ready.notify();
             close_active_stream_queue();
-            m_stop_waiter.notify();
             return false;
         }
 
@@ -973,25 +964,30 @@ private:
         m_monitor_wake.notify();
         m_ssl_wake_gate->trigger();
         if constexpr (!is_ssl_socket_v<SocketType>) {
-            enqueue_outgoing_item(Http2OutgoingFrame{});
+            m_send_channel.close();
             co_await m_writer_done.wait();
         }
         co_await m_monitor_done.wait();
-        m_stop_waiter.notify();
+        // The public stop observer and shutdown may wait independently.
+        [[maybe_unused]] const bool observed = m_stop_waiter.notify();
+        [[maybe_unused]] const bool shutdown_ready = m_shutdown_waiter.notify();
     }
 
-    Task<void> reader_loop_then_cleanup(Http2StreamHandler handler) {
-        co_await reader_loop(std::move(handler));
-        co_await finish_foreground_run();
-    }
-
-    Task<void> ssl_service_loop_then_cleanup(Http2StreamHandler handler) {
-        co_await ssl_service_loop(std::move(handler));
+    Task<void> run_detached(Http2StreamHandler handler) {
+        if (start_background_loops()) {
+            if constexpr (is_ssl_socket_v<SocketType>) {
+                co_await ssl_service_loop(std::move(handler));
+            } else {
+                co_await reader_loop(std::move(handler));
+            }
+        }
         co_await finish_foreground_run();
     }
 
     void mark_detached_startup_failed(bool monitor_done, bool writer_done) {
         m_running = false;
+        m_send_channel.close();
+        drain_pending_send_waiters(); // No consumer was started.
         if (monitor_done) {
             m_monitor_done.notify();
         }
@@ -1000,7 +996,9 @@ private:
         }
         m_writer_ready.notify();
         close_active_stream_queue();
-        m_stop_waiter.notify();
+        // The public stop observer and shutdown may wait independently.
+        [[maybe_unused]] const bool observed = m_stop_waiter.notify();
+        [[maybe_unused]] const bool shutdown_ready = m_shutdown_waiter.notify();
     }
 
     void finish_active_handler_slot() {
@@ -1022,6 +1020,10 @@ public:
                                              const std::string& debug = "",
                                              std::optional<uint32_t> last_stream_id = std::nullopt) {
         auto waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
+        if (m_io_owner && m_io_owner != galay::kernel::detail::current_scheduler()) {
+            waiter->fail(galay::kernel::kNotRunningOnIOScheduler);
+            return waiter;
+        }
         enqueue_goaway(error, debug, waiter, last_stream_id);
         return waiter;
     }
@@ -1042,15 +1044,17 @@ private:
     void drain_pending_send_waiters() {
         while (auto residual = m_send_channel.try_recv()) {
             if (residual->waiter) {
-                residual->waiter->notify();
+                residual->waiter->fail();
             }
         }
     }
 
     void handle_send_transport_failure(std::vector<Http2OutgoingFrame::WaiterPtr>& waiters,
                                        bool initiate_conn_close = true) {
-        m_send_channel_failed->store(true, std::memory_order_release);
-        notify_waiters(waiters);
+        m_send_channel.close();
+        for (auto& waiter : waiters) {
+            waiter->fail(galay::kernel::kSendFailed);
+        }
         drain_pending_send_waiters();
         if (initiate_conn_close) {
             conn().initiate_close();
@@ -1059,45 +1063,23 @@ private:
     }
 
     void enqueue_outgoing_item(Http2OutgoingFrame&& item) {
-        if (m_send_channel_failed->load(std::memory_order_acquire)) {
-            if (item.waiter) {
-                item.waiter->notify();
-            }
-            return;
-        }
-        auto waiter = item.waiter;
         if (m_send_channel.send(std::move(item))) {
-            if (m_send_channel_failed->load(std::memory_order_acquire)) {
-                drain_pending_send_waiters();
-                return;
-            }
             if constexpr (is_ssl_socket_v<SocketType>) {
                 m_ssl_wake_gate->trigger();
             }
             return;
         }
-        if (waiter) {
-            waiter->notify();
+        if (item.waiter) {
+            item.waiter->fail();
         }
-        m_send_channel_failed->store(true, std::memory_order_release);
-        conn().initiate_close();
-        m_ssl_wake_gate->trigger();
+        if (!m_send_channel.is_closed()) {
+            conn().initiate_close();
+            m_ssl_wake_gate->trigger();
+        }
     }
 
     void enqueue_outgoing_batch(std::vector<Http2OutgoingFrame>&& items) {
-        if (m_send_channel_failed->load(std::memory_order_acquire)) {
-            for (auto& item : items) {
-                if (item.waiter) {
-                    item.waiter->notify();
-                }
-            }
-            return;
-        }
         if (m_send_channel.send_batch(std::move(items))) {
-            if (m_send_channel_failed->load(std::memory_order_acquire)) {
-                drain_pending_send_waiters();
-                return;
-            }
             if constexpr (is_ssl_socket_v<SocketType>) {
                 m_ssl_wake_gate->trigger();
             }
@@ -1105,37 +1087,30 @@ private:
         }
         for (auto& item : items) {
             if (item.waiter) {
-                item.waiter->notify();
+                item.waiter->fail();
             }
         }
-        m_send_channel_failed->store(true, std::memory_order_release);
-        conn().initiate_close();
-        m_ssl_wake_gate->trigger();
+        if (!m_send_channel.is_closed()) {
+            conn().initiate_close();
+            m_ssl_wake_gate->trigger();
+        }
     }
 
     void collect_outgoing_frame(Http2OutgoingFrame&& item,
                               std::vector<Http2OutgoingFrame>& outgoing_batch,
-                              std::vector<Http2OutgoingFrame::WaiterPtr>& waiters,
-                              bool& has_shutdown) {
-        if (item.is_empty()) {
-            has_shutdown = true;
-            return;
-        }
+                              std::vector<Http2OutgoingFrame::WaiterPtr>& waiters) {
         if (item.waiter) {
             waiters.push_back(std::move(item.waiter));
         }
-        outgoing_batch.push_back(std::move(item));
+        if (!item.is_empty()) {
+            outgoing_batch.push_back(std::move(item));
+        }
     }
 
     void drain_outgoing_channel(std::vector<Http2OutgoingFrame>& outgoing_batch,
-                              std::vector<Http2OutgoingFrame::WaiterPtr>& waiters,
-                              bool& has_shutdown) {
-        while (!has_shutdown) {
-            auto item = m_send_channel.try_recv();
-            if (!item) {
-                break;
-            }
-            collect_outgoing_frame(std::move(*item), outgoing_batch, waiters, has_shutdown);
+                              std::vector<Http2OutgoingFrame::WaiterPtr>& waiters) {
+        while (auto item = m_send_channel.try_recv()) {
+            collect_outgoing_frame(std::move(*item), outgoing_batch, waiters);
         }
     }
 
@@ -1155,11 +1130,12 @@ private:
     }
 
     void finish_io_owner_queues() {
+        m_send_channel.close();
+        // The TLS loop owns both directions. With TCP the writer consumes the tail.
         if constexpr (is_ssl_socket_v<SocketType>) {
-            m_send_channel_failed->store(true, std::memory_order_release);
+            drain_pending_send_waiters();
         }
         close_all_stream_queues();
-        drain_pending_send_waiters();
         drain_retired_streams();
     }
 
@@ -1178,16 +1154,13 @@ private:
         return m_last_frame_recv_at <= conn().settings_sent_at();
     }
 
-    Task<bool> flush_ssl_buffer(std::string& coalesced_buffer,
-                                std::vector<Http2OutgoingFrame::WaiterPtr>& waiters) {
+    Task<bool> flush_ssl_buffer(std::string& coalesced_buffer) {
         size_t offset = 0;
         while (offset < coalesced_buffer.size()) {
             auto send_result = co_await conn().socket().send(
                 coalesced_buffer.data() + offset,
                 coalesced_buffer.size() - offset);
             if (!send_result || send_result.value() == 0) {
-                notify_waiters(waiters);
-                close_all_stream_queues();
                 co_return false;
             }
             offset += send_result.value();
@@ -1197,7 +1170,6 @@ private:
     }
 
     Task<bool> send_ssl_outgoing_batch(const std::vector<Http2OutgoingFrame>& outgoing_batch,
-                                    std::vector<Http2OutgoingFrame::WaiterPtr>& waiters,
                                     std::string& coalesced_buffer) {
         if (outgoing_batch.empty()) {
             co_return true;
@@ -1212,14 +1184,14 @@ private:
             const size_t item_size = item.serialized_size();
             if (!coalesced_buffer.empty() &&
                 coalesced_buffer.size() + item_size > kTlsCoalesceChunkSize) {
-                const auto flushed = co_await flush_ssl_buffer(coalesced_buffer, waiters);
+                const auto flushed = co_await flush_ssl_buffer(coalesced_buffer);
                 if (!flushed || !flushed.value()) {
                     co_return false;
                 }
             }
             item.append_to(coalesced_buffer);
             if (coalesced_buffer.size() >= kTlsCoalesceChunkSize) {
-                const auto flushed = co_await flush_ssl_buffer(coalesced_buffer, waiters);
+                const auto flushed = co_await flush_ssl_buffer(coalesced_buffer);
                 if (!flushed || !flushed.value()) {
                     co_return false;
                 }
@@ -1227,7 +1199,7 @@ private:
         }
 
         if (!coalesced_buffer.empty()) {
-            const auto flushed = co_await flush_ssl_buffer(coalesced_buffer, waiters);
+            const auto flushed = co_await flush_ssl_buffer(coalesced_buffer);
             if (!flushed || !flushed.value()) {
                 co_return false;
             }
@@ -1467,7 +1439,7 @@ private:
         }
         if (m_fatal_connection_error) {
             if (m_fatal_goaway_waiter &&
-                !m_send_channel_failed->load(std::memory_order_acquire)) {
+                !m_send_channel.is_closed()) {
                 (void)co_await m_fatal_goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
             }
             conn().initiate_close();
@@ -1491,12 +1463,11 @@ private:
             outgoing_batch.clear();
             waiters.clear();
 
-            bool has_shutdown = false;
-            drain_outgoing_channel(outgoing_batch, waiters, has_shutdown);
+            drain_outgoing_channel(outgoing_batch, waiters);
 
             if (!outgoing_batch.empty()) {
                 const auto sent =
-                    co_await send_ssl_outgoing_batch(outgoing_batch, waiters, coalesced_buffer);
+                    co_await send_ssl_outgoing_batch(outgoing_batch, coalesced_buffer);
                 if (!sent || !sent.value()) {
                     handle_send_transport_failure(waiters, false);
                     finish_io_owner_queues();
@@ -1555,17 +1526,18 @@ private:
                 }
             }
 
-            if (exit_loop || has_shutdown) {
-                // Flush any GOAWAY enqueued right before exiting.
+            if (exit_loop) {
+                // Finish accepting sends before taking the final batch, including GOAWAY.
+                m_send_channel.close();
                 outgoing_batch.clear();
                 waiters.clear();
-                bool trailing_shutdown = false;
-                drain_outgoing_channel(outgoing_batch, waiters, trailing_shutdown);
+                drain_outgoing_channel(outgoing_batch, waiters);
                 if (!outgoing_batch.empty()) {
                     const auto sent =
-                        co_await send_ssl_outgoing_batch(outgoing_batch, waiters, coalesced_buffer);
-                    // Best-effort trailing GOAWAY flush during ssl_service_loop teardown.
-                    (void)sent;
+                        co_await send_ssl_outgoing_batch(outgoing_batch, coalesced_buffer);
+                    if (!sent || !*sent) {
+                        handle_send_transport_failure(waiters);
+                    }
                 }
                 notify_waiters(waiters);
                 if (m_fatal_connection_error) {
@@ -1738,7 +1710,7 @@ private:
                 auto goaway_waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
                 enqueue_goaway(Http2ErrorCode::kSettingsTimeout, "SETTINGS ACK timeout", goaway_waiter);
                 m_ssl_wake_gate->trigger();
-                if (!m_send_channel_failed->load(std::memory_order_acquire)) {
+                if (!m_send_channel.is_closed()) {
                     (void)co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
                 }
                 conn().initiate_close();
@@ -1769,7 +1741,7 @@ private:
                 auto goaway_waiter = std::make_shared<Http2OutgoingFrame::Waiter>();
                 enqueue_goaway(Http2ErrorCode::kProtocolError, "PING ACK timeout", goaway_waiter);
                 m_ssl_wake_gate->trigger();
-                if (!m_send_channel_failed->load(std::memory_order_acquire)) {
+                if (!m_send_channel.is_closed()) {
                     (void)co_await goaway_waiter->wait().timeout(std::chrono::milliseconds(100));
                 }
                 conn().initiate_close();
@@ -1800,6 +1772,9 @@ private:
         while (true) {
             auto item_result = co_await m_send_channel.recv();
             if (!item_result) {
+                if (item_result.error().code() != galay::kernel::kClosed) {
+                    handle_send_transport_failure(waiters);
+                }
                 break;
             }
 
@@ -1808,10 +1783,8 @@ private:
             write_state.clear();
             waiters.clear();
 
-            bool has_shutdown = false;
-            collect_outgoing_frame(
-                std::move(item_result.value()), outgoing_batch, waiters, has_shutdown);
-            drain_outgoing_channel(outgoing_batch, waiters, has_shutdown);
+            collect_outgoing_frame(std::move(item_result.value()), outgoing_batch, waiters);
+            drain_outgoing_channel(outgoing_batch, waiters);
 
             if (!outgoing_batch.empty()) {
                 if constexpr (requires(SocketType& socket, std::vector<iovec>& vec) { socket.writev(vec); }) {
@@ -1847,7 +1820,7 @@ private:
                     }
                 } else {
                     const auto sent = co_await send_ssl_outgoing_batch(
-                        outgoing_batch, waiters, ssl_coalesced_buffer);
+                        outgoing_batch, ssl_coalesced_buffer);
                     if (!sent || !sent.value()) {
                         handle_send_transport_failure(waiters);
                         co_return;
@@ -1856,10 +1829,6 @@ private:
             }
 
             notify_waiters(waiters);
-
-            if (has_shutdown) {
-                co_return;
-            }
         }
     }
 
@@ -3797,7 +3766,7 @@ private:
                          conn().peer_settings().max_frame_size,
                          conn().peer_settings().max_header_list_size,
                          std::move(on_enqueue),
-                         m_send_channel_failed);
+                         m_io_owner);
         if ((m_active_conn_mode && !conn().is_client()) || conn().is_client()) {
             stream->set_retire_callback([this](uint32_t stream_id) {
                 enqueue_retire_stream(stream_id);
@@ -3821,9 +3790,11 @@ private:
     }
 
     Http2ConnImpl<SocketType, Strategy>* m_conn_ptr;
+    galay::kernel::Scheduler* m_io_owner;
     bool m_started = false;
     bool m_running;
     galay::kernel::AsyncWaiter<void> m_stop_waiter;
+    galay::kernel::AsyncWaiter<void> m_shutdown_waiter;
     galay::kernel::AsyncWaiter<void> m_writer_ready;
     galay::kernel::AsyncWaiter<void> m_writer_done;
     galay::kernel::AsyncWaiter<void> m_monitor_done;
@@ -3852,11 +3823,10 @@ private:
     Http2ActiveStreamMailbox m_active_stream_mailbox;
     Http2StreamPool m_stream_pool;
 
-    // 发送通道：共享所有权防 UAF，空帧表示关闭信号
+    // 流可共享发送端。读侧可关闭通道，收尾由唯一发送消费者处理。
     detail::SharedSendChannel m_send_channel;
     std::shared_ptr<detail::SslLoopWakeGate> m_ssl_wake_gate;
     std::vector<Http2OutgoingFrame> m_static_response_batch;
-    std::shared_ptr<std::atomic<bool>> m_send_channel_failed;
 
     // 待处理动作队列
     std::deque<PendingAction> m_pending_actions;

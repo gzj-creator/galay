@@ -73,7 +73,6 @@ int main()
     production.retry.attempts = 3;
     production.retry.initial_backoff = std::chrono::milliseconds(5);
     production.retry.max_backoff = std::chrono::milliseconds(20);
-    production.retry.jitter = false;
 
     galay::etcd::EtcdClusterClient client = galay::etcd::EtcdClusterClientBuilder()
         .production_config(production)

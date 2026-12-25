@@ -69,6 +69,29 @@ void test_rate_limiter_uses_lock_free_non_blocking_state() {
     assert(limiterSource.find("std::deque") == std::string::npos);
 }
 
+namespace galay::utils {
+
+struct SlidingWindowLimiterTestAccess {
+    static void check_delayed_acquire() {
+        SlidingWindowLimiter limiter(1, std::chrono::milliseconds(1));
+        const auto old_time = limiter.m_epoch_ns;
+        // Both windows map to the same counter slot.
+        const auto new_time = old_time + 4 * limiter.m_window_ns;
+        bool first_sample = true;
+        const auto acquired = limiter.try_acquire_with_clock([&] {
+            if (std::exchange(first_sample, false)) {
+                assert(limiter.try_acquire_with_clock([&] { return new_time; }));
+                return old_time;
+            }
+            return new_time;
+        });
+        assert(!acquired);
+        assert(!limiter.try_acquire_with_clock([&] { return new_time; }));
+    }
+};
+
+} // namespace galay::utils
+
 void test_rate_limiter() {
     std::cout << "=== Testing RateLimiter ===" << std::endl;
 
@@ -626,6 +649,7 @@ int main() {
     std::cout << "\n=== resilience_test ===" << std::endl;
     try {
         test_rate_limiter_uses_lock_free_non_blocking_state();
+        SlidingWindowLimiterTestAccess::check_delayed_acquire();
         test_rate_limiter();
         test_circuit_breaker();
         test_circuit_breaker_expected_execution();

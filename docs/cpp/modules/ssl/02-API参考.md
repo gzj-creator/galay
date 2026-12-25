@@ -159,8 +159,9 @@
 
 - `std::expected<void, SslError> set_fd(int fd)`（旧模式，头文件中标注 deprecated）
 - `std::expected<void, SslError> init_memory_bio()`
-- `int feed_encrypted_input(const char* data, size_t length)`
-- `int extract_encrypted_output(char* buffer, size_t length)`
+- `std::expected<size_t, SslError> feed_encrypted_input(const char* data, size_t length)`。成功时已写入全部密文。返回错误时 BIO 可能已收到前缀，调用方应结束当前连接。
+- `std::expected<size_t, SslError> extract_encrypted_output(char* buffer, size_t length)`
+- `std::expected<void, SslError> consume_encrypted_output(size_t bytes)` 只推进实际发送的密文字节，超过待发送长度会返回 `kWriteFailed`
 - `size_t pending_encrypted_output() const`
 - `std::expected<void, SslError> set_hostname(const std::string& hostname)`
 - `void set_connect_state()`

@@ -82,7 +82,7 @@ using namespace galay::kernel;
  *
  * @note
  * - 不可拷贝，仅支持移动语义
- * - 析构时不会自动关闭 socket，需显式调用 close()
+ * - 析构会释放 socket。注册过 I/O 的 socket 应在所属调度器关闭或销毁，或等该调度器停止后销毁。
  * - 所有异步操作需要在协程中使用 co_await
  * - 同一个 SslSocket 当前应由单一上层 I/O owner 串行驱动；不要在同一连接上并发挂多个
  *   SSL sequence/state-machine awaitable（例如一个 reader 协程加一个 writer 协程各自独立 co_await
@@ -109,7 +109,7 @@ public:
 
     /**
      * @brief 析构函数
-     * @note 不会自动关闭 socket，需显式调用 close()
+     * @note 销毁前须完成依赖当前 SslSocket 的操作。
      */
     ~SslSocket();
 
@@ -128,7 +128,7 @@ public:
      * @brief 移动赋值运算符
      * @param other 源对象
      * @return SslSocket& 引用
-     * @note 赋值前须显式关闭当前句柄，并完成双方依赖 SslSocket 的 TLS 操作。
+     * @note 赋值会释放原有句柄。赋值前须完成双方依赖 SslSocket 的操作。
      */
     SslSocket& operator=(SslSocket&& other) noexcept;
 
@@ -380,6 +380,8 @@ private:
      * @return 成功返回 true
      */
     bool init_engine();
+
+    void release_controller() noexcept;
 
 private:
     friend class SslOperationDriver;

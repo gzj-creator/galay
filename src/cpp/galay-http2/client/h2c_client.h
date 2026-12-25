@@ -134,6 +134,15 @@ public:
         const std::string& host,
         uint16_t port,
         bool prior_knowledge = false) {
+        if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
+            co_return std::unexpected(IOError(kNotRunningOnIOScheduler, 0));
+        }
+        if (m_upgraded) {
+            auto closed = co_await shutdown();
+            if (!closed || !*closed || !**closed) {
+                co_return std::unexpected(IOError(kDisconnectError, 0));
+            }
+        }
         m_host = host;
         m_port = port;
         if (m_host.find(':') != std::string::npos &&
@@ -638,6 +647,9 @@ inline H2cClient<> H2cClientBuilder::build() const {
 
 template<RingBufferBackendStrategy Strategy>
 inline Http2Stream::ptr H2cClient<Strategy>::get(const std::string& path) {
+    if (m_scheduler != galay::kernel::detail::current_scheduler()) {
+        return nullptr;
+    }
     if (!m_conn && m_socket != nullptr) {
         if (!init_prior_knowledge()) {
             return nullptr;
@@ -666,6 +678,9 @@ template<RingBufferBackendStrategy Strategy>
 inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
                                                   const std::string& body,
                                                   const std::string& content_type) {
+    if (m_scheduler != galay::kernel::detail::current_scheduler()) {
+        return nullptr;
+    }
     if (!m_conn && m_socket != nullptr) {
         if (!init_prior_knowledge()) {
             return nullptr;
@@ -698,11 +713,21 @@ inline Http2Stream::ptr H2cClient<Strategy>::post(const std::string& path,
 
 template<RingBufferBackendStrategy Strategy>
 inline Task<std::expected<bool, Http2Error>> H2cClient<Strategy>::shutdown() {
+    if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
+        co_return std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "wrong I/O scheduler"));
+    }
+    if (m_conn && !m_upgraded) {
+        co_return std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "shutdown in progress"));
+    }
+    m_upgraded = false;
     m_shutdown_result = true;
 
-
     if (m_conn && m_conn->stream_manager()) {
-        co_await m_conn->stream_manager()->shutdown(Http2ErrorCode::kNoError);
+        auto closed = co_await m_conn->stream_manager()->shutdown(Http2ErrorCode::kNoError);
+        if (!closed || !*closed) {
+            m_upgraded = true;
+            co_return std::unexpected(Http2Error(Http2ErrorCode::kInternalError, "connection shutdown failed"));
+        }
     } else if (m_socket) {
         auto close_result = co_await m_socket->close();
         if (!close_result) {
@@ -715,7 +740,7 @@ inline Task<std::expected<bool, Http2Error>> H2cClient<Strategy>::shutdown() {
     m_conn.reset();
     m_socket.reset();
     m_ring_buffer.reset();
-    m_upgraded = false;
+    m_scheduler = nullptr;
 
     if (!m_shutdown_result) {
         co_return m_shutdown_result;

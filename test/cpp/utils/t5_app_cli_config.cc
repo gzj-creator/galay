@@ -1,5 +1,6 @@
 #include "test_common.hpp"
 
+#include <latch>
 #include <sstream>
 
 void test_parser() {
@@ -58,6 +59,39 @@ DEBUG=true
     assert(!manager.create_parser("settings.toml"));
 
     std::cout << "Parser tests passed!" << std::endl;
+}
+
+void test_parser_replacement_preserves_in_flight_factory() {
+    auto& manager = ParserManager::instance();
+    auto token = std::make_shared<int>(0);
+    std::weak_ptr<int> lifetime = token;
+    std::latch entered(1);
+    std::latch resume(1);
+    manager.register_parser(".concurrent", [token = std::move(token), &entered, &resume] {
+        auto& wait = resume;
+        entered.count_down();
+        wait.wait();
+        return std::make_unique<ConfigParser>();
+    });
+
+    std::jthread reader([&] {
+        auto parser = manager.create_parser("settings.concurrent");
+        assert(parser);
+    });
+    entered.wait();
+    manager.register_parser(".concurrent", [] { return std::make_unique<IniParser>(); });
+    const bool retained = !lifetime.expired();
+    resume.count_down();
+    reader.join();
+    assert(retained && lifetime.expired());
+
+    manager.register_parser(".concurrent", [&manager] {
+        manager.register_parser(".nested", [] { return std::make_unique<EnvParser>(); });
+        return manager.create_parser("settings.nested");
+    });
+    assert(manager.create_parser("settings.concurrent"));
+    manager.register_parser(".concurrent", {});
+    assert(!manager.create_parser("settings.concurrent"));
 }
 
 // ==================== App (Args) Tests ====================
@@ -392,6 +426,7 @@ int main() {
     std::cout << "\n=== app_test ===" << std::endl;
     try {
         test_parser();
+        test_parser_replacement_preserves_in_flight_factory();
         test_app();
         return 0;
     } catch (const std::exception& e) {

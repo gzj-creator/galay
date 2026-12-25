@@ -1,4 +1,5 @@
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <iostream>
 #include <span>
@@ -292,11 +293,47 @@ void test_reader_batch_requests_and_chunks() {
     require(r1.has_value() && *r1 && r2.has_value() && *r2, "HTTP batch/view e2e failed");
 }
 
+galay::kernel::Task<bool> check_partial_batch_timeout(int fd, bool drained_to_scratch) {
+    using namespace galay::http;
+    galay::async::AsyncTcpSocket socket(GHandle{.fd = fd});
+    if (!socket.option().handle_non_block()) {
+        co_return false;
+    }
+    galay::utils::RingBuffer<galay::utils::RingBufferBackendStrategy::Vector, std::dynamic_extent> ring(64);
+    HttpReader reader(ring, HttpReaderSetting{}, socket);
+    size_t delivered = 0;
+    auto read = reader.get_requests([&](const HttpRequestView&) { ++delivered; });
+    const auto result = co_await read.timeout(std::chrono::milliseconds(15));
+    co_return !result && result.error().code() == kRecvTimeOut &&
+        delivered == 0 && (socket.handle() == GHandle::invalid()) == drained_to_scratch;
+}
+
+void test_batch_timeout_closes_only_after_draining_ring() {
+    using namespace galay::kernel;
+    auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require(runtime.start().has_value(), "start batch timeout runtime");
+    for (bool drained_to_scratch : {false, true}) {
+        int fds[2]{};
+        require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "batch timeout socketpair");
+        const std::string fragment = drained_to_scratch
+            ? "POST / HTTP/1.1\r\nHost: test\r\nContent-Length: 200\r\n\r\n" + std::string(80, 'x')
+            : "GET / HTTP/1.1\r\n";
+        require(::send(fds[0], fragment.data(), fragment.size(), 0) ==
+                    static_cast<ssize_t>(fragment.size()),
+                "send partial batch before timeout");
+        const auto result = runtime.block_on_io(check_partial_batch_timeout(fds[1], drained_to_scratch));
+        require(result && *result, "timeout must close a socket whose partial frame was drained");
+        require(::close(fds[0]) == 0, "close batch timeout peer");
+    }
+    runtime.stop();
+}
+
 } // namespace
 
 int main() {
     test_writer_unified_send_and_batch();
     test_reader_batch_requests_and_chunks();
+    test_batch_timeout_closes_only_after_draining_ring();
     std::cout << "T68-HttpWriterSendView PASS\n";
     return 0;
 }

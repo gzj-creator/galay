@@ -17,7 +17,8 @@ using namespace std::chrono_literals;
 
 int main()
 {
-    static_assert(noexcept(std::declval<detail::TimeoutTimerPool&>().release(nullptr)));
+    static_assert(noexcept(std::declval<detail::TimeoutTimerPoolAllocator<TimeoutTimer>&>()
+                               .deallocate(nullptr, 1)));
 
     auto first = TimeoutTimer::create(1ms);
     auto* first_address = first.get();

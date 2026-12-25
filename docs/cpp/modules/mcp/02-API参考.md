@@ -479,7 +479,7 @@ public:
 
 ## 9. `McpHttpServer`
 
-来源：`galay-mcp/v1/server/http_server.h`
+来源：`galay-mcp/v2/server/http_server.h`
 
 ```cpp
 class McpHttpServer {
@@ -494,10 +494,10 @@ public:
                   size_t parallelSchedulers = 0);
     ~McpHttpServer();
 
-    void set_server_info(const std::string& name, const std::string& version);
-    void add_tool(const std::string& name, const std::string& description, const std::string& inputSchema, ToolHandler handler);
-    void add_resource(const std::string& uri, const std::string& name, const std::string& description, const std::string& mimeType, ResourceReader reader);
-    void add_prompt(const std::string& name, const std::string& description, const std::vector<PromptArgument>& arguments, PromptGetter getter);
+    std::expected<void, McpError> set_server_info(std::string name, std::string version);
+    std::expected<void, McpError> add_tool(std::string name, std::string description, std::string inputSchema, ToolHandler handler);
+    std::expected<void, McpError> add_resource(std::string uri, std::string name, std::string description, std::string mimeType, ResourceReader reader);
+    std::expected<void, McpError> add_prompt(std::string name, std::string description, std::vector<PromptArgument> arguments, PromptGetter getter);
 
     void start();
     void stop();
@@ -516,8 +516,8 @@ public:
 | 入口 | 参数 | 成功结果 | 失败 / 边界 |
 | --- | --- | --- | --- |
 | `McpHttpServer(host, port, ioSchedulers, parallelSchedulers)` | 监听地址、端口；默认 `0.0.0.0:8080`，HTTP runtime 默认 `io=8`、`parallel=0` | 构造实例 | 实际绑定失败由底层 `galay-http` 运行时暴露 |
-| `set_server_info(name, version)` | 服务器名、版本号 | `void` | 影响响应头 `Server` 与 `initialize` 返回体 |
-| `add_tool(...)` / `add_resource(...)` / `add_prompt(...)` | 与 `stdio` 版本同名参数 | `void` | 当前头文件明确标注为非线程安全注册阶段；运行期不要动态添加 |
+| `set_server_info(name, version)` | 服务器名、版本号 | `expected<void, McpError>` | 非停止状态返回 `kInvalidRequest` |
+| `add_tool(...)` / `add_resource(...)` / `add_prompt(...)` | 与 `stdio` 版本同名参数 | `expected<void, McpError>` | 仅停止状态接受配置；运行中、启动转换和停止转换均返回 `kInvalidRequest` |
 | `start()` | 无 | `void`，阻塞当前线程并监听 `POST /mcp` | 重复调用时直接返回；内部固定回复 `application/json` 且带 `Connection: keep-alive` |
 | `stop()` | 无 | `void` | 只清理 `m_running` 与 `m_initialized` 标志 |
 | `is_running()` | 无 | `bool` | 仅读取原子状态 |

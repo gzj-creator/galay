@@ -902,19 +902,6 @@ MongoClient::base64_decode(const std::string& text)
 }
 
 std::expected<std::vector<uint8_t>, MongoError>
-MongoClient::pbkdf2_hmac_sha256(const std::string& password,
-                               const std::vector<uint8_t>& salt,
-                               int iterations)
-{
-    if (iterations < detail::kScramMinIterations || iterations > detail::kScramMaxIterations) {
-        return std::unexpected(MongoError(
-            MongoErrorType::kAuth,
-            "SCRAM iteration count out of allowed bounds [4096, 100000]"));
-    }
-    return galay::utils::PBKDF2::hmac_sha256(password, salt, static_cast<uint32_t>(iterations), 32);
-}
-
-std::expected<std::vector<uint8_t>, MongoError>
 MongoClient::hmac_sha256(const std::vector<uint8_t>& key, const std::string& data)
 {
     const auto digest = galay::utils::HMAC::hmac_sha256(
@@ -922,13 +909,6 @@ MongoClient::hmac_sha256(const std::vector<uint8_t>& key, const std::string& dat
         key.size(),
         reinterpret_cast<const uint8_t*>(data.data()),
         data.size());
-    return std::vector<uint8_t>(digest.begin(), digest.end());
-}
-
-std::expected<std::vector<uint8_t>, MongoError>
-MongoClient::sha256(const std::vector<uint8_t>& data)
-{
-    const auto digest = galay::utils::SHA256::hash(data.data(), data.size());
     return std::vector<uint8_t>(digest.begin(), digest.end());
 }
 

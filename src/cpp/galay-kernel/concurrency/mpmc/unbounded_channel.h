@@ -1194,7 +1194,6 @@ private:
     {
         DefaultProducerCache& cache = default_producer_cache();
         DefaultProducerCacheEntry** link = &cache.head;
-        DefaultProducerCacheEntry* found = nullptr;
         while (*link != nullptr) {
             DefaultProducerCacheEntry* entry = *link;
             if (entry->lifetime != nullptr &&
@@ -1207,21 +1206,15 @@ private:
                 }
                 continue;
             }
-            if (found == nullptr &&
-                entry->channel == this &&
-                entry->generation == m_generation) {
-                found = entry;
+            if (entry->channel == this && entry->generation == m_generation) {
                 if (link != &cache.head) {
                     *link = entry->next;
                     entry->next = cache.head;
                     cache.head = entry;
-                    continue;
                 }
+                return entry;
             }
             link = &entry->next;
-        }
-        if (found != nullptr) {
-            return found;
         }
 
         DefaultProducerLifetime* lifetime = ensure_default_producer_lifetime();

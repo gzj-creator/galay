@@ -301,7 +301,6 @@ public:
     {
         m_result = std::forward<ValueT>(value);
         m_result_set = true;
-        m_queue_used = false;
     }
 
     /**
@@ -312,16 +311,6 @@ public:
     {
         m_result.reset();
         m_result_set = false;
-        m_queue_used = false;
-    }
-
-    /**
-     * @brief 标记使用了队列操作
-     * @return 无返回值
-     */
-    void mark_queue_used()
-    {
-        m_queue_used = true;
     }
 
     /**
@@ -346,15 +335,6 @@ public:
     }
 
     /**
-     * @brief 检查是否使用了队列操作
-     * @return 是否使用了队列
-     */
-    bool queue_used() const
-    {
-        return m_queue_used;
-    }
-
-    /**
      * @brief 重置（等同于 clear）
      * @return 无返回值
      */
@@ -366,7 +346,6 @@ public:
 private:
     std::optional<ResultT> m_result;  ///< 结果值
     bool m_result_set = false;        ///< 结果是否已设置
-    bool m_queue_used = false;        ///< 是否使用了队列操作
 };
 
 /**
@@ -385,31 +364,6 @@ public:
      */
     explicit SslBuilderOps(SslBuilderOutcome<ResultT>& owner)
         : m_owner(owner) {}
-
-    /**
-     * @brief 将步骤加入队列
-     * @tparam StepT 步骤类型
-     * @param step 步骤引用
-     * @return 步骤引用
-     */
-    template <typename StepT>
-    StepT& queue(StepT& step)
-    {
-        m_owner.mark_queue_used();
-        return step;
-    }
-
-    /**
-     * @brief 将多个步骤批量加入队列
-     * @tparam StepTs 步骤类型包
-     * @param steps 步骤引用包
-     * @return 无返回值
-     */
-    template <typename... StepTs>
-    void queue_many(StepTs&... steps)
-    {
-        (queue(steps), ...);
-    }
 
     /**
      * @brief 清除所属结果容器
@@ -749,10 +703,10 @@ private:
      */
     void set_send_failure(SslError error);
     /**
-     * @brief 设置关闭成功
-     * @return 无返回值
+     * @brief 保存关闭结果
+     * @param result 成功或错误
      */
-    void set_shutdown_success();
+    void set_shutdown_result(std::expected<void, SslError> result = {});
     /**
      * @brief 清除临时缓冲区
      * @return 无返回值
@@ -2426,11 +2380,6 @@ private:
             } else {
                 set_error(SslError(SslErrorCode::kUnknown));
             }
-            return true;
-        }
-        if (m_ops_owner.queue_used()) {
-            m_ops_owner.clear();
-            set_error(SslError(SslErrorCode::kUnknown));
             return true;
         }
         return false;

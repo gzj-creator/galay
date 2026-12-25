@@ -20,6 +20,7 @@
 #include "../../galay-kernel/core/task_ref.h"
 #include "../../galay-kernel/concurrency/mpsc/unbounded_channel.h"
 #include "../../galay-kernel/concurrency/spsc/unbounded_channel.h"
+#include <galay/thirdparty/concurrentqueue/moodycamel/concurrentqueue.h>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -58,7 +59,50 @@ class Http2Stream;
 class Http2StreamPool;
 
 struct Http2OutgoingFrame {
-    using Waiter = galay::kernel::AsyncWaiter<void>;
+    class Waiter {
+    public:
+        using Result = std::expected<void, galay::kernel::IOError>;
+
+        class Awaitable : public galay::kernel::TimeoutSupport<Awaitable> {
+        public:
+            explicit Awaitable(galay::kernel::AsyncWaiter<Result>* waiter) noexcept
+                : m_inner(waiter) {}
+
+            bool await_ready() const noexcept { return m_inner.await_ready(); }
+
+            template<typename Handle>
+            bool await_suspend(Handle handle) noexcept { return m_inner.await_suspend(handle); }
+
+            Result await_resume() noexcept {
+                auto result = m_inner.await_resume();
+                return result ? std::move(*result) : std::unexpected(result.error());
+            }
+
+            void bind_timeout_timer(const galay::kernel::TimeoutTimer::ptr& timer) noexcept {
+                m_inner.bind_timeout_timer(timer);
+            }
+
+            void mark_timeout() noexcept { m_inner.mark_timeout(); }
+
+        private:
+            galay::kernel::AsyncWaiterAwaitable<Result> m_inner;
+        };
+
+        Awaitable wait() noexcept { return Awaitable(&m_waiter); }
+        bool is_ready() const noexcept { return m_waiter.is_ready(); }
+
+        void notify(Result result = {}) {
+            // The first completion wins when cleanup reaches an already finished send.
+            [[maybe_unused]] const bool completed = m_waiter.notify(std::move(result));
+        }
+
+        void fail(galay::kernel::IOErrorCode code = galay::kernel::kClosed) {
+            notify(std::unexpected(galay::kernel::IOError(code, 0)));
+        }
+
+    private:
+        galay::kernel::AsyncWaiter<Result> m_waiter;
+    };
     using WaiterPtr = std::shared_ptr<Waiter>;
 
     Http2Frame::uptr frame;
@@ -852,7 +896,7 @@ public:
     public:
         explicit ReplyAndWaitAwaitable(Http2OutgoingFrame::WaiterPtr waiter)
             : m_waiter(std::move(waiter))
-            , m_wait_awaitable(m_waiter.get())
+            , m_wait_awaitable(m_waiter ? m_waiter->wait() : Http2OutgoingFrame::Waiter::Awaitable(nullptr))
         {
         }
 
@@ -882,7 +926,7 @@ public:
 
     private:
         Http2OutgoingFrame::WaiterPtr m_waiter;
-        galay::kernel::AsyncWaiterAwaitable<void> m_wait_awaitable;
+        Http2OutgoingFrame::Waiter::Awaitable m_wait_awaitable;
     };
 
     class CompletionAwaitable
@@ -1129,17 +1173,20 @@ private:
         });
     }
 
+    bool is_on_io_owner() const noexcept {
+        const auto* owner = m_io_owner.load(std::memory_order_acquire);
+        return owner == nullptr || owner == galay::kernel::detail::current_scheduler();
+    }
+
     bool is_send_channel_unavailable() const noexcept {
-        return (!m_send_queue && !m_send_channel) ||
-               (m_send_channel != nullptr &&
-                m_send_channel_failed != nullptr &&
-                m_send_channel_failed->load(std::memory_order_acquire));
+        return !is_on_io_owner() || (!m_send_queue && !m_send_channel) ||
+               (m_send_channel != nullptr && m_send_channel->is_closed());
     }
 
     bool enqueue_outgoing_data_frame(Http2OutgoingFrame&& frame) {
         if (is_send_channel_unavailable()) {
             if (frame.waiter) {
-                frame.waiter->notify();
+                frame.waiter->fail();
             }
             return false;
         }
@@ -1151,7 +1198,7 @@ private:
                     m_on_enqueue();
                 }
             } else if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return sent;
         }
@@ -1172,7 +1219,7 @@ private:
         if (pending.kind == PendingSendKind::kRawFrame) {
             if (!pending.raw_frame) {
                 if (pending.waiter) {
-                    pending.waiter->notify();
+                    pending.waiter->fail();
                 }
                 return PendingDataFlushResult::Complete;
             }
@@ -1191,9 +1238,10 @@ private:
         }
 
         if (pending.kind == PendingSendKind::kHeaders) {
-            if (!m_encoder) {
+            if (is_send_channel_unavailable() || !m_encoder || !can_send_headers() ||
+                !within_outbound_header_list_limit(pending.headers)) {
                 if (pending.waiter) {
-                    pending.waiter->notify();
+                    pending.waiter->fail();
                 }
                 return PendingDataFlushResult::Complete;
             }
@@ -1292,19 +1340,19 @@ private:
         }
         m_pending_data.clear();
         for (auto& w : waiters) {
-            w->notify();
+            w->fail();
         }
     }
 
     bool queue_data_for_send(std::shared_ptr<const std::string> payload,
                              bool end_stream,
                              const Http2OutgoingFrame::WaiterPtr& waiter) {
-        if ((!m_send_queue && !m_send_channel) ||
+        if (is_send_channel_unavailable() ||
             m_frame_queue_closed ||
             m_pending_end_stream ||
             !can_send_data()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -1395,7 +1443,7 @@ public:
      * @return 解码后的头部字段；解码器缺失或解码失败时为空
      */
     std::vector<Http2HeaderField> decode_headers(const std::string& header_block) {
-        if (!m_decoder) return {};
+        if (!is_on_io_owner() || !m_decoder) return {};
         auto result = m_decoder->decode(header_block);
         if (!result) return {};
         return std::move(result.value());
@@ -1828,7 +1876,7 @@ public:
      * @return 无返回值
      */
     void send_window_update(uint32_t increment) {
-        if (!m_send_queue && !m_send_channel) return;
+        if (is_send_channel_unavailable()) return;
 
         Http2OutgoingFrame outgoing = Http2OutgoingFrame::window_update(m_stream_id, increment);
         if (m_send_channel) {
@@ -1916,14 +1964,14 @@ private:
     void attach_io(std::shared_ptr<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>> send_channel,
                   HpackEncoder* encoder,
                   HpackDecoder* decoder,
-                  int32_t* conn_send_window = nullptr,
-                  uint32_t max_frame_size = kDefaultMaxFrameSize,
-                  uint32_t max_header_list_size = kDefaultMaxHeaderListSize,
-                  std::function<void()> on_enqueue = nullptr,
-                  std::shared_ptr<std::atomic<bool>> send_channel_failed = nullptr) {
+                  int32_t* conn_send_window,
+                  uint32_t max_frame_size,
+                  uint32_t max_header_list_size,
+                  std::function<void()> on_enqueue,
+                  galay::kernel::Scheduler* io_owner) {
+        m_io_owner = io_owner;
         m_shared_send_channel = std::move(send_channel);
         m_send_channel = m_shared_send_channel.get();
-        m_send_channel_failed = std::move(send_channel_failed);
         m_on_enqueue = std::move(on_enqueue);
         m_send_queue = nullptr;
         m_encoder = encoder;
@@ -1935,6 +1983,19 @@ private:
         const bool made_progress = flush_pending_data();
         // made_progress only reports whether queued DATA was flushed after attaching IO.
         (void)made_progress;
+    }
+
+    void detach_io() {
+        m_retire_callback = nullptr;
+        m_encoder = nullptr;
+        m_decoder = nullptr;
+        m_conn_send_window = nullptr;
+        m_send_queue = nullptr;
+        m_send_channel = nullptr;
+        m_shared_send_channel.reset();
+        m_on_enqueue = nullptr;
+        m_io_attached = false;
+        close_frame_queue();
     }
 
     void set_retire_callback(std::function<void(uint32_t)> callback) {
@@ -1973,9 +2034,9 @@ private:
     bool m_exclusive = false;
 
     // 发送队列和编解码器（由 StreamManager 绑定，全部状态在所属 IO 调度器线程内串行访问）
+    std::atomic<galay::kernel::Scheduler*> m_io_owner{nullptr};
     std::shared_ptr<galay::mpsc::UnboundedChannel<Http2OutgoingFrame>> m_shared_send_channel;
     galay::mpsc::UnboundedChannel<Http2OutgoingFrame>* m_send_channel = nullptr;
-    std::shared_ptr<std::atomic<bool>> m_send_channel_failed;
     std::function<void()> m_on_enqueue;
     std::vector<Http2OutgoingFrame>* m_send_queue = nullptr;
     HpackEncoder* m_encoder = nullptr;
@@ -2046,8 +2107,8 @@ private:
         m_exclusive = false;
 
         m_shared_send_channel.reset();
+        m_io_owner = nullptr;
         m_send_channel = nullptr;
-        m_send_channel_failed.reset();
         m_on_enqueue = nullptr;
         m_send_queue = nullptr;
         m_encoder = nullptr;
@@ -2080,7 +2141,7 @@ private:
         if (is_send_channel_unavailable() || !m_encoder || m_pending_end_stream ||
             !can_send_headers() || !within_outbound_header_list_limit(headers)) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2115,13 +2176,13 @@ private:
                                        const Http2OutgoingFrame::WaiterPtr& waiter) {
         if (is_send_channel_unavailable() || m_pending_end_stream || !can_send_headers()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
         if (header_block.size() > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2149,7 +2210,7 @@ private:
                                        const Http2OutgoingFrame::WaiterPtr& waiter) {
         if (is_send_channel_unavailable() || m_pending_end_stream || !can_send_headers()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2157,7 +2218,7 @@ private:
         auto payload = header_block ? std::move(header_block) : empty_shared_payload();
         if (payload->size() > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2185,7 +2246,7 @@ private:
                                   const Http2OutgoingFrame::WaiterPtr& waiter) {
         if (is_send_channel_unavailable() || !can_send_headers()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2193,7 +2254,7 @@ private:
         auto payload = header_block ? std::move(header_block) : empty_shared_payload();
         if (payload->size() > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2264,7 +2325,7 @@ private:
             if (!m_send_channel->send_batch(std::move(frames))) {
                 frames.clear();
                 if (waiter) {
-                    waiter->notify();
+                    waiter->fail();
                 }
                 return false;
             }
@@ -2280,7 +2341,7 @@ private:
         } else {
             frames.clear();
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2291,12 +2352,12 @@ private:
     bool queue_or_send_owned_data(std::string&& data,
                                   bool end_stream,
                                   const Http2OutgoingFrame::WaiterPtr& waiter) {
-        if ((!m_send_queue && !m_send_channel) ||
+        if (is_send_channel_unavailable() ||
             m_frame_queue_closed ||
             m_pending_end_stream ||
             !can_send_data()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return false;
         }
@@ -2360,7 +2421,7 @@ private:
                                const Http2OutgoingFrame::WaiterPtr& waiter) {
         if (is_send_channel_unavailable()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2376,7 +2437,7 @@ private:
                     m_on_enqueue();
                 }
             } else if (send_waiter) {
-                send_waiter->notify();
+                send_waiter->fail();
             }
         } else {
             m_send_queue->push_back(std::move(outgoing));
@@ -2398,35 +2459,42 @@ private:
     }
 
     void send_headers_and_data_internal(const std::vector<Http2HeaderField>& headers,
-                                    std::string data,
-                                    bool end_headers,
-                                    const Http2OutgoingFrame::WaiterPtr& waiter) {
-        if ((!m_send_queue && !m_send_channel) || !m_encoder ||
-            !can_send_headers() || !within_outbound_header_list_limit(headers)) {
-            if (waiter) {
-                waiter->notify();
+                                       std::string data,
+                                       bool end_headers,
+                                       const Http2OutgoingFrame::WaiterPtr& waiter) {
+        const bool header_end_stream = data.empty();
+        if (!send_headers_internal(headers, header_end_stream, end_headers,
+                                   header_end_stream ? waiter : nullptr)) {
+            if (!header_end_stream && waiter) {
+                waiter->fail();
             }
             return;
         }
-        auto header_block = m_encoder->encode(headers);
-        send_encoded_headers_and_data_internal(
-            std::move(header_block), std::move(data), end_headers, waiter);
+        if (!header_end_stream) {
+            // The waiter receives failure if DATA cannot be queued.
+            [[maybe_unused]] const bool queued = queue_or_send_owned_data(std::move(data), true, waiter);
+        }
     }
 
     void send_headers_and_data_chunks_internal(const std::vector<Http2HeaderField>& headers,
-                                          std::vector<std::string>&& chunks,
-                                          bool end_headers,
-                                          const Http2OutgoingFrame::WaiterPtr& waiter) {
-        if ((!m_send_queue && !m_send_channel) || !m_encoder ||
-            !can_send_headers() || !within_outbound_header_list_limit(headers)) {
-            if (waiter) {
-                waiter->notify();
+                                              std::vector<std::string>&& chunks,
+                                              bool end_headers,
+                                              const Http2OutgoingFrame::WaiterPtr& waiter) {
+        if (chunks.size() == 1) {
+            send_headers_and_data_internal(headers, std::move(chunks.front()), end_headers, waiter);
+            return;
+        }
+        const bool header_end_stream = chunks.empty();
+        if (!send_headers_internal(headers, header_end_stream, end_headers,
+                                   header_end_stream ? waiter : nullptr)) {
+            if (!header_end_stream && waiter) {
+                waiter->fail();
             }
             return;
         }
-        auto header_block = m_encoder->encode(headers);
-        send_encoded_headers_and_data_chunks_internal(
-            std::move(header_block), std::move(chunks), end_headers, waiter);
+        if (!header_end_stream) {
+            send_data_chunks_internal(std::move(chunks), true, waiter);
+        }
     }
 
     void send_encoded_headers_and_data_internal(std::string&& header_block,
@@ -2435,17 +2503,17 @@ private:
                                            const Http2OutgoingFrame::WaiterPtr& waiter) {
         const bool header_end_stream = data.empty();
         const auto header_waiter = header_end_stream ? waiter : nullptr;
-        if ((!m_send_queue && !m_send_channel) ||
+        if (is_send_channel_unavailable() ||
             header_block.size() > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
         if (!send_encoded_headers_internal(
                 std::move(header_block), header_end_stream, end_headers, header_waiter)) {
             if (!header_end_stream && waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2462,17 +2530,17 @@ private:
         const bool header_end_stream = data.empty();
         const auto header_waiter = header_end_stream ? waiter : nullptr;
         const size_t header_block_size = header_block ? header_block->size() : 0;
-        if ((!m_send_queue && !m_send_channel) ||
+        if (is_send_channel_unavailable() ||
             header_block_size > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
         if (!send_encoded_headers_internal(
                 std::move(header_block), header_end_stream, end_headers, header_waiter)) {
             if (!header_end_stream && waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2494,17 +2562,17 @@ private:
 
         const bool header_end_stream = chunks.empty();
         const auto header_waiter = header_end_stream ? waiter : nullptr;
-        if ((!m_send_queue && !m_send_channel) ||
+        if (is_send_channel_unavailable() ||
             header_block.size() > m_max_header_list_size) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
         if (!send_encoded_headers_internal(
                 std::move(header_block), header_end_stream, end_headers, header_waiter)) {
             if (!header_end_stream && waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2518,7 +2586,7 @@ private:
                     last ? waiter : nullptr);
                 if (!queued) {
                     if (!last && waiter) {
-                        waiter->notify();
+                        waiter->fail();
                     }
                     break;
                 }
@@ -2548,7 +2616,7 @@ private:
                 is_last_chunk ? waiter : nullptr);
             if (!queued) {
                 if (!is_last_chunk && waiter) {
-                    waiter->notify();
+                    waiter->fail();
                 }
                 break;
             }
@@ -2584,7 +2652,7 @@ private:
                 is_last_chunk ? waiter : nullptr);
             if (!queued) {
                 if (!is_last_chunk && waiter) {
-                    waiter->notify();
+                    waiter->fail();
                 }
                 break;
             }
@@ -2595,7 +2663,7 @@ private:
                                 const Http2OutgoingFrame::WaiterPtr& waiter) {
         if (is_send_channel_unavailable()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2609,7 +2677,7 @@ private:
         }
         if (valid_frames.empty()) {
             if (waiter) {
-                waiter->notify();
+                waiter->fail();
             }
             return;
         }
@@ -2635,7 +2703,7 @@ private:
                     return true;
                 }
                 if (send_waiter) {
-                    send_waiter->notify();
+                    send_waiter->fail();
                 }
                 return false;
             }
@@ -2674,7 +2742,7 @@ private:
 
                 if (!flush_non_data_outgoing(nullptr)) {
                     if (waiter) {
-                        waiter->notify();
+                        waiter->fail();
                     }
                     return;
                 }
@@ -2683,7 +2751,7 @@ private:
                     data->is_end_stream(),
                     is_last ? waiter : nullptr);
                 if (!queued && !is_last && waiter) {
-                    waiter->notify();
+                    waiter->fail();
                     return;
                 }
                 continue;
@@ -2699,14 +2767,14 @@ private:
             if (!m_pending_data.empty()) {
                 if (!flush_non_data_outgoing(nullptr)) {
                     if (waiter) {
-                        waiter->notify();
+                        waiter->fail();
                     }
                     return;
                 }
                 if (frame->is_headers()) {
                     if (m_pending_end_stream || !can_send_headers()) {
                         if (waiter) {
-                            waiter->notify();
+                            waiter->fail();
                         }
                         return;
                     }
@@ -2726,12 +2794,12 @@ private:
                 if (m_pending_end_stream || !can_send_headers()) {
                     if (!flush_non_data_outgoing(nullptr)) {
                         if (waiter) {
-                            waiter->notify();
+                            waiter->fail();
                         }
                         return;
                     }
                     if (waiter) {
-                        waiter->notify();
+                        waiter->fail();
                     }
                     return;
                 }
@@ -2759,9 +2827,8 @@ public:
 
     Http2Stream::ptr acquire(uint32_t stream_id) {
         Http2Stream* stream = nullptr;
-        if (!m_state->free_list.empty()) {
-            stream = m_state->free_list.back();
-            m_state->free_list.pop_back();
+        if (m_state->free_list.try_dequeue(stream)) {
+            m_state->retained.fetch_sub(1, std::memory_order_relaxed);
             stream->m_stream_id = stream_id;
         } else {
             stream = new Http2Stream(stream_id);
@@ -2775,10 +2842,17 @@ public:
                 return;
             }
             if (auto cache = state.lock()) {
-                if (cache->free_list.size() < cache->max_capacity) {
-                    ptr->release_to_pool();
-                    cache->free_list.push_back(ptr);
-                    return;
+                size_t count = cache->retained.load(std::memory_order_relaxed);
+                while (count < cache->max_capacity) {
+                    if (cache->retained.compare_exchange_weak(
+                            count, count + 1, std::memory_order_relaxed)) {
+                        ptr->release_to_pool();
+                        if (cache->free_list.enqueue(ptr)) {
+                            return;
+                        }
+                        cache->retained.fetch_sub(1, std::memory_order_relaxed);
+                        break;
+                    }
                 }
             }
             delete ptr;
@@ -2786,7 +2860,7 @@ public:
     }
 
     size_t available() const noexcept {
-        return m_state->free_list.size();
+        return m_state->retained.load(std::memory_order_relaxed);
     }
 
 private:
@@ -2797,13 +2871,15 @@ private:
         }
 
         ~State() {
-            for (auto* stream : free_list) {
+            Http2Stream* stream = nullptr;
+            while (free_list.try_dequeue(stream)) {
                 delete stream;
             }
         }
 
-        size_t max_capacity;
-        std::vector<Http2Stream*> free_list;
+        const size_t max_capacity;
+        std::atomic<size_t> retained{0};
+        moodycamel::ConcurrentQueue<Http2Stream*> free_list;
     };
 
     std::shared_ptr<State> m_state;

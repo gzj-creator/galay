@@ -2,165 +2,13 @@
 #define GALAY_MYSQL_DETAILS_AWAITABLE_H
 
 #include "../async/client.h"
+#include "../../galay-kernel/core/configured_io_timeout.hpp"
 
 namespace galay::mysql::details
 {
 
 using MysqlRowViewCallback =
     std::function<void(std::span<const std::optional<std::string_view>>)>;
-
-/**
- * @brief 内建配置超时绑定辅助器（未显式调用 .timeout(...) 时按配置自动挂载 InlineIoTimeoutTimer）
- */
-struct ConfiguredTimeoutBinder
-{
-    std::chrono::milliseconds default_timeout{-1};
-    galay::kernel::InlineIoTimeoutTimer inline_timer{};
-    galay::kernel::TimeoutTimer::ptr fallback_timer{};
-    galay::kernel::Scheduler* scheduler = nullptr;
-    bool using_inline_timer = false;
-
-    ConfiguredTimeoutBinder() noexcept = default;
-    explicit ConfiguredTimeoutBinder(std::chrono::milliseconds d) noexcept
-        : default_timeout(d)
-    {
-    }
-    ConfiguredTimeoutBinder(ConfiguredTimeoutBinder&& other) noexcept
-        : default_timeout(std::exchange(other.default_timeout, std::chrono::milliseconds(-1)))
-        , inline_timer(std::move(other.inline_timer))
-        , fallback_timer(std::move(other.fallback_timer))
-        , scheduler(std::exchange(other.scheduler, nullptr))
-        , using_inline_timer(std::exchange(other.using_inline_timer, false))
-    {
-    }
-    ConfiguredTimeoutBinder& operator=(ConfiguredTimeoutBinder&& other) noexcept
-    {
-        if (this != &other) {
-            default_timeout = std::exchange(other.default_timeout, std::chrono::milliseconds(-1));
-            inline_timer = std::move(other.inline_timer);
-            fallback_timer = std::move(other.fallback_timer);
-            scheduler = std::exchange(other.scheduler, nullptr);
-            using_inline_timer = std::exchange(other.using_inline_timer, false);
-        }
-        return *this;
-    }
-    ConfiguredTimeoutBinder(const ConfiguredTimeoutBinder&) = delete;
-    ConfiguredTimeoutBinder& operator=(const ConfiguredTimeoutBinder&) = delete;
-
-    [[nodiscard]] bool enabled() const noexcept
-    {
-        return default_timeout >= std::chrono::milliseconds::zero();
-    }
-
-    void disable() noexcept
-    {
-        default_timeout = std::chrono::milliseconds(-1);
-    }
-
-    template <typename InnerT, typename Promise>
-    bool suspend_with_optional_timeout(InnerT& inner, std::coroutine_handle<Promise> handle)
-    {
-        if (!enabled()) {
-            return inner.await_suspend(handle);
-        }
-        galay::kernel::TaskState* waiter_state = nullptr;
-        if constexpr (requires(const Promise& p) { p.task_ref_view(); }) {
-            waiter_state = handle.promise().task_ref_view().state();
-        }
-        scheduler = waiter_state != nullptr ? waiter_state->m_scheduler : nullptr;
-        if (scheduler == nullptr) {
-            galay::kernel::Waker waker(handle);
-            scheduler = waker.get_scheduler();
-        }
-        const bool suspended = inner.await_suspend(handle);
-        if (!suspended) {
-            return false;
-        }
-        if (scheduler == nullptr) {
-            inner.mark_timeout();
-            return false;
-        }
-        if (scheduler->type() == galay::kernel::kIOScheduler &&
-            galay::kernel::detail::current_scheduler() == scheduler &&
-            waiter_state != nullptr) {
-            inline_timer.arm_on_owner(default_timeout, waiter_state);
-            inner.bind_inline_timeout_timer(&inline_timer);
-            const bool added = scheduler->add_raw_timer(&inline_timer);
-            inline_timer.finish_arming();
-            if (!added || inline_timer.timed_out()) [[unlikely]] {
-                inner.cancel_bound_timeout_timer();
-                inline_timer.cancel_on_owner();
-                if (galay::kernel::detail::awaitable_still_owns_io_registration(inner)) {
-                    auto* ctrl = galay::kernel::detail::io_registration_controller(inner);
-                    const uint8_t mask = galay::kernel::detail::owned_io_slot_mask(inner);
-                    if (ctrl != nullptr && mask != 0) {
-                        const auto rm = galay::kernel::detail::remove_timed_out_io_registration(
-                            scheduler, ctrl, mask);
-                        if (!rm) {
-                            // Registration already cleared; preserve timeout outcome.
-                        }
-                    }
-                    inner.mark_timeout();
-                }
-                return false;
-            }
-            using_inline_timer = true;
-            return true;
-        }
-
-        fallback_timer = galay::kernel::TimeoutTimer::create(default_timeout);
-        fallback_timer->set_waker(galay::kernel::Waker(handle));
-        inner.bind_timeout_timer(fallback_timer.get());
-        if (!scheduler->add_timer(fallback_timer)) {
-            fallback_timer->timeout_now();
-        }
-        return fallback_timer->arm_waker();
-    }
-
-    template <typename InnerT>
-    void finish_before_resume(InnerT& inner)
-    {
-        if (using_inline_timer) {
-            using_inline_timer = false;
-            const bool timed_out = inline_timer.timed_out();
-            inline_timer.cancel_on_owner();
-            if (timed_out) [[unlikely]] {
-                if (galay::kernel::detail::awaitable_still_owns_io_registration(inner)) {
-                    auto* ctrl = galay::kernel::detail::io_registration_controller(inner);
-                    const uint8_t mask = galay::kernel::detail::owned_io_slot_mask(inner);
-                    if (ctrl != nullptr && mask != 0) {
-                        const auto rm = galay::kernel::detail::remove_timed_out_io_registration(
-                            scheduler, ctrl, mask);
-                        if (!rm) {
-                            // Registration already cleared; preserve timeout outcome.
-                        }
-                    }
-                    inner.mark_timeout();
-                }
-            }
-            return;
-        }
-        if (auto timer = std::move(fallback_timer)) {
-            const bool timed_out = timer->timeouted();
-            timer->clear_waker();
-            if (timed_out) [[unlikely]] {
-                if (galay::kernel::detail::awaitable_still_owns_io_registration(inner)) {
-                    auto* ctrl = galay::kernel::detail::io_registration_controller(inner);
-                    const uint8_t mask = galay::kernel::detail::owned_io_slot_mask(inner);
-                    if (ctrl != nullptr && mask != 0) {
-                        const auto rm = galay::kernel::detail::remove_timed_out_io_registration(
-                            scheduler, ctrl, mask);
-                        if (!rm) {
-                            // Registration already cleared; preserve timeout outcome.
-                        }
-                    }
-                    inner.mark_timeout();
-                }
-            }
-            timer->cancel();
-        }
-    }
-};
 
 inline std::chrono::milliseconds compute_configured_op_timeout(
     const AsyncMysqlConfig& cfg,
@@ -329,8 +177,7 @@ private:
     std::shared_ptr<SlowDnsBridge> m_slow_bridge;
     AsyncMysqlClient<Strategy>* m_slow_target_client = nullptr;
     std::optional<std::chrono::milliseconds> m_explicit_timeout;
-    galay::kernel::TimeoutTimer* m_bound_raw_timer = nullptr;
-    ConfiguredTimeoutBinder m_cfg_timeout{};
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
     bool m_timed_out = false;
 };
 
@@ -475,7 +322,7 @@ private:
 
 private:
     InnerAwaitable m_inner;
-    ConfiguredTimeoutBinder m_cfg_timeout{};
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
 // ======================== MysqlPrepareAwaitable ========================
@@ -638,7 +485,7 @@ private:
 
 private:
     InnerAwaitable m_inner;
-    ConfiguredTimeoutBinder m_cfg_timeout{};
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
 // ======================== MysqlStmtExecuteAwaitable ========================
@@ -761,7 +608,7 @@ private:
 
 private:
     InnerAwaitable m_inner;
-    ConfiguredTimeoutBinder m_cfg_timeout{};
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
 // ======================== MysqlPipelineAwaitable ========================
@@ -908,7 +755,7 @@ private:
 
 private:
     InnerAwaitable m_inner;
-    ConfiguredTimeoutBinder m_cfg_timeout{};
+    galay::kernel::detail::ConfiguredTimeoutBinder m_cfg_timeout{};
 };
 
 template<RingBufferBackendStrategy Strategy>

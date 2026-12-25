@@ -16,6 +16,7 @@
 #include "ini.hpp"
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <unordered_map>
 
 namespace galay::utils {
@@ -41,11 +42,15 @@ public:
     /**
      * @brief 注册或替换指定扩展名的解析器工厂
      * @param extension 文件扩展名（含前导点，如 `.ini`）
-     * @param creator 解析器工厂函数
+     * @param creator 解析器工厂函数，可被多个调用者并发执行
      * @return 无返回值
      */
     void register_parser(const std::string& extension, Creator creator) {
-        m_creators[extension] = std::move(creator);
+        auto replacement = creator ? std::make_shared<const Creator>(std::move(creator)) : nullptr;
+        {
+            std::lock_guard lock(m_mutex);
+            m_creators[extension].swap(replacement);
+        }
     }
 
     /**
@@ -60,12 +65,16 @@ public:
         }
 
         std::string extension = path.substr(dot_pos);
-        auto iter = m_creators.find(extension);
-        if (iter != m_creators.end()) {
-            return iter->second();
+        std::shared_ptr<const Creator> creator;
+        {
+            std::lock_guard lock(m_mutex);
+            auto iter = m_creators.find(extension);
+            if (iter != m_creators.end()) {
+                creator = iter->second;
+            }
         }
-
-        return nullptr;
+        // User code may create or register other parsers.
+        return creator ? (*creator)() : nullptr;
     }
 
 private:
@@ -75,7 +84,8 @@ private:
         register_parser(".env", []() { return std::make_unique<EnvParser>(); });
     }
 
-    std::unordered_map<std::string, Creator> m_creators;
+    std::mutex m_mutex;
+    std::unordered_map<std::string, std::shared_ptr<const Creator>> m_creators;
 };
 
 } // namespace galay::utils

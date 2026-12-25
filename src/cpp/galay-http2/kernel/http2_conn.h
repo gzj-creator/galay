@@ -13,7 +13,6 @@
 #define GALAY_HTTP2_CONN_H
 
 #include "http2_stream.h"
-#include "h2_core.h"
 #include "../server/h2_static_file.h"
 #include "../protoc/http2_base.h"
 #include "../protoc/http2_frame.h"
@@ -1816,7 +1815,11 @@ public:
     }
     
     void remove_stream(uint32_t stream_id) {
+        auto stream = m_streams.find(stream_id);
         m_streams.erase(stream_id);
+        if (stream && stream->m_io_attached) {
+            stream->detach_io();
+        }
     }
 
     void reserve_streams(size_t capacity) {
@@ -1975,14 +1978,6 @@ public:
         if (!m_stream_manager) {
             m_stream_manager = std::make_unique<Http2StreamManagerImpl<SocketType, Strategy>>(*this);
         }
-    }
-
-    Http2ConnectionCore* connection_core() { return m_connection_core.get(); }
-    Http2ConnectionCore& ensure_connection_core() {
-        if (!m_connection_core) {
-            m_connection_core = std::make_unique<Http2ConnectionCore>();
-        }
-        return *m_connection_core;
     }
 
     /**
@@ -2414,8 +2409,8 @@ private:
 
     // StreamManager
     std::unique_ptr<Http2StreamManagerImpl<SocketType, Strategy>> m_stream_manager;
-    std::unique_ptr<Http2ConnectionCore> m_connection_core;
 
+    void detach_streams();
     void rebind_attached_state() noexcept;
 };
 
@@ -2434,7 +2429,20 @@ namespace galay::http2
 {
 
 template<typename SocketType, RingBufferBackendStrategy Strategy>
-Http2ConnImpl<SocketType, Strategy>::~Http2ConnImpl() = default;
+Http2ConnImpl<SocketType, Strategy>::~Http2ConnImpl()
+{
+    detach_streams();
+}
+
+template<typename SocketType, RingBufferBackendStrategy Strategy>
+void Http2ConnImpl<SocketType, Strategy>::detach_streams()
+{
+    m_streams.for_each([](uint32_t, Http2Stream::ptr& stream) {
+        if (stream && stream->m_io_attached) {
+            stream->detach_io();
+        }
+    });
+}
 
 template<typename SocketType, RingBufferBackendStrategy Strategy>
 void Http2ConnImpl<SocketType, Strategy>::rebind_attached_state() noexcept
@@ -2481,7 +2489,6 @@ Http2ConnImpl<SocketType, Strategy>::Http2ConnImpl(Http2ConnImpl&& other) noexce
     , m_expecting_continuation(other.m_expecting_continuation)
     , m_continuation_stream_id(other.m_continuation_stream_id)
     , m_stream_manager(std::move(other.m_stream_manager))
-    , m_connection_core(std::move(other.m_connection_core))
 {
     rebind_attached_state();
 }
@@ -2493,6 +2500,7 @@ Http2ConnImpl<SocketType, Strategy>& Http2ConnImpl<SocketType, Strategy>::operat
     if (this == &other) {
         return *this;
     }
+    detach_streams();
     m_socket = std::move(other.m_socket);
     m_ring_buffer = std::move(other.m_ring_buffer);
     m_parse_buffer = std::move(other.m_parse_buffer);
@@ -2521,7 +2529,6 @@ Http2ConnImpl<SocketType, Strategy>& Http2ConnImpl<SocketType, Strategy>::operat
     m_expecting_continuation = other.m_expecting_continuation;
     m_continuation_stream_id = other.m_continuation_stream_id;
     m_stream_manager = std::move(other.m_stream_manager);
-    m_connection_core = std::move(other.m_connection_core);
     rebind_attached_state();
     return *this;
 }

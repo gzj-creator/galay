@@ -182,6 +182,27 @@ void test_load_balancer_clone_is_independent() {
     assert(weightedRandomCopy.size() == 2);
 }
 
+void test_moved_from_trie_is_empty_and_reusable() {
+    TrieTree source;
+    source.add("hello");
+    TrieTree moved(std::move(source));
+    assert(moved.size() == 1 && moved.contains("hello"));
+    assert(source.empty() && source.size() == 0);
+    assert(!source.contains("hello") && source.query("hello") == 0);
+    assert(!source.remove("hello") && !source.starts_with("h"));
+    assert(source.starts_with("") && source.get_all_words().empty());
+    assert(source.get_words_with_prefix("").empty() && source.clone().empty());
+    source.add("world");
+    assert(source.size() == 1 && source.contains("world"));
+
+    moved = std::move(source);
+    assert(moved.size() == 1 && moved.contains("world") && !moved.contains("hello"));
+    assert(source.empty() && source.get_all_words().empty());
+    source.clear();
+    source.add("again");
+    assert(source.contains("again"));
+}
+
 void test_trie_bytes_and_ring_buffer_clone() {
     TrieTree trie;
     trie.add("hello");
@@ -235,7 +256,8 @@ int main() {
         test_huffman_table_clone_is_independent();
         test_config_parser_clone_is_independent();
         test_load_balancer_clone_is_independent();
-        test_trie_bytes_and_ring_buffer_clone();
+        test_moved_from_trie_is_empty_and_reusable();
+    test_trie_bytes_and_ring_buffer_clone();
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "Test failed with exception: " << e.what() << std::endl;

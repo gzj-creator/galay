@@ -58,23 +58,6 @@ using HighPerformanceIOSchedulerConfig = IOSchedulerConfig<2048, 512, 8192>;
  */
 using LowLatencyIOSchedulerConfig = IOSchedulerConfig<512, 64, 2048>;
 
-/**
- * @brief 并行调度器配置模板
- * @tparam QueueCapacity 任务队列容量（预分配）
- */
-template <size_t QueueCapacity = 4096>
-struct ParallelSchedulerConfig {
-    static constexpr size_t kQueueCapacity = QueueCapacity;
-
-    static_assert(QueueCapacity > 0 && QueueCapacity <= 1048576,
-                  "QueueCapacity must be in range [1, 1048576]");
-};
-
-/**
- * @brief 默认并行调度器配置
- */
-using DefaultParallelSchedulerConfig = ParallelSchedulerConfig<>;
-
 } // namespace galay::kernel
 
 #endif // GALAY_KERNEL_SCHEDULER_CONFIG_H

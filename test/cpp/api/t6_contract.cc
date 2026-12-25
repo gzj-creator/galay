@@ -36,6 +36,13 @@ constexpr auto reflect_enum(std::type_identity<Mode>) {
     }
 }
 
+struct TypeOnly { int value{}; };
+inline unsigned descriptor_reads = 0;
+constexpr auto reflect_fields(std::type_identity<TypeOnly>) {
+    if !consteval { ++descriptor_reads; }
+    return std::make_tuple(reflect::make_field("value", &TypeOnly::value));
+}
+
 struct DynamicChild {
     int value{};
     int other{};
@@ -174,6 +181,10 @@ void check_response(const std::string& response, int expected, std::string_view 
 }
 
 void test_nested_binding() {
+    const std::vector<fixture::TypeOnly> fixed_items(256);
+    fixture::descriptor_reads = 0;
+    require(validate_contract(fixed_items).has_value() && fixture::descriptor_reads == 1,
+            "one static descriptor check for all elements of a homogeneous sequence");
     const auto null_member = validate_contract(fixture::NullMember{});
     require(!null_member && null_member.error().code == ApiErrorCode::kInvalidMetadata,
             "null member pointer rejected before any descriptor access");

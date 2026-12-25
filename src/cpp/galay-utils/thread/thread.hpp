@@ -388,11 +388,12 @@ private:
         m_unfinishedTasks.fetch_add(1, std::memory_order_acq_rel);
 
         const bool enqueued = m_tasks.enqueue(QueueItem{std::move(task), false});
-        end_submit();
-
         if (!enqueued) {
             m_pendingTasks.fetch_sub(1, std::memory_order_acq_rel);
             finish_queued_task();
+        }
+        end_submit();
+        if (!enqueued) {
             return std::unexpected(ThreadPoolError::kEnqueueFailed);
         }
 

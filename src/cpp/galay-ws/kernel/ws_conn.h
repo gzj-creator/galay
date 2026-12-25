@@ -101,6 +101,13 @@ private:
         total_bytes = std::exchange(other.total_bytes, 0);
         sent_bytes = std::exchange(other.sent_bytes, 0);
         cursor = std::move(other.cursor);
+        if (auto* first = cursor.data(); first != nullptr && first->iov_len <= header_size) {
+            const size_t offset = header_size - first->iov_len;
+            if (first->iov_base == other.header + offset) {
+                first->iov_base = header + offset;
+            }
+        }
+        other.cursor.clear();
     }
 };
 

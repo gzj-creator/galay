@@ -132,13 +132,13 @@ int main()
     }
 
     galay::mcp::v2::McpHttpServer server("127.0.0.1", port, 2, 1);
-    server.add_tool("echo", "Echo", "{}",
+    if (!server.add_tool("echo", "Echo", "{}",
                    [](const json::Json&,
                       std::expected<std::string, galay::mcp::McpError>& result)
                         -> galay::kernel::Task<void> {
                         result = "ok";
                         co_return;
-                    });
+                    })) return 1;
     std::thread serverThread([&server] { server.start(); });
     const auto ready_deadline = std::chrono::steady_clock::now() + 5s;
     while (!server.is_running() && std::chrono::steady_clock::now() < ready_deadline) {

@@ -28,23 +28,21 @@ namespace {
 
 std::atomic_flag g_console_stream_lock = ATOMIC_FLAG_INIT;
 
-class ConsoleStreamSpinGuard {
+class ConsoleStreamGuard {
 public:
-    ConsoleStreamSpinGuard() noexcept {
-        std::uint32_t spins = 0;
+    ConsoleStreamGuard() noexcept {
         while (g_console_stream_lock.test_and_set(std::memory_order_acquire)) {
-            if ((++spins & 0x3fU) == 0U) {
-                std::this_thread::yield();
-            }
+            g_console_stream_lock.wait(true, std::memory_order_relaxed);
         }
     }
 
-    ~ConsoleStreamSpinGuard() noexcept {
+    ~ConsoleStreamGuard() noexcept {
         g_console_stream_lock.clear(std::memory_order_release);
+        g_console_stream_lock.notify_one();
     }
 
-    ConsoleStreamSpinGuard(const ConsoleStreamSpinGuard&) = delete;
-    ConsoleStreamSpinGuard& operator=(const ConsoleStreamSpinGuard&) = delete;
+    ConsoleStreamGuard(const ConsoleStreamGuard&) = delete;
+    ConsoleStreamGuard& operator=(const ConsoleStreamGuard&) = delete;
 };
 
 void append_escaped_log_text(std::string& out, std::string_view text) {
@@ -119,7 +117,7 @@ void ConsoleSink::write(const LogRecord& record) {
     line.append(" msg=\"");
     append_escaped_log_text(line, record.message);
     line.append("\"\n");
-    ConsoleStreamSpinGuard guard;
+    ConsoleStreamGuard guard;
     m_out->write(line.data(), static_cast<std::streamsize>(line.size()));
 }
 

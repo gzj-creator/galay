@@ -68,9 +68,6 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
                                      Http2Frame::uptr& frame);
 
 template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
-struct H2ClientConnectMachine;
-
-template<RingBufferBackendStrategy Strategy = RingBufferBackendStrategy::Vector>
 class H2StreamRequestAwaitable;
 
 template<RingBufferBackendStrategy Strategy>
@@ -183,8 +180,6 @@ public:
 
 private:
     template<RingBufferBackendStrategy>
-    friend struct detail::H2ClientConnectMachine;
-    template<RingBufferBackendStrategy>
     friend class detail::H2StreamRequestAwaitable;
     template<RingBufferBackendStrategy RequestStrategy>
     friend auto detail::build_request_operation(
@@ -202,10 +197,8 @@ private:
 
     galay::ssl::SslContext m_ssl_ctx;
     bool m_ssl_context_ready = false;
-    galay::ssl::SslSocket m_dummy_socket{nullptr};
     std::unique_ptr<galay::ssl::SslSocket> m_socket;
     std::unique_ptr<Http2ConnImpl<galay::ssl::SslSocket, Strategy>> m_conn;
-    std::expected<bool, Http2ErrorCode> m_connect_result{true};
     std::expected<bool, Http2ErrorCode> m_close_result{true};
 
     bool ensure_active_stream_manager();
@@ -285,179 +278,6 @@ inline bool parse_frame_from_ring_buffer(RingBuffer<Strategy, std::dynamic_exten
     frame = std::move(frame_result.value());
     return true;
 }
-
-template<RingBufferBackendStrategy Strategy>
-struct H2ClientConnectMachine {
-    using result_type = std::expected<bool, Http2ErrorCode>;
-
-    explicit H2ClientConnectMachine(H2Client<Strategy>& client)
-        : m_client(&client)
-        , m_server_host(IPType::IPV4, client.m_host, client.m_port)
-        , m_driver(client.m_socket.get())
-    {
-    }
-
-    MachineAction<result_type> advance() {
-        if (m_result.has_value()) {
-            return MachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        switch (m_phase) {
-            case Phase::kConnect:
-                return MachineAction<result_type>::wait_connect(m_server_host);
-            case Phase::kHandshake:
-            case Phase::kSendPreface:
-                return advance_ssl();
-            case Phase::kDone:
-                return MachineAction<result_type>::complete(
-                    m_result.value_or(std::unexpected(Http2ErrorCode::kConnectError)));
-        }
-
-        fail("internal-fail", "invalid connect phase");
-        return MachineAction<result_type>::complete(std::move(*m_result));
-    }
-
-    void on_connect(std::expected<void, IOError> result) {
-        if (!result) {
-            HTTP_LOG_ERROR("[h2] [connect-fail]",
-                           "error={}",
-                           result.error().message());
-            fail();
-            return;
-        }
-
-        m_phase = Phase::kHandshake;
-        m_driver.start_handshake();
-    }
-
-    void on_read(std::expected<size_t, IOError> result) {
-        m_driver.on_read(std::move(result));
-    }
-
-    void on_write(std::expected<size_t, IOError> result) {
-        m_driver.on_write(std::move(result));
-    }
-
-private:
-    enum class Phase : uint8_t {
-        kConnect,
-        kHandshake,
-        kSendPreface,
-        kDone,
-    };
-
-    MachineAction<result_type> advance_ssl() {
-        auto wait = m_driver.poll();
-        if (m_driver.completed()) {
-            if (m_phase == Phase::kHandshake) {
-                handle_handshake_result(m_driver.take_handshake_result());
-            } else if (m_phase == Phase::kSendPreface) {
-                handle_preface_send_result(m_driver.take_send_result());
-            } else {
-                fail("internal-fail", "ssl driver completed in invalid phase");
-            }
-            return advance();
-        }
-
-        if (wait.kind == galay::ssl::SslOperationDriver::WaitKind::kRead) {
-            return MachineAction<result_type>::wait_read(
-                m_driver.recv_context().m_buffer,
-                m_driver.recv_context().m_length);
-        }
-
-        if (wait.kind == galay::ssl::SslOperationDriver::WaitKind::kWrite) {
-            return MachineAction<result_type>::wait_write(
-                m_driver.send_context().m_buffer,
-                m_driver.send_context().m_length);
-        }
-
-        fail("internal-fail", "ssl driver returned no wait action");
-        return MachineAction<result_type>::complete(std::move(*m_result));
-    }
-
-    void handle_handshake_result(std::expected<void, galay::ssl::SslError> result) {
-        if (!result) {
-            HTTP_LOG_ERROR("[h2] [handshake-fail]",
-                           "error={}",
-                           result.error().message());
-            fail(Http2Error(result.error()).code());
-            return;
-        }
-
-        m_client->m_alpn_protocol = m_client->m_socket->get_alpn_protocol();
-        if (m_client->m_alpn_protocol != "h2") {
-            HTTP_LOG_ERROR("[h2] [alpn-fail]",
-                           "got={} expect=h2",
-                           m_client->m_alpn_protocol);
-            fail();
-            return;
-        }
-
-        prepare_preface();
-        m_phase = Phase::kSendPreface;
-        m_driver.start_send(m_preface.data(), m_preface.size());
-    }
-
-    void handle_preface_send_result(std::expected<size_t, galay::ssl::SslError> result) {
-        if (!result) {
-            HTTP_LOG_ERROR("[h2] [preface-send-fail]",
-                           "error={}",
-                           result.error().message());
-            fail(Http2Error(result.error()).code());
-            return;
-        }
-
-        if (result.value() != m_preface.size()) {
-            HTTP_LOG_ERROR("[h2] [preface-send-fail]", "short-write");
-            fail();
-            return;
-        }
-
-        finalize_connection();
-    }
-
-    void prepare_preface() {
-        m_preface.assign(kHttp2ConnectionPreface.begin(), kHttp2ConnectionPreface.end());
-        auto settings = Http2ConnImpl<galay::ssl::SslSocket, Strategy>::make_settings_frame_from_config(
-            m_client->m_config,
-            0);
-        settings.header().stream_id = 0;
-        m_preface.append(settings.serialize());
-    }
-
-    void finalize_connection() {
-        m_client->m_connected = true;
-        m_client->m_connect_result = true;
-        m_result = true;
-        m_phase = Phase::kDone;
-    }
-
-    void fail()
-    {
-        fail(Http2ErrorCode::kConnectError);
-    }
-
-    void fail(const char* phase, const char* detail)
-    {
-        HTTP_LOG_ERROR("[h2]", "phase={} detail={}", phase, detail);
-        fail(Http2ErrorCode::kConnectError);
-    }
-
-    void fail(Http2ErrorCode code)
-    {
-        m_client->m_connected = false;
-        m_client->m_connect_result = std::unexpected(code);
-        m_result = std::unexpected(code);
-        m_phase = Phase::kDone;
-    }
-
-    H2Client<Strategy>* m_client = nullptr;
-    Host m_server_host;
-    galay::ssl::SslOperationDriver m_driver;
-    std::string m_preface;
-    std::optional<result_type> m_result;
-    Phase m_phase = Phase::kConnect;
-};
 
 template<RingBufferBackendStrategy Strategy>
 class H2StreamRequestAwaitable
@@ -659,10 +479,18 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
         }
         m_conn->mark_settings_sent();
         m_connected = true;
-        m_connect_result = true;
         return true;
     };
 
+    if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
+    }
+    if (m_connected) {
+        auto closed = co_await close();
+        if (!closed || !*closed || !**closed) {
+            co_return std::unexpected(Http2ErrorCode::kConnectError);
+        }
+    }
     m_connected = false;
     m_host = host;
     m_port = port;
@@ -675,7 +503,6 @@ inline typename H2Client<Strategy>::ConnectAwaitable H2Client<Strategy>::connect
     m_next_stream_id = 1;
     m_alpn_protocol.clear();
     m_scheduler = nullptr;
-    m_connect_result = std::unexpected(Http2ErrorCode::kConnectError);
     m_close_result = true;
     m_conn.reset();
     m_socket.reset();
@@ -791,7 +618,8 @@ inline auto H2Client<Strategy>::request(Http2Request request) {
 
 template<RingBufferBackendStrategy Strategy>
 inline bool H2Client<Strategy>::ensure_active_stream_manager() {
-    if (!m_connected || !m_conn) {
+    if (!m_connected || !m_conn ||
+        m_scheduler != galay::kernel::detail::current_scheduler()) {
         return false;
     }
 
@@ -881,12 +709,22 @@ inline Http2Stream::ptr H2Client<Strategy>::post(const std::string& path,
 
 template<RingBufferBackendStrategy Strategy>
 inline Task<std::expected<bool, Http2ErrorCode>> H2Client<Strategy>::close() {
+    if (m_scheduler && m_scheduler != galay::kernel::detail::current_scheduler()) {
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
+    }
+    if (!m_connected && m_conn) {
+        co_return std::unexpected(Http2ErrorCode::kConnectError);
+    }
     m_connected = false;
     m_close_result = true;
 
     if (m_conn) {
         if (auto* manager = m_conn->stream_manager()) {
-            co_await manager->shutdown(Http2ErrorCode::kNoError);
+            auto closed = co_await manager->shutdown(Http2ErrorCode::kNoError);
+            if (!closed || !*closed) {
+                m_connected = true;
+                co_return std::unexpected(Http2ErrorCode::kConnectError);
+            }
         } else {
             auto close_result = co_await m_conn->close();
             if (!close_result) {
@@ -902,6 +740,7 @@ inline Task<std::expected<bool, Http2ErrorCode>> H2Client<Strategy>::close() {
 
     m_conn.reset();
     m_socket.reset();
+    m_scheduler = nullptr;
     co_return m_close_result;
 }
 

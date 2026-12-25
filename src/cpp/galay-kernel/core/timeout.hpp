@@ -367,7 +367,6 @@ public:
         }
     }
 
-    void release(TimeoutTimer* timer) noexcept;
     ~TimeoutTimerPool();
 
 private:
@@ -448,26 +447,6 @@ public:
      */
     static ptr create(std::chrono::milliseconds duration);
 
-    /**
-     * @brief 复用前清零上一轮使用的全部状态。
-     *
-     * 只有在最后一个 shared_ptr 已释放、且时间轮不再持有该 timer 时才能
-     * 调用；此时 DeferredWaker 不会再收到完成通知，原地重建只负责释放上一轮
-     * 可能仍持有的 TaskRef 并恢复初始状态。
-     * @param duration 持续时间
-     * @return 无返回值
-     */
-    void reset_for_reuse(std::chrono::milliseconds duration) noexcept
-    {
-        m_delay = detail::clamp_timer_delay_ns(duration);
-        m_expireTime.store(0, std::memory_order_relaxed);
-        m_flag.store(0, std::memory_order_relaxed);
-        m_completion.store(Completion::kPending, std::memory_order_relaxed);
-        // DeferredWaker 禁止移动赋值，原地重建恢复初始 kArming 状态。
-        m_waker.~DeferredWaker();
-        new (&m_waker) detail::DeferredWaker{};
-    }
-
     /** @brief 破坏性异步操作尝试取得事务式完成权的结果。 */
     enum class OperationStart : uint8_t {
         kStarted,       ///< 当前调用方已取得完成权，timeout 将延迟裁决。
@@ -503,6 +482,14 @@ public:
      *         调用方应同步继续。
      */
     [[nodiscard]] bool arm_waker() noexcept { return m_waker.arm(); }
+
+    // A raw I/O binding has its own reactor waker. If it completed before
+    // arming, that waker already owns resumption, even after we drop the pin.
+    [[nodiscard]] bool arm_io_waker() noexcept
+    {
+        return m_waker.arm() ||
+               m_completion.load(std::memory_order_acquire) == Completion::kOperationWon;
+    }
 
     /**
      * @brief 返回供 timeout-aware awaiter 共享的两阶段完成唤醒门。
@@ -728,11 +715,6 @@ private:
     std::atomic<Completion> m_completion{Completion::kPending};
 };
 
-inline void detail::TimeoutTimerPool::release(TimeoutTimer* timer) noexcept
-{
-    delete timer;
-}
-
 inline detail::TimeoutTimerPool::~TimeoutTimerPool()
 {
     m_alive = false;
@@ -887,7 +869,11 @@ public:
             inline_timer->cancel_on_owner();
         } else {
             auto* timer = reinterpret_cast<TimeoutTimer*>(encoded);
-            timer->cancel();
+            if (timer->try_complete_operation()) {
+                // A cancelled timer can leave the wheel without on_wheel_clear.
+                // Release its frame reference even if the reactor cannot resume us.
+                timer->clear_waker();
+            }
         }
     }
 
@@ -1038,7 +1024,11 @@ struct WithTimeout {
             timer->timeout_now();
         }
         // arm_waker() 之后完成方可能立即恢复并销毁当前 awaiter，因此必须直接返回。
-        return timer->arm_waker();
+        if constexpr (requires(Awaitable& value, TimeoutTimer* raw) { value.bind_timeout_timer(raw); }) {
+            return timer->arm_io_waker();
+        } else {
+            return timer->arm_waker();
+        }
     }
 
     auto await_resume() -> decltype(m_inner.await_resume()) {

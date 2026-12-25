@@ -682,8 +682,8 @@ struct IOController {
      * @brief 构造 IO 控制器
      * @param handle 关联的底层句柄
      */
-    IOController(GHandle handle)
-        : m_handle(handle)
+    IOController(GHandle handle, bool track_owner_scheduler = false)
+        : m_handle(handle), m_track_owner_scheduler(track_owner_scheduler)
     {
     }
 
@@ -1120,7 +1120,8 @@ struct IOController {
     IOEventType m_type = IOEventType::INVALID;  ///< 当前IO事件类型
     void* m_awaitable[IOController::SIZE] = {nullptr, nullptr};  ///< READ/WRITE 槽位上的 awaitable 指针
     SequenceAwaitableBase* m_sequence_owner[IOController::SIZE] = {nullptr, nullptr};  ///< READ/WRITE 槽位所属的 sequence awaitable
-    std::atomic<Scheduler*> m_owner_scheduler{nullptr};  ///< direct C TCP I/O 绑定的 owner scheduler；C++ awaitable 不依赖该字段
+    std::atomic<Scheduler*> m_owner_scheduler{nullptr};  ///< 启用跟踪时记录负责 I/O 注册的调度器
+    const bool m_track_owner_scheduler;
 #if defined(USE_EPOLL) || defined(USE_KQUEUE)
     IOController** m_registration_owner_slot = nullptr;  ///< reactor 稳定入口的 owner 槽；移动时原位重绑
 #endif

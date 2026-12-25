@@ -33,6 +33,9 @@ int register_io_scheduler_event(Scheduler* scheduler,
                              IOEventType event,
                              IOController* controller) noexcept
 {
+    if (controller->m_track_owner_scheduler) {
+        controller->m_owner_scheduler.store(scheduler, std::memory_order_relaxed);
+    }
     auto* io_scheduler = static_cast<IOSchedulerBackend*>(scheduler);
     switch (event) {
     case ACCEPT:
@@ -215,6 +218,9 @@ bool AcceptAwaitable::suspend(Waker&& waker) {
             if (!resume) { return false; }
         }
         return false;
+    }
+    if (m_controller != nullptr && m_controller->m_track_owner_scheduler) {
+        m_controller->m_owner_scheduler.store(m_scheduler, std::memory_order_relaxed);
     }
     ensure_timer();
     return static_cast<IOSchedulerBackend*>(m_scheduler)->submit_accept(*this, std::move(waker));

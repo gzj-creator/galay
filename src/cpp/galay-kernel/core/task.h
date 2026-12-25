@@ -249,12 +249,7 @@ struct TaskCompletionState
 
     bool attach_awaiter(TaskRef waiter) noexcept
     {
-        auto expected = detail::TaskCompletionStatus::kPending;
-        if (!m_completion_status.compare_exchange_strong(
-                expected,
-                detail::TaskCompletionStatus::kAttachingAwaiter,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
+        if (!detail::begin_attach_task_waiter(m_completion_status)) {
             return false;
         }
         m_async_waiter = std::move(waiter);
@@ -301,9 +296,11 @@ private:
                 break;
             }
         }
-        if (prev == detail::TaskCompletionStatus::kWaiting) {
+        // A blocking observer can coexist with an attached coroutine.
+        if (prev != detail::TaskCompletionStatus::kPending) {
             m_completion_status.notify_all();
-        } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
+        }
+        if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
             TaskRef waiter = std::move(m_async_waiter);
             m_async_waiter = TaskRef{};
             if (waiter.is_valid()) {
@@ -367,12 +364,7 @@ struct TaskCompletionState<void>
 
     bool attach_awaiter(TaskRef waiter) noexcept
     {
-        auto expected = detail::TaskCompletionStatus::kPending;
-        if (!m_completion_status.compare_exchange_strong(
-                expected,
-                detail::TaskCompletionStatus::kAttachingAwaiter,
-                std::memory_order_acq_rel,
-                std::memory_order_acquire)) {
+        if (!detail::begin_attach_task_waiter(m_completion_status)) {
             return false;
         }
         m_async_waiter = std::move(waiter);
@@ -416,9 +408,11 @@ private:
                 break;
             }
         }
-        if (prev == detail::TaskCompletionStatus::kWaiting) {
+        // A blocking observer can coexist with an attached coroutine.
+        if (prev != detail::TaskCompletionStatus::kPending) {
             m_completion_status.notify_all();
-        } else if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
+        }
+        if (prev == detail::TaskCompletionStatus::kAwaiterAttached) {
             TaskRef waiter = std::move(m_async_waiter);
             m_async_waiter = TaskRef{};
             if (waiter.is_valid()) {
@@ -804,12 +798,7 @@ public:
             if (child_state == nullptr) {
                 return false;
             }
-            auto expected = TaskCompletionStatus::kPending;
-            if (!child_state->m_completion_status.compare_exchange_strong(
-                    expected,
-                    TaskCompletionStatus::kAttachingAwaiter,
-                    std::memory_order_acq_rel,
-                    std::memory_order_acquire)) {
+            if (!begin_attach_task_waiter(child_state->m_completion_status)) {
                 return false;
             }
             child_state->m_next = TaskRef(parent_state, true);
@@ -828,6 +817,10 @@ public:
 
     std::expected<T, TaskResultError> await_resume()
     {
+        // The coroutine cannot join synchronously when registration was rejected.
+        if (!m_handle.done()) {
+            return std::unexpected(TaskResultError(TaskResultErrorCode::kInvalidState));
+        }
         return m_handle.join();
     }
 
@@ -975,12 +968,33 @@ public:
         return {static_cast<Promise*>(this)};
     }
 
-    std::suspend_always yield_value(ReSchedulerType flag) noexcept  ///< `co_yield true` 时把任务重新放回延后队列
+    struct YieldAwaiter
     {
-        if (flag) {
-            detail::schedule_task_deferred_state(m_state);
+        TaskState* state;
+        ReSchedulerType reschedule;
+
+        bool await_ready() const noexcept { return false; }
+
+        bool await_suspend(std::coroutine_handle<>) noexcept
+        {
+            // A remote worker can resume as soon as it acquires the queued task.
+            // Coroutine state is saved before await_suspend, and nothing is
+            // accessed in this awaiter after successful publication.
+            if (!reschedule || detail::schedule_task_deferred_state(state)) {
+                return true;
+            }
+            reschedule = false;
+            return false;
         }
-        return {};
+
+        bool await_resume() const noexcept { return reschedule; }
+    };
+
+    // `co_yield true` returns false and continues inline if deferred scheduling fails.
+    // `co_yield false` suspends until an external resume.
+    YieldAwaiter yield_value(ReSchedulerType flag) noexcept
+    {
+        return {m_state, flag};
     }
 
     struct FinalAwaiter

@@ -189,12 +189,12 @@ public:
         };
 
         explicit Channel(galay::tcp::ConnectionId conn_id,
-                         std::shared_ptr<ChannelPool> pool = {}) noexcept
+                         std::weak_ptr<ChannelPool> pool = {}) noexcept
             : id(conn_id), owner_pool(std::move(pool)) {}
 
         galay::tcp::ConnectionId id{};
         std::atomic<uint32_t> intrusive_refs{0};
-        std::shared_ptr<ChannelPool> owner_pool{};
+        std::weak_ptr<ChannelPool> owner_pool{};
 
         alignas(64) moodycamel::ConcurrentQueue<galay::tcp::TcpPayload> rx_queue{};
         std::atomic_flag rx_head_busy = ATOMIC_FLAG_INIT;
@@ -764,10 +764,7 @@ private:
         ~ChannelPool() {
             Channel* raw = nullptr;
             while (free_list.try_dequeue(raw)) {
-                if (raw != nullptr) {
-                    raw->owner_pool.reset();
-                    delete raw;
-                }
+                delete raw;
             }
         }
         const size_t capacity;
@@ -784,7 +781,7 @@ private:
         while (ch->rx_queue.try_dequeue(stale)) {
             stale = galay::tcp::TcpPayload{};
         }
-        auto& pool = ch->owner_pool;
+        auto pool = ch->owner_pool.lock();
         if (pool && pool->capacity > 0) {
             size_t cur = pool->cached.load(std::memory_order_relaxed);
             while (cur < pool->capacity) {
@@ -798,7 +795,6 @@ private:
                 }
             }
         }
-        ch->owner_pool.reset();
         delete ch;
     }
 

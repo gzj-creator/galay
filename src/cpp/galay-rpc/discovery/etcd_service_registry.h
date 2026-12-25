@@ -345,17 +345,22 @@ public:
         uint64_t id = 0;
         auto initial_callback = event_callback;
         {
-            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+#ifdef GALAY_RPC_HAS_ETCD
+            std::lock_guard<std::mutex> etcd_lock(m_etcd_mutex);
+#endif
+            std::unique_lock<std::mutex> watch_lock(m_watch_mutex);
 #ifdef GALAY_RPC_HAS_ETCD
             if (!m_config.endpoint.empty()) {
                 // Take the initial snapshot from the same revision as the polling
                 // cursor. A second subscriber must not consume another's deltas.
                 auto it = m_watched_snapshots.find(service);
                 if (it == m_watched_snapshots.end()) {
-                    auto initial = sync_watched_service_locked(service, *prefix);
+                    watch_lock.unlock();
+                    auto initial = sync_watched_service_locked(service, *prefix, true);
                     if (!initial) {
                         return std::unexpected(initial.error());
                     }
+                    watch_lock.lock();
                     initial_events = std::move(*initial);
                     m_watched_prefixes[service] = *prefix;
                     ensure_background_worker_locked();
@@ -410,7 +415,7 @@ public:
         if (watch_id == 0) {
             return;
         }
-        std::lock_guard<std::mutex> lock(m_etcd_mutex);
+        std::lock_guard<std::mutex> lock(m_watch_mutex);
         auto it = m_watchers.find(service);
         if (it == m_watchers.end()) {
             return;
@@ -871,6 +876,7 @@ private:
 
     void record_local_watch_upsert_locked(const RpcEndpointInfo& endpoint,
                                           const std::string& encoded) {
+        std::lock_guard<std::mutex> lock(m_watch_mutex);
         auto svc_it = m_watched_snapshots.find(endpoint.service);
         if (svc_it == m_watched_snapshots.end()) {
             return;
@@ -880,6 +886,7 @@ private:
 
     void record_local_watch_remove_locked(const std::string& service,
                                           const std::string& instance_id) {
+        std::lock_guard<std::mutex> lock(m_watch_mutex);
         auto svc_it = m_watched_snapshots.find(service);
         if (svc_it == m_watched_snapshots.end()) {
             return;
@@ -889,7 +896,8 @@ private:
 
     std::expected<std::vector<RpcEndpointEvent>, RpcError> sync_watched_service_locked(
         const std::string& service,
-        const std::string& prefix) {
+        const std::string& prefix,
+        bool initializing = false) {
         auto values = execute_with_reconnect_locked(
             "etcd watch get",
             [&](galay::etcd::EtcdClient& client) { return client.get(prefix, true); });
@@ -897,6 +905,11 @@ private:
             return std::unexpected(values.error());
         }
 
+        std::lock_guard<std::mutex> lock(m_watch_mutex);
+        if (!initializing && !m_watched_prefixes.contains(service)) {
+            // The last subscription was canceled while this request was in flight.
+            return std::vector<RpcEndpointEvent>{};
+        }
         auto& prev_map = m_watched_snapshots[service];
         std::unordered_map<std::string, WatchedEntry> next_map;
         next_map.reserve(values->size());
@@ -942,7 +955,9 @@ private:
             std::max<int64_t>(250, (std::max<int64_t>(1, m_config.lease_ttl_seconds) * 1000) / 3));
         const auto watch_interval = std::max(std::chrono::milliseconds(50),
                                              m_config.watch_poll_interval);
-        auto next_keepalive = std::chrono::steady_clock::now() + keepalive_interval;
+        auto next_keepalive = m_config.lease_ttl_seconds > 0
+            ? std::chrono::steady_clock::now() + keepalive_interval
+            : std::chrono::steady_clock::time_point::max();
         auto next_watch = std::chrono::steady_clock::now() + watch_interval;
 
         while (true) {
@@ -979,7 +994,12 @@ private:
 
                 if (now >= next_watch) {
                     next_watch = now + watch_interval;
-                    for (const auto& [service, prefix] : m_watched_prefixes) {
+                    std::vector<std::pair<std::string, std::string>> prefixes;
+                    {
+                        std::lock_guard<std::mutex> watch_lock(m_watch_mutex);
+                        prefixes.assign(m_watched_prefixes.begin(), m_watched_prefixes.end());
+                    }
+                    for (const auto& [service, prefix] : prefixes) {
                         auto synced = sync_watched_service_locked(service, prefix);
                         if (!synced.has_value()) {
                             continue;
@@ -1022,7 +1042,7 @@ private:
     void notify(const std::string& service, const RpcEndpointEvent& event) {
         std::vector<std::function<void(const RpcEndpointEvent&)>> event_callbacks;
         {
-            std::lock_guard<std::mutex> lock(m_etcd_mutex);
+            std::lock_guard<std::mutex> lock(m_watch_mutex);
             auto it = m_watchers.find(service);
             if (it == m_watchers.end()) {
                 return;
@@ -1040,10 +1060,13 @@ private:
     }
 
     RpcEtcdRegistryConfig m_config;
-    mutable std::mutex m_etcd_mutex;
+    // The I/O mutex may be acquired before the watch mutex. Cancellation only
+    // takes the watch mutex, which is released before calling etcd or callbacks.
+    std::mutex m_watch_mutex;
     uint64_t m_next_watcher_id = 0;
     std::unordered_map<std::string, std::vector<Watcher>> m_watchers;
 #ifdef GALAY_RPC_HAS_ETCD
+    mutable std::mutex m_etcd_mutex;
     mutable std::condition_variable m_bg_cv;
     mutable std::unique_ptr<galay::etcd::EtcdClient> m_client;
     std::unordered_map<std::string, RegisteredEndpoint> m_registered_endpoints;

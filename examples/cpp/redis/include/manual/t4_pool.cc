@@ -337,7 +337,6 @@ Task<void> test_health_check(IOScheduler* scheduler)
 
     auto config = ConnectionPoolConfig::create("127.0.0.1", 6379, 2, 5);
     config.enable_health_check = true;
-    config.health_check_interval = std::chrono::seconds(2);
 
     RedisConnectionPool pool(scheduler, config);
 

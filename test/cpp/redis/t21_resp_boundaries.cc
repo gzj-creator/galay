@@ -695,8 +695,8 @@ bool test_async_resp3_attr_push_and_topology()
             .read_policy(galay::redis::RedisReadPolicy::ReplicaOnly)
             .build();
         auto empty_replica_batch = co_await replica_only_ms.batch(builder.commands(), true);
-        if (empty_replica_batch.has_value() ||
-            empty_replica_batch.error().type() != galay::redis::RedisErrorType::kConnection) {
+        if (!empty_replica_batch || empty_replica_batch->has_value() ||
+            empty_replica_batch->error().type() != galay::redis::RedisErrorType::kConnection) {
             co_return false;
         }
 

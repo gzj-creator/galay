@@ -1465,7 +1465,7 @@ namespace
 
     bool test_lockfree_topology_snapshot_and_awaitable_move_safety()
     {
-        // 1. LockFreeSnapshotCell concurrent pin/publish safety + atomic slot_owner zero-copy update
+        // A reader observes complete, monotonic snapshots from both publishers.
         {
             struct DummySnap
             {
@@ -1942,6 +1942,134 @@ namespace
         ::close(srv_fd);
         return ok;
     }
+    template <typename Client>
+    galay::kernel::Task<bool> execute_ping(Client& client)
+    {
+        // The fixture only implements PING. Disable topology discovery and retries.
+        auto command = [&] {
+            if constexpr (std::same_as<Client, galay::redis::RedisClusterClient>) {
+                return client.execute("PING", {}, std::string_view{}, false);
+            } else {
+                return client.execute("PING", {}, false, false);
+            }
+        }();
+        auto result = co_await command;
+        co_return result && *result && (*result)->size() == 1 &&
+            (*result)->front().to_string() == "first";
+    }
+
+    template <typename Client>
+    bool test_topology_batch_serialization()
+    {
+        using namespace galay::redis;
+        auto [listener, port] = create_loopback_listener();
+        if (listener < 0) {
+            return false;
+        }
+        galay::kernel::RuntimeConfig config;
+        config.io_scheduler_count = 1;
+        config.parallel_scheduler_count = 0;
+        galay::kernel::Runtime runtime(config);
+        if (!runtime.start()) {
+            if (::close(listener) != 0) {
+                std::cerr << "failed to close Redis test listener\n";
+            }
+            return false;
+        }
+
+        std::atomic<bool> first_received{false};
+        std::atomic<bool> batch_started{false};
+        bool wire_ok = false;
+        std::thread server([&] {
+            const int fd = accept_with_timeout(listener);
+            if (fd < 0) {
+                return;
+            }
+            if (!recv_some(fd).empty()) {
+                first_received.store(true, std::memory_order_release);
+                const auto deadline = std::chrono::steady_clock::now() + 2s;
+                while (!batch_started.load(std::memory_order_acquire) &&
+                       std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::yield();
+                }
+                pollfd peer{fd, POLLIN, 0};
+                wire_ok = batch_started.load(std::memory_order_acquire) &&
+                    ::poll(&peer, 1, 50) == 0 && send_all(fd, "+first\r\n") &&
+                    !recv_some(fd).empty() && send_all(fd, "+batch\r\n");
+            }
+            wire_ok = (::close(fd) == 0) && wire_ok;
+        });
+
+        auto run = [&]() -> galay::kernel::Task<bool> {
+            Client client(runtime.get_next_io_scheduler());
+            if constexpr (std::same_as<Client, RedisMasterSlaveClient>) {
+                RedisNodeAddress address;
+                address.host = "127.0.0.1";
+                address.port = port;
+                if (auto connected = co_await client.connect_master(address).timeout(2s); !connected) {
+                    co_return false;
+                }
+            } else {
+                RedisClusterNodeAddress address;
+                address.host = "127.0.0.1";
+                address.port = port;
+                if (auto connected = co_await client.add_node(address).timeout(2s); !connected) {
+                    co_return false;
+                }
+                client.set_slot_range(0, 0, 16383);
+            }
+            auto first = runtime.spawn_io(execute_ping(client));
+            if (!first) {
+                co_return false;
+            }
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (!first_received.load(std::memory_order_acquire) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                co_await galay::kernel::sleep(1ms);
+            }
+            RedisCommandBuilder commands;
+            commands.append("PING");
+            auto command = [&] {
+                if constexpr (std::same_as<Client, RedisClusterClient>) {
+                    return client.batch(commands.commands(), "", 2s);
+                } else {
+                    return client.batch(commands.commands(), false, 2s);
+                }
+            }();
+            if constexpr (std::same_as<Client, RedisMasterSlaveClient>) {
+                // Publish a new master while execute() still owns the old node
+                // and the batch has already selected it. The listener backlog
+                // accepts the replacement TCP connection without serving it.
+                RedisNodeAddress replacement;
+                replacement.host = "127.0.0.1";
+                replacement.port = port;
+                if (auto connected = co_await client.connect_master(replacement).timeout(1s); !connected) {
+                    batch_started.store(true, std::memory_order_release);
+                    const auto completed = co_await *first;
+                    if (!completed || !*completed) {
+                        std::cerr << "[FAIL] waiting for the original Redis command after reconnect failure\n";
+                    }
+                    co_return false;
+                }
+            }
+            batch_started.store(true, std::memory_order_release);
+            auto batch = co_await command;
+            auto single = co_await *first;
+            co_return first_received.load(std::memory_order_acquire) && single && *single &&
+                batch && *batch && (*batch)->size() == 1 &&
+                (*batch)->front().to_string() == "batch";
+        };
+        auto task = runtime.spawn_io(run());
+        bool passed = false;
+        if (task) {
+            const auto result = task->join();
+            passed = result && *result;
+        }
+        runtime.stop();
+        server.join();
+        const bool closed = ::close(listener) == 0;
+        return closed && passed && wire_ok;
+    }
 } // namespace
 
 int main()
@@ -1959,6 +2087,11 @@ int main()
         return 1;
     }
     if (!test_topology_concurrency_singleflight_and_readonly()) {
+        return 1;
+    }
+    if (!test_topology_batch_serialization<galay::redis::RedisMasterSlaveClient>() ||
+        !test_topology_batch_serialization<galay::redis::RedisClusterClient>()) {
+        std::cerr << "[FAIL] Redis topology batch did not serialize with execute\n";
         return 1;
     }
     if (!test_p0_pool_off_owner_shutdown_multischedule_lifo_and_timeout_race()) {

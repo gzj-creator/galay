@@ -55,6 +55,34 @@ void test_builder_clone_owns_independent_frame()
             "builder clone should own independent payload storage");
 }
 
+void test_direct_echo_move_rebinds_partial_header()
+{
+    ws_detail::WsEchoDirectSendState source;
+    source.header[0] = 'a';
+    source.header[1] = 'b';
+    source.header_size = 2;
+    char payload = 'p';
+    source.cursor.append({source.header, source.header_size});
+    source.cursor.append({&payload, 1});
+    require(source.cursor.advance(1) == 1, "advance into the header");
+
+    ws_detail::WsEchoDirectSendState moved(std::move(source));
+    require(!source.active(), "moved-from direct send must be inactive");
+    require(moved.cursor.data()[0].iov_base == moved.header + 1,
+            "the remaining header must point to the destination after move construction");
+    require(moved.cursor.data()[1].iov_base == &payload, "preserve the borrowed payload");
+
+    ws_detail::WsEchoDirectSendState assigned;
+    assigned = std::move(moved);
+    require(!moved.active(), "move assignment must empty the source cursor");
+    require(assigned.cursor.data()[0].iov_base == assigned.header + 1,
+            "the remaining header must point to the destination after move assignment");
+    require(assigned.cursor.advance(1) == 1, "advance past the header");
+    source = std::move(assigned);
+    require(source.cursor.count() == 1 && source.cursor.data()[0].iov_base == &payload,
+            "moving a payload-only cursor must preserve the payload pointer");
+}
+
 } // namespace
 
 static_assert(!std::is_copy_constructible_v<ws_detail::WsFrameReadState<>>);
@@ -94,20 +122,6 @@ static_assert(!std::is_copy_assignable_v<ws_detail::WsEchoMachine<AsyncTcpSocket
 static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsEchoMachine<AsyncTcpSocket>>);
 static_assert(kMoveAssignableOrStableAddress<ws_detail::WsEchoMachine<AsyncTcpSocket>>);
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>);
-
-static_assert(!std::is_copy_constructible_v<ws_detail::WsClientTcpUpgradeMachine<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsClientTcpUpgradeMachine<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsClientTcpUpgradeMachine<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsClientTcpUpgradeMachine<ws_detail::WsClientUpgradeState<AsyncTcpSocket>>>);
-
-static_assert(!std::is_copy_constructible_v<WsUpgraderImpl<AsyncTcpSocket>>);
-static_assert(!std::is_copy_assignable_v<WsUpgraderImpl<AsyncTcpSocket>>);
-static_assert(kMoveConstructibleOrStableAddress<WsUpgraderImpl<AsyncTcpSocket>>);
-static_assert(kMoveAssignableOrStableAddress<WsUpgraderImpl<AsyncTcpSocket>>);
 
 static_assert(!std::is_copy_constructible_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
 static_assert(!std::is_copy_assignable_v<WsSessionUpgraderImpl<AsyncTcpSocket>>);
@@ -176,20 +190,6 @@ static_assert(!std::is_copy_assignable_v<ws_detail::WsSslEchoLoopMachine<galay::
 static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsSslEchoLoopMachine<galay::ssl::SslSocket>>);
 static_assert(kMoveAssignableOrStableAddress<ws_detail::WsSslEchoLoopMachine<galay::ssl::SslSocket>>);
 
-static_assert(!std::is_copy_constructible_v<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>);
-
-static_assert(!std::is_copy_constructible_v<ws_detail::WsClientSslUpgradeMachine<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>>);
-static_assert(!std::is_copy_assignable_v<ws_detail::WsClientSslUpgradeMachine<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>>);
-static_assert(kMoveConstructibleOrStableAddress<ws_detail::WsClientSslUpgradeMachine<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>>);
-static_assert(kMoveAssignableOrStableAddress<ws_detail::WsClientSslUpgradeMachine<ws_detail::WsClientUpgradeState<galay::ssl::SslSocket>>>);
-
-static_assert(!std::is_copy_constructible_v<WsUpgraderImpl<galay::ssl::SslSocket>>);
-static_assert(!std::is_copy_assignable_v<WsUpgraderImpl<galay::ssl::SslSocket>>);
-static_assert(kMoveConstructibleOrStableAddress<WsUpgraderImpl<galay::ssl::SslSocket>>);
-static_assert(kMoveAssignableOrStableAddress<WsUpgraderImpl<galay::ssl::SslSocket>>);
 
 static_assert(!std::is_copy_constructible_v<WsSessionUpgraderImpl<galay::ssl::SslSocket>>);
 static_assert(!std::is_copy_assignable_v<WsSessionUpgraderImpl<galay::ssl::SslSocket>>);
@@ -208,6 +208,7 @@ static_assert(std::is_copy_assignable_v<WssClientConfig>);
 int main()
 {
     test_builder_clone_owns_independent_frame();
+    test_direct_echo_move_rebinds_partial_header();
     std::cout << "T10-WsMoveOnlyContract PASS\n";
     return 0;
 }

@@ -615,7 +615,6 @@ public:
         , m_waiters(m_max_connections == 0 ? 1 : m_max_connections)
         , m_all_clients(m_max_connections)
         , m_slot_ptrs(m_max_connections)
-        , m_slot_dirty(m_max_connections)
     {
         if constexpr (Policy::kPreallocateMinConnections) {
             for (size_t slot = 0; slot < m_min_connections; ++slot) {
@@ -713,10 +712,9 @@ public:
             client = retire_and_replace_slot(slot, io_sched);
             return;
         }
-        const bool was_dirty = m_slot_dirty[slot].exchange(false, std::memory_order_acq_rel);
         if (client->has_in_flight_io()) {
             client = retire_and_replace_slot(slot, io_sched);
-        } else if (was_dirty || client->scheduler() != io_sched) {
+        } else if (client->scheduler() != io_sched) {
             *client = Client(io_sched, m_async_config);
         }
     }
@@ -763,7 +761,6 @@ public:
                     if (m_slot_ptrs[slot].compare_exchange_strong(
                             expected, pointer, std::memory_order_acq_rel, std::memory_order_acquire)) {
                         AtomicFlagSpinGuard guard(m_slots_lock);
-                        m_slot_dirty[slot].store(false, std::memory_order_release);
                         m_all_clients[slot] = std::move(client);
                         return pointer;
                     }
@@ -783,17 +780,15 @@ public:
         m_disconnected_connections.fetch_add(1, std::memory_order_seq_cst);
         if (!m_disconnected_clients.enqueue(client)) {
             m_disconnected_connections.fetch_sub(1, std::memory_order_acq_rel);
+            // This slot has no active connection. Release its capacity even
+            // when the current thread could not allocate a queue producer.
+            std::unique_ptr<Client> retired;
             const size_t slot = find_slot_index(client);
             if (slot < m_max_connections) {
-                if (is_on_client_owner_scheduler(client) && !client->has_in_flight_io()) {
-                    AtomicFlagSpinGuard guard(m_slots_lock);
-                    m_all_clients[slot].reset();
-                    m_slot_dirty[slot].store(false, std::memory_order_release);
-                    m_slot_ptrs[slot].store(nullptr, std::memory_order_release);
-                    m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
-                } else {
-                    m_slot_dirty[slot].store(true, std::memory_order_release);
-                }
+                AtomicFlagSpinGuard guard(m_slots_lock);
+                retired = std::move(m_all_clients[slot]);
+                m_slot_ptrs[slot].store(nullptr, std::memory_order_release);
+                m_total_connections.fetch_sub(1, std::memory_order_seq_cst);
             }
             (void)fail_one_waiter(); // No active waiter may be queued
         }
@@ -812,7 +807,6 @@ public:
         if (is_on_client_owner_scheduler(client) && !client->has_in_flight_io()) {
             auto* io_sched = Policy::current_io_scheduler_or(m_scheduler);
             *client = Client(io_sched, m_async_config);
-            m_slot_dirty[slot].store(false, std::memory_order_release);
         } else {
             slot_to_return = retire_and_replace_slot(slot, m_scheduler);
         }
@@ -1189,7 +1183,6 @@ private:
             AtomicFlagSpinGuard guard(m_slots_lock);
             old_client = std::move(m_all_clients[slot]);
             m_all_clients[slot] = std::move(replacement);
-            m_slot_dirty[slot].store(false, std::memory_order_release);
             m_slot_ptrs[slot].store(new_ptr, std::memory_order_release);
         }
         if (old_client != nullptr) {
@@ -1218,7 +1211,6 @@ private:
     moodycamel::ConcurrentQueue<std::shared_ptr<Waiter>> m_waiters;
     std::vector<std::unique_ptr<Client>> m_all_clients;
     std::vector<std::atomic<Client*>> m_slot_ptrs;
-    std::vector<std::atomic<bool>> m_slot_dirty;
     std::atomic<size_t> m_total_connections{0};
     std::atomic<size_t> m_idle_connections{0};
     std::atomic<size_t> m_disconnected_connections{0};

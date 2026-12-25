@@ -72,7 +72,6 @@ EtcdProductionConfig make_production()
     production.retry.attempts = 4;
     production.retry.initial_backoff = std::chrono::milliseconds(10);
     production.retry.max_backoff = std::chrono::milliseconds(40);
-    production.retry.jitter = false;
     production.connections_per_endpoint = 2;
     return production;
 }

@@ -72,27 +72,27 @@ int main(int argc, char** argv)
     }
 
     galay::mcp::v2::McpHttpServer server("127.0.0.1", port, 2, 0);
-    server.add_tool("pressure", "pressure", "{}",
+    if (!server.add_tool("pressure", "pressure", "{}",
                    [](const json::Json&,
                       std::expected<std::string, galay::mcp::McpError>& result)
                        -> galay::kernel::Task<void> {
                        result = "ok";
                        co_return;
-                   });
-    server.add_resource("mem://pressure", "pressure", "pressure", "text/plain",
+                   })) return 1;
+    if (!server.add_resource("mem://pressure", "pressure", "pressure", "text/plain",
                        [](const std::string&,
                           std::expected<std::string, galay::mcp::McpError>& result)
                            -> galay::kernel::Task<void> {
                            result = "ok";
                            co_return;
-                       });
-    server.add_prompt("pressure", "pressure", {},
+                       })) return 1;
+    if (!server.add_prompt("pressure", "pressure", {},
                      [](const std::string&, const json::Json&,
                         std::expected<std::string, galay::mcp::McpError>& result)
                          -> galay::kernel::Task<void> {
                          result = R"({"messages":[]})";
                          co_return;
-                     });
+                     })) return 1;
 
     std::thread serverThread([&server] { server.start(); });
     const auto serverDeadline = std::chrono::steady_clock::now() + 3s;

@@ -936,7 +936,6 @@ MysqlConnectAwaitable<Strategy>::MysqlConnectAwaitable(MysqlConnectAwaitable&& o
     , m_slow_bridge(std::move(other.m_slow_bridge))
     , m_slow_target_client(std::exchange(other.m_slow_target_client, nullptr))
     , m_explicit_timeout(std::exchange(other.m_explicit_timeout, std::nullopt))
-    , m_bound_raw_timer(std::exchange(other.m_bound_raw_timer, nullptr))
     , m_cfg_timeout(std::move(other.m_cfg_timeout))
     , m_timed_out(std::exchange(other.m_timed_out, false))
 {
@@ -953,7 +952,6 @@ MysqlConnectAwaitable<Strategy>::operator=(MysqlConnectAwaitable&& other) noexce
         m_slow_bridge = std::move(other.m_slow_bridge);
         m_slow_target_client = std::exchange(other.m_slow_target_client, nullptr);
         m_explicit_timeout = std::exchange(other.m_explicit_timeout, std::nullopt);
-        m_bound_raw_timer = std::exchange(other.m_bound_raw_timer, nullptr);
         m_cfg_timeout = std::move(other.m_cfg_timeout);
         m_timed_out = std::exchange(other.m_timed_out, false);
     }
@@ -1094,7 +1092,6 @@ uint8_t MysqlConnectAwaitable<Strategy>::owned_io_slot_mask() noexcept
 template<RingBufferBackendStrategy Strategy>
 void MysqlConnectAwaitable<Strategy>::bind_timeout_timer(galay::kernel::TimeoutTimer* timer) noexcept
 {
-    m_bound_raw_timer = timer;
     if (m_inner.has_value()) {
         m_inner->bind_timeout_timer(timer);
     }

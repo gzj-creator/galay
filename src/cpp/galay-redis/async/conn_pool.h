@@ -51,19 +51,13 @@ namespace galay::redis
         std::chrono::milliseconds connect_timeout = std::chrono::seconds(3);   ///< 连接超时
         std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1); ///< 单次发送超时（<0 禁用）
         std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1); ///< 单次接收超时（<0 禁用）
-        std::chrono::milliseconds health_check_interval = std::chrono::seconds(30); ///< 健康检查间隔
 
         int32_t port = 6379;                    ///< Redis 服务器端口
         int32_t db_index = 0;                   ///< 数据库索引
         int version = 2;                        ///< RESP 协议版本（2 或 3）
-        int max_reconnect_attempts = 3;         ///< 最大重连尝试次数
 
         bool tcp_no_delay = true;               ///< 是否启用 TCP_NODELAY
         bool enable_health_check = true;        ///< 是否启用健康检查
-        bool enable_auto_reconnect = true;      ///< 是否启用自动重连
-        bool enable_connection_validation = true; ///< 获取连接时是否验证
-        bool validate_on_acquire = false;       ///< 每次获取时都验证
-        bool validate_on_return = false;        ///< 归还时验证
 
         bool validate() const
         {
@@ -113,19 +107,13 @@ namespace galay::redis
         std::chrono::milliseconds connect_timeout = std::chrono::seconds(3);   ///< 连接超时
         std::chrono::milliseconds send_timeout = std::chrono::milliseconds(-1); ///< 单次发送超时
         std::chrono::milliseconds recv_timeout = std::chrono::milliseconds(-1); ///< 单次接收超时
-        std::chrono::milliseconds health_check_interval = std::chrono::seconds(30); ///< 健康检查间隔
 
         int32_t port = 6380;                    ///< Redis TLS 端口
         int32_t db_index = 0;                   ///< 数据库索引
         int version = 2;                        ///< RESP 协议版本（2 或 3）
-        int max_reconnect_attempts = 3;         ///< 最大重连尝试次数
 
         bool tcp_no_delay = true;               ///< 是否启用 TCP_NODELAY
         bool enable_health_check = true;        ///< 是否启用健康检查
-        bool enable_auto_reconnect = true;      ///< 是否启用自动重连
-        bool enable_connection_validation = true; ///< 获取连接时是否验证
-        bool validate_on_acquire = false;       ///< 每次获取时都验证
-        bool validate_on_return = false;        ///< 归还时验证
 
         bool validate() const
         {
@@ -197,8 +185,6 @@ namespace galay::redis
         uint64_t total_created;
         uint64_t total_destroyed;
         uint64_t health_check_failures;
-        uint64_t reconnect_attempts;
-        uint64_t reconnect_successes;
         uint64_t validation_failures;
 
         double avg_acquire_time_ms;
@@ -427,8 +413,6 @@ namespace galay::redis
         std::atomic<uint64_t> m_total_created{0};
         std::atomic<uint64_t> m_total_destroyed{0};
         std::atomic<uint64_t> m_health_check_failures{0};
-        std::atomic<uint64_t> m_reconnect_attempts{0};
-        std::atomic<uint64_t> m_reconnect_successes{0};
         std::atomic<uint64_t> m_validation_failures{0};
 
         [[nodiscard]] bool is_multi_scheduler_mode() const noexcept

@@ -71,27 +71,6 @@ struct HuffmanEncodedData {
 };
 
 /**
- * @brief 哈夫曼树节点
- * @tparam T 符号类型
- */
-template<typename T>
-struct HuffmanNode {
-    T symbol;      ///< 符号值
-    size_t frequency; ///< 频率
-    std::unique_ptr<HuffmanNode> left;  ///< 左子节点
-    std::unique_ptr<HuffmanNode> right; ///< 右子节点
-
-    HuffmanNode(T sym, size_t freq)
-        : symbol(std::move(sym)), frequency(freq) {}
-
-    HuffmanNode(std::unique_ptr<HuffmanNode> l, std::unique_ptr<HuffmanNode> r)
-        : symbol(), frequency(l->frequency + r->frequency)
-        , left(std::move(l)), right(std::move(r)) {}
-
-    bool is_leaf() const noexcept { return !left && !right; }
-};
-
-/**
  * @brief 哈夫曼编码表
  * @details 维护符号到编码的正向和反向映射。
  * @tparam T 符号类型

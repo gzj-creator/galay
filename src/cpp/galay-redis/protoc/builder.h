@@ -159,6 +159,11 @@ namespace galay::redis
         uint8_t state_flags = 0;     ///< 构建期预计算的命令状态特征位
     };
 
+    namespace detail
+    {
+        RedisEncodedCommand encode_batch_command(std::span<const RedisCommandView> commands);
+    }
+
     /**
      * @brief Redis 命令构建器
      * @details 直接将命令与参数 RESP 编码进单一 m_encoded 缓冲区，

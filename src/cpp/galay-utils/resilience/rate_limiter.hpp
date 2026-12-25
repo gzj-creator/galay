@@ -521,6 +521,26 @@ public:
      * @return 允许请求返回 true，被限流返回 false
      */
     bool try_acquire() {
+        return try_acquire_with_clock(detail::steady_now_ns);
+    }
+
+    /**
+     * @brief 获取配置的请求限制
+     * @return 窗口内最大请求数
+     */
+    size_t max_requests() const { return m_max_requests; }
+
+    /**
+     * @brief 获取配置的窗口大小
+     * @return 滑动窗口时长
+     */
+    std::chrono::milliseconds window_size() const { return m_window_size; }
+
+private:
+    friend struct SlidingWindowLimiterTestAccess;
+
+    template <typename Clock>
+    bool try_acquire_with_clock(Clock now_ns) {
         if (m_max_requests == 0) {
             return false;
         }
@@ -528,8 +548,10 @@ public:
             return true;
         }
 
-        const int64_t now = detail::steady_now_ns();
-        const int64_t elapsed = now > m_epoch_ns ? (now - m_epoch_ns) : 0;
+        const auto elapsed_at = [this](int64_t now) {
+            return now > m_epoch_ns ? now - m_epoch_ns : 0;
+        };
+        const int64_t elapsed = elapsed_at(now_ns());
         const uint64_t raw_win = static_cast<uint64_t>(elapsed / m_window_ns);
         const uint64_t cur_tag = window_tag(raw_win);
         const uint64_t prev_tag = raw_win > 0 ? window_tag(raw_win - 1) : 0;
@@ -553,8 +575,14 @@ public:
         auto& cur_slot = m_slots[raw_win & kSlotMask].packed;
         uint64_t observed = cur_slot.load(std::memory_order_acquire);
         for (;;) {
-            const uint64_t cur_count =
-                ((observed >> kCountBits) == cur_tag) ? (observed & kCountMask) : 0;
+            const uint64_t observed_tag = observed >> kCountBits;
+            // Recheck the clock after observing a different occupied generation.
+            // A delayed caller must not replace a slot already reused by a later window.
+            if (observed_tag != 0 && observed_tag != cur_tag &&
+                static_cast<uint64_t>(elapsed_at(now_ns()) / m_window_ns) != raw_win) {
+                return false;
+            }
+            const uint64_t cur_count = observed_tag == cur_tag ? (observed & kCountMask) : 0;
             if (weighted_prev + cur_count >= m_max_requests || cur_count >= kCountMask) {
                 return false;
             }
@@ -566,19 +594,6 @@ public:
         }
     }
 
-    /**
-     * @brief 获取配置的请求限制
-     * @return 窗口内最大请求数
-     */
-    size_t max_requests() const { return m_max_requests; }
-
-    /**
-     * @brief 获取配置的窗口大小
-     * @return 滑动窗口时长
-     */
-    std::chrono::milliseconds window_size() const { return m_window_size; }
-
-private:
     static constexpr unsigned kCountBits = 30;
     static constexpr uint64_t kCountMask = (uint64_t{1} << kCountBits) - 1;
     static constexpr uint64_t kMaxWindowTag = (uint64_t{1} << (64 - kCountBits)) - 1;

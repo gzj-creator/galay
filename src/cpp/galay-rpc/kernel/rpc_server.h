@@ -235,6 +235,9 @@ public:
         if (is_running()) {
             return {};
         }
+        if (m_active_tasks.load(std::memory_order_acquire) != 0) {
+            return std::unexpected(RpcError(RpcErrorCode::kUnavailable, "RPC server shutdown is in progress"));
+        }
         RPC_LOG_INFO("[server] [start]",
                      "host={} port={} backlog={}",
                      m_config.host,
@@ -249,6 +252,11 @@ public:
             RPC_LOG_ERROR("[server] [runtime] [start-fail]",
                           "error={}", error.message());
             return std::unexpected(std::move(error));
+        }
+
+        if (auto prepared = prepare_fd_lanes(); !prepared) {
+            m_runtime.stop();
+            return std::unexpected(std::move(prepared.error()));
         }
 
         auto resolved_host = galay::kernel::resolve_host_sync(
@@ -313,16 +321,7 @@ public:
                 listeners.push_back(std::move(*sock));
             }
             if (reuseport_ok) {
-                {
-                    FdSpinGuard lock(m_fd_lock);
-                    m_listener_fds.clear();
-                    m_listener_fds.reserve(io_count);
-                    for (const auto& listener : listeners) {
-                        m_listener_fds.push_back(listener.handle().fd);
-                    }
-                    m_client_fds.clear();
-                    m_bound_port.store(m_config.port, std::memory_order_release);
-                }
+                m_bound_port.store(m_config.port, std::memory_order_release);
                 for (size_t i = 0; i < io_count; ++i) {
                     auto* scheduler = m_runtime.get_io_scheduler(i);
                     m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
@@ -369,15 +368,7 @@ public:
         }
         auto* scheduler = *prepared;
 #endif
-        {
-            FdSpinGuard lock(m_fd_lock);
-#ifndef USE_KQUEUE
-            m_listener_fds.clear();
-            m_listener_fds.push_back(listener_result->handle().fd);
-#endif
-            m_client_fds.clear();
-            m_bound_port.store(address->port(), std::memory_order_release);
-        }
+        m_bound_port.store(address->port(), std::memory_order_release);
 #ifndef USE_KQUEUE
         auto* scheduler = m_runtime.get_next_io_scheduler();
         m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
@@ -400,18 +391,24 @@ public:
      * @return 本次调用是否首次从运行态切换到停止态
      */
     bool request_stop() noexcept {
-        bool should_stop = false;
-        {
-            FdSpinGuard lock(m_fd_lock);
-            should_stop = m_bound_port.exchange(0, std::memory_order_acq_rel) != 0;
-            if (should_stop) {
-                shutdown_tracked_fds_locked();
+        // Keep runtime shutdown from overtaking this request while it submits
+        // the preallocated owner tasks.
+        ActiveTaskGuard submitting{m_active_tasks, false};
+        if (m_bound_port.exchange(0, std::memory_order_acq_rel) == 0) {
+            return false;
+        }
+#ifdef USE_KQUEUE
+        m_listener_stop.request_close();
+#endif
+        for (auto& lane : m_fd_lanes) {
+            m_active_tasks.fetch_add(1, std::memory_order_acq_rel);
+            if (!lane->owner->schedule_resume(std::move(lane->stop_task))) {
+                // A stopped owner drains its registered I/O as it exits.
+                release_active_task();
+                RPC_LOG_WARN("[server] [shutdown-fd]", "owner rejected stop task");
             }
         }
-        if (should_stop) {
-            m_active_tasks.notify_all();
-        }
-        return should_stop;
+        return true;
     }
 
     /**
@@ -469,72 +466,95 @@ public:
 
 private:
     static constexpr uint32_t kNoErrorSentinel = std::numeric_limits<uint32_t>::max();
-    static constexpr size_t kInvalidSlot = std::numeric_limits<size_t>::max();
     static constexpr size_t kRouteCacheSize = 8;
     static constexpr size_t kRouteStringReserve = 32;
     static constexpr uint64_t kFnvOffset = 1469598103934665603ull;
     static constexpr uint64_t kFnvPrime = 1099511628211ull;
 
-    static void spin_pause() noexcept {
-#if defined(__x86_64__) || defined(__i386__)
-        __builtin_ia32_pause();
-#elif defined(__aarch64__)
-        __asm__ __volatile__("yield" ::: "memory");
-#endif
-    }
+    class TrackedFd;
 
-    struct FdSpinGuard {
-        std::atomic_flag& flag;
-        explicit FdSpinGuard(std::atomic_flag& f) noexcept : flag(f) {
-            while (flag.test_and_set(std::memory_order_acquire)) {
-                spin_pause();
-            }
-        }
-        ~FdSpinGuard() { flag.clear(std::memory_order_release); }
-        FdSpinGuard(const FdSpinGuard&) = delete;
-        FdSpinGuard& operator=(const FdSpinGuard&) = delete;
+    struct FdLane {
+        IOScheduler* owner = nullptr;
+        TrackedFd* head = nullptr;
+        TaskRef stop_task;
     };
 
-    class ClientFdGuard {
+    // Registration, removal and shutdown all run on the descriptor's owner.
+    class TrackedFd {
     public:
-        ClientFdGuard(RpcServer& server, int fd) noexcept : m_server(&server) {
-            if (fd < 0) {
+        TrackedFd(FdLane* lane, int fd) noexcept
+            : m_lane(fd >= 0 ? lane : nullptr), m_fd(fd) {
+            if (m_lane == nullptr) {
                 return;
             }
-            FdSpinGuard lock(server.m_fd_lock);
-            if (!server.is_running()) {
-                return;
+            m_next = m_lane->head;
+            if (m_next != nullptr) {
+                m_next->m_prev = this;
             }
-            for (size_t i = 0; i < server.m_client_fds.size(); ++i) {
-                if (server.m_client_fds[i] < 0) {
-                    server.m_client_fds[i] = fd;
-                    m_slot = i;
-                    return;
-                }
-            }
-            m_slot = server.m_client_fds.size();
-            server.m_client_fds.push_back(fd);
+            m_lane->head = this;
         }
-        ClientFdGuard(const ClientFdGuard&) = delete;
-        ClientFdGuard& operator=(const ClientFdGuard&) = delete;
-        ~ClientFdGuard() { release(); }
 
-        [[nodiscard]] bool active() const noexcept { return m_slot != kInvalidSlot; }
+        TrackedFd(const TrackedFd&) = delete;
+        TrackedFd& operator=(const TrackedFd&) = delete;
+        ~TrackedFd() { release(); }
+
+        [[nodiscard]] bool active() const noexcept { return m_lane != nullptr; }
 
         void release() noexcept {
-            const size_t slot = std::exchange(m_slot, kInvalidSlot);
-            if (slot != kInvalidSlot && m_server != nullptr) {
-                FdSpinGuard lock(m_server->m_fd_lock);
-                if (slot < m_server->m_client_fds.size()) {
-                    m_server->m_client_fds[slot] = -1;
-                }
+            if (m_lane == nullptr) {
+                return;
             }
+            if (m_prev != nullptr) {
+                m_prev->m_next = m_next;
+            } else {
+                m_lane->head = m_next;
+            }
+            if (m_next != nullptr) {
+                m_next->m_prev = m_prev;
+            }
+            m_lane = nullptr;
         }
 
     private:
-        RpcServer* m_server = nullptr;
-        size_t m_slot = kInvalidSlot;
+        friend class RpcServer;
+        FdLane* m_lane;
+        TrackedFd* m_prev = nullptr;
+        TrackedFd* m_next = nullptr;
+        int m_fd;
     };
+
+    FdLane* find_running_fd_lane() noexcept {
+        if (!is_running()) {
+            return nullptr;
+        }
+        auto* owner = galay::kernel::detail::current_scheduler();
+        for (const auto& lane : m_fd_lanes) {
+            if (lane->owner == owner) {
+                return lane.get();
+            }
+        }
+        return nullptr;
+    }
+
+    std::expected<void, RpcError> prepare_fd_lanes() {
+        m_fd_lanes.clear();
+        const size_t count = m_runtime.get_io_scheduler_count();
+        m_fd_lanes.reserve(count);
+        for (size_t i = 0; i < count; ++i) {
+            auto lane = std::make_unique<FdLane>();
+            lane->owner = m_runtime.get_io_scheduler(i);
+            auto task = shutdown_fd_lane(*lane);
+            if (!task.is_valid()) {
+                m_fd_lanes.clear();
+                return std::unexpected(
+                    RpcError(RpcErrorCode::kResourceExhausted, "Failed to allocate RPC socket shutdown task"));
+            }
+            lane->stop_task = galay::kernel::detail::TaskAccess::detach_task(std::move(task));
+            galay::kernel::detail::set_task_scheduler(lane->stop_task, lane->owner);
+            m_fd_lanes.push_back(std::move(lane));
+        }
+        return {};
+    }
 
     struct RouteCacheEntry {
         uint64_t route_hash = 0;
@@ -839,7 +859,12 @@ private:
                            Scheduler* pinned_scheduler,
                            bool pre_counted = false) {
         ActiveTaskGuard task_guard{m_active_tasks, pre_counted};
+#ifndef USE_KQUEUE
+        TrackedFd listener_fd(find_running_fd_lane(), listener.handle().fd);
+        while (listener_fd.active() && is_running()) {
+#else
         while (is_running()) {
+#endif
             Host client_host;
             auto accept_result = co_await listener.accept(&client_host);
             if (!accept_result) {
@@ -898,6 +923,7 @@ private:
         }
         auto close_result = co_await CloseAwaitable(listener.controller());
 #else
+        listener_fd.release();
         auto close_result = co_await listener.close();
 #endif
         if (!close_result) {
@@ -925,7 +951,6 @@ private:
     struct ConnPipelineState {
         static constexpr size_t kMaxRetainedSlotBufferCapacity = 64 * 1024;
 
-        RpcServer* server = nullptr;
         RpcConn* conn = nullptr;
         Scheduler* scheduler = nullptr;
         std::vector<char> write_buf;
@@ -935,11 +960,24 @@ private:
         std::deque<PendingInFlightHandoff> pending_handoffs;
         AsyncWaiter<void>* capacity_waiter = nullptr;
         AsyncWaiter<void>* drained_waiter = nullptr;
-        AsyncWaiter<void>* write_idle_waiter = nullptr;
         size_t in_flight = 0;
         bool reading_batch = false;
         bool write_in_progress = false;
         bool conn_failed = false;
+
+        bool busy() const noexcept {
+            return in_flight != 0 || write_in_progress;
+        }
+
+        void notify_if_drained() {
+            if (!busy() && drained_waiter != nullptr) {
+                auto* waiter = std::exchange(drained_waiter, nullptr);
+                if (!waiter->notify()) {
+                    RPC_LOG_DEBUG("[server] [pipeline] [drained-already-notified]",
+                                  "fd={}", conn->socket().handle().fd);
+                }
+            }
+        }
 
         bool has_pending_writes() const noexcept {
             return write_offset < write_buf.size();
@@ -1068,15 +1106,7 @@ private:
         }
 
         state->write_in_progress = false;
-        if (state->write_idle_waiter != nullptr) {
-            auto* waiter = state->write_idle_waiter;
-            state->write_idle_waiter = nullptr;
-            if (!waiter->notify()) {
-                RPC_LOG_DEBUG("[server] [pipeline] [write-idle-already-notified]",
-                              "fd={}",
-                              state->conn->socket().handle().fd);
-            }
-        }
+        state->notify_if_drained();
         co_return;
     }
 
@@ -1117,16 +1147,6 @@ private:
                               state->conn->socket().handle().fd);
             }
         }
-        if (state->in_flight == 0 && state->drained_waiter != nullptr) {
-            auto* waiter = state->drained_waiter;
-            state->drained_waiter = nullptr;
-            if (!waiter->notify()) {
-                RPC_LOG_DEBUG("[server] [pipeline] [drained-already-notified]",
-                              "fd={}",
-                              state->conn->socket().handle().fd);
-            }
-        }
-
         if (!state->reading_batch &&
             !state->conn_failed &&
             !state->write_in_progress &&
@@ -1139,6 +1159,7 @@ private:
                 }
             }
         }
+        state->notify_if_drained();
         co_return;
     }
 
@@ -1165,7 +1186,7 @@ private:
             }
         }
 
-        ClientFdGuard fd_guard(*this, conn.socket().handle().fd);
+        TrackedFd fd_guard(find_running_fd_lane(), conn.socket().handle().fd);
         if (!fd_guard.active()) {
             auto close_result = co_await conn.close();
             if (!close_result) {
@@ -1183,7 +1204,6 @@ private:
         RouteCacheEntry* last_hit = nullptr;
 
         ConnPipelineState state;
-        state.server = this;
         state.conn = &conn;
         state.scheduler = scheduler;
         state.write_buf.reserve(4096);
@@ -1538,7 +1558,7 @@ private:
         }
 
         // 等待连接上所有已派发的在途协程与写出缓冲排空后再关闭连接，杜绝悬垂引用。
-        while (state.in_flight > 0) {
+        while (state.busy()) {
             AsyncWaiter<void> waiter;
             state.drained_waiter = &waiter;
             auto wait_res = co_await waiter.wait();
@@ -1547,23 +1567,11 @@ private:
                 record_last_error(
                     RpcError::from(wait_res.error(), RpcErrorCode::kInternalError));
                 state.conn_failed = true;
-                break;
+                abort_connection_socket(state);
             }
         }
-        if (!state.conn_failed && state.has_pending_writes() && !state.write_in_progress) {
+        if (!state.conn_failed && state.has_pending_writes()) {
             co_await flush_pipeline_writes(&state);
-        }
-        while (state.write_in_progress) {
-            AsyncWaiter<void> waiter;
-            state.write_idle_waiter = &waiter;
-            auto wait_res = co_await waiter.wait();
-            state.write_idle_waiter = nullptr;
-            if (!wait_res.has_value()) {
-                record_last_error(
-                    RpcError::from(wait_res.error(), RpcErrorCode::kInternalError));
-                state.conn_failed = true;
-                break;
-            }
         }
 
         if (switch_to_stream && !state.conn_failed && is_running()) {
@@ -1610,29 +1618,20 @@ private:
         }
     }
 
-    void shutdown_tracked_fds_locked() noexcept {
-#ifdef USE_KQUEUE
-        m_listener_stop.request_close();
-#else
-        for (int fd : m_listener_fds) {
-            shutdown_raw_fd(fd);
+    Task<void> shutdown_fd_lane(FdLane& lane) {
+        ActiveTaskGuard task_guard{m_active_tasks, true};
+        for (auto* entry = lane.head; entry != nullptr; entry = entry->m_next) {
+            shutdown_raw_fd(entry->m_fd);
         }
-        m_listener_fds.clear();
-#endif
-        for (int& fd : m_client_fds) {
-            shutdown_raw_fd(std::exchange(fd, -1));
-        }
+        co_return;
     }
 
     RpcServerConfig m_config;          ///< 服务器配置
     std::array<RpcService*, kMaxRegisteredServices> m_services{};  ///< 无所有权、无分配服务注册表
-    std::atomic_flag m_fd_lock = ATOMIC_FLAG_INIT;  ///< 活跃套接字fd表无锁自旋保护
 #ifdef USE_KQUEUE
     detail::KqueueListenerStop m_listener_stop;
-#else
-    std::vector<int> m_listener_fds;   ///< 监听套接字fd列表，用于stop()主动唤醒accept
 #endif
-    std::vector<int> m_client_fds;     ///< 活跃客户端fd列表，用于stop()主动唤醒空闲连接
+    std::vector<std::unique_ptr<FdLane>> m_fd_lanes;
     std::atomic<uint32_t> m_last_error_code{kNoErrorSentinel}; ///< 最后一次错误码（跨调度器无锁原子快照）
     std::atomic<uint16_t> m_bound_port{0};
     std::atomic<size_t> m_active_tasks{0}; ///< 活跃服务端协程数

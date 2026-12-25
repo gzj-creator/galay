@@ -3,11 +3,15 @@
  * @brief SSL socket 移动时保持不可移动 controller 的地址和注册关系。
  */
 
+#include <cerrno>
+#include <chrono>
+#include <coroutine>
 #include <cstdio>
 #include <cstdlib>
 #include <type_traits>
 #include <utility>
 #include <fcntl.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #ifdef GALAY_TEST_SSL_IMPORT
@@ -15,6 +19,7 @@ import galay.kernel;
 import galay.ssl;
 #else
 #include <galay/cpp/galay-ssl/async/ssl_socket.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
 #endif
 
 using namespace galay::kernel;
@@ -55,6 +60,30 @@ void check_moved_from(SslSocket& socket)
     require(!driver.take_recv_result(), "moved-from recv reports an error");
     driver.start_send(&byte, 1);
     require(!driver.take_send_result(), "moved-from send reports an error");
+}
+
+Task<void> check_release_on_owner(SslContext& context)
+{
+    for (bool replace : {false, true}) {
+        int fds[2]{};
+        require(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0, "create socket pair");
+        {
+            SslSocket socket(&context, GHandle{.fd = fds[0]});
+            require(socket.option().handle_non_block().has_value(), "set nonblocking");
+            const auto result = co_await socket.handshake().timeout(std::chrono::milliseconds(5));
+            require(!result, "handshake with idle peer must time out");
+            require(socket.controller()->m_owner_scheduler.load() != nullptr,
+                    "the I/O registration must record the owner");
+            if (replace) {
+                socket = SslSocket(&context);
+            }
+        }
+#if defined(USE_EPOLL) || defined(USE_KQUEUE)
+        require(::fcntl(fds[0], F_GETFD) == -1 && errno == EBADF, "release old descriptor");
+#endif
+        require(::close(fds[1]) == 0, "close peer descriptor");
+    }
+    co_return;
 }
 
 } // namespace
@@ -114,6 +143,13 @@ int main()
         check_moved_from(owner);
     }
     require(registration_owner == nullptr, "replacing controller clears registration owner");
+    SslContext server_context(SslMethod::TLS_Server);
+    require(server_context.is_valid(), "server context creation");
+    auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require(runtime.start().has_value(), "start runtime");
+    const auto released = runtime.block_on_io(check_release_on_owner(server_context));
+    runtime.stop();
+    require(released.has_value(), "complete release checks");
     std::puts("SSL socket move PASS");
     return 0;
 }

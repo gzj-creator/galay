@@ -25,6 +25,7 @@
 #include "../../galay-utils/buffer/ring_buffer.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <coroutine>
 #include <expected>
 #include <memory>
@@ -69,31 +70,24 @@ struct MongoAsyncSession
     {
     }
 
-    IOScheduler* scheduler = nullptr;
+    std::atomic<IOScheduler*> scheduler{nullptr};
     galay::kernel::AsyncMutex op_mutex;
+    // Socket and protocol state, including op_active and close_requested, belong to scheduler.
     AsyncMongoConfig config = AsyncMongoConfig::no_timeout();
-    AsyncTcpSocket m_socket;
+    AsyncTcpSocket m_socket{GHandle::invalid()};
     MongoRingBuffer ring_buffer;
     std::string decode_scratch;
     std::string ping_template_db;
     std::string ping_encoded_template;
-    std::vector<std::shared_ptr<MongoCloseWaiter>> pending_close_waiters;
     size_t pipeline_reserve_per_command = 96;
     int32_t next_request_id = 1;
     int32_t last_server_request_id = 0;
     galay::kernel::IPType socket_ip_type = galay::kernel::IPType::IPV4;
-    bool is_closed = true;
+    std::atomic<bool> is_closed{true};
     bool close_requested = false;
     bool op_active = false;
     bool socket_used = false;
 };
-
-void retire_mongo_socket_safely(IOScheduler* scheduler, AsyncTcpSocket&& socket) noexcept;
-
-void retire_mongo_socket_and_notify_waiters(
-    IOScheduler* scheduler,
-    AsyncTcpSocket&& socket,
-    std::vector<std::shared_ptr<MongoCloseWaiter>>&& waiters) noexcept;
 
 } // namespace detail
 
@@ -103,125 +97,58 @@ void retire_mongo_socket_and_notify_waiters(
 class MongoCloseAwaitable
 {
 public:
-    MongoCloseAwaitable(IOScheduler* scheduler, AsyncTcpSocket&& socket) noexcept
-        : m_scheduler(scheduler)
-        , m_socket(std::move(socket))
+    explicit MongoCloseAwaitable(std::expected<void, IOError> result) noexcept
+        : m_result(std::move(result))
     {
     }
 
-    explicit MongoCloseAwaitable(std::shared_ptr<detail::MongoCloseWaiter> deferred_waiter) noexcept
-        : m_deferred_waiter(std::move(deferred_waiter))
-        , m_initiated(true)
-        , m_deferred_wait(m_deferred_waiter != nullptr)
+    explicit MongoCloseAwaitable(std::shared_ptr<detail::MongoCloseWaiter> waiter) noexcept
+        : m_waiter(std::move(waiter))
+        , m_waitable(m_waiter->wait())
     {
-        if (!m_deferred_wait) {
-            m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
-        }
     }
 
     MongoCloseAwaitable(const MongoCloseAwaitable&) = delete;
     MongoCloseAwaitable& operator=(const MongoCloseAwaitable&) = delete;
-
-    MongoCloseAwaitable(MongoCloseAwaitable&& other) noexcept
-        : m_scheduler(std::exchange(other.m_scheduler, nullptr))
-        , m_socket(std::move(other.m_socket))
-        , m_local_close(std::move(other.m_local_close))
-        , m_deferred_waiter(std::move(other.m_deferred_waiter))
-        , m_waiter_awaitable(std::move(other.m_waiter_awaitable))
-        , m_result(std::move(other.m_result))
-        , m_initiated(std::exchange(other.m_initiated, true))
-        , m_deferred_wait(std::exchange(other.m_deferred_wait, false))
-    {
-    }
-
+    MongoCloseAwaitable(MongoCloseAwaitable&&) noexcept = default;
     MongoCloseAwaitable& operator=(MongoCloseAwaitable&& other) noexcept
     {
         if (this != &other) {
-            if (!m_initiated) {
-                detail::retire_mongo_socket_safely(m_scheduler, std::move(m_socket));
-            }
-            m_scheduler = std::exchange(other.m_scheduler, nullptr);
-            m_socket = std::move(other.m_socket);
-            m_local_close = std::move(other.m_local_close);
-            m_deferred_waiter = std::move(other.m_deferred_waiter);
-            m_waiter_awaitable = std::move(other.m_waiter_awaitable);
+            // Cancel any registered wait while its source is still alive.
+            m_waitable = std::move(other.m_waitable);
+            m_waiter = std::move(other.m_waiter);
             m_result = std::move(other.m_result);
-            m_initiated = std::exchange(other.m_initiated, true);
-            m_deferred_wait = std::exchange(other.m_deferred_wait, false);
         }
         return *this;
     }
 
-    ~MongoCloseAwaitable() noexcept
+    bool await_ready() const noexcept
     {
-        if (!m_initiated) {
-            detail::retire_mongo_socket_safely(m_scheduler, std::move(m_socket));
-        }
-    }
-
-    bool await_ready() noexcept
-    {
-        if (m_deferred_wait) {
-            if (m_deferred_waiter == nullptr) {
-                m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
-                return true;
-            }
-            m_waiter_awaitable.emplace(m_deferred_waiter->wait());
-            return m_waiter_awaitable->await_ready();
-        }
-        if (m_socket.get_controller() == nullptr || m_socket.handle() == GHandle::invalid()) {
-            m_initiated = true;
-            m_result = std::unexpected(IOError(galay::kernel::kClosed, 0));
-            return true;
-        }
-        return false;
+        return !m_waitable || m_waitable->await_ready();
     }
 
     template <typename Promise>
     bool await_suspend(std::coroutine_handle<Promise> handle) noexcept
     {
-        m_initiated = true;
-        if (m_deferred_wait) {
-            return m_waiter_awaitable.has_value()
-                ? m_waiter_awaitable->await_suspend(handle)
-                : false;
-        }
-        m_local_close.emplace(m_socket.close());
-        if (!m_local_close->await_suspend(handle)) {
-            m_result = m_local_close->await_resume();
-            m_local_close.reset();
-            return false;
-        }
-        return true;
+        return m_waitable && m_waitable->await_suspend(handle);
     }
 
     std::expected<void, IOError> await_resume() noexcept
     {
-        if (m_deferred_wait && m_waiter_awaitable.has_value()) {
-            auto waited = m_waiter_awaitable->await_resume();
-            m_waiter_awaitable.reset();
-            if (!waited.has_value()) {
-                return std::unexpected(waited.error());
-            }
-            return std::move(*waited);
+        if (!m_waitable) {
+            return m_result;
         }
-        if (m_local_close.has_value()) {
-            auto res = m_local_close->await_resume();
-            m_local_close.reset();
-            return res;
+        auto result = m_waitable->await_resume();
+        if (!result) {
+            return std::unexpected(result.error());
         }
-        return std::move(m_result);
+        return std::move(*result);
     }
 
 private:
-    IOScheduler* m_scheduler = nullptr;
-    AsyncTcpSocket m_socket;
-    std::optional<galay::kernel::CloseAwaitable> m_local_close;
-    std::shared_ptr<detail::MongoCloseWaiter> m_deferred_waiter;
-    std::optional<galay::kernel::AsyncWaiterAwaitable<std::expected<void, IOError>>> m_waiter_awaitable;
+    std::shared_ptr<detail::MongoCloseWaiter> m_waiter;
+    std::optional<galay::kernel::AsyncWaiterAwaitable<std::expected<void, IOError>>> m_waitable;
     std::expected<void, IOError> m_result{};
-    bool m_initiated = false;
-    bool m_deferred_wait = false;
 };
 
 /**
@@ -607,13 +534,13 @@ public:
                                     std::span<const MongoDocument> commands);
 
     /**
-     * @brief 在所属 IO 调度器上异步关闭连接
+     * @brief 提交关闭请求，在所属 I/O 调度器中断并关闭套接字
      * @return 关闭操作的 awaitable 对象
      */
     MongoCloseAwaitable close() noexcept;
 
     /**
-     * @brief 在所属 IO 调度器非协程上下文安全退役底层连接
+     * @brief 提交关闭请求并立即返回，允许在非协程和其他线程调用
      */
     void close_detached() noexcept;
 
@@ -623,7 +550,7 @@ public:
      */
     [[nodiscard]] IOScheduler* scheduler() const noexcept
     {
-        return m_session != nullptr ? m_session->scheduler : m_scheduler;
+        return m_session != nullptr ? m_session->scheduler.load(std::memory_order_acquire) : m_scheduler;
     }
 
     /**
@@ -632,21 +559,21 @@ public:
      */
     bool is_closed() const noexcept
     {
-        return m_session == nullptr || m_session->is_closed;
+        return m_session == nullptr || m_session->is_closed.load(std::memory_order_acquire);
     }
 
     /**
-     * @brief 获取底层 TCP socket 的可变引用
+     * @brief 获取底层 TCP socket 的可变引用，仅限所属 I/O 调度器访问
      * @return AsyncTcpSocket& 引用
      */
     AsyncTcpSocket& socket();
     /**
-     * @brief 获取接收环形缓冲区
+     * @brief 获取接收环形缓冲区，仅限所属 I/O 调度器访问
      * @return detail::MongoRingBuffer& 引用
      */
     detail::MongoRingBuffer& ring_buffer();
     /**
-     * @brief 获取接收环形缓冲区
+     * @brief 获取接收环形缓冲区，仅限所属 I/O 调度器访问
      * @return const detail::MongoRingBuffer& 引用
      */
     const detail::MongoRingBuffer& ring_buffer() const;

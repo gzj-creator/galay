@@ -106,26 +106,6 @@ namespace galay::redis
             return {};
         }
 
-        size_t decimal_digits(size_t value)
-        {
-            size_t digits = 1;
-            while (value >= 10) {
-                value /= 10;
-                ++digits;
-            }
-            return digits;
-        }
-
-        size_t estimate_resp_command_bytes(std::string_view cmd, std::span<const std::string_view> args)
-        {
-            size_t total = 1 + decimal_digits(1 + args.size()) + 2;
-            total += 1 + decimal_digits(cmd.size()) + 2 + cmd.size() + 2;
-            for (const auto& arg : args) {
-                total += 1 + decimal_digits(arg.size()) + 2 + arg.size() + 2;
-            }
-            return total;
-        }
-
         inline bool invalidates_redis_connection(const IOError& io_error) noexcept
         {
             return !IOError::contains(io_error.code(), galay::kernel::kNotReady) &&
@@ -566,7 +546,6 @@ namespace galay::redis
         : m_socket(std::move(other.m_socket))
         , m_config(other.m_config)
         , m_ring_buffer(std::move(other.m_ring_buffer))
-        , m_parse_buffer(std::move(other.m_parse_buffer))
         , m_push_handler(std::move(other.m_push_handler))
         , m_state_tracker(std::move(other.m_state_tracker))
         , m_scheduler(other.m_scheduler)
@@ -591,7 +570,6 @@ namespace galay::redis
             m_parser = std::move(other.m_parser);
             m_config = other.m_config;
             m_ring_buffer = std::move(other.m_ring_buffer);
-            m_parse_buffer = std::move(other.m_parse_buffer);
             m_push_handler = std::move(other.m_push_handler);
             m_state_tracker = std::move(other.m_state_tracker);
             other.m_socket_used = true;
@@ -856,7 +834,6 @@ namespace galay::redis
         m_socket_used = true;
         m_parser.reset();
         m_ring_buffer.clear();
-        m_parse_buffer.clear();
         m_state_tracker.reset();
 
         detail::RedisConnectSharedState<Strategy> state(
@@ -950,7 +927,6 @@ namespace galay::redis
         set_connected(false);
         m_parser.reset();
         m_ring_buffer.clear();
-        m_parse_buffer.clear();
         m_state_tracker.reset();
 
         auto cold_params = std::make_unique<typename detail::RedisConnectOperation<Strategy>::ColdDnsParams>();
@@ -997,34 +973,6 @@ namespace galay::redis
 #ifdef GALAY_SSL_FEATURE_ENABLED
     namespace detail
     {
-        std::pair<std::string, uint8_t> encode_pipeline_buffer(std::span<const RedisCommandView> commands)
-        {
-            static thread_local protocol::RespEncoder encoder;
-            std::string encoded;
-            size_t encoded_bytes = 0;
-            for (const auto& cmd_view : commands) {
-                encoded_bytes += !cmd_view.encoded.empty()
-                                     ? cmd_view.encoded.size()
-                                     : estimate_resp_command_bytes(cmd_view.command, cmd_view.args);
-            }
-            uint8_t batch_flags = kRedisCmdFlagKnown;
-            bool all_commands_named = !commands.empty();
-            encoded.reserve(encoded_bytes);
-            for (const auto& cmd_view : commands) {
-                if (!cmd_view.command.empty()) {
-                    batch_flags = advance_redis_command_state_flags(batch_flags, cmd_view.command);
-                } else {
-                    all_commands_named = false;
-                }
-                if (!cmd_view.encoded.empty()) {
-                    encoded.append(cmd_view.encoded.data(), cmd_view.encoded.size());
-                } else {
-                    encoder.append_command_fast(encoded, cmd_view.command, cmd_view.args);
-                }
-            }
-            return {std::move(encoded), all_commands_named ? batch_flags : uint8_t{0}};
-        }
-
         bool prepare_read_window(galay::utils::RingBuffer<RingBufferBackendStrategy::Vector, std::dynamic_extent>& ring_buffer,
                                  std::array<struct iovec, 2>& read_iovecs,
                                  size_t& read_iov_count,
@@ -2689,9 +2637,9 @@ namespace galay::redis
         return detail::build_rediss_exchange_from_state<detail::RedissCommandResult>(
             m_impl.get(),
             [impl = m_impl.get(), commands]() {
-                auto [encoded, flags] = detail::encode_pipeline_buffer(commands);
+                auto batch = detail::encode_batch_command(commands);
                 return detail::RedissExchangeSharedState(
-                    impl, std::move(encoded), commands.size(), false, nullptr, flags);
+                    impl, std::move(batch.encoded), batch.expected_replies, false, nullptr, batch.state_flags);
             },
             false);
     }
@@ -2704,9 +2652,9 @@ namespace galay::redis
         return detail::build_rediss_exchange_from_state<detail::RedisBufferExchangeResult>(
             m_impl.get(),
             [impl = m_impl.get(), commands, out_ptr = &out]() {
-                auto [encoded, flags] = detail::encode_pipeline_buffer(commands);
+                auto batch = detail::encode_batch_command(commands);
                 return detail::RedissBufferExchangeSharedState(
-                    impl, std::move(encoded), commands.size(), false, out_ptr, flags);
+                    impl, std::move(batch.encoded), batch.expected_replies, false, out_ptr, batch.state_flags);
             },
             false);
     }

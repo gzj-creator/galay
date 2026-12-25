@@ -91,7 +91,6 @@ int main()
     EtcdProductionConfig production;
     production.endpoints = {"http://127.0.0.1:2379", "http://127.0.0.1:22379"};
     production.endpoint_policy = EtcdEndpointPolicy::RoundRobin;
-    production.prefer_leader = true;
     production.retry.attempts = 5;
     production.connections_per_endpoint = 2;
 

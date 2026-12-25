@@ -326,7 +326,7 @@ void TimerScheduler::stop()
 #if defined(__linux__)
     timer_futex_wake(m_wake_seq, INT_MAX);
 #else
-    m_wake_sem.release();
+    m_wake_sem.signal();
 #endif
 
     // 等待线程结束
@@ -352,7 +352,7 @@ void TimerScheduler::wake_if_earlier(uint64_t deadline_ns) noexcept
 #if defined(__linux__)
         timer_futex_wake(m_wake_seq, 1);
 #else
-        m_wake_sem.release();
+        m_wake_sem.signal();
 #endif
     }
 }
@@ -456,12 +456,12 @@ void TimerScheduler::timer_loop()
                 m_wake_seq, expected_seq, wake_ns, wake_ns != kNoDeadline);
 #else
             if (wake_ns == kNoDeadline) {
-                m_wake_sem.acquire();
+                m_wake_sem.wait();
             } else {
                 const std::chrono::steady_clock::time_point deadline{
                     std::chrono::duration_cast<std::chrono::steady_clock::duration>(
                         std::chrono::nanoseconds(wake_ns))};
-                const bool acquired = m_wake_sem.try_acquire_until(deadline);
+                const bool acquired = m_wake_sem.wait_until(deadline);
                 if (!acquired && m_stopFlag.load(std::memory_order_acquire)) {
                     m_planned_wake_ns.store(kAwake, std::memory_order_relaxed);
                     break;

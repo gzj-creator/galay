@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <utility>
+#include <vector>
 
 using namespace galay::async;
 using namespace galay::kernel;
@@ -230,66 +231,67 @@ void test_stop_wakes_idle_connections(test::TestResultWriter& writer)
                            .build();
     EmptyService svc("idle-stop");
     auto reg = server.register_service(svc);
-    auto started = server.start();
-    if (!reg.has_value() || !started.has_value()) {
+    bool passed = reg.has_value();
+    for (int round = 0; passed && round < 2; ++round) {
+        if (auto started = server.start(); !started) {
+            passed = false;
+            break;
+        }
+        sockaddr_in peer{};
+        peer.sin_family = AF_INET;
+        peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        peer.sin_port = htons(server.bound_port());
+
+        char hb_wire[RPC_HEADER_SIZE]{};
+        RpcHeader hb_req;
+        hb_req.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
+        hb_req.m_request_id = 7;
+        hb_req.m_body_length = 0;
+        hb_req.serialize(hb_wire);
+
+        // A heartbeat confirms each connection was accepted and can wait for
+        // further input before shutdown starts on one of the I/O schedulers.
+        std::vector<int> clients;
+        for (int i = 0; i < 8; ++i) {
+            const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+            if (fd < 0) {
+                passed = false;
+                break;
+            }
+            clients.push_back(fd);
+            const timeval timeout{2, 0};
+            char reply_bytes[RPC_HEADER_SIZE]{};
+            RpcHeader reply;
+            if (::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) != 0 ||
+                ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) != 0 ||
+                ::connect(fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) != 0 ||
+                !send_all_bytes(fd, hb_wire, sizeof(hb_wire)) ||
+                !recv_all_bytes(fd, reply_bytes, sizeof(reply_bytes)) ||
+                !reply.deserialize(reply_bytes) ||
+                reply.m_type != static_cast<uint8_t>(RpcMessageType::HEARTBEAT) ||
+                reply.m_request_id != 7) {
+                passed = false;
+                break;
+            }
+        }
+
+        const auto stop_begin = std::chrono::steady_clock::now();
+        auto requested = server.runtime().block_on_io([](RpcServer& owner) -> Task<bool> {
+            co_return owner.request_stop();
+        }(server));
+        const bool repeated = server.request_stop();
         server.stop();
-        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
-        return;
+        const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
+        passed = passed && requested && *requested && !repeated && !server.is_running() &&
+            stop_elapsed < std::chrono::seconds(2);
+        for (const int fd : clients) {
+            char eof_probe = 0;
+            const ssize_t eof = passed ? ::recv(fd, &eof_probe, 1, 0) : -1;
+            const int closed = ::close(fd);
+            passed = passed && eof == 0 && closed == 0;
+        }
     }
-
-    const int client_fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (client_fd < 0) {
-        server.stop();
-        writer.write_test_case("RpcServer stop wakes and closes idle client connections", false);
-        return;
-    }
-
-    timeval io_timeout{};
-    io_timeout.tv_sec = 2;
-    io_timeout.tv_usec = 0;
-    const bool sockopt_ok =
-        (::setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &io_timeout, sizeof(io_timeout)) == 0) &&
-        (::setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &io_timeout, sizeof(io_timeout)) == 0);
-
-    sockaddr_in peer{};
-    peer.sin_family = AF_INET;
-    peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    peer.sin_port = htons(server.bound_port());
-    const bool connected = sockopt_ok &&
-        (::connect(client_fd, reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == 0);
-
-    // 通过一次心跳往返确认服务端已接受连接并重新挂起在空闲 readv 上
-    char hb_wire[RPC_HEADER_SIZE]{};
-    RpcHeader hb_req;
-    hb_req.m_type = static_cast<uint8_t>(RpcMessageType::HEARTBEAT);
-    hb_req.m_request_id = 7;
-    hb_req.m_body_length = 0;
-    hb_req.serialize(hb_wire);
-
-    char hb_reply_wire[RPC_HEADER_SIZE]{};
-    RpcHeader hb_reply;
-    const bool heartbeat_ok = connected &&
-        send_all_bytes(client_fd, hb_wire, sizeof(hb_wire)) &&
-        recv_all_bytes(client_fd, hb_reply_wire, sizeof(hb_reply_wire)) &&
-        hb_reply.deserialize(hb_reply_wire) &&
-        hb_reply.m_type == static_cast<uint8_t>(RpcMessageType::HEARTBEAT) &&
-        hb_reply.m_request_id == 7;
-
-    const auto stop_begin = std::chrono::steady_clock::now();
-    server.stop();
-    const auto stop_elapsed = std::chrono::steady_clock::now() - stop_begin;
-
-    char eof_probe = 0;
-    const ssize_t eof_rc = heartbeat_ok ? ::recv(client_fd, &eof_probe, 1, 0) : -1;
-    const int close_rc = ::close(client_fd);
-
-    writer.write_test_case(
-        "RpcServer stop wakes and closes idle client connections",
-        heartbeat_ok &&
-            !server.is_running() &&
-            stop_elapsed < std::chrono::seconds(2) &&
-            eof_rc == 0 &&
-            close_rc == 0);
+    writer.write_test_case("RpcServer wakes idle connections on both I/O schedulers and restarts", passed);
 }
 
 void test_stream_server_stop_wakes_idle_connections(test::TestResultWriter& writer)

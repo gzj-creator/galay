@@ -74,9 +74,6 @@
   - `galay-http/builder/galay-http2/http2_frame_builder.h`
   - `galay-http/protoc/galay-http2/http2_hpack.h`
   - `galay-http/kernel/galay-http2/http2_conn.h`
-  - `galay-http/kernel/galay-http2/h2_core.h`
-  - `galay-http/kernel/galay-http2/frame_dispacher.h`
-  - `galay-http/kernel/galay-http2/out_scheduler.h`
   - `galay-http/kernel/galay-http2/http2_stream.h`
   - `galay-http/kernel/galay-http2/stream_manager.h`
 - 工具与模块：
@@ -222,8 +219,6 @@ struct HttpsServerConfig {
     size_t io_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
     size_t parallel_scheduler_count = GALAY_RUNTIME_SCHEDULER_COUNT_AUTO;
     RuntimeAffinityConfig affinity;
-    HttpReaderSetting reader_setting;
-    HttpWriterSetting writer_setting;
     std::string cert_path;
     std::string key_path;
     std::string ca_path;
@@ -233,7 +228,6 @@ struct HttpsServerConfig {
 ```
 
 - `cert_path` / `key_path` / `ca_path` 是 TLS 上下文真实读取的路径字段；证书或私钥加载失败会让启动阶段直接记录错误
-- `reader_setting` / `writer_setting` 是公开结构体字段，但当前 `HttpsServerBuilder` 没有对应 fluent setter；如果你要覆写它们，应该直接构造 `HttpsServerConfig` 再传给 `HttpsServer`
 - `verify_peer=false` 时服务端把 `galay-ssl` 验证模式设为 `None`；`true` 时会同时设置 `verify_depth`
 
 ### `HttpsServerBuilder`
@@ -294,27 +288,22 @@ struct HttpUrl {
 
 ```cpp
 struct HttpClientConfig {
-    HeaderPair::Mode header_mode = HeaderPair::Mode::ClientSide;
+    bool tcp_no_delay = true;
 };
 
 struct HttpsClientConfig {
     std::string ca_path;
     bool verify_peer = false;
     int verify_depth = 4;
-    HeaderPair::Mode header_mode = HeaderPair::Mode::ClientSide;
 };
 ```
 
-- `header_mode` 是客户端请求头存储模式；`HttpClientBuilder` 只暴露这一个配置项
 - `HttpsClientConfig` 在 `HttpClientConfig` 的基础上增加证书校验参数；`HttpsClientBuilder` 会把它转成底层 `HttpClientConfig` 并单独初始化 TLS 上下文
 - `HttpsClient::connect()` 内部会调用 `set_hostname(m_url.host)` 尝试设置 SNI；失败只记 warning，不会在设置阶段抛出
 
 ### `HttpClient`
 
-`HttpClientBuilder` 只暴露：
-
-- `header_mode(HeaderPair::Mode)`
-- `build()`
+`HttpClientBuilder` 提供 `tcp_no_delay(bool)` 和 `build()`。
 
 `HttpClient` 的常用入口：
 
@@ -334,7 +323,6 @@ struct HttpsClientConfig {
 - `ca_path(std::string)`
 - `verify_peer(bool)`
 - `verify_depth(int)`
-- `header_mode(HeaderPair::Mode)`
 - `build()`
 
 `HttpsClient` 的常用入口：
@@ -397,7 +385,6 @@ auto session = client.get_session();
 
 `WsClientBuilder` 只暴露：
 
-- `header_mode(HeaderPair::Mode)`
 - `build()`
 
 `WsClient` 的常用入口：
@@ -430,7 +417,6 @@ co_await upgrader();
 - `ca_path(std::string)`
 - `verify_peer(bool)`
 - `verify_depth(int)`
-- `header_mode(HeaderPair::Mode)`
 - `build()`
 
 `WssClient` 的真实流程必须是：

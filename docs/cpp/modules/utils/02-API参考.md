@@ -528,6 +528,7 @@ NUMA 拓扑来自 `/sys/devices/system/node/online`、`nodeN/cpulist`、`nodeN/d
   - `get_all_nodes() -> std::vector<NodeConfig>`
   - `node_count()` / `virtual_node_count()` / `empty()` / `clear()`
 - 语义：当前公开头里没有 `getNodeStatus()`；状态相关检索应落到 `NodeStatus`、`PhysicalNode` 以及 `mark_healthy()` / `mark_unhealthy()`
+- 线程安全：查询与 `add_node()`、`remove_node()`、`clear()` 可并发。写操作彼此串行。自定义 `HashFunc` 可能由多个查询线程同时调用，其捕获状态须支持并发访问。
 
 ### `BloomFilter<T, Hash>`
 

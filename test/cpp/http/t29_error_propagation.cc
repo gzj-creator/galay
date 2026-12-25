@@ -85,15 +85,12 @@ Task<void> run_client_error_propagation_checks(TestState* state)
         auto failed_ws_session = failed_ws_client.get_session(WsWriterSetting::by_client());
         ok = check(!failed_ws_session, "WS getSession after failed connect should return an error") && ok;
 
-        WsUrl invalid_upgrader_url;
-        WsUpgrader invalid_upgrader(nullptr,
-                                    nullptr,
-                                    invalid_upgrader_url,
-                                    WsReaderSetting(),
-                                    WsWriterSetting::by_client(),
-                                    nullptr);
+        AsyncTcpSocket invalid_ws_socket(GHandle::invalid());
+        WsSessionImpl<AsyncTcpSocket> invalid_ws_session(
+            invalid_ws_socket, WsUrl{}, WsWriterSetting::by_client());
+        auto invalid_upgrader = invalid_ws_session.upgrade();
         auto invalid_upgrade = co_await invalid_upgrader();
-        ok = check(has_business_error(invalid_upgrade), "invalid WsUpgrader should return an error") && ok;
+        ok = check(!invalid_upgrade, "invalid WebSocket session upgrader should return an error") && ok;
 
 #ifdef GALAY_SSL_FEATURE_ENABLED
         HttpsClient failed_https_client;

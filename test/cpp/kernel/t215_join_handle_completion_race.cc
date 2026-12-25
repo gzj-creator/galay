@@ -10,6 +10,7 @@
 
 #include <galay/cpp/galay-kernel/core/runtime.h>
 #include <galay/cpp/galay-kernel/core/task.h>
+#include <galay/cpp/galay-kernel/async/async_waiter.h>
 
 #include <atomic>
 #include <chrono>
@@ -30,6 +31,96 @@ constexpr int kIterations = 20000;
 Task<int> leaf(int value)
 {
     co_return value;
+}
+
+Task<int> wait_for_completion_gate(AsyncWaiter<void>& gate)
+{
+    auto opened = co_await gate.wait();
+    co_return opened ? 42 : -1;
+}
+
+Task<bool> consume_shared_result(JoinHandle<int> shared)
+{
+    auto result = co_await shared;
+    co_return result && *result == 42;
+}
+
+Task<void> mark_scheduler_progress(std::atomic<bool>& reached)
+{
+    reached.store(true, std::memory_order_release);
+    co_return;
+}
+
+void require_progress(auto condition, const char* message)
+{
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (!condition()) {
+        if (std::chrono::steady_clock::now() >= deadline) {
+            std::cerr << "[T215] " << message << '\n';
+            std::_Exit(1);
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
+void test_mixed_waiters(Runtime& runtime, bool blocking_first)
+{
+    AsyncWaiter<void> gate;
+    auto child = wait_for_completion_gate(gate);
+    TaskRef ref = detail::TaskAccess::task_ref(child);
+    auto* state = ref.state();
+    auto scheduled = runtime.spawn_io(std::move(child));
+    if (!scheduled) {
+        std::_Exit(1);
+    }
+    std::atomic<bool> blocking_started{false};
+    std::atomic<bool> blocking_done{false};
+    auto run_blocking_waiter = [&] {
+        blocking_started.store(true, std::memory_order_release);
+        blocking_done.store(JoinHandle<int>(ref).wait().has_value(), std::memory_order_release);
+    };
+    std::thread blocking;
+    if (blocking_first) {
+        blocking = std::thread(run_blocking_waiter);
+        require_progress([&] {
+            return state->m_completion_status.load(std::memory_order_acquire) ==
+                detail::TaskCompletionStatus::kWaiting;
+        }, "blocking wait did not register");
+    }
+
+    auto awaited = runtime.spawn_io(consume_shared_result(JoinHandle<int>(ref)));
+    if (!awaited) {
+        std::_Exit(1);
+    }
+    if (!blocking_first) {
+        require_progress([&] {
+            return state->m_completion_status.load(std::memory_order_acquire) ==
+                detail::TaskCompletionStatus::kAwaiterAttached;
+        }, "coroutine wait did not register");
+        blocking = std::thread(run_blocking_waiter);
+        require_progress([&] { return blocking_started.load(std::memory_order_acquire); },
+                         "blocking wait did not start");
+        std::this_thread::sleep_for(20ms);
+    }
+
+    std::atomic<bool> progressed{false};
+    auto marker = runtime.spawn_io(mark_scheduler_progress(progressed));
+    if (!marker) {
+        std::_Exit(1);
+    }
+    require_progress([&] { return progressed.load(std::memory_order_acquire); },
+                     "coroutine wait blocked the I/O scheduler");
+    if (!gate.notify()) {
+        std::_Exit(1);
+    }
+    require_progress([&] { return blocking_done.load(std::memory_order_acquire); },
+                     "completion did not release the blocking waiter");
+    blocking.join();
+    require_progress([&] { return awaited->done(); }, "completion did not release the coroutine waiter");
+    const auto result = awaited->join();
+    if (!result || !*result) {
+        std::_Exit(1);
+    }
 }
 
 Task<void> worker(int worker_id, std::atomic<int>* finished, std::atomic<int>* errors)
@@ -74,6 +165,16 @@ Task<void> worker(int worker_id, std::atomic<int>* finished, std::atomic<int>* e
 
 int main()
 {
+    {
+        auto runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+        if (!runtime.start()) {
+            return 1;
+        }
+        test_mixed_waiters(runtime, true);
+        test_mixed_waiters(runtime, false);
+        runtime.stop();
+    }
+
     auto runtime = RuntimeBuilder()
         .io_scheduler_count(4)
         .parallel_scheduler_count(2)

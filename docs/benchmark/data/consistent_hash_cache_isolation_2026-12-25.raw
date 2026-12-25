@@ -1,0 +1,49 @@
+round=1
+consistent_hash_lookup iterations=20000000 ns/op=102.05 ops/s=9799286.20 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=101.04 ops/s=9897227.45 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.469e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.98987e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.41147e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.98029e+06 ops/s, threads=4, checksum=24000024
+round=2
+consistent_hash_lookup iterations=20000000 ns/op=96.70 ops/s=10341507.88 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=99.01 ops/s=10099531.97 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.48372e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.85493e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.45492e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.31019e+06 ops/s, threads=4, checksum=24000024
+round=3
+consistent_hash_lookup iterations=20000000 ns/op=97.23 ops/s=10284690.52 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=99.53 ops/s=10047434.51 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.49275e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.04442e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.33718e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.25519e+06 ops/s, threads=4, checksum=24000024
+round=4
+consistent_hash_lookup iterations=20000000 ns/op=99.09 ops/s=10091910.88 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=100.05 ops/s=9994766.30 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.47618e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.79771e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.25406e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.93431e+06 ops/s, threads=4, checksum=24000024
+round=5
+consistent_hash_lookup iterations=20000000 ns/op=97.58 ops/s=10248056.84 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=111.86 ops/s=8939498.94 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.27518e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.03028e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.41645e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.50635e+06 ops/s, threads=4, checksum=24000024
+round=6
+consistent_hash_lookup iterations=20000000 ns/op=98.44 ops/s=10158175.29 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=98.42 ops/s=10160115.14 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.53526e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.03787e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.47477e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 5.8336e+06 ops/s, threads=4, checksum=24000024
+round=7
+consistent_hash_lookup iterations=20000000 ns/op=97.12 ops/s=10296288.59 checksum=120000000
+consistent_hash_lookup iterations=20000000 ns/op=99.07 ops/s=10094031.64 checksum=120000000
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.18896e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.68629e+06 ops/s, threads=4, checksum=24000024
+BM_LruHotKeyExpireAfterAccess: 4000000 gets, 4.43098e+07 ops/s, expiration_heap=4
+BM_ConsistentHashLookupMultiThread: 4000004 lookups, 4.96796e+06 ops/s, threads=4, checksum=24000024

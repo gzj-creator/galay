@@ -94,7 +94,7 @@ public:
      * @brief 将从网络 recv 到的密文喂给 SSL（写入 rbio）
      * @param data 密文数据
      * @param length 数据长度
-     * @return 成功返回实际写入 BIO 的字节数，失败返回 SslError；不会阻塞
+     * @return 成功返回 length。失败返回 SslError，BIO 中可能已保留部分输入。
      */
     std::expected<size_t, SslError> feed_encrypted_input(const char* data, size_t length);
 

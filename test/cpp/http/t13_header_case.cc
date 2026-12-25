@@ -163,8 +163,37 @@ void test_client_normalizes_mixed_case_input()
     TEST_PASS("Client normalizes mixed case input");
 }
 
+void test_sparse_storage()
+{
+    static_assert(sizeof(HeaderPair) <= 20 * sizeof(std::string));
+    for (auto mode : {HeaderPair::Mode::ClientSide, HeaderPair::Mode::ServerSide}) {
+        HeaderPair headers(mode);
+        for (auto key : {"Host", "Content-Length", "Cookie", "Authorization", "Range",
+                         "X-1", "X-2", "X-3", "X-4", "X-5", "X-6", "X-7", "X-8", "X-9"}) {
+            TEST_ASSERT(headers.add_header_pair(key, key) == kNoError, "add header");
+        }
+        TEST_ASSERT(headers.merge_wire_header_pair("cookie", "two") == kNoError, "merge cookie");
+        const auto original = headers.to_string();
+        auto copy = headers.clone();
+        auto moved = std::move(headers);
+        TEST_ASSERT(moved.to_string() == original && copy.to_string() == original &&
+                    moved.estimated_serialized_size() == original.size(), "preserve all headers");
+        TEST_ASSERT(headers.set_header_pair("Range", "bytes=0-9") == kNoError, "reuse after move");
+        TEST_ASSERT(moved.get_value("range") == "Range" && moved.get_value("Cookie") == "Cookie; two",
+                    "lookup after move");
+        TEST_ASSERT(copy.remove_header_pair("X-2") == kNoError &&
+                    copy.remove_header_pair("Range") == kNoError && !copy.has_key("Range") &&
+                    copy.has_key("X-9") && moved.has_key("X-2"), "remove reflected in clone only");
+        copy.clear();
+        TEST_ASSERT(copy.to_string().empty() && copy.set_header_pair("Cookie", "new") == kNoError &&
+                    copy.get_value("Cookie") == "new", "reuse cleared header");
+    }
+    TEST_PASS("Sparse client and server header storage");
+}
+
 int main()
 {
+    test_sparse_storage();
     std::cout << "========================================" << std::endl;
     std::cout << "Client Header Normalization Tests" << std::endl;
     std::cout << "========================================" << std::endl;

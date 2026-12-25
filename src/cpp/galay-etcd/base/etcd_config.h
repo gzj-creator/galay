@@ -56,7 +56,6 @@ struct EtcdRetryConfig
     size_t attempts = 3;                                        ///< 最大尝试次数
     std::chrono::milliseconds initial_backoff{25};              ///< 初始退避
     std::chrono::milliseconds max_backoff{500};                 ///< 最大退避
-    bool jitter = true;                                         ///< 是否启用抖动
 };
 
 /**
@@ -114,7 +113,6 @@ struct EtcdProductionConfig
     std::chrono::milliseconds health_interval{5000};           ///< 健康检查间隔
     size_t connections_per_endpoint = 1;                        ///< 每个端点创建的 client 数量，必须大于 0
     EtcdEndpointPolicy endpoint_policy = EtcdEndpointPolicy::FirstHealthy; ///< 端点选择策略
-    bool prefer_leader = false;                                 ///< 是否优先 leader
 };
 
 /**

@@ -261,6 +261,26 @@ bool run_fairness_scenario() {
     return true;
 }
 
+bool run_rejected_yield_scenario() {
+    IOSchedulerType scheduler;
+    if (!scheduler.start()) {
+        return false;
+    }
+    scheduler.stop();
+
+    auto task = []() -> Task<bool> {
+        const bool scheduled = co_yield true;
+        co_return !scheduled;
+    }();
+    auto task_ref = detail::TaskAccess::task_ref(task);
+    if (!scheduler.schedule_immediately(task_ref) || !task.done()) {
+        std::cerr << "[T27] rejected deferred submission left the task suspended\n";
+        return false;
+    }
+    const auto result = detail::TaskAccess::try_take_result(task);
+    return result && *result;
+}
+
 }  // namespace
 
 int main() {
@@ -271,6 +291,9 @@ int main() {
         return 1;
     }
     if (!run_fairness_scenario()) {
+        return 1;
+    }
+    if (!run_rejected_yield_scenario()) {
         return 1;
     }
 

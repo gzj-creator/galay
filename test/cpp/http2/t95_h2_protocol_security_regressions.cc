@@ -873,7 +873,7 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
                 auto w1 = mgr->send_goaway(Http2ErrorCode::kNoError);
                 if (w1) {
                     auto r1 = co_await w1->wait().timeout(std::chrono::milliseconds(500));
-                    r1_ok = r1.has_value();
+                    r1_ok = !r1 && r1.error().code() == galay::kernel::kSendFailed;
                 }
                 bool r2_ok = false;
                 bool r3_ok = false;
@@ -881,7 +881,7 @@ void test_p1_h2_protocol_flow_control_hpack_and_lifecycle_regressions()
                     auto r2 = co_await s1->reply_header(Http2Headers().status(200), true)
                         .timeout(std::chrono::milliseconds(500));
                     auto r3 = co_await mgr_done->wait().timeout(std::chrono::milliseconds(500));
-                    r2_ok = r2.has_value();
+                    r2_ok = !r2 && r2.error().code() == galay::kernel::kClosed;
                     r3_ok = r3.has_value();
                 }
                 ::close(fds[1]);

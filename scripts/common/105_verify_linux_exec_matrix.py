@@ -41,10 +41,6 @@ EXTERNAL_PATTERNS = (
     "otlp",
 )
 
-SELF_CONTAINED_BENCHMARKS = (
-    "benchmark_rpc_service_discovery_latency",
-)
-
 PEER_PATTERNS = (
     "_client",
     "client_",
@@ -108,8 +104,6 @@ def has_any(rel: str, patterns: tuple[str, ...]) -> bool:
 
 def is_external_dep(rel: str) -> bool:
     rel = normalize_rel(rel)
-    if has_any(rel, SELF_CONTAINED_BENCHMARKS):
-        return False
     return has_any(rel, EXTERNAL_PATTERNS)
 
 
@@ -122,8 +116,6 @@ def needs_peer(rel: str) -> bool:
 
 def is_long_running(rel: str) -> bool:
     rel = normalize_rel(rel)
-    if has_any(rel, SELF_CONTAINED_BENCHMARKS):
-        return False
     if is_external_dep(rel) or needs_peer(rel):
         return False
     return has_any(rel, LONG_RUNNING_PATTERNS)

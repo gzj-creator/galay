@@ -78,124 +78,6 @@ inline constexpr bool is_ssl_socket_v = is_ssl_socket<T>::value;
 namespace detail {
 
 /**
- * @brief HTTP RingBuffer TCP 读取状态机
- * @tparam StateT 读取状态类型（如 HttpRequestReadState）
- * @details 从 RingBuffer 读取数据并委托给 StateT 进行解析，
- *          使用 readv 系统调用实现零拷贝接收。
- */
-template<typename StateT>
-struct HttpRingBufferTcpReadMachine {
-    using result_type = typename StateT::ResultType;
-    static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Read;
-
-    explicit HttpRingBufferTcpReadMachine(std::shared_ptr<StateT> state)
-        : m_state(std::move(state)) {}
-
-    MachineAction<result_type> advance() {
-        if (m_result.has_value()) {
-            return MachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        if (m_state->parse_from_ring_buffer()) {
-            m_result = m_state->take_result();
-            return MachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        if (!m_state->prepare_recv_window()) {
-            m_result = m_state->take_result();
-            return MachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        return MachineAction<result_type>::wait_readv(
-            m_state->recv_iovecs_data(),
-            m_state->recv_iovecs_count());
-    }
-
-    void on_read(std::expected<size_t, IOError> result) {
-        if (!result) {
-            m_state->set_recv_error(result.error());
-            m_result = m_state->take_result();
-            return;
-        }
-
-        if (result.value() == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
-            return;
-        }
-
-        m_state->on_bytes_received(result.value());
-    }
-
-    void on_write(std::expected<size_t, IOError>) {}
-
-    std::shared_ptr<StateT> m_state;
-    std::optional<result_type> m_result;
-};
-
-#ifdef GALAY_SSL_FEATURE_ENABLED
-/**
- * @brief HTTP RingBuffer SSL 读取状态机
- * @tparam StateT 读取状态类型
- * @details SSL 版本的读取状态机，使用 SSL recv 接收数据。
- */
-template<typename StateT>
-struct HttpRingBufferSslReadMachine {
-    using result_type = typename StateT::ResultType;
-    static constexpr auto kSequenceOwnerDomain = galay::kernel::SequenceOwnerDomain::Read;
-
-    explicit HttpRingBufferSslReadMachine(std::shared_ptr<StateT> state)
-        : m_state(std::move(state)) {}
-
-    galay::ssl::SslMachineAction<result_type> advance() {
-        if (m_result.has_value()) {
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        if (m_state->parse_from_ring_buffer()) {
-            m_result = m_state->take_result();
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        char* recv_buffer = nullptr;
-        size_t recv_length = 0;
-        if (!m_state->prepare_recv_window(recv_buffer, recv_length)) {
-            m_result = m_state->take_result();
-            return galay::ssl::SslMachineAction<result_type>::complete(std::move(*m_result));
-        }
-
-        return galay::ssl::SslMachineAction<result_type>::recv(recv_buffer, recv_length);
-    }
-
-    void on_handshake(std::expected<void, galay::ssl::SslError>) {}
-
-    void on_recv(std::expected<size_t, galay::ssl::SslError> result) {
-        if (!result) {
-            m_state->set_ssl_recv_error(result.error());
-            m_result = m_state->take_result();
-            return;
-        }
-
-        const size_t recv_bytes = result.value();
-        if (recv_bytes == 0) {
-            m_state->on_peer_closed();
-            m_result = m_state->take_result();
-            return;
-        }
-
-        m_state->on_bytes_received(recv_bytes);
-    }
-
-    void on_send(std::expected<size_t, galay::ssl::SslError>) {}
-
-    void on_shutdown(std::expected<void, galay::ssl::SslError>) {}
-
-    std::shared_ptr<StateT> m_state;
-    std::optional<result_type> m_result;
-};
-#endif
-
-/**
  * @brief HTTP 请求读取状态
  * @details 管理 RingBuffer 中 HTTP 请求的读取与解析过程，
  *          跟踪接收字节数、解析进度和错误状态。
@@ -1413,36 +1295,6 @@ struct HttpChunksReadState : HttpBatchRingReadBase {
     bool m_is_last = false;
 };
 
-/**
- * @brief 构建异步读取操作
- * @tparam SocketType Socket 类型
- * @tparam StateT 读取状态类型
- * @param socket Socket 引用
- * @param state 共享的读取状态
- * @return 可 co_await 的异步操作；co_await 结果为 StateT::ResultType，当前读取状态均为
- *         std::expected<bool, HttpError>
- */
-template<typename SocketType, typename StateT>
-auto build_read_operation(SocketType& socket, std::shared_ptr<StateT> state) {
-    using ResultType = typename StateT::ResultType;
-    if constexpr (is_ssl_socket_v<SocketType>) {
-#ifdef GALAY_SSL_FEATURE_ENABLED
-        return galay::ssl::SslAwaitableBuilder<ResultType>::from_state_machine(
-                   socket.controller(),
-                   &socket,
-                   HttpRingBufferSslReadMachine<StateT>(std::move(state)))
-            .build();
-#else
-        static_assert(!sizeof(SocketType), "SSL support is disabled");
-#endif
-    } else {
-        return AwaitableBuilder<ResultType>::from_state_machine(
-                   socket.controller(),
-                   HttpRingBufferTcpReadMachine<StateT>(std::move(state)))
-            .build();
-    }
-}
-
 } // namespace detail
 
 /**
@@ -1571,6 +1423,7 @@ public:
      * @brief 批量零拷贝接收当前缓冲内所有完整 HTTP/1.1 请求（适用于 Pipeline 高吞吐场景）
      * @param visitor 同步回调 void(const HttpRequestView&) 或 bool(const HttpRequestView&)
      * @return co_await 结果为 std::expected<size_t, HttpError>，表示本次交付的完整请求数
+     * @note 超时时，若部分帧已移出环形缓冲区，读取器将关闭连接。
      */
     template<typename Visitor>
         requires detail::HttpRequestViewVisitor<std::decay_t<Visitor>>
@@ -1640,6 +1493,7 @@ public:
      * @brief 批量零拷贝接收当前缓冲内所有完整 HTTP chunk
      * @param visitor 同步回调 void(const HttpChunkView&) 或 bool(const HttpChunkView&)
      * @return co_await 结果为 std::expected<bool, HttpError>，true 表示已读到终止 0 chunk
+     * @note 超时时，若部分帧已移出环形缓冲区，读取器将关闭连接。
      */
     template<typename Visitor>
         requires detail::HttpChunkViewVisitor<std::decay_t<Visitor>>
@@ -1749,7 +1603,8 @@ private:
 
                 auto remaining = remaining_timeout(deadline);
                 if (remaining.has_value() && *remaining == std::chrono::milliseconds(0)) {
-                    co_return std::unexpected(HttpError(kRecvTimeOut, "HTTP read timeout"));
+                    state_ref.set_recv_error(IOError(kTimeout, 0));
+                    break;
                 }
 
                 auto recv_operation = m_socket->recv(recv_buffer, recv_length);
@@ -1758,7 +1613,7 @@ private:
                     : co_await std::move(recv_operation);
                 if (!recv_result) {
                     state_ref.set_ssl_recv_error(recv_result.error());
-                    co_return state_ref.take_result();
+                    break;
                 }
 
                 const size_t recv_bytes = recv_result.value();
@@ -1780,7 +1635,8 @@ private:
                     state_ref.recv_iovecs_count());
                 auto remaining = remaining_timeout(deadline);
                 if (remaining.has_value() && *remaining == std::chrono::milliseconds(0)) {
-                    co_return std::unexpected(HttpError(kRecvTimeOut, "HTTP read timeout"));
+                    state_ref.set_recv_error(IOError(kTimeout, 0));
+                    break;
                 }
 
                 auto recv_operation = m_socket->readv(recv_iovecs);
@@ -1789,7 +1645,7 @@ private:
                     : co_await std::move(recv_operation);
                 if (!recv_result) {
                     state_ref.set_recv_error(recv_result.error());
-                    co_return state_ref.take_result();
+                    break;
                 }
 
                 if (recv_result.value() == 0) {
@@ -1799,6 +1655,21 @@ private:
                 state_ref.on_bytes_received(recv_result.value());
             }
         }
+        auto result = state_ref.take_result();
+        if constexpr (std::is_base_of_v<detail::HttpBatchRingReadBase, StateT>) {
+            if (!result && !state_ref.m_accum_scratch.empty() &&
+                (result.error().code() == kRecvTimeOut || result.error().code() == kRequestTimeOut)) {
+                // The partial frame has left the ring and belongs to this operation.
+                // Close the transport before destroying it so a retry cannot skip bytes.
+                const auto closed = co_await m_socket->close();
+                if (!closed && !IOError::contains(closed.error().code(), kClosed)) {
+                    co_return std::unexpected(HttpError(
+                        result.error().code(), result.error().message() + "; socket close: " +
+                            closed.error().message()));
+                }
+            }
+        }
+        co_return result;
     }
 
     /**

@@ -7,9 +7,11 @@
 #include <cassert>
 #include <iostream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <galay/cpp/galay-http2/builder/http2_frame_builder.h>
+#include <galay/cpp/galay-kernel/core/runtime.h>
 #include <sstream>
 #define private public
 #include <galay/cpp/galay-http2/kernel/stream_manager.h>
@@ -201,6 +203,136 @@ void test_pending_data_waiter_notified_on_close()
 
     stream->close_frame_queue();
     assert(wait.m_waiter->is_ready());
+}
+
+void test_reader_closes_send_channel_without_receiving()
+{
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+    Http2StreamManager manager(conn);
+    auto queued = std::make_shared<Http2OutgoingFrame::Waiter>();
+    manager.enqueue_send_bytes("already published", queued);
+
+    manager.finish_io_owner_queues();
+    require(!queued->is_ready(), "reader must leave published messages to the writer");
+
+    auto late = std::make_shared<Http2OutgoingFrame::Waiter>();
+    manager.enqueue_send_bytes("after close", late);
+    require(late->is_ready(), "a sender rejected during shutdown must be released");
+    auto rejection = late->wait().await_resume();
+    require(!rejection && rejection.error().code() == galay::kernel::kClosed,
+            "a rejected send must report that the channel is closed");
+
+    auto item = manager.m_send_channel.try_recv();
+    require(item && item->waiter == queued, "writer must receive previously accepted messages");
+    require(!manager.m_send_channel.try_recv(), "writer must not receive a rejected message");
+}
+
+void test_retained_streams_after_removal_and_connection_destruction()
+{
+    Http2Stream::ptr retained;
+    {
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        conn.set_is_client(true);
+        conn.init_stream_manager();
+        auto* manager = conn.stream_manager();
+        auto removed = manager->allocate_stream();
+        conn.remove_stream(removed->stream_id());
+        require(!removed->try_send_headers({{":method", "GET"}}),
+                "removing a stream must detach its send path");
+
+        retained = manager->allocate_stream();
+        retained->set_state(Http2StreamState::Open);
+        conn.adjust_conn_send_window(-conn.conn_send_window());
+        auto blocked = retained->reply_data(std::string("blocked"));
+        require(!blocked.m_waiter->is_ready(), "DATA must wait for connection window credit");
+        manager->finish_io_owner_queues();
+        require(blocked.m_waiter->is_ready(), "connection teardown must release blocked DATA");
+    }
+    require(retained->decode_headers(std::string(1, static_cast<char>(0x88))).empty(),
+            "retained stream must no longer access the connection decoder");
+    require(!retained->try_send_data(std::string("after close")),
+            "retained stream must reject new DATA");
+
+    Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+    conn.set_is_client(true);
+    {
+        Http2StreamManager manager(conn);
+        retained = manager.allocate_stream();
+    }
+    require(!retained->try_send_headers({{":method", "GET"}}),
+            "destroying a standalone manager must detach its streams");
+}
+
+void test_owner_serializes_hpack_and_flow_control()
+{
+    using namespace galay::kernel;
+    Runtime runtime = RuntimeBuilder().io_scheduler_count(1).parallel_scheduler_count(0).build();
+    require(runtime.start().has_value(), "could not start I/O scheduler");
+    auto result = runtime.block_on_io([]() -> Task<bool> {
+        Http2Conn conn{AsyncTcpSocket(GHandle::invalid())};
+        Http2StreamManager manager(conn);
+        auto first = manager.allocate_stream();
+        auto second = manager.allocate_stream();
+        const std::vector<Http2HeaderField> headers{{"x-shared", "some shared value"}};
+        bool rejected = false;
+        std::thread worker([&] { rejected = !second->try_send_headers(headers); });
+        worker.join();
+        if (!rejected || !first->try_send_headers(headers) || !second->try_send_headers(headers)) {
+            co_return false;
+        }
+        HpackDecoder peer;
+        size_t first_block_size = 0;
+        for (const auto& stream : {first, second}) {
+            const auto frame = manager.m_send_channel.try_recv();
+            if (!frame) {
+                co_return false;
+            }
+            const auto wire = frame->flatten();
+            const auto header = Http2FrameHeader::deserialize(reinterpret_cast<const uint8_t*>(wire.data()));
+            auto decoded = peer.decode(wire.substr(kHttp2FrameHeaderLength));
+            if (header.stream_id != stream->stream_id() ||
+                !decoded || decoded->size() != 1 || decoded->front().value != headers.front().value) {
+                co_return false;
+            }
+            if (stream == first) {
+                first_block_size = header.length;
+            } else if (header.length >= first_block_size) {
+                co_return false;
+            }
+        }
+        conn.adjust_conn_send_window(3 - conn.conn_send_window());
+        if (!first->try_send_data(std::string("abc")) || !second->try_send_data(std::string("d")) ||
+            conn.conn_send_window() != 0) {
+            co_return false;
+        }
+        auto data = manager.m_send_channel.try_recv();
+        if (!data || data->flatten() != Http2FrameBuilder::data_bytes(first->stream_id(), "abc", false) ||
+            manager.m_send_channel.try_recv()) {
+            co_return false;
+        }
+        manager.handle_connection_frame(std::make_unique<Http2WindowUpdateFrame>(make_window_update(0, 1)));
+        data = manager.m_send_channel.try_recv();
+        co_return data && data->flatten() == Http2FrameBuilder::data_bytes(second->stream_id(), "d", false);
+    }());
+    runtime.stop();
+    require(result && *result, "HPACK and flow control must be serialized on the I/O owner");
+}
+
+void test_stream_pool_cross_thread_release()
+{
+    constexpr size_t capacity = 16;
+    Http2StreamPool pool(capacity);
+    std::vector<Http2Stream::ptr> streams;
+    for (uint32_t id = 1; id <= 512; ++id) {
+        streams.push_back(pool.acquire(id));
+    }
+    std::thread releaser([&] { streams.clear(); });
+    for (uint32_t id = 513; id <= 1024; ++id) {
+        auto stream = pool.acquire(id);
+        require(stream->stream_id() == id, "pool must assign requested ID");
+    }
+    releaser.join();
+    require(pool.available() > 0 && pool.available() <= capacity, "pool must stay within its configured capacity");
 }
 
 void test_trailers_do_not_spawn_second_handler()
@@ -527,6 +659,10 @@ int main()
     test_outbound_data_waits_for_stream_window();
     test_outbound_data_waits_for_connection_window();
     test_pending_data_waiter_notified_on_close();
+    test_reader_closes_send_channel_without_receiving();
+    test_retained_streams_after_removal_and_connection_destruction();
+    test_owner_serializes_hpack_and_flow_control();
+    test_stream_pool_cross_thread_release();
     test_trailers_do_not_spawn_second_handler();
     test_incoming_data_checks_connection_recv_window_first();
     test_incoming_data_checks_stream_recv_window();

@@ -130,12 +130,8 @@ struct SslMemoryBioSession
     [[nodiscard]] std::expected<void, SslError> feed_ciphertext(size_t n)
     {
         handshake_want_read = false;
-        for (size_t fed = 0; fed < n;) {
-            auto r = engine.feed_encrypted_input(rx_cipher.data() + fed, n - fed);
-            if (!r) return std::unexpected(r.error());
-            if (*r == 0) return std::unexpected(SslError(SslErrorCode::kReadFailed));
-            fed += *r;
-        }
+        auto fed = engine.feed_encrypted_input(rx_cipher.data(), n);
+        if (!fed) return std::unexpected(fed.error());
         return {};
     }
 

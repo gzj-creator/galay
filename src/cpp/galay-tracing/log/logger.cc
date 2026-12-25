@@ -55,7 +55,7 @@ std::vector<std::unique_ptr<DefaultLogWriterSnapshot>> g_defaultWriterSnapshots;
 [[nodiscard]] Logger& built_in_default_logger() {
     static Logger& logger = *[] {
         static Logger instance;
-        instance.add_sink(std::make_shared<ConsoleSink>());
+        instance.add_sink(std::make_shared<AsyncLogSink>(std::make_shared<ConsoleSink>()));
         return &instance;
     }();
     return logger;
