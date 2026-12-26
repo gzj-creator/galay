@@ -169,6 +169,8 @@ private:
 
 #ifdef USE_KQUEUE
     std::unordered_map<int, galay::kernel::FileWatchEvent> m_watch_events; ///< macOS: 每个监控 fd 的独立事件掩码
+    galay::kernel::KqueueVnodeWatchState m_vnode_state{};                  ///< macOS: 持久挂载与突发事件缓冲状态
+    void sync_vnode_controller() noexcept;
 #endif
 };
 

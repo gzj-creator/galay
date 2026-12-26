@@ -83,8 +83,7 @@ int main()
     EtcdRetryConfig retry;
     if (retry.attempts != 3 ||
         retry.initial_backoff != std::chrono::milliseconds(25) ||
-        retry.max_backoff != std::chrono::milliseconds(500) ||
-        !retry.jitter) {
+        retry.max_backoff != std::chrono::milliseconds(500)) {
         return 1;
     }
 

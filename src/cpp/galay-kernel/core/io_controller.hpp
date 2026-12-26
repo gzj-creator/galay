@@ -46,6 +46,9 @@ struct SendToAwaitable;
 struct FileReadAwaitable;
 struct FileWriteAwaitable;
 struct FileWatchAwaitable;
+#ifdef USE_KQUEUE
+struct KqueueVnodeWatchState;
+#endif
 struct ReadvAwaitable;
 struct WritevAwaitable;
 struct SendFileAwaitable;
@@ -768,6 +771,7 @@ struct IOController {
         m_inline_udp_receives = 0;
 #ifdef USE_KQUEUE
         m_simple_armed_mask = 0;
+        m_vnode_watch = nullptr;
 #endif
         m_owner_scheduler.store(nullptr, std::memory_order_release);
 #ifdef USE_EPOLL
@@ -1132,6 +1136,7 @@ struct IOController {
     uint8_t m_inline_udp_receives = 0;
 #ifdef USE_KQUEUE
     uint8_t m_simple_armed_mask = 0;  ///< kqueue 普通 awaitable 需要保留的 READ/WRITE 注册位
+    KqueueVnodeWatchState* m_vnode_watch = nullptr;  ///< kqueue EVFILT_VNODE 持久监控与缓冲状态
 #endif
 #ifdef USE_EPOLL
     uint32_t m_persistent_events = 0;  ///< epoll 跨 awaitable 保留的事件掩码；当前仅持久保留 EPOLLIN

@@ -60,6 +60,9 @@ public:
 
         const auto idx = static_cast<size_t>(signal);
         const bool prev_registered = m_registered[idx].exchange(true, std::memory_order_seq_cst);
+#if defined(__APPLE__)
+        const bool prev_trampoline = m_trampoline_installed[idx].exchange(true, std::memory_order_seq_cst);
+#endif
         HandlerSlot* prev = m_slots[idx].exchange(next_slot, std::memory_order_seq_cst);
 
 #if defined(_WIN32)
@@ -73,6 +76,9 @@ public:
         if (!ok) {
             m_slots[idx].store(prev, std::memory_order_seq_cst);
             m_registered[idx].store(prev_registered, std::memory_order_seq_cst);
+#if defined(__APPLE__)
+            m_trampoline_installed[idx].store(prev_trampoline, std::memory_order_seq_cst);
+#endif
             retire_or_delete(signal, next_slot);
             return false;
         }
@@ -95,8 +101,25 @@ public:
         ControlLockGuard lock(m_control_lock, m_teardown_restore_failures);
         reclaim_retired();
 
+        const auto idx = static_cast<size_t>(signal);
 #if defined(_WIN32)
         const bool ok = std::signal(signal, SIG_DFL) != SIG_ERR;
+#elif defined(__APPLE__)
+        // Darwin libsystem_platform writes sa_handler into a non-atomic user-space
+        // table before entering the __sigaction syscall; writing SIG_DFL (0x0) while
+        // _sigtramp is active on another thread causes _sigtramp to branch to 0x0.
+        // For signals whose BSD default disposition is pure ignore, keep a valid no-op
+        // function pointer installed at runtime and restore SIG_DFL at teardown.
+        const bool keep_noop_trampoline =
+            has_ignore_default_disposition(signal) &&
+            m_trampoline_installed[idx].load(std::memory_order_seq_cst);
+        struct sigaction sa{};
+        sa.sa_handler = keep_noop_trampoline ? &SignalHandler::noop_signal_callback : SIG_DFL;
+        sa.sa_flags = keep_noop_trampoline ? SA_RESTART : 0;
+        if (sigemptyset(&sa.sa_mask) != 0) {
+            return false;
+        }
+        const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #else
         struct sigaction sa{};
         sa.sa_handler = SIG_DFL;
@@ -109,7 +132,11 @@ public:
             return false;
         }
 
-        const auto idx = static_cast<size_t>(signal);
+#if defined(__APPLE__)
+        if (!keep_noop_trampoline) {
+            m_trampoline_installed[idx].store(false, std::memory_order_seq_cst);
+        }
+#endif
         m_registered[idx].store(false, std::memory_order_seq_cst);
         HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
         retire_or_delete(signal, prev);
@@ -127,8 +154,20 @@ public:
         ControlLockGuard lock(m_control_lock, m_teardown_restore_failures);
         reclaim_retired();
 
+        const auto idx = static_cast<size_t>(signal);
 #if defined(_WIN32)
         const bool ok = std::signal(signal, SIG_IGN) != SIG_ERR;
+#elif defined(__APPLE__)
+        // Avoid writing SIG_IGN (0x1) into Darwin libsystem_platform's user-space
+        // handler table while _sigtramp may concurrently dispatch on another thread
+        // (which otherwise branches to PC=0x1 and triggers SIGBUS).
+        struct sigaction sa{};
+        sa.sa_handler = &SignalHandler::noop_signal_callback;
+        sa.sa_flags = SA_RESTART;
+        if (sigemptyset(&sa.sa_mask) != 0) {
+            return false;
+        }
+        const bool ok = ::sigaction(signal, &sa, nullptr) == 0;
 #else
         struct sigaction sa{};
         sa.sa_handler = SIG_IGN;
@@ -141,7 +180,9 @@ public:
             return false;
         }
 
-        const auto idx = static_cast<size_t>(signal);
+#if defined(__APPLE__)
+        m_trampoline_installed[idx].store(true, std::memory_order_seq_cst);
+#endif
         m_registered[idx].store(false, std::memory_order_seq_cst);
         HandlerSlot* prev = m_slots[idx].exchange(nullptr, std::memory_order_seq_cst);
         retire_or_delete(signal, prev);
@@ -260,7 +301,12 @@ private:
     ~SignalHandler() {
         s_live_instance.store(nullptr, std::memory_order_seq_cst);
         for (int sig = 1; sig < kMaxSignals; ++sig) {
-            if (m_registered[static_cast<size_t>(sig)].exchange(false, std::memory_order_seq_cst)) {
+            const auto idx = static_cast<size_t>(sig);
+            bool need_restore = m_registered[idx].exchange(false, std::memory_order_seq_cst);
+#if defined(__APPLE__)
+            need_restore = m_trampoline_installed[idx].exchange(false, std::memory_order_seq_cst) || need_restore;
+#endif
+            if (need_restore) {
 #if defined(_WIN32)
                 if (std::signal(sig, SIG_DFL) == SIG_ERR) {
                     m_teardown_restore_failures.fetch_add(1, std::memory_order_seq_cst);
@@ -351,6 +397,18 @@ private:
         }
     }
 
+    static void noop_signal_callback([[maybe_unused]] int signal) noexcept {}
+
+#if defined(__APPLE__)
+    static constexpr bool has_ignore_default_disposition(int signal) noexcept {
+        return signal == SIGURG || signal == SIGWINCH || signal == SIGCONT
+#ifdef SIGINFO
+            || signal == SIGINFO
+#endif
+            ;
+    }
+#endif
+
     static void signal_callback(int signal) noexcept {
         const int saved_errno = errno;
         if (!is_valid_signal(signal)) {
@@ -376,6 +434,9 @@ private:
     std::array<std::atomic<HandlerSlot*>, kMaxSignals> m_slots{};
     inline static std::array<std::atomic<uint32_t>, kMaxSignals> s_in_signal{};
     std::array<std::atomic<bool>, kMaxSignals> m_registered{};
+#if defined(__APPLE__)
+    std::array<std::atomic<bool>, kMaxSignals> m_trampoline_installed{};
+#endif
     std::atomic<uint32_t> m_teardown_restore_failures{0};
     std::atomic<HandlerSlot*> m_retired{nullptr};
 };

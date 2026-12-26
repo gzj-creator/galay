@@ -55,6 +55,18 @@ static uint32_t to_inotify_mask(FileWatchEvent events)
 }
 #endif
 
+#ifdef USE_KQUEUE
+void AsyncFileWatcher::sync_vnode_controller() noexcept
+{
+    m_vnode_state.ready_events = &m_ready_events;
+    m_vnode_state.watch_events = &m_watch_events;
+    m_vnode_state.watch_paths = &m_watches;
+    if (m_controller) {
+        m_controller->m_vnode_watch = &m_vnode_state;
+    }
+}
+#endif
+
 /**
  * @brief 构造 AsyncFileWatcher；在 Linux 上初始化 inotify，在 macOS 上延迟初始化
  */
@@ -65,6 +77,8 @@ AsyncFileWatcher::AsyncFileWatcher()
 #if defined(USE_IOURING) || defined(USE_EPOLL)
     m_controller->m_handle.fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
     m_watch_fd = m_controller->m_handle.fd;
+#else
+    sync_vnode_controller();
 #endif
     // macOS: m_controller 在 add_watch 时设置为第一个监控的文件 fd
 }
@@ -83,6 +97,7 @@ AsyncFileWatcher::~AsyncFileWatcher()
     }
 #else
     if (m_controller) {
+        m_controller->m_vnode_watch = nullptr;
         m_controller->release_registration_owner_slot();
         m_controller->m_handle = GHandle::invalid();
     }
@@ -104,11 +119,16 @@ AsyncFileWatcher::AsyncFileWatcher(AsyncFileWatcher&& other) noexcept
     , m_watch_fd(other.m_watch_fd)
 #ifdef USE_KQUEUE
     , m_watch_events(std::move(other.m_watch_events))
+    , m_vnode_state(std::move(other.m_vnode_state))
 #endif
 {
     other.m_watch_fd = -1;
     // FIX: 创建新的 controller 给 moved-from 对象
     other.m_controller = std::make_unique<IOController>(GHandle::invalid());
+#ifdef USE_KQUEUE
+    sync_vnode_controller();
+    other.sync_vnode_controller();
+#endif
 }
 
 /**
@@ -129,6 +149,7 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
         }
 #else
         if (m_controller) {
+            m_controller->m_vnode_watch = nullptr;
             m_controller->release_registration_owner_slot();
             m_controller->m_handle = GHandle::invalid();
         }
@@ -147,6 +168,9 @@ AsyncFileWatcher& AsyncFileWatcher::operator=(AsyncFileWatcher&& other) noexcept
         other.m_controller = std::make_unique<IOController>(GHandle::invalid());
 #ifdef USE_KQUEUE
         m_watch_events = std::move(other.m_watch_events);
+        m_vnode_state = std::move(other.m_vnode_state);
+        sync_vnode_controller();
+        other.sync_vnode_controller();
 #endif
     }
     return *this;
@@ -178,14 +202,15 @@ std::expected<int, IOError> AsyncFileWatcher::add_watch(const std::string& path,
     m_watches[wd] = path;
     return wd;
 #else
-    // macOS: 打开文件获取 fd，用于 kqueue EVFILT_VNODE
-    int fd = open(path.c_str(), O_RDONLY | O_EVTONLY);
+    // macOS: 打开文件获取 fd，用于 kqueue EVFILT_VNODE（附带 O_CLOEXEC 防止跨 exec 泄漏）
+    int fd = open(path.c_str(), O_RDONLY | O_EVTONLY | O_CLOEXEC);
     if (fd < 0) {
         return std::unexpected(IOError(kOpenFailed, errno));
     }
 
     m_watches[fd] = path;
     m_watch_events[fd] = events;
+    m_vnode_state.armed_events.erase(fd);
 
     // 设置第一个监控的 fd 作为主锚点 watch_fd
     if (m_controller->m_handle.fd < 0) {
@@ -231,8 +256,11 @@ std::expected<void, IOError> AsyncFileWatcher::remove_watch(int wd)
         return std::unexpected(IOError(kOpenFailed, EINVAL));
     }
 
+    m_vnode_state.armed_events.erase(wd);
     if (wd == m_controller->m_handle.fd) {
         m_controller->release_registration_owner_slot();
+        m_vnode_state.armed_events.clear();
+        m_vnode_state.armed_anchor_fd = -1;
     }
 
     const int close_rc = close(wd);

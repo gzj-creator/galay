@@ -506,8 +506,14 @@ protected:
             m_runtime.stop();
             return false;
         }
-        m_listeners.reserve(io_scheduler_count);
-        for (size_t i = 0; i < io_scheduler_count; ++i) {
+#if defined(__APPLE__)
+        const size_t listener_count = 1;
+#else
+        const size_t listener_count = (m_config.port == 0) ? 1 : io_scheduler_count;
+#endif
+        m_listeners.clear();
+        m_listeners.reserve(listener_count);
+        for (size_t i = 0; i < listener_count; ++i) {
             auto listener = galay::http::server_detail::create_listener(m_config.host, m_config.port, m_config.backlog);
             if (!listener) {
                 m_start_error = "listen " + m_config.host + ":" + std::to_string(m_config.port) + ": " + listener.error().message();
@@ -526,7 +532,7 @@ protected:
                       m_config.host,
                       m_config.port);
 
-        for (size_t i = 0; i < io_scheduler_count; ++i) {
+        for (size_t i = 0; i < listener_count; ++i) {
             auto* scheduler = m_runtime.get_io_scheduler(i);
             if (scheduler) {
                 auto loop = server_loop(scheduler, &m_listeners[i]);
@@ -599,30 +605,31 @@ protected:
                 }
             }
 
-            auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
-            bool continuing = continuing_result.value_or(false);
-            if (!continuing) {
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail] [client]",
-                                  "error={}",
-                                  close_result.error().message());
+            if (!m_accept_plugins.empty()) {
+                auto continuing_result = co_await run_accept_plugins(client_socket, client_host);
+                bool continuing = continuing_result.value_or(false);
+                if (!continuing) {
+                    if (client_socket.handle() != GHandle::invalid()) {
+                        auto close_result = co_await client_socket.close();
+                        if (!close_result && close_result.error().code() != kClosed) {
+                            HTTP_LOG_WARN("[socket] [close-fail] [client]",
+                                          "error={}",
+                                          close_result.error().message());
+                        }
+                    }
+                    continue;
                 }
-                continue;
             }
 
-            auto* target_scheduler = m_runtime.get_next_io_scheduler();
-            if (target_scheduler == nullptr) {
-                target_scheduler = scheduler;
+            auto* target_scheduler = scheduler;
+            if (m_listeners.size() <= 1) {
+                if (auto* worker = m_runtime.get_next_io_scheduler(); worker != nullptr) {
+                    target_scheduler = worker;
+                }
             }
             if (!schedule_runtime_task(target_scheduler, derived().handle_connection(std::move(client_socket)))) {
+                // Rejected task frame owns the moved SocketType argument and releases its handle on destruction.
                 HTTP_LOG_ERROR("[http2] [schedule-fail]", "transport={} handle-connection", Derived::kLogTag);
-                auto close_result = co_await client_socket.close();
-                if (!close_result) {
-                    HTTP_LOG_WARN("[socket] [close-fail] [client]",
-                                  "error={}",
-                                  close_result.error().message());
-                }
             }
         }
 

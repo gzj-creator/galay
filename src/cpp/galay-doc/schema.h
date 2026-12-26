@@ -197,6 +197,11 @@ bool same_fields(const Static& stable, const Runtime& current) {
     }
 }
 
+template<class T>
+concept HasInstanceReflectFields = requires(const std::remove_cvref_t<T>& value) {
+    reflect_fields(value);
+};
+
 template<class T, class... Seen>
 constexpr bool needs_instance_contract_walk() {
     using U = std::remove_cvref_t<T>;
@@ -211,7 +216,17 @@ constexpr bool needs_instance_contract_walk() {
     } else if constexpr (StringMap<U>::value) {
         return needs_instance_contract_walk<typename StringMap<U>::mapped, Seen..., U>();
     } else if constexpr (reflect::StaticReflectable<U>) {
-        return true;
+        if constexpr (HasInstanceReflectFields<U>) {
+            return true;
+        } else {
+            using Tuple = decltype(reflect::static_fields<U>());
+            return []<std::size_t... Index>(std::index_sequence<Index...>) {
+                return (needs_instance_contract_walk<
+                            std::remove_cvref_t<decltype(std::get<Index>(std::declval<const Tuple&>()).get(std::declval<const U&>()))>,
+                            Seen...,
+                            U>() || ...);
+            }(std::make_index_sequence<std::tuple_size_v<Tuple>>{});
+        }
     } else {
         return false;
     }
@@ -248,7 +263,7 @@ ApiResult<void> contract(const T* value) {
             }
         }
     } else if constexpr (reflect::StaticReflectable<U>) {
-        if constexpr (std::is_default_constructible_v<U>) {
+        if constexpr (HasInstanceReflectFields<U> && std::is_default_constructible_v<U>) {
             if (!value) {
                 const U probe{};
                 return contract<U, Seen...>(std::addressof(probe));
@@ -256,9 +271,15 @@ ApiResult<void> contract(const T* value) {
         }
         constexpr auto stable = reflect::static_fields<U>();
         const auto current = reflect::static_fields<U>();
-        if (!same_fields(stable, current) || (value && !same_fields(stable, reflect::fields(*value)))) {
+        if (!same_fields(stable, current)) {
             return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
                 "runtime field name, member or options differ from the static serde contract"));
+        }
+        if constexpr (HasInstanceReflectFields<U>) {
+            if (value && !same_fields(stable, reflect::fields(*value))) {
+                return std::unexpected(error(ApiErrorCode::kInvalidMetadata,
+                    "runtime field name, member or options differ from the static serde contract"));
+            }
         }
         ApiResult<void> status;
         std::apply([&](const auto&... field) {

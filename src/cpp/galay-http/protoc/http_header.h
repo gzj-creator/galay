@@ -282,10 +282,18 @@ namespace galay::http {
 
     private:
         using Entry = std::pair<std::string, std::string>;
-        static constexpr size_t kInlineUncommonCapacity = 8;
+        static constexpr size_t kCommonHeaderCount = 15;
+        static constexpr size_t kInlineCommonCapacity = 6;
+        static constexpr size_t kInlineUncommonCapacity = 5;
+        static constexpr uint8_t kNoCommonSlot = 0xFF;
 
         HeaderPair(const HeaderPair& other) = delete;
         HeaderPair& operator=(const HeaderPair& other) = delete;
+
+        std::string& ensure_common_slot(size_t common_idx);
+        std::string* find_common_mutable(size_t common_idx) noexcept;
+        const std::string* find_common_const(size_t common_idx) const noexcept;
+        void erase_common_slot(size_t common_idx) noexcept;
 
         Entry* find_uncommon_mutable(std::string_view key) noexcept;
         const Entry* find_uncommon_const(std::string_view key) const noexcept;
@@ -294,12 +302,15 @@ namespace galay::http {
         void set_normalized_uncommon_header_pair(std::string key, std::string value);
         void merge_normalized_uncommon_header_pair(std::string key, std::string value);
 
-        std::array<std::string, 15> m_commonHeaders;               ///< Fast-path 存储（仅 ServerSide 使用）
-        std::array<Entry, kInlineUncommonCapacity> m_inlineHeaders; ///< 内联非常见头存储（零红黑树分配）
-        std::vector<Entry> m_overflowHeaders;                       ///< 溢出非常见头存储
-        size_t m_inlineHeaderCount = 0;                             ///< 当前内联非常见头数量
-        std::bitset<15> m_commonHeaderPresent;                      ///< Fast-path 存在标记
-        Mode m_mode;                                                ///< 存储模式
+        std::array<std::string, kInlineCommonCapacity> m_inlineCommonValues; ///< 稀疏内联常见头值（零堆分配）
+        std::vector<std::string> m_overflowCommonValues;                     ///< 超出内联槽位时的溢出常见头值
+        std::array<Entry, kInlineUncommonCapacity> m_inlineHeaders;          ///< 内联非常见头存储（零红黑树分配）
+        std::vector<Entry> m_overflowHeaders;                                ///< 溢出非常见头存储
+        std::array<uint8_t, kCommonHeaderCount> m_commonSlots;               ///< CommonHeaderIndex -> 值槽位映射
+        uint8_t m_inlineCommonCount = 0;                                     ///< 当前已用内联常见头槽位数
+        uint8_t m_inlineHeaderCount = 0;                                     ///< 当前内联非常见头数量
+        uint16_t m_commonHeaderMask = 0;                                     ///< Fast-path 存在位掩码
+        Mode m_mode;                                                         ///< 存储模式
     };
 
     /**

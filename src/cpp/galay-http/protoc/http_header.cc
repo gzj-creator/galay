@@ -367,17 +367,24 @@ namespace galay::http
     } // namespace
 
     HeaderPair::HeaderPair(Mode mode)
-        : m_inlineHeaderCount(0)
-        , m_commonHeaderPresent(0)
+        : m_inlineCommonCount(0)
+        , m_inlineHeaderCount(0)
+        , m_commonHeaderMask(0)
         , m_mode(mode)
     {
+        m_commonSlots.fill(kNoCommonSlot);
     }
 
     HeaderPair HeaderPair::clone() const
     {
         HeaderPair copy(m_mode);
-        copy.m_commonHeaders = m_commonHeaders;
-        copy.m_commonHeaderPresent = m_commonHeaderPresent;
+        copy.m_commonSlots = m_commonSlots;
+        copy.m_inlineCommonCount = m_inlineCommonCount;
+        copy.m_commonHeaderMask = m_commonHeaderMask;
+        for (size_t i = 0; i < m_inlineCommonCount; ++i) {
+            copy.m_inlineCommonValues[i] = m_inlineCommonValues[i];
+        }
+        copy.m_overflowCommonValues = m_overflowCommonValues;
         copy.m_inlineHeaderCount = m_inlineHeaderCount;
         for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
             copy.m_inlineHeaders[i] = m_inlineHeaders[i];
@@ -387,28 +394,129 @@ namespace galay::http
     }
 
     HeaderPair::HeaderPair(HeaderPair&& other) noexcept
-        : m_commonHeaders(std::move(other.m_commonHeaders))
+        : m_inlineCommonValues(std::move(other.m_inlineCommonValues))
+        , m_overflowCommonValues(std::move(other.m_overflowCommonValues))
         , m_inlineHeaders(std::move(other.m_inlineHeaders))
         , m_overflowHeaders(std::move(other.m_overflowHeaders))
+        , m_commonSlots(other.m_commonSlots)
+        , m_inlineCommonCount(std::exchange(other.m_inlineCommonCount, 0))
         , m_inlineHeaderCount(std::exchange(other.m_inlineHeaderCount, 0))
-        , m_commonHeaderPresent(other.m_commonHeaderPresent)
+        , m_commonHeaderMask(std::exchange(other.m_commonHeaderMask, 0))
         , m_mode(other.m_mode)
     {
-        other.m_commonHeaderPresent.reset();
+        other.m_commonSlots.fill(kNoCommonSlot);
     }
 
     HeaderPair& HeaderPair::operator=(HeaderPair&& other) noexcept
     {
         if (this != &other) {
             m_mode = other.m_mode;
-            m_commonHeaders = std::move(other.m_commonHeaders);
+            m_inlineCommonValues = std::move(other.m_inlineCommonValues);
+            m_overflowCommonValues = std::move(other.m_overflowCommonValues);
             m_inlineHeaders = std::move(other.m_inlineHeaders);
             m_overflowHeaders = std::move(other.m_overflowHeaders);
+            m_commonSlots = other.m_commonSlots;
+            m_inlineCommonCount = std::exchange(other.m_inlineCommonCount, 0);
             m_inlineHeaderCount = std::exchange(other.m_inlineHeaderCount, 0);
-            m_commonHeaderPresent = other.m_commonHeaderPresent;
-            other.m_commonHeaderPresent.reset();
+            m_commonHeaderMask = std::exchange(other.m_commonHeaderMask, 0);
+            other.m_commonSlots.fill(kNoCommonSlot);
         }
         return *this;
+    }
+
+    std::string* HeaderPair::find_common_mutable(size_t common_idx) noexcept
+    {
+        if (common_idx >= kCommonHeaderCount) {
+            return nullptr;
+        }
+        const uint8_t slot = m_commonSlots[common_idx];
+        if (slot == kNoCommonSlot) {
+            return nullptr;
+        }
+        if (slot < kInlineCommonCapacity) {
+            return &m_inlineCommonValues[slot];
+        }
+        const size_t overflow_idx = static_cast<size_t>(slot) - kInlineCommonCapacity;
+        return overflow_idx < m_overflowCommonValues.size()
+            ? &m_overflowCommonValues[overflow_idx]
+            : nullptr;
+    }
+
+    const std::string* HeaderPair::find_common_const(size_t common_idx) const noexcept
+    {
+        if (common_idx >= kCommonHeaderCount) {
+            return nullptr;
+        }
+        const uint8_t slot = m_commonSlots[common_idx];
+        if (slot == kNoCommonSlot) {
+            return nullptr;
+        }
+        if (slot < kInlineCommonCapacity) {
+            return &m_inlineCommonValues[slot];
+        }
+        const size_t overflow_idx = static_cast<size_t>(slot) - kInlineCommonCapacity;
+        return overflow_idx < m_overflowCommonValues.size()
+            ? &m_overflowCommonValues[overflow_idx]
+            : nullptr;
+    }
+
+    std::string& HeaderPair::ensure_common_slot(size_t common_idx)
+    {
+        if (std::string* existing = find_common_mutable(common_idx); existing != nullptr) {
+            return *existing;
+        }
+        uint8_t slot = 0;
+        std::string* target = nullptr;
+        if (m_inlineCommonCount < kInlineCommonCapacity) {
+            slot = m_inlineCommonCount++;
+            target = &m_inlineCommonValues[slot];
+        } else {
+            slot = static_cast<uint8_t>(kInlineCommonCapacity + m_overflowCommonValues.size());
+            m_overflowCommonValues.emplace_back();
+            target = &m_overflowCommonValues.back();
+        }
+        m_commonSlots[common_idx] = slot;
+        m_commonHeaderMask = static_cast<uint16_t>(m_commonHeaderMask | (uint16_t{1} << common_idx));
+        return *target;
+    }
+
+    void HeaderPair::erase_common_slot(size_t common_idx) noexcept
+    {
+        if (common_idx >= kCommonHeaderCount) {
+            return;
+        }
+        const uint8_t removed_slot = m_commonSlots[common_idx];
+        if (removed_slot == kNoCommonSlot) {
+            return;
+        }
+        m_commonSlots[common_idx] = kNoCommonSlot;
+        m_commonHeaderMask = static_cast<uint16_t>(m_commonHeaderMask & ~(uint16_t{1} << common_idx));
+
+        const uint8_t last_slot = !m_overflowCommonValues.empty()
+            ? static_cast<uint8_t>(kInlineCommonCapacity + m_overflowCommonValues.size() - 1)
+            : static_cast<uint8_t>(m_inlineCommonCount - 1);
+
+        if (removed_slot != last_slot) {
+            std::string& dst = removed_slot < kInlineCommonCapacity
+                ? m_inlineCommonValues[removed_slot]
+                : m_overflowCommonValues[removed_slot - kInlineCommonCapacity];
+            std::string& src = last_slot < kInlineCommonCapacity
+                ? m_inlineCommonValues[last_slot]
+                : m_overflowCommonValues[last_slot - kInlineCommonCapacity];
+            dst = std::move(src);
+            for (size_t c = 0; c < kCommonHeaderCount; ++c) {
+                if (m_commonSlots[c] == last_slot) {
+                    m_commonSlots[c] = removed_slot;
+                    break;
+                }
+            }
+        }
+
+        if (!m_overflowCommonValues.empty()) {
+            m_overflowCommonValues.pop_back();
+        } else if (m_inlineCommonCount > 0) {
+            m_inlineCommonValues[--m_inlineCommonCount].clear();
+        }
     }
 
     HeaderPair::Entry* HeaderPair::find_uncommon_mutable(std::string_view key) noexcept
@@ -492,10 +600,7 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                if (has_common_header(idx)) {
-                    return &m_commonHeaders[static_cast<size_t>(idx)];
-                }
-                return nullptr;
+                return find_common_const(static_cast<size_t>(idx));
             }
         }
 
@@ -511,9 +616,8 @@ namespace galay::http
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
                 const size_t i = static_cast<size_t>(idx);
-                if (m_commonHeaderPresent.test(i)) {
-                    m_commonHeaders[i].clear();
-                    m_commonHeaderPresent.reset(i);
+                if (has_common_header(idx)) {
+                    erase_common_slot(i);
                     return kNoError;
                 }
                 return kHeaderPairNotExist;
@@ -561,9 +665,7 @@ namespace galay::http
                 if (has_common_header(idx)) {
                     return kHeaderPairExist;
                 }
-                const size_t i = static_cast<size_t>(idx);
-                m_commonHeaders[i].assign(value.data(), value.size());
-                m_commonHeaderPresent.set(i);
+                ensure_common_slot(static_cast<size_t>(idx)).assign(value.data(), value.size());
                 return kNoError;
             }
         }
@@ -585,15 +687,7 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                const size_t i = static_cast<size_t>(idx);
-                if (m_commonHeaderPresent.test(i)) {
-                    const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
-                    m_commonHeaders[i].append(sep, 2);
-                    m_commonHeaders[i].append(value.data(), value.size());
-                } else {
-                    m_commonHeaders[i].assign(value.data(), value.size());
-                    m_commonHeaderPresent.set(i);
-                }
+                set_common_header_view(idx, value);
                 return kNoError;
             }
         }
@@ -621,15 +715,7 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                const size_t i = static_cast<size_t>(idx);
-                if (m_commonHeaderPresent.test(i)) {
-                    const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
-                    m_commonHeaders[i].append(sep, 2);
-                    m_commonHeaders[i].append(value.data(), value.size());
-                } else {
-                    m_commonHeaders[i].assign(value.data(), value.size());
-                    m_commonHeaderPresent.set(i);
-                }
+                set_common_header_view(idx, value);
                 return kNoError;
             }
         }
@@ -654,9 +740,7 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                const size_t i = static_cast<size_t>(idx);
-                m_commonHeaders[i].assign(value.data(), value.size());
-                m_commonHeaderPresent.set(i);
+                ensure_common_slot(static_cast<size_t>(idx)).assign(value.data(), value.size());
                 return kNoError;
             }
         }
@@ -674,8 +758,8 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                if (has_common_header(idx)) {
-                    values.push_back(m_commonHeaders[static_cast<size_t>(idx)]);
+                if (const std::string* val = find_common_const(static_cast<size_t>(idx)); val != nullptr) {
+                    values.push_back(*val);
                 }
                 return values;
             }
@@ -702,9 +786,7 @@ namespace galay::http
         if (m_mode == Mode::ServerSide) {
             const CommonHeaderIndex idx = match_common_header(key);
             if (idx != CommonHeaderIndex::NotCommon) {
-                const size_t i = static_cast<size_t>(idx);
-                m_commonHeaders[i] = std::move(value);
-                m_commonHeaderPresent.set(i);
+                ensure_common_slot(static_cast<size_t>(idx)) = std::move(value);
                 return kNoError;
             }
         }
@@ -745,11 +827,13 @@ namespace galay::http
     {
         size_t estimated_size = 0;
 
-        for (size_t i = 0; i < m_commonHeaders.size(); ++i) {
-            if (m_commonHeaderPresent.test(i)) {
-                estimated_size += get_common_header_name(static_cast<CommonHeaderIndex>(i)).size();
-                estimated_size += m_commonHeaders[i].size();
-                estimated_size += 4; // ": " + "\r\n"
+        if (m_commonHeaderMask != 0) {
+            for (size_t i = 0; i < kCommonHeaderCount; ++i) {
+                if (const std::string* val = find_common_const(i); val != nullptr) {
+                    estimated_size += get_common_header_name(static_cast<CommonHeaderIndex>(i)).size();
+                    estimated_size += val->size();
+                    estimated_size += 4; // ": " + "\r\n"
+                }
             }
         }
 
@@ -764,13 +848,15 @@ namespace galay::http
 
     void HeaderPair::append_to(std::string& out) const
     {
-        for (size_t i = 0; i < m_commonHeaders.size(); ++i) {
-            if (m_commonHeaderPresent.test(i)) {
-                const std::string_view name = get_common_header_name(static_cast<CommonHeaderIndex>(i));
-                out.append(name.data(), name.size());
-                out.append(": ", 2);
-                out.append(m_commonHeaders[i]);
-                out.append("\r\n", 2);
+        if (m_commonHeaderMask != 0) {
+            for (size_t i = 0; i < kCommonHeaderCount; ++i) {
+                if (const std::string* val = find_common_const(i); val != nullptr) {
+                    const std::string_view name = get_common_header_name(static_cast<CommonHeaderIndex>(i));
+                    out.append(name.data(), name.size());
+                    out.append(": ", 2);
+                    out.append(*val);
+                    out.append("\r\n", 2);
+                }
             }
         }
 
@@ -790,7 +876,7 @@ namespace galay::http
 
     std::string HeaderPair::to_string() const
     {
-        if (m_inlineHeaderCount == 0 && m_overflowHeaders.empty() && m_commonHeaderPresent.none()) {
+        if (m_inlineHeaderCount == 0 && m_overflowHeaders.empty() && m_commonHeaderMask == 0) {
             return "";
         }
 
@@ -802,13 +888,16 @@ namespace galay::http
 
     void HeaderPair::clear()
     {
-        if (m_commonHeaderPresent.any()) {
-            for (size_t i = 0; i < m_commonHeaders.size(); ++i) {
-                if (m_commonHeaderPresent.test(i)) {
-                    m_commonHeaders[i].clear();
-                }
+        if (m_commonHeaderMask != 0) {
+            for (size_t i = 0; i < m_inlineCommonCount; ++i) {
+                m_inlineCommonValues[i].clear();
             }
-            m_commonHeaderPresent.reset();
+            m_inlineCommonCount = 0;
+            if (!m_overflowCommonValues.empty()) {
+                m_overflowCommonValues.clear();
+            }
+            m_commonSlots.fill(kNoCommonSlot);
+            m_commonHeaderMask = 0;
         }
         for (size_t i = 0; i < m_inlineHeaderCount; ++i) {
             m_inlineHeaders[i].first.clear();
@@ -823,52 +912,55 @@ namespace galay::http
     void HeaderPair::set_common_header(CommonHeaderIndex idx, std::string value)
     {
         const size_t i = static_cast<size_t>(idx);
+        if (i >= kCommonHeaderCount) {
+            return;
+        }
 
-        if (m_commonHeaderPresent.test(i)) {
+        if (std::string* existing = find_common_mutable(i); existing != nullptr) {
             const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
-            m_commonHeaders[i].append(sep, 2);
-            m_commonHeaders[i].append(value);
+            existing->append(sep, 2);
+            existing->append(value);
         } else {
-            m_commonHeaders[i] = std::move(value);
-            m_commonHeaderPresent.set(i);
+            ensure_common_slot(i) = std::move(value);
         }
     }
 
     void HeaderPair::set_common_header_view(CommonHeaderIndex idx, std::string_view value)
     {
         const size_t i = static_cast<size_t>(idx);
+        if (i >= kCommonHeaderCount) {
+            return;
+        }
 
-        if (m_commonHeaderPresent.test(i)) {
+        if (std::string* existing = find_common_mutable(i); existing != nullptr) {
             const char* sep = (idx == CommonHeaderIndex::Cookie) ? "; " : ", ";
-            m_commonHeaders[i].append(sep, 2);
-            m_commonHeaders[i].append(value.data(), value.size());
+            existing->append(sep, 2);
+            existing->append(value.data(), value.size());
         } else {
-            m_commonHeaders[i].assign(value.data(), value.size());
-            m_commonHeaderPresent.set(i);
+            ensure_common_slot(i).assign(value.data(), value.size());
         }
     }
 
     std::string_view HeaderPair::get_common_header(CommonHeaderIndex idx) const
     {
-        const size_t i = static_cast<size_t>(idx);
-        if (m_commonHeaderPresent.test(i)) {
-            return m_commonHeaders[i];
+        if (const std::string* val = find_common_const(static_cast<size_t>(idx)); val != nullptr) {
+            return *val;
         }
         return {};
     }
 
     bool HeaderPair::has_common_header(CommonHeaderIndex idx) const
     {
-        return m_commonHeaderPresent.test(static_cast<size_t>(idx));
+        const size_t i = static_cast<size_t>(idx);
+        return i < kCommonHeaderCount && (m_commonHeaderMask & (uint16_t{1} << i)) != 0;
     }
 
     void HeaderPair::for_each_header(std::function<void(std::string_view, std::string_view)> callback) const
     {
-        if (m_mode == Mode::ServerSide) {
-            for (size_t i = 0; i < 15; ++i) {
-                if (m_commonHeaderPresent.test(i)) {
-                    callback(get_common_header_name(static_cast<CommonHeaderIndex>(i)),
-                             m_commonHeaders[i]);
+        if (m_mode == Mode::ServerSide && m_commonHeaderMask != 0) {
+            for (size_t i = 0; i < kCommonHeaderCount; ++i) {
+                if (const std::string* val = find_common_const(i); val != nullptr) {
+                    callback(get_common_header_name(static_cast<CommonHeaderIndex>(i)), *val);
                 }
             }
         }

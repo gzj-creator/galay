@@ -167,8 +167,9 @@ inline void unmap_noexcept(void* address, size_t length) noexcept {
     for (int attempt = 0; attempt < 16; ++attempt) {
         char name[96]{};
         const auto sequence = counter.fetch_add(1, std::memory_order_relaxed);
-        const int written = std::snprintf(name, sizeof(name), "/galay_ring_%ld_%llu",
-                                          static_cast<long>(::getpid()),
+        // Keep POSIX shm name strictly under Darwin XNU's 31-byte PSHMNAMLEN limit.
+        const int written = std::snprintf(name, sizeof(name), "/gr_%lx_%llx",
+                                          static_cast<unsigned long>(::getpid()),
                                           static_cast<unsigned long long>(sequence));
         if (written <= 0 || static_cast<size_t>(written) >= sizeof(name)) {
             return -1;

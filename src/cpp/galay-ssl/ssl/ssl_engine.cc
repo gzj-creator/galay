@@ -199,9 +199,20 @@ void SslEngine::consume_encrypted_output(size_t bytes) noexcept
         return;
     }
     const size_t pending = BIO_ctrl_pending(m_wbio);
-    if (bytes >= pending) {
+    if (bytes > pending) {
+        return;
+    }
+    if (bytes == pending) {
         (void)BIO_reset(m_wbio);
         return;
+    }
+    const long current_offset = BIO_ctrl(m_wbio, BIO_C_FILE_TELL, 0, nullptr);
+    if (current_offset >= 0 &&
+        bytes <= static_cast<size_t>(std::numeric_limits<long>::max() - current_offset)) {
+        const long target_offset = current_offset + static_cast<long>(bytes);
+        if (BIO_ctrl(m_wbio, BIO_C_FILE_SEEK, target_offset, nullptr) >= 0) {
+            return;
+        }
     }
     size_t remaining = bytes;
     char scratch[4096];

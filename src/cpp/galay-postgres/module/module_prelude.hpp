@@ -75,6 +75,9 @@
 #if __has_include("../../galay-kernel/core/backend_reactor.h")
 #include "../../galay-kernel/core/backend_reactor.h"
 #endif
+#if __has_include("../../galay-kernel/core/configured_io_timeout.hpp")
+#include "../../galay-kernel/core/configured_io_timeout.hpp"
+#endif
 #if __has_include("../../galay-kernel/core/epoll_reactor.h")
 #include "../../galay-kernel/core/epoll_reactor.h"
 #endif

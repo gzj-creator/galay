@@ -1474,6 +1474,20 @@ struct FileWatchIOContext: public IOContextBase {
 #endif
 };
 
+#ifdef USE_KQUEUE
+/**
+ * @brief kqueue EVFILT_VNODE 持久监控与突发事件缓冲状态
+ */
+struct KqueueVnodeWatchState {
+    std::deque<FileWatchResult>* ready_events = nullptr;
+    const std::unordered_map<int, FileWatchEvent>* watch_events = nullptr;
+    const std::unordered_map<int, std::string>* watch_paths = nullptr;
+    std::unordered_map<int, FileWatchEvent> armed_events{};
+    uint32_t armed_generation = 0;
+    int armed_anchor_fd = -1;
+};
+#endif
+
 /**
  * @brief 文件监控的可等待对象
  */
@@ -1805,7 +1819,11 @@ struct SequenceAwaitableBase: public AwaitableBase, public TimeoutTimerBinding {
         if (m_controller->m_sequence_owner[IOController::READ] == nullptr &&
             m_controller->m_sequence_owner[IOController::WRITE] == nullptr) {
             m_controller->m_type &= ~SEQUENCE;
+#ifdef USE_KQUEUE
+            m_controller->m_sequence_interest_mask = 0;
+#else
             detail::clear_sequence_interest_mask(m_controller);
+#endif
         } else {
             (void)detail::sync_sequence_interest_mask(m_controller);
         }

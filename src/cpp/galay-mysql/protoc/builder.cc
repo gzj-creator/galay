@@ -117,7 +117,13 @@ MysqlCommandBuilder& MysqlCommandBuilder::append_simple(CommandType cmd,
         append_invalid(kind, sequence_id);
         return *this;
     }
-    m_encoded.reserve(m_encoded.size() + est);
+    const size_t needed = m_encoded.size() + est;
+    if (needed > m_encoded.capacity()) {
+        const size_t doubled = m_encoded.capacity() > (std::numeric_limits<size_t>::max() / 2)
+            ? std::numeric_limits<size_t>::max()
+            : m_encoded.capacity() * 2;
+        m_encoded.reserve(std::max({needed, doubled, size_t{64}}));
+    }
     return append_fast(cmd, payload, sequence_id, kind);
 }
 

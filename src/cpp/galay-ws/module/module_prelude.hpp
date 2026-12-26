@@ -330,9 +330,6 @@
 #if __has_include(<deque>)
 #include <deque>
 #endif
-#if __has_include(<exception>)
-#include <exception>
-#endif
 #if __has_include(<expected>)
 #include <expected>
 #endif

@@ -105,6 +105,23 @@ std::expected<std::string, std::string> MongoProtocol::encode_op_msg(int32_t req
     return out;
 }
 
+namespace
+{
+
+void reserve_additional_geometric(std::string& out, size_t additional)
+{
+    const size_t needed = out.size() + additional;
+    if (needed <= out.capacity()) {
+        return;
+    }
+    const size_t doubled = out.capacity() > (std::numeric_limits<size_t>::max() / 2)
+        ? std::numeric_limits<size_t>::max()
+        : out.capacity() * 2;
+    out.reserve(std::max({needed, doubled, size_t{128}}));
+}
+
+} // namespace
+
 std::expected<void, std::string> MongoProtocol::append_op_msg(std::string& out,
                                                             int32_t request_id,
                                                             const MongoDocument& body,
@@ -115,7 +132,7 @@ std::expected<void, std::string> MongoProtocol::append_op_msg(std::string& out,
     }
 
     const size_t base = out.size();
-    out.reserve(base + 16 + 4 + 1 + 64 + 4);
+    reserve_additional_geometric(out, 16 + 4 + 1 + 64 + 4);
     out.resize(base + 16, '\0');
 
     append_int32_le(out, flags);
@@ -140,7 +157,7 @@ std::expected<void, std::string> MongoProtocol::append_op_msg_with_database(std:
     }
 
     const size_t base = out.size();
-    out.reserve(base + 16 + 4 + 1 + 64 + database.size() + 4);
+    reserve_additional_geometric(out, 16 + 4 + 1 + 64 + database.size() + 4);
     out.resize(base + 16, '\0');
 
     append_int32_le(out, flags);

@@ -113,6 +113,21 @@ bool remove_read_registration(int kqueue_fd, int fd) {
     return kevent(kqueue_fd, &change, 1, nullptr, 0, nullptr) == 0;
 }
 
+Task<void> send_on_invalid_deferred_fd(IOController* controller,
+                                       std::atomic<bool>* done,
+                                       std::atomic<uint32_t>* err_code) {
+    const char payload = 'z';
+    SendAwaitable awaitable(controller, &payload, 1);
+    // 跳过乐观同步 ::send()，强制走 update_simple_interest -> flush_pending_changes 路径
+    awaitable.m_optimistic_tried = true;
+    auto result = co_await awaitable;
+    if (!result && IOError::contains(result.error().code(), kSendFailed)) {
+        err_code->store(static_cast<uint32_t>(result.error().code() >> 32),
+                        std::memory_order_release);
+    }
+    done->store(true, std::memory_order_release);
+}
+
 bool close_fd(int fd) {
     if (::close(fd) == 0) {
         return true;
@@ -252,6 +267,31 @@ int main() {
                    repeat_state.error.load(std::memory_order_acquire) != 0)) {
         std::cerr << "[T146] third recv result mismatch\n";
         passed = false;
+    }
+
+    // 验证延迟批量 flush_pending_changes 注册失败时回滚 armed_mask 并唤醒挂起协程（不永久卡死）
+    if (passed) {
+        IOController invalid_ctrl(GHandle{.fd = 9999});
+        std::atomic<bool> invalid_done{false};
+        std::atomic<uint32_t> invalid_sys_err{0};
+        if (!schedule_task(
+                scheduler,
+                send_on_invalid_deferred_fd(&invalid_ctrl, &invalid_done, &invalid_sys_err))) {
+            std::cerr << "[T146] failed to schedule deferred invalid-fd send\n";
+            passed = false;
+        } else if (!wait_until([&]() {
+                       return invalid_done.load(std::memory_order_acquire);
+                   })) {
+            std::cerr << "[T146] deferred invalid-fd send hung without wakeup on flush error\n";
+            passed = false;
+        } else if (invalid_sys_err.load(std::memory_order_acquire) != static_cast<uint32_t>(EBADF) ||
+                   invalid_ctrl.m_simple_armed_mask != 0 ||
+                   invalid_ctrl.m_registration_owner_slot != nullptr) {
+            std::cerr << "[T146] deferred invalid-fd send did not rollback registration state: sys="
+                      << invalid_sys_err.load() << " mask="
+                      << static_cast<int>(invalid_ctrl.m_simple_armed_mask) << '\n';
+            passed = false;
+        }
     }
 
     scheduler.stop();

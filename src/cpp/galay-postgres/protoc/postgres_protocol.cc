@@ -33,6 +33,18 @@ void patch_int32_at(std::string& out, size_t offset, uint32_t value) noexcept
     out[offset + 3] = static_cast<char>(value & 0xff);
 }
 
+void reserve_additional_geometric(std::string& out, size_t additional)
+{
+    const size_t needed = out.size() + additional;
+    if (needed <= out.capacity()) {
+        return;
+    }
+    const size_t doubled = out.capacity() > (std::numeric_limits<size_t>::max() / 2)
+        ? std::numeric_limits<size_t>::max()
+        : out.capacity() * 2;
+    out.reserve(std::max({needed, doubled, size_t{64}}));
+}
+
 int16_t read_signed_int16(const char* data) noexcept
 {
     return std::bit_cast<int16_t>(read_int16(data));
@@ -80,9 +92,7 @@ bool encode_bind_into_impl(std::string& out,
     }
 
     const size_t total_msg = kMessageHeaderSize + payload_size;
-    if (out.capacity() < out.size() + total_msg) {
-        out.reserve(out.size() + total_msg);
-    }
+    reserve_additional_geometric(out, total_msg);
     out.push_back(kMsgBind);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     write_c_string(out, portal_name);
@@ -746,7 +756,7 @@ bool PostgresEncoder::encode_query_into(std::string& out, std::string_view sql) 
         return false;
     }
     const size_t payload_size = sql.size() + 1;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgQuery);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     out.append(sql.data(), sql.size());
@@ -775,7 +785,7 @@ bool PostgresEncoder::encode_parse_into(std::string& out,
     if (!valid_message_payload_size(payload_size)) {
         return false;
     }
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgParse);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     write_c_string(out, statement_name);
@@ -812,7 +822,7 @@ bool PostgresEncoder::encode_describe_statement_into(std::string& out,
         return false;
     }
     const size_t payload_size = statement_name.size() + 2;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgDescribe);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     out.push_back('S');
@@ -827,7 +837,7 @@ bool PostgresEncoder::encode_describe_portal_into(std::string& out,
         return false;
     }
     const size_t payload_size = portal_name.size() + 2;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgDescribe);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     out.push_back('P');
@@ -845,7 +855,7 @@ bool PostgresEncoder::encode_execute_into(std::string& out,
         return false;
     }
     const size_t payload_size = portal_name.size() + 5;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgExecute);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     write_c_string(out, portal_name);
@@ -867,7 +877,7 @@ bool PostgresEncoder::encode_close_statement_into(std::string& out,
         return false;
     }
     const size_t payload_size = statement_name.size() + 2;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgClose);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     out.push_back('S');
@@ -882,7 +892,7 @@ bool PostgresEncoder::encode_close_portal_into(std::string& out,
         return false;
     }
     const size_t payload_size = portal_name.size() + 2;
-    out.reserve(out.size() + kMessageHeaderSize + payload_size);
+    reserve_additional_geometric(out, kMessageHeaderSize + payload_size);
     out.push_back(kMsgClose);
     write_int32(out, static_cast<uint32_t>(kLengthFieldSize + payload_size));
     out.push_back('P');
